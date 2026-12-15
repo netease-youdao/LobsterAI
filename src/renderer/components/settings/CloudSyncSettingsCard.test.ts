@@ -501,6 +501,13 @@ describe('resolveCloudSyncCardStatus', () => {
 });
 
 describe('CloudSyncSettingsCard', () => {
+  test('includes generated files under a single account sync switch', () => {
+    const html = renderCard();
+    expect(html.match(/role="switch"/g)).toHaveLength(1);
+    expect(html).toContain(i18nService.t('cloudSyncToggleTitle'));
+    expect(html).toContain(i18nService.t('cloudSyncToggleDesc'));
+  });
+
   test('shows active badge, account context, and single legacy sync button when cloud sync is on', () => {
     const html = renderCard();
     expect(html).toContain(i18nService.t('cloudSyncBadgeOn'));

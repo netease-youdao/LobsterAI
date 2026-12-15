@@ -9,6 +9,7 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { payloadHash, sameOwner } from './canonical';
+import { bindDesktopToolObserver, DesktopDeliveryEvidence, type DesktopReceipt, desktopRun, receiptCurrent } from './desktopDeliveryEvidence';
 import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, FILE_DELIVERY_PREFIX, newWebsiteDirectory, PartialDeliveryProof, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
 import { deliveredToolOutputs, type DeliveryMessage } from './remoteDeliveredToolOutputs';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
@@ -43,12 +44,15 @@ interface PendingRun {
   current(): boolean;
   retryAt: number;
   captured: Set<string>;
+  evidence?: DesktopDeliveryEvidence;
+  restored?: DesktopReceipt[];
+  waiting?: Map<string, string>;
   checkpoint?: { key: string; digest: string; finishedAt: string };
 }
 interface DeliveryScope { owner: RemoteOwner; environment: string; deviceId: string }
 interface DeliveryCheckpoint extends DeliveryScope {
   sessionId: string; runId: string; ordinal: string; finishedAt: string; cwd?: string;
-  digest: string; roots: DeliveryBaseline['roots'];
+  digest: string; roots: DeliveryBaseline['roots']; receipts?: DesktopReceipt[];
   directories: Array<Omit<DeliveryBaseline['directories'][number], 'existingNames'> & { existingNames: string[] }>;
 }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
@@ -62,7 +66,24 @@ const deliveryKey = (sessionId: string, runId: string): string => `${FILE_DELIVE
 export class RemoteDeliveredFileSync {
   private readonly pending = new Map<string, PendingRun>();
   private readonly latest = new Map<string, PreparedDelivery[]>();
-  constructor(private readonly deps: DeliveredFileDependencies, private readonly prepared?: (sessionId: string, runId: string) => void) {}
+  constructor(private readonly deps: DeliveredFileDependencies, private readonly prepared?: (sessionId: string, runId: string) => void,
+    private readonly desktopEnabled?: () => boolean, private readonly evidenceReady?: () => void) {
+    if (desktopEnabled) bindDesktopToolObserver(deps.store, (sessionId, runId, id, type, metadata) =>
+      this.pending.get(deliveryKey(sessionId, runId))?.evidence?.observe(id, type, metadata));
+  }
+
+  private desktopAllowed(entry: PendingRun): boolean {
+    try { return !!this.desktopEnabled?.() && desktopRun(this.deps.store, entry.owner, entry.sessionId, entry.runId); }
+    catch { return false; }
+  }
+
+  private persistEvidence(entry: PendingRun): void {
+    if (!entry.checkpoint || !entry.current() || !entry.evidence) return;
+    const saved = this.deps.store.get<DeliveryCheckpoint>(entry.checkpoint.key);
+    if (!saved || saved.digest !== entry.checkpoint.digest) return;
+    this.deps.store.put(entry.checkpoint.key, { ...saved, receipts: entry.evidence.receipts() });
+    this.evidenceReady?.();
+  }
   private runFor(entry: PendingRun): RemoteRun | null {
     const { sessionId, runId, ordinal } = entry;
     const store = this.deps.store;
@@ -113,7 +134,7 @@ export class RemoteDeliveredFileSync {
     const saved: DeliveryCheckpoint = {
       sessionId, runId, ordinal, finishedAt: run.finishedAt, ...(entry.cwd ? { cwd: entry.cwd } : {}), digest,
       owner: entry.owner, deviceId: scope.deviceId, environment: scope.environment,
-      roots: entry.baseline.roots || [],
+      roots: entry.baseline.roots || [], ...(entry.evidence ? { receipts: entry.evidence.receipts() } : {}),
       directories: entry.baseline.directories.map(dir => ({ ...dir, existingNames: [...dir.existingNames || []] })),
     };
     this.deps.store.put(key, saved);
@@ -131,6 +152,7 @@ export class RemoteDeliveredFileSync {
       if (row.key !== deliveryKey(sessionId, runId) || this.pending.has(row.key)) continue;
       const boundary = store.get<DeliveryScope & { ordinal: string; finishedAt: string }>(`fileTerminalBoundary:${sessionId}:${runId}`);
       const entry: PendingRun = {
+        restored: Array.isArray(saved.receipts) ? saved.receipts.slice(0, 20) : [],
         sessionId, ordinal, previous: [], owner, runId, cwd, retryAt: 0, captured: new Set(), checkpoint: { key: row.key, digest, finishedAt },
         current: () => this.pending.get(row.key) === entry && admitted(sessionId) && sameOwner(owner, store.owner(sessionId))
           && this.runFor(entry)?.finishedAt === finishedAt,
@@ -167,7 +189,7 @@ export class RemoteDeliveredFileSync {
     const key = deliveryKey(sessionId, run.runId);
     if (this.pending.has(key)) return;
     if (this.pending.size >= MAX_PENDING_RUNS) {
-      const evicted = this.pending.values().next().value!;
+      const evicted = [...this.pending.values()].find(pending => pending.waiting) ?? this.pending.values().next().value!;
       remoteFileDiagnostic('delivery_discarded', { sessionId: evicted.sessionId, runId: evicted.runId, reason: 'PENDING_RUN_LIMIT' });
       this.finish(evicted);
     }
@@ -184,6 +206,10 @@ export class RemoteDeliveredFileSync {
         && !!this.runFor(entry),
     };
     this.pending.set(key, entry);
+    if (this.desktopAllowed(entry)) {
+      entry.evidence = new DesktopDeliveryEvidence(roots.slice(0, 2), () => entry.current() && this.desktopAllowed(entry),
+        file => this.deps.access(file), () => this.persistEvidence(entry));
+    }
     remoteFileDiagnostic('prepare_started', { sessionId, runId: run.runId, rootCount: Math.min(roots.length, 2), asynchronous: observedBefore !== undefined });
     try {
       const baseline = await captureDeliveryBaseline(roots.slice(0, 2), entry.current, observedBefore,
@@ -299,7 +325,7 @@ export class RemoteDeliveredFileSync {
 
   async collect(owner: RemoteOwner, policy: RemoteFilePolicy, current: (sessionId: string) => boolean,
     accept: (sessionId: string, messageId: string, runId: string, filePath: string, snapshot: RemoteFileSnapshot, assert: () => void) => boolean | Promise<boolean>,
-    reject?: (sessionId: string, messageId: string, runId: string, filePath: string, reason: string) => void): Promise<void> {
+    reject?: (sessionId: string, messageId: string, runId: string, filePath: string, reason: string) => void | boolean): Promise<void> {
     if (!policy.features.artifactPublish || !this.deps.recordArtifact) return;
     for (const [key, entry] of [...this.pending].slice(0, MAX_PENDING_RUNS)) {
       const { sessionId } = entry;
@@ -324,8 +350,23 @@ export class RemoteDeliveredFileSync {
         remoteFileDiagnostic('delivery_discarded', { sessionId, runId: entry.runId, reason: !final ? 'FINAL_REPLY_MISSING' : 'FINAL_REPLY_TOO_LARGE', messageCount: messages.length });
         this.finish(entry); continue;
       }
+      if (entry.waiting) {
+        // Late indexing only needs a metadata lookup. Do not reopen files or rescan completed siblings.
+        if (this.desktopAllowed(entry) && Date.now() - finishedAt <= MAX_FINAL_AGE_MS) {
+          for (const [file, reason] of entry.waiting) {
+            if (reject?.(sessionId, final.id, run.runId, file, reason) !== false) entry.waiting.delete(file);
+          }
+          if (entry.waiting.size) continue;
+        }
+        this.finish(entry);
+        continue;
+      }
+      if (entry.evidence?.pending) continue;
+      const observed = entry.evidence?.receipts() ?? entry.restored ?? [];
+      const witnessed = new Map(observed.filter(item => item && typeof item.file === 'string').map(item => [item.file, item]));
       const produced = hasSuccessfulFileProducer(messages);
       let retry = false;
+      const waiting = new Map<string, string>();
       const outputs = deliveredToolOutputs(messages, id => {
         const row = this.deps.store.db.prepare("SELECT content FROM cowork_messages WHERE id=? AND session_id=? AND length(content)<=65536")
           .get(id, sessionId) as { content: string } | undefined;
@@ -359,11 +400,18 @@ export class RemoteDeliveredFileSync {
         const context = { sessionId, runId: run.runId, messageId: final.id, fileKey: remoteFileDiagnosticKey(filePath), explicitMedia };
         const output = explicitMedia ? undefined : outputs.get(filePath);
         const unavailable = (reason: string): void => {
-          if (entry.current() && current(sessionId) && this.declarationCurrent(sessionId, run.runId, final))
-            reject?.(sessionId, final.id, run.runId, filePath, reason);
+          if (entry.current() && current(sessionId) && this.declarationCurrent(sessionId, run.runId, final)
+            && reject?.(sessionId, final.id, run.runId, filePath, reason) === false && this.desktopAllowed(entry)) waiting.set(filePath, reason);
         };
         const previousDeck = entry.previous.length > 0 && !explicitMedia && /\.pptx?$/iu.test(filePath);
-        if (!explicitMedia && !produced && !output && !previousDeck) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' }); continue; }
+        const witness = witnessed.get(filePath);
+        const validWitness = (): boolean => !!witness && this.desktopAllowed(entry)
+          && receiptCurrent(this.deps.store, sessionId, run.runId, witness) && !this.claimedByAnotherTask(sessionId, filePath);
+        if (!explicitMedia && !produced && !output && !previousDeck && !witness) {
+          if (this.desktopAllowed(entry)) unavailable(RemoteFileReason.Final);
+          remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' });
+          continue;
+        }
         const verifiedWrite = writes.get(filePath);
         const continuedWebsite = !explicitMedia && policy.features.htmlPreviewBundle && /^index\.html?$/i.test(path.basename(filePath))
           && !newWebsiteDirectory(entry.baseline, path.dirname(filePath))
@@ -372,7 +420,9 @@ export class RemoteDeliveredFileSync {
         const proof = verifiedWrite ? PartialDeliveryProof.Written : output ? PartialDeliveryProof.Produced
           : parentCurrent ? PartialDeliveryProof.Attachment : undefined;
         const partial = proof && !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep));
+        let usedWitness = false;
         const valid = (): boolean => entry.current() && current(sessionId)
+          && (!usedWitness || validWitness())
           && this.runFor(entry)?.finishedAt === run.finishedAt
           && this.declarationCurrent(sessionId, run.runId, final)
           && (!partial || !this.claimedByAnotherTask(sessionId, filePath))
@@ -424,6 +474,14 @@ export class RemoteDeliveredFileSync {
               if (receipt) break;
             }
           }
+          // Only a live desktop write can fill an incomplete directory inventory. Keep all
+          // original root, ancestry, creation-time, access, policy and index checks.
+          if (!receipt && witness && !proof && !explicitMedia && validWitness()
+            && !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep))) {
+            usedWitness = true;
+            receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, false, undefined, 'created', PartialDeliveryProof.Produced);
+            if (receipt && receipt.identity !== witness.identity) { unavailable(RemoteFileReason.Source); continue; }
+          }
           if (!receipt) { unavailable(RemoteFileReason.Final); continue; }
           const name = path.basename(filePath);
           const negotiated = negotiatedArtifactRule(policy, name);
@@ -436,6 +494,9 @@ export class RemoteDeliveredFileSync {
           snapshot = await captureRemoteFileSnapshot(filePath, this.deps.cacheRoot, owner, Number(receipt.sizeBytes), assert, previewRequiresUtf8(negotiated?.previewKind, name));
           assert();
           if (snapshot.identity !== receipt.identity) throw new Error(RemoteFileReason.Source);
+          if (usedWitness && (!witness?.sha256 || snapshot.sha256 !== witness.sha256)) {
+            unavailable(RemoteFileReason.Source); continue;
+          }
           if (verifiedWrite && (partial || continuedWebsite) && snapshot.sha256 !== verifiedWrite.digest) {
             unavailable(RemoteFileReason.Source);
             remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'WRITE_CONTENT_CHANGED' }); continue;
@@ -454,7 +515,7 @@ export class RemoteDeliveredFileSync {
               || file.sizeBytes !== stat.size || file.fileMtimeMs !== Math.trunc(stat.mtimeMs)) throw new Error(RemoteFileReason.Source);
           };
           const recorded = await this.deps.recordArtifact({ sessionId, messageId: final.id, filePath, detectedType,
-            relationKind: explicitMedia ? LibraryRelationKind.Referenced : LibraryRelationKind.Modified, relatedAt: finishedAt, origin: LibraryOrigin.Conversation }, owner, assert, validateIndexed);
+            relationKind: explicitMedia || usedWitness ? LibraryRelationKind.Referenced : LibraryRelationKind.Modified, relatedAt: finishedAt, origin: LibraryOrigin.Conversation }, owner, assert, validateIndexed);
           assert();
           if (!recorded || !await accept(sessionId, final.id, run.runId, filePath, snapshot, assert)) throw new Error(RemoteFileReason.Source);
           retained = true;
@@ -474,6 +535,7 @@ export class RemoteDeliveredFileSync {
       if (!current(sessionId)) continue;
       remoteFileDiagnostic('delivery_scan_finished', { sessionId, runId: run.runId, capturedCount: entry.captured.size, retry });
       if (retry && entry.current()) entry.retryAt = Date.now() + 60_000;
+      else if (waiting.size && entry.checkpoint) entry.waiting = waiting;
       else this.finish(entry);
     }
   }

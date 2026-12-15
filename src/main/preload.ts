@@ -230,6 +230,7 @@ import {
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
 import { type RemoteConfigureRequest, RemoteIpc, type RemoteSettingsState } from '../shared/remote/constants';
+import type { DesktopDeliveryRequest } from '../shared/remote/desktopDelivery';
 import { RemoteTelemetryIpc } from '../shared/remote/telemetry';
 import type { RemoteTelemetryUiInput } from '../shared/remote/telemetryUi';
 import {
@@ -381,6 +382,7 @@ contextBridge.exposeInMainWorld('electron', {
   remote: {
     telemetry: (input: RemoteTelemetryUiInput) => ipcRenderer.send(RemoteTelemetryIpc.Ui, input),
     state: (details?: boolean) => ipcRenderer.invoke(RemoteIpc.State, details),
+    desktopDelivery: (input: DesktopDeliveryRequest) => ipcRenderer.invoke(RemoteIpc.DesktopDelivery, input),
     queryConnections: (input: RemoteConnectionsRequest) => ipcRenderer.invoke(RemoteIpc.Connections, input),
     removeConnection: (input: RemoteConnectionRemoveRequest) => ipcRenderer.invoke(RemoteIpc.RemoveConnection, input),
     resumeCurrentConnection: (input: RemoteConnectionResumeRequest) => ipcRenderer.invoke(RemoteIpc.ResumeConnection, input),

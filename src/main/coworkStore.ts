@@ -111,6 +111,7 @@ import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
+import { DesktopDeliveryTool, observeDesktopTool } from './remote/desktopDeliveryEvidence';
 import { retryLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
 import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
@@ -2988,6 +2989,9 @@ export class CoworkStore {
       }));
 
       if (message.type === 'user') this.remote.afterCommit(() => this.remote.markFilesDirty(sessionId));
+      if (run && metadata && (message.type === DesktopDeliveryTool.Call || message.type === DesktopDeliveryTool.Result)) {
+        this.remote.afterCommit(() => { void observeDesktopTool(this.remote, sessionId, run.runId, id, message.type, metadata); });
+      }
 
       // updated_at drives session list ordering: only user messages may move it,
       // otherwise concurrent streaming runs keep reordering the list.
