@@ -87,6 +87,13 @@
 "profile.privacy.usage_analytics.description" = "Allow basic usage analytics to help improve the product. Chat content, file content, and API keys are not uploaded.";
 "profile.about.test_mode" = "Test Mode";
 "profile.about.title" = "About LobsterAI";
+"profile.about.source_code" = "Source Code";
+"profile.about.license" = "License";
+"profile.about.license_mit" = "MIT License";
+"profile.about.open_source.title" = "LobsterAI is open source under the MIT License";
+"profile.about.open_source.prompt" = "If it has helped you, please star it on GitHub. Forks and contributions are welcome too.";
+"profile.about.open_source.star" = "Star";
+"profile.about.open_source.fork" = "Fork";
 "profile.current_version" = "Current Version %@";
 "profile.avatar.default" = "Default\nAvatar";
 "profile.logout.action" = "Log Out";

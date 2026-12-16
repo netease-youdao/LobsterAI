@@ -32,6 +32,8 @@ enum LobsterIconName: String {
     case closeCircleFilled = "tabler-close-circle-filled"
     case circlePlus = "tabler-circle-plus"
     case forkBranch = "fork-branch"
+    case githubMark = "github-mark"
+    case repoForked = "repo-forked"
     case computer = "tabler-computer"
     case composerAdd = "composer-add"
     case composerExpand = "tabler-composer-expand"

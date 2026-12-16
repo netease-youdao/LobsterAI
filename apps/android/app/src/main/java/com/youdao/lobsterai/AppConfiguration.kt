@@ -29,6 +29,10 @@ internal class EnvironmentScope(val environment: AppEnvironment) {
 internal class EnvironmentChangedException : java.io.IOException("服务环境已变化，请重新操作")
 
 internal object AppConfiguration {
+    const val REPOSITORY_URL = "https://github.com/netease-youdao/LobsterAI"
+    const val LICENSE_URL = "$REPOSITORY_URL/blob/main/LICENSE"
+    const val FORK_URL = "$REPOSITORY_URL/fork"
+
     @Volatile private var current = EnvironmentScope(AppEnvironment.resolve(BuildConfig.API_ENVIRONMENT))
     private var preferences: SharedPreferences? = null
     val revision: String get() = preferences?.getString("revision", null) ?: "initial"
