@@ -4,6 +4,7 @@ import {
   BrowserAnnotationAnchorKind,
   BrowserAnnotationElementChangeProperty,
   BrowserAnnotationElementStyleProperty,
+  BrowserAnnotationLimit,
   BrowserAnnotationScreenshotStatus,
   buildBrowserAnnotationPromptSection,
   type CoworkBrowserAnnotationBatch,
@@ -222,5 +223,34 @@ describe('browser annotations', () => {
       annotation.capture,
       { x: 0, y: 650 },
     )).toEqual({ x: 26, y: -14 });
+  });
+
+  test('clamps anchor text fields that reach the prompt', () => {
+    const value = batch();
+    const anchor = value.annotations[0].anchor;
+    if (anchor.kind !== BrowserAnnotationAnchorKind.Element) throw new Error('fixture');
+    anchor.tagName = `h1${'x'.repeat(200)}`;
+    anchor.role = `heading${'x'.repeat(600)}`;
+    anchor.name = `Title${'x'.repeat(600)}`;
+    const textValue = batch();
+    textValue.annotations[0].anchor = {
+      kind: BrowserAnnotationAnchorKind.Text,
+      pageUrl: 'https://example.com',
+      framePath: [],
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      selectedText: `excerpt${'x'.repeat(2_000)}`,
+      selectionRects: [],
+      textLocator: { kind: 'dom-range' },
+    };
+    const normalized = normalizeBrowserAnnotationBatches([value, textValue]);
+    const element = normalized[0].annotations[0].anchor;
+    if (element.kind !== BrowserAnnotationAnchorKind.Element) throw new Error('normalized');
+    expect(element.tagName.length).toBeLessThanOrEqual(64);
+    expect(element.role?.length).toBeLessThanOrEqual(BrowserAnnotationLimit.MaxTitleLength);
+    expect(element.name?.length).toBeLessThanOrEqual(BrowserAnnotationLimit.MaxTitleLength);
+    const text = normalized[1].annotations[0].anchor;
+    if (text.kind !== BrowserAnnotationAnchorKind.Text) throw new Error('normalized');
+    expect(text.selectedText.length).toBeLessThanOrEqual(BrowserAnnotationLimit.MaxExcerptLength);
+    expect(buildBrowserAnnotationPromptSection(normalized)).not.toContain('x'.repeat(600));
   });
 });

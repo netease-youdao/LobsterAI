@@ -514,8 +514,21 @@ export function normalizeBrowserAnnotationBatches(
           pageUrl: clampText(rawAnnotation.anchor.pageUrl, BrowserAnnotationLimit.MaxUrlLength),
           pageTitle: clampText(rawAnnotation.anchor.pageTitle, BrowserAnnotationLimit.MaxTitleLength),
           selector: clampText(rawAnnotation.anchor.selector, BrowserAnnotationLimit.MaxSelectorLength),
+          role: clampText(rawAnnotation.anchor.role, BrowserAnnotationLimit.MaxTitleLength) || undefined,
+          name: clampText(rawAnnotation.anchor.name, BrowserAnnotationLimit.MaxTitleLength) || undefined,
           immediateText: clampText(rawAnnotation.anchor.immediateText, BrowserAnnotationLimit.MaxExcerptLength),
           nearbyText: clampText(rawAnnotation.anchor.nearbyText, BrowserAnnotationLimit.MaxExcerptLength),
+          ...(rawAnnotation.anchor.kind === BrowserAnnotationAnchorKind.Element
+            ? { tagName: clampText(rawAnnotation.anchor.tagName, 64) }
+            : {}),
+          ...(rawAnnotation.anchor.kind === BrowserAnnotationAnchorKind.Text
+            ? {
+              selectedText: clampText(
+                rawAnnotation.anchor.selectedText,
+                BrowserAnnotationLimit.MaxExcerptLength,
+              ),
+            }
+            : {}),
         },
         screenshot,
         elementEdit,
