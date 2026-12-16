@@ -38,7 +38,7 @@ final class MediaImportTests: XCTestCase {
 
     func testCopySurvivesProviderDeletionAndCleansUpAfterLastAttachmentSnapshot() throws {
         let source = try fixture()
-        var owner: PhotoVideoFile? = try PhotoVideoFile(copying: source)
+        var owner: ComposerFileCopy? = try ComposerFileCopy(copying: source)
         let copied = owner!.url
         var attachment: HomeAttachment? = .file(id: UUID(), url: copied, ownedFile: owner)
         var snapshot = attachment
@@ -46,22 +46,56 @@ final class MediaImportTests: XCTestCase {
         attachment = nil
         try FileManager.default.removeItem(at: source)
         XCTAssertEqual(try Data(contentsOf: copied).count, 32)
-        XCTAssertEqual(try snapshot?.remoteUpload().mimeType, "video/quicktime")
+        let upload = try XCTUnwrap(snapshot?.remoteUpload())
+        defer { upload.cleanup() }
+        XCTAssertEqual(upload.mimeType, "video/quicktime")
         snapshot = nil
         XCTAssertFalse(FileManager.default.fileExists(atPath: copied.path))
     }
 
+    func testSameNameDocumentsSurvivePartialFailureAndIndependentRemoval() async throws {
+        let source = try fixture("报告.docx")
+        var first: HomeAttachment? = try await .importedDocument(from: source, keepCopy: true)
+        try Data("second".utf8).write(to: source)
+        let second = try await HomeAttachment.importedDocument(from: source, keepCopy: true)
+        try FileManager.default.removeItem(at: source)
+        guard case .file(_, let firstURL, _, _, _) = first else { return XCTFail("Missing document") }
+        let attempt = try XCTUnwrap(first?.remoteUpload())
+        defer { attempt.cleanup() }
+        XCTAssertEqual(try attempt.read(offset: 0, count: 32), Data(repeating: 7, count: 32))
+        attempt.cleanup()
+        first = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstURL.path))
+        let retry = try second.remoteUpload()
+        defer { retry.cleanup() }
+        XCTAssertEqual(retry.fileName, "报告.docx")
+        XCTAssertEqual(retry.mimeType, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        XCTAssertEqual(try retry.read(offset: 0, count: 6), Data("second".utf8))
+    }
+
     func testEmptyMissingAndDirectoryFilesAreRejected() throws {
         let empty = try fixture(bytes: 0)
-        XCTAssertThrowsError(try PhotoVideoFile(copying: empty))
-        XCTAssertThrowsError(try PhotoVideoFile(copying: empty.deletingLastPathComponent()))
-        XCTAssertThrowsError(try PhotoVideoFile(copying: empty.appendingPathExtension("missing")))
+        XCTAssertThrowsError(try ComposerFileCopy(copying: empty))
+        XCTAssertThrowsError(try ComposerFileCopy(copying: empty.deletingLastPathComponent()))
+        XCTAssertThrowsError(try ComposerFileCopy(copying: empty.appendingPathExtension("missing")))
+    }
+
+    func testUnverifiedVideoNameStillRetriesAsText() async throws {
+        let source = try fixture("notes.mov.download.txt")
+        let attachment = try await HomeAttachment.importedDocument(from: source, keepCopy: true)
+        try FileManager.default.removeItem(at: source)
+        let upload = try attachment.remoteUpload()
+        defer { upload.cleanup() }
+        XCTAssertEqual(upload.fileName, source.lastPathComponent)
+        XCTAssertEqual(upload.mimeType, "text/plain")
+        XCTAssertEqual(upload.intent, .file)
+        XCTAssertEqual(try upload.read(offset: 0, count: 32), Data(repeating: 7, count: 32))
     }
 
     func testDuplicateNamesDoNotOverwriteAndLargeCopyRetainsBytes() throws {
         let source = try fixture(bytes: 20 * 1024 * 1024)
-        let first = try PhotoVideoFile(copying: source)
-        let second = try PhotoVideoFile(copying: source)
+        let first = try ComposerFileCopy(copying: source)
+        let second = try ComposerFileCopy(copying: source)
         XCTAssertNotEqual(first.url, second.url)
         XCTAssertEqual(try first.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, 20 * 1024 * 1024)
     }
@@ -141,6 +175,7 @@ final class MediaImportTests: XCTestCase {
 final class MediaPresentationHost: UIViewController {
     var shown: UIViewController?
     var dismissals: [(() -> Void)?] = []
+    var onDismiss: (() -> Void)?
     override var presentedViewController: UIViewController? { shown }
     override func present(_ controller: UIViewController, animated: Bool, completion: (() -> Void)? = nil) {
         shown = controller
@@ -149,12 +184,14 @@ final class MediaPresentationHost: UIViewController {
     override func dismiss(animated: Bool, completion: (() -> Void)? = nil) {
         shown = nil
         dismissals.append(completion)
+        onDismiss?()
     }
 }
 
 @MainActor final class MediaPresentationTests: XCTestCase {
     private var selection: HomeAttachmentPicker?
-    private var files: [URL] = []
+    private var files: [HomeAttachment] = []
+    private var onFileAdded: (() -> Void)?
     private var images: [UIImage] = []
     private var errors = 0
     private var host: MediaPresentationHost!
@@ -170,7 +207,7 @@ final class MediaPresentationHost: UIViewController {
             picker: .init(get: { self.selection }, set: { self.selection = $0 }),
             photoSelectionLimit: 10,
             addImages: { self.images.append(contentsOf: $0) },
-            addFile: { self.files.append($0) }, addVideo: { _ in },
+            addFile: { self.files.append($0); self.onFileAdded?() },
             reportError: { _, _ in self.errors += 1 }
         )
         coordinator = parent.makeCoordinator()
@@ -211,15 +248,128 @@ final class MediaPresentationHost: UIViewController {
         XCTAssertTrue(files.isEmpty)
     }
 
-    func testNormalFileSelectionAddsOnceAndClosesOnlyOnce() throws {
+    func testCloudFileSelectionStillPassesThroughPickerURL() throws {
+        coordinator.parent.keepsDocumentCopy = false
         let picker = try openFilePicker()
         let url = URL(fileURLWithPath: "/selected.pdf")
         coordinator.documentPicker(picker, didPickDocumentsAt: [url])
         coordinator.documentPicker(picker, didPickDocumentsAt: [url])
-        XCTAssertEqual(files, [url])
+        XCTAssertEqual(files.count, 1)
+        guard case .file(_, let selected, _, _, nil) = files.first else { return XCTFail("Expected original URL") }
+        XCTAssertEqual(selected, url)
         XCTAssertEqual(host.dismissals.count, 1)
         host.dismissals[0]?()
         XCTAssertNil(selection)
+        XCTAssertEqual(errors, 0)
+    }
+
+    func testChangingDestinationWhilePickerIsOpenDiscardsSelectionEvenAfterSwitchingBack() throws {
+        let picker = try openFilePicker()
+        coordinator.parent.keepsDocumentCopy = false
+        coordinator.parent.keepsDocumentCopy = true
+        coordinator.documentPicker(picker, didPickDocumentsAt: [URL(fileURLWithPath: "/old.pdf")])
+        let complete = try XCTUnwrap(host.dismissals.first ?? nil)
+        complete()
+        XCTAssertNil(selection)
+        XCTAssertTrue(files.isEmpty)
+        XCTAssertEqual(errors, 0)
+    }
+
+    func testImportCannotAddDesktopDocumentToCloudDraft() async throws {
+        let picker = try openFilePicker()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("test".utf8).write(to: url)
+        let dismissed = expectation(description: "Import completed after switching destination")
+        host.onDismiss = { dismissed.fulfill() }
+        coordinator.documentPicker(picker, didPickDocumentsAt: [url])
+        coordinator.parent.keepsDocumentCopy = false
+        await fulfillment(of: [dismissed], timeout: 5)
+        let complete = try XCTUnwrap(host.dismissals.first ?? nil)
+        complete()
+        XCTAssertNil(selection)
+        XCTAssertTrue(files.isEmpty)
+        XCTAssertEqual(errors, 0)
+        XCTAssertEqual(try Data(contentsOf: url), Data("test".utf8))
+    }
+
+    private func selectDocument(_ url: URL, twice: Bool = false) async throws {
+        let picker = try openFilePicker()
+        let dismissed = expectation(description: "Document picker closed")
+        host.onDismiss = { dismissed.fulfill() }
+        coordinator.documentPicker(picker, didPickDocumentsAt: [url])
+        if twice { coordinator.documentPicker(picker, didPickDocumentsAt: [url]) }
+        await fulfillment(of: [dismissed], timeout: 5)
+        XCTAssertEqual(host.dismissals.count, 1)
+        let completion = try XCTUnwrap(host.dismissals.first ?? nil)
+        completion()
+        XCTAssertNil(selection)
+    }
+
+    func testDocumentRetryAfterPickerFileAndFailedUploadAreRemoved() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".PDF")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data("test document".utf8)
+        try bytes.write(to: url)
+        try await selectDocument(url, twice: true)
+        XCTAssertEqual(errors, 0)
+        XCTAssertEqual(files.count, 1)
+        guard case .file(_, let draftURL, _, _, _) = files.first else { return XCTFail("Missing document") }
+        XCTAssertNotEqual(draftURL, url)
+        XCTAssertEqual(files[0].displayName, url.lastPathComponent)
+        let first = try files[0].remoteUpload()
+        defer { first.cleanup() }
+        try FileManager.default.removeItem(at: url)
+        first.cleanup()
+        let retry = try files[0].remoteUpload()
+        defer { retry.cleanup() }
+        XCTAssertNotEqual(first.stagedFilePath, retry.stagedFilePath)
+        XCTAssertEqual(first.sha256, retry.sha256)
+        XCTAssertEqual(retry.mimeType, "application/pdf")
+        XCTAssertEqual(retry.intent, .file)
+        XCTAssertEqual(retry.fileName, url.lastPathComponent)
+        files.removeAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draftURL.path))
+        XCTAssertEqual(try retry.read(offset: 0, count: bytes.count), bytes)
+    }
+
+    func testUnreadableDocumentDoesNotLeaveABrokenDraft() async throws {
+        try await selectDocument(URL(fileURLWithPath: "/missing.pdf"))
+        XCTAssertTrue(files.isEmpty)
+        XCTAssertEqual(errors, 1)
+    }
+
+    func testAutoDismissedDocumentPickerDoesNotDismissAnotherModal() async throws {
+        let picker = try openFilePicker()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data([1, 2, 3]).write(to: url)
+        let added = expectation(description: "Image file added")
+        onFileAdded = { added.fulfill() }
+        let unrelated = UIViewController()
+        coordinator.documentPicker(picker, didPickDocumentsAt: [url])
+        host.shown = unrelated
+        await fulfillment(of: [added], timeout: 5)
+        XCTAssertNil(selection)
+        XCTAssertTrue(host.shown === unrelated)
+        XCTAssertTrue(host.dismissals.isEmpty)
+        let upload = try XCTUnwrap(files.first?.remoteUpload())
+        defer { upload.cleanup() }
+        XCTAssertEqual(upload.intent, .image)
+        XCTAssertEqual(upload.mimeType, "image/png")
+    }
+
+    func testCancelledDocumentImportCannotWriteIntoNextPicker() async throws {
+        let old = try openFilePicker()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("test".utf8).write(to: url)
+        coordinator.documentPicker(old, didPickDocumentsAt: [url])
+        coordinator.cancelPresentation(from: host)
+        let current = try openFilePicker()
+        await Task.yield()
+        XCTAssertTrue(host.shown === current)
+        XCTAssertTrue(files.isEmpty)
         XCTAssertEqual(errors, 0)
     }
 
