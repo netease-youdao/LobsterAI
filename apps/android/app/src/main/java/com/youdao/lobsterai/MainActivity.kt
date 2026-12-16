@@ -1976,16 +1976,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                 var showsAgentDock by remember(drawerDevice?.id, filter.source) { mutableStateOf(false) }
                 val filterHeader: @Composable ((() -> Unit)?) -> Unit = { directory ->
                     SideEffect { showsAgentDock = directory != null }
-                    DrawerFilterHeader(filter, readable, cloudHistory != null, browsingAgent?.let { id ->
-                    remoteHistoryAgentFilters.names(drawerDevice?.id)[id] ?: remoteHomeMetadata?.agents?.items
-                        ?.firstOrNull { it.id == id && drawerDevice?.id == selectedRemoteDeviceId }?.name ?: id
-                }, drawerDevice, directory, { id ->
-                    browsingAgent = null
-                    agentDeviceId = id
-                }) { next ->
-                    browsingAgent = null
-                    filter = next
-                }
+                    val agentName = browsingAgent?.let { id ->
+                        remoteHistoryAgentFilters.names(drawerDevice?.id)[id] ?: remoteHomeMetadata?.agents?.items
+                            ?.firstOrNull { it.id == id && drawerDevice?.id == selectedRemoteDeviceId }?.name ?: id
+                    }
+                    DrawerFilterHeader(filter, readable, cloudHistory != null, agentName, directory) { next ->
+                        browsingAgent = null
+                        // Keep the chosen computer's Agents when returning to the combined timeline.
+                        next.deviceId?.let { agentDeviceId = it }
+                        filter = next
+                    }
                 }
                 if (filter.source == TaskSource.CLOUD || drawerDevice == null || drawerClient?.hasDrawerOwner(account.userId) != true) filterHeader(null)
                 else RemoteDrawerAgentGroups(
@@ -6374,22 +6374,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         }
                                     }
-                                    devices.forEach { device ->
+                                    RemoteDeviceRows(devices, ::remoteDevicePresentation) { device, presentation ->
                                         val connection = remoteConnectionSnapshot?.connections?.firstOrNull {
                                             it.deviceId == device.id
                                         }
-                                        val presentation = remoteDevicePresentation(device)
                                         val presentationColor = remoteDeviceStatusColor(presentation)
-                                        val isOnlineConnected = presentation in setOf(
-                                            RemoteDesktopVisualState.AVAILABLE,
-                                            RemoteDesktopVisualState.SYNCING,
-                                            RemoteDesktopVisualState.STALE,
-                                            RemoteDesktopVisualState.SYNC_ERROR,
-                                        )
+                                        val isOnlineConnected = presentation.isOnlineConnected
                                         val isCurrentSelected = workspace?.cloud != true && device.id == selectedRemoteDeviceId && device.hasReadAccess
                                         val managementPosition = deviceMenuPosition()
                                         var managementExpanded by remember(device.id) { mutableStateOf(false) }
-                                        val removed = isRemoteConnectionRemoved(device.id)
+                                        val removed = presentation == RemoteDesktopVisualState.REMOVED
                                         val needsHelp = presentation in setOf(RemoteDesktopVisualState.REMOVED,
                                             RemoteDesktopVisualState.OFFLINE, RemoteDesktopVisualState.OFFLINE_AUTHORIZED,
                                             RemoteDesktopVisualState.REMOTE_DISABLED, RemoteDesktopVisualState.ONLINE_LIMIT,
@@ -6721,21 +6715,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }
         }
-    }
-
-    private enum class RemoteDesktopVisualState(val title: String) {
-        AVAILABLE("在线可用"),
-        SYNCING("在线 · 同步中…"),
-        STALE("在线 · 同步延迟"),
-        SYNC_ERROR("在线 · 同步异常"),
-        NEEDS_ACCESS("在线 · 待授权连接"),
-        OFFLINE("电脑离线"),
-        OFFLINE_AUTHORIZED("电脑离线 · 已授权"),
-        REMOTE_DISABLED("远控已关闭"),
-        ONLINE_LIMIT("远控在线数量已达上限"),
-        REMOVED("连接已断开，需在电脑端恢复"),
-        BLOCKED("当前不可连接"),
-        UNAVAILABLE("状态未知"),
     }
 
     private fun isRemoteConnectionRemoved(deviceId: String): Boolean =
