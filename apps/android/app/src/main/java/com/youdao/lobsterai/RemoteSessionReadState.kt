@@ -2,7 +2,9 @@ package com.youdao.lobsterai
 
 import java.time.Instant
 
-/** Independent device-local read watermarks. A catalog page is never a deletion signal. */
+internal data class RemoteReadReceipt(val deviceId: String, val sessionId: String, val runId: String)
+
+/** Per-account read watermarks. A catalog page is never a deletion signal. */
 internal class RemoteSessionReadState(
     var baseline: Instant? = null,
     val entries: MutableMap<String, Entry> = mutableMapOf(),
@@ -11,13 +13,48 @@ internal class RemoteSessionReadState(
         val sessionId: String, val deviceId: String, val runId: String?,
         val statusVersion: String, val controlVersion: String, val latestSeq: String,
         val completed: Boolean, val unread: Boolean, val failed: Boolean = false, val failedUnread: Boolean = false,
-    )
+        val pendingRead: Boolean = false,
+    ) {
+        val receipt: RemoteReadReceipt? get() = if (completed && runId != null)
+            RemoteReadReceipt(deviceId, sessionId, runId) else null
+    }
+
+    // A socket receipt can arrive before the corresponding completion or even the first catalog.
+    private val earlyReads = linkedSetOf<RemoteReadReceipt>()
+
+    fun forgetReceipts(sessionId: String?, deviceId: String?) {
+        earlyReads.removeAll { (sessionId == null || it.sessionId == sessionId) &&
+            (deviceId == null || it.deviceId == deviceId) }
+    }
+
+    fun receive(receipt: RemoteReadReceipt, allowEarly: Boolean = false): Entry? {
+        val entry = entries[receipt.sessionId]
+        if (entry == null || entry.receipt != receipt) {
+            if (allowEarly && earlyReads.add(receipt) && earlyReads.size > 256) earlyReads.remove(earlyReads.first())
+            return null
+        }
+        if (!entry.unread && !entry.pendingRead) return null
+        return entry.copy(unread = false, pendingRead = false).also { entries[it.sessionId] = it }
+    }
 
     val unreadIDs: Set<String> get() = entries.values.filter { it.unread }.mapTo(mutableSetOf()) { it.sessionId }
 
     val failedUnreadIDs: Set<String> get() = entries.values.filter { it.failedUnread }.mapTo(mutableSetOf()) { it.sessionId }
 
-    fun observe(session: RemoteSessionSummary, read: Boolean = false, locallyCreated: Boolean = false): Entry? {
+    fun observe(session: RemoteSessionSummary, read: Boolean = false, locallyCreated: Boolean = false,
+                queueRead: Boolean = true): Entry? {
+        val receipt = session.runId?.let { RemoteReadReceipt(session.deviceId, session.id, it) }
+        val observed = update(session, read, locallyCreated, queueRead)
+        // A slow catalog may carry a valid receipt but older versions. Never roll back the watermark.
+        if (receipt != null && (session.lastReadRunId == receipt.runId || receipt in earlyReads) &&
+            entries[session.id]?.receipt == receipt) {
+            earlyReads.remove(receipt)
+            return receive(receipt) ?: observed
+        }
+        return observed
+    }
+
+    private fun update(session: RemoteSessionSummary, read: Boolean, locallyCreated: Boolean, queueRead: Boolean): Entry? {
         val since = baseline ?: return null
         if (session.runStatus != null && session.runId == null) return null
         val control = decimal(session.controlVersion) ?: return null
@@ -36,7 +73,9 @@ internal class RemoteSessionReadState(
                 (compare(seq, old.latestSeq) ?: return null) < 0) return null
             if (old.runId == session.runId) {
                 if ((compare(status, old.statusVersion) ?: return null) < 0) return null
-                if ((old.completed || old.failed) && !completed && !failed && status == old.statusVersion && control == old.controlVersion) return null
+                // A control-only update cannot reopen the same successful run or drop its pending read.
+                if (old.completed && !completed && !failed && status == old.statusVersion) return null
+                if (old.failed && !completed && !failed && status == old.statusVersion && control == old.controlVersion) return null
             } else if (control == old.controlVersion && seq == old.latestSeq && !fillsLegacyRun) return null
         }
         // A cached/open detail may acknowledge an observed completion, never create one.
@@ -54,8 +93,10 @@ internal class RemoteSessionReadState(
         }
         val sameState = old != null && old.runId == session.runId && old.statusVersion == status &&
             old.controlVersion == control && old.completed == completed && old.failed == failed
+        val pendingRead = completed && session.runId != null && old?.runId == session.runId &&
+            (old.pendingRead || (queueRead && read && old.unread))
         val next = Entry(session.id, session.deviceId, session.runId, status, control,
-            if (sameState) old!!.latestSeq else seq, completed, unread, failed, failedUnread)
+            if (sameState) old!!.latestSeq else seq, completed, unread, failed, failedUnread, pendingRead)
         if (next == old) return null // Message deltas alone must not cause disk writes.
         entries[session.id] = next
         return next

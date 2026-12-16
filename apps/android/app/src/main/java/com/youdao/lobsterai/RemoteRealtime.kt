@@ -35,7 +35,11 @@ internal class RemoteRealtime(context: Context,
     private val connectivity = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            handler.post { if (active && waitingForNetwork) { waitingForNetwork = false; connect() } }
+            handler.post {
+                if (!active) return@post
+                if (!ready && !blocked) recoverReads()
+                if (waitingForNetwork) { waitingForNetwork = false; connect() }
+            }
         }
     }
     private var networkListening = false
@@ -47,6 +51,7 @@ internal class RemoteRealtime(context: Context,
         .build()
     private var client: RemoteDevicesClient? = null
     private var clientEpoch = -1
+    private var readScope: String? = null
     private var socket: WebSocket? = null
     private var generation = 0
     private var active = false
@@ -88,11 +93,25 @@ internal class RemoteRealtime(context: Context,
     fun isWatchingSession(id: String): Boolean =
         isConnected && sessionSubscriptionConfirmed && sessionId == id && afterSeq != null
 
+    // HTTP may recover long before the socket. Run once per outage, never on the heartbeat.
+    private val readFallback = Runnable {
+        if (active && !blocked && !ready && !waitingForNetwork)
+            client?.resumeSessionReads(clientEpoch, readScope, reconcile = true)
+    }
+
+    private fun recoverReads() {
+        if (readScope == null) return
+        client?.resumeSessionReads(clientEpoch, readScope, reconcile = false)
+        handler.removeCallbacks(readFallback)
+        handler.postDelayed(readFallback, 5_000)
+    }
+
     fun start(value: RemoteDevicesClient) {
-        if (active && client === value && clientEpoch == value.connectionEpoch) return
+        if (active && client === value && clientEpoch == value.connectionEpoch && readScope == value.sessionReadScope) return
         stop()
         client = value
         clientEpoch = value.connectionEpoch
+        readScope = value.sessionReadScope
         active = true
         blocked = false
         if (!networkListening) {
@@ -100,6 +119,7 @@ internal class RemoteRealtime(context: Context,
                 .onSuccess { networkListening = true }
         }
         connect()
+        if (!waitingForNetwork) recoverReads()
     }
 
     fun stop() {
@@ -118,6 +138,7 @@ internal class RemoteRealtime(context: Context,
         socket = null
         client = null
         clientEpoch = -1
+        readScope = null
         pingId = null
         catalogSubscriptionRequestId = null
     }
@@ -217,11 +238,16 @@ internal class RemoteRealtime(context: Context,
                     put("catalog", true); put("sessions", JSONArray())
                 })
             }
+            // Read receipts are sent to authenticated clients independently of catalog subscription.
+            RemoteSessionReads.CHANGED -> if (active && !blocked && (ready || catalogSubscriptionRequestId != null))
+                client?.receiveSessionRead(clientEpoch, readScope, frame)
             "pong" -> if (frame.optString("id") == pingId) pingId = null
             "subscribed" -> if (frame.optBoolean("catalog") == true) {
                 if (frame.optString("requestId") != catalogSubscriptionRequestId) return
                 catalogSubscriptionRequestId = null
                 ready = true
+                handler.removeCallbacks(readFallback)
+                client?.resumeSessionReads(clientEpoch, readScope, reconcile = true)
                 needsHttpRecovery = false
                 subscribeSession()
                 emit("reconcile", null, null)
@@ -447,7 +473,10 @@ internal class RemoteRealtime(context: Context,
         val wasReady = ready
         ready = false
         clearSubscriptionState()
-        if (wasReady) emit("connection.lost", null, null)
+        if (wasReady) {
+            emit("connection.lost", null, null)
+            if (readScope != null) handler.postDelayed(readFallback, 5_000)
+        }
         pingId = null
         socket?.cancel()
         socket = null

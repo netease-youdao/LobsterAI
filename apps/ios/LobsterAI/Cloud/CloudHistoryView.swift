@@ -1079,8 +1079,8 @@ struct CloudTaskDetailView: View {
         .background(LobsterTheme.Colors.surface)
         .background(AttachmentPickerPresenter(picker: $picker, photoSelectionLimit: remaining,
             addImages: { images in addFiles(images.map { .image(id: UUID(), image: $0) }, draft: draft, task: task) },
-            addFile: { addFiles([.file(id: UUID(), url: $0)], draft: draft, task: task) },
-            addVideo: { addFiles([$0], draft: draft, task: task) },
+            keepsDocumentCopy: false,
+            addFile: { addFiles([$0], draft: draft, task: task) },
             reportError: { _, message in if draft == draftID { attachmentError = message } },
             modalPresentationStyle: .overFullScreen, analyticsPage: "cloud_followup").frame(width: 0, height: 0).id(draft))
     }

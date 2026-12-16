@@ -73,6 +73,7 @@ import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
 import { requestOfficeAutoFocus } from '../../services/office/officeFormats';
+import { useRemoteSessionRead } from '../../services/remoteSessionReads';
 import { getSubagentWaitPhase, SubagentWaitPhase } from '../../services/subagentWaitState';
 import {
   loadWorkspaceFileArtifact,
@@ -1424,6 +1425,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron.platform === 'win32';
   const toggleArtifactPanelShortcutHint = useShortcutHint(ShortcutAction.ToggleArtifacts);
   const currentSession = useSelector(selectCurrentSession);
+  useRemoteSessionRead(currentSession);
   const sessionId = currentSession?.id;
   const pendingPermissions = useSelector(selectPendingPermissions);
   const enterpriseAccountContext = useSelector(selectEnterpriseAccountContext);

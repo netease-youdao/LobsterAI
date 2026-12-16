@@ -26,11 +26,23 @@ internal class RemoteSessionReadTracker private constructor(private val reposito
     private val mutableFailedUnreadIDs = MutableStateFlow<Set<String>>(emptySet())
     val failedUnreadIDs: StateFlow<Set<String>> = mutableFailedUnreadIDs
     private var requestedScope: String? = null
+    private var sync: RemoteSessionReadSync? = null
+    @Volatile var reconciliationVersion: Long = 0
+        private set
 
     init { repository.executor.execute { repository.subscribers[this] = Unit } }
 
-    @Synchronized fun configure(scope: String?) {
-        if (requestedScope == scope) return
+    @Synchronized fun configure(scope: String?, post: RemoteReadPost? = null) {
+        val refreshing = sync != null && requestedScope == scope
+        sync?.cancel()
+        sync = if (scope != null && post != null) RemoteSessionReadSync(repository.executor, post,
+            entries = { repository.records[scope]?.state?.entries.orEmpty() },
+            apply = { receipts -> applyReads(scope, receipts) }) else null
+        if (requestedScope == scope) {
+            // A refreshed registration can reuse a socket that is already subscribed.
+            if (scope != null && sync != null) resumeSync(scope, reconcile = refreshing)
+            return
+        }
         requestedScope = scope
         val previous = mutableUnreadIDs.value.size
         mutableUnreadIDs.value = emptySet()
@@ -44,8 +56,11 @@ internal class RemoteSessionReadTracker private constructor(private val reposito
     }
 
     @Synchronized fun observe(scope: String, sessions: List<RemoteSessionSummary>, serverTime: String?,
-                              locallyCreatedIds: Set<String> = emptySet()) {
+                              locallyCreatedIds: Set<String> = emptySet(), catalogVersion: Long? = reconciliationVersion) {
         if (scope != requestedScope) return
+        // Details carry no read marker. A catalog started before the last reconciliation can also
+        // introduce completions that were missing from the reconciliation snapshot.
+        val checkNewCompletions = sync != null && catalogVersion != reconciliationVersion
         repository.executor.execute {
             val record = repository.load(scope) ?: return@execute
             if (record.state.baseline == null) {
@@ -54,9 +69,14 @@ internal class RemoteSessionReadTracker private constructor(private val reposito
                 repository.reportEvent("baseline_created")
             }
             var changed = 0
+            val checkReads = mutableListOf<RemoteReadReceipt>()
             sessions.forEach { session ->
+                val previous = if (checkNewCompletions) record.state.entries[session.id] else null
                 record.state.observe(session, locallyCreated = session.id in locallyCreatedIds)?.let { entry ->
                     record.dirty[entry.sessionId] = entry
+                    if (checkNewCompletions && entry.unread && previous?.receipt != entry.receipt) {
+                        entry.receipt?.let(checkReads::add)
+                    }
                     changed++
                 }
             }
@@ -65,20 +85,55 @@ internal class RemoteSessionReadTracker private constructor(private val reposito
                 repository.reportEvent("observed changed=$changed")
             }
             repository.persist(scope)
+            if (checkReads.isNotEmpty()) synchronized(this) {
+                if (requestedScope == scope) sync?.reconcile(checkReads)
+            }
         }
     }
 
-    @Synchronized fun markDisplayed(scope: String, session: RemoteSessionSummary) {
+    @Synchronized fun markDisplayed(scope: String, session: RemoteSessionSummary, queueRead: Boolean = true) {
         if (scope != requestedScope) return
         repository.executor.execute {
             val record = repository.load(scope) ?: return@execute
-            record.state.observe(session, read = true)?.let {
+            val changed = record.state.observe(session, read = true, queueRead = queueRead)
+            changed?.let {
                 record.dirty[it.sessionId] = it
                 repository.publish(scope, BadgeDiagnostic.Reason.MARKED_READ)
                 repository.reportEvent("marked_read")
             }
             repository.persist(scope)
+            if (changed?.pendingRead == true) changed.receipt?.let { receipt ->
+                synchronized(this) { if (scope == requestedScope) sync?.upload(receipt) }
+            }
         }
+    }
+
+    @Synchronized fun resumeSync(scope: String, reconcile: Boolean) {
+        if (requestedScope != scope) return
+        val current = sync ?: return
+        if (reconcile) reconciliationVersion++
+        repository.executor.execute {
+            if (scope !in repository.records) {
+                repository.load(scope, retry = true) ?: return@execute
+                repository.publish(scope, BadgeDiagnostic.Reason.LOADED)
+            }
+            current.flush()
+            if (reconcile) current.reconcile()
+        }
+    }
+
+    @Synchronized fun receive(scope: String, receipt: RemoteReadReceipt) {
+        if (requestedScope != scope || sync == null) return
+        repository.executor.execute { applyReads(scope, listOf(receipt), allowEarly = true) }
+    }
+
+    private fun applyReads(scope: String, receipts: List<RemoteReadReceipt>, allowEarly: Boolean = false) {
+        val record = repository.records[scope] ?: return
+        val changes = receipts.mapNotNull { record.state.receive(it, allowEarly) }
+        if (changes.isEmpty()) return
+        changes.forEach { record.dirty[it.sessionId] = it }
+        repository.publish(scope, BadgeDiagnostic.Reason.MARKED_READ)
+        repository.persist(scope)
     }
 
     internal fun afterPending(action: () -> Unit) { repository.executor.execute(action) }
@@ -98,6 +153,7 @@ internal class RemoteSessionReadTracker private constructor(private val reposito
     @Synchronized fun forget(scope: String, sessionId: String? = null, deviceId: String? = null) {
         repository.executor.execute {
             val record = repository.records[scope]
+            record?.state?.forgetReceipts(sessionId, deviceId)
             val removed = record?.state?.entries?.values.orEmpty().filter {
                 (sessionId == null || it.sessionId == sessionId) && (deviceId == null || it.deviceId == deviceId)
             }.map { it.sessionId }

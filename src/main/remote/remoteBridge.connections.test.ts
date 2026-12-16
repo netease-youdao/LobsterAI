@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReleaseState, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteOwner, RemoteSyncHealthStatus } from '../../shared/remote/constants';
+import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteOwner, RemoteRead, RemoteRunStatus, RemoteSyncHealthStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
 import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
@@ -16,7 +16,7 @@ import { RemoteStore } from './remoteStore';
 
 const owner: RemoteOwner = { userId: '10001', scopeKey: 'personal' };
 const dispose: Array<() => void> = [];
-function fixture(managed = true, identified = false) {
+function fixture(managed = true, identified = false, reads = false) {
   const db = new Database(':memory:');
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
     CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
@@ -32,7 +32,7 @@ function fixture(managed = true, identified = false) {
     const body = init.body ? JSON.parse(String(init.body)) : null;
     let data: unknown;
     if (path.endsWith('/capabilities')) data = { enabled: true, protocolVersions: [1],
-      capabilities: [RemoteCapability.SameAccountAccess, ...(managed ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : [])],
+      capabilities: [RemoteCapability.SameAccountAccess, ...(reads ? [RemoteRead.Capability] : []), ...(managed ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : [])],
       syncTarget, deviceConnectionPolicy: managed ? { version: 2 } : undefined };
     else if (path.endsWith('/devices/register')) data = { deviceId: 'desktop', ...owner, metadataVersion: '1', syncTarget };
     else if (path.endsWith('/device-connections')) data = { observedAt: new Date().toISOString(), presenceAvailable: true,
@@ -88,9 +88,9 @@ class TestConnection extends EventTarget {
   }
 }
 
-async function onlineFixture(managed = true, automatic = false, timing = {}) {
+async function onlineFixture(managed = true, automatic = false, timing = {}, reads = false) {
   vi.useFakeTimers(automatic ? {} : { toFake: ['Date'] });
-  const f = fixture(managed);
+  const f = fixture(managed, false, reads);
   const { bridge, request } = f;
   const original = request.getMockImplementation()!;
   const socket = (): TestConnection => bridge.socket;
@@ -116,6 +116,95 @@ async function onlineFixture(managed = true, automatic = false, timing = {}) {
   };
   return { ...f, paths, retry, socket };
 }
+
+describe('read notifications on the desktop transport', () => {
+  it('ignores unsolicited read frames when an older server did not advertise support', async () => {
+    const { bridge, deps, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: true });
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    socket().dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({ type: RemoteRead.Access, hasAuthorizedMobile: true }),
+    }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Ready });
+    expect(onReadEvent).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('renegotiates the socket ticket when read support changes without a projection change', async () => {
+    const { bridge, socket, request, deps } = await onlineFixture();
+    const legacy = socket();
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    const support = bridge.capabilitySnapshot;
+    await bridge.refreshCapabilities({ ...support, capabilities: [...support.capabilities, RemoteRead.Capability] });
+    expect(legacy.close).toHaveBeenCalledOnce();
+    await bridge.connect();
+    expect(request).toHaveBeenCalledWith(owner, ticketPath, expect.objectContaining({
+      headers: expect.objectContaining({ [RemoteRead.Header]: '1' }),
+    }));
+    const upgraded = socket();
+    upgraded.hello(2, { hasAuthorizedMobile: true });
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    await bridge.refreshCapabilities(bridge.capabilitySnapshot);
+    expect(upgraded.close).not.toHaveBeenCalled();
+    await bridge.refreshCapabilities(support);
+    expect(upgraded.close).toHaveBeenCalledOnce();
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Ready, token: null });
+  });
+
+  it('can reconcile by HTTP during a prolonged socket outage only with a prior mobile grant', async () => {
+    const { bridge, deps, store, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: true }, true);
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?)').run('local', 'test', 1, 2, 'completed');
+      store.assignNew('local', owner, 'local_create');
+      store.bindRemote('local', 'remote', 'desktop', bridge.targetId);
+      store.beginRun('local', 'latest');
+      store.updateRun('local', RemoteRunStatus.Succeeded);
+    });
+    socket().drop(1001);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    const token = onReadEvent.mock.calls[0][0].token;
+    request.mockResolvedValueOnce(reply({ items: [{ sessionId: 'remote', runId: 'latest' }] }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Query, token, sessionIds: ['local'] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Applied, token, sessionId: 'local', runId: 'latest' });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('enables after a new grant and maps only the current remote completion through SQLite', async () => {
+    const { bridge, deps, store, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: false }, true);
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    const deliver = (frame: object) => socket().dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Ready });
+    expect(onReadEvent).not.toHaveBeenCalled();
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?)').run('local', 'test', 1, 2, 'completed');
+      store.assignNew('local', owner, 'local_create');
+      store.bindRemote('local', 'remote', 'desktop', bridge.targetId);
+      store.beginRun('local', 'latest');
+      store.updateRun('local', RemoteRunStatus.Succeeded);
+    });
+    deliver({ type: RemoteRead.Access, hasAuthorizedMobile: true });
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    const token = onReadEvent.mock.calls[0][0].token;
+    deliver({ type: RemoteRead.Changed, deviceId: 'desktop', sessionId: 'remote', runId: 'old' });
+    expect(onReadEvent).toHaveBeenCalledTimes(1);
+    deliver({ type: RemoteRead.Changed, deviceId: 'desktop', sessionId: 'remote', runId: 'latest' });
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Applied, token, sessionId: 'local', runId: 'latest' });
+    request.mockResolvedValueOnce(reply({ accepted: true }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Displayed, token, sessionId: 'local', runId: 'latest' });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith(owner, '/api/remote/v1/sessions/remote/read',
+      expect.objectContaining({ body: JSON.stringify({ runId: 'latest' }) })));
+    deliver({ type: RemoteRead.Access, hasAuthorizedMobile: false });
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Ready, token: null });
+  });
+});
 
 describe('unattended desktop recovery with the real bridge scheduler', () => {
   const serverTiming = { heartbeatIntervalSeconds: 30, heartbeatTimeoutSeconds: 90 };

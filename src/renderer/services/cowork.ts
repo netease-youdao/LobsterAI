@@ -68,6 +68,7 @@ import {
   appendBtwEntry,
   appendNewerMessages,
   appendSessions,
+  applyRemoteCompletionRead,
   clearCurrentSession,
   clearPendingPermissions,
   deleteSession as deleteSessionAction,
@@ -139,6 +140,7 @@ import { restoreNativeQuestionPermissions } from './nativeQuestionRecovery';
 import { reportOnboardingAction } from './onboardingAnalytics';
 import { isConfigApplyPendingStatus, resolveEngineNotReadyMessage } from './openclawEngineStatus';
 import { resolveOpenClawRepairHistoryWarning } from './openclawRepair';
+import { listenForSessionReads, recordSessionCompletion } from './remoteSessionReads';
 import { beginTaskSubmission, finishTaskSubmission, resetDraftAnalytics } from './usageAnalytics';
 
 const STREAM_ERROR_DUPLICATE_WINDOW_MS = 10_000;
@@ -456,6 +458,11 @@ class CoworkService {
     // Clean up any existing listeners
     this.cleanupListeners();
 
+    this.streamListenerCleanups.push(listenForSessionReads(
+      window.electron.remote, () => store.getState().cowork.completedUnreadSessionIds,
+      sessionId => store.dispatch(applyRemoteCompletionRead(sessionId)),
+    ));
+
     // Message listener - also check if session exists (for IM-created sessions)
     const messageCleanup = cowork.onStreamMessage(async ({ sessionId, message, beforeMessageId }) => {
       // Debug: log user messages to check if imageAttachments are preserved
@@ -682,9 +689,10 @@ class CoworkService {
     this.streamListenerCleanups.push(permissionDismissCleanup);
 
     // Complete listener
-    const completeCleanup = cowork.onStreamComplete(({ sessionId }) => {
+    const completeCleanup = cowork.onStreamComplete(({ sessionId, remoteRunId }) => {
       this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
       store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
+      if (recordSessionCompletion(sessionId, remoteRunId)) store.dispatch(applyRemoteCompletionRead(sessionId));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_complete');
       this.clearAutomaticContextUsageSuppression(sessionId);
       this.contextUsageBackoffUntil.delete(sessionId);

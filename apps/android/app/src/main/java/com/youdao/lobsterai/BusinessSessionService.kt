@@ -143,12 +143,13 @@ internal class BusinessSessionService(
     }
 }
 
-/** A rejected read may be attempted once more; mutation requests are never replayed. */
+/** Only GET and the idempotent session-read endpoints can retry an authentication rejection. */
 internal fun <T> withBusinessReadRecovery(method: String, token: String?, refresh: (String) -> String,
-                                         operation: (String?) -> T): T {
+                                         idempotentSessionRead: Boolean = false, operation: (String?) -> T): T {
     try { return operation(token) }
     catch (error: Exception) {
-        if (method != "GET" || token == null || !isBusinessAuthenticationRejected(error)) throw error
+        if (method != "GET" && !(method == "POST" && idempotentSessionRead)) throw error
+        if (token == null || !isBusinessAuthenticationRejected(error)) throw error
     }
     return operation(refresh(checkNotNull(token)))
 }
