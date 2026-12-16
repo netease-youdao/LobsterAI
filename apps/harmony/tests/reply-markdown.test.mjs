@@ -107,8 +107,9 @@ test("fenced code highlights known languages while preserving literal code and e
   const code = 'def answer():\n  return "<img>"';
   const html = render("~~~py\n" + code + "\n~~~");
   const body = html.match(/<pre><code class="syntax">([\s\S]*?)<\/code>/)[1];
-  assert.match(body, /<span class="keyword">def<\/span>/);
-  assert.equal(body.replace(/<[^>]+>/g, ""), 'def answer():\n  return &quot;&lt;img&gt;&quot;\n');
+  assert.equal(body,
+    '<span class="keyword">def</span> <span class="function">answer</span>():\n' +
+    '  <span class="keyword">return</span> <span class="string">&quot;&lt;img&gt;&quot;</span>\n');
   for (const [label, source] of [["unknown", "return 1"], ["py", "x".repeat(20001)]]) {
     assert.ok(render("~~~" + label + "\n" + source + "\n~~~").includes('<code class="syntax">' + source + "\n</code>"));
   }
@@ -129,6 +130,16 @@ test("table reader copies rectangular Markdown with escaped pipes and normalized
   assert.equal(runInNewContext("tableMarkdown(readerRows)",context),
     "| A | B |  |\n| --- | --- | --- |\n| one \\| two |  |  |\n| 三 四 | 5 | 6 |");
   assert.equal(runInNewContext("tableMarkdown({rows:[]})",context),"");
+});
+
+test("copied Markdown preserves backslashes next to pipes and at cell boundaries", () => {
+  const cells = ["C:\\docs\\", "left\\|right", "a\\\\b"];
+  context.readerRows = {rows: [cells, cells].map(row => ({cells: row.map(textContent => ({textContent}))}))};
+  const markdown = runInNewContext("tableMarkdown(readerRows)", context);
+  const row = "| C:\\\\docs\\\\ | left\\\\\\|right | a\\\\\\\\b |";
+  assert.equal(markdown, row + "\n| --- | --- | --- |\n" + row);
+  const html = render(markdown);
+  for (const value of cells) assert.ok(html.includes("<td>" + value + "</td>"), value);
 });
 
 test("the reader shares inline copy and download handlers without routing to other messages", () => {

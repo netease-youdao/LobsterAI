@@ -404,7 +404,7 @@ function tableCsv(table) {
 function tableMarkdown(table) {
   const rows = Array.from(table.rows, (row) =>
     Array.from(row.cells, (c) =>
-      c.textContent.trim().replace(/\s+/g, " ").replace(/\|/g, "\\|"),
+      c.textContent.trim().replace(/\s+/g, " ").replace(/[\\|]/g, "\\$&"),
     ),
   );
   if (!rows.length) return "";
