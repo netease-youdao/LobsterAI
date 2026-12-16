@@ -12,8 +12,10 @@ import { sentenceCount } from '../../src/shared/pptCreation/decision';
 import { finalizeNewPresentation, openPresentation } from './nativePackage';
 import { asksForPair } from './rehearsal';
 import { stripTemplateProperties, templatePrivacy } from './templatePrivacy';
+import { visualReminders } from './visualReview';
 
 export interface DeliveryRequest {
+  visual?: boolean;
   expect?: string[];
   pages?: string;
   notes?: string;
@@ -27,7 +29,7 @@ export async function workDirectory(parent: string) {
   const folder = await mkdtemp(join(resolve(parent), '.ppt-work-'));
   return {
     folder, plan: join(folder, 'plan.json'), draft: join(folder, 'draft.pptx'), preview: join(folder, 'pages'),
-    guidance: 'Write the plan here, then run draft PLAN FOLDER. Each run makes a fresh candidate with previews and a full readback. '
+    guidance: 'Write the plan here, then run draft PLAN FOLDER. For a custom new unbound deck use draft NEW.pptx FOLDER --fresh. Each run makes a fresh candidate with previews and a full readback. '
       + 'Check the pages before publishing once with deliver CANDIDATE NEW_FILE --sha256 DIGEST. '
       + 'Use check FILE --content for read-only verification. No extraction or cleanup. Keep every prior version.',
   };
@@ -167,6 +169,7 @@ function checkExpectations(summary: SlidesSummary, request: DeliveryRequest, rea
   if (request.talk && summary.slideCount >= 5 && picturePages.length >= 2 && picturePages.at(-1)! <= 2) {
     reminders.push('Pictures end on slide 2. Consider spacing them across the story.');
   }
+  if (request.visual) reminders.push(...visualReminders(summary));
   return { missing, reminders };
 }
 

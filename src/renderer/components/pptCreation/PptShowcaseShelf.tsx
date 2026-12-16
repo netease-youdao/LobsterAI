@@ -39,6 +39,7 @@ import {
   type PptDraftOptions,
   preparePptCreationDraft,
 } from '../../services/pptCreationDraft';
+import { buildPptDirectPrompt } from '../../services/pptCreationPrompt';
 import {
   activeLibraryTemplates,
   buildPptStarterPrompt,
@@ -379,7 +380,8 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
     const request = ++preparationRef.current;
     setBusy(true);
     try {
-      const prompt = example.prompt[language];
+      const template = remoteCatalog.templates.find(item => item.id === example.templateId);
+      const prompt = buildPptDirectPrompt(example.prompt[language], language, template?.file.name, undefined, example);
       const previous = await preparePptCreationDraft(
         remoteCatalog,
         example,

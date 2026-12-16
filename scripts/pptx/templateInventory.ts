@@ -88,7 +88,26 @@ export function inspectTemplate(bytes: Uint8Array) {
         .sort((a, b) => b.style!.size - a.style!.size)[0];
     const suggestedTitle = heading?.id;
     const textBoxes = text.filter(s => s !== heading).map(s => s.id);
-    return { suggestedTitle, textBoxes, staticShapes, slide: page.slide, layout: layoutId, master: masterId, hidden, notes: !!page.notes, fonts: fontsOf(view), slots };
+    // Some donors draw a dashed frame and a separate centered label instead of a
+    // picture. Offer the pair for explicit review only, never infer from its text.
+    const frames = [...handles].flatMap(([node, id]) => {
+      const props = el(node, 'p:spPr');
+      if (!props || !['rect', 'roundRect'].includes(el(props, 'a:prstGeom')?.getAttribute('prst') ?? '')
+        || descendants(props, 'a:prstDash')[0]?.getAttribute('val') !== 'dash') return [];
+      const frame = slots.find(s => s.id === id);
+      if (!frame || frame.readonly || !staticShapes.includes(frame.token)) return [];
+      const { x, y, width, height } = frame;
+      if (x === undefined || y === undefined || !width || !height || x < 0 || y < 0
+        || x + width > summary.slideWidth || y + height > summary.slideHeight) return [];
+      const inside = slots.filter(s => s !== frame && s.x !== undefined && s.y !== undefined && s.width && s.height
+        && s.x < x + width && s.x + s.width > x && s.y < y + height && s.y + s.height > y
+        && !(staticShapes.includes(s.token) && s.x <= x && s.y <= y && s.x + s.width >= x + width && s.y + s.height >= y + height));
+      const label = inside[0];
+      if (inside.length !== 1 || label.readonly || label.id === suggestedTitle || label.style?.align !== 'center'
+        || label.x! < x || label.x! + label.width! > x + width || label.y! < y || label.y! + label.height! > y + height) return [];
+      return [{ id, token: frame.token, label: label.id, box: [x, y, width, height] }];
+    });
+    return { suggestedTitle, textBoxes, staticShapes, frames, slide: page.slide, layout: layoutId, master: masterId, hidden, notes: !!page.notes, fonts: fontsOf(view), slots };
   });
   const report = reviewSlides(pkg);
   const decorations = [...layers].flatMap(([part, name]) => layerItems(pkg, part, name));

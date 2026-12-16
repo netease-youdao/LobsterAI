@@ -94,6 +94,9 @@ export function suggestSequence(documents: ReadonlyMap<string, Uint8Array>, imag
     add(1, Kind.Cover, 'Start with the decision the learner must make on the job.');
     if (s.exercise) add(4, Kind.Decision, 'Use a distinct, sourced example only if available. Otherwise omit.');
   } else if (selected === Theme.Story) {
+    if (!documents.size && !images.length) {
+      advice.push('For an open introduction, follow visual.md before drafting. Find verified examples and reusable imagery when permitted. Pair a concrete opening with a visual explanation, a contrasting case and a specific takeaway. Use source links in notes. Skip external research for restricted briefs.');
+    }
     if (s.pitch) {
       add(7, s.pending ? Scene.Request : Kind.Closing, 'Repeat the opening asks in order. Separate agreed next steps from unresolved conditions. Use request only with both.');
       advice.push('State all asks in the opening notes. With a closing request, bind one short source phrase per decision via checklist.asks. Show the experience before responsibilities. Do not promise unconfirmed resources.');

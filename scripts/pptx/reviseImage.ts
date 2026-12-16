@@ -26,7 +26,8 @@ export function reviseImage(original: Uint8Array, slide: number, image: Illustra
   const pkg = openPresentation(original, true);
   const ref = slideRefs(pkg)[slide - 1];
   if (!ref) throw new Error('Unknown slide.');
-  const candidates = readSlides(pkg, { slides: slide }).slides[0].shapes
+  const summary = readSlides(pkg, { slides: slide });
+  const candidates = summary.slides[0].shapes
     .filter(s => s.kind === SlidesShapeKind.Picture && isIllustration(s.name));
   if (picture === undefined && candidates.length > 1) throw new Error('Select a comparison image with --picture 1 or --picture 2.');
   const names = new Set(candidates.map(s => s.name));
@@ -34,6 +35,11 @@ export function reviseImage(original: Uint8Array, slide: number, image: Illustra
   const item = candidates.find(s => s.name === selected);
   if (!item || item.group || (picture !== undefined && picture !== 1 && picture !== 2) ||
     !names.has(PictureName.Main) || names.size !== candidates.length) throw new Error('Expected exactly one named illustration in the requested slot.');
+  // Replacing a shaded backdrop with the unmodified photograph could make the overlay unreadable.
+  if (item.x === 0 && item.y === 0 && item.width === summary.slideWidth && item.height === summary.slideHeight
+    && summary.slides[0].shapes.some(s => s.text?.trim())) {
+    throw new Error('Full-bleed image behind text. Check crop permissions and contrast when revising the background.');
+  }
   const view = buildSlideView(pkg, ref.part).shapes.find(s => s.own && s.id === item.id);
   const part = view?.image?.part;
   const xml = pkg.xml(ref.part);

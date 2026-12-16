@@ -2,18 +2,41 @@ import { slideRefs } from '../../src/renderer/services/office/slides/slidesDeck'
 import { measureSlideObjects } from '../../src/renderer/services/office/slides/slidesMeasurement';
 import { buildSlideView } from '../../src/renderer/services/office/slides/slidesModel';
 import { SlidesPackage } from '../../src/renderer/services/office/slides/slidesPackage';
-import { renderSlide } from '../../src/renderer/services/office/slides/slidesRender';
+import { renderSlide, SlideElement } from '../../src/renderer/services/office/slides/slidesRender';
 import { browserXmlCodec } from '../../src/renderer/services/office/slides/slidesXml';
 import { SLIDES_PACKAGE_LIMITS } from '../../src/shared/office/slides/slidesFile';
 
 export interface PageMeasurement {
   slide: number;
   overflow: string[];
+  textBounds?: { id: string; outsidePt: { top?: number; bottom?: number; left?: number; right?: number } }[];
   placeholders: string[];
   images: number;
   charts: number;
   tables: number;
 }
+
+// Explain an existing failure in slide points. A top-aligned line can extend
+// above its frame even when there is ample space below it. Do not relax the check.
+function overflowingText(root: HTMLElement, ids: string[], scale: number): PageMeasurement['textBounds'] {
+  if (!ids.length) return;
+  const failed = new Set(ids);
+  const points = (px: number) => px > 0 ? Math.ceil(px * 72 / (96 * scale)) : undefined;
+  const bounds = [];
+  for (const shape of root.querySelectorAll<HTMLElement>('.' + SlideElement.Shape)) {
+    const id = shape.dataset.shapeId;
+    if (!id || !failed.has(id) || !shape.dataset.own) continue;
+    const text = shape.querySelector(':scope > .' + SlideElement.Text);
+    if (!text?.textContent?.trim()) continue;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const line = range.getBoundingClientRect(), box = shape.getBoundingClientRect();
+    bounds.push({ id, outsidePt: { top: points(box.top - line.top), bottom: points(line.bottom - box.bottom),
+      left: points(box.left - line.left), right: points(line.right - box.right) } });
+  }
+  return bounds;
+}
+
 declare global {
   interface Window {
     loadPresentation: (data: string) => number;
@@ -60,6 +83,7 @@ window.showPage = async (index, alternate = false) => {
   }
   document.body.replaceChildren(root);
   await Promise.all([document.fonts.ready, ...[...document.images].map(img => img.decode().catch(() => undefined))]);
-  return { slide: index + 1, ...measureSlideObjects(root),
+  const measured = measureSlideObjects(root);
+  return { slide: index + 1, ...measured, textBounds: overflowingText(root, measured.overflow, scale),
     charts: root.querySelectorAll('.lobster-slide-chart svg').length, tables: root.querySelectorAll('table').length, images: document.images.length };
 };
