@@ -1203,6 +1203,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     apiFormatGeminiHint: 'Gemini 原生接口，Base URL 未带版本号时会自动补上 /v1beta',
     zhipuCodingPlanHint: '启用后使用 GLM Coding Plan 专属 API 端点',
     zhipuCodingPlanEndpointHint: '使用 GLM Coding Plan 时，系统将自动切换到 Coding 专属端点',
+    catalogRoutedEndpointHint: '该供应商按模型自动匹配协议与端点，无需手动填写 Base URL',
     qwenCodingPlanHint: '启用后使用阿里云百炼 Coding Plan 专属 API 端点',
     qwenCodingPlanEndpointHint: '使用 Coding Plan 时，需要配置专属的 API Key（格式：sk-sp-xxxxx）',
     volcengineCodingPlanHint: '启用后使用火山引擎 Coding Plan 专属 API 端点',
@@ -7743,6 +7744,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     zhipuCodingPlanHint: 'When enabled, uses the GLM Coding Plan dedicated API endpoint',
     zhipuCodingPlanEndpointHint:
       'When using GLM Coding Plan, the system will automatically switch to the dedicated Coding endpoint',
+    catalogRoutedEndpointHint:
+      'This provider routes each model to its own protocol and endpoint automatically. No manual Base URL is required.',
     qwenCodingPlanHint:
       'When enabled, uses the Alibaba Cloud Bailian Coding Plan dedicated API endpoint',
     qwenCodingPlanEndpointHint:

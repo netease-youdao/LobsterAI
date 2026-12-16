@@ -12,6 +12,7 @@ import {
   applyOptimisticPinnedTaskOrder,
   collapseAgentSidebarTaskList,
   deriveAgentSidebarIndicator,
+  hasRunningAgentSidebarTask,
   logAgentSidebarDebug,
   reconcilePinnedSidebarSessions,
   removeAgentSidebarAgentTaskPreviews,
@@ -245,6 +246,22 @@ test('deriveAgentSidebarIndicator keeps a running task active without completion
     new Set(),
     new Set(),
   )).toBe(AgentSidebarIndicator.Running);
+});
+
+test('hasRunningAgentSidebarTask ignores stale completed-unread and pending-permission entries unless another task runs', () => {
+  const completed = makeSession('completed', 100, 100, CoworkSessionStatusValue.Completed);
+  const failed = makeSession('failed', 100, 120, CoworkSessionStatusValue.Error);
+  const staleRunning = makeSession('stale-running', 100, 150, CoworkSessionStatusValue.Running);
+  const pendingPermission = makeSession('pending-permission', 100, 180, CoworkSessionStatusValue.Running);
+  const activeRunning = makeSession('active-running', 100, 200, CoworkSessionStatusValue.Running);
+  const runningScheduled = makeSession('running-scheduled', 100, 220, CoworkSessionStatusValue.Running, false, null, 'job-1');
+  const unread = new Set([staleRunning.id]);
+  const pending = new Set([pendingPermission.id]);
+
+  expect(hasRunningAgentSidebarTask([], unread, pending)).toBe(false);
+  expect(hasRunningAgentSidebarTask([completed, failed, staleRunning, pendingPermission], unread, pending)).toBe(false);
+  expect(hasRunningAgentSidebarTask([pendingPermission, activeRunning], unread, pending)).toBe(true);
+  expect(hasRunningAgentSidebarTask([runningScheduled], new Set(), new Set())).toBe(true);
 });
 
 test('toAgentSidebarTaskNode marks sessions linked to scheduled tasks', () => {

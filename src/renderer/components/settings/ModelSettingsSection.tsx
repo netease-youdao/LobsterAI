@@ -1371,7 +1371,15 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 </div>
               )}
 
-              {!(activeProvider === 'minimax' && minimaxIsOAuthMode) && (
+              {ProviderRegistry.isCatalogRouted(activeProvider) && (
+                <div className="p-2.5 rounded-xl bg-surface-raised/70 border border-border">
+                  <p className={`${SETTINGS_META_TEXT} text-secondary`}>
+                    {i18nService.t('catalogRoutedEndpointHint')}
+                  </p>
+                </div>
+              )}
+
+              {!(activeProvider === 'minimax' && minimaxIsOAuthMode) && !ProviderRegistry.isCatalogRouted(activeProvider) && (
               <div>
                 <label htmlFor={`${activeProvider}-baseUrl`} className="block text-xs font-medium text-foreground mb-1">
                   {i18nService.t('baseUrl')}

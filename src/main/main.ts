@@ -251,6 +251,7 @@ import { OwnershipIpc } from '../shared/ownership/constants';
 import type { PptCoverRequest } from '../shared/pptCreation/cover';
 import {
   canonicalizeDshProviderId,
+  ModelDiscoveryErrorCode,
   ModelRuntimeProfile,
   OpenClawProviderId,
   parseModelThinkingLevel,
@@ -11250,7 +11251,42 @@ if (!gotTheLock) {
     getService: getContextCleanupService,
   });
 
-  registerProviderModelDiscoveryHandlers();
+  registerProviderModelDiscoveryHandlers({
+    listCatalogModels: async (catalogProviderId) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: 'Agent runtime is not ready yet',
+        };
+      }
+      try {
+        const { models } = await manager.listCatalogModels(catalogProviderId);
+        return { ok: true, models };
+      } catch (error) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    testCatalogConnection: async (request) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return { ok: false, message: 'Agent runtime is not ready yet' };
+      }
+      try {
+        return await manager.testProviderConnection(request);
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  });
 
   registerWorkbenchHandlers({
     getWindow: () => mainWindow,

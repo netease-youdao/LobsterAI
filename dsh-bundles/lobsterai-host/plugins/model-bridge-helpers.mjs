@@ -250,6 +250,7 @@ export function resolveModelCompat(
   providerApi,
   catalogCompat,
   route,
+  preserveCatalogCompat = false,
 ) {
   const inheritProviderCompat = !providerApi
     || normalizeProtocol(providerApi) === normalizeProtocol(modelApi);
@@ -263,7 +264,11 @@ export function resolveModelCompat(
     ...(isRecord(modelCompat) ? modelCompat : {}),
   };
 
-  if (modelApi === OPENAI_COMPLETIONS_API && !isNativeOpenAIEndpoint(modelBaseUrl)) {
+  if (
+    !preserveCatalogCompat
+    && modelApi === OPENAI_COMPLETIONS_API
+    && !isNativeOpenAIEndpoint(modelBaseUrl)
+  ) {
     if (compat.supportsDeveloperRole === undefined) {
       compat.supportsDeveloperRole = false;
     }
@@ -273,6 +278,126 @@ export function resolveModelCompat(
   }
 
   return compat;
+}
+
+/**
+ * Extract optional `pi-ai` per-model transport metadata (`headers` such as
+ * NVIDIA's `NVCF-POLL-SECONDS`, and `inputLimits` such as image resize caps)
+ * from a matched built-in catalog model entry.
+ *
+ * @param {unknown} catalogModel
+ * @returns {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }}
+ */
+export function extractCatalogModelExtras(catalogModel) {
+  if (!isRecord(catalogModel)) return {};
+  /** @type {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }} */
+  const extras = {};
+  if (isRecord(catalogModel.headers)) {
+    const entries = Object.entries(catalogModel.headers).filter(
+      ([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string',
+    );
+    if (entries.length > 0) {
+      extras.headers = Object.fromEntries(entries);
+    }
+  }
+  if (isRecord(catalogModel.inputLimits)) {
+    extras.inputLimits = catalogModel.inputLimits;
+  }
+  return extras;
+}
+
+/**
+ * Project a built-in `pi-ai` chat model entry into the lightweight discovery
+ * record returned by `listCatalogModels`.
+ *
+ * @param {unknown} rawModel
+ * @returns {{
+ *   id: string;
+ *   name: string;
+ *   api?: string;
+ *   contextWindow?: number;
+ *   maxTokens?: number;
+ *   inputModalities?: Array<'text' | 'image'>;
+ *   reasoning?: boolean;
+ * } | null}
+ */
+export function formatCatalogModelSummary(rawModel) {
+  if (!isRecord(rawModel)) return null;
+  if (rawModel.type !== undefined && rawModel.type !== 'chat') return null;
+  const id = typeof rawModel.id === 'string' ? rawModel.id.trim() : '';
+  if (!id) return null;
+  const name = typeof rawModel.name === 'string' && rawModel.name.trim().length > 0
+    ? rawModel.name.trim()
+    : id;
+  const api = typeof rawModel.api === 'string' && rawModel.api.trim().length > 0
+    ? rawModel.api.trim()
+    : undefined;
+  const contextWindow = Number.isInteger(rawModel.contextWindow) && rawModel.contextWindow > 0
+    ? rawModel.contextWindow
+    : undefined;
+  const maxTokens = Number.isInteger(rawModel.maxTokens) && rawModel.maxTokens > 0
+    ? rawModel.maxTokens
+    : undefined;
+  const inputModalities = Array.isArray(rawModel.input)
+    ? rawModel.input.filter((m) => m === 'text' || m === 'image')
+    : undefined;
+  return {
+    id,
+    name,
+    ...(api ? { api } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
+    ...(rawModel.reasoning === true ? { reasoning: true } : {}),
+  };
+}
+
+const PROBE_SUCCESS_CHUNK_TYPES = new Set([
+  'block-start',
+  'text-delta',
+  'reasoning-delta',
+  'tool-call-delta',
+  'block-end',
+]);
+
+/**
+ * Whether a `StreamChunk` from `PiAiAdapter.stream` proves the upstream provider
+ * accepted the probe request and started emitting response content.
+ *
+ * `toStreamChunks` emits a `usage` chunk immediately before an error `finish`
+ * chunk, so metadata chunks like `usage` must return `false`.
+ *
+ * @param {unknown} chunk
+ * @returns {boolean}
+ */
+export function isProbeSuccessChunk(chunk) {
+  return isRecord(chunk) && typeof chunk.type === 'string' && PROBE_SUCCESS_CHUNK_TYPES.has(chunk.type);
+}
+
+/**
+ * Format a provider connection-probe error safely without echoing `apiKey`.
+ *
+ * @param {unknown} error
+ * @param {string} [apiKey]
+ * @returns {{ status?: number; message: string }}
+ */
+export function formatProviderProbeError(error, apiKey) {
+  const status = isRecord(error) && typeof error.status === 'number' && Number.isInteger(error.status)
+    ? error.status
+    : undefined;
+  let message = isRecord(error) && typeof error.message === 'string' && error.message.trim().length > 0
+    ? error.message.trim()
+    : (error instanceof Error && error.message.trim().length > 0
+        ? error.message.trim()
+        : 'Connection test failed');
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (trimmedKey.length >= 6 && message.includes(trimmedKey)) {
+    message = message.split(trimmedKey).join('[redacted]');
+  }
+  return {
+    ...(status !== undefined ? { status } : {}),
+    message,
+  };
 }
 
 /**
@@ -356,7 +481,7 @@ export function lookupBuiltinCatalogModel(getBuiltinModel, providerCandidates, m
     }
     if (!isRecord(entry)) continue;
     if (entry.type !== undefined && entry.type !== 'chat') continue;
-    if (!isCatalogThinkingMapCompatible(modelApi, entry.api)) continue;
+    if (modelApi !== undefined && !isCatalogThinkingMapCompatible(modelApi, entry.api)) continue;
     return entry;
   }
   return undefined;
@@ -1591,26 +1716,38 @@ export function dispatchProviderStream({
   spec,
   protocols,
   apiImplCache,
+  catalogProvider,
   model,
   context,
   options,
   modelRuntimeMeta,
   requestContext,
 }) {
-  const rawTargetApi = typeof model?.api === 'string' && model.api.trim().length > 0
-    ? model.api.trim()
-    : spec.api;
-  const targetApi = protocols[rawTargetApi] ? rawTargetApi : normalizeProtocol(rawTargetApi);
-  let apiImpl = apiImplCache.get(targetApi);
-  if (!apiImpl) {
-    const factory = protocols[targetApi];
-    if (!factory) {
-      throw new Error(
-        `lobster-model-bridge: unsupported protocol "${targetApi}" for model "${spec.provider}/${String(model?.id ?? 'unknown')}"`,
-      );
+  /** @type {{ stream: Function; streamSimple: Function } | undefined} */
+  let apiImpl;
+  if (catalogProvider && !spec.api && typeof catalogProvider[method] === 'function') {
+    // Delegate directly to the built-in pi-ai provider so provider-owned API
+    // wrappers (e.g. OpenCode's `x-opencode-session` header) stay intact.
+    apiImpl = {
+      stream: (m, c, o) => catalogProvider.stream(m, c, o),
+      streamSimple: (m, c, o) => catalogProvider.streamSimple(m, c, o),
+    };
+  } else {
+    const rawTargetApi = typeof model?.api === 'string' && model.api.trim().length > 0
+      ? model.api.trim()
+      : spec.api;
+    const targetApi = protocols[rawTargetApi] ? rawTargetApi : normalizeProtocol(rawTargetApi);
+    apiImpl = apiImplCache.get(targetApi);
+    if (!apiImpl) {
+      const factory = protocols[targetApi];
+      if (!factory) {
+        throw new Error(
+          `lobster-model-bridge: unsupported protocol "${targetApi}" for model "${spec.provider}/${String(model?.id ?? 'unknown')}"`,
+        );
+      }
+      apiImpl = factory();
+      apiImplCache.set(targetApi, apiImpl);
     }
-    apiImpl = factory();
-    apiImplCache.set(targetApi, apiImpl);
   }
   const modelMeta = typeof model?.id === 'string' ? modelRuntimeMeta?.get(model.id) : undefined;
   return invokeModelApiStream({

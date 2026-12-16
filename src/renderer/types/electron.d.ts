@@ -244,6 +244,8 @@ import type {
 import type { PptAssetRequest, PptCatalog, PptPreparedFile } from '../../shared/pptCreation/constants';
 import type { PptCoverExportRequest,PptCoverRequest } from '../../shared/pptCreation/cover';
 import type {
+  ProviderConnectionTestRequest,
+  ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
 } from '../../shared/providers/modelDiscovery';
@@ -1072,6 +1074,7 @@ interface IElectronAPI {
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
+    testConnection: (request: ProviderConnectionTestRequest) => Promise<ProviderConnectionTestResult>;
   };
   openclaw: {
     engine: {

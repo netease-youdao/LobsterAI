@@ -128,6 +128,8 @@ export type DshMcpTransport = typeof DshMcpTransport[keyof typeof DshMcpTranspor
 export const DshOpsAction = {
   Health: 'health',
   SyncProviders: 'syncProviders',
+  ListCatalogModels: 'listCatalogModels',
+  TestProviderConnection: 'testProviderConnection',
   SyncMcpServers: 'syncMcpServers',
   SyncSkillsPolicy: 'syncSkillsPolicy',
   SyncMemoryPolicy: 'syncMemoryPolicy',

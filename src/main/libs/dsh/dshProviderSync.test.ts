@@ -14,6 +14,7 @@ import {
   OpenClawApi,
   OpenClawProviderId,
   OpenClawThinkingLevel,
+  ProviderName,
 } from '../../../shared/providers';
 import {
   buildDshMcpServerSpecs,
@@ -680,6 +681,58 @@ describe('buildDshProvidersPayload', () => {
     const anthropicModel = server.models.find((m) => m.id === 'claude-opus-4-7')!;
     expect(anthropicModel.api).toBe(OpenClawApi.AnthropicMessages);
     expect(anthropicModel.baseURL).toBe('http://127.0.0.1:45555');
+  });
+
+  test('emits catalog-routed specs for opencode/opencode-go and catalogProvider metadata for nvidia', () => {
+    const payload = buildDshProvidersPayload({
+      providers: {
+        [ProviderName.OpenCode]: {
+          enabled: true,
+          apiKey: 'oc-zen-key',
+          baseUrl: '',
+          apiFormat: 'openai',
+          models: [
+            { id: 'kimi-k3', name: 'Kimi K3' },
+            { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', supportsImage: true, supportsThinking: true },
+          ],
+        },
+        [ProviderName.OpenCodeGo]: {
+          enabled: true,
+          apiKey: 'oc-go-key',
+          models: [{ id: 'deepseek-v4-pro' }],
+        },
+        [ProviderName.Nvidia]: {
+          enabled: true,
+          apiKey: 'nvapi-key',
+          apiFormat: 'openai',
+          models: [{ id: 'nvidia/nemotron-3-ultra-550b-a55b', supportsThinking: true }],
+        },
+      },
+    });
+
+    const opencode = payload.providers.find((p) => p.id === ProviderName.OpenCode)!;
+    expect(opencode).toBeDefined();
+    expect(opencode.catalogProvider).toBe('opencode');
+    expect(opencode.api).toBeUndefined();
+    expect(opencode.baseURL).toBeUndefined();
+    expect(opencode.compat).toBeUndefined();
+    const kimi = opencode.models.find((m) => m.id === 'kimi-k3')!;
+    expect(kimi.runtimeProfile).toBeUndefined();
+    expect(kimi.input).toBeUndefined();
+    expect(kimi.reasoning).toBeUndefined();
+    const claude = opencode.models.find((m) => m.id === 'claude-sonnet-4-6')!;
+    expect(claude.input).toEqual(['text', 'image']);
+    expect(claude.reasoning).toBe(true);
+
+    const opencodeGo = payload.providers.find((p) => p.id === ProviderName.OpenCodeGo)!;
+    expect(opencodeGo.catalogProvider).toBe('opencode-go');
+    expect(opencodeGo.api).toBeUndefined();
+    expect(opencodeGo.baseURL).toBeUndefined();
+
+    const nvidia = payload.providers.find((p) => p.id === ProviderName.Nvidia)!;
+    expect(nvidia.catalogProvider).toBe('nvidia');
+    expect(nvidia.api).toBe(OpenClawApi.OpenAICompletions);
+    expect(nvidia.baseURL).toBe('https://integrate.api.nvidia.com/v1');
   });
 });
 

@@ -115,6 +115,32 @@ describe('resolveProviderDiscoveryAvailability', () => {
       defaultAuthState,
     )).toEqual({ available: false, reasonKey: 'fetchModelsRequiresBaseUrl' });
   });
+
+  test('allows keyless/URL-less discovery for catalog-routed providers while requiring an API key for nvidia', () => {
+    expect(resolveProviderDiscoveryAvailability(
+      ProviderName.OpenCode,
+      makeConfig({ baseUrl: '', apiKey: '' }),
+      defaultAuthState,
+    )).toEqual({ available: true });
+
+    expect(resolveProviderDiscoveryAvailability(
+      ProviderName.OpenCodeGo,
+      makeConfig({ baseUrl: '', apiKey: '' }),
+      defaultAuthState,
+    )).toEqual({ available: true });
+
+    expect(resolveProviderDiscoveryAvailability(
+      ProviderName.Nvidia,
+      makeConfig({ baseUrl: 'https://integrate.api.nvidia.com/v1', apiKey: '' }),
+      defaultAuthState,
+    )).toEqual({ available: false, reasonKey: 'fetchModelsRequiresApiKey' });
+
+    expect(resolveProviderDiscoveryAvailability(
+      ProviderName.Nvidia,
+      makeConfig({ baseUrl: 'https://integrate.api.nvidia.com/v1', apiKey: 'nvapi-123' }),
+      defaultAuthState,
+    )).toEqual({ available: true });
+  });
 });
 
 describe('buildProviderDiscoveryRequest', () => {
@@ -162,6 +188,20 @@ describe('buildProviderDiscoveryRequest', () => {
       authState: defaultAuthState,
     });
     expect(responses.request.apiProtocol).toBe(ProviderDiscoveryProtocol.OpenAIResponses);
+
+    const opencode = buildProviderDiscoveryRequest({
+      provider: ProviderName.OpenCode,
+      config: makeConfig({ baseUrl: '', apiKey: '' }),
+      authState: defaultAuthState,
+    });
+    expect(opencode).toEqual({
+      effectiveApiFormat: 'openai',
+      request: {
+        provider: ProviderName.OpenCode,
+        baseUrl: '',
+        apiProtocol: ProviderDiscoveryProtocol.OpenAICompletions,
+      },
+    });
   });
 
   test('attaches Copilot headers and refreshed token for GitHub Copilot', () => {
@@ -303,6 +343,29 @@ describe('mergeDiscoveredModels & adoptDiscoveredModel', () => {
       supportsThinking: true,
       contextWindow: 1_048_576,
       maxTokens: 262_144,
+    });
+
+    // Catalog-routed providers skip MoonshotKimiK3 runtime profile defaults and preserve catalog limits.
+    const opencodeKimi = adoptDiscoveredModel(
+      ProviderName.OpenCode,
+      {
+        id: 'kimi-k3',
+        name: 'Kimi K3',
+        api: 'openai-completions',
+        contextWindow: 262_144,
+        maxTokens: 32_768,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+      },
+      'openai',
+    );
+    expect(opencodeKimi).toMatchObject({
+      id: 'kimi-k3',
+      name: 'Kimi K3',
+      supportsImage: true,
+      supportsThinking: true,
+      contextWindow: 262_144,
+      maxTokens: 32_768,
     });
   });
 });
