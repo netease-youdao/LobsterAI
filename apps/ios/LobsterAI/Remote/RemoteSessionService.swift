@@ -191,6 +191,8 @@ final class RemoteSessionService {
     }
     #endif
 
+    var sessionReadsEnabled = false
+
     func configureProjection(_ version: RemoteProjectionVersion) {
         if projectionVersion != version { readViewUnavailable = false }
         projectionVersion = version
@@ -285,6 +287,7 @@ final class RemoteSessionService {
             catalogIdentity = identity
         }
         var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100)))), RemoteHistoryQuery.coverage]
+        if sessionReadsEnabled { query.append(.init(name: "readState", value: "1")) }
         if let deviceId = deviceId, !deviceId.isEmpty { query.append(.init(name: "deviceId", value: deviceId)) }
         if let agentId = agentId, deviceId != nil, !agentId.isEmpty {
             query.append(.init(name: "agentId", value: agentId))
@@ -297,6 +300,58 @@ final class RemoteSessionService {
             self?.get(path: "/api/remote/v1/sessions", query: query, user: user,
                       localDevice: localDevice, completion: reply)
         }, completion: completion)
+    }
+
+    private struct ReadResult: Decodable {
+        let accepted: Bool
+        let retryable: Bool?
+    }
+
+    private struct ReadQuery: Encodable {
+        let deviceId: String
+        let sessionIds: [String]
+    }
+
+    private struct ReadPage: Decodable {
+        struct Item: Decodable {
+            let sessionId: String
+            let runId: String
+        }
+        let items: [Item]
+    }
+
+    func queryReads(deviceId: String, sessionIds: [String], user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                    completion: @escaping ([RemoteReadReceipt]?) -> Void) {
+        post(path: "/api/remote/v1/session-reads/query", body: ReadQuery(deviceId: deviceId, sessionIds: sessionIds),
+             user: user, localDevice: localDevice) { (result: Result<ReadPage, Error>) in
+            switch result {
+            case .success(let page):
+                completion(page.items.filter { sessionIds.contains($0.sessionId) }.map {
+                    RemoteReadReceipt(deviceId: deviceId, sessionId: $0.sessionId, runId: $0.runId)
+                })
+            case .failure(let error):
+                if case let RemoteAPIError.server(status, code, _, _) = error,
+                   status == 403 || status == 410 || code == 47002 {
+                    completion([])
+                } else { completion(nil) }
+            }
+        }
+    }
+
+    func markRead(_ receipt: RemoteReadReceipt, user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                  completion: @escaping (Bool) -> Void) {
+        guard let id = encoded(receipt.sessionId) else { completion(false); return }
+        post(path: "/api/remote/v1/sessions/\(id)/read", body: ["runId": receipt.runId],
+             user: user, localDevice: localDevice) { (result: Result<ReadResult, Error>) in
+            // A stale run is a terminal no-op. The phone can only display a server-confirmed completion.
+            switch result {
+            case .success(let value): completion(value.accepted || value.retryable == false)
+            case .failure(let error):
+                if case let RemoteAPIError.server(status, code, _, _) = error {
+                    completion(status == 403 || status == 410 || code == 47002)
+                } else { completion(false) }
+            }
+        }
     }
 
     func requestSessionDeletion(

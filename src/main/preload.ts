@@ -228,7 +228,7 @@ import {
 } from '../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
-import { type RemoteConfigureRequest, RemoteIpc, type RemoteSettingsState } from '../shared/remote/constants';
+import { type RemoteConfigureRequest, RemoteIpc, type RemoteReadEvent, type RemoteReadRequest, type RemoteSettingsState } from '../shared/remote/constants';
 import { RemoteTelemetryIpc } from '../shared/remote/telemetry';
 import type { RemoteTelemetryUiInput } from '../shared/remote/telemetryUi';
 import {
@@ -378,6 +378,12 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   remote: {
+    readRequest: (request: RemoteReadRequest) => ipcRenderer.send(RemoteIpc.ReadRequest, request),
+    onReadEvent: (listener: (event: RemoteReadEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: RemoteReadEvent) => listener(value);
+      ipcRenderer.on(RemoteIpc.Reads, handler);
+      return () => ipcRenderer.removeListener(RemoteIpc.Reads, handler);
+    },
     telemetry: (input: RemoteTelemetryUiInput) => ipcRenderer.send(RemoteTelemetryIpc.Ui, input),
     state: (details?: boolean) => ipcRenderer.invoke(RemoteIpc.State, details),
     queryConnections: (input: RemoteConnectionsRequest) => ipcRenderer.invoke(RemoteIpc.Connections, input),
@@ -1300,12 +1306,12 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPermissionDismiss, handler);
     },
     onStreamComplete: (
-      callback: (data: { sessionId: string; claudeSessionId: string | null }) => void,
+      callback: (data: { sessionId: string; claudeSessionId: string | null; remoteRunId?: string }) => void,
     ) => {
-      const handler = (_event: any, data: { sessionId: string; claudeSessionId: string | null }) =>
+      const handler = (_event: any, data: { sessionId: string; claudeSessionId: string | null; remoteRunId?: string }) =>
         callback(data);
-      ipcRenderer.on('cowork:stream:complete', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:complete', handler);
+      ipcRenderer.on(CoworkIpcChannel.StreamComplete, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamComplete, handler);
     },
     onStreamError: (callback: (data: { sessionId: string; error: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; error: string }) => callback(data);

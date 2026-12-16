@@ -682,6 +682,19 @@ final class RemoteSessionsViewModel: ObservableObject {
         self.devicePreferences = devicePreferences
         self.credentials = credentials
         self.activityTiming = activityTiming
+        readTracker.canSync = { [weak self] scope in
+            guard let self else { return false }
+            return self.isActive && self.context?.scope == scope && self.service.sessionReadsEnabled && self.isNetworkAvailable
+        }
+        readTracker.queryReads = { [weak self] scope, deviceId, sessionIds, completion in
+            guard let self, let context = self.context, context.scope == scope else { completion(nil); return }
+            self.service.queryReads(deviceId: deviceId, sessionIds: sessionIds, user: context.user,
+                                    localDevice: context.localDevice, completion: completion)
+        }
+        readTracker.sendRead = { [weak self] scope, receipt, completion in
+            guard let self, let context = self.context, context.scope == scope else { completion(false); return }
+            self.service.markRead(receipt, user: context.user, localDevice: context.localDevice, completion: completion)
+        }
         readTracker.onChange = { [weak self] ids in
             guard let self else { return }
             self.unreadBadge.update(count: ids.count)
@@ -701,6 +714,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self?.backgroundSync.enterForeground()
                 self?.isReadForeground = true
                 self?.readTracker.retryPersistence()
+                self?.readTracker.flushReads()
                 self?.markDisplayedDetailRead()
                 if let self { self.unreadBadge.update(count: self.completedUnreadSessionIDs.count) }
                 if let self { self.unreadBadge.prepareForTaskCompletion(hasWork: self.hasBackgroundWork) }
@@ -759,6 +773,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                        log: AppLog.renderer, type: .info, available ? "true" : "false",
                        self.isActive ? "true" : "false", self.sessions.count, self.detail?.messages.count ?? 0)
                 if recovered && self.isActive {
+                    self.readTracker.flushReads()
                     if self.context != nil {
                         os_log("Remote connectivity recovery scheduled; catalog=true detail=%{public}@",
                                log: AppLog.remote, type: .info, self.activeSessionId == nil ? "false" : "true")
@@ -835,7 +850,18 @@ final class RemoteSessionsViewModel: ObservableObject {
             .sink { [weak self] notification in self?.receiveResync(notification.object as? RemoteSocketResyncRequired) }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: .remoteRealtimeConnected)
-            .sink { [weak self] _ in self?.restoreActiveSubscription() }
+            .sink { [weak self] _ in
+                self?.restoreActiveSubscription()
+                self?.readTracker.flushReads()
+                self?.readTracker.reconcileReads()
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .remoteSessionRead)
+            .sink { [weak self] notification in
+                guard let self, let (scope, receipt) = notification.object as? (RemoteOwnerScope, RemoteReadReceipt),
+                      self.context?.scope == scope, self.service.sessionReadsEnabled else { return }
+                self.readTracker.receive(receipt, scope: scope)
+            }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: .remoteCommandChanged)
             .sink { [weak self] _ in self?.reconcilePendingCommands(resetBackoff: true) }
@@ -1165,6 +1191,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         snapshotInFlight = false
         gapInFlight = false
         clearEventBuffer()
+        readTracker.cancelReadUpload()
+        service.sessionReadsEnabled = false
         service.invalidate()
         metadataRequestEpoch &+= 1
         inFlightInputCapabilitiesDeviceIds = []
@@ -1230,6 +1258,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         snapshotInFlight = false
         gapInFlight = false
         clearEventBuffer()
+        readTracker.cancelReadUpload()
+        service.sessionReadsEnabled = false
         service.invalidate()
         metadataRequestEpoch &+= 1
         inFlightInputCapabilitiesDeviceIds = []
@@ -6608,6 +6638,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 capabilities.capabilities.contains("live_projections_v3") ? "true" : "false"
             )
             self.capabilities = capabilities
+            self.service.sessionReadsEnabled = capabilities.capabilities.contains(RemoteReadReceipt.capability)
             RemoteSyncDiagnostics.record("credits_bootstrap environment=\(AppConfiguration.environment.rawValue) supported=\(capabilities.capabilities.contains("task_credits_v1")) reader6=\(capabilities.projectionVersions?.contains(6) == true)")
             RemoteSyncDiagnostics.record("settings_bootstrap environment=\(AppConfiguration.environment.rawValue) server_supported=\(capabilities.capabilities.contains("agent_settings_v1"))")
             if let projection = capabilities.negotiatedProjectionVersion {
@@ -6631,6 +6662,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             context = newContext
             persistedSearchScope = newContext.scope
             readTracker.configure(scope: newContext.scope)
+            readTracker.flushReads()
             restoreInputRecoveries(context: newContext)
             if scopeChanged {
                 if !matchesPersistedScope { deviceListState = .pending }
@@ -6687,6 +6719,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                 }
             }
         case .protocolBlocked:
+            service.sessionReadsEnabled = false
+            readTracker.cancelReadUpload()
             initialDeviceListFailed()
             capabilities = nil
             listRequestInFlight = false
@@ -6694,6 +6728,8 @@ final class RemoteSessionsViewModel: ObservableObject {
             errorMessage = RemoteProtocolEnvironment.message
             catalogErrorMessage = RemoteProtocolEnvironment.message
         case .failed(let message), .unavailable(let message):
+            service.sessionReadsEnabled = false
+            readTracker.cancelReadUpload()
             initialDeviceListFailed()
             listRequestInFlight = false
             isLoadingList = false
@@ -8548,6 +8584,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         backgroundSync.cancel()
         backgroundActivity = RemoteBackgroundSessionActivity()
         unreadBadge.prepareForTaskCompletion(hasWork: false)
+        service.sessionReadsEnabled = false
         readTracker.reset()
         displayedReadSessionID = nil
         catalogRefreshCoalescer.cancel()

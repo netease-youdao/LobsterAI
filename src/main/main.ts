@@ -402,6 +402,7 @@ import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handler
 import { registerPptCreationHandlers } from './ipcHandlers/pptCreation';
 import { registerProviderModelDiscoveryHandlers } from './ipcHandlers/providerModelDiscovery';
 import { registerRemoteHandlers } from './ipcHandlers/remote/handlers';
+import { registerRemoteReadHandlers, sendRemoteReadEvent } from './ipcHandlers/remoteReads/handlers';
 import {
   getCronJobService,
   initCronJobServiceManager,
@@ -3876,10 +3877,11 @@ const bindCoworkRuntimeForwarder = (): void => {
     if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleComplete(sessionId);
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    const remoteRunId = remoteBridge?.sessionReads.completionRun(sessionId);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
-      win.webContents.send(CoworkIpcChannel.StreamComplete, { sessionId, claudeSessionId });
+      win.webContents.send(CoworkIpcChannel.StreamComplete, { sessionId, claudeSessionId, remoteRunId });
     });
     // If this session used a server model, notify renderer to refresh quota.
     try {
@@ -6405,6 +6407,7 @@ if (!gotTheLock) {
     refreshRemoteIntent();
     if (!accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
     return remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => remoteBridge = buildMobileRemoteBridge({
+      onReadEvent: event => sendRemoteReadEvent(mainWindow, event),
       store: getCoworkStore, commands: () => remoteSessionCommands!, runtime: getCoworkEngineRouter, deletion: getSessionDeletionService,
       owner: () => accountRuntimeReady ? getCurrentRemoteOwner() : null, displayOwner: () => remoteDisplayOwner, endpoint: getServerApiBaseUrl, token: () => getAuthTokens()?.accessToken ?? null,
       routeEpoch: getRemoteRouteEpoch, headers: getEnterpriseAccountHeaders, fetchWithAuth, defaultModel: resolveDefaultAgentModelRef,
@@ -13121,6 +13124,7 @@ if (!gotTheLock) {
     directory: path.join(app.getPath('userData'), 'ppt-templates'), teamRoot: process.env.LOBSTERAI_PPT_TEAM_ROOT,
     account: getCurrentMediaAccountScope, enterprise: () => getPersistedEnterpriseAccountContext(getStore()), realm: getServerApiBaseUrl,
   });
+  registerRemoteReadHandlers(() => mainWindow, () => remoteBridge);
   registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
     clearLegacyModelPreference: modelPresetSelection.clearLegacyPreference,

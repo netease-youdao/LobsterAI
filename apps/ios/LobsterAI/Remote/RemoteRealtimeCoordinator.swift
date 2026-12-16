@@ -639,7 +639,9 @@ private extension RemoteRealtimeCoordinator {
             accessToken: token,
             deviceCredential: credential,
             projectionVersion: context.projectionVersion == .v1 ? nil : context.projectionVersion,
-            syncTarget: context.localDevice.registration?.syncTarget
+            syncTarget: context.localDevice.registration?.syncTarget,
+            additionalHeaders: context.capabilities.capabilities.contains(RemoteReadReceipt.capability)
+                ? RemoteReadReceipt.headers : [:]
         ) { [weak self] (result: Result<RemoteConnectionTicket, RemoteAPIError>) in
             self?.queue.async {
                 guard let self = self, self.generation == generation, self.isActive else { return }
@@ -893,6 +895,9 @@ private extension RemoteRealtimeCoordinator {
         case .inputPreparationUpdated(let update):
             guard phase == .connected else { return }
             post(.remoteInputPreparationUpdated, object: update)
+        case .sessionRead(let receipt):
+            guard phase == .connected, let scope = context?.scope else { return }
+            post(.remoteSessionRead, object: (scope, receipt))
         case .sessionDeletionUpdated(let update):
             guard phase == .connected else { return }
             os_log(

@@ -597,6 +597,11 @@ const coworkSlice = createSlice({
       state.hasMoreSessions = hasMore;
     },
 
+    applyRemoteCompletionRead(state, action: PayloadAction<string>) {
+      // Preserve unrelated background activity if the session has already started another turn.
+      if (state.completedUnreadSessionIds.includes(action.payload)) markSessionRead(state, action.payload);
+    },
+
     setCurrentSessionId(state, action: PayloadAction<string | null>) {
       state.currentSessionId = action.payload;
       markSessionRead(state, action.payload);
@@ -1775,6 +1780,7 @@ export const {
   removeDraftBrowserAnnotationBatch,
   clearDraftBrowserAnnotationBatches,
   addSession,
+  applyRemoteCompletionRead,
   updateSessionStatus,
   setMessageTurnUsage,
   updateSessionGoal,
