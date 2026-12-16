@@ -32,6 +32,8 @@ const early = new Set<string>();
 const receiptKey = (id: string, runId: string) => JSON.stringify([id, runId]);
 
 function setToken(value: string | null): void {
+  // A catch-up request on the same connection must preserve receipts that beat the completion IPC.
+  if (value === token) return;
   token = value;
   lastDisplayed = undefined;
   early.clear();

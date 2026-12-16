@@ -39,6 +39,7 @@ describe('remote completion indicators', () => {
     expect(clear).toHaveBeenCalledTimes(1);
     emit({ kind: RemoteRead.Applied, sessionId: 'early', runId: 'early-run', token: 'now' });
     emit({ kind: RemoteRead.Applied, sessionId: 'early', runId: 'prior-run', token: 'now' });
+    emit({ kind: RemoteRead.Ready, token: 'now' });
     expect(recordSessionCompletion('early', 'early-run')).toBe(true);
     expect(recordSessionCompletion('early', 'other-run')).toBe(false);
     stop();

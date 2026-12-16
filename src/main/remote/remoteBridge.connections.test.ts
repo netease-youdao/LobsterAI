@@ -130,6 +130,52 @@ describe('read notifications on the desktop transport', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it('renegotiates the socket ticket when read support changes without a projection change', async () => {
+    const { bridge, socket, request, deps } = await onlineFixture();
+    const legacy = socket();
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    const support = bridge.capabilitySnapshot;
+    await bridge.refreshCapabilities({ ...support, capabilities: [...support.capabilities, RemoteRead.Capability] });
+    expect(legacy.close).toHaveBeenCalledOnce();
+    await bridge.connect();
+    expect(request).toHaveBeenCalledWith(owner, ticketPath, expect.objectContaining({
+      headers: expect.objectContaining({ [RemoteRead.Header]: '1' }),
+    }));
+    const upgraded = socket();
+    upgraded.hello(2, { hasAuthorizedMobile: true });
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    await bridge.refreshCapabilities(bridge.capabilitySnapshot);
+    expect(upgraded.close).not.toHaveBeenCalled();
+    await bridge.refreshCapabilities(support);
+    expect(upgraded.close).toHaveBeenCalledOnce();
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Ready, token: null });
+  });
+
+  it('can reconcile by HTTP during a prolonged socket outage only with a prior mobile grant', async () => {
+    const { bridge, deps, store, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: true }, true);
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?)').run('local', 'test', 1, 2, 'completed');
+      store.assignNew('local', owner, 'local_create');
+      store.bindRemote('local', 'remote', 'desktop', bridge.targetId);
+      store.beginRun('local', 'latest');
+      store.updateRun('local', RemoteRunStatus.Succeeded);
+    });
+    socket().drop(1001);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    const token = onReadEvent.mock.calls[0][0].token;
+    request.mockResolvedValueOnce(reply({ items: [{ sessionId: 'remote', runId: 'latest' }] }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Query, token, sessionIds: ['local'] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Applied, token, sessionId: 'local', runId: 'latest' });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('enables after a new grant and maps only the current remote completion through SQLite', async () => {
     const { bridge, deps, store, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: false }, true);
     const onReadEvent = vi.fn();

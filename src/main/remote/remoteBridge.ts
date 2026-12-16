@@ -491,7 +491,8 @@ export class RemoteBridge {
       store: deps.store,
       send: event => deps.onReadEvent?.(event),
       post: (path, body) => this.api(path, 'POST', body),
-      online: () => !!this.generation && !this.stopped && !this.syncPaused() && this.isCloudSyncEnabled()
+      online: (deviceId, recovering) => (!!this.generation || recovering) && deviceId === this.registration?.deviceId
+        && !!this.targetId && !this.stopped && !this.shuttingDown && !this.syncPaused() && this.isCloudSyncEnabled()
         && sameOwner(this.owner, deps.getOwner()) && this.accountRoute === deps.getApiBaseUrl()
         && this.accountRouteEpoch === (deps.getRouteEpoch?.() ?? 0),
       allowed: id => {
@@ -630,6 +631,7 @@ export class RemoteBridge {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.sessionReads.reset();
     this.supervisor.stop();
     this.lifecycle.abort();
     this.accountGeneration++;
@@ -1951,8 +1953,10 @@ export class RemoteBridge {
       throw new RemoteSyncStateError('Remote data identity changed');
     }
     this.discoveredTarget = target;
+    const readSupportChanged = supported.includes(RemoteRead.Capability)
+      !== (this.capabilitySnapshot?.capabilities?.includes(RemoteRead.Capability) === true);
     this.capabilitySnapshot = support;
-    if (!support.capabilities?.includes(RemoteRead.Capability)) this.sessionReads.reset();
+    if (!supported.includes(RemoteRead.Capability)) this.sessionReads.reset();
     this.agentSettings?.configure(this.isRemoteControlActive() && supported.includes(RemoteAgentSettings.Capability));
     this.syncAgentSettingsCapability();
     this.deletionSupported = !!this.deletions && supported.includes(RemoteDeletion.Capability);
@@ -1984,7 +1988,8 @@ export class RemoteBridge {
     this.capabilitiesKnown = true;
     this.projectionVersion = this.taskCreditsSupported ? RemoteTaskCredits.ReaderProjectionVersion : this.questionProjectionSupported ? RemoteQuestion.ProjectionVersion : this.replySupported ? REMOTE_REPLY_PROJECTION_VERSION : fileSupported ? 3 : this.inputCapabilities.includes(RemoteInputCapability.Schema) ? 2 : 1;
     this.files?.configure(fileSupported);
-    if (this.socket && previousProjectionVersion !== this.projectionVersion) this.disconnect();
+    // Read notifications are negotiated on the ticket, not on the live connection.
+    if (this.socket && (previousProjectionVersion !== this.projectionVersion || readSupportChanged)) this.disconnect();
 
     this.agentCapabilities = this.agentCatalog && supported.includes(RemoteCapability.SessionAgent) ? [RemoteCapability.SessionAgent] : [];
     this.ownershipClaimCapability = { environment, owner: { ...this.owner! },
@@ -2323,6 +2328,7 @@ export class RemoteBridge {
   private async connect(check: RemoteDeviceCheck | null = null): Promise<void> {
     if (this.suspended || this.connectionRemoved || check !== this.deviceCheck) return;
     const attempt = ++this.connectionAttempt;
+    const sessionReads = this.capabilitySnapshot?.capabilities?.includes(RemoteRead.Capability);
     this.telemetryConnectionAttemptId = randomUUID();
     const owner = this.owner;
     let ticket: any;
@@ -2330,6 +2336,7 @@ export class RemoteBridge {
       ...(this.projectionVersion > 1 ? { projectionVersion: this.projectionVersion } : {}) }); }
     catch (error) { if (attempt !== this.connectionAttempt) return; throw error; }
     if (attempt !== this.connectionAttempt || this.suspended || check !== this.deviceCheck || this.connectionRemoved || this.stopped || !sameOwner(owner, this.owner) || !sameOwner(owner, this.deps.getOwner()) || !this.settings().enabled) return;
+    if (sessionReads !== this.capabilitySnapshot?.capabilities?.includes(RemoteRead.Capability)) return;
     const url = new URL(ticket.wsUrl);
     const apiBase = new URL(this.deps.getApiBaseUrl());
     if (url.protocol !== 'wss:' || url.host !== apiBase.host || !url.pathname.startsWith('/api/remote/v1/')) throw new Error('Remote ticket URL origin is not trusted');
@@ -2440,6 +2447,7 @@ export class RemoteBridge {
             elapsedMs: performance.now() - (connectedAt ?? connectStartedAt),
             connectionReason: this.connectionReason,
           });
+          if (frame.type === 'access.changed') this.sessionReads.reset();
           this.disconnect(); this.schedule(0);
         }
         else if (frame.type === RemoteRead.Access && this.generation) this.configureSessionReads(frame.hasAuthorizedMobile);
@@ -2540,6 +2548,7 @@ export class RemoteBridge {
     this.commandPollAt = 0; this.commandRetryAt = 0; this.inputPollAt = 0; this.inputRetryAt = 0;
     this.agentCatalogRetryAt = 0; this.lastInputPublish = 0;
     this.deps.input?.models.resetPublication?.();
+    if (this.generation && !this.stopped && !this.shuttingDown && !this.syncPaused()) this.sessionReads.disconnected();
     const socket = this.socket; this.socket = null; this.generation = null; this.lastPong = 0;
     if (this.handshake) clearTimeout(this.handshake); this.handshake = null;
     this.supervisor.disconnect();
@@ -2882,6 +2891,7 @@ export class RemoteBridge {
       throw error;
     }
     this.recordSuccessfulSync();
+    this.sessionReads.published(id);
     this.syncSkipReasons.delete(id);
     if (this.files?.hasPendingForSession(id)) this.files.wake();
     this.deps.store.afterCommit(() => telemetry.emit(RemoteTelemetryEvent.Acknowledged, { operationId: batchId, phase: 'acknowledged', businessStatus: 'committed',
@@ -3242,6 +3252,7 @@ export class RemoteBridge {
     }
     this.deps.store.afterCommit(() => telemetry.emit(RemoteTelemetryEvent.Acknowledged, { operationId: saved.importId, publicationKind: 'legacy_import',
       lane: 'history', phase: 'acknowledged', businessStatus: 'committed', ackSourceSeq: result.committedSourceSeq, syncProtocolVersion: saved.syncProtocolVersion ?? 1 }));
+    this.sessionReads.published(row.local_id);
     this.verifiedImports.delete(saved.importId);
     if (saved.fileSet) void this.importSnapshots.release(saved.fileSet).catch((): void => undefined);
   }

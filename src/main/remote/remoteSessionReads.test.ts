@@ -17,7 +17,7 @@ function setup() {
       put: (key: string, value: unknown) => { values.set(key, value); },
       get: <T>(key: string) => (values.get(key) ?? null) as T | null,
     },
-    allowed: () => true, online: () => true,
+    allowed: () => true, online: (_deviceId: string, _recovering: boolean) => true,
     send: (event: RemoteReadEvent) => { events.push(event); }, post,
   };
   const reads = new RemoteSessionReads(deps);
@@ -142,6 +142,120 @@ describe('remote completed session receipts', () => {
       connect(false);
       await vi.advanceTimersByTimeAsync(2000);
       expect(post).toHaveBeenCalledTimes(3);
+    } finally { reads.reset(); vi.useRealTimers(); }
+  });
+
+  test('a matching socket receipt settles a lost upload without retrying it after reconnect', async () => {
+    const { reads, display, connect, post } = setup();
+    let fail!: (error: unknown) => void;
+    post.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    display(connect());
+    reads.receive('desktop', 'remote', 'one');
+    fail(new Error('response lost'));
+    await Promise.resolve();
+    reads.reset();
+    connect();
+    expect(post).toHaveBeenCalledTimes(1);
+    reads.reset();
+  });
+
+  test('a failure checking the local connection has a bounded retry budget', async () => {
+    vi.useFakeTimers();
+    const { reads, deps, connect, post } = setup();
+    try {
+      const token = connect();
+      deps.online = () => { throw new Error('store unavailable'); };
+      reads.handle({ kind: RemoteRead.Query, token, sessionIds: ['local'] });
+      await vi.advanceTimersByTimeAsync(90000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(post).not.toHaveBeenCalled();
+    } finally { reads.reset(); vi.useRealTimers(); }
+  });
+
+  test('a second query during a request is not lost and the first cannot acknowledge a different turn', async () => {
+    const { reads, run, post, events, connect } = setup();
+    const token = connect();
+    const query = () => reads.handle({ kind: RemoteRead.Query, token, sessionIds: ['local'] });
+    let resolve!: (result: unknown) => void;
+    post.mockImplementationOnce(() => new Promise(done => { resolve = done; }))
+      .mockResolvedValueOnce({ items: [{ deviceId: 'other', sessionId: 'remote', runId: 'two' }, null] });
+    query();
+    run.runId = 'two';
+    query();
+    resolve({ items: [{ sessionId: 'remote', runId: 'two' }] });
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect(events).toHaveLength(1);
+    post.mockResolvedValueOnce({ items: [{ sessionId: 'remote', runId: 'two' }] });
+    query();
+    await vi.waitFor(() => expect(events.at(-1)?.kind).toBe(RemoteRead.Applied));
+    reads.reset();
+  });
+
+  test('HTTP recovery runs once on a stalled socket and is cancelled by revocation', async () => {
+    vi.useFakeTimers();
+    const { reads, display, connect, deps, events, post } = setup();
+    try {
+      deps.online = (device, recovering) => device === 'desktop' && recovering;
+      reads.disconnected();
+      connect(false);
+      reads.disconnected();
+      expect(vi.getTimerCount()).toBe(0);
+      const token = connect();
+      reads.disconnected();
+      display(token);
+      await vi.advanceTimersByTimeAsync(4000);
+      reads.disconnected();
+      expect(post).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(events.at(-1)).toEqual({ kind: RemoteRead.Ready, token });
+      expect(events).toHaveLength(2);
+      reads.disconnected();
+      expect(vi.getTimerCount()).toBe(0);
+      connect();
+      reads.disconnected();
+      connect(false);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(events.at(-1)?.token).toBeNull();
+      expect(post).toHaveBeenCalledTimes(1);
+    } finally { reads.reset(); vi.useRealTimers(); }
+  });
+
+  test('a transient queue load failure cannot erase other offline reads', async () => {
+    const { reads, display, connect, deps, post } = setup();
+    deps.online = () => false;
+    display(connect());
+    reads.reset();
+    const sync = deps.store.sync;
+    deps.store.sync = id => id === 'another' ? { ...sync('local')!, session_id: 'second' } : sync(id);
+    vi.spyOn(deps.store, 'get').mockImplementationOnce(() => { throw new Error('database busy'); });
+    reads.handle({ kind: RemoteRead.Displayed, token: connect(), sessionId: 'another', runId: 'one' });
+    reads.reset();
+    deps.online = () => true;
+    connect();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect(post).toHaveBeenCalledWith('/sessions/remote/read', { runId: 'one' });
+    reads.reset();
+  });
+
+  test('a delayed publication resumes an exhausted receipt but never acknowledges a newer run', async () => {
+    vi.useFakeTimers();
+    const { reads, display, connect, post, run } = setup();
+    try {
+      post.mockResolvedValue({ accepted: false, retryable: true });
+      display(connect());
+      await vi.advanceTimersByTimeAsync(100000);
+      expect(vi.getTimerCount()).toBe(0);
+      post.mockClear();
+      reads.published('other');
+      expect(post).not.toHaveBeenCalled();
+      post.mockResolvedValue({ accepted: true });
+      reads.published('local');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(post).toHaveBeenCalledTimes(1);
+      run.runId = 'two';
+      reads.published('local');
+      expect(post).toHaveBeenCalledTimes(1);
     } finally { reads.reset(); vi.useRealTimers(); }
   });
 
