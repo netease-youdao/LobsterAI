@@ -1176,7 +1176,7 @@
 "devices.sync.stale.summary" = "可正常发任务，最新记录可能稍后同步";
 "devices.sync.stale.syncOnlySummary" = "电脑端最新记录可能稍后同步";
 "devices.sync.refreshAction" = "刷新";
-"devices.sync.error.summary" = "仍可发任务，但电脑端最近记录未更新";
+"devices.sync.error.summary" = "仍可发任务，记录暂未更新";
 "devices.sync.error.syncOnlySummary" = "电脑端最近记录暂未更新";
 "devices.sync.error.action" = "查看原因";
 "devices.sync.error.helpTitle" = "记录同步异常";

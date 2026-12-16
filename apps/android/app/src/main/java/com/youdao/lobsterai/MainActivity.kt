@@ -6496,7 +6496,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     RemoteDeviceNotice(t(when {
                                                         stale && canSend -> "可正常发任务，最新记录可能稍后同步"
                                                         stale -> "电脑端最新记录可能稍后同步"
-                                                        canSend -> "仍可发任务，但电脑端最近记录未更新"
+                                                        canSend -> "仍可发任务，记录暂未更新"
                                                         else -> "电脑端最近记录暂未更新"
                                                     }), t(if (stale) "刷新" else "查看原因"), refresh = stale,
                                                         enabled = !stale || canRefresh) {

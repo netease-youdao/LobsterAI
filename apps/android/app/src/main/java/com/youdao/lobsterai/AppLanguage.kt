@@ -231,7 +231,7 @@ internal object L10n {
         "可正常发任务，最新记录可能稍后同步" to "Ready for new tasks; recent history may take a moment to sync.",
         "电脑端最新记录可能稍后同步" to "Recent desktop history may take a moment to sync.",
         "刷新" to "Refresh",
-        "仍可发任务，但电脑端最近记录未更新" to "You can still send tasks, but recent desktop history hasn’t updated.",
+        "仍可发任务，记录暂未更新" to "You can still send tasks, but recent desktop history hasn’t updated.",
         "电脑端最近记录暂未更新" to "Recent desktop history hasn’t updated yet.",
         "查看原因" to "Details",
         "电脑当前在线，仍可正常发送新任务，但历史记录同步暂时失败。请检查电脑网络是否稳定、确认桌面版 LobsterAI 正在运行，然后回到 App 点击刷新重试。" to "Your computer is online and you can still send new tasks, but syncing conversation history failed. Check your computer’s network connection, make sure LobsterAI is running on the desktop, then return here and tap Refresh.",
