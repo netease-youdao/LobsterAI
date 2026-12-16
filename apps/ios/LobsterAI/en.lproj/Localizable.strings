@@ -68,7 +68,7 @@
 "app.protocol_block.title" = "Remote Control Unavailable";
 "app.protocol_block.later" = "Later";
 "app.update.title" = "Update Available";
-"app.update.message" = "LobsterAI %@ is now available on the App Store.";
+"app.update.message" = "LobsterAI %@ is now available.";
 "app.update.later" = "Not Now";
 "app.update.now" = "Update Now";
 "app.launch.headline" = "I'm LobsterAI";
