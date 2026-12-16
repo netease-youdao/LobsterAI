@@ -7,10 +7,15 @@ final class ScheduleUITests: XCTestCase {
     private var detailCopy: XCUIElement { app.buttons["schedule.detail.copy"] }
     private let dispatchHint = "到点后云端会安排执行，繁忙时可能排队。"
 
-    override func record(_ issue: XCTIssue) {
+    private func capture(_ name: String) {
         let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = name
         screenshot.lifetime = .keepAlways
         self.add(screenshot)
+    }
+
+    override func record(_ issue: XCTIssue) {
+        capture("Failure")
         print(app.debugDescription)
         super.record(issue)
     }
@@ -37,6 +42,117 @@ final class ScheduleUITests: XCTestCase {
 
     private func text(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(app.staticTexts[label].firstMatch.waitForExistence(timeout: 10), label, file: file, line: line)
+    }
+
+    func testBottomSheetCreationAndRepeat() {
+        app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
+        launch("weekly-preview", chinese: true)
+        tap(add)
+        let manual = app.buttons["自定义创建"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(manual.frame.midY, app.frame.midY)
+        XCTAssertTrue(app.buttons["对话创建"].exists)
+        capture("Creation menu")
+        button("schedule.creation.cancel")
+        text("让云端按时帮你做事")
+        XCTAssertFalse(submit.exists)
+
+        tap(add)
+        tap(manual)
+        XCTAssertTrue(app.buttons["schedule.nextTime"].waitForExistence(timeout: 8))
+        capture("Schedule editor")
+        let upcoming = app.buttons["schedule.upcoming"]
+        XCTAssertTrue(upcoming.waitForExistence(timeout: 8))
+        if !upcoming.isHittable { app.swipeUp() }
+        tap(upcoming)
+        tap(upcoming)
+        button("schedule.model")
+        text("选择模型")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+        button("schedule.repeat")
+        button("schedule.frequency.weekly")
+        let weekdays = app.buttons["schedule.weekdays"]
+        XCTAssertTrue(weekdays.waitForExistence(timeout: 8))
+        XCTAssertTrue(weekdays.isSelected)
+        button("schedule.weekend")
+        XCTAssertFalse(app.buttons["schedule.weekday.1"].isSelected)
+        XCTAssertTrue(app.buttons["schedule.weekday.6"].isSelected)
+        XCTAssertTrue(app.buttons["schedule.weekday.7"].isSelected)
+        XCTAssertTrue(app.buttons["schedule.nextTime"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["schedule.nextTime"].label.contains("周六"))
+        capture("Weekend preset")
+        button("schedule.weekday.5")
+        XCTAssertFalse(app.buttons["schedule.weekend"].isSelected)
+        XCTAssertTrue(app.buttons["schedule.weekday.5"].isSelected)
+        tap(weekdays)
+        XCTAssertFalse(app.buttons["schedule.weekday.7"].isSelected)
+        button("schedule.repeat")
+        text("选择重复周期")
+        capture("Repeat options")
+        button("schedule.frequency.monthly")
+        button("schedule.monthDay")
+        button("schedule.day.31")
+        let day = app.buttons["schedule.monthDay"]
+        XCTAssertTrue(day.waitForExistence(timeout: 8))
+        XCTAssertTrue(day.label.contains("31"))
+    }
+
+    func testBottomSheetTimeCancelAndConfirm() {
+        app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
+        launch(chinese: true, seed: "每天八点三十分整理新闻")
+        button("生成草稿")
+        let time = app.buttons["schedule.time"]
+        let confirm = app.buttons["schedule.picker.confirm"]
+        for commit in [false, true] {
+            XCTAssertTrue(time.waitForExistence(timeout: 8))
+            XCTAssertTrue(time.label.contains("08:30"))
+            tap(commit ? app.buttons["schedule.nextTime"] : time)
+            let minutes = app.pickerWheels.element(boundBy: 1)
+            XCTAssertTrue(minutes.waitForExistence(timeout: 8))
+            XCTAssertEqual(app.pickerWheels.count, 2)
+            if !commit { capture("Time picker") }
+            minutes.adjust(toPickerWheelValue: "31")
+            XCTAssertGreaterThan(confirm.frame.midY, app.frame.midY)
+            tap(commit ? confirm : app.buttons["schedule.picker.close"])
+        }
+        XCTAssertTrue(time.waitForExistence(timeout: 8))
+        XCTAssertTrue(time.label.contains("08:31"))
+    }
+
+    func testBottomSheetValidityAndOneTimeDate() {
+        launch()
+        tap(add)
+        button("Create manually")
+        let validity = app.buttons["schedule.validity"]
+        XCTAssertTrue(validity.waitForExistence(timeout: 8))
+        if !validity.isHittable { app.swipeUp() }
+        tap(validity)
+        button("schedule.validity.custom")
+        button("schedule.validity.start")
+        // With en_US the day of the month is the middle wheel.
+        let day = app.pickerWheels.element(boundBy: 1)
+        XCTAssertTrue(day.waitForExistence(timeout: 8))
+        capture("Active dates")
+        day.adjust(toPickerWheelValue: "12")
+        text("The end date must be on or after the start date.")
+        XCTAssertFalse(app.buttons["schedule.picker.confirm"].isEnabled)
+        button("schedule.validity.end")
+        day.adjust(toPickerWheelValue: "14")
+        button("schedule.picker.confirm")
+        XCTAssertTrue(validity.waitForExistence(timeout: 8))
+        XCTAssertTrue(validity.label.contains("14"))
+
+        button("schedule.repeat")
+        button("schedule.frequency.once")
+        let date = app.buttons["schedule.date"]
+        XCTAssertTrue(date.waitForExistence(timeout: 8))
+        XCTAssertFalse(validity.exists)
+        tap(date)
+        XCTAssertTrue(day.waitForExistence(timeout: 8))
+        day.adjust(toPickerWheelValue: "16")
+        button("schedule.picker.confirm")
+        XCTAssertTrue(date.waitForExistence(timeout: 8))
+        XCTAssertTrue(date.label.contains("16"))
     }
 
     func testSidebarAndForegroundRestoreCreate() {
@@ -90,7 +206,11 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertEqual(detailCopy.label, "复制为新任务")
         tap(detailCopy)
         text("新建定时任务")
-        text("请确认重复周期并选择执行时间。")
+        let chooseTime = app.buttons["schedule.chooseTime"]
+        XCTAssertTrue(chooseTime.waitForExistence(timeout: 8))
+        XCTAssertEqual(chooseTime.label, "请确认重复周期并选择执行时间。")
+        tap(chooseTime)
+        button("schedule.picker.close")
         XCTAssertEqual(app.textFields["schedule.name"].value as? String, "One-time report")
         XCTAssertEqual(app.textViews["schedule.prompt"].value as? String, "Collect fixture data")
         XCTAssertTrue(submit.waitForExistence(timeout: 8))
@@ -138,11 +258,67 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertFalse(detailCopy.exists)
     }
 
+    func testDialogExampleFillsEditorAndProtectsChanges() {
+        app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
+        launch(chinese: true)
+        tap(add)
+        button("对话创建")
+        let tag = app.buttons["schedule.dialog.tag"]
+        let generate = app.buttons["生成草稿"]
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(tag.waitForExistence(timeout: 8))
+        XCTAssertLessThan(tag.frame.midX, app.frame.midX)
+        XCTAssertLessThan(tag.frame.midY, editor.frame.minY)
+        XCTAssertFalse(generate.isEnabled)
+        capture("Dialog dark")
+
+        let first = "每天 08:30，整理三条 AI 新闻"
+        let second = "每周五 17:00，推荐周末活动"
+        button(first)
+        XCTAssertEqual(editor.value as? String, first)
+        XCTAssertTrue(generate.isEnabled)
+        XCTAssertFalse(submit.exists)
+        capture("Dialog editing")
+        editor.typeText(" AI")
+        button(second)
+        tap(app.alerts.buttons["取消"])
+        XCTAssertEqual(editor.value as? String, first + " AI")
+        button(second)
+        tap(app.alerts.buttons["替换"])
+        XCTAssertEqual(editor.value as? String, second)
+        tap(generate)
+        let prompt = app.textViews["schedule.prompt"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 8))
+        XCTAssertEqual(prompt.value as? String, "推荐周末活动")
+    }
+
+    func testDialogLongSeedStaysReadableBeforeEditing() {
+        let seed = "每天 08:30，" + String(repeating: "整理各行业的重要新闻，附上摘要和来源。", count: 14)
+        launch(chinese: true, seed: seed)
+        let expand = app.buttons["放大输入框"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 10))
+        let editor = app.textViews.firstMatch
+        XCTAssertEqual(editor.value as? String, seed)
+        XCTAssertGreaterThan(editor.frame.height, 88)
+        XCTAssertTrue(app.buttons["生成草稿"].isHittable)
+        capture("Dialog long text")
+        tap(expand)
+        button("缩小输入框")
+        XCTAssertTrue(app.buttons["生成草稿"].waitForExistence(timeout: 8))
+        XCTAssertEqual(editor.value as? String, seed)
+        XCTAssertTrue(app.buttons["生成草稿"].isHittable)
+        capture("Dialog long editing")
+    }
+
     func testDialogCreatesReviewableDraft() {
         launch()
         tap(add)
         button("Describe a task")
+        XCTAssertTrue(app.buttons["Generate draft"].waitForExistence(timeout: 8))
+        capture("Dialog light")
         button("Every Friday at 17:00 suggest weekend activities")
+        button("Remove the schedule tag and go back")
+        tap(app.alerts.buttons["Cancel"])
         button("Generate draft")
         let prompt = app.textViews["schedule.prompt"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 10))
@@ -151,6 +327,27 @@ final class ScheduleUITests: XCTestCase {
         button("Back")
         tap(app.alerts.buttons["Discard"])
         text("Let the cloud run tasks on a schedule")
+    }
+
+    func testMissingTimeAndNameErrorCanBeFixedFromFooter() {
+        launch(chinese: true, seed: "每天 8 点和 18 点整理新闻")
+        button("生成草稿")
+        let chooseTime = app.buttons["schedule.chooseTime"]
+        XCTAssertTrue(chooseTime.waitForExistence(timeout: 8))
+        XCTAssertFalse(submit.isEnabled)
+        tap(chooseTime)
+        button("schedule.picker.confirm")
+        XCTAssertTrue(app.buttons["schedule.nextTime"].waitForExistence(timeout: 8))
+        let name = app.textFields["schedule.name"]
+        tap(name)
+        name.typeText(String(repeating: "A", count: 61))
+        let fix = app.buttons["schedule.fixField"]
+        XCTAssertTrue(fix.waitForExistence(timeout: 8))
+        XCTAssertFalse(submit.isEnabled)
+        tap(fix)
+        name.typeText(XCUIKeyboardKey.delete.rawValue)
+        XCTAssertFalse(fix.exists)
+        XCTAssertTrue(submit.isEnabled)
     }
 
     func testChineseMinutesInPrefilledDraft() {
@@ -187,8 +384,60 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Create manually"].waitForExistence(timeout: 8))
     }
 
+    func testListSwitchesKeepOtherRowsStillWhileWaitingAndAfterRefresh() {
+        launch("switches")
+        let other = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Other report'")).firstMatch
+        let toggle = app.switches.matching(NSPredicate(format: "label CONTAINS 'Weekly report'")).firstMatch
+        let progress = app.activityIndicators.firstMatch
+        XCTAssertTrue(other.waitForExistence(timeout: 10))
+        let y = other.frame.minY
+        func checkPosition() {
+            XCTAssertEqual(other.frame.minY, y, accuracy: 1)
+            XCTAssertTrue(app.switches.matching(NSPredicate(format: "label CONTAINS 'Other report'")).firstMatch.isEnabled)
+        }
+        tap(toggle)
+        XCTAssertTrue(progress.waitForExistence(timeout: 2))
+        checkPosition()
+        capture("Pause in place")
+        XCTAssertTrue(app.buttons["Paused 1"].waitForExistence(timeout: 6))
+        checkPosition()
+        tap(toggle)
+        XCTAssertTrue(progress.waitForExistence(timeout: 2))
+        checkPosition()
+        button("Confirm resume")
+        XCTAssertTrue(progress.waitForExistence(timeout: 2))
+        checkPosition()
+        XCTAssertTrue(app.buttons["Enabled 2"].waitForExistence(timeout: 6))
+        checkPosition()
+    }
+
+    func testRejectedResumeExplainsConfigurationAndOffersEdit() {
+        launch("resume-failure", chinese: true)
+        tap(app.switches.firstMatch)
+        button("确认恢复")
+        let edit = app.buttons["编辑任务"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(edit.frame.midY, app.frame.midY)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '未能开启任务'")).firstMatch.exists)
+        capture("Resume settings")
+        tap(edit)
+        text("编辑任务")
+        tap(submit)
+        XCTAssertTrue(app.buttons["已暂停 1"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["模型或价格已更新，请重新确认。"].exists)
+        tap(app.switches.firstMatch)
+        button("确认恢复")
+        XCTAssertTrue(app.buttons["已启用 1"].waitForExistence(timeout: 8))
+    }
+
     func testRejectedRunKeepsTheSavedModel() {
         launch("run-failure", chinese: true)
+        button("更多操作")
+        let cancel = app.buttons["schedule.actions.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(cancel.frame.midY, app.frame.midY)
+        capture("Task actions")
+        tap(cancel)
         button("更多操作")
         button("立即运行")
         tap(app.alerts.buttons["运行一次"])
@@ -214,6 +463,17 @@ final class ScheduleUITests: XCTestCase {
         text("Schedule details")
     }
 
+    func testUnavailableDateOpensPickerInsteadOfRetryingSameRule() {
+        launch("past-once", seed: "Today at 00:00 collect news")
+        button("Generate draft")
+        button("No future run is available. Check the date, time zone and date range.")
+        XCTAssertTrue(app.pickerWheels.firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.pickerWheels.count, 3)
+        button("schedule.picker.close")
+        XCTAssertTrue(submit.waitForExistence(timeout: 8))
+        XCTAssertFalse(submit.isEnabled)
+    }
+
     func testEditStaysPausedAndFilterCanBeCleared() {
         launch("paused")
         button("Enabled 0")
@@ -221,6 +481,7 @@ final class ScheduleUITests: XCTestCase {
         button("More actions")
         button("Edit schedule")
         text("This schedule will stay paused after saving.")
+        XCTAssertTrue(app.buttons["schedule.model"].label.contains("Quick · 0.1×"))
         let title = app.textFields["schedule.name"]
         tap(title)
         title.typeText(" Updated")
@@ -229,6 +490,7 @@ final class ScheduleUITests: XCTestCase {
         let edited = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Updated'")).firstMatch
         tap(edited)
         XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 10))
+        text("Model · Quick · 0.1×")
         button("More actions")
         button("Delete")
         tap(app.alerts.buttons["Cancel"])
@@ -257,11 +519,75 @@ final class ScheduleUITests: XCTestCase {
         text("First lines")
     }
 
+    func testReadingPositionIsKeptUntilNewResultsAreRequested() {
+        launch("reading")
+        button("Results")
+        text("Earlier result 1")
+        app.swipeUp()
+        app.swipeUp()
+        button("Publish fixture")
+        let jump = app.buttons["New results"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(jump.frame.midY, app.frame.midY)
+        XCTAssertFalse(app.staticTexts["Newest result"].exists)
+        tap(jump)
+        text("Newest result")
+        XCTAssertTrue(app.staticTexts["Newest result"].isHittable)
+        XCTAssertFalse(jump.exists)
+    }
+
     func testEmptyResultsReturnToList() {
         launch()
         button("Results")
-        text("No runs yet")
-        button("Tasks")
+        text("Results will appear here after a task runs.")
+        capture("Empty results")
+        button("View tasks")
         text("Let the cloud run tasks on a schedule")
+    }
+
+    func testSlowFirstLoadWaitsForConfirmedEmptyState() {
+        launch("slow-first")
+        let loading = app.descendants(matching: .any).matching(identifier: "schedule.loading").firstMatch
+        let empty = "Let the cloud run tasks on a schedule"
+        XCTAssertTrue(loading.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts[empty].exists)
+        capture("Initial load")
+        text(empty)
+        XCTAssertFalse(loading.exists)
+    }
+
+    func testCachedTasksAndResultsSurviveSlowRefreshAndReentry() {
+        checkCachedPages("cached", result: "First lines")
+    }
+
+    func testCachedEmptyResultsStayVisibleDuringRefresh() {
+        checkCachedPages("cached-empty", result: "Results will appear here after a task runs.")
+    }
+
+    private func checkCachedPages(_ scenario: String, result: String) {
+        launch(scenario)
+        let loading = app.descendants(matching: .any).matching(identifier: "schedule.loading").firstMatch
+        func checkContent(_ element: XCUIElement) {
+            XCTAssertTrue(element.waitForExistence(timeout: 5))
+            XCTAssertFalse(loading.exists)
+        }
+
+        // This action is offered only after both the list and its results prefetch have completed.
+        button("Refresh test pages")
+        text("Refreshing test tasks")
+        text("Refreshing test results")
+        let tasks = app.buttons["Enabled 1"]
+        checkContent(tasks)
+        button("Results")
+        checkContent(app.staticTexts[result])
+        button("Tasks")
+        checkContent(tasks)
+
+        button("Open sidebar")
+        button("Close test sidebar")
+        text("Refreshing test tasks")
+        checkContent(tasks)
+        button("Results")
+        checkContent(app.staticTexts[result])
     }
 }

@@ -1,5 +1,22 @@
 import Foundation
 
+extension CloudCatalog.Mode {
+    /// A schedule follows the selected model or preset across catalog revisions.
+    func scheduleModel(for ref: String?) -> CloudCatalog.Model? {
+        models.first { $0.modelRef == ref }
+    }
+}
+
+extension CloudCatalog.Model {
+    func scheduleLabel(in mode: CloudCatalog.Mode?) -> String {
+        guard let current = mode?.scheduleModel(for: modelRef) else { return displayName }
+        guard let multiplier = current.costMultiplier else { return current.displayName }
+        // Preset weights yield up to four decimal places. JSON round trips can add trailing digits.
+        let rate = multiplier.formatted(.number.locale(L10n.locale).precision(.fractionLength(0...4)))
+        return current.displayName + " · " + rate + "×"
+    }
+}
+
 /// Keep calendar values as wall-clock strings. DatePicker uses GMT as an editing
 /// coordinate system so changing zone (or a DST gap) cannot silently move them.
 struct ScheduleDraft: Equatable {
@@ -34,7 +51,7 @@ struct ScheduleDraft: Equatable {
         localTime = Self.format("HH:mm", zone: zone).string(from: next)
         timeZone = zone.identifier == "GMT" ? "UTC" : zone.identifier
         date = Self.format("yyyy-MM-dd", zone: zone).string(from: next)
-        model = mode?.models.first { $0.modelRef == mode?.defaultModelRef }
+        model = mode?.scheduleModel(for: mode?.defaultModelRef)
     }
     private init?(rule: ScheduleRule, now: Date, copying: Bool) {
         // Never substitute the new-task defaults for missing saved calendar fields.
@@ -65,26 +82,46 @@ struct ScheduleDraft: Equatable {
         self.model = model
     }
 
-    init?(recovering body: ScheduleCommand, now: Date, models: [CloudCatalog.Model]) {
+    init?(recovering body: ScheduleCommand, now: Date, mode: CloudCatalog.Mode?) {
         guard let rule = body.rule, let prompt = body.prompt, let title = body.title else { return nil }
         self.init(rule: rule, now: now, copying: false)
         self.title = title
         self.prompt = prompt
-        model = models.first { $0.modelRef == body.model?.modelRef && $0.version == body.model?.version }
+        model = mode?.scheduleModel(for: body.model?.modelRef)
     }
 
     var suggestedTitle: String {
         String(prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(while: { !$0.isNewline }).prefix(20))
     }
     var effectiveTitle: String { (title.isEmpty ? suggestedTitle : title).trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    enum Field { case name, prompt, model }
+
     func validation(policy: CloudSchedulePolicy?, mode: CloudCatalog.Mode?) -> String? {
+        validationIssue(policy: policy, mode: mode)?.message
+    }
+
+    func validationIssue(policy: CloudSchedulePolicy?, mode: CloudCatalog.Mode?) -> (field: Field, message: String)? {
         if effectiveTitle.unicodeScalars.count > (policy?.maxTitleCodePoints ?? 60) || (!title.isEmpty && effectiveTitle.isEmpty) {
-            return L10n.text("cloud.schedule.titleLimit", policy?.maxTitleCodePoints ?? 60)
+            return (.name, L10n.text("cloud.schedule.titleLimit", policy?.maxTitleCodePoints ?? 60))
         }
-        if prompt.utf8.count > (policy?.maxPromptBytes ?? 16384) { return L10n.text("cloud.schedule.promptLimit", policy?.maxPromptBytes ?? 16384) }
-        guard model?.matchingSelection(in: mode?.models ?? []) != nil else { return L10n.text("cloud.schedule.selectModel") }
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return L10n.text("cloud.schedule.enterPrompt") }
+        if prompt.utf8.count > (policy?.maxPromptBytes ?? 16384) {
+            return (.prompt, L10n.text("cloud.schedule.promptLimit", policy?.maxPromptBytes ?? 16384))
+        }
+        guard mode?.scheduleModel(for: model?.modelRef) != nil else {
+            return (.model, L10n.text("cloud.schedule.selectModel"))
+        }
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (.prompt, L10n.text("cloud.schedule.enterPrompt"))
+        }
         return nil
+    }
+
+    /// The date wheel uses GMT coordinates, even when the schedule is across the date line.
+    func firstSelectableDate(now: Date) -> Date? {
+        guard let zone = TimeZone(identifier: timeZone) else { return nil }
+        let today = Self.format("yyyy-MM-dd", zone: zone).string(from: now)
+        return Self.format("yyyy-MM-dd").date(from: today)
     }
     private static func validDate(_ value: String) -> Bool {
         guard value.utf8.count == 10, value.range(of: #"^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil else { return false }

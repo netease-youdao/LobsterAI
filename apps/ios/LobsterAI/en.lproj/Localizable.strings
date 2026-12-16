@@ -2569,7 +2569,7 @@
 "cloud.schedule.busy" = "A previous run is still in progress.";
 "cloud.schedule.calculating" = "Calculating the next scheduled time…";
 "cloud.schedule.cancelled" = "Stopped";
-"cloud.schedule.catalogChanged" = "Models or pricing changed. Review your selection.";
+"cloud.schedule.catalogChanged" = "Review the current model settings.";
 "cloud.schedule.catalogUnavailable" = "No models are currently available for scheduled tasks. Refresh to try again.";
 "cloud.schedule.configurationUnavailable" = "The task’s model or tool settings are unavailable.";
 "cloud.schedule.clockUnavailable" = "Couldn’t sync the server time. Refresh to try again.";
@@ -2599,18 +2599,20 @@
 "cloud.schedule.deleted" = "Deleted";
 "cloud.schedule.detail" = "Schedule details";
 "cloud.schedule.dialog" = "Describe a task";
-"cloud.schedule.dialogPlaceholder" = "What should run, and when?";
+"cloud.schedule.dialogHeading" = "What should run, and when?";
+"cloud.schedule.dialogPlaceholder" = "Every day at 8:00 check the weather";
 "cloud.schedule.discard" = "Discard changes?";
 "cloud.schedule.discardAction" = "Discard";
 "cloud.schedule.discardMessage" = "Unsaved changes will be lost.";
 "cloud.schedule.dispatchHint" = "The cloud schedules your task when it is due. It may queue during busy periods.";
 "cloud.schedule.dispatchOff" = "Automatic runs are temporarily paused.";
-"cloud.schedule.draftHint" = "Generate a draft on this device. No schedule or charge until confirmed.";
+"cloud.schedule.draftHint" = "Times are read on device. No task or charge until you confirm.";
 "cloud.schedule.dstGap" = "Missing times during daylight saving changes are skipped.";
 "cloud.schedule.dstOverlap" = "Repeated local times run only on the first occurrence.";
 "cloud.schedule.due" = "Due. Awaiting cloud confirmation.";
 "cloud.schedule.edit" = "Edit schedule";
 "cloud.schedule.empty" = "Let the cloud run tasks on a schedule";
+"cloud.schedule.emptyResults" = "Results will appear here after a task runs.";
 "cloud.schedule.end" = "End date";
 "cloud.schedule.enterPrompt" = "Enter task instructions.";
 "cloud.schedule.enterprise" = "your current organization";
@@ -2669,6 +2671,9 @@
 "cloud.schedule.preparingPreview" = "Preparing preview";
 "cloud.schedule.previewChanged" = "The next scheduled time changed. Review it again.";
 "cloud.schedule.progress" = "View progress";
+"cloud.schedule.pickDate" = "Choose a date";
+"cloud.schedule.pickFrequency" = "Choose frequency";
+"cloud.schedule.pickTime" = "Choose a time";
 "cloud.schedule.prompt" = "Instructions";
 "cloud.schedule.promptPlaceholder" = "Describe what to do each time, such as summarizing three AI stories with links to the sources.";
 "cloud.schedule.promptLimit" = "Instructions must fit within %ld UTF-8 bytes.";
@@ -2691,6 +2696,7 @@
 "cloud.schedule.resultDeleted" = "Result deleted";
 "cloud.schedule.results" = "Results";
 "cloud.schedule.resume" = "Resume";
+"cloud.schedule.resumeConfigurationUnavailable" = "Couldn’t resume this task. The cloud couldn’t verify its saved model or tool settings. Review and save the settings before resuming.";
 "cloud.schedule.retryAt" = "Retry %ld pending · No earlier than %@";
 "cloud.schedule.retryWait" = "Waiting for cloud recovery";
 "cloud.schedule.review" = "Check the previous outcome";
@@ -2709,6 +2715,7 @@
 "cloud.schedule.seeResult" = "View result";
 "cloud.schedule.selectModel" = "Select an available model.";
 "cloud.schedule.showAll" = "Show all";
+"cloud.schedule.showTasks" = "View tasks";
 "cloud.schedule.skipped" = "Skipped";
 "cloud.schedule.start" = "Start date";
 "cloud.schedule.stillActive" = "The schedule may still run in the cloud.";
@@ -2731,6 +2738,7 @@
 "cloud.schedule.viewArtifacts" = "View files";
 "cloud.schedule.waiting" = "Waiting for a reply";
 "cloud.schedule.weekdays" = "Monday to Friday";
+"cloud.schedule.weekend" = "Weekends";
 "cloud.schedule.weekly" = "Weekly";
 "cloud.schedule.zone" = "Time zone";
 "cloud.schedule.followupHint" = "Follow-ups continue at the end of this conversation and leave the schedule unchanged.";

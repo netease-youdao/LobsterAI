@@ -5,13 +5,38 @@ import Network
 struct SchedulePageState {
     var items: [ScheduleOccurrence] = []
     var cursor: String?
-    var failure: String?
+    fileprivate var failedRequest: (message: String, more: Bool)?
+    var failure: String? { failedRequest?.message }
     var loaded = false
     var loading = false
+    fileprivate var loadingMore = false
     var generation = UUID()
     var buffered: [ScheduleOccurrence] = []
 
+    mutating func reconcile(with plans: [CloudSchedule]) {
+        let byID = Dictionary(uniqueKeysWithValues: plans.map { ($0.id, $0) })
+        func accessible(_ item: ScheduleOccurrence) -> ScheduleOccurrence? {
+            guard let plan = byID[item.scheduleId] else { return nil }
+            if let last = plan.lastOccurrence, last.id == item.id, last.resultUnavailable == true { return last }
+            return item
+        }
+        items = items.compactMap(accessible)
+        buffered = buffered.compactMap(accessible)
+    }
+
+    mutating func removeTask(_ id: String) {
+        items.removeAll { $0.taskId == id }
+        buffered.removeAll { $0.taskId == id }
+        // A read started before the deletion may still contain the removed preview.
+        if loading {
+            generation = UUID()
+            loading = false
+            loadingMore = false
+        }
+    }
+
     mutating func accept(_ page: SchedulePage, more: Bool, holdTop: Bool) {
+        failedRequest = nil
         let previous = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { $0.merging($1) })
         var seen = Set<String>()
         let updated = page.items.filter { seen.insert($0.id).inserted }.map { previous[$0.id]?.merging($0) ?? $0 }
@@ -24,7 +49,6 @@ struct SchedulePageState {
             let replacements = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
             items = items.map { replacements[$0.id] ?? $0 }
             // The cursor belongs to the retained tail, not the refreshed first page.
-            failure = nil
             return
         } else {
             items = updated
@@ -32,7 +56,6 @@ struct SchedulePageState {
         }
         cursor = more && page.nextCursor == cursor ? nil : page.nextCursor
         loaded = true
-        failure = nil
     }
 }
 
@@ -68,6 +91,17 @@ struct ScheduleRefreshPlan {
 }
 
 extension RemoteAPIError {
+    /// Resume and Run Now validate an existing configuration. 48021 also covers
+    /// billing and ownership failures, which need their own recovery paths.
+    var rejectedScheduleConfiguration: Bool {
+        guard case .server(409, 48021, _, let details) = self,
+              details?.error?.isBillingRejection != true else { return false }
+        switch details?.reason {
+        case "CATALOG_CHANGED", "MODEL_UNAVAILABLE", nil: return true
+        default: return false
+        }
+    }
+
     var definitiveScheduleRejection: Bool {
         guard case .server(let status, let code, _, _) = self, code > 0 else { return false }
         return [400,401,402,403,404,409,413,422,429].contains(status)
@@ -147,12 +181,14 @@ extension RemoteAPIError {
     private var refreshPlan = ScheduleRefreshPlan()
     private var journal: ScheduleJournal?
     private var workspace: CloudWorkspace?
+    private var taskRetirement: AnyCancellable?
     private var stamp = UUID()
     private var journalOwner: String?
     private var readGeneration = UUID()
     @Published private(set) var visible = false
     private var detailLoading = false
     private var needsRefresh = false
+    private var feedNeedsRefresh = false
     private var monitor: NWPathMonitor?
     private var refreshWork: DispatchWorkItem?
     private var retryAfter: TimeInterval = 0
@@ -163,6 +199,7 @@ extension RemoteAPIError {
     var supported: Bool {
         workspace?.identityGeneration == stamp && workspace?.capabilities?.features.scheduledTasks == true
     }
+    var canShowList: Bool { supported && loaded && !redacting }
     private enum ActivationIssue: String {
         case inactive, journal, throttled, paused, policy, catalog, clock
     }
@@ -213,6 +250,7 @@ extension RemoteAPIError {
         if let journal { try? journal.clearPrivateData(deleted: deleted) }
         if deleted, let journalOwner { try? ScheduleJournal.destroy(owner: journalOwner) }
         workspace = nil
+        taskRetirement = nil
         journal = nil
         journalOwner = nil
         stamp = UUID()
@@ -247,6 +285,16 @@ extension RemoteAPIError {
             stamp = cloud.identityGeneration
         }
         workspace = cloud
+        if taskRetirement == nil {
+            taskRetirement = cloud.taskRetired.sink { [weak self] id in
+                guard let self else { return }
+                let interrupted = self.feed.loading || self.history.loading
+                self.feed.removeTask(id)
+                self.history.removeTask(id)
+                if self.completed?.taskId == id { self.completed = nil }
+                if interrupted { self.scheduleRefresh() }
+            }
+        }
         guard let key = cloud.preferenceKey else {
             suspend(privacy: true)
             failure = L10n.text("cloud.auth.unavailable")
@@ -286,6 +334,7 @@ extension RemoteAPIError {
         invalidateReads()
         if privacy {
             redacting = true
+            feedNeedsRefresh = false
             feed = SchedulePageState()
             history = SchedulePageState()
             holdFeed = false
@@ -309,6 +358,15 @@ extension RemoteAPIError {
         if let cloud = workspace {
             if cloud.discovery == .signIn || cloud.preferenceKey == nil { cloud.refresh() }
             enter(cloud)
+        }
+    }
+
+    func selectTab(results: Bool) {
+        self.results = results
+        if detailID != nil {
+            closeDetail()
+        } else if results && canShowList && !loading && (feedNeedsRefresh || !feed.loaded || feed.failure != nil) {
+            loadPage(history: false)
         }
     }
 
@@ -379,10 +437,14 @@ extension RemoteAPIError {
                            latest.terminal && self.announced.insert(run.id).inserted { self.completed = latest }
                         return known.merging(value)
                     }.sorted(by: CloudSchedule.ordered)
-                self.feed.items.removeAll { !ids.contains($0.scheduleId) }
-                self.feed.buffered.removeAll { !ids.contains($0.scheduleId) }
-                if self.results { self.loadPage(history: false) }
-                else { self.redacting = false }
+                self.feed.reconcile(with: self.plans)
+                self.redacting = false
+                // Warm the first page only after the list confirms access. Later
+                // list refreshes defer the hidden feed until the user selects it.
+                self.feedNeedsRefresh = true
+                if self.results || (!self.feed.loaded && self.feed.failure == nil) {
+                    self.loadPage(history: false)
+                }
             case .failure(let error):
                 self.failed(error)
                 self.failure = error.scheduleMessage
@@ -470,24 +532,38 @@ extension RemoteAPIError {
         }
     }
 
-    func loadPage(history isHistory: Bool, more: Bool = false) {
-        guard visible, let workspace, online, uptime >= retryAfter else { return }
+    func retryPage(history isHistory: Bool) {
         let page = isHistory ? history : feed
-        guard !more || (!page.loading && page.cursor != nil) else { return }
-        if page.loading && !more && page.cursor == nil { return }
+        guard !page.loading, let failed = page.failedRequest else { return }
+        loadPage(history: isHistory, more: failed.more)
+    }
+
+    func loadPage(history isHistory: Bool, more: Bool = false) {
+        guard visible, supported, let workspace, online, uptime >= retryAfter else { return }
+        var page = isHistory ? history : feed
+        // A first-page refresh may supersede pagination, never another first page.
+        guard !page.loading || (!more && page.loadingMore), !more || page.cursor != nil else { return }
         let path: String
         if isHistory, let detailID { path = "schedules/" + detailID + "/occurrences" }
-        else if !isHistory && policy?.supportsResultFeed == true { path = "schedule-occurrences" }
+        else if !isHistory && canShowList && policy?.supportsResultFeed == true { path = "schedule-occurrences" }
         else { return }
         let generation = readGeneration
         let token = UUID()
-        if isHistory { history.loading = true; history.generation = token }
-        else { feed.loading = true; feed.generation = token }
+        page.loading = true
+        page.loadingMore = more
+        page.generation = token
+        if isHistory {
+            history = page
+        } else {
+            feed = page
+            if !more { feedNeedsRefresh = false }
+        }
         workspace.read(path, cursor: more ? page.cursor : nil) { [weak self] (result: Result<SchedulePage,RemoteAPIError>) in
             guard let self, generation == self.readGeneration,
                   (isHistory ? self.history : self.feed).generation == token else { return }
             var state = isHistory ? self.history : self.feed
             state.loading = false
+            state.loadingMore = false
             switch result {
             case .success(let response):
                 if self.redacting {
@@ -496,8 +572,12 @@ extension RemoteAPIError {
                 }
                 let preservePosition = isHistory ? self.holdHistory : self.holdFeed
                 state.accept(response, more: more, holdTop: preservePosition && !self.redacting)
-                if isHistory { state.items.removeAll { $0.scheduleId != self.detailID } }
-                self.redacting = false
+                if isHistory {
+                    state.items.removeAll { $0.scheduleId != self.detailID }
+                    self.redacting = false
+                } else {
+                    state.reconcile(with: self.plans)
+                }
             case .failure(let error):
                 if case .server(410,48017,_,let details) = error, details?.reason == "CURSOR_EXPIRED", more {
                     if isHistory { self.holdHistory = false }
@@ -506,12 +586,16 @@ extension RemoteAPIError {
                     return
                 }
                 if error.isUnauthorized || error.requiresReplyContentReconciliation { state = SchedulePageState() }
-                state.failure = error.scheduleMessage
+                // A first-page refresh can fail while the retained tail still has a cursor.
+                state.failedRequest = (error.scheduleMessage, more && state.cursor != nil)
                 self.failed(error)
                 guard generation == self.readGeneration else { return }
             }
             if isHistory { self.history = state }
-            else { self.feed = state }
+            else {
+                self.feed = state
+                if self.results && self.feedNeedsRefresh { self.loadPage(history: false) }
+            }
         }
     }
 
@@ -546,9 +630,7 @@ extension RemoteAPIError {
     func showSubmissionFailure(_ error: RemoteAPIError, for intent: ScheduleIntent) {
         if locked(intent.scheduleId) {
             notice = L10n.text("cloud.schedule.pending")
-        } else if intent.operation == .runNow, let id = intent.scheduleId,
-                  case .server(409, 48021, _, let details) = error,
-                  details?.reason == "MODEL_UNAVAILABLE", details?.error?.isBillingRejection != true {
+        } else if intent.operation == .runNow, let id = intent.scheduleId, error.rejectedScheduleConfiguration {
             // Run Now uses the saved configuration. There is no model field to fill in here.
             currentNotice = (L10n.text("cloud.schedule.runConfigurationUnavailable"), id)
         } else {
@@ -581,7 +663,7 @@ extension RemoteAPIError {
             case .failure(let error) where error.definitiveScheduleRejection:
                 self.settle(intent, receipt: nil)
                 self.failed(error)
-                if case .server(409,48021,_,_) = error { self.workspace?.refresh() }
+                if error.rejectedScheduleConfiguration { self.workspace?.refresh() }
                 completion(.failure(error))
             default:
                 if case .failure(let error) = result { self.failed(error) }
@@ -623,6 +705,12 @@ extension RemoteAPIError {
         pending.removeAll { $0.id == intent.id }
         guard let receipt else { return }
         clearRunFailure(for: receipt.scheduleId)
+        if intent.operation.isToggle {
+            if let index = plans.firstIndex(where: { $0.id == receipt.scheduleId }) {
+                plans[index].applyToggle(receipt, operation: intent.operation)
+            }
+            if detail?.id == receipt.scheduleId { detail?.applyToggle(receipt, operation: intent.operation) }
+        }
         self.receipt = receipt
         if receipt.resourceState == "deleted" {
             // A list or result page requested before the deletion may arrive

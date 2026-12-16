@@ -2569,7 +2569,7 @@
 "cloud.schedule.busy" = "上一次执行尚未结束，请查看进度。";
 "cloud.schedule.calculating" = "正在计算下次时间…";
 "cloud.schedule.cancelled" = "已停止";
-"cloud.schedule.catalogChanged" = "模型或价格已更新，请重新确认。";
+"cloud.schedule.catalogChanged" = "请重新确认当前模型配置。";
 "cloud.schedule.catalogUnavailable" = "暂时没有可用的定时任务模型，请刷新后重试。";
 "cloud.schedule.configurationUnavailable" = "任务的模型或工具配置不可用";
 "cloud.schedule.clockUnavailable" = "未能同步云端时间，请刷新后重试。";
@@ -2599,18 +2599,20 @@
 "cloud.schedule.deleted" = "已删除";
 "cloud.schedule.detail" = "任务详情";
 "cloud.schedule.dialog" = "对话创建";
-"cloud.schedule.dialogPlaceholder" = "什么时候、要做什么？";
+"cloud.schedule.dialogHeading" = "想定时做什么？";
+"cloud.schedule.dialogPlaceholder" = "例如，每天早上 8 点播报天气";
 "cloud.schedule.discard" = "放弃本次修改？";
 "cloud.schedule.discardAction" = "放弃";
 "cloud.schedule.discardMessage" = "未保存的内容将丢失。";
 "cloud.schedule.dispatchHint" = "到点后云端会安排执行，繁忙时可能排队。";
 "cloud.schedule.dispatchOff" = "云端自动触发已暂停";
-"cloud.schedule.draftHint" = "生成草稿 · 仅在本机识别，确认前不会创建或扣费。";
+"cloud.schedule.draftHint" = "在本机解析时间，确认前不会创建任务或扣费";
 "cloud.schedule.dstGap" = "夏令时切换时，不存在的时刻会跳过。";
 "cloud.schedule.dstOverlap" = "夏令时切换时，重复时刻只执行较早的一次。";
 "cloud.schedule.due" = "已到计划时间，等待云端确认";
 "cloud.schedule.edit" = "编辑任务";
 "cloud.schedule.empty" = "让云端按时帮你做事";
+"cloud.schedule.emptyResults" = "任务运行后，结果会显示在这里";
 "cloud.schedule.end" = "结束日期";
 "cloud.schedule.enterPrompt" = "请输入任务指令";
 "cloud.schedule.enterprise" = "当前企业空间";
@@ -2669,6 +2671,9 @@
 "cloud.schedule.preparingPreview" = "摘要整理中";
 "cloud.schedule.previewChanged" = "下次计划时间已变化，请重新确认。";
 "cloud.schedule.progress" = "查看进度";
+"cloud.schedule.pickDate" = "选择日期";
+"cloud.schedule.pickFrequency" = "选择重复周期";
+"cloud.schedule.pickTime" = "选择时间";
 "cloud.schedule.prompt" = "任务指令";
 "cloud.schedule.promptPlaceholder" = "描述希望每次执行的内容，例如整理三条 AI 新闻并附上来源。";
 "cloud.schedule.promptLimit" = "指令最多 %ld 个 UTF-8 字节。";
@@ -2691,6 +2696,7 @@
 "cloud.schedule.resultDeleted" = "结果已删除";
 "cloud.schedule.results" = "结果";
 "cloud.schedule.resume" = "恢复";
+"cloud.schedule.resumeConfigurationUnavailable" = "未能开启任务。原有模型或工具配置未通过云端校验，请编辑并保存任务后再试。";
 "cloud.schedule.retryAt" = "等待第 %ld 次重试 · 最早 %@";
 "cloud.schedule.retryWait" = "等待云端恢复";
 "cloud.schedule.review" = "需检查上次结果";
@@ -2709,6 +2715,7 @@
 "cloud.schedule.seeResult" = "查看结果";
 "cloud.schedule.selectModel" = "请选择可用模型";
 "cloud.schedule.showAll" = "查看全部";
+"cloud.schedule.showTasks" = "查看任务";
 "cloud.schedule.skipped" = "已跳过";
 "cloud.schedule.start" = "开始日期";
 "cloud.schedule.stillActive" = "云端仍可能按计划执行。";
@@ -2731,6 +2738,7 @@
 "cloud.schedule.viewArtifacts" = "查看产物";
 "cloud.schedule.waiting" = "等待回答";
 "cloud.schedule.weekdays" = "周一至周五";
+"cloud.schedule.weekend" = "周末";
 "cloud.schedule.weekly" = "每周";
 "cloud.schedule.zone" = "时区";
 "cloud.schedule.followupHint" = "追问会接在当前会话末尾，不会修改原计划。";

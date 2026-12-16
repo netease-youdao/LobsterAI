@@ -31,6 +31,8 @@ private enum ScheduleHTTP {
     static let plan = #"{"id":"sch","version":"4","status":"active","title":"Report","serverNow":"2026-12-15T01:00:00Z","rule":{"frequency":"daily","localTime":"12:00","timeZone":"Asia/Shanghai"}}"#
     static let list = #"{"serverNow":"2026-12-15T01:00:00Z","items":[\#(plan)]}"#
     static let empty = #"{"serverNow":"2026-12-15T01:00:00Z","items":[]}"#
+    static let recent = #"{"items":[{"id":"recent","scheduleId":"sch","kind":"scheduled","timeZone":"UTC","createdAt":"2026-12-15T00:00:00Z","outcome":"skipped"}],"nextCursor":"older"}"#
+    static let older = #"{"items":[{"id":"older","scheduleId":"sch","kind":"scheduled","timeZone":"UTC","createdAt":"2026-12-14T00:00:00Z","outcome":"skipped"}]}"#
 
     static func ok(_ data: String) -> Stub {
         Stub(statusCode: 200, data: Data(#"{"code":0,"data":\#(data)}"#.utf8))
@@ -51,6 +53,7 @@ private enum ScheduleHTTP {
             case "GET main-agent":
                 return ok(#"{"catalogVersion":"v2","executionModes":[{"executionMode":"standard","defaultModelRef":"m","models":[{"modelRef":"m","version":"1","displayName":"Quick"}]}]}"#)
             case "GET schedules": return ok(list)
+            case "GET schedule-occurrences": return ok(recent)
             case "GET schedules/sch": return ok(plan)
             case "GET schedules/sch/occurrences": return ok(#"{"items":[]}"#)
             default:
@@ -84,8 +87,193 @@ final class CloudScheduleStoreTests: XCTestCase {
         cloud.configure(RemoteTestFixture.user)
         until(cloud, "Discover cloud workspace") { cloud.discovery == .ready }
         store.enter(cloud)
-        until(store, "Load initial schedule") { store.canManage && store.plans.count == 1 }
+        until(store, "Load initial schedule and first results page") {
+            store.canManage && store.plans.count == 1 && store.feed.loaded
+        }
         return cloud
+    }
+
+    @MainActor func testTabChangesReuseFirstPageAndCoalesceRefreshWithACursor() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let first = store.feed.generation
+        XCTAssertEqual(store.feed.items.map(\.id), ["recent"])
+        XCTAssertEqual(store.feed.cursor, "older")
+        store.selectTab(results: true)
+        store.selectTab(results: false)
+        XCTAssertEqual(store.feed.generation, first)
+        XCTAssertFalse(store.loading)
+
+        store.refresh()
+        until(store, "Refresh just the visible task list") { !store.loading }
+        XCTAssertEqual(store.feed.generation, first)
+        auth.holdNext = true
+        store.selectTab(results: true)
+        let release = try XCTUnwrap(auth.release)
+        let refresh = store.feed.generation
+        XCTAssertNotEqual(refresh, first)
+        XCTAssertTrue(store.feed.loading)
+        store.selectTab(results: false)
+        store.selectTab(results: true)
+        store.loadPage(history: false)
+        XCTAssertEqual(store.feed.generation, refresh)
+        XCTAssertFalse(store.loading)
+        release()
+        until(store, "Read the refreshed first page once") { !store.feed.loading }
+        XCTAssertNil(store.feed.failure)
+    }
+
+    @MainActor func testForegroundReentryKeepsSnapshotButBackgroundRequiresListAccess() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        store.suspend(privacy: false)
+        XCTAssertFalse(store.canManage)
+        auth.holdNext = true
+        store.enter(cloud)
+        let release = try XCTUnwrap(auth.release)
+        XCTAssertTrue(store.canShowList)
+        XCTAssertTrue(store.loading)
+        XCTAssertEqual(store.plans.map(\.id), ["sch"])
+        XCTAssertEqual(store.feed.items.map(\.id), ["recent"])
+        release()
+        until(store, "Revalidate in the foreground") { !store.loading }
+
+        store.suspend(privacy: true)
+        XCTAssertFalse(store.canShowList)
+        XCTAssertTrue(store.feed.items.isEmpty)
+        ScheduleHTTP.install { key, _ in
+            if key == "GET schedule-occurrences" { XCTFail("Never prefetch without access to the list") }
+            guard key == "GET schedules" else { return nil }
+            return .init(statusCode: 403, data: Data(#"{"code":48011,"data":{"reason":"OWNER_UNAVAILABLE"}}"#.utf8))
+        }
+        store.enter(cloud)
+        store.selectTab(results: true)
+        store.selectTab(results: false)
+        XCTAssertFalse(store.canShowList)
+        until(store, "Drop the unauthorized snapshot") { !store.loading && store.failure != nil }
+        XCTAssertTrue(store.plans.isEmpty)
+        XCTAssertTrue(store.feed.items.isEmpty)
+        XCTAssertFalse(store.canShowList)
+    }
+
+    @MainActor func testLateFeedCannotRestoreResultsForARemovedSchedule() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        auth.holdNext = true
+        store.loadPage(history: false)
+        let release = try XCTUnwrap(auth.release)
+        ScheduleHTTP.install { key, _ in
+            key == "GET schedules" ? ScheduleHTTP.ok(ScheduleHTTP.empty) : nil
+        }
+        store.refresh()
+        until(store, "Task removed before feed response") { store.plans.isEmpty && !store.loading }
+        XCTAssertTrue(store.feed.items.isEmpty)
+        release()
+        until(store, "Late results filtered against current access") { !store.feed.loading }
+        XCTAssertTrue(store.feed.items.isEmpty)
+        XCTAssertTrue(store.feed.buffered.isEmpty)
+    }
+
+    @MainActor func testListUpdateDuringFeedReadRefreshesVisibleResultsOnce() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        store.selectTab(results: true)
+        auth.holdNext = true
+        store.loadPage(history: false)
+        let first = store.feed.generation
+        let release = try XCTUnwrap(auth.release)
+        store.refresh()
+        until(store, "List updated while feed still loading") { !store.loading }
+        XCTAssertEqual(store.feed.generation, first)
+        release()
+        until(store, "Read latest results after the in-flight page") { !store.feed.loading }
+        XCTAssertNotEqual(store.feed.generation, first)
+        XCTAssertNil(store.feed.failure)
+    }
+
+    @MainActor func testDeletedConversationClearsRetainedPreviewWhileOffScreen() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        let data = Data(#"{"id":"occ","scheduleId":"sch","kind":"manual","timeZone":"UTC","createdAt":"2026-12-15T00:30:00Z","outcome":"accepted","taskId":"task","runId":"run","runStatus":"succeeded","resultPreview":"Private report"}"#.utf8)
+        let item = try JSONDecoder().decode(ScheduleOccurrence.self, from: data)
+        store.feed.items = [item]
+        store.feed.buffered = [item]
+        store.suspend(privacy: false)
+        ScheduleHTTP.install { key, _ in key == "GET tasks" ? ScheduleHTTP.ok(ScheduleHTTP.empty) : nil }
+        cloud.retireTask("task")
+        XCTAssertTrue(store.feed.items.isEmpty)
+        XCTAssertTrue(store.feed.buffered.isEmpty)
+        XCTAssertTrue(store.canShowList)
+        until(cloud, "Finish updating the drawer") { !cloud.listLoading }
+    }
+
+    @MainActor func testExpiredResultCursorRestartsFromFirstPage() {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        ScheduleHTTP.install { key, request in
+            guard key == "GET schedule-occurrences" else { return nil }
+            if request.url?.query?.contains("cursor=") == true {
+                return .init(statusCode: 410, data: Data(#"{"code":48017,"data":{"reason":"CURSOR_EXPIRED"}}"#.utf8))
+            }
+            return ScheduleHTTP.ok(ScheduleHTTP.older)
+        }
+        store.loadPage(history: false, more: true)
+        until(store, "Reload first page after expired cursor") { !store.feed.loading }
+        XCTAssertNil(store.feed.failure)
+        XCTAssertNil(store.feed.cursor)
+        XCTAssertEqual(store.feed.items.map(\.id), ["older"])
+    }
+
+    @MainActor func testResultFeedRetryAppendsTheFailedPage() {
+        checkPageRetry(history: false, more: true)
+    }
+
+    @MainActor func testHistoryRetryAppendsTheFailedPage() {
+        checkPageRetry(history: true, more: true)
+    }
+
+    @MainActor func testRefreshRetryIgnoresRetainedCursor() {
+        checkPageRetry(history: false, more: false)
+    }
+
+    @MainActor private func checkPageRetry(history: Bool, more: Bool) {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let endpoint = history ? "GET schedules/sch/occurrences" : "GET schedule-occurrences"
+        func page() -> SchedulePageState { history ? store.history : store.feed }
+        func respond(cursor: String?, data: String?) {
+            ScheduleHTTP.install { key, request in
+                guard key == endpoint else { return nil }
+                let url = try XCTUnwrap(request.url)
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(query?.first(where: { $0.name == "cursor" })?.value, cursor)
+                guard let data else { throw URLError(.notConnectedToInternet) }
+                return ScheduleHTTP.ok(data)
+            }
+        }
+
+        respond(cursor: nil, data: ScheduleHTTP.recent)
+        if history { store.showDetail("sch") } else { store.loadPage(history: false) }
+        until(store, "First page loaded") { page().loaded && !page().loading }
+        let cursor = more ? "older" : nil
+        respond(cursor: cursor, data: nil)
+        store.loadPage(history: history, more: more)
+        until(store, "Failed read retains the current page") { page().failure != nil }
+        XCTAssertEqual(page().items.map(\.id), ["recent"])
+        XCTAssertEqual(page().cursor, "older")
+
+        respond(cursor: cursor, data: more ? ScheduleHTTP.older : ScheduleHTTP.recent)
+        store.retryPage(history: history)
+        until(store, "Retry succeeds") { !page().loading && page().failure == nil }
+        XCTAssertEqual(page().items.map(\.id), more ? ["recent", "older"] : ["recent"])
+        XCTAssertEqual(page().cursor, more ? nil : "older")
     }
 
     @MainActor func testHistoryForbiddenRedactsDataAndRetryRestoresManagement() throws {
@@ -300,6 +488,72 @@ final class CloudScheduleStoreTests: XCTestCase {
         XCTAssertTrue(store.allowsActivation)
     }
 
+    @MainActor func testToggleReceiptsUpdateListAndDetailBeforeRefreshAndSurviveStaleReads() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let next = "2026-12-15T04:00:00Z"
+        let original = ScheduleHTTP.plan.replacingOccurrences(of: #""status":"active""#,
+            with: #""status":"active","nextFireAt":"\#(next)""#)
+        ScheduleHTTP.install { key, _ in key == "GET schedules/sch" ? ScheduleHTTP.ok(original) : nil }
+        store.showDetail("sch")
+        until(store, "Load active detail") { store.history.loaded }
+        XCTAssertEqual(store.plans.first?.nextFireAt, next)
+
+        for operation in [ScheduleOperation.pause, .resume] {
+            let version = operation == .pause ? "5" : "6"
+            let status: ScheduleStatus = operation == .pause ? .paused : .active
+            let time: String? = operation == .pause ? nil : next
+            let intent = ScheduleIntent(operation: operation, target: try XCTUnwrap(store.detail),
+                                        command: ScheduleCommand(confirmedNextFireAt: time))
+            ScheduleHTTP.install { key, _ in
+                guard key == "POST " + intent.path else { return nil }
+                let fire = time.map { #""\#($0)""# } ?? "null"
+                return ScheduleHTTP.ok(#"{"scheduleId":"sch","commandId":"\#(intent.id)","status":"\#(status.rawValue)","version":"\#(version)","nextFireAt":\#(fire)}"#)
+            }
+            func assertApplied() {
+                for item in [store.plans.first, store.detail] {
+                    XCTAssertEqual(item?.status, status)
+                    XCTAssertEqual(item?.version, version)
+                    XCTAssertEqual(item?.nextFireAt, time)
+                }
+                XCTAssertFalse(store.locked("sch"))
+            }
+            let previous = store.history.generation
+            let sent = expectation(description: operation.rawValue)
+            store.send(intent) { result in
+                if case .failure = result { XCTFail("Expected a toggle receipt") }
+                assertApplied()
+                sent.fulfill()
+            }
+            wait(for: [sent], timeout: 5)
+            // The default detail stub still serves version 4. Its history request follows the merge.
+            until(store, "Finish stale detail refresh") { store.history.generation != previous && !store.history.loading }
+            assertApplied()
+        }
+        store.closeDetail()
+        until(store, "Finish stale list refresh") { !store.loading }
+        XCTAssertEqual(store.plans.first?.version, "6")
+        XCTAssertEqual(store.plans.first?.nextFireAt, next)
+    }
+
+    @MainActor func testLostPauseReceiptKeepsOriginalStateAndPendingLock() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let intent = ScheduleIntent(operation: .pause, target: try XCTUnwrap(store.plans.first), command: ScheduleCommand())
+        ScheduleHTTP.install { key, _ in
+            if key == "POST schedules/sch/pause" { throw URLError(.timedOut) }
+            return nil
+        }
+        store.send(intent) { if case .success = $0 { XCTFail("A timeout cannot confirm a pause") } }
+        until(store, "Finish pause request and refresh") { store.submitting.isEmpty && !store.loading }
+        XCTAssertTrue(store.locked("sch"))
+        XCTAssertEqual(store.pending.map(\.id), [intent.id])
+        XCTAssertEqual(store.plans.first?.status, .active)
+        XCTAssertEqual(store.plans.first?.version, "4")
+    }
+
     @MainActor func testActivationDisabledBlocksRunNowButStillAllowsPause() throws {
         let store = CloudScheduleStore()
         defer { store.reset(); RemoteURLProtocolStub.reset() }
@@ -352,6 +606,7 @@ final class CloudScheduleStoreTests: XCTestCase {
         auth.subject = UUID().uuidString
         cloud.configure(RemoteTestFixture.user)
         XCTAssertFalse(store.supported)
+        XCTAssertFalse(store.canShowList)
         until(cloud, "Discover another account") { cloud.discovery == .ready }
         XCTAssertNotEqual(cloud.preferenceKey, oldKey)
         store.enter(cloud)

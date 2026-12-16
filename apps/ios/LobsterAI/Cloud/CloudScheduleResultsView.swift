@@ -1,23 +1,67 @@
 import SwiftUI
 
+/// Keep the jump visible while reading older results. Wait for the refreshed first
+/// page before scrolling so its first card, rather than the previous one, is shown.
+struct ScheduleNewResultsButton: View {
+    @ObservedObject var store: CloudScheduleStore
+    let history: Bool
+    let proxy: ScrollViewProxy
+    @State private var requestedPage: UUID?
+    private var state: SchedulePageState { history ? store.history : store.feed }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !store.redacting && !state.buffered.isEmpty {
+                Button {
+                    store.loadPage(history: history)
+                    guard state.loading else { return }
+                    requestedPage = state.generation
+                    if history { store.holdHistory = false }
+                    else { store.holdFeed = false }
+                } label: {
+                    Label(L10n.text("cloud.schedule.newResults"), systemImage: "arrow.up")
+                        .lobsterFont(size: 15, weight: .medium)
+                        .padding(.horizontal, 16).frame(minHeight: 44)
+                        .lobsterGlassControl(in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(state.loading || !store.online)
+                .padding(.vertical, 6)
+            }
+        }
+        .onChange(of: state.loading) { loading in
+            guard !loading, let requestedPage else { return }
+            self.requestedPage = nil
+            guard state.generation == requestedPage, !store.redacting, state.failure == nil,
+                  state.buffered.isEmpty, let first = state.items.first else { return }
+            proxy.scrollTo(first.id, anchor: .top)
+        }
+    }
+}
+
 struct CloudScheduleResultsView: View {
     @ObservedObject var store: CloudScheduleStore
     let history: Bool
     let open: (ScheduleOccurrence) -> Void
     let proxy: ScrollViewProxy
+    var showTasks: (() -> Void)?
     private var state: SchedulePageState { history ? store.history : store.feed }
 
     var body: some View {
-        if !state.buffered.isEmpty {
-            Button(L10n.text("cloud.schedule.newResults")) {
-                if history { store.holdHistory = false }
-                else { store.holdFeed = false }
-                store.loadPage(history: history)
-                if let first = state.items.first { proxy.scrollTo(first.id, anchor: .top) }
-            }
-        }
         if state.items.isEmpty && state.failure == nil {
-            if !state.loaded || state.loading { ScheduleSkeleton() }
+            if !state.loaded { ScheduleLoadingIndicator() }
+            else if let showTasks {
+                VStack(spacing: 12) {
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 32)).foregroundColor(.secondary)
+                    Text(L10n.text("cloud.schedule.emptyResults")).multilineTextAlignment(.center)
+                    Button(action: showTasks) {
+                        Text(L10n.text("cloud.schedule.showTasks")).lobsterFont(size: 16, weight: .medium)
+                            .padding(.horizontal, 20).frame(minHeight: 44)
+                            .background(Capsule().fill(Color.secondary.opacity(0.1)))
+                    }.buttonStyle(.plain)
+                }
+                .padding(.vertical, 40)
+            }
             else {
                 Label(L10n.text("cloud.schedule.noHistory"), systemImage: "clock")
                     .foregroundColor(.secondary).padding(.vertical, 36)
@@ -31,7 +75,8 @@ struct CloudScheduleResultsView: View {
         }
         if let failure = state.failure {
             Text(failure).foregroundColor(.secondary)
-            Button(L10n.text("common.retry")) { store.loadPage(history: history) }
+            Button(L10n.text("common.retry")) { store.retryPage(history: history) }
+                .frame(minHeight: 44).disabled(state.loading || !store.online)
         } else if state.cursor != nil {
             Button(L10n.text("cloud.schedule.more")) { store.loadPage(history: history, more: true) }
                 .frame(minHeight: 44).disabled(state.loading)

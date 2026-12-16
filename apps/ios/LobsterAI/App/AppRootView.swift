@@ -605,6 +605,9 @@ struct AppRootView: View {
             DiagnosticLog.record("renderer navigation_changed route=\(route)")
             os_log("Business navigation changed; route=%{public}@", log: AppLog.renderer, type: .info, route)
         }
+        .onChange(of: cloud.capabilities?.features.scheduledTasks) { enabled in
+            if enabled != true { schedules.suspend(privacy: true) }
+        }
         .onChange(of: cloud.capabilities?.environmentId) { environmentId in
             if environmentId != nil && loginClient.isLoggedIn && !cloud.hasLoadedTasks {
                 cloud.loadTasks()
@@ -669,6 +672,8 @@ struct AppRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             DiagnosticLog.record("app_background")
+            // The schedule page may be off screen while its foreground snapshot is retained.
+            schedules.suspend(privacy: true)
             AppleIAPCoordinator.shared.setActive(false)
         }
         .onReceive(AppleIAPCoordinator.shared.$entitlementRevision.dropFirst()) { _ in
@@ -1576,7 +1581,7 @@ struct AppRootView: View {
             if navigation.destination != .schedules {
                 schedules.filter = nil
                 schedules.results = false
-                schedules.closeDetail()
+                if schedules.detailID != nil { schedules.closeDetail() }
             }
             scheduleSeed = seed
             navigation.select(.schedules)

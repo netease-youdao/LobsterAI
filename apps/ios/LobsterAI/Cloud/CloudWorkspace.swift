@@ -153,6 +153,16 @@ struct CloudTaskSummary: Codable, Identifiable {
     var updatedAt: String?
     var latestMessagePreview: String?
     var preview: String?
+    var scheduledOrigin: Bool?
+
+    // Older servers mark automatic and manual schedule launches only on the first run.
+    fileprivate static func isScheduledRun(_ id: String?) -> Bool {
+        id?.hasPrefix("run_sch_") == true
+    }
+
+    var isScheduledTask: Bool {
+        scheduledOrigin ?? (Self.isScheduledRun(latestRunId) || Self.isScheduledRun(run?.runId))
+    }
 
     var recoveryAllowsFollowup: Bool {
         canContinue && (recoveryState == nil || recoveryState == "ready")
@@ -175,6 +185,7 @@ struct CloudTaskSummary: Codable, Identifiable {
 extension CloudTaskSummary {
     private enum CodingKeys: String, CodingKey {
         case id, title, version, canContinue, agentProfile, recoveryState, run, latestRunId, updatedAt, latestMessagePreview, preview
+        case isScheduledTask
     }
 
     init(from decoder: Decoder) throws {
@@ -188,6 +199,7 @@ extension CloudTaskSummary {
         run = try fields.decodeIfPresent(Activity.self, forKey: .run)
         runWasOmitted = !fields.contains(.run)
         latestRunId = try fields.decodeIfPresent(String.self, forKey: .latestRunId)
+        scheduledOrigin = try fields.decodeIfPresent(Bool.self, forKey: .isScheduledTask)
         updatedAt = try fields.decodeIfPresent(String.self, forKey: .updatedAt)
         latestMessagePreview = try fields.decodeIfPresent(String.self, forKey: .latestMessagePreview)
         preview = try fields.decodeIfPresent(String.self, forKey: .preview)
@@ -203,6 +215,7 @@ extension CloudTaskSummary {
         try fields.encodeIfPresent(recoveryState, forKey: .recoveryState)
         if run != nil || !runWasOmitted { try fields.encode(run, forKey: .run) }
         try fields.encodeIfPresent(latestRunId, forKey: .latestRunId)
+        try fields.encodeIfPresent(scheduledOrigin, forKey: .isScheduledTask)
         try fields.encodeIfPresent(updatedAt, forKey: .updatedAt)
         try fields.encodeIfPresent(latestMessagePreview, forKey: .latestMessagePreview)
         try fields.encodeIfPresent(preview, forKey: .preview)
@@ -213,6 +226,8 @@ extension CloudTaskSummary {
         let knownIsNewer = RemoteDecimalString.compare(known.version, version) == .orderedDescending
         var row = knownIsNewer ? known : self
         let other = knownIsNewer ? self : known
+        row.scheduledOrigin = row.scheduledOrigin ?? other.scheduledOrigin
+        if row.scheduledOrigin == nil, other.isScheduledTask { row.scheduledOrigin = true }
         if let terminal = other.run, terminal.isTerminal, let runID = terminal.runId,
            runID == (row.run?.runId ?? row.latestRunId),
            row.runWasOmitted || row.run?.isTerminal == false {
@@ -231,6 +246,13 @@ struct CloudTaskList: Decodable, TaskHistoryPage {
 struct CloudTaskSnapshot: Decodable {
     func listSummary(keeping row: CloudTaskSummary?) -> CloudTaskSummary {
         var summary = task
+        let known = row?.id == task.id ? row : nil
+        summary.scheduledOrigin = task.scheduledOrigin ?? known?.scheduledOrigin
+        if summary.scheduledOrigin == nil,
+           task.isScheduledTask || known?.isScheduledTask == true
+           || messages.items.contains(where: { CloudTaskSummary.isScheduledRun($0.runId) }) {
+            summary.scheduledOrigin = true
+        }
         summary.run = run.map { .init(status: $0.status, phase: $0.phase, runId: $0.id) }
         summary.runWasOmitted = false
         summary.preview = summary.preview ?? row?.preview
@@ -686,6 +708,7 @@ final class CloudWorkspace: ObservableObject {
     var activitySubscribed: Bool { activityStream.subscribed }
     private var activityDirty = false
     @Published private(set) var activityRevision: UInt64 = 0
+    let taskRetired = PassthroughSubject<String, Never>()
 
     func stopActivityStream() {
         activityStream.stop()
@@ -1431,6 +1454,7 @@ final class CloudWorkspace: ObservableObject {
     }
 
     func retireTask(_ id: String) {
+        taskRetired.send(id)
         snapshotCache.removeValue(forKey: id)
         snapshotCacheOrder.removeAll { $0 == id }
         clearTurnUsages(forTask: id)

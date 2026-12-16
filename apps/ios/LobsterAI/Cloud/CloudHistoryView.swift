@@ -102,7 +102,7 @@ struct CloudTaskRows: View {
         let status = task.run?.status.lowercased()
         let needsAttention = task.run?.needsAttention == true
         let loading = task.run?.isRunning == true
-        let row = DrawerTimelineRowLabel(title: task.title, selected: selected) {
+        let row = DrawerTimelineRowLabel(title: task.title, selected: selected, isScheduledTask: task.isScheduledTask) {
             DrawerTaskStatusIcon(
                 loading: loading, needsAttention: needsAttention, unread: false, isActive: isActive,
                 statusLabel: needsAttention

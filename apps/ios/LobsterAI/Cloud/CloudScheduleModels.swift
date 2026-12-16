@@ -49,7 +49,9 @@ struct ScheduleRule: Codable, Equatable {
         let repeatText: String
         switch frequency {
         case .weekly:
-            repeatText = weekdays == [1,2,3,4,5] ? L10n.text("cloud.schedule.weekdays") : (weekdays ?? []).map { Self.weekday($0) }.joined(separator: " ")
+            if weekdays == [1,2,3,4,5] { repeatText = L10n.text("cloud.schedule.weekdays") }
+            else if weekdays == [6,7] { repeatText = L10n.text("cloud.schedule.weekend") }
+            else { repeatText = (weekdays ?? []).map { Self.weekday($0) }.joined(separator: " ") }
         case .monthly: repeatText = L10n.text("cloud.schedule.monthDay", dayOfMonth ?? 0)
         case .once: repeatText = date ?? frequency.label
         default: repeatText = frequency.label
@@ -76,12 +78,14 @@ enum ScheduleStatus: String, Decodable {
 }
 
 struct CloudSchedule: Decodable, Identifiable {
-    let id, version, title: String
-    let status: ScheduleStatus
+    let id, title: String
+    private(set) var version: String
+    private(set) var status: ScheduleStatus
     let rule: ScheduleRule
-    let reason, nextFireAt, updatedAt, promptPreview: String?
+    let reason, updatedAt, promptPreview: String?
+    private(set) var nextFireAt: String?
     var lastOccurrence, inFlight: ScheduleOccurrence?
-    let needsReview, needsReauthorization: Bool?
+    private(set) var needsReview, needsReauthorization: Bool?
     let consecutiveFailures: Int?
     // Details only. A list preview must never be submitted in place of the prompt.
     let serverNow, prompt, catalogVersion, reauthorizationToken: String?
@@ -91,6 +95,21 @@ struct CloudSchedule: Decodable, Identifiable {
     var canRun: Bool {
         (status == .active || status == .paused) && !requiresAttention && inFlight == nil
             && lastOccurrence?.unknownState != true && rule.frequency != .unknown
+    }
+    /// Reflect a confirmed switch immediately. A late receipt must not roll back a newer read.
+    mutating func applyToggle(_ receipt: ScheduleReceipt, operation: ScheduleOperation) {
+        guard operation.isToggle, receipt.scheduleId == id, receipt.resourceState != "deleted",
+              let updatedVersion = receipt.version, let revision = UInt64(updatedVersion),
+              revision > (UInt64(version) ?? 0),
+              let raw = receipt.status, let updated = ScheduleStatus(rawValue: raw),
+              updated == (operation == .pause ? .paused : .active) else { return }
+        version = updatedVersion
+        status = updated
+        nextFireAt = updated == .active ? receipt.nextFireAt : nil
+        if updated == .active {
+            needsReview = false
+            needsReauthorization = false
+        }
     }
     func merging(_ fresh: Self) -> Self {
         guard id == fresh.id, (UInt64(fresh.version) ?? 0) >= (UInt64(version) ?? 0) else { return self }
@@ -163,16 +182,32 @@ struct ScheduleClock {
     }
     var now: Date { reference.addingTimeInterval(ProcessInfo.processInfo.systemUptime - uptime) }
     static func parse(_ timestamp: String?) -> Date? {
-        guard let timestamp else { return nil }
-        let formatter = ISO8601DateFormatter()
-        if timestamp.contains(".") { formatter.formatOptions.insert(.withFractionalSeconds) }
-        return formatter.date(from: timestamp)
+        timestamp.flatMap(RemoteCommandDate.date)
     }
     static func utc(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions.insert(.withFractionalSeconds)
+        RemoteCommandDate.string(date)
+    }
+
+    // Rows in both tabs are laid out during a switch. Reuse formatters without
+    // changing the time zone of one already used by a different row.
+    private static let formatters: NSCache<NSString, DateFormatter> = {
+        let cache = NSCache<NSString, DateFormatter>()
+        cache.countLimit = 16
+        return cache
+    }()
+    private static func formatted(_ date: Date, zone: TimeZone, template: String) -> String {
+        let locale = L10n.locale
+        let key = "\(locale.identifier)|\(zone.identifier)|\(template)" as NSString
+        if let cached = formatters.object(forKey: key) { return cached.string(from: date) }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = zone
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        formatters.setObject(formatter, forKey: key)
         return formatter.string(from: date)
     }
+
     static func nextDay(_ stamp: String?, zone: String, now: Date) -> String {
         guard let date = parse(stamp), let tz = TimeZone(identifier: zone), tz == .current else {
             return display(stamp, zone: zone)
@@ -183,25 +218,17 @@ struct ScheduleClock {
         let days = calendar.dateComponents([.day], from: today, to: calendar.startOfDay(for: date)).day
         if days == 0 { return L10n.text("cloud.schedule.today") }
         if days == 1 { return L10n.text("cloud.schedule.tomorrow") }
-        let format = DateFormatter()
-        format.locale = L10n.locale
-        format.calendar = calendar
-        format.timeZone = tz
-        format.setLocalizedDateFormatFromTemplate(calendar.isDate(now, equalTo: date, toGranularity: .year) ? "MMMd" : "yMMMd")
-        return format.string(from: date)
+        let template = calendar.isDate(now, equalTo: date, toGranularity: .year) ? "MMMd" : "yMMMd"
+        return formatted(date, zone: tz, template: template)
     }
     static func display(_ timestamp: String?, zone: String, seconds: Bool = false) -> String {
         guard let time = parse(timestamp) else { return L10n.text("cloud.schedule.unknown") }
-        let formatter = DateFormatter()
-        formatter.locale = L10n.locale
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.setLocalizedDateFormatFromTemplate(seconds ? "yMMMdEEEHHmmss" : "yMMMdEEEHHmm")
+        let template = seconds ? "yMMMdEEEHHmmss" : "yMMMdEEEHHmm"
         let tz = TimeZone(identifier: zone) ?? TimeZone(secondsFromGMT: 0)!
-        formatter.timeZone = tz
-        let primary = formatter.string(from: time)
+        let primary = formatted(time, zone: tz, template: template)
         guard tz.identifier != TimeZone.current.identifier else { return primary }
-        formatter.timeZone = .current
-        return primary + " " + tz.identifier + "\n" + L10n.text("cloud.schedule.local", formatter.string(from: time))
+        let local = formatted(time, zone: .current, template: template)
+        return primary + " " + tz.identifier + "\n" + L10n.text("cloud.schedule.local", local)
     }
 }
 
@@ -227,6 +254,7 @@ struct SchedulePreviewRequest: Encodable { let rule: ScheduleRule }
 enum ScheduleOperation: String, Codable {
     case create, update, pause, resume, delete
     case runNow = "run_now"
+    var isToggle: Bool { self == .pause || self == .resume }
     var path: String { self == .runNow ? "run-now" : rawValue }
     var label: String {
         switch self {

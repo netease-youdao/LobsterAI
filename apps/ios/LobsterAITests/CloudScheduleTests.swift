@@ -34,6 +34,15 @@ final class CloudScheduleTests: XCTestCase {
         XCTAssertEqual(draft.rule?.timeZone, "Asia/Shanghai")
     }
 
+    func testEarliestOneTimeDateFollowsScheduleZoneInsteadOfDeviceTime() throws {
+        let instant = try XCTUnwrap(ScheduleClock.parse("2026-12-31T16:05:00Z"))
+        var draft = ScheduleDraft(now: instant, zone: shanghai)
+        let wheel = ScheduleDraft.format("yyyy-MM-dd")
+        XCTAssertEqual(wheel.string(from: try XCTUnwrap(draft.firstSelectableDate(now: instant))), "2027-01-01")
+        draft.timeZone = "America/New_York"
+        XCTAssertEqual(wheel.string(from: try XCTUnwrap(draft.firstSelectableDate(now: instant))), "2026-12-31")
+    }
+
     func testCopyEditAndRecoveryKeepOriginalZoneAndWallTime() throws {
         let zone = TimeZone.current.identifier == "America/Los_Angeles" ? "Asia/Tokyo" : "America/Los_Angeles"
         func detail(_ status: String) throws -> CloudSchedule {
@@ -61,7 +70,7 @@ final class CloudScheduleTests: XCTestCase {
         let encoded = try JSONEncoder().encode(XCTUnwrap(intent.body))
         let decoded = try JSONDecoder().decode(ScheduleCommand.self, from: encoded)
         XCTAssertEqual(decoded.rule, original.rule)
-        let recovered = try XCTUnwrap(ScheduleDraft(recovering: decoded, now: now, models: []))
+        let recovered = try XCTUnwrap(ScheduleDraft(recovering: decoded, now: now, mode: nil))
         XCTAssertEqual(recovered.rule, original.rule)
     }
 
@@ -152,7 +161,7 @@ final class CloudScheduleTests: XCTestCase {
             command.title = "Report"
             command.prompt = "Summarize"
             command.rule = ScheduleRule(frequency: frequency, localTime: "08:30", timeZone: "UTC")
-            XCTAssertNil(ScheduleDraft(recovering: command, now: now, models: []))
+            XCTAssertNil(ScheduleDraft(recovering: command, now: now, mode: nil))
             let data = """
             {"id":"sch","version":"1","status":"paused","title":"Report","prompt":"Summarize",
              "model":{"modelRef":"quick","version":"1","displayName":"Quick"},
@@ -499,6 +508,8 @@ extension CloudScheduleTests {
                 data = #"{"catalogVersion":"v2","executionModes":[{"executionMode":"standard","defaultModelRef":"m","models":[{"modelRef":"m","version":"1","displayName":"Quick","costMultiplier":1.25,"presetId":"balanced"}]}]}"#
             case ("GET","/api/cloud/v1/schedules"):
                 data = #"{"serverNow":"\#(stamp)","items":[\#(item)]}"#
+            case ("GET","/api/cloud/v1/schedule-occurrences"):
+                data = #"{"items":[]}"#
             case ("GET","/api/cloud/v1/schedules/sch"):
                 data = item
             case ("GET","/api/cloud/v1/schedules/sch/occurrences"):
@@ -575,6 +586,14 @@ extension CloudScheduleTests {
                        L10n.text("cloud.schedule.reauthorize"))
         XCTAssertEqual(RemoteAPIError.server(status: 409, code: 48021, message: "", details: nil).scheduleMessage,
                        L10n.text("cloud.schedule.catalogChanged"))
+        XCTAssertFalse(billing.rejectedScheduleConfiguration)
+        XCTAssertFalse(RemoteAPIError.server(status: 403, code: 48021, message: "", details: nil).rejectedScheduleConfiguration)
+        for reason in ["CATALOG_CHANGED", "MODEL_UNAVAILABLE", "OWNER_UNAVAILABLE", "INSUFFICIENT_CREDITS"] {
+            let data = try JSONEncoder().encode(["reason": reason])
+            let detail = try JSONDecoder().decode(RemoteErrorDetails.self, from: data)
+            let error = RemoteAPIError.server(status: 409, code: 48021, message: "", details: detail)
+            XCTAssertEqual(error.rejectedScheduleConfiguration, ["CATALOG_CHANGED", "MODEL_UNAVAILABLE"].contains(reason))
+        }
     }
 
     @MainActor func testRunNowConfigurationRejectionIsScopedToTheAffectedSchedule() throws {
@@ -598,7 +617,7 @@ extension CloudScheduleTests {
         store.clearRunFailure(for: target.id)
         XCTAssertEqual(store.notice, L10n.text("cloud.schedule.selectModel"))
         store.showSubmissionFailure(.server(status: 409, code: 48021, message: "", details: nil), for: run)
-        XCTAssertEqual(store.notice, L10n.text("cloud.schedule.catalogChanged"))
+        XCTAssertEqual(store.notice, message)
     }
 
     func testBlockedScheduleAndRejectedOccurrenceExplainConfigurationFailure() throws {
@@ -647,7 +666,7 @@ extension CloudScheduleTests {
         XCTAssertEqual(rule["weekdays"] as? [Int], [1,2,3,4,5])
         let checkData = try JSONEncoder().encode(intent.check)
         XCTAssertEqual(try JSONSerialization.jsonObject(with:checkData) as? [String:String], ["operation":"create"])
-        let recovered = try XCTUnwrap(ScheduleDraft(recovering: body, now: now, models: []))
+        let recovered = try XCTUnwrap(ScheduleDraft(recovering: body, now: now, mode: nil))
         XCTAssertEqual(recovered.rule, draft.rule)
         XCTAssertNil(recovered.model)
     }
@@ -670,7 +689,7 @@ extension CloudScheduleTests {
         XCTAssertNotNil(draft.validation(policy: policy, mode: mode))
     }
 
-    func testRecoveryDoesNotReplaceAnOutdatedModelWithTheCurrentDefault() throws {
+    func testRecoveryRefreshesTheSameModelButNeverSubstitutesTheDefault() throws {
         let json = """
         {"executionMode":"standard","defaultModelRef":"m","models":[{"modelRef":"m","version":"2","displayName":"M"}]}
         """
@@ -682,12 +701,47 @@ extension CloudScheduleTests {
         command.prompt = "Summarize news"
         command.rule = fresh.rule
         command.model = .init(modelRef: "m", version: "1")
-        let restored = try XCTUnwrap(ScheduleDraft(recovering: command, now: now, models: mode.models))
-        XCTAssertNil(restored.model)
-        XCTAssertEqual(restored.validation(policy: nil, mode: mode), L10n.text("cloud.schedule.selectModel"))
-        command.model = .init(modelRef: "m", version: "2")
-        let matching = try XCTUnwrap(ScheduleDraft(recovering: command, now: now, models: mode.models))
-        XCTAssertEqual(matching.model, fresh.model)
-        XCTAssertNil(matching.validation(policy: nil, mode: mode))
+        let restored = try XCTUnwrap(ScheduleDraft(recovering: command, now: now, mode: mode))
+        XCTAssertEqual(restored.model, fresh.model)
+        XCTAssertNil(restored.validation(policy: nil, mode: mode))
+        command.model = .init(modelRef: "retired", version: "2")
+        let missing = try XCTUnwrap(ScheduleDraft(recovering: command, now: now, mode: mode))
+        XCTAssertNil(missing.model)
+        XCTAssertEqual(missing.validation(policy: nil, mode: mode), L10n.text("cloud.schedule.selectModel"))
+    }
+
+    func testEditingAndCopyingUseCurrentPresetAcrossPriceChanges() throws {
+        let json = """
+        {"id":"sch","version":"12","title":"Report","prompt":"Summarize news","status":"paused",
+         "model":{"modelRef":"quick","version":"1","displayName":"Quick","presetId":"balanced","costMultiplier":0.05},
+         "rule":{"frequency":"daily","localTime":"10:00","timeZone":"Asia/Shanghai"}}
+        """
+        let detail = try JSONDecoder().decode(CloudSchedule.self, from: Data(json.utf8))
+        let catalog = """
+        {"executionMode":"standard","defaultModelRef":"other","models":[
+          {"modelRef":"other","version":"1","displayName":"Other"},
+          {"modelRef":"quick","version":"2","displayName":"Quick","presetId":"balanced","costMultiplier":0.10000000000000001}]}
+        """
+        let mode = try JSONDecoder().decode(CloudCatalog.Mode.self, from: Data(catalog.utf8))
+        let saved = try XCTUnwrap(detail.model)
+        XCTAssertNil(saved.matchingSelection(in: mode.models), "Interactive turns still require the exact version")
+        XCTAssertEqual(saved.scheduleLabel(in: mode), "Quick · 0.1×")
+        XCTAssertEqual(saved.scheduleLabel(in: nil), "Quick")
+        for copying in [false, true] {
+            let draft = try XCTUnwrap(ScheduleDraft(detail: detail, now: now, copying: copying))
+            XCTAssertNil(draft.validation(policy: nil, mode: mode))
+            XCTAssertEqual(mode.scheduleModel(for: draft.model?.modelRef), mode.models.last)
+        }
+    }
+
+    func testScheduleLabelPreservesPresetPricingPrecision() throws {
+        for rate in ["0.05", "0.1234"] {
+            let json = """
+            {"executionMode":"standard","models":[
+              {"modelRef":"quick","version":"1","displayName":"Quick","costMultiplier":\(rate)}]}
+            """
+            let mode = try JSONDecoder().decode(CloudCatalog.Mode.self, from: Data(json.utf8))
+            XCTAssertEqual(mode.models.first?.scheduleLabel(in: mode), "Quick · \(rate)×")
+        }
     }
 }

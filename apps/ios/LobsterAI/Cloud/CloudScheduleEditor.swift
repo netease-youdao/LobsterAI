@@ -1,12 +1,5 @@
 import SwiftUI
 
-extension CloudCatalog.Model {
-    var scheduleLabel: String {
-        guard let costMultiplier else { return displayName }
-        return displayName + " · " + NSDecimalNumber(decimal: costMultiplier).stringValue + "×"
-    }
-}
-
 struct ScheduleEditorRoute: Identifiable {
     let id = UUID()
     let draft: ScheduleDraft
@@ -29,20 +22,15 @@ struct CloudScheduleEditor: View {
     @State private var preview: SchedulePreview?
     @State private var previewRule: ScheduleRule?
     @State private var previewClock: ScheduleClock?
-    @State private var previewIssue: String?
+    @State private var previewIssue: RemoteAPIError?
     @State private var issue: String?
     @State private var previewID = UUID()
     @State private var submissionID: String?
-    @State private var showRepeats = false
+    @State private var picker: SchedulePicker?
     @State private var weekdayWidth: CGFloat = 320
-    @State private var showDays = false
-    @State private var showDates = false
-    @State private var showZone = false
-    @State private var showModels = false
-    @State private var showTime = false
     @State private var showMore = false
     @State private var confirmation: ScheduleConfirmation?
-    @FocusState private var focus: Bool
+    @FocusState private var focus: ScheduleDraft.Field?
     @Environment(\.sizeCategory) private var sizeCategory
 
     init(store: CloudScheduleStore, cloud: CloudWorkspace, route: ScheduleEditorRoute, close: @escaping (ScheduleReceipt?) -> Void) {
@@ -57,17 +45,20 @@ struct CloudScheduleEditor: View {
         _phrase = State(initialValue: route.seed ?? "")
     }
 
-    private var selected: CloudCatalog.Model? { draft.model?.matchingSelection(in: store.mode?.models ?? []) }
+    private var selected: CloudCatalog.Model? { store.mode?.scheduleModel(for: draft.model?.modelRef) }
     private var canChangeDates: Bool { store.policy?.supportsDateRange == true }
     private var rangeLocked: Bool { !canChangeDates && draft.startDate != nil }
     private var pending: ScheduleIntent? { store.pending.first { $0.scheduleId == editing?.id } }
+    private var fieldIssue: (field: ScheduleDraft.Field, message: String)? {
+        draft.validationIssue(policy: store.policy, mode: store.mode)
+    }
     private var first: String? {
         guard let rule = draft.rule, previewRule == rule else { return nil }
         return preview?.fireTimes.first
     }
     private var ready: Bool {
         store.allowsActivation && pending == nil && conflict == nil && first != nil &&
-            draft.validation(policy: store.policy, mode: store.mode) == nil && previewIssue == nil
+            fieldIssue == nil && previewIssue == nil
     }
     private var submitLabel: String {
         if pending != nil { return L10n.text("cloud.schedule.checking") }
@@ -79,76 +70,37 @@ struct CloudScheduleEditor: View {
         VStack(spacing: 0) {
             topBar
             if dialog {
-                ScheduleDialog(text: $phrase, cancel: exitDialog, generate: parse)
+                ScheduleDialog(text: $phrase, canGenerate: store.clock != nil, cancel: exitDialog, generate: parse)
             } else {
                 ScrollView {
-                    VStack(spacing: 16) {
+                    VStack(spacing: 12) {
                         if let conflict { changed(conflict) }
                         taskFields
                         period
-                        if let data = preview, draft.rule != nil, previewIssue == nil,
-                           data.fireTimes.count > 1 || !data.warnings.isEmpty {
-                            previewDetails(data)
-                                .redacted(reason: first == nil ? .placeholder : [])
-                                .disabled(first == nil)
-                                .accessibilityHidden(first == nil)
-                        }
                     }
                     .padding(16)
                 }
                 .disabled(pending != nil)
-                .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { _ in focus = false })
+                .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { _ in focus = nil })
                 footer
             }
         }
         .lobsterDuoPageInset()
         .background(LobsterTheme.Colors.groupedCanvas.ignoresSafeArea())
         .interactiveDismissDisabled()
-        .lobsterEdgeSwipeBack(isEnabled: true, action: back)
-        .confirmationDialog(L10n.text("cloud.schedule.repeat"), isPresented: $showRepeats) {
-            ForEach(ScheduleFrequency.allCases.filter { $0 != .unknown }, id: \.self) { item in
-                if store.policy?.frequencies?.contains(item.rawValue) == true {
-                    Button(item.label) { draft.frequency = item }
-                }
-            }
-            Button(L10n.text("common.cancel"), role: .cancel) {}
-        }
-        .sheet(isPresented: $showDays) {
-            ScheduleSheet(title: L10n.text("cloud.schedule.monthDayPicker")) {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))]) {
-                        ForEach(1...31, id: \.self) { day in
-                            Button { draft.dayOfMonth = day; showDays = false } label: {
-                                Text(String(day)).frame(width: 44, height: 44)
-                                    .background(Circle().fill(day == draft.dayOfMonth ? Color.blue.opacity(0.15) : .clear))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .sheet(isPresented: $showModels) { modelChoices }
-        .sheet(isPresented: $showDates) {
-            ScheduleValidity(draft: $draft, now: store.clock?.now ?? Date())
-        }
-        .sheet(isPresented: $showZone) {
-            ScheduleZonePicker(zone: $draft.timeZone, date: ScheduleClock.parse(first) ?? store.clock?.now ?? Date())
-        }
-        .sheet(isPresented: $showTime) {
-            ScheduleTimePicker(value: $draft.localTime)
+        .lobsterEdgeSwipeBack(isEnabled: picker == nil, action: back)
+        .schedulePanel(isPresented: picker != nil, title: picker?.title, dismiss: dismissPicker) {
+            pickerContent
         }
         .alert(item: $confirmation) { $0.alert }
         .task(id: draft.rule) { await requestPreview() }
         .onChange(of: dialog) { isDialog in
             if !isDialog {
-                focus = draft.prompt.isEmpty
+                focus = draft.prompt.isEmpty ? .prompt : nil
                 if first == nil { refreshPreview() }
             }
         }
-        .onChange(of: cloud.catalog?.catalogVersion) { _ in
-            issue = L10n.text("cloud.schedule.catalogChanged")
-            refreshPreview()
-        }
+        .onChange(of: cloud.catalog?.catalogVersion) { _ in refreshPreview() }
         .onAppear {
             if UIApplication.shared.applicationState == .active { store.enter(cloud) }
         }
@@ -169,32 +121,46 @@ struct CloudScheduleEditor: View {
     private var topBar: some View {
         HStack {
             LobsterNavigationBackButton(action: back)
+            if dialog { Spacer(minLength: 4) }
             Text(dialog ? L10n.text("cloud.schedule.dialog") : (editing == nil ? L10n.text("cloud.schedule.new") : L10n.text("cloud.schedule.edit")))
                 .lobsterFont(size: 17, weight: .semibold)
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
-            if !dialog && editing == nil {
-                Button(L10n.text("cloud.schedule.dialog")) {
+            if dialog {
+                Color.clear.frame(width: LobsterTheme.Metrics.iconButton, height: 1)
+            } else if editing == nil {
+                Button {
                     replacing = true
                     phrase = draft.original ?? draft.prompt
                     dialog = true
-                }.frame(minHeight: 44).disabled(pending != nil)
+                } label: {
+                    Text(L10n.text("cloud.schedule.dialog"))
+                        .lobsterFont(size: 15, weight: .medium)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Capsule().fill(Color.secondary.opacity(0.09)))
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(pending != nil)
             }
         }.padding(.horizontal, 16).padding(.vertical, 6)
     }
 
     private var taskFields: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
             if let original = draft.original {
                 Text(L10n.text("cloud.schedule.original", original)).lobsterFont(size: 14).foregroundColor(.secondary)
             }
             Text(L10n.text("cloud.schedule.name")).lobsterFont(size: 15, weight: .medium)
             TextField(draft.suggestedTitle.isEmpty ? L10n.text("cloud.schedule.namePlaceholder") : draft.suggestedTitle, text: $draft.title)
+                .focused($focus, equals: .name)
+                .submitLabel(.next)
+                .onSubmit { focus = .prompt }
                 .frame(minHeight: 44).accessibilityIdentifier("schedule.name")
             Divider()
             Text(L10n.text("cloud.schedule.prompt")).lobsterFont(size: 15, weight: .medium)
             promptEditor
-                .focused($focus)
-                .frame(minHeight: 108)
+                .focused($focus, equals: .prompt)
+                .frame(minHeight: 88)
                 .overlay(alignment: .topLeading) {
                     if draft.prompt.isEmpty {
                         Text(L10n.text("cloud.schedule.promptPlaceholder"))
@@ -206,17 +172,19 @@ struct CloudScheduleEditor: View {
                 .accessibilityIdentifier("schedule.prompt")
                 .accessibilityLabel(Text(L10n.text("cloud.schedule.prompt")))
                 .accessibilityHint(Text(L10n.text("cloud.schedule.promptPlaceholder")))
-            Button { showModels = true } label: {
+            Button { present(.model) } label: {
                 HStack {
                     Image(systemName: "sparkles")
-                    Text(selected?.scheduleLabel ?? draft.model?.displayName ?? L10n.text("cloud.schedule.selectModel"))
-                    Image(systemName: "chevron.down").font(.caption)
-                }.frame(minHeight: 44)
-            }.foregroundColor(.primary)
-            if let error = draft.validation(policy: store.policy, mode: store.mode),
-               !draft.prompt.isEmpty || selected == nil {
-                Text(error).lobsterFont(size: 14).foregroundColor(LobsterTheme.Colors.catalogWarning)
+                    Text(draft.model?.scheduleLabel(in: store.mode) ?? L10n.text("cloud.schedule.selectModel"))
+                    Image(systemName: "chevron.down").font(.caption).foregroundColor(.secondary)
+                }
+                .lobsterFont(size: 15, weight: .medium)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Capsule().fill(Color.secondary.opacity(0.09)))
+                .frame(minHeight: 44).contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("schedule.model")
         }.scheduleCard()
     }
 
@@ -229,46 +197,139 @@ struct CloudScheduleEditor: View {
         }
     }
 
-    private var modelChoices: some View {
-        ScheduleSheet(title: L10n.text("cloud.schedule.model")) {
-            ScrollView {
+    private func present(_ next: SchedulePicker) {
+        focus = nil
+        picker = next
+    }
+
+    private func dismissPicker() { picker = nil }
+
+    @ViewBuilder private var pickerContent: some View {
+        switch picker {
+        case .frequency:
+            SchedulePanelScroll {
+                ForEach(ScheduleFrequency.allCases.filter { $0 != .unknown }, id: \.self) { item in
+                    if store.policy?.frequencies?.contains(item.rawValue) == true {
+                        let chosen = draft.frequency == item
+                        Button {
+                            draft.frequency = item
+                            dismissPicker()
+                        } label: {
+                            HStack {
+                                Text(item.label).lobsterFont(size: 17, weight: chosen ? .semibold : .regular)
+                                Spacer()
+                                if chosen { Image(systemName: "checkmark").font(.body.weight(.semibold)) }
+                            }
+                            .padding(.horizontal, 16).frame(minHeight: 52)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.secondary.opacity(chosen ? 0.12 : 0)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
+                        .accessibilityIdentifier("schedule.frequency." + item.rawValue)
+                    }
+                }
+            }.padding(.horizontal, 12)
+        case .monthDay:
+            SchedulePanelScroll {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 0)], spacing: 4) {
+                    ForEach(1...31, id: \.self) { day in
+                        let chosen = day == draft.dayOfMonth
+                        Button {
+                            draft.dayOfMonth = day
+                            dismissPicker()
+                        } label: {
+                            Text(String(day)).lobsterFont(size: 16, weight: .medium)
+                                .foregroundColor(chosen ? LobsterTheme.Colors.canvas : .primary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(Circle().fill(chosen ? LobsterTheme.Colors.primaryText : .clear))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
+                        .accessibilityIdentifier("schedule.day.\(day)")
+                    }
+                }.padding(.vertical, 8)
+            }.padding(.horizontal, 16)
+        case .model:
+            SchedulePanelScroll {
                 CloudModelPickerRows(models: store.mode?.models ?? [], unavailable: store.mode?.unavailablePresets ?? []) { model in
                     CloudModelChoice(title: model.displayName, icon: model.iconIdentity,
                                      pricing: ModelPickerPricing(limitedFree: false, subscriptionPriority: false, multiplier: model.costMultiplier),
                                      selected: selected == model) {
                         draft.model = model
-                        showModels = false
+                        dismissPicker()
                     }
                 }
             }
+        case .time:
+            ScheduleWheelPicker(value: $draft.localTime, time: true, dismiss: dismissPicker)
+        case .date:
+            ScheduleWheelPicker(value: $draft.date, time: false,
+                                minimum: store.clock.flatMap { draft.firstSelectableDate(now: $0.now) }, dismiss: dismissPicker)
+        case .validity:
+            ScheduleValidity(draft: $draft, now: store.clock?.now ?? Date(), dismiss: dismissPicker)
+        case .zone:
+            ScheduleZonePicker(zone: $draft.timeZone, date: ScheduleClock.parse(first) ?? store.clock?.now ?? Date(),
+                               dismiss: dismissPicker)
+        case nil:
+            EmptyView()
         }
     }
 
     private var period: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(L10n.text("cloud.schedule.period")).lobsterFont(size: 17, weight: .semibold)
-            choice(L10n.text("cloud.schedule.repeat"), draft.frequency.label) { showRepeats = true }.disabled(rangeLocked)
+            choice(.frequency, draft.frequency.label).disabled(rangeLocked)
             if draft.frequency == .weekly {
+                HStack(spacing: 10) {
+                    weekPreset(Set(1...5), label: L10n.text("cloud.schedule.weekdays"), id: "schedule.weekdays")
+                    weekPreset([6, 7], label: L10n.text("cloud.schedule.weekend"), id: "schedule.weekend")
+                }
                 weekdays
-                if draft.weekdays == Set(1...5) { Text(L10n.text("cloud.schedule.weekdays")).lobsterFont(size: 13).foregroundColor(.secondary) }
-                if draft.weekdays.isEmpty { Text(L10n.text("cloud.schedule.chooseDays")).foregroundColor(.secondary) }
             } else if draft.frequency == .monthly {
-                choice(L10n.text("cloud.schedule.date"), L10n.text("cloud.schedule.monthDay", draft.dayOfMonth)) { showDays = true }
+                choice(.monthDay, L10n.text("cloud.schedule.monthDay", draft.dayOfMonth))
                 if draft.dayOfMonth > 28 { Text(L10n.text("cloud.schedule.missingDay")).lobsterFont(size: 13).foregroundColor(.secondary) }
             } else if draft.frequency == .once {
-                ScheduleDatePicker(label: L10n.text("cloud.schedule.date"), value: $draft.date)
+                choice(.date, draft.date)
             }
             Divider()
-            choice(L10n.text("cloud.schedule.time"), draft.localTime.isEmpty ? L10n.text("cloud.schedule.choose") : draft.localTime) { showTime = true }
+            choice(.time, draft.localTime.isEmpty ? L10n.text("cloud.schedule.choose") : draft.localTime)
             if editing != nil {
-                choice(L10n.text("cloud.schedule.zone"), draft.timeZone) { showZone = true }
+                choice(.zone, draft.timeZone)
             }
             if draft.frequency != .once && (canChangeDates || draft.startDate != nil) {
-                choice(L10n.text("cloud.schedule.validity"), draft.startDate.map { $0 + " – " + (draft.endDate ?? "") } ?? L10n.text("cloud.schedule.forever")) {
-                    showDates = true
-                }.disabled(!canChangeDates)
+                Divider()
+                choice(.validity, draft.startDate.map { $0 + " – " + (draft.endDate ?? "") } ?? L10n.text("cloud.schedule.forever"))
+                    .disabled(!canChangeDates)
+            }
+            if let data = preview, draft.rule != nil, previewIssue == nil,
+               data.fireTimes.count > 1 || data.warnings.contains("DST_GAP") || data.warnings.contains("DST_OVERLAP") {
+                Divider()
+                previewDetails(data)
+                    .redacted(reason: first == nil ? .placeholder : [])
+                    .disabled(first == nil)
+                    .accessibilityHidden(first == nil)
             }
         }.scheduleCard()
+    }
+
+    private func weekPreset(_ days: Set<Int>, label: String, id: String) -> some View {
+        let chosen = draft.weekdays == days
+        return Button { draft.weekdays = days } label: {
+            HStack(spacing: 4) {
+                if chosen { Image(systemName: "checkmark").font(.caption.weight(.semibold)) }
+                Text(label)
+            }
+            .lobsterFont(size: 14, weight: chosen ? .semibold : .regular)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(Capsule().fill(Color.secondary.opacity(chosen ? 0.16 : 0.07)))
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .accessibilityIdentifier(id)
     }
 
     private var weekdays: some View {
@@ -282,11 +343,15 @@ struct CloudScheduleEditor: View {
                     Text(ScheduleRule.weekday(day, long: wrapped))
                         .lobsterFont(size: 13, weight: .medium).minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundColor(selected ? .blue : .primary)
-                        .background(Capsule().fill(selected ? Color.blue.opacity(0.12) : .clear))
+                        .foregroundColor(selected ? LobsterTheme.Colors.canvas : .primary)
+                        .background(Capsule().fill(selected ? LobsterTheme.Colors.primaryText : Color.secondary.opacity(0.08))
+                            .padding(3))
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel(Text(ScheduleRule.weekday(day, long: true)))
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("schedule.weekday.\(day)")
             }
         }.background(GeometryReader { proxy in
             Color.clear.onAppear { weekdayWidth = proxy.size.width }
@@ -294,30 +359,44 @@ struct CloudScheduleEditor: View {
         })
     }
 
-    private func choice(_ title: String, _ value: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(title)
-                Spacer()
+    private func choice(_ field: SchedulePicker, _ value: String) -> some View {
+        Button { present(field) } label: {
+            HStack(spacing: 8) {
+                Text(field.label).layoutPriority(1)
+                Spacer(minLength: 4)
                 Text(value).foregroundColor(.secondary).multilineTextAlignment(.trailing)
                 Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
-            }.frame(minHeight: 44).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(field.identifier)
     }
 
     private func previewDetails(_ data: SchedulePreview) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if data.fireTimes.count > 1 {
-                DisclosureGroup(L10n.text("cloud.schedule.upcoming"), isExpanded: $showMore) {
+                Button { showMore.toggle() } label: {
+                    HStack {
+                        Text(L10n.text("cloud.schedule.upcoming"))
+                        Spacer()
+                        Image(systemName: showMore ? "chevron.up" : "chevron.down").font(.caption)
+                    }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .accessibilityIdentifier("schedule.upcoming")
+                .accessibilityHint(Text(L10n.text(showMore ? "cloud.schedule.collapse" : "cloud.schedule.expand")))
+                if showMore {
                     ForEach(data.fireTimes.prefix(3), id: \.self) { value in
-                        Text(ScheduleClock.display(value, zone: draft.timeZone)).padding(.vertical, 5)
+                        Text(ScheduleClock.display(value, zone: draft.timeZone)).monospacedDigit().padding(.vertical, 5)
                     }
                 }
             }
-            if data.warnings.contains("MISSING_MONTH_DAY") { Text(L10n.text("cloud.schedule.missingDay")) }
             if data.warnings.contains("DST_GAP") { Text(L10n.text("cloud.schedule.dstGap")) }
             if data.warnings.contains("DST_OVERLAP") { Text(L10n.text("cloud.schedule.dstOverlap")) }
-        }.lobsterFont(size: 14).scheduleCard()
+        }.lobsterFont(size: 14)
     }
 
     @ViewBuilder private func changed(_ latest: CloudSchedule) -> some View {
@@ -341,29 +420,78 @@ struct CloudScheduleEditor: View {
         refreshPreview()
     }
 
+    private func fixField(_ field: ScheduleDraft.Field) {
+        if field == .model { present(.model) }
+        else { focus = field }
+    }
+
+    private func fixButton(_ text: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(text).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption)
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(LobsterTheme.Colors.catalogWarning)
+    }
+
+    @ViewBuilder private var previewStatus: some View {
+        if let first {
+            Button { present(.time) } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock")
+                        Text(L10n.text("cloud.schedule.next", ScheduleClock.display(first, zone: draft.timeZone)))
+                            .lobsterFont(size: 14, weight: .medium)
+                        Spacer(minLength: 0)
+                        Image(systemName: "pencil").font(.body).foregroundColor(.secondary)
+                    }
+                    Text(L10n.text("cloud.schedule.cost", store.space)).foregroundColor(.secondary)
+                }
+                .multilineTextAlignment(.leading).frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(Text(L10n.text("cloud.schedule.pickTime")))
+            .accessibilityIdentifier("schedule.nextTime")
+        } else if let previewIssue {
+            switch previewIssue {
+            case .server(_,48013,_,_), .server(_,48024,_,_):
+                fixButton(previewIssue.scheduleMessage) {
+                    if draft.frequency == .once { present(.date) }
+                    else if canChangeDates && draft.startDate != nil { present(.validity) }
+                    else { present(.time) }
+                }
+            default:
+                Button(previewIssue.scheduleMessage + " · " + L10n.text("common.retry")) { refreshPreview() }
+                    .multilineTextAlignment(.leading).frame(minHeight: 44)
+            }
+        } else if draft.localTime.isEmpty {
+            fixButton(draft.timeIssue ?? L10n.text("cloud.schedule.chooseTime")) { present(.time) }
+                .accessibilityIdentifier("schedule.chooseTime")
+        } else if draft.frequency == .weekly && draft.weekdays.isEmpty {
+            Text(L10n.text("cloud.schedule.chooseDays")).foregroundColor(LobsterTheme.Colors.catalogWarning)
+        } else if draft.rule == nil {
+            Text(L10n.text("cloud.schedule.invalidTime"))
+        } else {
+            Text(L10n.text("cloud.schedule.calculating")).frame(minHeight: 44)
+        }
+    }
+
     private var footer: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let pending {
                 SchedulePendingView(store: store, intent: pending)
             } else {
                 if let issue { Text(issue).foregroundColor(LobsterTheme.Colors.catalogWarning) }
-                if let first {
-                    Text(L10n.text("cloud.schedule.next", ScheduleClock.display(first, zone: draft.timeZone)))
-                        .lobsterFont(size: 14, weight: .medium)
-                } else if let issue = previewIssue {
-                    Button(issue + " · " + L10n.text("common.retry")) { refreshPreview() }
-                        .multilineTextAlignment(.leading).frame(minHeight: 44)
-                } else if draft.rule == nil {
-                    if draft.localTime.isEmpty {
-                        Text(draft.timeIssue ?? L10n.text("cloud.schedule.chooseTime"))
-                    } else if draft.frequency == .weekly && draft.weekdays.isEmpty {
-                        Text(L10n.text("cloud.schedule.chooseDays"))
-                    } else {
-                        Text(L10n.text("cloud.schedule.invalidTime"))
-                    }
-                } else { Text(L10n.text("cloud.schedule.calculating")) }
+                previewStatus
+                if let fieldIssue, fieldIssue.field != .prompt || !draft.prompt.isEmpty || !draft.title.isEmpty {
+                    fixButton(fieldIssue.message) { fixField(fieldIssue.field) }
+                        .accessibilityIdentifier("schedule.fixField")
+                }
                 if editing?.status == .paused || editing?.status == .blocked { Text(L10n.text("cloud.schedule.remainsPaused")) }
-                Text(L10n.text("cloud.schedule.cost", store.space)).foregroundColor(.secondary)
                 Button(action: save) { Text(submitLabel).schedulePrimary() }
                     .opacity(ready ? 1 : 0.4).disabled(!ready)
                     .accessibilityIdentifier("schedule.submit")
@@ -372,18 +500,29 @@ struct CloudScheduleEditor: View {
         .lobsterFont(size: 13)
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(LobsterTheme.Colors.elevatedSurface.ignoresSafeArea(edges: .bottom))
+        .overlay(alignment: .top) { Divider() }
     }
 
     private func back() {
         if dialog { exitDialog(); return }
         guard pending == nil, draft != route.draft else { close(nil); return }
+        confirmDiscard { close(nil) }
+    }
+
+    private func confirmDiscard(_ discard: @escaping () -> Void) {
         confirmation = ScheduleConfirmation(title: L10n.text("cloud.schedule.discard"), message: L10n.text("cloud.schedule.discardMessage"),
-                                            action: L10n.text("cloud.schedule.discardAction"), destructive: true) { close(nil) }
+                                            action: L10n.text("cloud.schedule.discardAction"), destructive: true, confirm: discard)
     }
 
     private func exitDialog() {
-        if replacing { dialog = false }
-        else { close(nil) }
+        let initial = replacing ? (draft.original ?? draft.prompt) : (route.seed ?? "")
+        let leave = {
+            if replacing { dialog = false }
+            else { close(nil) }
+        }
+        if phrase != initial && !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            confirmDiscard(leave)
+        } else { leave() }
     }
 
     private func parse(_ text: String) {
@@ -417,7 +556,7 @@ struct CloudScheduleEditor: View {
                 previewClock = ScheduleClock(response.serverNow)
                 previewRule = rule
                 preview = response
-            case .failure(let error): previewIssue = error.scheduleMessage
+            case .failure(let error): previewIssue = error
             }
         }
     }
@@ -456,89 +595,187 @@ struct CloudScheduleEditor: View {
 
 private struct ScheduleDialog: View {
     @Binding var text: String
+    let canGenerate: Bool
     let cancel: () -> Void
     let generate: (String) -> Void
     @State private var voice = VoiceInputController()
     @State private var replace: String?
     @State private var attachments: [HomeAttachment] = []
+    @State private var focusRequest = 0
 
     var body: some View {
-        VStack(spacing: 12) {
-            ScrollView {
-                VStack(spacing: 12) {
-                    ForEach([L10n.text("cloud.schedule.example1"), L10n.text("cloud.schedule.example2"), L10n.text("cloud.schedule.example3")], id: \.self) { value in
-                        Button {
-                            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = value }
-                            else { replace = value }
-                        } label: {
-                            HStack {
-                                Text(value).multilineTextAlignment(.leading)
-                                Spacer()
-                                Image(systemName: "arrow.down.left")
-                            }.scheduleCard()
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }
-            Text(L10n.text("cloud.schedule.draftHint")).lobsterFont(size: 13).foregroundColor(.secondary)
-            TaskComposer(draft: $text, placeholder: L10n.text("cloud.schedule.dialogPlaceholder"), voiceInput: voice, attachments: $attachments,
-                         canSend: true, canStartVoiceInput: true, onEditingEnded: {}, toggleAttachmentMenu: {},
-                         submitRemoteTask: { _,_,_ in false }, stopControl: nil,
-                         draftSubmission: { value in
-                             guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-                             voice.cancel()
-                             generate(value)
-                             return true
-                         }, showsAttachmentButton: false,
-                         contextHeader: AnyView(
-                            Button { voice.cancel(); cancel() } label: {
-                                HStack { LobsterIcon(.activitySchedule, size: 16); Text(L10n.text("cloud.schedule.title")); Image(systemName: "xmark") }
-                                    .lobsterFont(size: 14).padding(.horizontal, 12).frame(minHeight: 44)
-                                    .background(Capsule().fill(Color.secondary.opacity(0.1)))
-                            }.foregroundColor(.primary).accessibilityLabel(Text(L10n.text("cloud.schedule.removeTag")))
-                         ))
+        VStack(spacing: 8) {
+            suggestions
+            TaskComposer(
+                draft: $text, placeholder: L10n.text("cloud.schedule.dialogPlaceholder"),
+                voiceInput: voice, attachments: $attachments, canSend: canGenerate, canStartVoiceInput: true,
+                onEditingEnded: {}, toggleAttachmentMenu: {}, submitRemoteTask: { _,_,_ in false }, stopControl: nil,
+                draftAction: .init(tag: AnyView(tag), title: L10n.text("cloud.schedule.generate")) { value in
+                    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                    voice.cancel()
+                    generate(value)
+                    return true
+                },
+                showsAttachmentButton: false, focusRequestToken: focusRequest
+            )
+            Text(L10n.text(canGenerate ? "cloud.schedule.draftHint" : "cloud.schedule.clockUnavailable"))
+                .lobsterFont(size: 12)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
         }
-        .padding(16)
+        .padding(.bottom, 6)
+        .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
         .onDisappear { voice.cancel() }
         .alert(L10n.text("cloud.schedule.replaceText"), isPresented: Binding(get: { replace != nil }, set: { if !$0 { replace = nil } })) {
-            Button(L10n.text("cloud.schedule.replaceAction")) { if let replace { text = replace } }
+            Button(L10n.text("cloud.schedule.replaceAction")) { if let replace { fill(replace) } }
             Button(L10n.text("common.cancel"), role: .cancel) {}
+        }
+    }
+
+    private var tag: some View {
+        Button {
+            voice.cancel()
+            cancel()
+        } label: {
+            HStack(spacing: 5) {
+                LobsterIcon(.activitySchedule, size: 16)
+                Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 14, weight: .medium)
+                LobsterIcon(.close, size: 14)
+            }
+            .foregroundColor(LobsterTheme.Colors.accent)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Capsule().fill(LobsterTheme.Colors.accent.opacity(0.11)))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .accessibilityLabel(Text(L10n.text("cloud.schedule.removeTag")))
+        .accessibilityIdentifier("schedule.dialog.tag")
+    }
+
+    private var suggestions: some View {
+        GeometryReader { proxy in
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if proxy.size.height >= 240 {
+                        Text(L10n.text("cloud.schedule.dialogHeading"))
+                            .lobsterFont(size: 24, weight: .semibold)
+                            .foregroundColor(LobsterTheme.Colors.titleText)
+                            .padding(.bottom, 10)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    example(L10n.text("cloud.schedule.example1"), icon: "newspaper", tint: LobsterTheme.Colors.recommendationBlue)
+                    example(L10n.text("cloud.schedule.example2"), icon: "map", tint: LobsterTheme.Colors.recommendationGreen)
+                    example(L10n.text("cloud.schedule.example3"), icon: "list.bullet.rectangle", tint: LobsterTheme.Colors.recommendationViolet)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .leading)
+                .background(Color.clear.contentShape(Rectangle()).onTapGesture { dismissConversationKeyboard() })
+            }
+        }
+    }
+
+    private func example(_ value: String, icon: String, tint: Color) -> some View {
+        Button {
+            let current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.isEmpty || text == value { fill(value) }
+            else { replace = value }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: icon).font(.system(size: 16)).frame(width: 19).foregroundColor(tint)
+                Text(value).lobsterFont(size: 15).multilineTextAlignment(.leading)
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                LobsterIcon(.arrowDownLeft, size: 16).foregroundColor(LobsterTheme.Colors.secondaryText)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(minHeight: 46)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(LobsterTheme.Colors.elevatedSurface))
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .accessibilityLabel(Text(value))
+    }
+
+    private func fill(_ value: String) {
+        text = value
+        focusRequest += 1
+    }
+}
+
+private enum SchedulePicker: String {
+    case frequency = "repeat", monthDay, date, time, validity, zone, model
+
+    var identifier: String { "schedule." + rawValue }
+
+    var label: String {
+        switch self {
+        case .frequency: return L10n.text("cloud.schedule.repeat")
+        case .monthDay, .date: return L10n.text("cloud.schedule.date")
+        case .time: return L10n.text("cloud.schedule.time")
+        case .validity: return L10n.text("cloud.schedule.validity")
+        case .zone: return L10n.text("cloud.schedule.zone")
+        case .model: return L10n.text("cloud.schedule.model")
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .frequency: return L10n.text("cloud.schedule.pickFrequency")
+        case .monthDay: return L10n.text("cloud.schedule.monthDayPicker")
+        case .date: return L10n.text("cloud.schedule.pickDate")
+        case .time: return L10n.text("cloud.schedule.pickTime")
+        case .model: return L10n.source("选择模型")
+        default: return label
         }
     }
 }
 
-private struct ScheduleSheet<Content: View>: View {
-    let title: String
+/// Use the content's natural height until the available viewport is full.
+struct SchedulePanelScroll<Content: View>: View {
     @ViewBuilder let content: () -> Content
-    @Environment(\.dismiss) private var dismiss
+    @State private var height: CGFloat?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack {
-            HStack {
-                Text(title).lobsterFont(size: 18, weight: .semibold)
-                Spacer()
-                Button(L10n.text("common.cancel")) { dismiss() }.frame(minHeight: 44)
-            }
-            content()
-            Spacer(minLength: 0)
-        }.padding(16).lobsterDuoPageInset()
+        if #available(iOS 16.4, *) {
+            scroll.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+        } else {
+            scroll
+        }
+    }
+
+    private var scroll: some View {
+        ScrollView {
+            VStack(spacing: 0) { content() }
+                .frame(maxWidth: .infinity)
+                .background(GeometryReader { proxy in
+                    Color.clear.onAppear { height = proxy.size.height }
+                        .onChange(of: proxy.size.height) { height = $0 }
+                })
+        }
+        .frame(maxHeight: height ?? 216)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: height)
     }
 }
 
 private struct ScheduleZonePicker: View {
     @Binding var zone: String
     let date: Date
-    @Environment(\.dismiss) private var dismiss
+    let dismiss: () -> Void
     @State private var search = ""
     var body: some View {
-        ScheduleSheet(title: L10n.text("cloud.schedule.zone")) {
-            TextField(L10n.text("cloud.schedule.searchZone"), text: $search).textFieldStyle(.roundedBorder)
-            List((["UTC"] + TimeZone.knownTimeZoneIdentifiers.filter { $0.contains("/") }).filter { (search.isEmpty || label($0).localizedCaseInsensitiveContains(search)) }, id: \.self) { id in
-                Button { zone = id; dismiss() } label: {
-                    HStack { Text(label(id)); Spacer(); if zone == id { Image(systemName: "checkmark") } }
-                }
-            }.listStyle(.plain)
-        }
+        TextField(L10n.text("cloud.schedule.searchZone"), text: $search)
+            .textFieldStyle(.roundedBorder)
+            .padding(.horizontal, 20).padding(.vertical, 8)
+        List((["UTC"] + TimeZone.knownTimeZoneIdentifiers.filter { $0.contains("/") }).filter { search.isEmpty || label($0).localizedCaseInsensitiveContains(search) }, id: \.self) { id in
+            Button { zone = id; dismiss() } label: {
+                HStack { Text(label(id)); Spacer(); if zone == id { Image(systemName: "checkmark") } }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(zone == id ? .isSelected : [])
+            .listRowBackground(LobsterTheme.Colors.modalSurface)
+        }.listStyle(.plain)
     }
 
     private func label(_ name: String) -> String {
@@ -549,66 +786,161 @@ private struct ScheduleZonePicker: View {
     }
 }
 
-private struct ScheduleTimePicker: View {
-    @Binding var value: String
-    @State private var selection: Date = ScheduleDraft.format("HH:mm").date(from: "09:00")!
-    @Environment(\.dismiss) private var dismiss
+private struct SchedulePickerConfirm: View {
+    var enabled = true
+    let action: () -> Void
+
     var body: some View {
-        ScheduleSheet(title: L10n.text("cloud.schedule.time")) {
-            DatePicker(L10n.text("cloud.schedule.time"), selection: $selection, displayedComponents: .hourAndMinute)
-                .datePickerStyle(.wheel).labelsHidden().environment(\.timeZone, ScheduleDraft.gmt)
-            Button { value = ScheduleDraft.format("HH:mm").string(from: selection); dismiss() } label: {
-                Text(L10n.text("common.done")).schedulePrimary()
-            }
-        }.onAppear { if let time = ScheduleDraft.format("HH:mm").date(from: value) { selection = time } }
+        Button(action: action) { Text(L10n.source("确定")).schedulePrimary() }
+            .disabled(!enabled).opacity(enabled ? 1 : 0.4)
+            .padding(.horizontal, 20).padding(.top, 12)
+            .layoutPriority(1)
+            .accessibilityIdentifier("schedule.picker.confirm")
     }
 }
 
-private struct ScheduleDatePicker: View {
+private struct ScheduleWheel: View {
     let label: String
-    @Binding var value: String
-    private let format = ScheduleDraft.format("yyyy-MM-dd")
+    @Binding var value: Date
+    var time = false
+    var minimum: Date = .distantPast
 
     var body: some View {
-        DatePicker(label, selection: Binding(get: { format.date(from: value) ?? Date() },
-                                            set: { value = format.string(from: $0) }), displayedComponents: .date)
+        DatePicker(label, selection: $value, in: minimum..., displayedComponents: time ? .hourAndMinute : .date)
+            .datePickerStyle(.wheel).labelsHidden()
+            // Match the 24-hour time displayed on the schedule, including on 12-hour devices.
+            .environment(\.locale, time ? Locale(identifier: L10n.language == .english ? "en_GB" : "zh_CN") : L10n.locale)
             .environment(\.calendar, Calendar(identifier: .gregorian))
             .environment(\.timeZone, ScheduleDraft.gmt)
-            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+private struct ScheduleWheelPicker: View {
+    @Binding var value: String
+    let time: Bool
+    let minimum: Date
+    let dismiss: () -> Void
+    @State private var selection: Date
+    private let format: DateFormatter
+
+    init(value: Binding<String>, time: Bool, minimum: Date? = nil, dismiss: @escaping () -> Void) {
+        _value = value
+        self.time = time
+        self.minimum = minimum ?? .distantPast
+        self.dismiss = dismiss
+        let formatter = ScheduleDraft.format(time ? "HH:mm" : "yyyy-MM-dd")
+        format = formatter
+        let initial = time && value.wrappedValue.isEmpty ? "09:00" : value.wrappedValue
+        _selection = State(initialValue: max(self.minimum, formatter.date(from: initial) ?? Date()))
+    }
+
+    var body: some View {
+        SchedulePanelScroll {
+            ScheduleWheel(label: time ? SchedulePicker.time.label : SchedulePicker.date.label, value: $selection,
+                          time: time, minimum: minimum)
+        }
+        SchedulePickerConfirm {
+            value = format.string(from: selection)
+            dismiss()
+        }
     }
 }
 
 private struct ScheduleValidity: View {
+    private enum Boundary { case start, end }
     @Binding var draft: ScheduleDraft
-    @State private var custom = false
-    @State private var start = ""
-    @State private var end = ""
-    let now: Date
-    @Environment(\.dismiss) private var dismiss
+    let dismiss: () -> Void
+    @State private var custom: Bool
+    @State private var start: Date
+    @State private var end: Date
+    @State private var editing: Boundary?
+    private let format = ScheduleDraft.format("yyyy-MM-dd")
+
+    init(draft: Binding<ScheduleDraft>, now: Date, dismiss: @escaping () -> Void) {
+        _draft = draft
+        self.dismiss = dismiss
+        let rule = draft.wrappedValue
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: rule.timeZone) ?? .current
+        let localDate = ScheduleDraft.format("yyyy-MM-dd", zone: calendar.timeZone)
+        let weekLater = calendar.date(byAdding: .day, value: 7, to: now) ?? now
+        _custom = State(initialValue: rule.startDate != nil)
+        _start = State(initialValue: format.date(from: rule.startDate ?? localDate.string(from: now)) ?? now)
+        _end = State(initialValue: format.date(from: rule.endDate ?? localDate.string(from: weekLater)) ?? weekLater)
+    }
+
     var body: some View {
-        ScheduleSheet(title: L10n.text("cloud.schedule.validity")) {
-            Picker(L10n.text("cloud.schedule.validity"), selection: $custom) {
-                Text(L10n.text("cloud.schedule.forever")).tag(false)
-                Text(L10n.text("cloud.schedule.customRange")).tag(true)
-            }.pickerStyle(.segmented)
-            if custom {
-                ScheduleDatePicker(label: L10n.text("cloud.schedule.start"), value: $start)
-                ScheduleDatePicker(label: L10n.text("cloud.schedule.end"), value: $end)
-                Text(L10n.text("cloud.schedule.inclusive")).foregroundColor(.secondary)
-                if end < start { Text(L10n.text("cloud.schedule.invalidRange")).foregroundColor(.red) }
+        SchedulePanelScroll {
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    option(false, label: L10n.text("cloud.schedule.forever"))
+                    option(true, label: L10n.text("cloud.schedule.customRange"))
+                }
+                if custom {
+                    VStack(spacing: 0) {
+                        row(.start, date: start)
+                        Divider()
+                        row(.end, date: end)
+                    }
+                    .padding(.horizontal, 14)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.secondary.opacity(0.08)))
+                    if let editing {
+                        ScheduleWheel(label: label(editing), value: editing == .start ? $start : $end)
+                            .id(editing)
+                    }
+                }
             }
-            Button {
-                draft.startDate = custom ? start : nil
-                draft.endDate = custom ? end : nil
-                dismiss()
-            } label: { Text(L10n.text("common.done")).schedulePrimary() }.disabled(custom && end < start)
-        }.onAppear {
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = TimeZone(identifier: draft.timeZone) ?? .current
-            let format = ScheduleDraft.format("yyyy-MM-dd", zone: calendar.timeZone)
-            custom = draft.startDate != nil
-            start = draft.startDate ?? format.string(from: now)
-            end = draft.endDate ?? format.string(from: calendar.date(byAdding: .day, value: 7, to: now) ?? now)
+            .padding(.horizontal, 20).padding(.vertical, 8)
         }
+        if custom {
+            Text(end < start ? L10n.text("cloud.schedule.invalidRange") : L10n.text("cloud.schedule.inclusive"))
+                .lobsterFont(size: 13)
+                .foregroundColor(end < start ? LobsterTheme.Colors.catalogWarning : .secondary)
+                .padding(.horizontal, 20)
+                .layoutPriority(1)
+        }
+        SchedulePickerConfirm(enabled: !custom || end >= start) {
+            draft.startDate = custom ? format.string(from: start) : nil
+            draft.endDate = custom ? format.string(from: end) : nil
+            dismiss()
+        }
+    }
+
+    private func option(_ value: Bool, label: String) -> some View {
+        Button {
+            custom = value
+            if !value { editing = nil }
+        } label: {
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            Text(label).lobsterFont(size: 16, weight: custom == value ? .semibold : .regular)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(shape.fill(Color.secondary.opacity(0.08)))
+                .overlay(shape.stroke(custom == value ? LobsterTheme.Colors.primaryText : .clear, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(custom == value ? .isSelected : [])
+        .accessibilityIdentifier(value ? "schedule.validity.custom" : "schedule.validity.forever")
+    }
+
+    private func label(_ boundary: Boundary) -> String {
+        boundary == .start ? L10n.text("cloud.schedule.start") : L10n.text("cloud.schedule.end")
+    }
+
+    private func row(_ boundary: Boundary, date: Date) -> some View {
+        Button { editing = editing == boundary ? nil : boundary } label: {
+            HStack {
+                Text(label(boundary))
+                Spacer()
+                Text(format.string(from: date)).monospacedDigit()
+                Image(systemName: editing == boundary ? "chevron.down" : "chevron.right").font(.caption)
+            }
+            .lobsterFont(size: 16, weight: editing == boundary ? .semibold : .regular)
+            .frame(minHeight: 50).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(editing == boundary ? .isSelected : [])
+        .accessibilityIdentifier(boundary == .start ? "schedule.validity.start" : "schedule.validity.end")
     }
 }

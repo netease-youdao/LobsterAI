@@ -3225,6 +3225,48 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertEqual(cloud.tasks.first?.run?.runId, "next")
     }
 
+    func testCloudDrawerIdentifiesScheduleLaunchesByRunAndKeepsOriginAcrossFollowups() throws {
+        func row(_ fields: String, id: String = "a", version: String = "1") throws -> CloudTaskSummary {
+            let json = #"{"id":"\#(id)","title":"Weather · 12/16 09:00 手动","version":"\#(version)","canContinue":true,\#(fields)}"#
+            return try JSONDecoder().decode(CloudTaskSummary.self, from: Data(json.utf8))
+        }
+        let automatic = try row(#""latestRunId":"run_sch_auto""#)
+        let manual = try row(#""run":{"runId":"run_sch_manual","status":"running"}"#)
+        let followup = try row(#""latestRunId":"run_next""#, version: "2")
+        XCTAssertTrue(automatic.isScheduledTask)
+        XCTAssertTrue(manual.isScheduledTask)
+        XCTAssertFalse(followup.isScheduledTask)
+        XCTAssertFalse(try row(#""run":null"#, id: "b").reconciled(with: automatic).isScheduledTask)
+        let merged = followup.reconciled(with: automatic)
+        XCTAssertTrue(merged.isScheduledTask)
+        XCTAssertEqual(merged.latestRunId, "run_next")
+        XCTAssertTrue(automatic.reconciled(with: followup).isScheduledTask)
+        let data = try JSONEncoder().encode(merged)
+        XCTAssertTrue(try JSONDecoder().decode(CloudTaskSummary.self, from: data).isScheduledTask)
+    }
+
+    func testCloudDrawerRecoversScheduleOriginFromLoadedMessages() throws {
+        let task = #"{"id":"a","title":"Renamed","version":"3","canContinue":true,"latestRunId":"run_next"}"#
+        let empty = #"{"snapshotId":"s","snapshotSeq":"3","items":[]}"#
+        let messages = #"{"snapshotId":"s","snapshotSeq":"3","items":[{"runId":"run_sch_first"},{"runId":"run_next"}]}"#
+        let json = #"{"task":\#(task),"snapshotId":"s","snapshotSeq":"3","messages":\#(messages),"tools":\#(empty),"questions":\#(empty),"artifacts":\#(empty)}"#
+        var snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data(json.utf8))
+        let known = snapshot.listSummary(keeping: nil)
+        XCTAssertTrue(known.isScheduledTask)
+        snapshot.messages.items.removeFirst()
+        XCTAssertFalse(snapshot.listSummary(keeping: nil).isScheduledTask)
+        XCTAssertTrue(snapshot.listSummary(keeping: known).isScheduledTask)
+    }
+
+    func testCloudDrawerHonorsListOriginWithoutHavingSeenFirstRun() throws {
+        let items = #"[{"id":"a","title":"Report","version":"4","canContinue":true,"isScheduledTask":true,"latestRunId":"run_followup"},{"id":"b","title":"Report","version":"2","canContinue":true,"isScheduledTask":false}]"#
+        let page = try JSONDecoder().decode(CloudTaskList.self, from: Data(#"{"items":\#(items)}"#.utf8))
+        XCTAssertEqual(page.items.map(\.isScheduledTask), [true, false])
+        let update = CloudTaskSummary(id: "a", title: "Renamed", version: "5", canContinue: true, latestRunId: "run_next")
+        XCTAssertTrue(update.reconciled(with: page.items[0]).isScheduledTask)
+        XCTAssertTrue(page.items[0].reconciled(with: update).isScheduledTask)
+    }
+
     func testCloudLegacyListDistinguishesMissingRunFromExplicitNull() throws {
         func row(_ run: String) throws -> CloudTaskSummary {
             let json = #"{"id":"t","title":"Task","version":"2","canContinue":false,"latestRunId":"r"\#(run)}"#

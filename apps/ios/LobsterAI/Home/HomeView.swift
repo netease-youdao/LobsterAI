@@ -3612,6 +3612,12 @@ private struct VoiceDictationTimer: View {
 }
 
 struct TaskComposer: View {
+    struct DraftAction {
+        let tag: AnyView
+        let title: String
+        let submit: (String) -> Bool
+    }
+
     @Binding var draft: String
     let placeholder: String
     @ObservedObject var voiceInput: VoiceInputController
@@ -3623,7 +3629,7 @@ struct TaskComposer: View {
     let toggleAttachmentMenu: () -> Void
     let submitRemoteTask: (String, Bool, AnalyticsOperation) -> Bool
     let stopControl: TaskComposerStopControl?
-    var draftSubmission: ((String) -> Bool)?
+    var draftAction: DraftAction?
     var analyticsPage: String = "new_task"
     var showsAttachmentButton = true
     var skillSelection: ComposerSkillSelection? = nil
@@ -3666,7 +3672,7 @@ struct TaskComposer: View {
     }
 
     private var reservedComposerHeight: CGFloat {
-        220 + (contextHeader == nil ? 0 : 38) + (attachments.isEmpty ? 0 : 80)
+        220 + (contextHeader == nil ? 0 : 38) + (draftAction == nil ? 0 : 44) + (attachments.isEmpty ? 0 : 80)
     }
 
     private var skillFont: UIFont { LobsterTypography.secondaryBody.uiFont(at: skillFontSize) }
@@ -3774,6 +3780,11 @@ struct TaskComposer: View {
 
     private var composerBody: some View {
         VStack(spacing: 0) {
+            if let draftAction {
+                draftAction.tag
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             skillStrip
             if !attachments.isEmpty {
                 AttachmentPreviewStrip(attachments: attachments, remove: removeAttachment)
@@ -3950,7 +3961,7 @@ struct TaskComposer: View {
     }
 
     private var showsExpandedEditor: Bool {
-        composerLayout.isExpanded || (showsVoiceDraftPreview && !draft.isEmpty)
+        composerLayout.isExpanded || ((draftAction != nil || showsVoiceDraftPreview) && !draft.isEmpty)
     }
 
     private var inlineEditorHeight: CGFloat {
@@ -3961,7 +3972,7 @@ struct TaskComposer: View {
     }
 
     private var showsExpandButton: Bool {
-        composerLayout.isExpanded && editorHeight >= maximumEditorHeight
+        (composerLayout.isExpanded || draftAction != nil) && editorHeight >= maximumEditorHeight
     }
 
     private func updateEditorViewport(from notification: Notification) {
@@ -4008,7 +4019,7 @@ struct TaskComposer: View {
                         maximumHeight: maximumEditorHeight,
                         reservesResizeButton: showsExpandButton && !isVoiceDictating,
                         allowsFocus: isContentEnabled && !isBodyInputLocked && !isExpanded && !isVoiceDictating && !isPreparingVoiceInput,
-                        allowsUnfocusedScroll: showsVoiceDraftPreview && !draft.isEmpty && !isVoiceDictating,
+                        allowsUnfocusedScroll: (draftAction != nil || showsVoiceDraftPreview) && !draft.isEmpty && !isVoiceDictating,
                         onEditingEnded: onEditingEnded,
                         onSubmit: submit,
                         inputSession: editorInput
@@ -4070,7 +4081,9 @@ struct TaskComposer: View {
     private var composerToolbarRow: some View {
         // Unified floating toolbar: attachments, inline model & skills chips, voice, morphing send/stop.
         HStack(spacing: 4) {
-            if showsAttachmentButton {
+            if draftAction != nil {
+                voiceInputButton
+            } else if showsAttachmentButton {
                 attachmentButton
             }
             if let inlineModelChip {
@@ -4082,11 +4095,34 @@ struct TaskComposer: View {
                     .layoutPriority(2)
             }
             Spacer(minLength: 4)
-            composerTrailingControls
+            if let draftAction {
+                draftButton(draftAction.title)
+            } else {
+                composerTrailingControls
+            }
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
         .padding(.top, 2)
+    }
+
+    private func draftButton(_ title: String) -> some View {
+        let ready = canSubmit && canSend
+        return Button(action: submit) {
+            HStack(spacing: 5) {
+                Text(title).lobsterFont(size: 14, weight: .semibold)
+                LobsterIcon(.arrowUp, size: 16).accessibilityHidden(true)
+            }
+            .foregroundColor(ready ? LobsterTheme.Colors.composerSendForeground : LobsterTheme.Colors.secondaryText)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .frame(minHeight: 34)
+            .background(Capsule().fill(ready ? LobsterTheme.Colors.composerSendBackground : LobsterTheme.Colors.composerSendDisabledBackground))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .disabled(!ready)
     }
 
     private var composerTrailingControls: some View {
@@ -4236,7 +4272,7 @@ struct TaskComposer: View {
             }
             .buttonStyle(LobsterScalePressStyle())
             .disabled(!ready)
-            .accessibility(label: Text(draftSubmission == nil ? L10n.source("发送") : L10n.text("cloud.schedule.generate")))
+            .accessibility(label: Text(L10n.source("发送")))
         }
     }
 
@@ -4478,8 +4514,8 @@ struct TaskComposer: View {
         // never rendered in SwiftUI. Accept that next model value as authoritative.
         (editorInput.focusedEditor?.delegate as? ComposerTextEditor.Coordinator)?.prepareForSubmission()
         let accepted: Bool
-        if let draftSubmission {
-            accepted = draftSubmission(draft)
+        if let draftAction {
+            accepted = draftAction.submit(draft)
         } else {
             let attempt = AppAnalytics.begin(.inputSubmit, [.page: analyticsPage,
                 .conversationState: ["conversation", "cloud_followup"].contains(analyticsPage) ? "continue" : "new",

@@ -8,6 +8,7 @@ struct ScheduleUIHost: View {
     @State private var obscured = false
     @State private var active = true
     @State private var disconnected = ProcessInfo.processInfo.environment["CASE"] == "retry"
+    @State private var canPublish = ProcessInfo.processInfo.environment["CASE"] == "reading"
     private let fixture: ScheduleServer
     private let seed = ProcessInfo.processInfo.environment["SCHEDULE_TEST_SEED"]
 
@@ -24,7 +25,8 @@ struct ScheduleUIHost: View {
 
     var body: some View {
         ZStack {
-            if cloud.capabilities?.features.scheduledTasks == true {
+            // The cache cases remove the page entirely while keeping the same workspace and store.
+            if cloud.capabilities?.features.scheduledTasks == true && !(fixture.checksCache && obscured) {
                 CloudScheduleView(store: store, cloud: cloud, active: active && !obscured, seed: seed,
                                   drawer: { obscured = true }, home: {}, open: { _ in })
                     .accessibilityHidden(obscured)
@@ -39,11 +41,36 @@ struct ScheduleUIHost: View {
                 }.padding().background(.regularMaterial)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if canPublish && store.results && store.feed.loaded {
+                Button("Publish fixture") {
+                    fixture.publish()
+                    canPublish = false
+                    store.loadPage(history: false)
+                }.padding().background(.regularMaterial)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if fixture.checksCache && !obscured && store.loaded && store.feed.loaded {
+                HStack {
+                    if store.loading { Text("Refreshing test tasks") }
+                    if store.feed.loading { Text("Refreshing test results") }
+                    if !store.loading && !store.feed.loading {
+                        Button("Refresh test pages") {
+                            store.loadPage(history: false)
+                            store.refresh(force: true)
+                        }
+                    }
+                }.padding().background(.regularMaterial)
+            }
+        }
+        .preferredColorScheme(ProcessInfo.processInfo.environment["SCHEDULE_TEST_DARK"] == "1" ? .dark : .light)
         .onAppear {
             cloud.configure(LoginUser(userID: "fixture", ydUserID: "account", phone: nil, nickname: nil, avatarURL: nil))
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in active = true }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in active = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in store.suspend(privacy: true) }
     }
 }
 
@@ -51,13 +78,26 @@ private final class ScheduleServer {
     typealias Object = [String: Any]
     private let lock = NSLock()
     private let scenario = ProcessInfo.processInfo.environment["CASE"] ?? "empty"
+    var checksCache: Bool { scenario == "cached" || scenario == "cached-empty" }
+    private var initialReads = Set<String>()
     private let model: Object = ["modelRef": "quick", "version": "1", "displayName": "Quick"]
+    private var currentModel: Object {
+        guard scenario == "paused" else { return model }
+        return ["modelRef": "quick", "version": "2", "displayName": "Quick", "presetId": "balanced", "costMultiplier": 0.1]
+    }
     private let now = "2030-01-01T00:01:00.000Z"
     private let next = "2030-01-04T09:00:00.000Z"
     private var plan: Object?
     private var version = 1
     private var reconnected = false
     private var rejectedPreview = false
+    private var published = false
+
+    func publish() {
+        lock.lock()
+        defer { lock.unlock() }
+        published = true
+    }
 
     func reconnect() {
         lock.lock()
@@ -70,13 +110,17 @@ private final class ScheduleServer {
             plan = ["id": "sch", "status": "finished", "title": "One-time report", "version": "1",
                     "model": model, "promptPreview": "Collect…", "prompt": "Collect fixture data", "serverNow": now,
                     "rule": ["frequency": "once", "date": "2029-12-30", "localTime": "17:00", "timeZone": "Asia/Shanghai"]]
-        } else if ["existing", "paused", "run-failure", "limit", "readonly", "results", "answer"].contains(scenario) {
+        } else if checksCache || ["existing", "paused", "run-failure", "resume-failure", "switches",
+                   "limit", "readonly", "results", "answer", "reading"].contains(scenario) {
             plan = ["id": "sch", "status": "active", "title": "Weekly report", "version": "1",
                     "model": model, "prompt": "Collect fixture data", "nextFireAt": next, "serverNow": now,
                     "rule": ["frequency": "daily", "localTime": "17:00", "timeZone": "Asia/Shanghai"]]
-            if scenario == "paused" {
+            if scenario == "paused" || scenario == "resume-failure" {
                 plan?["status"] = "paused"
                 plan?["nextFireAt"] = nil
+            }
+            if scenario == "paused" {
+                plan?["model"] = model.merging(["presetId": "balanced", "costMultiplier": 0.05]) { _, new in new }
             }
         }
     }
@@ -84,13 +128,18 @@ private final class ScheduleServer {
     func reply(_ request: URLRequest) throws -> RemoteURLProtocolStub.Stub {
         lock.lock()
         defer { lock.unlock() }
-        func ok(_ data: Object, status: Int = 200) throws -> RemoteURLProtocolStub.Stub {
-            .init(statusCode: status, data: try JSONSerialization.data(withJSONObject: ["code": 0, "data": data]))
-        }
         guard let url = request.url, url.host == "schedule.invalid", url.path.hasPrefix("/api/cloud/v1/") else {
             throw URLError(.unsupportedURL)
         }
         let path = String(url.path.dropFirst("/api/cloud/v1/".count))
+        func ok(_ data: Object, status: Int = 200) throws -> RemoteURLProtocolStub.Stub {
+            var response = RemoteURLProtocolStub.Stub(statusCode: status, data: try JSONSerialization.data(withJSONObject: ["code": 0, "data": data]))
+            // Only the initial list and prefetch can satisfy a content assertion during the test.
+            if checksCache && request.httpMethod == "GET" && ["schedules", "schedule-occurrences"].contains(path)
+                && !initialReads.insert(path).inserted { response.delay = 45 }
+            if scenario == "slow-first" && path == "schedules" { response.delay = 6 }
+            return response
+        }
         switch (request.httpMethod, path) {
         case ("GET", "capabilities"):
             let policy: Object = ["version": 1, "serverNow": now, "canActivate": scenario != "readonly",
@@ -100,26 +149,48 @@ private final class ScheduleServer {
             return try ok(["protocolVersions": [1], "environmentId": "test", "admission": ["available": true],
                            "features": ["mainAgent": true, "scheduledTasks": true], "schedulePolicy": policy])
         case ("GET", "main-agent"):
-            let mode: Object = ["executionMode": "standard", "defaultModelRef": "quick", "models": [model]]
+            let mode: Object = ["executionMode": "standard", "defaultModelRef": "quick", "models": [currentModel]]
             return try ok(["catalogVersion": "v2", "executionModes": [mode]])
         case ("GET", "schedules"):
             if scenario == "retry", !reconnected {
                 throw URLError(.notConnectedToInternet)
             }
-            return try ok(["serverNow": now, "items": plan.map { [$0] } ?? []])
+            var rows = plan.map { [$0] } ?? []
+            if scenario == "switches", var other = plan {
+                other["id"] = "other"
+                other["title"] = "Other report"
+                other["status"] = "active"
+                other["nextFireAt"] = "2030-01-05T09:00:00.000Z"
+                rows.append(other)
+            }
+            return try ok(["serverNow": now, "items": rows])
         case ("GET", "schedules/sch"):
             guard var plan else { throw URLError(.resourceUnavailable) }
             // The final run was marked for review after the list response.
             if scenario == "finished-review" { plan["needsReview"] = true }
-            return try ok(plan)
+            var response = try ok(plan)
+            if scenario == "switches" { response.delay = 3 }
+            return response
         case ("GET", "schedules/sch/occurrences"), ("GET", "schedule-occurrences"):
             var item: Object = ["id": "occ", "scheduleId": "sch", "kind": "scheduled",
                                 "createdAt": now, "timeZone": "UTC", "scheduleTitle": "Weekly report"]
             switch scenario {
+            case "reading":
+                let rows = ((published ? 0 : 1)...18).map { index -> Object in
+                    var row = item
+                    row["id"] = "occ-\(index)"
+                    row["outcome"] = "accepted"
+                    row["taskId"] = "task-\(index)"
+                    row["runId"] = "run-\(index)"
+                    row["runStatus"] = "succeeded"
+                    row["resultPreview"] = index == 0 ? "Newest result" : "Earlier result \(index)"
+                    return row
+                }
+                return try ok(["items": rows])
             case "results":
                 item["outcome"] = "rejected"
                 item["reason"] = "MODEL_UNAVAILABLE"
-            case "answer":
+            case "answer", "cached":
                 item["outcome"] = "accepted"
                 item["taskId"] = "task"
                 item["runId"] = "run"
@@ -141,9 +212,29 @@ private final class ScheduleServer {
                 rejectedPreview = true
                 return try ok(["serverNow": now, "fireTimes": ["invalid"], "warnings": []])
             }
-            return try ok(["serverNow": now, "fireTimes": [next, "2030-01-11T09:00:00.000Z"], "warnings": []])
+            let body = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
+            if scenario == "past-once", body.rule?.frequency == .once {
+                return .init(statusCode: 422, data: Data(#"{"code":48013,"message":"Invalid date","data":{"field":"rule.date"}}"#.utf8))
+            }
+            // Jan 1, 2030 is Tuesday. Return distinct previews for the three week selections
+            // so a stale weekday preview can't pass as a weekend after a quick change.
+            if scenario == "weekly-preview", let rule = body.rule, let zone = TimeZone(identifier: rule.timeZone) {
+                let dates: [String]
+                switch rule.weekdays {
+                case [6, 7]: dates = ["2030-01-05", "2030-01-06"]
+                case [5, 6, 7]: dates = ["2030-01-04", "2030-01-05"]
+                default: dates = ["2030-01-02", "2030-01-03"]
+                }
+                let local = ScheduleDraft.format("yyyy-MM-dd HH:mm", zone: zone)
+                let times = dates.compactMap { local.date(from: $0 + " " + rule.localTime) }.map(ScheduleClock.utc)
+                return try ok(["serverNow": now, "fireTimes": times, "warnings": []])
+            }
+            let times = body.rule?.frequency == .once ? [next] : [next, "2030-01-11T09:00:00.000Z"]
+            return try ok(["serverNow": now, "fireTimes": times, "warnings": []])
         case ("POST", "schedules/sch/run-now") where scenario == "run-failure":
             return .init(statusCode: 409, data: Data(#"{"code":48021,"message":"Rejected","data":{"reason":"MODEL_UNAVAILABLE"}}"#.utf8))
+        case ("POST", "schedules/sch/resume") where scenario == "resume-failure" && version == 1:
+            return .init(statusCode: 409, data: Data(#"{"code":48021,"message":"Rejected","data":{"reason":"CATALOG_CHANGED"}}"#.utf8))
         case ("POST", "schedules"), ("POST", "schedules/sch/pause"), ("POST", "schedules/sch/resume"),
              ("POST", "schedules/sch/delete"), ("POST", "schedules/sch/update"):
             let body = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
@@ -159,7 +250,9 @@ private final class ScheduleServer {
                 var row = plan ?? ["id": "sch", "model": model, "status": "active", "serverNow": now]
                 if creating || path.hasSuffix("/update") {
                     guard let rule = body.rule, TimeZone(identifier: rule.timeZone) != nil,
-                          body.model?.modelRef == "quick", body.confirmedNextFireAt == next else { throw URLError(.badURL) }
+                          body.model?.modelRef == "quick", body.model?.version == (currentModel["version"] as? String),
+                          body.confirmedNextFireAt == next else { throw URLError(.badURL) }
+                    row["model"] = currentModel
                     row["rule"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rule))
                     row["title"] = body.title
                     row["prompt"] = body.prompt
@@ -169,9 +262,12 @@ private final class ScheduleServer {
                 row["nextFireAt"] = row["status"] as? String == "active" ? next : nil
                 row["version"] = String(version)
                 receipt["status"] = row["status"]
+                receipt["nextFireAt"] = row["nextFireAt"]
                 plan = row
             }
-            return try ok(receipt, status: creating ? 201 : 200)
+            var response = try ok(receipt, status: creating ? 201 : 200)
+            if scenario == "switches" { response.delay = 3 }
+            return response
         default:
             throw URLError(.unsupportedURL)
         }

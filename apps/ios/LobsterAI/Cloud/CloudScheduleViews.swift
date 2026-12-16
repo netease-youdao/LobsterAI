@@ -21,15 +21,113 @@ extension View {
             .foregroundColor(LobsterTheme.Colors.canvas)
             .background(Capsule().fill(LobsterTheme.Colors.primaryText))
     }
+
+    func schedulePanel<Panel: View>(isPresented: Bool, title: String? = nil, dismiss: @escaping () -> Void,
+                                   @ViewBuilder panel: @escaping () -> Panel) -> some View {
+        allowsHitTesting(!isPresented)
+            .accessibilityHidden(isPresented)
+            .overlay {
+                SchedulePanel(isPresented: isPresented, title: title, dismiss: dismiss, panel: panel)
+            }
+    }
 }
 
-struct ScheduleSkeleton: View {
+/// Keep short pickers within reach, including on iOS 15 where sheet detents aren't available.
+private struct SchedulePanel<Panel: View>: View {
+    let isPresented: Bool
+    let title: String?
+    let dismiss: () -> Void
+    @ViewBuilder let panel: () -> Panel
+    @Environment(\.lobsterDuoEnabled) private var duo
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sizeCategory) private var sizeCategory
+    @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.18))) private var dragOffset: CGFloat = 0
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            ForEach([145,220,178], id: \.self) { width in
-                Capsule().fill(Color.secondary.opacity(0.13)).frame(maxWidth: CGFloat(width)).frame(height: 14)
+        ZStack {
+            if isPresented {
+                Color.black.opacity(colorScheme == .dark ? 0.62 : 0.38)
+                    .ignoresSafeArea().onTapGesture(perform: dismiss).accessibilityHidden(true)
+                    .transition(.opacity)
+                GeometryReader { proxy in
+                    let region = LobsterDuoLayout.focusedRegion(in: proxy, enabled: duo)
+                    // Leave a reachable backdrop even when the model or time-zone list is long.
+                    let height = sizeCategory.isAccessibilityCategory ? region.height
+                        : min(region.height, max(560, region.height * 0.65))
+                    VStack(spacing: 0) {
+                        header
+                        panel()
+                    }
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: 540)
+                    .background(
+                        RoundedRectangle(cornerRadius: 26, style: .continuous)
+                            .fill(LobsterTheme.Colors.modalSurface)
+                            .padding(.bottom, -28)
+                            .ignoresSafeArea(edges: .bottom)
+                    )
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .contain)
+                    .accessibilityAddTraits(.isModal)
+                    .accessibilityAction(.escape, dismiss)
+                    .offset(y: reduceMotion ? 0 : dragOffset)
+                    .padding(.top, 8)
+                    .frame(width: region.width, height: height, alignment: .bottom)
+                    .position(x: region.midX, y: region.maxY - height / 2)
+                }
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
-        }.scheduleCard().accessibilityHidden(true)
+        }
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.24), value: isPresented)
+    }
+
+    private var header: some View {
+        VStack(spacing: 0) {
+            Capsule().fill(Color.secondary.opacity(0.35)).frame(width: 36, height: 4)
+                .padding(.vertical, 10).accessibilityHidden(true)
+            if let title {
+                HStack {
+                    Text(title).lobsterFont(size: 17, weight: .semibold)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 8)
+                    Button(action: dismiss) {
+                        Image(systemName: "xmark").font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(Text(L10n.text("common.close")))
+                    .accessibilityIdentifier("schedule.picker.close")
+                }
+                .padding(.leading, 20).padding(.trailing, 6).padding(.top, -8)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .layoutPriority(1)
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)
+            .updating($dragOffset) { drag, offset, _ in
+                offset = max(0, drag.translation.height)
+            }
+            .onEnded { drag in
+                let distance = drag.translation.height
+                guard distance > abs(drag.translation.width) else { return }
+                if distance > 60 || (distance > 18 && drag.predictedEndTranslation.height > 120) { dismiss() }
+            })
+    }
+}
+
+struct ScheduleLoadingIndicator: View {
+    @State private var show = false
+
+    var body: some View {
+        ZStack {
+            if show { ProgressView().accessibilityIdentifier("schedule.loading") }
+        }
+        .frame(maxWidth: .infinity, minHeight: 96)
+        .task {
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            show = true
+        }
     }
 }
 
@@ -82,20 +180,37 @@ struct CloudScheduleView: View {
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
     @State private var creating = false
+    @State private var actionTarget: (id: String, detail: Bool, repair: Bool)?
     @State private var editor: ScheduleEditorRoute?
     @State private var didStart = false
     @State private var confirmation: ScheduleConfirmation?
     @State private var request = UUID()
     @State private var expanded = false
     @State private var truncated = false
-    @State private var fetching = false
+    @State private var fetchingID: String?
+    @State private var switchOrder: [String] = []
 
     private var available: Bool { cloud.capabilities?.features.scheduledTasks == true }
+    private var hasResultsTab: Bool { available && cloud.capabilities?.schedulePolicy?.supportsResultFeed == true }
     // AppRootView supplies UIKit foreground state for this UIHostingController.
     private var observing: Bool { active && available }
     private var full: Bool { store.plans.count >= (store.policy?.maxSchedules ?? 20) }
     private var canCreate: Bool { store.allowsActivation && !store.locked(nil) && !full }
-    private var filtered: [CloudSchedule] { store.plans.filter { store.filter == nil || store.filter == $0.status } }
+    private var filtered: [CloudSchedule] {
+        if let filter = store.filter { return store.plans.filter { $0.status == filter } }
+        // Keep switches under the user's finger across background refreshes. A manual
+        // refresh, navigation or a changed set of tasks restores the normal order.
+        guard !switchOrder.isEmpty, switchOrder.count == store.plans.count else { return store.plans }
+        let byID = Dictionary(uniqueKeysWithValues: store.plans.map { ($0.id, $0) })
+        let rows = switchOrder.compactMap { byID[$0] }
+        guard rows.count == store.plans.count else { return store.plans }
+        return rows.filter(\.requiresAttention) + rows.filter { !$0.requiresAttention }
+    }
+    private var actionItem: CloudSchedule? {
+        guard let actionTarget, !store.redacting else { return nil }
+        if actionTarget.detail { return store.detail?.id == actionTarget.id ? store.detail : nil }
+        return store.plans.first { $0.id == actionTarget.id }
+    }
     private var statuses: [ScheduleStatus?] {
         var values: [ScheduleStatus?] = [nil,.active,.paused,.finished]
         if store.plans.contains(where: { $0.status == .blocked }) || store.filter == .blocked { values.append(.blocked) }
@@ -107,22 +222,25 @@ struct CloudScheduleView: View {
             if duo {
                 LobsterAdaptiveColumns(split: true) {
                     catalog
-                    if store.detailID != nil { detailPage }
+                    if store.supported && store.detailID != nil { detailPage }
                     else { Image(systemName: "clock").font(.largeTitle).foregroundColor(.secondary) }
                 }
             } else {
                 catalog.disabled(store.detailID != nil).accessibilityHidden(store.detailID != nil)
-                if store.detailID != nil {
+                if store.supported && store.detailID != nil {
                     detailPage.transition(reduceMotion ? .opacity : .lobsterPage)
                 }
             }
         }
         .background(LobsterTheme.Colors.groupedCanvas.ignoresSafeArea())
         .alert(item: $confirmation) { $0.alert }
-        .confirmationDialog(L10n.text("cloud.schedule.new"), isPresented: $creating) {
-            Button(L10n.text("cloud.schedule.custom")) { begin(text: nil) }
-            Button(L10n.text("cloud.schedule.dialog")) { begin(text: "") }
-            Button(L10n.text("common.cancel"), role: .cancel) {}
+        .schedulePanel(isPresented: creating || actionItem != nil, dismiss: dismissPanel) {
+            if let item = actionItem {
+                if actionTarget?.repair == true { repairChoices(item) }
+                else { managementChoices(item) }
+            } else if creating {
+                creationChoices
+            }
         }
         .fullScreenCover(item: $editor, onDismiss: {
             if seed != nil && store.detailID == nil { home() }
@@ -144,24 +262,32 @@ struct CloudScheduleView: View {
             if observing && !store.loaded { store.enter(cloud) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            store.suspend(privacy: true)
+            dismissPanel()
             confirmation = nil
         }
         .onChange(of: cloud.activityRevision) { _ in store.scheduleRefresh() }
-        .onChange(of: canCreate) { ready in if ready { startSeed() } }
+        .onChange(of: canCreate) { ready in
+            if ready { startSeed() } else { creating = false }
+        }
         .onChange(of: available) { value in
             if !value { editor = nil; confirmation = nil; home() }
         }
+        .onChange(of: store.filter) { _ in switchOrder = [] }
         .onChange(of: store.detailID) { id in
+            actionTarget = nil
+            switchOrder = []
             request = UUID()
-            fetching = false
+            fetchingID = nil
             expanded = false
             truncated = false
             if id == nil && seed != nil && didStart && editor == nil { home() }
         }
+        .onChange(of: actionItem?.id) { id in
+            if id == nil { actionTarget = nil }
+        }
         .onDisappear {
-            if editor == nil { store.suspend(privacy: true) }
-            request = UUID()
+            if editor == nil { syncSchedulePage(false) }
+            else { request = UUID() }
         }
     }
 
@@ -169,8 +295,10 @@ struct CloudScheduleView: View {
         DiagnosticLog.record("schedule_page active=\(shouldObserve) available=\(available) identity_ready=\(cloud.preferenceKey != nil)")
         if shouldObserve { store.enter(cloud); startSeed() }
         else {
+            dismissPanel()
             request = UUID()
-            fetching = false
+            fetchingID = nil
+            switchOrder = []
             store.suspend(privacy: !available || UIApplication.shared.applicationState == .background)
         }
     }
@@ -179,6 +307,48 @@ struct CloudScheduleView: View {
         guard let seed, !didStart, canCreate else { return }
         didStart = true
         begin(text: seed)
+    }
+
+    private func dismissPanel() {
+        actionTarget = nil
+        creating = false
+    }
+
+    private func choices<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some View {
+        VStack(spacing: 10) {
+            SchedulePanelScroll {
+                content()
+            }
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.secondary.opacity(0.1)))
+            Button(action: dismissPanel) {
+                Text(L10n.text("common.cancel"))
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(Capsule().fill(Color.secondary.opacity(0.08))).contentShape(Capsule())
+            }
+            .accessibilityIdentifier(creating ? "schedule.creation.cancel" : "schedule.actions.cancel")
+            .layoutPriority(1)
+        }
+        .buttonStyle(.plain).lobsterFont(size: 17, weight: .medium)
+        .padding(.horizontal, 16)
+    }
+
+    private var creationChoices: some View {
+        choices {
+            Button { begin(text: nil) } label: {
+                Text(L10n.text("cloud.schedule.custom"))
+                    .frame(maxWidth: .infinity, minHeight: 54).contentShape(Rectangle())
+            }
+            Divider().padding(.horizontal, 16)
+            Button { begin(text: "") } label: {
+                Text(L10n.text("cloud.schedule.dialog"))
+                    .frame(maxWidth: .infinity, minHeight: 54).contentShape(Rectangle())
+            }
+        }
+    }
+
+    private func selectTab(_ results: Bool) {
+        switchOrder = []
+        store.selectTab(results: results)
     }
 
     private var catalog: some View {
@@ -197,29 +367,28 @@ struct CloudScheduleView: View {
                 }.accessibilityLabel(Text(L10n.text("cloud.schedule.new"))).accessibilityIdentifier("schedule.add")
                     .disabled(!canCreate).opacity(canCreate ? 1 : 0.4)
             }.foregroundColor(.primary).padding(.horizontal, 16).padding(.vertical, 8)
-            if available && store.policy?.supportsResultFeed == true {
-                Picker(L10n.text("cloud.schedule.title"), selection: Binding(get: { store.results }, set: { next in
-                    store.results = next
-                    if duo && store.detailID != nil { store.closeDetail() }
-                    else { store.refresh(force: true) }
-                })) {
+            if hasResultsTab {
+                Picker(L10n.text("cloud.schedule.title"), selection: Binding(get: { store.results }, set: selectTab)) {
                     Text(L10n.text("cloud.schedule.tasks")).tag(false)
                     Text(L10n.text("cloud.schedule.results")).tag(true)
                 }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.bottom, 6)
             }
-            if !store.results && store.loaded && !store.redacting && !store.plans.isEmpty { filters }
             ZStack {
                 // Keep each scroll position, with the active page above the
                 // other page's native pull-to-refresh accessibility elements.
-                page(results: false)
-                    .opacity(store.results ? 0 : 1).allowsHitTesting(!store.results).accessibilityHidden(store.results)
-                    .zIndex(store.results ? 0 : 1)
-                if available && store.policy?.supportsResultFeed == true {
+                VStack(spacing: 0) {
+                    if store.canShowList && !store.plans.isEmpty { filters }
+                    page(results: false)
+                }
+                .opacity(store.results ? 0 : 1).allowsHitTesting(!store.results).accessibilityHidden(store.results)
+                .zIndex(store.results ? 0 : 1)
+                if hasResultsTab {
                     page(results: true)
                         .opacity(store.results ? 1 : 0).allowsHitTesting(store.results).accessibilityHidden(!store.results)
                         .zIndex(store.results ? 1 : 0)
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: store.results)
         }
     }
 
@@ -247,7 +416,7 @@ struct CloudScheduleView: View {
             ScrollView {
                 LazyVStack(spacing: 12) {
                     if !available {
-                        if cloud.discovery == .loading { ScheduleSkeleton() }
+                        if cloud.discovery == .loading { ScheduleLoadingIndicator() }
                         else { retry(L10n.text("cloud.schedule.unavailable"), action: cloud.refresh) }
                     } else {
                         if results {
@@ -255,12 +424,15 @@ struct CloudScheduleView: View {
                                 .onAppear { store.holdFeed = false }
                                 .onDisappear { if store.results { store.holdFeed = true } }
                         }
-                        notices
-                        if store.redacting || !store.loaded {
-                            if let failure = store.failure ?? (results ? store.feed.failure : nil) { retry(failure, action: store.retry) }
-                            else if store.online { ScheduleSkeleton(); ScheduleSkeleton() }
+                        if store.supported { notices }
+                        if !store.canShowList, let failure = store.failure {
+                            retry(failure, action: store.retry)
+                        } else if !store.canShowList || (results && !store.feed.loaded && store.feed.failure == nil) {
+                            // Keep one delay across list authorization and the first results request.
+                            if store.online && results == store.results { ScheduleLoadingIndicator() }
                         } else if results {
-                            CloudScheduleResultsView(store: store, history: false, open: open, proxy: proxy)
+                            CloudScheduleResultsView(store: store, history: false, open: open, proxy: proxy,
+                                                     showTasks: { selectTab(false) })
                         } else if store.plans.isEmpty {
                             empty
                         } else if filtered.isEmpty {
@@ -277,8 +449,14 @@ struct CloudScheduleView: View {
             }
             .refreshable {
                 guard observing else { return }
+                switchOrder = []
                 if store.loaded { store.refresh(force: true) }
                 else { store.enter(cloud) }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if results && store.results && store.canShowList {
+                    ScheduleNewResultsButton(store: store, history: false, proxy: proxy)
+                }
             }
         }
     }
@@ -303,7 +481,6 @@ struct CloudScheduleView: View {
         if full && !store.redacting && (store.detailID == nil || store.detail?.status == .finished) {
             Text(L10n.text("cloud.schedule.limit")).scheduleCard()
         }
-        if fetching { ProgressView() }
         if let notice = store.notice {
             HStack {
                 Text(notice).lobsterFont(size: 14)
@@ -312,7 +489,13 @@ struct CloudScheduleView: View {
                     .accessibilityLabel(Text(L10n.text("common.close")))
             }.scheduleCard()
         }
-        ForEach(store.pending) { intent in SchedulePendingView(store: store, intent: intent) }
+        ForEach(store.pending) { intent in
+            // Active switch requests have an in-place indicator. Keep unresolved
+            // commands visible here so a lost response can still be reconciled.
+            if !intent.operation.isToggle || !store.submitting.contains(intent.id) {
+                SchedulePendingView(store: store, intent: intent)
+            }
+        }
         if let intent = store.closedDraft, !store.redacting {
             Button(L10n.text("cloud.schedule.recoverDraft")) { recover(intent) }
                 .frame(minHeight: 44).disabled(!store.allowsActivation || store.locked(intent.scheduleId))
@@ -376,7 +559,7 @@ struct CloudScheduleView: View {
                         .lobsterFont(size: 13).foregroundColor(.secondary).multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                menu(item, detail: false)
+                menu(item)
             }
         }.scheduleCard().accessibilityIdentifier("schedule.card." + item.id)
     }
@@ -390,7 +573,13 @@ struct CloudScheduleView: View {
     }
 
     private func disabled(_ item: CloudSchedule) -> Bool {
-        !store.canManage || store.locked(item.id) || fetching || item.status == .unknown || item.rule.frequency == .unknown
+        !store.canManage || store.locked(item.id) || fetchingID == item.id || item.status == .unknown || item.rule.frequency == .unknown
+    }
+
+    private func busy(_ item: CloudSchedule) -> Bool {
+        fetchingID == item.id || store.pending.contains {
+            $0.scheduleId == item.id && $0.operation.isToggle && store.submitting.contains($0.id)
+        }
     }
 
     @ViewBuilder private func toggle(_ item: CloudSchedule) -> some View {
@@ -398,42 +587,96 @@ struct CloudScheduleView: View {
             if item.requiresAttention {
                 Button(L10n.text("cloud.schedule.fix")) { store.showDetail(item.id) }.frame(minHeight: 44)
             } else {
+                let waiting = busy(item)
                 Toggle(item.title, isOn: Binding(get: { item.status == .active }, set: { on in
                     if on { prepare(item, .resume) } else { pause(item) }
                 })).labelsHidden().tint(LobsterTheme.Colors.switchOn)
                     .frame(minWidth: 52, minHeight: 44)
                     .disabled(disabled(item) || (item.status == .paused && !store.allowsActivation))
                     .accessibilityLabel(Text(item.title + " " + item.status.label))
+                    .accessibilityIdentifier("schedule.switch." + item.id)
+                    .opacity(waiting ? 0 : 1)
+                    .overlay {
+                        if waiting {
+                            ProgressView().accessibilityLabel(Text(L10n.text("cloud.schedule.checking")))
+                                .accessibilityIdentifier("schedule.switchProgress." + item.id)
+                        }
+                    }
             }
         } else { Text(item.status.label).lobsterFont(size: 13).foregroundColor(.secondary) }
     }
 
-    private func menu(_ item: CloudSchedule, detail: Bool) -> some View {
-        Menu {
+    private func menu(_ item: CloudSchedule, detail: Bool = false) -> some View {
+        Button { actionTarget = (item.id, detail, false) } label: {
+            Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(L10n.text("cloud.schedule.actions")))
+        .disabled(disabled(item))
+    }
+
+    private func repairChoices(_ item: CloudSchedule) -> some View {
+        choices {
+            VStack(spacing: 8) {
+                Text(item.title).lobsterFont(size: 17, weight: .semibold).lineLimit(2)
+                Text(L10n.text("cloud.schedule.resumeConfigurationUnavailable"))
+                    .lobsterFont(size: 15).foregroundColor(.secondary)
+            }
+            .multilineTextAlignment(.center).padding(16)
+            actionRow(L10n.text("cloud.schedule.edit"), icon: "pencil") { openEditor(for: item) }
+                .disabled(!store.allowsActivation)
+        }
+    }
+
+    private func managementChoices(_ item: CloudSchedule) -> some View {
+        let detail = actionTarget?.detail == true
+        return choices {
+            Text(item.title).lobsterFont(size: 15, weight: .medium).foregroundColor(.secondary)
+                .multilineTextAlignment(.center).lineLimit(2).padding(.horizontal, 16).padding(.vertical, 14)
+                .accessibilityAddTraits(.isHeader)
             if item.status == .finished {
                 if !detail {
-                    Button(L10n.text("cloud.schedule.copy")) { openEditor(for: item) }.disabled(!canCreate)
+                    actionRow(L10n.text("cloud.schedule.copy"), icon: "doc.on.doc") { openEditor(for: item) }
+                        .disabled(!canCreate)
                 }
             } else {
-                Button(L10n.text("cloud.schedule.edit")) { openEditor(for: item) }.disabled(!store.allowsActivation)
-                if !detail { run(item) }
+                actionRow(L10n.text("cloud.schedule.edit"), icon: "pencil") { openEditor(for: item) }
+                    .disabled(!store.allowsActivation)
+                if !detail {
+                    if let flight = item.inFlight {
+                        actionRow(L10n.text("cloud.schedule.viewActive"), icon: "arrow.up.right") { open(flight) }
+                            .disabled(!flight.canOpen)
+                    } else if item.canRun {
+                        actionRow(L10n.text("cloud.schedule.runOnce"), icon: "play") { prepare(item, .runNow) }
+                            .disabled(!store.allowsActivation)
+                    }
+                }
             }
-            Button(L10n.text("cloud.schedule.delete"), role: .destructive) {
+            actionRow(L10n.text("cloud.schedule.delete"), icon: "trash", role: .destructive) {
                 confirmation = ScheduleConfirmation(title: item.title, message: L10n.text("cloud.schedule.deleteMessage") + (item.inFlight == nil ? "" : "\n" + L10n.text("cloud.schedule.stopHint")),
                                                     action: L10n.text("cloud.schedule.delete"), destructive: true) {
                     submit(ScheduleIntent(operation: .delete, target: item, command: ScheduleCommand()))
                 }
             }
-        } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle()) }
-            .accessibilityLabel(Text(L10n.text("cloud.schedule.actions"))).disabled(disabled(item))
+        }
     }
 
-    @ViewBuilder private func run(_ item: CloudSchedule) -> some View {
-        if let flight = item.inFlight {
-            Button(L10n.text("cloud.schedule.viewActive")) { open(flight) }.disabled(!flight.canOpen)
-        } else if item.canRun {
-            Button(L10n.text("cloud.schedule.runOnce")) { prepare(item, .runNow) }.disabled(!store.allowsActivation)
+    @ViewBuilder private func actionRow(_ label: String, icon: String, role: ButtonRole? = nil,
+                                        action: @escaping () -> Void) -> some View {
+        Divider().padding(.horizontal, 16)
+        Button(role: role) {
+            dismissPanel()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.system(size: 17)).frame(width: 24)
+                Text(label)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(role == .destructive ? .red : .primary)
+            .padding(.horizontal, 18).frame(minHeight: 54).contentShape(Rectangle())
         }
+        .disabled(actionItem.map(disabled) ?? true)
     }
 
     private var detailPage: some View {
@@ -459,9 +702,12 @@ struct CloudScheduleView: View {
                             CloudScheduleResultsView(store: store, history: true, open: open, proxy: proxy)
                         } else if let error = store.detailFailure ?? store.history.failure {
                             retry(error, action: store.retry)
-                        } else if store.online { ScheduleSkeleton() }
+                        } else if store.online { ScheduleLoadingIndicator() }
                     }.padding(16)
                 }.refreshable { store.refresh(force: true) }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        ScheduleNewResultsButton(store: store, history: true, proxy: proxy)
+                    }
                     .onChange(of: store.history.items.first?.id) { _ in
                         if let focus = store.focusedOccurrence { proxy.scrollTo(focus, anchor: .center) }
                     }
@@ -483,7 +729,7 @@ struct CloudScheduleView: View {
             }
         }
         .background(LobsterTheme.Colors.groupedCanvas.ignoresSafeArea())
-        .lobsterEdgeSwipeBack(isEnabled: !duo && active, action: store.closeDetail)
+        .lobsterEdgeSwipeBack(isEnabled: !duo && active && actionTarget == nil, action: store.closeDetail)
     }
 
     private func detailFields(_ item: CloudSchedule) -> some View {
@@ -503,7 +749,7 @@ struct CloudScheduleView: View {
                ScheduleClock.parse(item.nextFireAt) != nil {
                 Text(L10n.text("cloud.schedule.dispatchHint")).lobsterFont(size: 13).foregroundColor(.secondary)
             }
-            if let model = item.model { Text(L10n.text("cloud.schedule.model") + " · " + model.scheduleLabel) }
+            if let model = item.model { Text(L10n.text("cloud.schedule.model") + " · " + model.scheduleLabel(in: store.mode)) }
             badges(item)
             if item.inFlight != nil { Text(L10n.text("cloud.schedule.stopHint")).foregroundColor(.secondary) }
             if item.needsReview == true {
@@ -527,27 +773,35 @@ struct CloudScheduleView: View {
         Group {
             if item.status == .active {
                 Button(L10n.text("cloud.schedule.pause")) { pause(item) }.frame(minHeight: 44)
+                    .opacity(busy(item) ? 0 : 1).overlay { if busy(item) { ProgressView() } }
             } else if item.status == .paused || item.status == .blocked {
                 Button(item.needsReview == true ? L10n.text("cloud.schedule.reviewResume") : L10n.text("cloud.schedule.resume")) {
                     prepare(item, .resume)
                 }.disabled(!store.allowsActivation || item.lastOccurrence?.unknownState == true).frame(minHeight: 44)
+                    .opacity(busy(item) ? 0 : 1).overlay { if busy(item) { ProgressView() } }
             }
-            run(item)
+            if let flight = item.inFlight {
+                Button(L10n.text("cloud.schedule.viewActive")) { open(flight) }.disabled(!flight.canOpen)
+            } else if item.canRun {
+                Button(L10n.text("cloud.schedule.runOnce")) { prepare(item, .runNow) }.disabled(!store.allowsActivation)
+            }
         }.disabled(disabled(item)).buttonStyle(.bordered)
     }
 
     private func begin(text: String?) {
+        creating = false
         guard canCreate, let now = store.clock?.now else { return }
         editor = ScheduleEditorRoute(draft: ScheduleDraft(now: now, mode: store.mode), seed: text)
     }
 
     private func fetch(_ item: CloudSchedule, next: @escaping (CloudSchedule) -> Void) {
+        guard fetchingID == nil else { return }
         let token = UUID()
         request = token
-        fetching = true
+        fetchingID = item.id
         store.getDetail(item.id) { result in
             guard request == token else { return }
-            fetching = false
+            fetchingID = nil
             switch result {
             case .success(let value): next(value)
             case .failure(let error): store.notice = error.scheduleMessage; store.refresh(force: true)
@@ -557,7 +811,7 @@ struct CloudScheduleView: View {
 
     private func recover(_ intent: ScheduleIntent) {
         guard let command = intent.body, let now = store.clock?.now,
-              let draft = ScheduleDraft(recovering: command, now: now, models: store.mode?.models ?? []) else { return }
+              let draft = ScheduleDraft(recovering: command, now: now, mode: store.mode) else { return }
         guard let id = intent.scheduleId else {
             if canCreate { editor = ScheduleEditorRoute(draft: draft) }
             return
@@ -619,10 +873,10 @@ struct CloudScheduleView: View {
             } else if action == .resume && [.paused,.blocked].contains(value.status) && value.lastOccurrence?.unknownState != true {
                 guard value.needsReauthorization != true || value.reauthorizationToken != nil else { store.notice = L10n.text("cloud.schedule.reauthorize"); return }
                 let token = request
-                fetching = true
+                fetchingID = item.id
                 store.preview(value.rule) { result in
                     guard request == token else { return }
-                    fetching = false
+                    fetchingID = nil
                     guard case .success(let preview) = result, let first = preview.fireTimes.first else {
                         if case .failure(let error) = result { store.notice = error.scheduleMessage }
                         return
@@ -652,13 +906,21 @@ struct CloudScheduleView: View {
 
     private func submit(_ intent: ScheduleIntent) {
         let token = request
+        let order = intent.operation.isToggle && store.detailID == nil && store.filter == nil ? filtered.map(\.id) : []
         store.send(intent) { result in
             guard request == token else { return }
             switch result {
             case .success(let value):
+                if !order.isEmpty && store.filter == nil && !store.results { switchOrder = order }
                 if let focus = value.occurrenceId, value.resourceState != "deleted" {
                     store.showDetail(value.scheduleId, focus: focus)
                 }
+            case .failure(let error) where intent.operation == .resume && error.rejectedScheduleConfiguration:
+                guard let id = intent.scheduleId, !store.locked(id), observing else {
+                    store.showSubmissionFailure(error, for: intent)
+                    return
+                }
+                actionTarget = (id, store.detailID == id, true)
             case .failure(.server(409,48014,_,_)) where intent.operation == .pause:
                 guard let id = intent.scheduleId else { return }
                 store.getDetail(id) { latest in
