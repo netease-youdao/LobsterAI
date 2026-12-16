@@ -2,6 +2,10 @@ package com.youdao.lobsterai
 
 import java.time.Instant
 import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,6 +17,222 @@ class RemoteSessionReadStateTest {
     private fun message(id: String = "m", ordinal: String = "2") = RemoteMessageItem(id, ordinal, "1", "assistant", "answer", false,
         status = "complete", contentState = "complete", runId = "r")
     private fun state() = RemoteSessionReadState(baseline)
+
+    @Test fun persistedLegacyRecordsAndMalformedFlagsCannotInventPendingReceipts() {
+        val state = state()
+        state.observe(session())
+        state.observe(session(), read = true)
+        val pending = state.entries.getValue("s")
+        val json = JSONObject(RemoteReadEntryJson.encode(pending).toString())
+        assertTrue(pending.pendingRead)
+        assertEquals(pending, RemoteReadEntryJson.decode(json))
+        json.remove("pendingRead")
+        assertEquals(pending.copy(pendingRead = false), RemoteReadEntryJson.decode(json))
+        for (bad in listOf(JSONObject.NULL, "true", 1)) {
+            assertFalse(RemoteReadEntryJson.decode(json.put("pendingRead", bad)).pendingRead)
+        }
+        json.put("pendingRead", true).put("unread", true)
+        assertFalse(RemoteReadEntryJson.decode(json).pendingRead)
+        json.put("unread", false).put("completed", false)
+        assertFalse(RemoteReadEntryJson.decode(json).pendingRead)
+        json.put("completed", true).put("runId", JSONObject.NULL)
+        assertFalse(RemoteReadEntryJson.decode(json).pendingRead)
+    }
+
+    @Test fun remoteReadIsMonotonicOnlyForTheSameCompletedRun() {
+        val state = state()
+        val receipt = RemoteReadReceipt("d", "s", "r")
+        state.observe(session())
+        state.receive(receipt.copy(deviceId = "other"))
+        state.observe(session().copy(lastReadRunId = "older"))
+        assertEquals(setOf("s"), state.unreadIDs)
+        state.observe(session(seq = "9").copy(lastReadRunId = "r"))
+        assertTrue(state.unreadIDs.isEmpty())
+        assertEquals("10", state.entries["s"]?.latestSeq)
+        state.observe(session())
+        state.observe(session(), read = true)
+        assertFalse(state.entries.getValue("s").pendingRead)
+        val next = session(run = "r2", seq = "11")
+        state.observe(next)
+        state.receive(receipt)
+        state.observe(session().copy(lastReadRunId = "r"))
+        assertEquals(setOf("s"), state.unreadIDs)
+        state.observe(next, read = true)
+        state.observe(next.copy(controlVersion = "3", runStatus = "running"))
+        assertTrue(state.entries.getValue("s").pendingRead)
+        state.observe(next.copy(controlVersion = "3"))
+        assertTrue(state.entries.getValue("s").pendingRead)
+        state.observe(next.copy(lastReadRunId = "r2"))
+        assertFalse(state.entries.getValue("s").pendingRead)
+    }
+
+    @Test fun earlySocketReadsSurviveReorderingButNeverClearFailuresOrOtherDevices() {
+        val state = state()
+        val receipt = RemoteReadReceipt("d", "s", "r")
+        state.receive(receipt, allowEarly = true)
+        state.receive(receipt.copy(runId = "older"), allowEarly = true)
+        state.observe(session(status = "running", version = "1"))
+        state.observe(session())
+        assertTrue(state.unreadIDs.isEmpty())
+        state.receive(receipt.copy(sessionId = "failed"), allowEarly = true)
+        state.observe(session("failed", status = "failed"))
+        assertEquals(setOf("failed"), state.failedUnreadIDs)
+        state.observe(session("failed", status = "failed"), read = true)
+        assertFalse(state.entries.getValue("failed").pendingRead)
+        state.receive(receipt.copy(sessionId = "other", deviceId = "other"), allowEarly = true)
+        state.observe(session("other"))
+        state.receive(receipt.copy(sessionId = "forgotten"), allowEarly = true)
+        state.forgetReceipts(null, "d")
+        state.observe(session("forgotten"))
+        assertEquals(setOf("other", "forgotten"), state.unreadIDs)
+    }
+
+    @Test fun offlineDisplaySurvivesRestartAndLegacyAndFailedRepliesStayLocal() {
+        val store = Store()
+        val executor = Executor { it.run() }
+        val tracker = RemoteSessionReadTracker(store, executor)
+        tracker.configure("owner")
+        val legacy = session("legacy").copy(runId = null, runStatus = null, localStatus = "completed")
+        val failed = session("failed", status = "failed")
+        val items = listOf(session(), legacy, failed)
+        tracker.observe("owner", items, baseline.toString())
+        tracker.receive("owner", RemoteReadReceipt("d", "s", "r"))
+        assertTrue("s" in tracker.unreadIDs.value)
+        items.forEach { tracker.markDisplayed("owner", it) }
+        tracker.configure(null)
+        val loaded = store.load("owner")
+        assertEquals(listOf("s"), loaded.entries.values.filter { it.pendingRead }.map { it.sessionId })
+        loaded.observe(session(run = "r2", seq = "11"))
+        assertFalse(loaded.entries.getValue("s").pendingRead)
+        loaded.receive(RemoteReadReceipt("d", "s", "r"))
+        assertEquals(setOf("s"), loaded.unreadIDs)
+    }
+
+    @Test fun knownLegacyServerClearsLocallyWithoutBuildingAnUploadBacklog() {
+        val store = Store()
+        val tracker = RemoteSessionReadTracker(store, Executor { it.run() })
+        tracker.configure("owner")
+        tracker.observe("owner", listOf(session()), baseline.toString())
+        tracker.markDisplayed("owner", session(), queueRead = false)
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+        assertFalse(store.load("owner").entries.getValue("s").pendingRead)
+    }
+
+    @Test fun restartFlushesOnlyMatchingScopeAndPersistsServerAcknowledgement() {
+        val store = Store()
+        val offline = RemoteSessionReadTracker(store, Executor { it.run() })
+        offline.configure("A")
+        offline.observe("A", listOf(session(), session("other")), baseline.toString())
+        offline.markDisplayed("A", session())
+        offline.configure(null)
+
+        val tasks = LinkedBlockingQueue<Runnable>()
+        val tracker = RemoteSessionReadTracker(store, Executor { tasks.add(it) })
+        val requests = mutableListOf<String>()
+        tracker.configure("A") { path, _ ->
+            requests.add(path)
+            JSONObject().put("accepted", true)
+        }
+        tracker.receive("B", RemoteReadReceipt("d", "other", "r"))
+        tracker.resumeSync("B", reconcile = true)
+        tracker.resumeSync("A", reconcile = false)
+        while (store.load("A").entries.getValue("s").pendingRead) {
+            val work = checkNotNull(tasks.poll(5, TimeUnit.SECONDS)) { "receipt did not finish" }
+            work.run()
+        }
+        assertEquals(listOf("/api/remote/v1/sessions/s/read"), requests)
+        assertEquals(setOf("other"), tracker.unreadIDs.value)
+        tracker.receive("A", RemoteReadReceipt("d", "other", "r"))
+        while (tasks.isNotEmpty()) tasks.remove().run()
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+        assertFalse(store.load("A").entries.getValue("other").pendingRead)
+        assertEquals(1, requests.size)
+        tracker.configure(null)
+    }
+
+    @Test fun repeatedDetailOnlyChecksTheNewlyCompletedRun() {
+        val store = Store()
+        val tasks = LinkedBlockingQueue<Runnable>()
+        val tracker = RemoteSessionReadTracker(store, Executor { tasks.add(it) })
+        val checked = mutableListOf<String>()
+        tracker.configure("owner") { _, body ->
+            checked.add(body.getJSONArray("sessionIds").toString())
+            JSONObject().put("items", JSONArray().put(JSONObject().put("sessionId", "s").put("runId", "r")))
+        }
+        tracker.observe("owner", listOf(session("unrelated")), baseline.toString())
+        tracker.observe("owner", listOf(session()), null, catalogVersion = null)
+        tracker.observe("owner", listOf(session().copy(controlVersion = "3")), null, catalogVersion = null)
+        while (store.states["owner"]?.entries?.get("s")?.unread != false) {
+            checkNotNull(tasks.poll(5, TimeUnit.SECONDS)) { "detail check did not finish" }.run()
+        }
+        assertEquals(listOf("[\"s\"]"), checked)
+        assertEquals(setOf("unrelated"), tracker.unreadIDs.value)
+        tracker.configure(null)
+    }
+
+    @Test fun catalogStartedBeforeReconnectOnlyRechecksItsNewUnreadCompletions() {
+        val store = Store()
+        val tasks = LinkedBlockingQueue<Runnable>()
+        val tracker = RemoteSessionReadTracker(store, Executor { tasks.add(it) })
+        val requests = mutableListOf<String>()
+        tracker.configure("owner") { _, body ->
+            requests.add(body.getJSONArray("sessionIds").toString())
+            JSONObject().put("items", JSONArray().put(JSONObject().put("sessionId", "late").put("runId", "r")))
+        }
+        val before = tracker.reconciliationVersion
+        tracker.resumeSync("owner", reconcile = true)
+        while (tasks.isNotEmpty()) tasks.remove().run()
+        tracker.observe("owner", listOf(session("current")), baseline.toString(), catalogVersion = tracker.reconciliationVersion)
+        tracker.observe("owner", listOf(session("late"), session("seen").copy(lastReadRunId = "r")),
+            baseline.toString(), catalogVersion = before)
+        while (store.states["owner"]?.entries?.get("late")?.unread != false) {
+            checkNotNull(tasks.poll(5, TimeUnit.SECONDS)) { "late catalog check did not finish" }.run()
+        }
+        assertEquals(listOf("[\"late\"]"), requests)
+        assertEquals(setOf("current"), tracker.unreadIDs.value)
+        tracker.configure(null)
+    }
+
+    @Test fun refreshingSameRegistrationReconcilesAgainButDowngradeCancelsSync() {
+        val store = Store()
+        val tasks = LinkedBlockingQueue<Runnable>()
+        val tracker = RemoteSessionReadTracker(store, Executor { tasks.add(it) })
+        tracker.configure("A") { _, _ -> error("obsolete transport") }
+        tracker.observe("A", listOf(session()), baseline.toString())
+        tracker.resumeSync("A", reconcile = true)
+        tracker.configure("A") { _, _ ->
+            JSONObject().put("items", JSONArray().put(JSONObject().put("sessionId", "s").put("runId", "r")))
+        }
+        while (store.states["A"]?.entries?.get("s")?.unread != false) {
+            checkNotNull(tasks.poll(5, TimeUnit.SECONDS)) { "registration refresh lost the query" }.run()
+        }
+        tracker.configure("A")
+        tracker.observe("A", listOf(session("new")), null, catalogVersion = null)
+        tracker.receive("A", RemoteReadReceipt("d", "new", "r"))
+        tracker.resumeSync("A", reconcile = true)
+        while (tasks.isNotEmpty()) tasks.remove().run()
+        assertEquals(setOf("new"), tracker.unreadIDs.value)
+        tracker.configure(null)
+    }
+
+    @Test fun switchingAccountsCancelsPendingUploadsAndIgnoresFramesForOldScope() {
+        val store = Store()
+        val queue = Queue()
+        val tracker = RemoteSessionReadTracker(store, queue)
+        var count = 0
+        val send: RemoteReadPost = { _, _ -> count++; JSONObject().put("accepted", true) }
+        tracker.configure("A", send)
+        tracker.observe("A", listOf(session()), baseline.toString())
+        tracker.markDisplayed("A", session())
+        tracker.resumeSync("A", reconcile = true)
+        tracker.configure("B", send)
+        tracker.observe("B", listOf(session()), baseline.toString())
+        tracker.receive("A", RemoteReadReceipt("d", "s", "r"))
+        queue.drain()
+        assertEquals(0, count)
+        assertTrue(store.load("A").entries.getValue("s").pendingRead)
+        assertEquals(setOf("s"), tracker.unreadIDs.value)
+    }
 
     @Test fun firstInstallDoesNotFloodHistoricalCompletions() {
         val state = state()
