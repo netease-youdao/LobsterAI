@@ -21,8 +21,8 @@ export function normalizeMcpToolFilter(filter: McpToolFilter | undefined): McpTo
     const seen = new Set<string>();
     const items: string[] = [];
     for (const item of list) {
-      if (item == null) continue;
-      const trimmed = String(item).trim();
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
       if (!trimmed || seen.has(trimmed)) continue;
       seen.add(trimmed);
       items.push(trimmed);
