@@ -20,6 +20,7 @@ import type { Agent } from '../../types/agent';
 import { type CoworkContextUsage, type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork';
 import ContextUsageIndicator, { ContextUsageIndicatorVariant } from './ContextUsageIndicator';
 import CoworkPromptInput from './CoworkPromptInput';
+import { SessionFooterRow } from './SessionTelemetryBar';
 
 vi.hoisted(() => {
   vi.stubGlobal('navigator', { platform: 'MacIntel' });
@@ -104,6 +105,7 @@ function renderPrompt(options: {
   showAgentSelector?: boolean;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
+  readOnlyContextFooter?: React.ReactNode;
   contextUsageControl?: React.ReactNode;
   narrow?: boolean;
   mediaSelection?: MediaSelection;
@@ -162,6 +164,7 @@ function renderPrompt(options: {
         showAgentSelector: options.showAgentSelector ?? !options.session,
         showReadOnlyContext: options.showReadOnlyContext ?? Boolean(options.session),
         readOnlyContextTrailingText: options.readOnlyContextTrailingText,
+        readOnlyContextFooter: options.readOnlyContextFooter,
         contextUsageControl: options.contextUsageControl,
         narrow: options.narrow ?? false,
         onSubmit: vi.fn(),
@@ -318,5 +321,61 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     expect(footerHtml).not.toContain('241 tok/s');
     expect(footerHtml).not.toContain('ai-toolbox');
     expect(footerHtml).not.toContain('网站开发');
+  });
+
+  test('renders centered DSH-style telemetry footer alongside disclaimer while keeping context usage in composer toolbar and textarea single-line', () => {
+    const disclaimer = i18nService.t('aiGeneratedDisclaimer');
+    const usage: CoworkContextUsage = {
+      sessionId: activeSession.id,
+      usedTokens: 24_000,
+      contextTokens: 200_000,
+      percent: 24,
+      tokenUsage: {
+        uncachedInputTokens: 106_397,
+        cacheReadTokens: 13_709_568,
+        cacheWriteTokens: 0,
+        outputTokens: 157_119,
+      },
+      sessionStats: {
+        turns: 2,
+        steps: 107,
+        llmMs: 646_000,
+        toolMs: 387_000,
+        ttftMs: 12_000,
+        ttftSteps: 10,
+        decodeMs: 10_000,
+        decodeTokens: 3_000,
+      },
+      status: 'normal',
+      updatedAt: 1,
+    };
+    const html = renderPrompt({
+      session: activeSession,
+      readOnlyContextTrailingText: disclaimer,
+      readOnlyContextFooter: React.createElement(SessionFooterRow, {
+        disclaimer,
+        sessionId: activeSession.id,
+        usage,
+        isStreaming: false,
+        showTelemetry: true,
+      }),
+      contextUsageControl: React.createElement(ContextUsageIndicator, {
+        sessionId: activeSession.id,
+        usage,
+        variant: ContextUsageIndicatorVariant.Inline,
+      }),
+    });
+    const footerStart = html.indexOf('data-session-footer-row="true"');
+    expect(footerStart).toBeGreaterThan(-1);
+    const composerHtml = html.slice(0, footerStart);
+    const footerHtml = html.slice(footerStart);
+    expect(composerHtml).toContain('rows="1"');
+    expect(composerHtml).toContain('min-height:38px');
+    expect(composerHtml).toContain('24%');
+    expect(footerHtml).toContain(disclaimer);
+    expect(footerHtml).toContain('data-session-footer-divider="true"');
+    expect(footerHtml).toContain('2 轮 107 步 · 300 tok/s');
+    expect(footerHtml).toContain('14M tok · 缓存命中 99%');
+    expect(footerHtml).not.toContain('data-telemetry-metric="context"');
   });
 });

@@ -7,11 +7,11 @@ import { i18nService } from '../../services/i18n';
 import type { CoworkContextUsage } from '../../types/cowork';
 import SessionContextPopover from './SessionContextPopover';
 import {
-  buildLiveTelemetrySummary,
   buildSessionContextViewModel,
   type SessionContextAgent,
 } from './sessionContextViewModel';
-import SessionLiveTelemetryPill from './SessionLiveTelemetryPill';
+import { SessionTelemetryDensity } from './sessionTelemetry';
+import SessionTelemetryBar, { SessionFooterRow } from './SessionTelemetryBar';
 
 const defaultAgent: SessionContextAgent = {
   id: 'main',
@@ -105,58 +105,139 @@ const sampleUsage: CoworkContextUsage = {
   updatedAt: 1,
 };
 
-describe('live telemetry helpers and floating pill', () => {
-  test('builds combined speed and cache hit summary text', () => {
-    i18nService.setLanguage('zh', { persist: false });
-    expect(buildLiveTelemetrySummary(undefined)).toBeNull();
-    expect(buildLiveTelemetrySummary(sampleUsage)).toEqual({
-      speedText: '103 tok/s',
-      cacheText: '缓存命中 98%',
-      fullText: '103 tok/s · 缓存命中 98%',
-    });
-  });
-
-  test('stays persistently visible above the composer when enabled, pulsing only while streaming', () => {
+describe('DSH-style footer telemetry bar and centered footer row', () => {
+  test('renders detailed, full, and compact clickable telemetry pills without duplicating context usage', () => {
     i18nService.setLanguage('zh', { persist: false });
 
-    const streamingHtml = renderToStaticMarkup(
-      React.createElement(SessionLiveTelemetryPill, {
+    const detailedHtml = renderToStaticMarkup(
+      React.createElement(SessionTelemetryBar, {
         sessionId: 'session-1',
         usage: sampleUsage,
         isStreaming: true,
-        visible: true,
+        showContextUsage: false,
+        density: SessionTelemetryDensity.Detailed,
         onToggleVisible: vi.fn(),
+        onOpenStats: vi.fn(),
       }),
     );
-    expect(streamingHtml).toContain('data-session-live-telemetry="true"');
-    expect(streamingHtml).toContain('data-telemetry-live="true"');
-    expect(streamingHtml).toContain('103 tok/s · 缓存命中 98%');
-    expect(streamingHtml).toContain('animate-pulse');
+    expect(detailedHtml).toContain('data-session-telemetry-bar="true"');
+    expect(detailedHtml).toContain('data-telemetry-density="detailed"');
+    expect(detailedHtml).toContain('data-telemetry-live="true"');
+    expect(detailedHtml).toContain('2 轮 3 步 · 103 tok/s');
+    expect(detailedHtml).toContain('92k tok · 缓存命中 98%');
+    expect(detailedHtml).toContain('aria-haspopup="dialog"');
+    expect(detailedHtml).toContain('animate-pulse');
+    expect(detailedHtml).not.toContain('data-telemetry-metric="context"');
 
-    const idleHtml = renderToStaticMarkup(
-      React.createElement(SessionLiveTelemetryPill, {
+    const fullHtml = renderToStaticMarkup(
+      React.createElement(SessionTelemetryBar, {
         sessionId: 'session-1',
         usage: sampleUsage,
-        isStreaming: false,
-        visible: true,
-        onToggleVisible: vi.fn(),
+        showContextUsage: false,
+        density: SessionTelemetryDensity.Full,
       }),
     );
-    expect(idleHtml).toContain('data-session-live-telemetry="true"');
-    expect(idleHtml).toContain('data-telemetry-live="false"');
-    expect(idleHtml).toContain('103 tok/s · 缓存命中 98%');
-    expect(idleHtml).not.toContain('animate-pulse');
+    expect(fullHtml).toContain('103 tok/s');
+    expect(fullHtml).toContain('缓存命中 98%');
+    expect(fullHtml).not.toContain('2 轮 3 步');
+    expect(fullHtml).not.toContain('92k tok');
+
+    const compactHtml = renderToStaticMarkup(
+      React.createElement(SessionTelemetryBar, {
+        sessionId: 'session-1',
+        usage: sampleUsage,
+        showContextUsage: false,
+        density: SessionTelemetryDensity.Compact,
+      }),
+    );
+    expect(compactHtml).toContain('>103/s</span>');
+    expect(compactHtml).toContain('>98%</span>');
+    expect(compactHtml).not.toContain('>缓存命中 98%</span>');
 
     const hiddenHtml = renderToStaticMarkup(
-      React.createElement(SessionLiveTelemetryPill, {
+      React.createElement(SessionTelemetryBar, {
         sessionId: 'session-1',
         usage: sampleUsage,
-        isStreaming: true,
         visible: false,
-        onToggleVisible: vi.fn(),
+        showContextUsage: false,
+        density: SessionTelemetryDensity.Detailed,
       }),
     );
     expect(hiddenHtml).toBe('');
+  });
+
+  test('renders static activity text when steps exist without timing or speed details', () => {
+    i18nService.setLanguage('zh', { persist: false });
+    const html = renderToStaticMarkup(
+      React.createElement(SessionTelemetryBar, {
+        sessionId: 'session-steps',
+        usage: {
+          sessionId: 'session-steps',
+          percent: 10,
+          sessionStats: {
+            turns: 1,
+            steps: 2,
+            llmMs: 0,
+            toolMs: 0,
+            ttftMs: 0,
+            ttftSteps: 0,
+            decodeMs: 0,
+            decodeTokens: 0,
+          },
+          status: 'normal',
+          updatedAt: 1,
+        },
+        showContextUsage: false,
+        density: SessionTelemetryDensity.Detailed,
+      }),
+    );
+    expect(html).toContain('1 轮 2 步');
+    expect(html).not.toContain('<button');
+  });
+
+  test('combines disclaimer and telemetry behind a single divider in SessionFooterRow', () => {
+    i18nService.setLanguage('zh', { persist: false });
+    const disclaimer = i18nService.t('aiGeneratedDisclaimer');
+
+    const withTelemetry = renderToStaticMarkup(
+      React.createElement(SessionFooterRow, {
+        disclaimer,
+        sessionId: 'session-1',
+        usage: sampleUsage,
+        isStreaming: false,
+        showTelemetry: true,
+        onToggleTelemetryVisible: vi.fn(),
+        onOpenStats: vi.fn(),
+      }),
+    );
+    expect(withTelemetry).toContain('data-session-footer-row="true"');
+    expect(withTelemetry).toContain('data-session-footer-divider="true"');
+    expect(withTelemetry).toContain(disclaimer);
+    expect(withTelemetry).toContain('2 轮 3 步 · 103 tok/s');
+    expect(withTelemetry).toContain('92k tok · 缓存命中 98%');
+    expect(withTelemetry).not.toContain('animate-pulse');
+
+    const withoutTelemetry = renderToStaticMarkup(
+      React.createElement(SessionFooterRow, {
+        disclaimer,
+        sessionId: 'session-1',
+        usage: sampleUsage,
+        showTelemetry: false,
+      }),
+    );
+    expect(withoutTelemetry).toContain(disclaimer);
+    expect(withoutTelemetry).not.toContain('data-session-footer-divider="true"');
+    expect(withoutTelemetry).not.toContain('data-session-telemetry-bar="true"');
+
+    const emptyUsage = renderToStaticMarkup(
+      React.createElement(SessionFooterRow, {
+        disclaimer,
+        sessionId: 'session-1',
+        showTelemetry: true,
+      }),
+    );
+    expect(emptyUsage).toContain(disclaimer);
+    expect(emptyUsage).not.toContain('data-session-footer-divider="true"');
   });
 });
 

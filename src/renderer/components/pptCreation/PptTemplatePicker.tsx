@@ -20,7 +20,9 @@ import { Audience, type DesignPreset, designs, scenarioDefaultStyle, scenarios, 
 import { i18nService } from '../../services/i18n';
 import { TemplateSelection } from '../../services/pptTemplateSelection';
 import { PptPreviewImage } from './PptExampleGallery';
+import PptLibraryTemplateThumb from './PptLibraryTemplateThumb';
 import { autoStoryline, scenarioStorylines } from './scenarioStorylines';
+import { TemplateCoverSize } from './templateCoverModel';
 import { type TemplateLibrary, useRevisionFile } from './useTemplateLibrary';
 
 const TemplatePreview = lazy(() => import('./TemplatePreview'));
@@ -50,19 +52,6 @@ const DEFAULT_THUMB_ROLE: Record<VisualStyle, Audience> = {
   [VisualStyle.Minimal]: Audience.Product,
   [VisualStyle.Playful]: Audience.Teaching,
 };
-
-const LOCAL_CARD_PALETTES = [
-  { bg: '#0F223D', accent: '#3B82F6', soft: '#1E3A5F' },
-  { bg: '#132A2E', accent: '#10B981', soft: '#1F4046' },
-  { bg: '#2A1B2E', accent: '#A855F7', soft: '#422B48' },
-  { bg: '#2E2318', accent: '#F59E0B', soft: '#473625' },
-] as const;
-
-function paletteForName(name: string) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
-  return LOCAL_CARD_PALETTES[hash % LOCAL_CARD_PALETTES.length];
-}
 
 function renderDesignShapes(d: DesignPreset) {
   return designMarks(d).map(({ shape, x, y, w, h, color }, i) => {
@@ -1180,7 +1169,6 @@ export function TemplateLibraryStage({
             const value = TemplateSelection.Library + rev.id;
             const active = id === value;
             const isPinnedCard = rev.id === pinned;
-            const palette = paletteForName(rev.name);
             return (
               <button
                 key={group.key}
@@ -1196,15 +1184,14 @@ export function TemplateLibraryStage({
               >
                 <div
                   aria-hidden="true"
-                  className="relative flex aspect-video w-14 shrink-0 flex-col justify-between overflow-hidden rounded-lg p-1.5"
-                  style={{ backgroundColor: palette.bg }}
+                  className="relative aspect-video w-14 shrink-0 overflow-hidden rounded-lg bg-surface-raised ring-1 ring-inset ring-black/[0.08] dark:ring-white/[0.12]"
                 >
-                  <span className="h-1 w-7 rounded-full bg-white/85" />
-                  <span className="h-0.5 w-5 rounded-full bg-white/40" />
-                  <div className="flex items-center gap-1">
-                    <span className="h-1.5 w-3 rounded-sm" style={{ backgroundColor: palette.accent }} />
-                    <span className="h-1.5 flex-1 rounded-sm" style={{ backgroundColor: palette.soft }} />
-                  </div>
+                  <PptLibraryTemplateThumb
+                    revision={rev}
+                    project={library.project}
+                    size={TemplateCoverSize.Compact}
+                    cacheOnly
+                  />
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-medium text-foreground">{rev.name}</p>

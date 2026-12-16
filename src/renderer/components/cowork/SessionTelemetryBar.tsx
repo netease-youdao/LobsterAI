@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
 import type { CoworkContextUsage } from '../../types/cowork';
+import { formatTokenCount } from '../../utils/tokenFormat';
+import PushPinIcon from '../icons/PushPinIcon';
 import ContextUsageIndicator, { ContextUsageIndicatorVariant } from './ContextUsageIndicator';
 import {
   type FixedPopoverPlacement,
@@ -13,25 +15,33 @@ import {
   buildSessionTelemetryViewModel,
   formatCompactDurationParts,
   formatExactTokenCount,
+  hasSessionPerformanceTelemetry,
+  resolveCenteredFooterLayout,
   SessionTelemetryDensity,
 } from './sessionTelemetry';
 
-interface SessionTelemetryBarProps {
+export interface SessionTelemetryBarProps {
   sessionId?: string;
   usage?: CoworkContextUsage;
+  isStreaming?: boolean;
+  visible?: boolean;
+  showContextUsage?: boolean;
   compacting?: boolean;
   showCompactAction?: boolean;
   compactDisabled?: boolean;
   compactBlockedReason?: string;
   onCompact?: () => void;
+  onToggleVisible?: () => void;
+  onOpenStats?: () => void;
   onContextPopoverOpenChange?: (open: boolean) => void;
   density?: SessionTelemetryDensity;
   className?: string;
 }
 
-const POPOVER_DESIRED_WIDTH = 244;
-const POPOVER_ESTIMATED_HEIGHT = 196;
+const POPOVER_DESIRED_WIDTH = 264;
+const POPOVER_ESTIMATED_HEIGHT = 216;
 const POPOVER_GAP_PX = 8;
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 const TelemetryMetricKey = {
   Speed: 'speed',
@@ -92,13 +102,26 @@ function formatTokenCountLabel(tokens: number): string {
     .replace('{count}', formatExactTokenCount(tokens));
 }
 
+function formatCompactTokenLabel(tokens: number): string {
+  return i18nService
+    .t('coworkSessionTokenCount')
+    .replace('{count}', formatTokenCount(tokens));
+}
+
 interface TelemetryDetailPillProps {
+  sessionId?: string;
+  density: SessionTelemetryDensity;
   metricKey: TelemetryMetricKey;
   icon: React.ReactNode;
+  dialogIcon: React.ReactNode;
   label: string;
+  leadingIndicator?: React.ReactNode;
   tooltipLines: string[];
   dialogTitle: string;
   dialogTitleValue?: string;
+  dialogHeaderAction?: React.ReactNode;
+  dialogFooter?: React.ReactNode;
+  stabilizeWidth?: boolean;
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
@@ -106,12 +129,19 @@ interface TelemetryDetailPillProps {
 }
 
 const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
+  sessionId,
+  density,
   metricKey,
   icon,
+  dialogIcon,
   label,
+  leadingIndicator,
   tooltipLines,
   dialogTitle,
   dialogTitleValue,
+  dialogHeaderAction,
+  dialogFooter,
+  stabilizeWidth = false,
   open,
   onToggle,
   onClose,
@@ -119,19 +149,46 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
 }) => {
   const [placement, setPlacement] = useState<FixedPopoverPlacement | null>(null);
   const rootRef = useRef<HTMLSpanElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const latchedWidthRef = useRef<number>(0);
+  const lastLabelLengthRef = useRef<number>(0);
+
+  useIsomorphicLayoutEffect(() => {
+    latchedWidthRef.current = 0;
+    lastLabelLengthRef.current = 0;
+    if (buttonRef.current) {
+      buttonRef.current.style.minWidth = '';
+    }
+  }, [density, sessionId]);
+
+  useIsomorphicLayoutEffect(() => {
+    const buttonEl = buttonRef.current;
+    if (!buttonEl || !stabilizeWidth) return;
+    if (lastLabelLengthRef.current === label.length && latchedWidthRef.current > 0) return;
+    lastLabelLengthRef.current = label.length;
+    buttonEl.style.minWidth = '';
+    const measuredWidth = Math.ceil(buttonEl.getBoundingClientRect().width);
+    if (measuredWidth > latchedWidthRef.current) {
+      latchedWidthRef.current = measuredWidth;
+    }
+    if (latchedWidthRef.current > 0) {
+      buttonEl.style.minWidth = `${latchedWidthRef.current}px`;
+    }
+  }, [label, stabilizeWidth]);
 
   const updatePlacement = useCallback(() => {
     const anchorEl = rootRef.current;
     if (!anchorEl) return;
     const anchorRect = anchorEl.getBoundingClientRect();
     const boundary = resolvePopoverBoundaryBounds(anchorEl);
+    const centeredRight = anchorRect.left + anchorRect.width / 2 + POPOVER_DESIRED_WIDTH / 2;
     setPlacement(resolveFixedPopoverPlacement({
       anchor: {
         top: anchorRect.top,
         bottom: anchorRect.bottom,
         left: anchorRect.left,
-        right: anchorRect.right,
+        right: centeredRight,
       },
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
@@ -143,7 +200,7 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
     }));
   }, []);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!open) {
       setPlacement(null);
       return undefined;
@@ -201,22 +258,24 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
       className="group relative inline-flex shrink-0"
     >
       <button
+        ref={buttonRef}
         type="button"
         onClick={onToggle}
         aria-label={tooltipLines[0]}
         aria-haspopup="dialog"
         aria-expanded={open}
-        className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] leading-4 whitespace-nowrap transition-colors ${
+        className={`inline-flex h-5 max-w-full items-center gap-1 rounded-md px-1.5 text-[11px] leading-4 whitespace-nowrap transition-colors ${
           open
-            ? 'bg-background/80 text-foreground'
-            : 'text-secondary hover:bg-background/80 hover:text-foreground'
+            ? 'bg-black/[0.06] text-foreground dark:bg-white/[0.1]'
+            : 'text-muted/85 hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.08]'
         }`}
       >
+        {leadingIndicator}
         {icon}
-        <span className="tabular-nums">{label}</span>
+        <span className="truncate tabular-nums">{label}</span>
       </button>
       {!open && (
-        <span className="pointer-events-none absolute bottom-full right-0 z-50 mb-2 hidden min-w-max max-w-[min(260px,calc(100vw-24px))] whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-2 text-left text-[12px] leading-5 text-foreground shadow-popover group-hover:block">
+        <span className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 hidden min-w-max max-w-[min(260px,calc(100vw-24px))] -translate-x-1/2 whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-2 text-left text-[12px] leading-5 text-foreground shadow-popover group-hover:block">
           {tooltipLines.map((line, index) => (
             <React.Fragment key={`${line}-${index}`}>
               <span className={index === tooltipLines.length - 1 && tooltipLines.length > 1 ? 'text-secondary' : undefined}>
@@ -235,20 +294,28 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
           style={popoverStyle}
           className="z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
         >
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
             <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium text-foreground">
-              {icon}
+              {dialogIcon}
               <span className="truncate">{dialogTitle}</span>
             </span>
-            {dialogTitleValue && (
-              <span className="shrink-0 text-[11px] text-secondary tabular-nums">
-                {dialogTitleValue}
-              </span>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {dialogTitleValue && (
+                <span className="shrink-0 text-[13px] font-medium text-foreground tabular-nums">
+                  {dialogTitleValue}
+                </span>
+              )}
+              {dialogHeaderAction}
+            </div>
           </div>
           <div className="mt-2.5 border-t border-border pt-2.5">
             {children}
           </div>
+          {dialogFooter && (
+            <div className="mt-2.5 border-t border-border pt-2">
+              {dialogFooter}
+            </div>
+          )}
         </div>,
         document.body,
       )}
@@ -259,11 +326,16 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
 const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
   sessionId,
   usage,
+  isStreaming = false,
+  visible = true,
+  showContextUsage = true,
   compacting = false,
   showCompactAction = false,
   compactDisabled = false,
   compactBlockedReason,
   onCompact,
+  onToggleVisible,
+  onOpenStats,
   onContextPopoverOpenChange,
   density = SessionTelemetryDensity.Full,
   className = '',
@@ -274,6 +346,12 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
   useEffect(() => {
     setOpenMetric(null);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!visible && openMetric !== null) {
+      setOpenMetric(null);
+    }
+  }, [openMetric, visible]);
 
   const handleCloseMetric = useCallback(() => {
     setOpenMetric(null);
@@ -286,94 +364,188 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
     onContextPopoverOpenChange?.(open);
   }, [onContextPopoverOpenChange]);
 
-  if (!compacting && !viewModel.hasAnyMetric) {
+  const hasContextSection = showContextUsage && (compacting || viewModel.hasContextUsage);
+  const hasPerformanceSection = visible && hasSessionPerformanceTelemetry(usage);
+
+  if (!hasContextSection && !hasPerformanceSection) {
     return null;
   }
 
+  const isDetailed = density === SessionTelemetryDensity.Detailed;
   const isCompact = density === SessionTelemetryDensity.Compact;
   const speed = viewModel.speed;
   const activity = viewModel.activity;
   const cacheHit = viewModel.cacheHit;
 
-  const speedLabel = speed
+  const countsText = activity && activity.steps > 0
     ? i18nService
-        .t(isCompact ? 'coworkSessionSpeedCompact' : 'coworkSessionSpeed')
-        .replace('{tps}', speed.formattedValue)
+        .t('coworkSessionSpeedDialogCounts')
+        .replace('{turns}', String(activity.turns))
+        .replace('{steps}', String(activity.steps))
     : null;
   const speedFullText = speed
     ? i18nService.t('coworkSessionSpeed').replace('{tps}', speed.formattedValue)
     : null;
-  const cacheLabel = cacheHit
-    ? isCompact
-      ? `${cacheHit.percentText}%`
-      : i18nService.t('coworkSessionCacheHit').replace('{percent}', cacheHit.percentText)
+  const speedCompactText = speed
+    ? i18nService.t('coworkSessionSpeedCompact').replace('{tps}', speed.formattedValue)
     : null;
+  const activityLabel = isDetailed
+    ? [countsText, speedFullText].filter((part): part is string => Boolean(part)).join(' · ') || null
+    : isCompact
+      ? speedCompactText ?? countsText
+      : speedFullText ?? countsText;
+  const hasActivityDetails = Boolean(
+    speed || (activity && (activity.llmMs > 0 || activity.toolMs > 0 || activity.avgTtftMs !== null)),
+  );
+  const cacheHitText = cacheHit
+    ? i18nService.t('coworkSessionCacheHit').replace('{percent}', cacheHit.percentText)
+    : null;
+  const compactTotalTokensText = cacheHit && cacheHit.totalTokens > 0
+    ? formatCompactTokenLabel(cacheHit.totalTokens)
+    : null;
+  const cacheLabel = cacheHit
+    ? isDetailed
+      ? [compactTotalTokensText, cacheHitText].filter((part): part is string => Boolean(part)).join(' · ')
+      : isCompact
+        ? `${cacheHit.percentText}%`
+        : cacheHitText
+    : null;
+
+  const pinToggleButton = onToggleVisible ? (
+    <button
+      type="button"
+      onClick={onToggleVisible}
+      aria-pressed={visible}
+      title={i18nService.t(
+        visible
+          ? 'coworkSessionContextUnpinPerformance'
+          : 'coworkSessionContextPinPerformance',
+      )}
+      aria-label={i18nService.t(
+        visible
+          ? 'coworkSessionContextUnpinPerformance'
+          : 'coworkSessionContextPinPerformance',
+      )}
+      className={`inline-flex h-5 w-5 items-center justify-center rounded-md transition-colors hover:bg-surface-raised ${
+        visible ? 'text-primary' : 'text-muted hover:text-foreground'
+      }`}
+    >
+      <PushPinIcon filled={visible} className="h-3.5 w-3.5" />
+    </button>
+  ) : undefined;
+
+  const statsShortcutFooter = onOpenStats ? (
+    <button
+      type="button"
+      onClick={() => {
+        setOpenMetric(null);
+        onOpenStats();
+      }}
+      className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
+    >
+      <span>{i18nService.t('coworkSessionViewStatsShortcut')}</span>
+      <span aria-hidden="true" className="text-secondary">→</span>
+    </button>
+  ) : undefined;
+
+  const streamingDot = isStreaming ? (
+    <span
+      className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary animate-pulse motion-reduce:animate-none"
+      aria-hidden="true"
+    />
+  ) : undefined;
+
+  const activityTooltipHeadline = speed
+    ? i18nService.t('coworkSessionSpeedTooltip').replace('{tps}', speed.formattedValue)
+    : countsText ?? i18nService.t('coworkSessionSpeedDialogTitle');
 
   return (
     <div
       data-session-telemetry-bar="true"
       data-telemetry-density={density}
-      className={`flex shrink-0 items-center justify-end ${isCompact ? 'gap-1' : 'gap-1.5'} ${className}`}
+      data-telemetry-live={isStreaming ? 'true' : 'false'}
+      className={`inline-flex min-w-0 shrink-0 items-center ${isCompact ? 'gap-0.5' : 'gap-1'} ${className}`}
     >
-      {speed && speedLabel && speedFullText && (
-        <TelemetryDetailPill
-          metricKey={TelemetryMetricKey.Speed}
-          icon={<GaugeIcon className="h-3.5 w-3.5 shrink-0" />}
-          label={speedLabel}
-          tooltipLines={[
-            i18nService.t('coworkSessionSpeedTooltip').replace('{tps}', speed.formattedValue),
-            i18nService.t('coworkSessionSpeedDetailsHint'),
-          ]}
-          dialogTitle={i18nService.t('coworkSessionSpeedDialogTitle')}
-          dialogTitleValue={activity && activity.steps > 0
-            ? i18nService
-                .t('coworkSessionSpeedDialogCounts')
-                .replace('{turns}', String(activity.turns))
-                .replace('{steps}', String(activity.steps))
-            : undefined}
-          open={openMetric === TelemetryMetricKey.Speed}
-          onToggle={() => setOpenMetric(current => (
-            current === TelemetryMetricKey.Speed ? null : TelemetryMetricKey.Speed
-          ))}
-          onClose={handleCloseMetric}
-        >
-          <dl className="space-y-1.5 text-xs">
-            {activity && activity.llmMs > 0 && (
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-secondary">{i18nService.t('coworkSessionSpeedLlmTime')}</dt>
-                <dd className="font-medium text-foreground tabular-nums">{formatDurationLabel(activity.llmMs)}</dd>
-              </div>
-            )}
-            {activity && activity.toolMs > 0 && (
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-secondary">{i18nService.t('coworkSessionSpeedToolTime')}</dt>
-                <dd className="font-medium text-foreground tabular-nums">{formatDurationLabel(activity.toolMs)}</dd>
-              </div>
-            )}
-            {activity && activity.avgTtftMs !== null && (
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-secondary">{i18nService.t('coworkSessionSpeedAvgTtft')}</dt>
-                <dd className="font-medium text-foreground tabular-nums">{formatDurationLabel(activity.avgTtftMs)}</dd>
-              </div>
-            )}
-            <div className="flex items-center justify-between gap-3">
-              <dt className="text-secondary">{i18nService.t('coworkSessionSpeedDecodeRate')}</dt>
-              <dd className="font-medium text-foreground tabular-nums">{speedFullText}</dd>
-            </div>
-          </dl>
-        </TelemetryDetailPill>
+      {hasPerformanceSection && activityLabel && (
+        hasActivityDetails ? (
+          <TelemetryDetailPill
+            sessionId={sessionId}
+            density={density}
+            metricKey={TelemetryMetricKey.Speed}
+            icon={<GaugeIcon className="h-3 w-3 shrink-0" />}
+            dialogIcon={<GaugeIcon className="h-3.5 w-3.5 shrink-0" />}
+            label={activityLabel}
+            leadingIndicator={streamingDot}
+            tooltipLines={[
+              activityTooltipHeadline,
+              i18nService.t('coworkSessionSpeedDetailsHint'),
+            ]}
+            dialogTitle={i18nService.t('coworkSessionSpeedDialogTitle')}
+            dialogTitleValue={countsText ?? undefined}
+            dialogHeaderAction={pinToggleButton}
+            dialogFooter={statsShortcutFooter}
+            stabilizeWidth={isStreaming}
+            open={openMetric === TelemetryMetricKey.Speed}
+            onToggle={() => setOpenMetric(current => (
+              current === TelemetryMetricKey.Speed ? null : TelemetryMetricKey.Speed
+            ))}
+            onClose={handleCloseMetric}
+          >
+            <dl className="space-y-1.5 text-xs">
+              {activity && activity.llmMs > 0 && (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-secondary">{i18nService.t('coworkSessionSpeedLlmTime')}</dt>
+                  <dd className="font-medium text-foreground tabular-nums">{formatDurationLabel(activity.llmMs)}</dd>
+                </div>
+              )}
+              {activity && activity.toolMs > 0 && (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-secondary">{i18nService.t('coworkSessionSpeedToolTime')}</dt>
+                  <dd className="font-medium text-foreground tabular-nums">{formatDurationLabel(activity.toolMs)}</dd>
+                </div>
+              )}
+              {activity && activity.avgTtftMs !== null && (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-secondary">{i18nService.t('coworkSessionSpeedAvgTtft')}</dt>
+                  <dd className="font-medium text-foreground tabular-nums">{formatDurationLabel(activity.avgTtftMs)}</dd>
+                </div>
+              )}
+              {speedFullText && (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-secondary">{i18nService.t('coworkSessionSpeedDecodeRate')}</dt>
+                  <dd className="font-medium text-foreground tabular-nums">{speedFullText}</dd>
+                </div>
+              )}
+            </dl>
+          </TelemetryDetailPill>
+        ) : (
+          <span
+            data-telemetry-metric={TelemetryMetricKey.Speed}
+            className="inline-flex h-5 shrink-0 items-center gap-1 px-1.5 text-[11px] leading-4 whitespace-nowrap text-muted/85"
+          >
+            {streamingDot}
+            <GaugeIcon className="h-3 w-3 shrink-0" />
+            <span className="tabular-nums">{activityLabel}</span>
+          </span>
+        )
       )}
-      {cacheHit && cacheLabel && (
+      {hasPerformanceSection && cacheHit && cacheLabel && (
         <TelemetryDetailPill
+          sessionId={sessionId}
+          density={density}
           metricKey={TelemetryMetricKey.Cache}
-          icon={<DatabaseIcon className="h-3.5 w-3.5 shrink-0" />}
+          icon={<DatabaseIcon className="h-3 w-3 shrink-0" />}
+          dialogIcon={<DatabaseIcon className="h-3.5 w-3.5 shrink-0" />}
           label={cacheLabel}
+          leadingIndicator={!activityLabel ? streamingDot : undefined}
           tooltipLines={[
             i18nService.t('coworkSessionCacheHitTooltip').replace('{percent}', cacheHit.detailPercentText),
             i18nService.t('coworkSessionCacheHitDetailsHint'),
           ]}
           dialogTitle={i18nService.t('coworkSessionCacheDialogTitle')}
           dialogTitleValue={formatTokenCountLabel(cacheHit.totalTokens)}
+          dialogHeaderAction={pinToggleButton}
+          stabilizeWidth={isStreaming}
           open={openMetric === TelemetryMetricKey.Cache}
           onToggle={() => setOpenMetric(current => (
             current === TelemetryMetricKey.Cache ? null : TelemetryMetricKey.Cache
@@ -406,7 +578,7 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
           </dl>
         </TelemetryDetailPill>
       )}
-      {(compacting || viewModel.hasContextUsage) && (
+      {hasContextSection && (
         <span data-telemetry-metric="context" className="inline-flex shrink-0">
           <ContextUsageIndicator
             sessionId={sessionId}
@@ -420,6 +592,87 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
             variant={ContextUsageIndicatorVariant.Inline}
           />
         </span>
+      )}
+    </div>
+  );
+};
+
+export interface SessionFooterRowProps {
+  disclaimer: string;
+  sessionId?: string;
+  usage?: CoworkContextUsage;
+  isStreaming?: boolean;
+  showTelemetry?: boolean;
+  onToggleTelemetryVisible?: () => void;
+  onOpenStats?: () => void;
+}
+
+/**
+ * Single centered footer row below the active-session composer: keeps the
+ * disclaimer and DSH-style telemetry on one balanced visual anchor, stepping
+ * telemetry density down cleanly as the pane narrows.
+ */
+export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
+  disclaimer,
+  sessionId,
+  usage,
+  isStreaming = false,
+  showTelemetry = true,
+  onToggleTelemetryVisible,
+  onOpenStats,
+}) => {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const [rowWidth, setRowWidth] = useState<number>(0);
+
+  const hasTelemetry = showTelemetry && hasSessionPerformanceTelemetry(usage);
+
+  useEffect(() => {
+    const element = rowRef.current;
+    if (!element) return undefined;
+
+    const updateWidth = () => {
+      const nextWidth = Math.round(element.getBoundingClientRect().width);
+      setRowWidth(current => (current === nextWidth ? current : nextWidth));
+    };
+
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+
+    const resizeObserver = new ResizeObserver(updateWidth);
+    resizeObserver.observe(element);
+    return () => resizeObserver.disconnect();
+  }, [hasTelemetry]);
+
+  const layout = resolveCenteredFooterLayout(rowWidth, hasTelemetry);
+
+  return (
+    <div
+      ref={rowRef}
+      data-session-footer-row="true"
+      data-footer-layout={layout.mode}
+      className="mt-1.5 flex min-h-5 items-center justify-center px-2"
+    >
+      <span className="pointer-events-none min-w-0 select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+        {disclaimer}
+      </span>
+      {layout.showTelemetry && (
+        <>
+          <span
+            aria-hidden="true"
+            data-session-footer-divider="true"
+            className="mx-2 h-2.5 w-px shrink-0 bg-border/80"
+          />
+          <SessionTelemetryBar
+            sessionId={sessionId}
+            usage={usage}
+            isStreaming={isStreaming}
+            visible={showTelemetry}
+            showContextUsage={false}
+            onToggleVisible={onToggleTelemetryVisible}
+            onOpenStats={onOpenStats}
+            density={layout.telemetryDensity}
+          />
+        </>
       )}
     </div>
   );

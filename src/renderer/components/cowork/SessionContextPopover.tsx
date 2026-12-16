@@ -66,6 +66,7 @@ export interface SessionContextPopoverProps {
   usage?: CoworkContextUsage;
   isPerformancePinned?: boolean;
   onTogglePerformancePin?: () => void;
+  onOpenStats?: () => void;
   onOpenWorkingDirectory?: () => void;
   onOpenWorkspaceFiles?: () => void;
   className?: string;
@@ -100,6 +101,7 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
   usage,
   isPerformancePinned = false,
   onTogglePerformancePin,
+  onOpenStats,
   onOpenWorkingDirectory,
   onOpenWorkspaceFiles,
   className = '',
@@ -485,6 +487,21 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
                   </div>
                 )}
               </dl>
+              {onOpenStats && (
+                <div className="mt-2.5 border-t border-border pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenStats();
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
+                  >
+                    <span>{i18nService.t('coworkSessionViewStatsShortcut')}</span>
+                    <span aria-hidden="true" className="text-secondary">→</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>,
