@@ -2619,6 +2619,7 @@ interface IElectronAPI {
       }) => void,
     ) => () => void;
   };
+  terminal: import('../../shared/terminal/constants').TerminalBridge;
   dshHost: {
     workbench: import('../../shared/dshEngine/workbench').WorkbenchApi;
     getSessionRecovery: (sessionId: string) => Promise<import('../../shared/dshEngine/hostConstants').DshSessionRecovery | null>;

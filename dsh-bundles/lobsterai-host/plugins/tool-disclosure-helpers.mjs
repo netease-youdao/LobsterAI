@@ -194,6 +194,9 @@ export function computeDeniedProgressiveTools(restrictableNames, unlockedCapabil
   return denied;
 }
 
+// Optional terminal-panel tools can expose local shell contents to model requests.
+export const PRIVATE_TERMINAL_TOOLS = new Set(['user_terminal_list', 'user_terminal_read']);
+
 /**
  * Compute the sorted union of global tool names that must be denied for an
  * agent: locked built-in progressive MCP tool groups PLUS user-configured
@@ -215,6 +218,9 @@ export function computeCombinedDeniedTools(
   registeredServerNames,
 ) {
   const denied = new Set(computeDeniedProgressiveTools(restrictableNames, unlockedCapabilities));
+  for (const name of restrictableNames) {
+    if (PRIVATE_TERMINAL_TOOLS.has(name)) denied.add(name);
+  }
   for (const name of computeDeniedUserMcpTools(restrictableNames, mcpToolFilters, registeredServerNames)) {
     denied.add(name);
   }

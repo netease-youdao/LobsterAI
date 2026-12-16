@@ -954,6 +954,7 @@ export class DshTypertClient extends EventEmitter {
     endpoint: string,
     args: Record<string, unknown> = {},
     signal?: AbortSignal,
+    onOpen?: (send: (value: unknown) => void) => void,
   ): AsyncGenerator<TItem, void, void> {
     if (signal?.aborted) {
       throw signal.reason ?? new Error(`Stream "${endpoint}" aborted before open`);
@@ -980,6 +981,15 @@ export class DshTypertClient extends EventEmitter {
         endpoint,
         payload: { args },
       }));
+      // A duplex uplink belongs to exactly one physical stream. Never replay
+      // input on a new socket or after a consumer has detached.
+      onOpen?.(value => {
+        if (signal?.aborted || socket !== this.socket || socket.readyState !== 1
+          || this.activeStreams.get(streamId) !== queue || terminal) {
+          throw new DshRemoteError('gateway/disconnected', 'Stream no longer active');
+        }
+        socket.send(JSON.stringify({ type: 'item', streamId, value }));
+      });
 
       while (true) {
         const next = await queue.next();

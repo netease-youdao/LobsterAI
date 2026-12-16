@@ -192,6 +192,7 @@ import SideChatIcon from '../icons/SideChatIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
 import { MarkdownLinkOpenerContext } from '../markdownLinkOpener';
+import { useTerminalTabs } from '../terminal/useTerminalTabs';
 import { type ToastEventDetail } from '../Toast';
 import Tooltip, {
   TOOLTIP_DARK_BUBBLE_CLASS_NAME,
@@ -2906,7 +2907,17 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [sessionId]);
 
+  const terminals = useTerminalTabs({
+    sessionId: remoteManaged || isAwaitingRunStart || !dshSessionId
+      || currentSession?.historyRecoveryToken || currentSession?.legacyContinuationToken ? undefined : sessionId,
+    selected: !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.Terminal,
+    select: setSessionActiveSpecialPreviewTab,
+    showNewTab: setSessionNewTabPreviewTabOpen,
+  });
+  const activateTerminal = terminals.activateCurrent;
+
   const handleFallbackAfterSideChatClose = useCallback(() => {
+    if (activateTerminal) return activateTerminal();
     if (!sessionId) {
       dispatch(closePanel(undefined));
       return;
@@ -2946,8 +2957,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       dispatch(activateArtifactNewTab({ sessionId }));
       return;
     }
+    setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
     dispatch(closePanel({ sessionId }));
   }, [
+    activateTerminal,
     artifactTabsWithArtifacts,
     dispatch,
     isAgentBrowserPreviewTabOpen,
@@ -2969,6 +2982,18 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionNewTabPreviewTabOpen,
     onFallbackAfterClose: handleFallbackAfterSideChatClose,
   });
+
+  useEffect(() => {
+    if (!isPanelOpen || activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.Terminal
+      || !terminals.empty) return;
+    if (sideChats.isSideChatPreviewTabOpen && sessionId) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+    } else {
+      handleFallbackAfterSideChatClose();
+    }
+  }, [activeArtifactPreviewTab, activeSpecialPreviewTab, dispatch, handleFallbackAfterSideChatClose, isPanelOpen,
+    sessionId, setSessionActiveSpecialPreviewTab, sideChats.isSideChatPreviewTabOpen, terminals.empty]);
 
   const handleOpenSelectedTextInSideChat = useCallback(() => {
     if (!selectedTextAction || !currentSession?.id) return;
@@ -3685,6 +3710,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (activateTerminal) return activateTerminal();
     if (sideChats.isSideChatPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
       dispatch(activateArtifactSideChatTab({ sessionId }));
@@ -3705,6 +3731,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionNewTabPreviewTabOpen,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -3913,6 +3940,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (activateTerminal) return activateTerminal();
     if (sideChats.isSideChatPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
       dispatch(activateArtifactSideChatTab({ sessionId }));
@@ -3939,6 +3967,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionFileListPreviewTabOpen,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4083,6 +4112,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (activateTerminal) return activateTerminal();
     if (sideChats.isSideChatPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
       dispatch(activateArtifactSideChatTab({ sessionId }));
@@ -4108,6 +4138,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isUserAttachmentPreviewTabOpen,
     sessionId,
     setSessionActiveSpecialPreviewTab,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4156,6 +4187,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       dispatch(activateArtifactUserAttachmentTab({ sessionId }));
       return;
     }
+    if (activateTerminal) return activateTerminal();
     if (sideChats.isSideChatPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
       dispatch(activateArtifactSideChatTab({ sessionId }));
@@ -4181,6 +4213,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionActiveSpecialPreviewTab,
     setSessionAgentBrowserPreviewTabOpen,
     setSessionAgentBrowserUnread,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4234,6 +4267,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (activateTerminal) return activateTerminal();
     if (sideChats.isSideChatPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
       dispatch(activateArtifactSideChatTab({ sessionId }));
@@ -4260,6 +4294,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionSubagentPreviewTabOpen,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4327,6 +4362,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (activateTerminal) return activateTerminal();
     if (sideChats.isSideChatPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
       dispatch(activateArtifactSideChatTab({ sessionId }));
@@ -4353,6 +4389,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionUserAttachmentPreviewTabOpen,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4443,6 +4480,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       && !isAgentBrowserPreviewTabOpen
       && !isSubagentPreviewTabOpen
       && !isUserAttachmentPreviewTabOpen
+      && !activateTerminal
       && !sideChats.isSideChatPreviewTabOpen
     ) {
       dispatch(closePanel({ sessionId }));
@@ -4457,6 +4495,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isSubagentPreviewTabOpen,
     isUserAttachmentPreviewTabOpen,
     sessionId,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4490,6 +4529,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       activate: () => sideChats.activateSideChatTab(tab.id),
       close: () => sideChats.closeSideChatTabById(tab.id),
     })),
+    ...terminals.targets,
     ...artifactTabsWithArtifacts.map(({ tab }) => ({
       id: tab.id, active: tab.id === activeArtifactPreviewTab?.id,
       activate: () => handleActivateArtifactTab(tab.id), close: () => handleCloseArtifactTab(tab.id),
@@ -4540,6 +4580,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       && !isAgentBrowserPreviewTabOpen
       && !isSubagentPreviewTabOpen
       && !isUserAttachmentPreviewTabOpen
+      && !activateTerminal
       && !sideChats.isSideChatPreviewTabOpen
     ) {
       setSessionNewTabPreviewTabOpen(true);
@@ -4566,6 +4607,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionNewTabPreviewTabOpen,
+    activateTerminal,
     sideChats.isSideChatPreviewTabOpen,
   ]);
 
@@ -4633,6 +4675,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     shouldPinArtifactAddTab,
     sideChats.activeSideChatId,
     sideChats.openSideChatTabs.length,
+    terminals.currentId,
+    terminals.targets.length,
     updateArtifactTabsScrollState,
   ]);
 
@@ -4675,6 +4719,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     panelWidth,
     sideChats.activeSideChatId,
     sideChats.openSideChatTabs.length,
+    terminals.currentId,
+    terminals.targets.length,
     updateArtifactTabsScrollState,
   ]);
 
@@ -7647,6 +7693,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       />
                     );
                   })}
+                  {terminals.renderTabs(artifactTabActionTargets, artifactTabMenuOptions)}
                   {artifactTabsWithArtifacts.map(({ tab, artifact }) => {
                     const fileName = artifact.fileName || artifact.title;
                     const renamable = canRenameArtifactFile(artifact);
@@ -8394,6 +8441,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   }
                   onOpenSubagents={handleNewTabOpenSubagents}
                   onOpenWorkspaceChanges={handleNewTabOpenWorkspaceChanges}
+                  terminal={terminals.launcher}
                   onCreateSideChat={!remoteManaged ? () => void sideChats.openNewSideChat({ fromNewTab: true }) : undefined}
                   onOpenSideChat={(sideChatId) => sideChats.openExistingSideChat(sideChatId, { fromNewTab: true })}
                   onRenameSideChat={!remoteManaged ? sideChats.renameSideChat : undefined}
@@ -8432,6 +8480,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   payload={userAttachmentPreview}
                 />
               )}
+              terminalPanel={terminals.panel}
               sideChatPanel={(
                 <SideChatPanelContent
                   sideChat={sideChats.activeSideChat}
