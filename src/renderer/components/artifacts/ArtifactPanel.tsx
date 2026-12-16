@@ -788,6 +788,7 @@ interface ArtifactPanelProps {
   agentBrowserPanel?: React.ReactNode;
   subagentPanel?: React.ReactNode;
   userAttachmentPanel?: React.ReactNode;
+  terminalPanel?: React.ReactNode;
   sideChatPanel?: React.ReactNode;
   onOpenLocalFilePicker?: () => void;
   onOpenWorkspaceFile?: (filePath: string) => Promise<void> | void;
@@ -884,6 +885,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   agentBrowserPanel,
   subagentPanel,
   userAttachmentPanel,
+  terminalPanel,
   sideChatPanel,
   onOpenLocalFilePicker,
   onOpenWorkspaceFile,
@@ -5502,6 +5504,10 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
         ) : activeSpecialTab === ArtifactSpecialTab.UserAttachment && userAttachmentPanel ? (
           <div className="relative z-10 flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
             {userAttachmentPanel}
+          </div>
+        ) : activeSpecialTab === ArtifactSpecialTab.Terminal ? (
+          <div className="relative z-10 flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+            {terminalPanel}
           </div>
         ) : activeSpecialTab === ArtifactSpecialTab.SideChat && sideChatPanel ? (
           <div className="relative z-10 flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">

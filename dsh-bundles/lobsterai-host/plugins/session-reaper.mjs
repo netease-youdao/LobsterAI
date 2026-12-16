@@ -50,6 +50,9 @@ function hasPendingInteractions(ctx, sessionId) {
 
 function hasActiveTerminalCommand(ctx, agent) {
   try {
+    // The sidebar PTYs have a different registry from persistent Agent shells.
+    // Disposing the Agent would also kill retained, hidden user terminals.
+    if (ctx.get('terminalController')?.list(agent.id).some(info => info.origin === 'user')) return true;
     const terminals = ctx.get('terminals');
     if (!terminals) return false;
     const pending = terminals.pendingSpawns?.get?.(agent);

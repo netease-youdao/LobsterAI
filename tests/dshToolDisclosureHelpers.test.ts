@@ -39,6 +39,13 @@ async function loadHelpers(): Promise<DisclosureHelpers> {
 }
 
 describe('tool-disclosure-helpers', () => {
+  test('keeps the optional user terminal tools private even with all capabilities enabled', async () => {
+    const h = await loadHelpers();
+    const names = ['user_terminal_read', 'bash', 'user_terminal_list', 'terminal_send'];
+    expect(h.computeCombinedDeniedTools(names, new Set(h.PROGRESSIVE_CAPABILITY_IDS), new Map()))
+      .toEqual(['user_terminal_list', 'user_terminal_read']);
+  });
+
   test('classifies built-in progressive MCP prefixes and scoped host tools while leaving custom MCP & built-ins ungated', async () => {
     const h = await loadHelpers();
 

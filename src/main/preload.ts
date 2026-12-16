@@ -269,6 +269,7 @@ import type {
   SkinSetBackdropVisibilityResponse,
 } from '../shared/skin/types';
 import { SubscriptionTrialIpc } from '../shared/subscriptionTrial/constants';
+import { type TerminalBridge, TerminalIpc } from '../shared/terminal/constants';
 import { createMessageSpeechBridge } from './conversation/messageSpeechPreload';
 import { createLanguageToolsBridge } from './desktopCompanion/languageToolsPreload';
 import { createImageEditingBridge } from './imageEditingPreload';
@@ -2111,6 +2112,22 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener('xai-oauth:device-code', handler);
     },
   },
+  terminal: {
+    list: session => ipcRenderer.invoke(TerminalIpc.List, session),
+    shells: session => ipcRenderer.invoke(TerminalIpc.Shells, session),
+    create: (session, shell, preferred) => ipcRenderer.invoke(TerminalIpc.Create, session, shell, preferred),
+    rename: (session, id, title) => ipcRenderer.invoke(TerminalIpc.Rename, session, id, title),
+    close: (session, id) => ipcRenderer.invoke(TerminalIpc.Close, session, id),
+    attach: (session, id, view) => ipcRenderer.send(TerminalIpc.Attach, session, id, view),
+    detach: view => ipcRenderer.send(TerminalIpc.Detach, view),
+    input: (view, input) => ipcRenderer.send(TerminalIpc.Input, view, input),
+    rendered: (view, sequence) => ipcRenderer.send(TerminalIpc.Rendered, view, sequence),
+    onFrame: callback => {
+      const handler = (_event: unknown, ...args: Parameters<typeof callback>) => callback(...args);
+      ipcRenderer.on(TerminalIpc.Frame, handler);
+      return () => ipcRenderer.removeListener(TerminalIpc.Frame, handler);
+    },
+  } satisfies TerminalBridge,
   dshHost: {
     workbench: {
       open: request => ipcRenderer.invoke(WorkbenchIpc.Open, request),

@@ -415,6 +415,7 @@ import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnos
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
 import { registerSubscriptionTrialIpcHandlers } from './ipcHandlers/subscriptionTrial';
+import { registerTerminalHandlers } from './ipcHandlers/terminal/handlers';
 import { registerWordPanelHandlers } from './ipcHandlers/wordPanel';
 import { LibraryFileAccessError, LibraryFileAccessPolicy } from './library/libraryFileAccess';
 import { LibraryIndexService } from './library/libraryIndexService';
@@ -6298,6 +6299,7 @@ if (!gotTheLock) {
     sessionDeletionService ??= new SessionDeletionService(getCoworkStore(), getCoworkEngineRouter(), sessionId => {
       let cleanupFailed = false;
       try {
+        releaseTerminals(sessionId);
         dshBootstrap?.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
         mediaSelectionBySession.delete(sessionId);
         mediaTurnAccountScopeBySession.delete(sessionId);
@@ -6464,6 +6466,13 @@ if (!gotTheLock) {
     try { initializeRemoteBridge(); } catch { /* The settings snapshot exposes the recovery reason. */ }
   };
   const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
+  const releaseTerminals = registerTerminalHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: getDshBootstrap,
+    epoch: getRemoteAccountEpoch,
+    canUse: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id)
+      && !getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(id),
+  });
   captureCoworkPermissionAccount = () => {
     const epoch = getRemoteAccountEpoch();
     const owner = JSON.stringify(getCurrentRemoteOwner());
@@ -6716,6 +6725,7 @@ if (!gotTheLock) {
       remoteCredentialsAllowed = false;
       accountRuntimeReady = false;
       dshBootstrap?.closeEcosystemWindow();
+      releaseTerminals();
       dshBootstrap?.sideChatManager.stopAll();
       const identity = payloadHash([actor, route]);
       resumeHost ||= Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || dshBootstrap?.isReadyForTurns());

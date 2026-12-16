@@ -380,6 +380,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       '当前团队身份与登录凭证不一致。相关图片和视频任务已停止轮询，请重新登录或重新选择团队身份后再试。',
     enterpriseAccountContextMismatchConfirm: '知道了',
+    terminalCloseTitle: '要关闭终端「{title}」吗？',
+    terminalCloseDetail: '终端中可能有任务正在运行，关闭后将终止这些任务。',
+    terminalKeep: '保留终端',
+    terminalEnd: '结束并关闭',
     authAccountChanged: '登录账号已发生变化，请重试。',
     authLoginRequired: '请先登录后再试。',
     mediaTaskAccountMismatch: '该媒体任务属于其他账号，无法操作。',
@@ -1023,6 +1027,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       'Your team identity no longer matches the login credentials. Related image and video polling has stopped. Sign in again or choose a team identity before retrying.',
     enterpriseAccountContextMismatchConfirm: 'OK',
+    terminalCloseTitle: 'Close terminal “{title}”?',
+    terminalCloseDetail: 'Closing will terminate any tasks still running in this terminal.',
+    terminalKeep: 'Keep open',
+    terminalEnd: 'Terminate and close',
     authAccountChanged: 'The signed-in account changed. Try again.',
     authLoginRequired: 'Sign in and try again.',
     mediaTaskAccountMismatch: 'This media task belongs to another account.',

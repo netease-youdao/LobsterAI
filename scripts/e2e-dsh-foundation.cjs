@@ -324,6 +324,7 @@ async function main() {
     });
     return;
   }
+  const { verifyUserTerminal } = require('./verify-dsh-user-terminal.cjs');
   const { DshHostManager, resolveBundledDshPaths } = require('../dist-electron/main/libs/dsh/dshHostManager.js');
   const { resolveBundledPnpmEntry } = require('../dist-electron/main/libs/dsh/dshProfileManager.js');
   const { findOrphanedDshRuntimes, isDshWebCommand, parseProcessTable } = require('../dist-electron/main/libs/dshOrphanReaper.js');
@@ -395,6 +396,8 @@ async function main() {
       assert.deepEqual(fs.readFileSync(patch), initialPatch, 'Session model selection changed the profile');
       assert.equal(fs.statSync(patch, { bigint: true }).mtimeNs, initialMtime, 'A session turn rewrote the profile');
       if (name === 'first') {
+        await verifyUserTerminal(client, created.sessionId);
+        log('User terminal input, resize, reattachment, idle retention, exit and cleanup passed.');
         const nativeTitle = (await client.getSessionProjections(created.sessionId))?.values?.title;
         assert.equal(nativeTitle, '测'.repeat(26));
         assert.equal(nativeTitle, dshSessionTitle(desktopTitle));
