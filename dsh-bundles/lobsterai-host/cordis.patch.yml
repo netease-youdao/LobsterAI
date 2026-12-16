@@ -77,6 +77,15 @@
 - id: mcp-resources
   disabled: true
 
+# LobsterAI ships its own Computer Use kit (`mcp__computer-use__*`). DSH
+# 0.3.0-rc.3 enables built-in Computer Use (`ui-cua`) and its `computer-use`
+# skill by default, which overrides LobsterAI's skill, adds ~21K chars to every
+# initial turn, and emits 30s-expiring prompts/first-use notices without native
+# UI support or unpacked native helpers. Disabling `ui-cua` suppresses
+# `cuaEnabled`, keeping all `cua-runtime` children unloaded.
+- id: ui-cua
+  disabled: true
+
 # Allow short desktop event-loop stalls without losing active streams.
 - id: typert-gateway
   config:

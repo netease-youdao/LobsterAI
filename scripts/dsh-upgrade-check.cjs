@@ -48,6 +48,7 @@ const REQUIRED_DISABLED_IDS = [
   'ui-schedule',
   'session-title-llm',
   'mcp-resources',
+  'ui-cua',
   'web-search-deepseek',
   'web-deepseek-api',
 ];
