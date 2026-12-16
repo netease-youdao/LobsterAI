@@ -87,6 +87,13 @@
 "profile.privacy.usage_analytics.description" = "允许发送基础使用统计，帮助我们改进功能体验。不会上传对话内容、文件内容或 API Key。";
 "profile.about.test_mode" = "测试模式";
 "profile.about.title" = "关于LobsterAI";
+"profile.about.source_code" = "开源地址";
+"profile.about.license" = "开源协议";
+"profile.about.license_mit" = "MIT 协议";
+"profile.about.open_source.title" = "LobsterAI 已基于 MIT 协议开源";
+"profile.about.open_source.prompt" = "如果它帮到了你，欢迎到 GitHub 点个 Star，也欢迎 Fork 一起共建。";
+"profile.about.open_source.star" = "Star";
+"profile.about.open_source.fork" = "Fork";
 "profile.current_version" = "当前版本 %@";
 "profile.avatar.default" = "默认\n头像";
 "profile.logout.action" = "退出登录";
@@ -1176,7 +1183,7 @@
 "devices.sync.stale.summary" = "可正常发任务，最新记录可能稍后同步";
 "devices.sync.stale.syncOnlySummary" = "电脑端最新记录可能稍后同步";
 "devices.sync.refreshAction" = "刷新";
-"devices.sync.error.summary" = "仍可发任务，但电脑端最近记录未更新";
+"devices.sync.error.summary" = "仍可发任务，记录暂未更新";
 "devices.sync.error.syncOnlySummary" = "电脑端最近记录暂未更新";
 "devices.sync.error.action" = "查看原因";
 "devices.sync.error.helpTitle" = "记录同步异常";

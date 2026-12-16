@@ -5956,16 +5956,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                     Modifier.weight(1f).verticalScroll(rememberScrollState()).navigationContentInset().padding(horizontal = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Spacer(Modifier.height(32.dp))
+                    Spacer(Modifier.height(16.dp))
                     Image(painterResource(R.drawable.launch_logo), contentDescription = "LobsterAI",
-                        modifier = Modifier.size(84.dp).clip(RoundedCornerShape(20.dp)).border(.5.dp, drawerPalette().separator, RoundedCornerShape(20.dp))
+                        modifier = Modifier.size(64.dp).clip(RoundedCornerShape(16.dp)).border(.5.dp, drawerPalette().separator, RoundedCornerShape(16.dp))
                             .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = ::onAboutLogoTap))
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(if (languageStore.language == AppLanguage.ENGLISH) "Version ${BuildConfig.VERSION_NAME}"
                         else "版本 ${BuildConfig.VERSION_NAME}",
                         color = drawerPalette().secondary,
                         style = LobsterTypography.SecondaryBody)
-                    Spacer(Modifier.height(24.dp))
+                    Spacer(Modifier.height(16.dp))
                     ProfileAboutMenu(listOf("服务协议", "个人信息处理规则", "个人信息收集清单", "第三方信息共享清单")) { title ->
                         when (title) {
                             "服务协议" -> openPolicy("服务协议", BuildConfig.TERMS_URL)
@@ -5974,12 +5974,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                             "第三方信息共享清单" -> openPolicy(title, BuildConfig.THIRD_PARTY_SHARING_URL)
                         }
                     }
+                    Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
+                    ProfileOpenSourceCard(languageStore.language, ::openAboutLink)
                     Spacer(Modifier.height(24.dp))
                 }
                 Row(
                     modifier = Modifier.padding(bottom = 20.dp)
                         .clickable(role = androidx.compose.ui.semantics.Role.Button) {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://beian.miit.gov.cn/")))
+                            openAboutLink("https://beian.miit.gov.cn/")
                         }
                         .heightIn(min = 48.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -6006,18 +6008,25 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
                 HorizontalDivider(Modifier.padding(start = 18.dp, end = 18.dp), thickness = .5.dp, color = drawerPalette().separator)
             }
-            items.forEachIndexed { index, title ->
-                Row(Modifier.fillMaxWidth().clickable { onClick(title) }
-                    .heightIn(min = 54.dp).padding(horizontal = 18.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(t(title), Modifier.weight(1f), color = drawerPalette().primary, style = LobsterTypography.Body.copy(fontSize = 15.sp))
-                    ProfileDisclosure(drawerPalette().tertiary)
-                }
-                if (index < items.lastIndex) {
-                    HorizontalDivider(Modifier.padding(start = 18.dp, end = 18.dp), thickness = .5.dp, color = drawerPalette().separator)
-                }
+            items.forEach { title ->
+                ProfileAboutRow(t(title)) { onClick(title) }
+                HorizontalDivider(Modifier.padding(horizontal = 18.dp), thickness = .5.dp, color = drawerPalette().separator)
+            }
+            ProfileAboutRow(L10n.text("profile.about.source_code", languageStore.language),
+                subtitle = AppConfiguration.REPOSITORY_URL) {
+                openAboutLink(AppConfiguration.REPOSITORY_URL)
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 18.dp), thickness = .5.dp, color = drawerPalette().separator)
+            ProfileAboutRow(L10n.text("profile.about.license", languageStore.language),
+                detail = L10n.text("profile.about.license_mit", languageStore.language)) {
+                openAboutLink(AppConfiguration.LICENSE_URL)
             }
         }
+    }
+
+    private fun openAboutLink(url: String) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            .onFailure { toast("无法打开链接") }
     }
 
     @Composable
@@ -6496,7 +6505,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     RemoteDeviceNotice(t(when {
                                                         stale && canSend -> "可正常发任务，最新记录可能稍后同步"
                                                         stale -> "电脑端最新记录可能稍后同步"
-                                                        canSend -> "仍可发任务，但电脑端最近记录未更新"
+                                                        canSend -> "仍可发任务，记录暂未更新"
                                                         else -> "电脑端最近记录暂未更新"
                                                     }), t(if (stale) "刷新" else "查看原因"), refresh = stale,
                                                         enabled = !stale || canRefresh) {
