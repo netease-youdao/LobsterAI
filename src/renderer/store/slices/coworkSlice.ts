@@ -28,6 +28,7 @@ import {
   type CoworkSteerDelivery,
   CoworkSteerStatus,
   type CoworkSteerStatus as CoworkSteerStatusType,
+  CoworkStopPhase,
 } from '../../../shared/cowork/steer';
 import { stripNullChars } from '../../../shared/cowork/text';
 import { readMediaConfirmationState } from '../../../shared/media/confirmation';
@@ -116,6 +117,7 @@ interface CoworkState {
   steerDrafts: Record<string, string>;
   /** Keyed by sessionId, stores follow-up inputs queued while a turn is active. */
   pendingSteers: Record<string, CoworkPendingSteer[]>;
+  stopRequests: Record<string, { id: number; phase: CoworkStopPhase }>;
   /** Keyed by sessionId, stores steer requests rejected by the runtime. */
   rejectedSteers: Record<string, CoworkPendingSteer[]>;
   /** Sessions with any unread background activity. */
@@ -192,6 +194,7 @@ const initialState: CoworkState = {
   btwThreadsBySessionId: {},
   steerDrafts: {},
   pendingSteers: {},
+  stopRequests: {},
   rejectedSteers: {},
   unreadSessionIds: [],
   completedUnreadSessionIds: [],
@@ -613,6 +616,7 @@ const coworkSlice = createSlice({
       if (action.payload) {
         const session = action.payload;
         // Ensure pagination fields are always present (guard against stale IPC data).
+        if (session.status !== CoworkSessionStatusValue.Running) delete state.stopRequests[session.id];
         state.currentSession = {
           ...session,
           messagesOffset: session.messagesOffset ?? 0,
@@ -784,6 +788,17 @@ const coworkSlice = createSlice({
       }
     },
 
+    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+      const { sessionId, id } = action.payload;
+      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting };
+    },
+
+    markStopUnconfirmed(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+      const { sessionId, id } = action.payload;
+      const current = state.stopRequests[sessionId];
+      if (current?.id === id) current.phase = CoworkStopPhase.Unconfirmed;
+    },
+
     clearSteerQueue(state, action: PayloadAction<string>) {
       delete state.pendingSteers[action.payload];
       delete state.rejectedSteers[action.payload];
@@ -808,6 +823,7 @@ const coworkSlice = createSlice({
 
     updateSessionStatus(state, action: PayloadAction<{ sessionId: string; status: CoworkSessionStatus }>) {
       const { sessionId, status } = action.payload;
+      if (status !== CoworkSessionStatusValue.Running) delete state.stopRequests[sessionId];
 
       // updatedAt drives session list ordering and only moves on a real
       // transition: stream handlers re-dispatch 'running' on every event, and
@@ -1079,6 +1095,7 @@ const coworkSlice = createSlice({
       delete state.planConfirmations[deletedId];
       delete state.steerDrafts[deletedId];
       delete state.pendingSteers[deletedId];
+      delete state.stopRequests[deletedId];
       delete state.rejectedSteers[deletedId];
       delete state.messageRailIndexBySessionId[deletedId];
       delete state.messageRailIndexLoadingBySessionId[deletedId];
@@ -1102,6 +1119,7 @@ const coworkSlice = createSlice({
         delete state.planConfirmations[sessionId];
         delete state.steerDrafts[sessionId];
         delete state.pendingSteers[sessionId];
+        delete state.stopRequests[sessionId];
         delete state.rejectedSteers[sessionId];
         delete state.messageRailIndexBySessionId[sessionId];
         delete state.messageRailIndexLoadingBySessionId[sessionId];
@@ -1756,6 +1774,7 @@ const coworkSlice = createSlice({
       state.mediaSelection = {};
       state.pendingMediaStatusUpdates = {};
       state.pendingSteers = {};
+      state.stopRequests = {};
       state.rejectedSteers = {};
     },
   },
@@ -1781,6 +1800,8 @@ export const {
   setHomeDraftDirectory,
   setSteerDraft,
   setSteerDelivery,
+  beginStopRequest,
+  markStopUnconfirmed,
   addPendingSteer,
   updateSteerStatus,
   removePendingSteer,

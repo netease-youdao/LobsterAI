@@ -161,6 +161,7 @@ export function computeSessionHeaderExtensionLayout(options: {
   requestedViewId: string;
   headerWidthPx: number | null;
   hasDshSession: boolean;
+  ready?: boolean;
   language: SessionExtensionLocale;
   t: (key: string) => string;
 }): SessionHeaderExtensionLayout {
@@ -170,14 +171,15 @@ export function computeSessionHeaderExtensionLayout(options: {
     requestedViewId,
     headerWidthPx,
     hasDshSession,
+    ready = true,
     language,
     t,
   } = options;
   const chatLabel = t('coworkSessionViewChat');
   const layoutMode = resolveHeaderLayoutMode(headerWidthPx);
-  const canOpenStatsView = hasDshSession && settings.enabled && settings.builtinViews.stats;
+  const canOpenStatsView = ready && hasDshSession && settings.enabled && settings.builtinViews.stats;
 
-  if (!hasDshSession || !settings.enabled) {
+  if (!ready || !hasDshSession || !settings.enabled) {
     return {
       shouldRender: false,
       layoutMode,

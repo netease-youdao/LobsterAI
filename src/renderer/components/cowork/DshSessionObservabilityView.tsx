@@ -1,5 +1,5 @@
 import { ArrowPathIcon, ArrowTopRightOnSquareIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
@@ -11,9 +11,9 @@ import {
   buildDshSessionViewTargetKey,
   buildDshSessionViewUrl,
 } from './sessionObservability';
+import { type SessionViewCheck, watchSessionView } from './sessionViewReadiness';
 
 interface DshSessionWebviewElement extends HTMLElement {
-  reload?: () => void;
   executeJavaScript?: (code: string) => Promise<unknown>;
 }
 
@@ -33,13 +33,18 @@ export interface DshSessionViewHostProps {
 
 export type DshSessionObservabilityViewProps = DshSessionViewHostProps;
 
-const EMBED_READY_POLL_INTERVAL_MS = 120;
-const EMBED_READY_TIMEOUT_MS = 4500;
-
 const readDocumentTheme = (): 'light' | 'dark' =>
   typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
     ? 'dark'
     : 'light';
+
+function logViewLoad(message: string) {
+  try {
+    window.electron?.log?.fromRenderer?.('info', 'DshSessionView', message);
+  } catch {
+    // Diagnostics cannot interrupt view recovery.
+  }
+}
 
 export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
   dshSessionId,
@@ -53,22 +58,11 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
 
   const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(readDocumentTheme);
   const [isWebviewReady, setIsWebviewReady] = useState(false);
-  const [embedStatus, setEmbedStatus] = useState<SessionViewReadyState>(SessionViewReadyState.Loading);
-
-  const webviewRef = useRef<DshSessionWebviewElement | null>(null);
+  const [result, setResult] = useState<SessionViewCheck | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshSessionWebviewElement | null>(null);
-  const latestTargetRef = useRef({
-    sessionId: dshSessionId,
-    view,
-    theme: effectiveTheme,
-    language,
-  });
-  latestTargetRef.current = {
-    sessionId: dshSessionId,
-    view,
-    theme: effectiveTheme,
-    language,
-  };
+  const target = buildDshSessionViewTargetKey(dshSessionId, view);
+  const options = { sessionId: dshSessionId, view, theme: effectiveTheme, language };
+  const hash = buildDshSessionViewHash(options);
 
   // Keep embedded DSH view aligned with LobsterAI's live light/dark theme.
   useEffect(() => {
@@ -84,32 +78,12 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
   }, []);
 
   const { initialWebviewUrl, webviewMountKey, isLoadingUrl, loadError, setLoadError, fetchAuthenticatedUrl } =
-    useDshEmbedUrl(base => buildDshSessionViewUrl(base, latestTargetRef.current));
+    useDshEmbedUrl(base => buildDshSessionViewUrl(base, options));
 
   const handleWebviewRef = useCallback((node: DshSessionWebviewElement | null) => {
-    if (webviewRef.current === node) return;
-    webviewRef.current = node;
     setIsWebviewReady(false);
-    setEmbedStatus(SessionViewReadyState.Loading);
+    setResult(null);
     setWebviewNode(node);
-  }, []);
-
-  const syncEmbedHash = useCallback((node: DshSessionWebviewElement | null) => {
-    if (!node?.executeJavaScript) return;
-    const { sessionId, view: targetView, theme, language: lang } = latestTargetRef.current;
-    const nextHash = `#${buildDshSessionViewHash({
-      sessionId,
-      view: targetView,
-      theme,
-      language: lang,
-    })}`;
-    void node
-      .executeJavaScript(
-        `if (window.location.hash !== ${JSON.stringify(nextHash)}) { window.location.hash = ${JSON.stringify(nextHash)}; }`,
-      )
-      .catch(() => {
-        // Ignore transient execution errors during navigation/teardown.
-      });
   }, []);
 
   useEffect(() => {
@@ -127,8 +101,7 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
         return;
       }
       setLoadError(failEvent.errorDescription || t('dshPluginsEmbeddedLoadFailed'));
-      setIsWebviewReady(true);
-      setEmbedStatus(SessionViewReadyState.Error);
+      setIsWebviewReady(false);
     };
 
     webviewNode.addEventListener('dom-ready', handleDomReady);
@@ -139,76 +112,30 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
     };
   }, [setLoadError, webviewNode]);
 
-  // Switch between views / sessions / theme / language without reloading the webview,
-  // and wait for `embed-shell` to confirm the exact `session-view:<sessionId>:<view>` target.
   useEffect(() => {
-    if (!isWebviewReady || !webviewNode || loadError) return undefined;
-    syncEmbedHash(webviewNode);
-    const expectedTarget = buildDshSessionViewTargetKey(dshSessionId, view);
-    setEmbedStatus(SessionViewReadyState.Loading);
+    if (!visible || !isWebviewReady || !webviewNode?.executeJavaScript || loadError) {
+      setResult(null);
+      return undefined;
+    }
+    return watchSessionView(target, hash, webviewNode.executeJavaScript.bind(webviewNode), setResult, logViewLoad);
+  }, [visible, isWebviewReady, webviewNode, loadError, target, hash]);
 
-    let cancelled = false;
-    let pollTimer: number | null = null;
-    const startedAt = Date.now();
-
-    const clearPoll = () => {
-      if (pollTimer !== null) {
-        window.clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-    };
-
-    const pollReady = () => {
-      if (cancelled || !webviewNode.executeJavaScript) return;
-      void webviewNode
-        .executeJavaScript(
-          '({ready:document.documentElement.dataset.lobsterEmbedReady,target:document.documentElement.dataset.lobsterEmbedTarget})',
-        )
-        .then((raw) => {
-          if (cancelled) return;
-          const state = raw as { ready?: string; target?: string } | undefined;
-          if (state?.ready === 'true' && state.target === expectedTarget) {
-            setEmbedStatus(SessionViewReadyState.Ready);
-            return;
-          }
-          if (state?.ready === 'missing' || Date.now() - startedAt >= EMBED_READY_TIMEOUT_MS) {
-            setEmbedStatus(SessionViewReadyState.Missing);
-            return;
-          }
-          pollTimer = window.setTimeout(pollReady, EMBED_READY_POLL_INTERVAL_MS);
-        })
-        .catch(() => {
-          if (cancelled) return;
-          if (Date.now() - startedAt >= EMBED_READY_TIMEOUT_MS) {
-            setEmbedStatus(SessionViewReadyState.Missing);
-            return;
-          }
-          pollTimer = window.setTimeout(pollReady, EMBED_READY_POLL_INTERVAL_MS);
-        });
-    };
-
-    pollTimer = window.setTimeout(pollReady, 40);
-    return () => {
-      cancelled = true;
-      clearPoll();
-    };
-  }, [dshSessionId, effectiveTheme, isWebviewReady, language, loadError, syncEmbedHash, view, webviewNode]);
+  useEffect(() => {
+    if (loadError) logViewLoad('status=error');
+  }, [loadError]);
 
   const handleRetry = () => {
-    setLoadError(null);
-    setEmbedStatus(SessionViewReadyState.Loading);
-    if (webviewRef.current && initialWebviewUrl && isWebviewReady) {
-      setIsWebviewReady(false);
-      webviewRef.current.reload?.();
-      return;
-    }
+    setIsWebviewReady(false);
+    setResult(null);
     void fetchAuthenticatedUrl(true);
   };
 
-  const isMissing = !loadError && embedStatus === SessionViewReadyState.Missing;
-  const isConfirmedReady = !loadError && isWebviewReady && embedStatus === SessionViewReadyState.Ready;
-  const showLoadingOverlay =
-    visible && !loadError && !isMissing && (isLoadingUrl || (Boolean(initialWebviewUrl) && !isConfirmedReady));
+  // Compare during render so a new session can never paint the previous session's webview.
+  const status = result?.target === target ? result.status : SessionViewReadyState.Loading;
+  const isSlow = !loadError && status === SessionViewReadyState.Slow;
+  const isConfirmedReady = visible && !loadError && isWebviewReady && status === SessionViewReadyState.Ready;
+  const showActions = Boolean(loadError) || isSlow || status === SessionViewReadyState.Missing;
+  const showLoadingOverlay = visible && !showActions && (isLoadingUrl || !isConfirmedReady);
 
   return (
     <div
@@ -236,20 +163,26 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
         </div>
       )}
 
-      {(loadError || isMissing) && (
+      {visible && showActions && (
         <div className="absolute inset-0 z-10 flex h-full flex-col items-center justify-center bg-background px-6 text-center">
-          <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-amber-400/15 text-amber-600 dark:text-amber-400">
-            <ExclamationTriangleIcon className="h-5 w-5" />
-          </span>
+          {isSlow ? (
+            <ArrowPathIcon className="h-5 w-5 animate-spin text-secondary" />
+          ) : (
+            <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-amber-400/15 text-amber-600 dark:text-amber-400">
+              <ExclamationTriangleIcon className="h-5 w-5" />
+            </span>
+          )}
           <h2 className="mt-3 text-sm font-medium text-foreground">
-            {t(loadError ? 'dshPluginsEmbeddedLoadFailed' : 'coworkSessionViewMissingTitle')}
+            {loadError ? t('dshPluginsEmbeddedLoadFailed')
+              : t(isSlow ? 'coworkSessionViewSlowTitle' : 'coworkSessionViewMissingTitle')}
           </h2>
           <p className="mt-1 max-w-md text-xs text-secondary">
-            {loadError || t('coworkSessionViewMissingDesc')}
+            {loadError || t(isSlow ? 'coworkSessionViewSlowDesc' : 'coworkSessionViewMissingDesc')}
           </p>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
+              disabled={isLoadingUrl}
               onClick={handleRetry}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-action px-3.5 text-xs font-medium text-action-foreground transition-colors hover:bg-action-hover"
             >

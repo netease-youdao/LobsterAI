@@ -8,11 +8,232 @@ import {
   type DshSessionExtensionSettings,
   EMPTY_SESSION_EXTENSION_CATALOG,
   isValidSessionExtensionId,
+  type LocalizedLabelMap,
   MAX_PINNED_SESSION_VIEWS,
   type SessionExtensionCatalogSnapshot,
+  type SessionExtensionItem,
+  SessionExtensionKind,
   SessionExtensionUiEvent,
 } from '../../shared/dshEngine/sessionExtensions';
 import { configService } from './config';
+
+// Display-only caches so reopening the app or navigating back into a session
+// renders the final header views synchronously without waiting on IPC round-trips.
+const SETTINGS_CACHE_STORAGE_KEY = 'dsh.sessionExtensionSettings.cache.v1';
+const CATALOG_CACHE_STORAGE_KEY = 'dsh.sessionExtensionCatalog.cache.v1';
+const VALID_EXTENSION_KINDS = new Set<string>(Object.values(SessionExtensionKind));
+
+type CatalogListener = (catalog: SessionExtensionCatalogSnapshot) => void;
+
+let cachedSettings: DshSessionExtensionSettings | null = null;
+let cachedCatalog: SessionExtensionCatalogSnapshot | null = null;
+let settingsRevision = 0;
+let inFlightCatalogRequest: Promise<SessionExtensionCatalogSnapshot> | null = null;
+
+const catalogListeners = new Set<CatalogListener>();
+let detachIpcCatalogListener: (() => void) | null = null;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function getLocalStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLocalStorageJson(key: string): unknown {
+  const storage = getLocalStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(key);
+    return raw ? (JSON.parse(raw) as unknown) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalStorageJson(key: string, value: unknown): void {
+  const storage = getLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Best-effort UI cache; storage failures must never break loading or saving.
+  }
+}
+
+function areSettingsEqual(
+  a: DshSessionExtensionSettings,
+  b: DshSessionExtensionSettings,
+): boolean {
+  return (
+    a.enabled === b.enabled
+    && a.builtinViews.trajectory === b.builtinViews.trajectory
+    && a.builtinViews.stats === b.builtinViews.stats
+    && a.alwaysShowWorkbench === b.alwaysShowWorkbench
+    && a.pinnedViewIds.length === b.pinnedViewIds.length
+    && a.pinnedViewIds.every((id, index) => id === b.pinnedViewIds[index])
+  );
+}
+
+function catalogContentKey(snapshot: SessionExtensionCatalogSnapshot): string {
+  return JSON.stringify({
+    runtimeVersion: snapshot.runtimeVersion,
+    pluginsFingerprint: snapshot.pluginsFingerprint,
+    hasWorkbenchFeatures: snapshot.hasWorkbenchFeatures,
+    runtimeCalibrated: snapshot.runtimeCalibrated,
+    provisional: Boolean(snapshot.provisional),
+    items: snapshot.items,
+  });
+}
+
+function areCatalogSnapshotsEqual(
+  a: SessionExtensionCatalogSnapshot,
+  b: SessionExtensionCatalogSnapshot,
+): boolean {
+  return catalogContentKey(a) === catalogContentKey(b);
+}
+
+function sanitizeLocalizedLabel(value: unknown): LocalizedLabelMap | undefined {
+  if (!isRecord(value)) return undefined;
+  const zh = typeof value.zh === 'string' && value.zh.trim() ? value.zh : undefined;
+  const en = typeof value.en === 'string' && value.en.trim() ? value.en : undefined;
+  if (!zh && !en) return undefined;
+  return { ...(zh ? { zh } : {}), ...(en ? { en } : {}) };
+}
+
+function sanitizeSessionExtensionItem(value: unknown): SessionExtensionItem | null {
+  if (!isRecord(value)) return null;
+  if (
+    !isValidSessionExtensionId(value.id)
+    || typeof value.kind !== 'string'
+    || !VALID_EXTENSION_KINDS.has(value.kind)
+    || typeof value.label !== 'string'
+    || typeof value.builtin !== 'boolean'
+    || typeof value.order !== 'number'
+    || !Number.isFinite(value.order)
+  ) {
+    return null;
+  }
+  const localizedLabel = sanitizeLocalizedLabel(value.localizedLabel);
+  const pluginTitle = sanitizeLocalizedLabel(value.pluginTitle);
+  return {
+    id: value.id,
+    kind: value.kind as SessionExtensionKind,
+    label: value.label,
+    ...(localizedLabel ? { localizedLabel } : {}),
+    ...(typeof value.pluginName === 'string' && value.pluginName ? { pluginName: value.pluginName } : {}),
+    ...(pluginTitle ? { pluginTitle } : {}),
+    builtin: value.builtin,
+    order: value.order,
+    ...(typeof value.targetKey === 'string' && value.targetKey ? { targetKey: value.targetKey } : {}),
+    verifiedAtRuntime: value.verifiedAtRuntime === true,
+  };
+}
+
+function sanitizeCachedCatalogSnapshot(value: unknown): SessionExtensionCatalogSnapshot | null {
+  if (!isRecord(value) || value.provisional === true) return null;
+  if (
+    typeof value.runtimeVersion !== 'string'
+    || typeof value.pluginsFingerprint !== 'string'
+    || !value.pluginsFingerprint
+    || !Array.isArray(value.items)
+  ) {
+    return null;
+  }
+  const items: SessionExtensionItem[] = [];
+  for (const entry of value.items) {
+    const sanitized = sanitizeSessionExtensionItem(entry);
+    if (sanitized) items.push(sanitized);
+  }
+  return {
+    version: typeof value.version === 'number' && Number.isFinite(value.version) ? value.version : 0,
+    runtimeVersion: value.runtimeVersion,
+    pluginsFingerprint: value.pluginsFingerprint,
+    items,
+    hasWorkbenchFeatures: value.hasWorkbenchFeatures === true,
+    runtimeCalibrated: value.runtimeCalibrated === true,
+  };
+}
+
+function applySettingsCache(next: DshSessionExtensionSettings, bumpRevision = false): DshSessionExtensionSettings {
+  const sanitized = sanitizeDshSessionExtensionSettings(next);
+  if (bumpRevision) {
+    settingsRevision += 1;
+  }
+  const previous = getCachedDshSessionExtensionSettings();
+  if (previous && areSettingsEqual(previous, sanitized)) {
+    return previous;
+  }
+  cachedSettings = sanitized;
+  writeLocalStorageJson(SETTINGS_CACHE_STORAGE_KEY, sanitized);
+  return sanitized;
+}
+
+function shouldAcceptCatalogUpdate(
+  current: SessionExtensionCatalogSnapshot | null,
+  next: SessionExtensionCatalogSnapshot,
+): boolean {
+  if (!next || typeof next.pluginsFingerprint !== 'string' || !next.pluginsFingerprint) {
+    return false;
+  }
+  // Keep the last confirmed live catalog while the host is still booting unless
+  // the DSH runtime version itself changed; safe mode is always authoritative.
+  if (next.provisional && current && !current.provisional) {
+    return Boolean(next.runtimeVersion && current.runtimeVersion && next.runtimeVersion !== current.runtimeVersion);
+  }
+  return true;
+}
+
+function notifyCatalogListeners(snapshot: SessionExtensionCatalogSnapshot): void {
+  for (const listener of Array.from(catalogListeners)) {
+    listener(snapshot);
+  }
+}
+
+function applyCatalogUpdate(next: SessionExtensionCatalogSnapshot): SessionExtensionCatalogSnapshot | null {
+  const current = getCachedSessionExtensionCatalog();
+  if (!shouldAcceptCatalogUpdate(current, next)) {
+    return null;
+  }
+  if (current && areCatalogSnapshotsEqual(current, next)) {
+    return current;
+  }
+  cachedCatalog = next;
+  if (!next.provisional) {
+    writeLocalStorageJson(CATALOG_CACHE_STORAGE_KEY, next);
+  }
+  notifyCatalogListeners(next);
+  return next;
+}
+
+export function getCachedDshSessionExtensionSettings(): DshSessionExtensionSettings | null {
+  if (cachedSettings) return cachedSettings;
+  const raw = readLocalStorageJson(SETTINGS_CACHE_STORAGE_KEY);
+  if (!isRecord(raw)) return null;
+  cachedSettings = sanitizeDshSessionExtensionSettings(raw);
+  return cachedSettings;
+}
+
+export function getCachedSessionExtensionCatalog(): SessionExtensionCatalogSnapshot | null {
+  if (cachedCatalog) return cachedCatalog;
+  const raw = readLocalStorageJson(CATALOG_CACHE_STORAGE_KEY);
+  const sanitized = sanitizeCachedCatalogSnapshot(raw);
+  if (!sanitized) return null;
+  cachedCatalog = sanitized;
+  return cachedCatalog;
+}
+
+export function clearSessionExtensionCache(): void {
+  cachedSettings = null;
+  cachedCatalog = null;
+  settingsRevision = 0;
+  inFlightCatalogRequest = null;
+}
 
 export function sanitizePinnedViewIds(
   value: unknown,
@@ -58,20 +279,24 @@ export function hasActiveSessionExtensionOverrides(settings: DshSessionExtension
 }
 
 export function dispatchDshSessionExtensionSettingsChanged(settings: DshSessionExtensionSettings): void {
+  const cached = applySettingsCache(settings, true);
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') {
     return;
   }
-  const sanitized = sanitizeDshSessionExtensionSettings(settings);
-  window.dispatchEvent(new CustomEvent(SessionExtensionUiEvent.SettingsChanged, { detail: sanitized }));
+  window.dispatchEvent(new CustomEvent(SessionExtensionUiEvent.SettingsChanged, { detail: cached }));
 }
 
 export async function loadDshSessionExtensionSettings(options?: {
   legacyDeveloperModeEnabled?: boolean;
 }): Promise<DshSessionExtensionSettings> {
+  const startRevision = settingsRevision;
   try {
     const raw = await window.electron?.store?.get?.(DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY);
+    if (settingsRevision !== startRevision && cachedSettings) {
+      return cachedSettings;
+    }
     if (raw !== undefined && raw !== null) {
-      return sanitizeDshSessionExtensionSettings(raw);
+      return applySettingsCache(sanitizeDshSessionExtensionSettings(raw));
     }
     const legacyEnabled = options?.legacyDeveloperModeEnabled !== undefined
       ? options.legacyDeveloperModeEnabled
@@ -88,19 +313,19 @@ export async function loadDshSessionExtensionSettings(options?: {
       };
       await window.electron?.store?.set?.(DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY, migrated);
       dispatchDshSessionExtensionSettingsChanged(migrated);
-      return migrated;
+      return cachedSettings ?? migrated;
     }
-    return sanitizeDshSessionExtensionSettings(null);
+    return applySettingsCache(sanitizeDshSessionExtensionSettings(null));
   } catch (error) {
     console.warn('[dshSessionExtensions] failed to load session extension settings:', error);
-    return sanitizeDshSessionExtensionSettings(null);
+    return getCachedDshSessionExtensionSettings() ?? sanitizeDshSessionExtensionSettings(null);
   }
 }
 
 export async function saveDshSessionExtensionSettings(
   nextOrPatch: DshSessionExtensionSettings,
 ): Promise<DshSessionExtensionSettings> {
-  const sanitized = sanitizeDshSessionExtensionSettings(nextOrPatch);
+  const sanitized = applySettingsCache(nextOrPatch, true);
   dispatchDshSessionExtensionSettingsChanged(sanitized);
   try {
     await window.electron?.store?.set?.(DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY, sanitized);
@@ -116,7 +341,7 @@ export function subscribeDshSessionExtensionSettings(
   if (typeof window === 'undefined') return () => undefined;
   const handler = (event: Event) => {
     const detail = (event as CustomEvent<DshSessionExtensionSettings>).detail;
-    if (detail) listener(sanitizeDshSessionExtensionSettings(detail));
+    if (detail) listener(applySettingsCache(detail));
   };
   window.addEventListener(SessionExtensionUiEvent.SettingsChanged, handler);
   return () => {
@@ -125,19 +350,54 @@ export function subscribeDshSessionExtensionSettings(
 }
 
 export async function fetchSessionExtensionCatalog(): Promise<SessionExtensionCatalogSnapshot> {
-  try {
-    const res = await window.electron?.dshHost?.listSessionExtensions?.();
-    if (res?.catalog) return res.catalog;
-  } catch (error) {
-    console.warn('[dshSessionExtensions] failed to list session extensions:', error);
-  }
-  return EMPTY_SESSION_EXTENSION_CATALOG;
+  if (inFlightCatalogRequest) return inFlightCatalogRequest;
+  inFlightCatalogRequest = (async () => {
+    try {
+      const res = await window.electron?.dshHost?.listSessionExtensions?.();
+      if (res?.catalog) {
+        const accepted = applyCatalogUpdate(res.catalog);
+        return accepted ?? getCachedSessionExtensionCatalog() ?? res.catalog;
+      }
+    } catch (error) {
+      console.warn('[dshSessionExtensions] failed to list session extensions:', error);
+    }
+    return getCachedSessionExtensionCatalog() ?? EMPTY_SESSION_EXTENSION_CATALOG;
+  })().finally(() => {
+    inFlightCatalogRequest = null;
+  });
+  return inFlightCatalogRequest;
 }
 
 export function subscribeSessionExtensionCatalog(
-  listener: (catalog: SessionExtensionCatalogSnapshot) => void,
+  listener: CatalogListener,
 ): () => void {
-  const subscribe = window.electron?.dshHost?.onSessionExtensionsChanged;
-  if (typeof subscribe !== 'function') return () => undefined;
-  return subscribe(listener);
+  catalogListeners.add(listener);
+  if (!detachIpcCatalogListener) {
+    const subscribe = typeof window !== 'undefined'
+      ? window.electron?.dshHost?.onSessionExtensionsChanged
+      : undefined;
+    if (typeof subscribe === 'function') {
+      detachIpcCatalogListener = subscribe((snapshot) => {
+        applyCatalogUpdate(snapshot);
+      });
+    }
+  }
+  return () => {
+    catalogListeners.delete(listener);
+    if (catalogListeners.size === 0 && detachIpcCatalogListener) {
+      detachIpcCatalogListener();
+      detachIpcCatalogListener = null;
+    }
+  };
+}
+
+export function warmupSessionExtensions(): () => void {
+  const offCatalog = subscribeSessionExtensionCatalog(() => undefined);
+  const offSettings = subscribeDshSessionExtensionSettings(() => undefined);
+  void loadDshSessionExtensionSettings();
+  void fetchSessionExtensionCatalog();
+  return () => {
+    offCatalog();
+    offSettings();
+  };
 }

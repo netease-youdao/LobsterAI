@@ -1896,27 +1896,21 @@ class CoworkService {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
-    this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
+    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
+    if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
-    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopRequested') }));
-    }
-    const result = await accountBoundRequest(async () => cowork.stopSession(sessionId));
-    if (result.success && result.pending) {
-      if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopAwaitingConfirmation') }));
-      }
+    const result = await accountBoundRequest(() => cowork.stopSession(sessionId)).catch((error: unknown) => ({
+      success: false, pending: false, error: String(error),
+    }));
+    if (!result.success || result.pending) {
+      this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
+      if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
       return false;
     }
-    if (result.success) {
-      this.clearPendingStreamMessageUpdates(sessionId);
-      // Main publishes the observed outcome, including natural completion racing a stop.
-      this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
-      return true;
-    }
-
-    this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
-    return false;
+    // Main publishes the observed outcome. A late reply must not discard a successor's stream.
+    if (store.getState().cowork.stopRequests[sessionId]?.id === id) this.clearPendingStreamMessageUpdates(sessionId);
+    this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
+    return true;
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {

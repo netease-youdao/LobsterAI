@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { i18nService } from '@/services/i18n';
 
 import { BuiltinSessionViewId } from '../../../shared/dshEngine/sessionExtensions';
+import { isDismissEscapeEvent } from '../common/modalEscape';
 import { DshWorkbenchOverlay } from '../dsh/DshWorkbenchButton';
 import PushPinIcon from '../icons/PushPinIcon';
 import {
@@ -49,7 +50,9 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
   const [placement, setPlacement] = useState<FixedPopoverPlacement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const wasInitiallyRenderedRef = useRef(layout.shouldRender);
 
   useEffect(() => {
     setMenuOpen(false);
@@ -61,25 +64,33 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
     }
   }, [layout.shouldRender, menuOpen]);
 
-  // Track the left session-header width so wide/medium/compact breakpoints update
-  // without synchronous layout thrashing.
-  useEffect(() => {
-    if (typeof ResizeObserver === 'undefined') return undefined;
+  // Measure the left session-header width before first paint so narrow headers
+  // never flash the wide breakpoint for a frame, then observe subsequent resizes.
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === 'undefined') return undefined;
     const anchor = rootRef.current;
     const headerEl = anchor?.closest<HTMLElement>(SESSION_HEADER_LEFT_SELECTOR)
       ?? document.querySelector<HTMLElement>(SESSION_HEADER_LEFT_SELECTOR);
     if (!headerEl) return undefined;
+    const reportWidth = (rawWidth: number) => {
+      const rounded = Math.round(rawWidth);
+      if (rounded > 0) {
+        onHeaderWidthChange(rounded);
+      }
+    };
+    reportWidth(headerEl.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
       if (!entry) return;
       const width = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
-      onHeaderWidthChange(Math.round(width));
+      reportWidth(width);
     });
     observer.observe(headerEl, { box: 'border-box' });
     return () => {
       observer.disconnect();
     };
-  }, [onHeaderWidthChange, layout.shouldRender]);
+  }, [onHeaderWidthChange]);
 
   const updatePlacement = useCallback(() => {
     const anchorEl = triggerRef.current ?? rootRef.current;
@@ -124,28 +135,55 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
     };
   }, [menuOpen, updatePlacement]);
 
+  const handleSelectView = useCallback((viewId: string) => {
+    setMenuOpen(false);
+    onSelectView(viewId);
+  }, [onSelectView]);
+
+  const handleBackdropPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setMenuOpen(false);
+  }, []);
+
   useEffect(() => {
     if (!menuOpen) return undefined;
+    const isInsideMenuOrRoot = (target: EventTarget | null) => (
+      target instanceof Node
+      && (Boolean(rootRef.current?.contains(target)) || Boolean(popoverRef.current?.contains(target)))
+    );
     const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (
-        target instanceof Node
-        && (rootRef.current?.contains(target) || popoverRef.current?.contains(target))
-      ) {
+      if (isInsideMenuOrRoot(event.target)) return;
+      if (event.target instanceof Node && backdropRef.current?.contains(event.target)) {
+        // Let the backdrop's own React onPointerDown preventDefault/stopPropagation
+        // and flush dismissal synchronously before pointerup.
         return;
       }
       setMenuOpen(false);
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMenuOpen(false);
-      }
+    const handleFocusIn = (event: FocusEvent) => {
+      if (isInsideMenuOrRoot(event.target)) return;
+      setMenuOpen(false);
     };
-    document.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isDismissEscapeEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMenuOpen(false);
+    };
+    // Dismiss when focus moves into a native WebContentsView or another window.
+    const handleWindowBlur = () => {
+      setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    document.addEventListener('focusin', handleFocusIn, true);
+    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('blur', handleWindowBlur);
     return () => {
-      document.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      document.removeEventListener('focusin', handleFocusIn, true);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('blur', handleWindowBlur);
     };
   }, [menuOpen]);
 
@@ -164,6 +202,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
   const isCompact = layout.layoutMode === SessionExtensionLayoutMode.Compact;
   const isChatActive = layout.effectiveViewId === BuiltinSessionViewId.Chat;
   const switcherLabel = t('coworkSessionViewSwitcherAriaLabel');
+  const animateEntrance = layout.shouldRender && !wasInitiallyRenderedRef.current;
 
   return (
     <>
@@ -171,7 +210,9 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
         <div
           ref={rootRef}
           data-session-extension-bar="true"
-          className="non-draggable relative inline-flex shrink-0 items-center"
+          className={`non-draggable relative inline-flex shrink-0 items-center${
+            animateEntrance ? ' animate-fade-in motion-reduce:animate-none' : ''
+          }`}
         >
           {isCompact ? (
             <button
@@ -201,7 +242,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                 type="button"
                 role="tab"
                 aria-selected={isChatActive}
-                onClick={() => onSelectView(BuiltinSessionViewId.Chat)}
+                onClick={() => handleSelectView(BuiltinSessionViewId.Chat)}
                 className={`inline-flex h-6 items-center justify-center rounded-md px-2 text-xs font-medium transition-colors ${
                   isChatActive
                     ? 'bg-background text-foreground shadow-subtle'
@@ -217,7 +258,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                   role="tab"
                   aria-selected={view.active}
                   title={view.label}
-                  onClick={() => onSelectView(view.id)}
+                  onClick={() => handleSelectView(view.id)}
                   className={`inline-flex h-6 items-center justify-center rounded-md px-2 text-xs font-medium transition-colors ${
                     view.active
                       ? 'bg-background text-foreground shadow-subtle'
@@ -252,14 +293,24 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
           )}
 
           {menuOpen && popoverStyle && typeof document !== 'undefined' && createPortal(
-            <div
-              ref={popoverRef}
-              role="menu"
-              aria-label={switcherLabel}
-              data-session-extension-popover="true"
-              style={popoverStyle}
-              className="z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-1.5 text-foreground shadow-popover"
-            >
+            <>
+              {/* Cover embedded <webview> views and the draggable titlebar with a
+                  non-draggable backdrop, since neither sends pointerdown to document. */}
+              <div
+                ref={backdropRef}
+                aria-hidden="true"
+                data-session-extension-backdrop="true"
+                onPointerDown={handleBackdropPointerDown}
+                className="non-draggable fixed inset-0 z-[69]"
+              />
+              <div
+                ref={popoverRef}
+                role="menu"
+                aria-label={switcherLabel}
+                data-session-extension-popover="true"
+                style={popoverStyle}
+                className="non-draggable z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-1.5 text-foreground shadow-popover"
+              >
               <div className="px-2 py-1 text-[11px] font-medium leading-4 text-muted">
                 {t('coworkSessionExtensionViewsSection')}
               </div>
@@ -268,10 +319,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                   type="button"
                   role="menuitemradio"
                   aria-checked={isChatActive}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onSelectView(BuiltinSessionViewId.Chat);
-                  }}
+                  onClick={() => handleSelectView(BuiltinSessionViewId.Chat)}
                   className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
                 >
                   <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-primary">
@@ -291,10 +339,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                       type="button"
                       role="menuitemradio"
                       aria-checked={view.active}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onSelectView(view.id);
-                      }}
+                      onClick={() => handleSelectView(view.id)}
                       className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-foreground"
                     >
                       <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-primary">
@@ -327,7 +372,8 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                   </div>
                 );
               })}
-            </div>,
+              </div>
+            </>,
             document.body,
           )}
         </div>

@@ -178,6 +178,12 @@ export const DshSessionIdleReason = {
 } as const;
 export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshSessionIdleReason];
 
+export const DshStepContextSource = {
+  CuaActivity: 'cua-activity',
+  PtcMode: 'ptc-mode',
+} as const;
+export type DshStepContextSource = typeof DshStepContextSource[keyof typeof DshStepContextSource];
+
 export const DshRemoteTurnUnknownReason = {
   InvalidPayload: 'invalid_payload',
   PersistenceUnavailable: 'persistence_unavailable',

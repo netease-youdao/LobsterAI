@@ -1159,11 +1159,13 @@ export class DshBootstrap {
   async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
     try {
       const status = this.hostManager.getStatus();
-      const { plugins } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      const safeMode = Boolean(this.hostManager.isBaseProfile?.());
       return this.sessionExtensionRegistry.syncPlugins({
-        runtimeVersion: status.runtimeVersion,
+        runtimeVersion: status.runtimeVersion ?? '',
         plugins,
-        safeMode: Boolean(this.hostManager.isBaseProfile?.()),
+        safeMode,
+        provisional: !hmrAvailable && !safeMode,
       });
     } catch (error) {
       console.warn('[DshBootstrap] Failed to refresh session extensions:', error);

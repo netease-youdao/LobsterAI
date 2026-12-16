@@ -3,6 +3,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { DshPluginHealth } from '../../../shared/dshEngine/hostConstants';
 import {
   BuiltinSessionViewId,
+  DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY,
   SessionExtensionKind,
   UNATTRIBUTED_HEADER_ACTIONS_ID,
 } from '../../../shared/dshEngine/sessionExtensions';
@@ -162,5 +163,100 @@ describe('SessionExtensionRegistry', () => {
       BuiltinSessionViewId.Stats,
     ]);
     expect(registry.updateRuntimeCatalog({ views: [{ id: 'x', label: 'X', order: 1 }], tabs: [], headerActionCount: 0, hasTabsInfo: true })).toBeNull();
+  });
+
+  test('hydrates cached runtime calibration while provisional or starting, and still invalidates on settled mismatch', () => {
+    const kv = createMemoryKv();
+    const livePlugin: RegistryPluginInput = { ...contextPlugin, activeRowCount: 2, health: DshPluginHealth.Running };
+    const writer = new SessionExtensionRegistry({ kvStorage: kv });
+    writer.syncPlugins({ runtimeVersion: '0.3.0-rc.2', safeMode: false, plugins: [livePlugin] });
+    writer.updateRuntimeCatalog({
+      locale: 'zh',
+      views: [
+        { id: 'context', label: '上下文', order: 10 },
+        { id: 'fleet', label: '编队', order: 30 },
+      ],
+      tabs: [],
+      headerActionCount: 0,
+      hasTabsInfo: false,
+    });
+
+    const onChanged = vi.fn();
+    const cold = new SessionExtensionRegistry({ kvStorage: kv, onChanged });
+
+    // Pre-boot fallback omits activeRowCount -> still restores cached calibration via installedFingerprint.
+    const provisional = cold.syncPlugins({
+      runtimeVersion: '0.3.0-rc.2',
+      safeMode: false,
+      provisional: true,
+      plugins: [{ ...contextPlugin, activeRowCount: undefined, health: DshPluginHealth.Unverified }],
+    });
+    expect(provisional.provisional).toBe(true);
+    expect(provisional.runtimeCalibrated).toBe(true);
+    expect(provisional.items.map((item) => item.id)).toContain('fleet');
+
+    // Starting plugin with activeRowCount: 0 keeps cached calibration and promotes to authoritative.
+    const starting = cold.syncPlugins({
+      runtimeVersion: '0.3.0-rc.2',
+      safeMode: false,
+      plugins: [{ ...contextPlugin, activeRowCount: 0, health: DshPluginHealth.Starting }],
+    });
+    expect(starting.provisional).toBeUndefined();
+    expect(starting.runtimeCalibrated).toBe(true);
+    expect(onChanged).toHaveBeenCalledTimes(2);
+
+    // Subsequent provisional fallback during a brief host restart does not downgrade the authoritative snapshot.
+    const ignored = cold.syncPlugins({
+      runtimeVersion: '0.3.0-rc.2',
+      safeMode: false,
+      provisional: true,
+      plugins: [],
+    });
+    expect(ignored.items.map((item) => item.id)).toContain('fleet');
+    expect(onChanged).toHaveBeenCalledTimes(2);
+
+    // Settled partial plugin with changed activeRowCount strictly invalidates the cached runtime catalog.
+    const partial = cold.syncPlugins({
+      runtimeVersion: '0.3.0-rc.2',
+      safeMode: false,
+      plugins: [{ ...contextPlugin, activeRowCount: 1, health: DshPluginHealth.Partial }],
+    });
+    expect(partial.runtimeCalibrated).toBe(false);
+    expect(partial.items.map((item) => item.id)).not.toContain('fleet');
+  });
+
+  test('backfills installedFingerprint on legacy cache entries and avoids persisting provisional updates', () => {
+    const kv = createMemoryKv();
+    const livePlugin: RegistryPluginInput = { ...contextPlugin, activeRowCount: 1, health: DshPluginHealth.Running };
+    const writer = new SessionExtensionRegistry({ kvStorage: kv });
+    const liveSnap = writer.syncPlugins({ runtimeVersion: '0.3.0-rc.2', safeMode: false, plugins: [livePlugin] });
+
+    // Seed a legacy entry without installedFingerprint.
+    kv.set(DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY, JSON.stringify({
+      runtimeVersion: '0.3.0-rc.2',
+      pluginsFingerprint: liveSnap.pluginsFingerprint,
+      updatedAt: 1,
+      byLocale: {
+        zh: { locale: 'zh', views: [{ id: 'context', label: '上下文', order: 10 }], tabs: [], headerActionCount: 0, hasTabsInfo: false },
+      },
+    }));
+
+    const restarted = new SessionExtensionRegistry({ kvStorage: kv });
+    const restored = restarted.syncPlugins({ runtimeVersion: '0.3.0-rc.2', safeMode: false, plugins: [livePlugin] });
+    expect(restored.runtimeCalibrated).toBe(true);
+    const saved = JSON.parse(kv.get(DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY) ?? '{}') as { installedFingerprint?: string };
+    expect(saved.installedFingerprint).toBeTruthy();
+
+    // Provisional registry must not overwrite the persisted live cache entry.
+    const rawBefore = kv.get(DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY);
+    const provisionalReg = new SessionExtensionRegistry({ kvStorage: kv });
+    provisionalReg.syncPlugins({
+      runtimeVersion: '0.3.0-rc.2',
+      safeMode: false,
+      provisional: true,
+      plugins: [{ ...contextPlugin, activeRowCount: undefined }],
+    });
+    provisionalReg.updateRuntimeCatalog({ views: [{ id: 'tmp', label: 'Tmp', order: 1 }], tabs: [], headerActionCount: 0, hasTabsInfo: false });
+    expect(kv.get(DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY)).toBe(rawBefore);
   });
 });

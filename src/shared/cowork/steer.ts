@@ -13,6 +13,7 @@ export const CoworkSteerStatus = {
 export type CoworkSteerStatus = typeof CoworkSteerStatus[keyof typeof CoworkSteerStatus];
 
 export const CoworkSteerRejectReason = {
+  StopPending: 'stop_pending',
   NoActiveTurn: 'no_active_turn',
   NotStreaming: 'not_streaming',
   ContextMaintenance: 'context_maintenance',
@@ -23,6 +24,12 @@ export const CoworkSteerRejectReason = {
 } as const;
 export type CoworkSteerRejectReason =
   typeof CoworkSteerRejectReason[keyof typeof CoworkSteerRejectReason];
+
+export const CoworkStopPhase = {
+  Requesting: 'requesting',
+  Unconfirmed: 'unconfirmed',
+} as const;
+export type CoworkStopPhase = typeof CoworkStopPhase[keyof typeof CoworkStopPhase];
 
 export const CoworkSteerDelivery = {
   Sending: 'sending',

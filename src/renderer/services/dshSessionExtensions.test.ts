@@ -4,20 +4,49 @@ import {
   BuiltinSessionViewId,
   DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
   DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY,
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionKind,
   SessionExtensionUiEvent,
 } from '../../shared/dshEngine/sessionExtensions';
 import {
+  clearSessionExtensionCache,
+  fetchSessionExtensionCatalog,
+  getCachedDshSessionExtensionSettings,
+  getCachedSessionExtensionCatalog,
   hasActiveSessionExtensionOverrides,
   loadDshSessionExtensionSettings,
   sanitizeDshSessionExtensionSettings,
   saveDshSessionExtensionSettings,
+  subscribeSessionExtensionCatalog,
 } from './dshSessionExtensions';
 
-function installMockWindow(initialStore: Record<string, unknown> = {}) {
+function createMemoryStorage() {
+  const data = new Map<string, string>();
+  return {
+    data,
+    getItem: vi.fn((key: string) => data.get(key) ?? null),
+    setItem: vi.fn((key: string, value: string) => { data.set(key, value); }),
+    removeItem: vi.fn((key: string) => { data.delete(key); }),
+  };
+}
+
+function installMockWindow(
+  initialStore: Record<string, unknown> = {},
+  options: {
+    listSessionExtensions?: () => Promise<{ ok: boolean; catalog: SessionExtensionCatalogSnapshot }>;
+    localStorage?: ReturnType<typeof createMemoryStorage>;
+  } = {},
+) {
   const store = new Map<string, unknown>(Object.entries(initialStore));
   const dispatched: Array<{ type: string; detail: unknown }> = [];
+  const catalogIpcListeners = new Set<(catalog: SessionExtensionCatalogSnapshot) => void>();
   const get = vi.fn(async (key: string) => store.get(key));
   const set = vi.fn(async (key: string, value: unknown) => { store.set(key, value); });
+  const listSessionExtensions = vi.fn(options.listSessionExtensions);
+  const onSessionExtensionsChanged = vi.fn((listener: (catalog: SessionExtensionCatalogSnapshot) => void) => {
+    catalogIpcListeners.add(listener);
+    return () => { catalogIpcListeners.delete(listener); };
+  });
   class MockCustomEvent {
     readonly type: string;
     readonly detail: unknown;
@@ -32,16 +61,53 @@ function installMockWindow(initialStore: Record<string, unknown> = {}) {
   });
   vi.stubGlobal('CustomEvent', MockCustomEvent);
   vi.stubGlobal('window', {
-    electron: { store: { get, set } },
+    electron: {
+      store: { get, set },
+      dshHost: { listSessionExtensions, onSessionExtensionsChanged },
+    },
+    ...(options.localStorage ? { localStorage: options.localStorage } : {}),
     dispatchEvent,
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   });
-  return { store, get, set, dispatched };
+  return {
+    store,
+    get,
+    set,
+    dispatched,
+    listSessionExtensions,
+    onSessionExtensionsChanged,
+    emitCatalog: (catalog: SessionExtensionCatalogSnapshot) => {
+      for (const listener of catalogIpcListeners) listener(catalog);
+    },
+    catalogIpcListenerCount: () => catalogIpcListeners.size,
+  };
 }
+
+const sampleCatalog: SessionExtensionCatalogSnapshot = {
+  version: 2,
+  runtimeVersion: '0.3.0-rc.2',
+  pluginsFingerprint: '0.3.0-rc.2:abc',
+  hasWorkbenchFeatures: false,
+  runtimeCalibrated: true,
+  items: [
+    {
+      id: 'context',
+      kind: SessionExtensionKind.ConversationView,
+      label: '上下文',
+      localizedLabel: { zh: '上下文', en: 'Context' },
+      pluginName: 'dsh-context',
+      builtin: false,
+      order: 10,
+      targetKey: 'context',
+      verifiedAtRuntime: true,
+    },
+  ],
+};
 
 describe('dshSessionExtensions', () => {
   afterEach(() => {
+    clearSessionExtensionCache();
     vi.unstubAllGlobals();
   });
 
@@ -92,5 +158,99 @@ describe('dshSessionExtensions', () => {
       ...loaded,
       builtinViews: { ...loaded.builtinViews, trajectory: true },
     })).toBe(true);
+  });
+
+  test('persists authoritative settings and catalog to localStorage and ignores provisional downgrades', async () => {
+    const storage = createMemoryStorage();
+    const env = installMockWindow({}, {
+      localStorage: storage,
+      listSessionExtensions: async () => ({ ok: true, catalog: sampleCatalog }),
+    });
+    const savedSettings = await saveDshSessionExtensionSettings({
+      enabled: true,
+      builtinViews: { trajectory: true, stats: true },
+      pinnedViewIds: [BuiltinSessionViewId.Trajectory, 'context'],
+      alwaysShowWorkbench: false,
+    });
+    const fetched = await fetchSessionExtensionCatalog();
+    expect(fetched).toEqual(sampleCatalog);
+
+    // Simulate a fresh renderer boot with empty in-memory cache.
+    clearSessionExtensionCache();
+    expect(getCachedDshSessionExtensionSettings()).toEqual(savedSettings);
+    const hydrated = getCachedSessionExtensionCatalog();
+    expect(hydrated).toEqual(sampleCatalog);
+
+    // Same content with a reset monotonic version preserves object identity.
+    const sameContent = await fetchSessionExtensionCatalog();
+    expect(sameContent).toBe(hydrated);
+
+    // Provisional snapshot for the same runtime version does not replace the confirmed catalog.
+    const receivedA = vi.fn();
+    const receivedB = vi.fn();
+    const offA = subscribeSessionExtensionCatalog(receivedA);
+    const offB = subscribeSessionExtensionCatalog(receivedB);
+    expect(env.catalogIpcListenerCount()).toBe(1);
+
+    env.emitCatalog({
+      ...sampleCatalog,
+      version: 3,
+      pluginsFingerprint: '0.3.0-rc.2:fallback',
+      items: [],
+      runtimeCalibrated: false,
+      provisional: true,
+    });
+    expect(receivedA).not.toHaveBeenCalled();
+    expect(receivedB).not.toHaveBeenCalled();
+    expect(getCachedSessionExtensionCatalog()).toBe(hydrated);
+
+    // Identical content on authoritative push with a different version also skips notifying.
+    env.emitCatalog({ ...sampleCatalog, version: 1 });
+    expect(receivedA).not.toHaveBeenCalled();
+
+    // Authoritative safe-mode snapshot replaces cache immediately and notifies all subscribers.
+    const safeModeCatalog: SessionExtensionCatalogSnapshot = {
+      version: 4,
+      runtimeVersion: '0.3.0-rc.2',
+      pluginsFingerprint: '0.3.0-rc.2:safe',
+      hasWorkbenchFeatures: false,
+      runtimeCalibrated: false,
+      items: [],
+    };
+    env.emitCatalog(safeModeCatalog);
+    expect(receivedA).toHaveBeenCalledWith(safeModeCatalog);
+    expect(receivedB).toHaveBeenCalledWith(safeModeCatalog);
+    expect(getCachedSessionExtensionCatalog()).toEqual(safeModeCatalog);
+
+    offA();
+    expect(env.catalogIpcListenerCount()).toBe(1);
+    offB();
+    expect(env.catalogIpcListenerCount()).toBe(0);
+  });
+
+  test('coalesces concurrent catalog fetches and keeps newer saves over slower reads', async () => {
+    let resolveStoreGet: (value: unknown) => void = () => undefined;
+    let resolveCatalog: (value: { ok: boolean; catalog: SessionExtensionCatalogSnapshot }) => void = () => undefined;
+    const env = installMockWindow({}, {
+      listSessionExtensions: () => new Promise((resolve) => { resolveCatalog = resolve; }),
+    });
+    env.get.mockImplementationOnce(() => new Promise((resolve) => { resolveStoreGet = resolve; }));
+
+    const [p1, p2] = [fetchSessionExtensionCatalog(), fetchSessionExtensionCatalog()];
+    expect(env.listSessionExtensions).toHaveBeenCalledTimes(1);
+    resolveCatalog({ ok: true, catalog: sampleCatalog });
+    expect(await Promise.all([p1, p2])).toEqual([sampleCatalog, sampleCatalog]);
+
+    const slowLoad = loadDshSessionExtensionSettings();
+    const newer = await saveDshSessionExtensionSettings({
+      ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
+      pinnedViewIds: ['context'],
+    });
+    resolveStoreGet({
+      ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
+      pinnedViewIds: [BuiltinSessionViewId.Stats],
+    });
+    expect(await slowLoad).toEqual(newer);
+    expect(getCachedDshSessionExtensionSettings()).toEqual(newer);
   });
 });

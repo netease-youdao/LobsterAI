@@ -3,6 +3,7 @@
 // DSH Web View.
 
 import { homedir } from 'node:os';
+import * as path from 'node:path';
 
 import { type BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron';
 import * as fs from 'fs';
@@ -271,7 +272,19 @@ function parseUpdatePluginRequest(raw: unknown): UpdatePluginPayload | null {
   };
 }
 
+function readRuntimeVersionFallback(runtimeDir: string): string {
+  if (!runtimeDir) return '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'package.json'), 'utf8')) as { version?: unknown };
+    return typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
+  let inFlightExtensionListRefresh: Promise<void> | null = null;
+
   const loadEnrichedPlugins = async (
     manager: DshHostManager,
     profileDir: string,
@@ -281,13 +294,30 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     const registry = deps.getSessionExtensionRegistry?.();
     if (registry) {
       const status = typeof manager.getStatus === 'function' ? manager.getStatus() : null;
+      const safeMode = Boolean(manager.isBaseProfile?.());
       registry.syncPlugins({
-        runtimeVersion: status?.runtimeVersion ?? '',
+        runtimeVersion: status?.runtimeVersion?.trim() || readRuntimeVersionFallback(runtimeDir),
         plugins: result.plugins,
-        safeMode: Boolean(manager.isBaseProfile?.()),
+        safeMode,
+        provisional: !result.hmrAvailable && !safeMode,
       });
     }
     return result;
+  };
+
+  const runCoalescedExtensionRefresh = (
+    manager: DshHostManager,
+    profileDir: string,
+    runtimeDir: string,
+  ): Promise<void> => {
+    if (!inFlightExtensionListRefresh) {
+      inFlightExtensionListRefresh = loadEnrichedPlugins(manager, profileDir, runtimeDir)
+        .then((): void => undefined)
+        .finally(() => {
+          inFlightExtensionListRefresh = null;
+        });
+    }
+    return inFlightExtensionListRefresh;
   };
 
   ipcMain.handle(DshHostIpc.GetStatus, () => {
@@ -381,9 +411,21 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     if (!manager || !registry) {
       return { ok: false, catalog: EMPTY_SESSION_EXTENSION_CATALOG };
     }
+    const status = manager.getStatus();
+    const runtimeDir = deps.getRuntimeDir();
+    const current = registry.getSnapshot();
+    if (current.pluginsFingerprint) {
+      // Return the already-synced snapshot immediately so opening a session does not
+      // stall on plugin RPCs; promote a provisional snapshot once the host is ready.
+      if (current.provisional && typeof manager.isReady === 'function' && manager.isReady()) {
+        void runCoalescedExtensionRefresh(manager, status.profileDir, runtimeDir).catch((error) => {
+          console.warn('[DSH Host] Failed to refresh session extensions:', error);
+        });
+      }
+      return { ok: true, catalog: current };
+    }
     try {
-      const status = manager.getStatus();
-      await loadEnrichedPlugins(manager, status.profileDir, deps.getRuntimeDir());
+      await runCoalescedExtensionRefresh(manager, status.profileDir, runtimeDir);
       return { ok: true, catalog: registry.getSnapshot() };
     } catch (error) {
       console.warn('[DSH Host] Failed to list session extensions:', error);

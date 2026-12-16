@@ -52,6 +52,7 @@ import {
   type CoworkPendingSteer,
   CoworkSteerDelivery,
   CoworkSteerStatus,
+  CoworkStopPhase,
 } from '../../../shared/cowork/steer';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import { hasImageEditModel } from '../../../shared/imageEditing/availability';
@@ -638,6 +639,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     ));
     const pendingSteers = useSelector((state: RootState) => (
       sessionId ? state.cowork.pendingSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
+    ));
+    const stopPhase = useSelector((state: RootState) => (
+      isStreaming && sessionId ? state.cowork.stopRequests[sessionId]?.phase : undefined
     ));
     const rejectedSteers = useSelector((state: RootState) => (
       sessionId ? state.cowork.rejectedSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
@@ -1682,6 +1686,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       && canSteer
       && !remoteManaged;
     if (shouldSubmitAsSteer) {
+      if (sessionId && store.getState().cowork.stopRequests[sessionId]) return;
       if (!sessionId) {
         showToast(i18nService.t('coworkSteerNoActiveTurn'));
         return;
@@ -3029,7 +3034,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     () => configService.getConfig().shortcuts?.sendMessage ?? 'Enter'
   );
   const sendButtonTitle = `${i18nService.t('sendMessage')} (${getSendShortcutLabel(currentSendShortcut)})`;
-  const stopButtonLabel = i18nService.t('stop');
+  const stopping = stopPhase === CoworkStopPhase.Requesting;
+  const stopButtonLabel = i18nService.t(stopping ? 'coworkStopRequested' : stopPhase ? 'coworkStopRetry' : 'stop');
   const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
   const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
   const streamingSubmitCanRun = goalCommandCanRunWhileStreaming || followUpCanQueueWhileStreaming;
@@ -3475,15 +3481,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     largeSendIconSizeClass,
   ) : null;
 
-  const largeTaskStopButton = (
+  const taskStopButton = (
     <button
       type="button"
       onClick={handleStopClick}
-      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none"
+      disabled={stopping}
+      aria-busy={stopping}
+      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none disabled:cursor-wait"
       aria-label={stopButtonLabel}
       title={stopButtonLabel}
     >
-      <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
+      {stopping
+        ? <span className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true" />
+        : <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />}
     </button>
   );
 
@@ -3508,7 +3518,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   );
 
   const largeSendButton = voiceRecordingUiState.showTaskStopButton
-    ? largeTaskStopButton
+    ? taskStopButton
     : largeSubmitButton;
 
   const attachmentPreviewContent = hasAttachments ? (
@@ -3610,10 +3620,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
     void coworkService.submitQueuedFollowUp(sessionId, steer.id).then(sent => {
-      const { currentSession, pendingSteers: queue } = store.getState().cowork;
+      const { currentSession, pendingSteers: queue, stopRequests } = store.getState().cowork;
       if (!sent && currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running
         && queue[sessionId]?.some(item => item.id === steer.id && !item.delivery)) {
-        showToast(i18nService.t('coworkSteerBusy'));
+        showToast(i18nService.t(stopRequests[sessionId] ? 'coworkStopQueueHeld' : 'coworkSteerBusy'));
       }
     });
   };
@@ -3628,9 +3638,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const sending = steer.delivery === CoworkSteerDelivery.Sending;
     const needsNewTurn = isStreaming && requiresNewTurn(steer);
     const actionLabel = i18nService.t(isRejected ? 'retry' : isStreaming ? 'coworkSteer' : 'coworkSteerSendNow');
-    const tooltip = i18nService.t(!isStreaming ? 'coworkSteerSendNow' : needsNewTurn ? 'coworkSteerNextTurn'
+    const tooltip = i18nService.t(stopPhase ? 'coworkStopQueueHeld' : !isStreaming ? 'coworkSteerSendNow' : needsNewTurn ? 'coworkSteerNextTurn'
       : canSteer ? 'coworkSteerTooltip' : 'coworkSteerBusy');
-    const statusLabel = i18nService.t(isRejected ? 'coworkSteerRejected' : sending ? 'coworkDeliverySending' : 'coworkSteerQueued');
+    const statusLabel = i18nService.t(isRejected ? 'coworkSteerRejected' : sending ? 'coworkDeliverySending'
+      : stopPhase ? 'coworkStopHeld' : 'coworkSteerQueued');
     const displayText = steer.text
       || steer.attachments?.map(attachment => attachment.imageEdit ? imageEditUserPrompt(attachment.imageEdit) : attachment.name).join(', ')
       || steer.browserAnnotations?.[0]?.pageTitle || i18nService.t('browserAnnotationsTitle');
@@ -3663,7 +3674,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           <button
             type="button"
             onClick={() => handleSteerQueuedInput(steer)}
-            disabled={remoteManaged || disabled || queueSending || modelChangePending || needsNewTurn || (isStreaming && !canSteer)}
+            disabled={!!stopPhase || remoteManaged || disabled || queueSending || modelChangePending || needsNewTurn || (isStreaming && !canSteer)}
             className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
             title={tooltip}
             aria-label={actionLabel}
@@ -4162,6 +4173,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && selectedTextSnippetPreview}
       {!isLarge && browserAnnotationPreview}
       {!isLarge && steerPreview}
+      {stopPhase && (
+        <div role="status" className={`px-4 py-1.5 text-xs ${stopping ? 'text-secondary' : 'text-warning'}`}>
+          {i18nService.t(stopping ? 'coworkStopRequested' : 'coworkStopAwaitingConfirmation')}
+          {steerPreviewItems.length > 0 && <span className="ml-1">{i18nService.t('coworkStopQueueHeld')}</span>}
+        </div>
+      )}
       {attachmentPermissionError && (
         <AttachmentPermissionBanner
           error={attachmentPermissionError}
@@ -4428,15 +4445,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             {isStreaming ? (
               <div className="flex flex-shrink-0 items-center gap-3">
                 {contextUsageControl}
-                <button
-                  type="button"
-                  onClick={handleStopClick}
-                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none"
-                  aria-label={stopButtonLabel}
-                  title={stopButtonLabel}
-                >
-                  <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
-                </button>
+                {taskStopButton}
               </div>
             ) : (
               <div className="flex flex-shrink-0 items-center gap-3">

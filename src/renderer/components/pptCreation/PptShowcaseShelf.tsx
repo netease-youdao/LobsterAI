@@ -72,7 +72,7 @@ function PptGallerySkeleton() {
       <div className={PPT_GRID_CLASS} aria-hidden="true">
         {Array.from({ length: PPT_PLACEHOLDER_COUNT }, (_, index) => (
           <div key={index} className="motion-safe:animate-pulse">
-            <div className="aspect-[16/10] rounded-2xl bg-surface-raised" />
+            <div className="aspect-video rounded-2xl bg-surface-raised" />
             <div className="mt-2 flex h-5 items-center">
               <div className="h-3 w-2/3 rounded bg-surface-raised" />
             </div>
@@ -116,34 +116,23 @@ function PeekIconButton({ label, disabled, onClick }: { label: string; disabled?
 }
 
 function RemoteCoverImage({ url, alt }: { url: string; alt: string }) {
-  const [failed, setFailed] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   return (
-    <div className="relative aspect-[16/10] w-full overflow-hidden rounded-2xl bg-surface-raised">
-      {failed ? (
+    <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-surface-raised">
+      {failedUrl === url ? (
         <div className="flex h-full w-full items-center justify-center text-secondary">
           <PresentationChartBarIcon aria-hidden="true" className="h-7 w-7 opacity-40" />
         </div>
       ) : (
-        <div className="relative h-full w-full transition-transform duration-300 ease-out group-hover:scale-[1.03] motion-reduce:transition-none">
-          <img
-            src={url}
-            alt=""
-            aria-hidden="true"
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            className="absolute inset-0 h-full w-full scale-125 object-cover blur-2xl"
-          />
-          <img
-            src={url}
-            alt={alt}
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            onError={() => setFailed(true)}
-            className="relative h-full w-full object-contain"
-          />
-        </div>
+        <img
+          src={url}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          onError={() => setFailedUrl(url)}
+          className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03] motion-reduce:transition-none"
+        />
       )}
       <span
         aria-hidden="true"
@@ -533,7 +522,7 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                   isSelected ? 'ring-2 ring-primary ring-offset-2 ring-offset-background' : ''
                 }`}
               >
-                <ShowcaseCardThumbnail example={example} />
+                <ShowcaseCardThumbnail example={example} aspectClassName="aspect-video" />
                 <p className="mt-2 truncate px-0.5 text-xs font-medium leading-5 text-foreground">
                   {example.title[language]}
                 </p>
@@ -576,7 +565,7 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                   }`}
                 >
                   {/* Clean thumbnail: one centered glyph, status chip top-left, meta chip bottom-left. */}
-                  <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br from-surface-raised to-surface ring-1 ring-inset ring-border transition-colors group-hover:ring-primary/40">
+                  <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br from-surface-raised to-surface ring-1 ring-inset ring-border transition-colors group-hover:ring-primary/40">
                     <PresentationChartBarIcon aria-hidden="true" className="h-9 w-9 text-primary/45" strokeWidth={1.25} />
                     {isPinned && (
                       <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-xs font-medium text-primary-foreground shadow-subtle">
@@ -661,7 +650,7 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                 type="button"
                 disabled={busy || library.busy}
                 onClick={() => importInputRef.current?.click()}
-                className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-border-input bg-surface-raised/40 px-3 text-xs font-medium text-secondary transition-colors hover:border-primary/50 hover:bg-primary-muted/30 hover:text-primary disabled:opacity-50"
+                className="flex aspect-video w-full flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-border-input bg-surface-raised/40 px-3 text-xs font-medium text-secondary transition-colors hover:border-primary/50 hover:bg-primary-muted/30 hover:text-primary disabled:opacity-50"
               >
                 <ArrowUpTrayIcon aria-hidden="true" className="h-5 w-5" />
                 <span>{busy ? t('pptMyTemplatesImporting') : t('pptMyTemplatesImportCard')}</span>
