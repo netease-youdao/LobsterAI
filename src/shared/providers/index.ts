@@ -28,6 +28,8 @@ export {
 export { buildModelCapabilityOverrides } from './modelCapabilityOverrides';
 export type {
   DiscoveredModel,
+  ProviderConnectionTestRequest,
+  ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
 } from './modelDiscovery';

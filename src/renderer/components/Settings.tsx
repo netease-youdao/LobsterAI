@@ -43,6 +43,7 @@ import { coworkService } from '../services/cowork';
 import { i18nService, LanguageType } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
 import { resolveOpenClawRepairError, resolveOpenClawRepairHistoryWarning } from '../services/openclawRepair';
+import { testCatalogProviderConnection } from '../services/providerModelDiscovery';
 import { clearPendingPublishingConversionAttribution } from '../services/publishingConversionAttribution';
 import { clearPublishingSubscriptionRecoveryAnalytics } from '../services/publishingSubscriptionRecovery';
 import { remoteSettingsService } from '../services/remoteSettings';
@@ -3905,7 +3906,22 @@ const Settings: React.FC<SettingsProps> = ({
       const useAnthropicFormat = effectiveApiFormat === 'anthropic';
       const useGeminiFormat = effectiveApiFormat === 'gemini';
 
-      if (useGeminiFormat) {
+      if (ProviderRegistry.isCatalogRouted(testingProvider)) {
+        const probe = await testCatalogProviderConnection({
+          provider: testingProvider,
+          modelId: firstModel.id,
+          apiKey: effectiveApiKey,
+        });
+        response = probe.ok
+          ? { ok: true, status: 200, statusText: 'OK', headers: {}, data: {} }
+          : {
+              ok: false,
+              status: probe.status ?? 0,
+              statusText: '',
+              headers: {},
+              data: { error: { message: probe.message } },
+            };
+      } else if (useGeminiFormat) {
         const geminiRequest = buildGeminiConnectionTestRequest(normalizedBaseUrl, firstModel.id);
         response = await window.electron.api.fetch({
           url: geminiRequest.url,

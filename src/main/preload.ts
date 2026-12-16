@@ -228,6 +228,7 @@ import { type PptAssetRequest, type PptCatalog, PptCreationIpc, type PptPrepared
 import { type PptCoverExportRequest, PptCoverIpc, type PptCoverRequest } from '../shared/pptCreation/cover';
 import { ModelContextWindowIpc, type ModelContextWindowRequest } from '../shared/providers/modelContextWindow';
 import {
+  type ProviderConnectionTestRequest,
   ProviderModelDiscoveryIpcChannel,
   type ProviderModelDiscoveryRequest,
 } from '../shared/providers/modelDiscovery';
@@ -657,6 +658,8 @@ contextBridge.exposeInMainWorld('electron', {
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.Discover, request),
+    testConnection: (request: ProviderConnectionTestRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.TestConnection, request),
   },
   openclaw: {
     engine: {

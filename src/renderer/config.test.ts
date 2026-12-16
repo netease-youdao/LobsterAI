@@ -154,6 +154,9 @@ test('getVisibleProviders exposes the same providers in zh and en, with global p
     ProviderName.Xai,
     ProviderName.Copilot,
     ProviderName.OpenRouter,
+    ProviderName.Nvidia,
+    ProviderName.OpenCode,
+    ProviderName.OpenCodeGo,
     ProviderName.Ollama,
     ProviderName.LmStudio,
   ]);

@@ -177,6 +177,15 @@ describe('toOneShotTarget', () => {
       apiKey: '',
       proxyToken: null,
     })).toMatchObject({ error: OneShotTargetError.UnsupportedModel });
+    expect(toOneShotTarget({
+      selection: selection(OpenClawApi.OpenAICompletions, '${LOBSTER_APIKEY_OPENCODE}', ''),
+      providerName: ProviderName.OpenCode,
+      apiKey: 'oc-key',
+      proxyToken: null,
+    })).toEqual({
+      error: OneShotTargetError.UnsupportedModel,
+      detail: 'catalog-routed',
+    });
   });
 });
 

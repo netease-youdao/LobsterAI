@@ -419,6 +419,22 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result });
           }
 
+          case 'listCatalogModels': {
+            if (!state.listCatalogModels) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.listCatalogModels(payload);
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'testProviderConnection': {
+            if (!state.testProviderConnection) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.testProviderConnection(payload, request.signal);
+            return jsonResponse({ ok: true, result });
+          }
+
           case 'syncMcpServers': {
             const result = await syncMcpServers(payload);
             return jsonResponse({ ok: true, result });

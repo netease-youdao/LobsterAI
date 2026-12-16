@@ -30,7 +30,14 @@ type ModelBridgeHelpers = {
     providerApi?: string,
     catalogCompat?: unknown,
     route?: { provider: string; model: string },
+    preserveCatalogCompat?: boolean,
   ) => Record<string, unknown>;
+  extractCatalogModelExtras: (
+    catalogModel: unknown,
+  ) => { headers?: Record<string, string>; inputLimits?: Record<string, unknown> };
+  formatCatalogModelSummary: (rawModel: unknown) => Record<string, unknown> | null;
+  isProbeSuccessChunk: (chunk: unknown) => boolean;
+  formatProviderProbeError: (error: unknown, apiKey?: string) => { status?: number; message: string };
   resolveCatalogProviderCandidates: (
     providerId: string,
     catalogProviderHint?: unknown,
@@ -40,7 +47,7 @@ type ModelBridgeHelpers = {
     getBuiltinModel: ((provider: string, modelId: string) => unknown) | undefined,
     providerCandidates: readonly string[],
     modelId: string,
-    modelApi: string,
+    modelApi: string | undefined,
   ) => Record<string, unknown> | undefined;
   hasVerifiedModelThinkingLevels: (
     rawModel: Record<string, unknown>,
@@ -1325,5 +1332,127 @@ describe('model-bridge-helpers', () => {
       },
     );
     expect(lengthWithOutput[2].reason).toEqual({ kind: 'max-tokens' });
+  });
+
+  test('supports catalog-provider lookup, compat preservation, extras, summaries, and probe error redaction', async () => {
+    const {
+      extractCatalogModelExtras,
+      formatCatalogModelSummary,
+      formatProviderProbeError,
+      isProbeSuccessChunk,
+      lookupBuiltinCatalogModel,
+      resolveModelCompat,
+    } = await loadHelpers();
+
+    const claudeEntry = { id: 'claude-sonnet-4-6', type: 'chat', api: 'anthropic-messages' };
+    const classifierEntry = { id: 'safety-guard', type: 'classifier', api: 'openai-completions' };
+    const getBuiltinModel = (provider: string, id: string) => {
+      if (provider !== 'opencode') return undefined;
+      if (id === 'claude-sonnet-4-6') return claudeEntry;
+      if (id === 'safety-guard') return classifierEntry;
+      return undefined;
+    };
+
+    // Undefined modelApi skips wire-protocol compatibility filtering so multi-protocol catalogs resolve.
+    expect(lookupBuiltinCatalogModel(getBuiltinModel, ['opencode'], 'claude-sonnet-4-6', undefined)).toEqual(claudeEntry);
+    expect(lookupBuiltinCatalogModel(getBuiltinModel, ['opencode'], 'safety-guard', undefined)).toBeUndefined();
+
+    // preserveCatalogCompat skips injecting supportsDeveloperRole/supportsStore=false on non-native openai-completions.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://opencode.ai/zen/v1',
+        undefined,
+        undefined,
+        undefined,
+        { supportsReasoningEffort: true },
+        undefined,
+        true,
+      ),
+    ).toEqual({ supportsReasoningEffort: true });
+
+    // extractCatalogModelExtras keeps string headers and inputLimits only.
+    expect(extractCatalogModelExtras({
+      headers: { 'NVCF-POLL-SECONDS': '3600', ignored: 123, '': 'empty' },
+      inputLimits: { maxImageBytes: 1024 },
+    })).toEqual({
+      headers: { 'NVCF-POLL-SECONDS': '3600' },
+      inputLimits: { maxImageBytes: 1024 },
+    });
+    expect(extractCatalogModelExtras(null)).toEqual({});
+
+    // formatCatalogModelSummary projects chat models and skips non-chat/empty entries.
+    expect(formatCatalogModelSummary({
+      id: 'gpt-5.4',
+      name: 'GPT-5.4',
+      api: 'openai-responses',
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+      input: ['text', 'image', 'audio'],
+      reasoning: true,
+    })).toEqual({
+      id: 'gpt-5.4',
+      name: 'GPT-5.4',
+      api: 'openai-responses',
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+      inputModalities: ['text', 'image'],
+      reasoning: true,
+    });
+    expect(formatCatalogModelSummary(classifierEntry)).toBeNull();
+    expect(formatCatalogModelSummary({ id: '   ' })).toBeNull();
+
+    // formatProviderProbeError extracts HTTP status and redacts API keys of length >= 6.
+    expect(
+      formatProviderProbeError({ status: 401, message: 'Invalid key sk-secret-123456 for request' }, 'sk-secret-123456'),
+    ).toEqual({
+      status: 401,
+      message: 'Invalid key [redacted] for request',
+    });
+    expect(formatProviderProbeError(new Error('short key abc failed'), 'abc')).toEqual({
+      message: 'short key abc failed',
+    });
+    expect(formatProviderProbeError(null)).toEqual({ message: 'Connection test failed' });
+
+    // isProbeSuccessChunk ignores `usage` (emitted right before error `finish`) and `finish`.
+    expect(isProbeSuccessChunk({ type: 'usage', usage: {} })).toBe(false);
+    expect(isProbeSuccessChunk({ type: 'finish', reason: { kind: 'error' } })).toBe(false);
+    expect(isProbeSuccessChunk({ type: 'block-start', blockType: 'text' })).toBe(true);
+    expect(isProbeSuccessChunk({ type: 'text-delta', text: 'Hi' })).toBe(true);
+    expect(isProbeSuccessChunk({ type: 'reasoning-delta', text: '...' })).toBe(true);
+    expect(isProbeSuccessChunk(null)).toBe(false);
+  });
+
+  test('delegates dispatchProviderStream directly to catalogProvider when spec.api is omitted', async () => {
+    const { dispatchProviderStream } = await loadHelpers();
+    const seen: Array<{ receiver: unknown; model: unknown; sessionId?: unknown }> = [];
+    const catalogProvider = {
+      tag: 'opencode-builtin',
+      stream: vi.fn(),
+      streamSimple(this: unknown, model: unknown, _context: unknown, options: { sessionId?: unknown }) {
+        seen.push({ receiver: this, model, sessionId: options?.sessionId });
+        return 'catalog-stream';
+      },
+    };
+    const protocols = {
+      'anthropic-messages': vi.fn(() => ({ stream: vi.fn(), streamSimple: vi.fn() })),
+    };
+
+    const result = dispatchProviderStream({
+      method: 'streamSimple',
+      spec: { provider: 'opencode' },
+      protocols,
+      apiImplCache: new Map(),
+      catalogProvider,
+      model: { id: 'claude-sonnet-4-6', provider: 'opencode', api: 'anthropic-messages' },
+      context: {},
+      options: { sessionId: 'sess-42' },
+    });
+
+    expect(result).toBe('catalog-stream');
+    expect(protocols['anthropic-messages']).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].receiver).toBe(catalogProvider);
+    expect(seen[0].sessionId).toBe('sess-42');
   });
 });

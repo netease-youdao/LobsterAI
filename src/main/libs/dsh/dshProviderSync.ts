@@ -26,6 +26,7 @@ import {
   parseModelThinkingConfig,
   parseModelThinkingLevel,
   ProviderName,
+  ProviderRegistry,
   resolveModelRuntimeProfile,
   resolveOpenClawThinkingLevel,
   supportsLobsterAIRequestOptionsV1,
@@ -84,6 +85,8 @@ export interface LobsterProviderConfig {
   headers?: Record<string, string>;
   models?: LobsterProviderModelConfig[];
   authType?: 'api_key' | 'oauth' | 'lobster_plan' | string;
+  catalogProvider?: string;
+  catalogRouted?: boolean;
 }
 
 export interface BuildDshProvidersOptions {
@@ -234,7 +237,7 @@ export function resolveDshReasoningEffort(options: {
 function mapApiFormat(
   providerId: string,
   apiFormat: string | undefined,
-): DshHostProviderSpec['api'] {
+): NonNullable<DshHostProviderSpec['api']> {
   const fmt = (apiFormat ?? '').trim().toLowerCase();
   if (fmt === 'anthropic' || fmt === 'anthropic-messages') return 'anthropic-messages';
   if (fmt === 'openai-responses' || fmt === 'responses') return 'openai-responses';
@@ -342,6 +345,8 @@ function defaultBaseUrlForProvider(providerId: string): string | undefined {
       return 'https://dashscope.aliyuncs.com/compatible-mode/v1';
     case ProviderName.OpenRouter:
       return 'https://openrouter.ai/api/v1';
+    case ProviderName.Nvidia:
+      return 'https://integrate.api.nvidia.com/v1';
     default:
       return undefined;
   }
@@ -403,32 +408,42 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
     const isLobsterPlanProxy = Boolean(
       usesProxy && usesLobsterPlanAuth(providerId, cfg.authType),
     );
+    const catalogProvider = isCodexOAuth
+      ? OpenClawProviderId.OpenAICodex
+      : (cfg.catalogProvider?.trim() || ProviderRegistry.getCatalogProvider(providerId));
+    const isCatalogRouted = Boolean(
+      (cfg.catalogRouted ?? ProviderRegistry.isCatalogRouted(providerId))
+      && !usesProxy
+      && catalogProvider,
+    );
 
-    const api = isCodexOAuth
-      ? OpenClawApi.OpenAIResponses
-      : mapApiFormat(providerId, cfg.apiFormat);
+    const api = isCatalogRouted
+      ? undefined
+      : isCodexOAuth
+        ? OpenClawApi.OpenAIResponses
+        : mapApiFormat(providerId, cfg.apiFormat);
 
     const rawBaseURL = usesProxy
       ? `${proxyUrl}/v1/${encodeURIComponent(proxySegment!)}`
       : (cfg.baseUrl?.trim().replace(/\/+$/, '') || defaultBaseUrlForProvider(providerId));
 
-    if (!rawBaseURL) continue;
+    if (!rawBaseURL && !isCatalogRouted) continue;
 
     let baseURL = rawBaseURL;
-    if (!usesProxy && api === OpenClawApi.AnthropicMessages) {
+    if (rawBaseURL && !usesProxy && api === OpenClawApi.AnthropicMessages) {
       baseURL = stripTrailingV1Segment(rawBaseURL);
-    } else if (!usesProxy && (api === OpenClawApi.OpenAICompletions || api === OpenClawApi.OpenAIResponses)) {
+    } else if (rawBaseURL && !usesProxy && (api === OpenClawApi.OpenAICompletions || api === OpenClawApi.OpenAIResponses)) {
       baseURL = stripOpenAIEndpointSuffix(rawBaseURL);
     }
 
-    if (!baseURL) continue;
+    if (!baseURL && !isCatalogRouted) continue;
 
     const apiKey = usesProxy
       ? (options.modelAuthProxySecret || 'lobsterai-local-proxy')
       : (cfg.apiKey?.trim() || undefined);
 
     // Skip non-local remote providers that have neither an API key nor a proxy.
-    const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(baseURL);
+    const isLoopback = Boolean(baseURL) && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(baseURL!);
     if (!apiKey && !isLoopback) continue;
 
     const profileSource = isLobsterPlanProvider
@@ -459,17 +474,20 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           modelBaseURL = proxyUrl;
         }
 
-        const runtimeProfile = resolveModelRuntimeProfile({
-          source: profileSource,
-          providerId,
-          modelId,
-          api: modelApi,
-          serverRuntimeProfile: m.runtimeProfile,
-        });
+        const runtimeProfile = isCatalogRouted || !modelApi
+          ? undefined
+          : resolveModelRuntimeProfile({
+              source: profileSource,
+              providerId,
+              modelId,
+              api: modelApi,
+              serverRuntimeProfile: m.runtimeProfile,
+            });
         const profileDef = runtimeProfile
           ? getModelRuntimeProfileDefinition(runtimeProfile)
           : undefined;
 
+        const hasExplicitReasoning = m.reasoning !== undefined || m.supportsThinking !== undefined;
         const reasoning = profileDef
           ? profileDef.reasoning
           : Boolean(m.reasoning ?? m.supportsThinking);
@@ -551,7 +569,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
         const spec: DshHostProviderModelSpec = {
           id: modelId,
           name: m.name?.trim() || modelId,
-          ...(modelApi !== api ? { api: modelApi } : {}),
+          ...(modelApi && modelApi !== api ? { api: modelApi } : {}),
           ...(modelBaseURL ? { baseURL: modelBaseURL } : {}),
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(m.contextWindows?.length ? { contextWindows: m.contextWindows } : {}),
@@ -559,8 +577,12 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           ...(maxTokens !== undefined ? { maxTokens } : {}),
           ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
           ...(nativeOutputLimit ? { nativeOutputLimit } : {}),
-          input: supportsImage ? ['text', 'image'] : ['text'],
-          reasoning,
+          ...(!isCatalogRouted || m.supportsImage !== undefined
+            ? { input: supportsImage ? ['text', 'image'] : ['text'] }
+            : {}),
+          ...(!isCatalogRouted || hasExplicitReasoning || profileDef
+            ? { reasoning }
+            : {}),
           ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
           ...(runtimeProfile ? { runtimeProfile } : {}),
           ...(hasRequestOptionsV1 && thinkingConfig
@@ -596,7 +618,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       // explicit maxTokens cap.
       compat.supportsMaxOutputTokens = false;
     }
-    if (api === OpenClawApi.OpenAICompletions) {
+    if (api === OpenClawApi.OpenAICompletions && baseURL) {
       if (!isNativeOpenAIEndpoint(baseURL)) {
         // pi-ai auto-enables supportsDeveloperRole and supportsStore for any
         // openai-completions URL outside its small built-in non-standard list.
@@ -616,9 +638,9 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       ...(isLobsterPlanProxy ? { planProxyOrigin: proxyUrl } : {}),
       id: routeId,
       displayName: routeId,
-      ...(isCodexOAuth ? { catalogProvider: OpenClawProviderId.OpenAICodex } : {}),
-      api,
-      baseURL,
+      ...(catalogProvider ? { catalogProvider } : {}),
+      ...(api ? { api } : {}),
+      ...(baseURL ? { baseURL } : {}),
       ...(apiKey ? { apiKey } : {}),
       ...(cfg.headers && Object.keys(cfg.headers).length > 0 ? { headers: cfg.headers } : {}),
       ...(Object.keys(compat).length > 0 ? { compat } : {}),
