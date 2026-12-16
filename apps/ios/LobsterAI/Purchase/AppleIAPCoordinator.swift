@@ -468,7 +468,12 @@ import os.log
 
     func isCurrentPlan(_ id: String) -> Bool {
         guard let membership = entitlements?.membership, membership.active,
-              let planID = offers.first(where: { $0.id == id })?.planId else { return false }
+              let offer = offerForEvidence(id), let planID = offer.planId else { return false }
+        if offer.otherGroupOccupied { return false }
+        if offer.employeeRegularProduct != nil,
+           let active = membership.sources.first(where: { $0.active && $0.provider == "apple" })?.currentProductId {
+            return active == id
+        }
         if let active = membership.sources.first(where: { $0.active && $0.provider == "apple" })?.currentProductId,
            !membership.hasMultipleActiveApplePlans, offerForEvidence(active)?.grantUpgrade == true {
             return active == id
@@ -504,7 +509,7 @@ import os.log
     }
 
     func employeeRenewalNeedsManagement(_ id: String) -> Bool {
-        guard isCurrentPlan(id), let offer = offers.first(where: { $0.id == id }), offer.isEmployee,
+        guard isCurrentPlan(id), let offer = offers.first(where: { $0.id == id }), offer.employeeOffer != nil,
               offer.purchasable, currentAppleSource(for: id) != nil, scheduledSource(for: id) == nil else { return false }
         return !canApplyEmployeeRenewal(id) && !employeeRenews(id)
     }
@@ -620,6 +625,7 @@ import os.log
     }
 
     func needsAppleManagement(for id: String) -> Bool {
+        if offerForEvidence(id)?.otherGroupOccupied == true { return true }
         if employeeRenewalNeedsManagement(id) { return true }
         guard let membership = entitlements?.membership, membership.hasMultipleActiveApplePlans,
               let plan = offers.first(where: { $0.id == id })?.planId else { return false }
@@ -795,7 +801,7 @@ import os.log
             guard current(epoch, owner), catalogRevision == revision else { return }
             environment = catalog.environment
             offers = IAPOffer.intersect(catalog, products)
-            if let currentOffer = offers.first(where: { $0.isEmployee && isCurrentPlan($0.id) }) {
+            if let currentOffer = offers.first(where: { $0.employeeOffer != nil && isCurrentPlan($0.id) }) {
                 let snapshot = await readEmployeeRenewal(currentOffer.id, owner: owner, epoch: epoch)
                 guard current(epoch, owner), catalogRevision == revision else { return }
                 employeeRenewal = snapshot
@@ -922,7 +928,7 @@ import os.log
     private func applyCatalogAvailability(_ catalog: IAPCatalog) {
         // Reuse already validated StoreKit products. Do not reload prices, reorder
         // cards, reconcile selection, refresh entitlements, or replay transactions.
-        let checked = IAPOffer.intersect(catalog, offers.map(\.store))
+        let checked = IAPOffer.intersect(catalog, offers.flatMap(\.storeProducts))
         var changed = false
         let updated = offers.map { offer -> IAPOffer in
             let fresh = checked.first { $0.matchesProduct(offer) }
@@ -962,7 +968,7 @@ import os.log
         let inputRevision = checkoutInputRevision
         let shownPreview = upgradePreview(for: id)
         let switching = canApplyEmployeeRenewal(id) ? currentAppleSource(for: id) : nil
-        let action: IAPEmployeeAction? = offer.isEmployee ? (startsTrial(offer) ? .trial : .redeem) : nil
+        let action: IAPEmployeeAction? = offer.employeeOffer != nil ? (startsTrial(offer) ? .trial : .redeem) : nil
         run(purchasing: true) { user, owner, epoch in
             defer { if self.current(epoch, owner) { self.purchaseInProgress = false } }
             guard self.current(epoch, owner), self.checkoutInputRevision == inputRevision,
@@ -1081,7 +1087,7 @@ import os.log
                       recovery.state.intents[owner]?.awaitingApple == previousIntent?.awaitingApple,
                       !self.hasBlockingConfirmation(owner) else { throw IAPPreflightIssue.changed }
 
-                if offer.isEmployee {
+                if offer.employeeOffer != nil {
                     let active = history.diagnosticChains.filter { !$0.revokedOrUpgraded && ($0.expirationDate ?? .distantPast) > Date() }
                     if let switching {
                         guard active.count == 1, let chain = active.first,
@@ -1097,9 +1103,9 @@ import os.log
                     }
                 }
                 if shownPreview == nil && (offer.store.freeWeek || offer.isEmployee) {
-                    let fresh = try await self.store.products(ids: self.offers.map(\.id))
+                    let fresh = try await self.store.products(ids: self.offers.flatMap(\.storeProducts).map(\.id))
                     guard preparationIsCurrent() else { return }
-                    guard fresh.contains(offer.store) else {
+                    guard offer.storeProducts.allSatisfy(fresh.contains) else {
                         self.refreshRequested = true
                         throw IAPPreflightIssue.changed
                     }
@@ -1320,8 +1326,14 @@ import os.log
                     // look like a new payment awaiting confirmation.
                     if let issue = error as? IAPPreflightIssue {
                         self.trace("preflight_blocked reason=\(issue) apple_started=false pending_confirmation=\(unresolved)")
-                        self.feedback = IAPPurchaseFeedback(kind: issue == .reviewRequired ? .ownershipReviewRequired : .preflightBlocked,
-                                                            message: issue.localizedDescription)
+                        if issue == .otherGroup {
+                            self.refreshRequested = true
+                            self.feedback = IAPPurchaseFeedback(kind: .subscriptionConflict, message: issue.localizedDescription,
+                                                                canManageApple: true)
+                        } else {
+                            self.feedback = IAPPurchaseFeedback(kind: issue == .reviewRequired ? .ownershipReviewRequired : .preflightBlocked,
+                                                                message: issue.localizedDescription)
+                        }
                     } else if !unresolved, case IAPError.ownership = error {
                         self.feedback = IAPPurchaseFeedback(kind: .preflightBlocked, message: error.localizedDescription)
                     } else if !unresolved, case let IAPError.subscriptionConflict(conflict, _) = error {

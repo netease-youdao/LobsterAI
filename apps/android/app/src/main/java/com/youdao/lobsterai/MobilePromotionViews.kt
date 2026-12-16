@@ -252,9 +252,11 @@ internal fun TrialOfferCard(offer: TrialOffer, renewalCredits: String?, checking
 
 private fun trialRenewalTerms(offer: TrialOffer, renewalCredits: String?): String {
     val monthly = "¥${offer.monthly}"
-    val price = offer.discount?.let { promotionText("${it.label}价 $monthly/月", "$monthly/month (${it.label})") }
-        ?: promotionText("$monthly/月", "$monthly/month")
     val credits = renewalCredits?.let { promotionText("，每月获得 $it", " with $it each month") }.orEmpty()
-    return promotionText("到期后将以 $price 自动续订标准版$credits；可随时取消。",
-        "After the trial, Standard renews automatically at $price$credits. Cancel anytime.")
+    offer.discount?.let {
+        return promotionText("体验到期后按${it.label}价 $monthly/月自动续订标准版$credits，可随时取消。续费优惠以当期员工资格为准。",
+            "After the trial, Standard renews at $monthly/month (${it.label}) while eligible$credits. Cancel anytime.")
+    }
+    return promotionText("到期后将以 $monthly/月 自动续订标准版$credits；可随时取消。",
+        "After the trial, Standard renews automatically at $monthly/month$credits. Cancel anytime.")
 }

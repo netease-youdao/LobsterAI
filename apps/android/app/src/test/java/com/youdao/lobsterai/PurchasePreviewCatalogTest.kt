@@ -50,6 +50,17 @@ class PurchasePreviewCatalogTest {
         assertNull(EmployeeSubscriptionDiscount.read(data, 3450))
     }
 
+    @Test fun employeeRateMustMatchTheMonthlyChargeForEveryTier() {
+        for ((original, monthly) in listOf(6900L to 4800L, 9900L to 6900L, 19900L to 13900L, 69900L to 48900L)) {
+            val terms = JSONObject().put("subscriptionRate", "0.70")
+                .put("originalMonthlyAmountFen", original).put("monthlyAmountFen", monthly)
+            val response = JSONObject().put("employeeDiscount", terms)
+            assertNotNull(EmployeeSubscriptionDiscount.read(response, monthly))
+            terms.put("subscriptionRate", "0.50")
+            assertNull(EmployeeSubscriptionDiscount.read(response, monthly))
+        }
+    }
+
     @Test fun agreementRemainsHttps() {
         assertTrue(HttpPurchasePlanCatalog.agreementUrl.startsWith("https://"))
     }

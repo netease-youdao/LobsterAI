@@ -457,6 +457,9 @@ struct ProfileView: View {
     }
 
     private var planActionTitle: String {
+        if subscription.offers.contains(where: { $0.employeeRegularProduct != nil }) {
+            return L10n.text("iap.employee.label")
+        }
         if let plan = subscription.offers.first(where: {
             subscription.canApplyEmployeeRenewal($0.id) && !subscription.isDowngradeAwaitingSchedule($0.id)
         }) {

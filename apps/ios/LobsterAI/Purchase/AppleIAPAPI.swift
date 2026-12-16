@@ -131,7 +131,10 @@ extension AppleIAPServing {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(L10n.language.rawValue, forHTTPHeaderField: "Accept-Language")
-            if path == "products" { request.setValue("1", forHTTPHeaderField: "X-Grant-Upgrade") }
+            if path == "products" {
+                request.setValue("1", forHTTPHeaderField: "X-Grant-Upgrade")
+                request.setValue("1", forHTTPHeaderField: "X-Employee-Subscription")
+            }
             request.httpBody = body
             guard (request.httpBody?.count ?? 0) <= 256 * 1024 else { throw IAPError.invalidResponse }
             let networkStart = ProcessInfo.processInfo.systemUptime

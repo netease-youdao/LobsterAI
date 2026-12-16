@@ -13,10 +13,8 @@ import os.log
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .subheadline) private var planMinimumWidth: CGFloat = 132
-    @ScaledMetric(relativeTo: .subheadline) private var basePlanHeight: CGFloat = 122
-    private var planSelectorHeight: CGFloat {
-        plans.contains { $0.isEmployee } ? basePlanHeight * 1.17 : basePlanHeight
-    }
+    @ScaledMetric(relativeTo: .subheadline) private var staffPlanMinimumWidth: CGFloat = 226
+    @ScaledMetric(relativeTo: .subheadline) private var planSelectorHeight: CGFloat = 122
 
     @ScaledMetric(relativeTo: .body) private var benefitTitleSize = LobsterTypography.cardTitle.pointSize
     @ScaledMetric(relativeTo: .body) private var benefitDetailSize = LobsterTypography.caption.pointSize
@@ -43,6 +41,7 @@ import os.log
     private var appleManagementNotice: String? {
         guard let selected = selectedOffer, model.checkoutStage == .idle,
               model.needsAppleManagement(for: selected.id), model.scheduledSource(for: selected.id) == nil else { return nil }
+        if selected.otherGroupOccupied { return selected.unavailableMessage }
         if model.employeeRenewalNeedsManagement(selected.id) { return L10n.text("iap.employee.manage") }
         if let local = model.currentAppleOffer(for: selected.id) {
             return L10n.text("iap.change.separate_apple_plan", currentPlanName, local.title)
@@ -173,7 +172,7 @@ import os.log
                 model.refresh()
             }
         }
-        .onChange(of: plans.map(\.store)) { _ in
+        .onChange(of: plans.flatMap(\.storeProducts)) { _ in
             hasAcceptedAgreement = false
             showingTrialConsent = false
             model.invalidateCheckoutPreparation()
@@ -446,7 +445,7 @@ import os.log
             let spacing: CGFloat = 10
             let count = max(items.count, 1)
             let availableWidth = max(0, geometry.size.width - 32)
-            let itemWidth = max(planMinimumWidth,
+            let itemWidth = max(items.contains(where: \.isEmployee) ? staffPlanMinimumWidth : planMinimumWidth,
                 (availableWidth - spacing * CGFloat(count - 1)) / CGFloat(count))
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -491,6 +490,7 @@ import os.log
     private func planCard(_ plan: IAPOffer, width: CGFloat) -> some View {
         let selected = plan.id == selectedPlanID
         let isCurrent = model.isCurrentPlan(plan.id)
+        let period = plan.isEmployee ? billingPeriodText.replacingOccurrences(of: " ", with: "") : billingPeriodText
         let recommendedBadge: String? = {
             guard plan.presentation?.recommended == true,
                   let text = plan.presentation?.recommendationText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -544,27 +544,32 @@ import os.log
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                (Text(plan.displayPrice)
-                    .font(.system(size: priceFontSize, weight: .bold))
-                 + Text(billingPeriodText)
-                    .font(.system(size: billingPeriodFontSize, weight: .regular))
-                    .foregroundColor(muted))
-                    .foregroundColor(selected ? titleInk : titleInk.opacity(0.84))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-                    .padding(.top, 3)
-
-                if plan.isEmployee {
-                    HStack(spacing: 5) {
-                        Text(L10n.text("iap.employee.label")).foregroundColor(accentText)
-                        Text(plan.store.displayPrice).strikethrough().foregroundColor(muted)
+                HStack(spacing: 5) {
+                    (Text(plan.displayPrice)
+                        .font(.system(size: priceFontSize, weight: .bold))
+                     + Text(period)
+                        .font(.system(size: billingPeriodFontSize, weight: .regular))
+                        .foregroundColor(muted))
+                        .foregroundColor(selected ? titleInk : titleInk.opacity(0.84))
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.72)
+                    if plan.isEmployee {
+                        Text(L10n.text("iap.employee.label"))
+                            .lobsterFont(size: 10, weight: .semibold)
+                            .foregroundColor(accentText)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(badgeSurface))
+                            .layoutPriority(1)
+                        Text(plan.regularPrice + period)
+                            .strikethrough()
+                            .lobsterFont(size: 11.5, weight: .regular)
+                            .foregroundColor(muted)
+                            .minimumScaleFactor(0.72)
                     }
-                    .lobsterFont(size: 11.5, weight: .medium)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .padding(.top, 3)
                 }
+                .lineLimit(1)
+                .padding(.top, 3)
 
                 if let summary = planCreditSummary(plan) {
                     Text(summary)
@@ -593,7 +598,10 @@ import os.log
             .contentShape(shape)
         }
         .buttonStyle(LobsterScalePressStyle(scale: 0.98))
-        .accessibility(label: Text("\(plan.title), \(plan.displayPrice), \(plan.presentation?.credits.mainText ?? "")"))
+        .accessibility(label: Text([plan.title, plan.displayPrice + billingPeriodText,
+            plan.isEmployee ? L10n.text("iap.employee.label") : nil,
+            plan.isEmployee ? L10n.text("iap.employee.original", plan.regularPrice) : nil,
+            plan.presentation?.credits.mainText].compactMap { $0 }.joined(separator: ", ")))
         .accessibility(addTraits: selected ? [.isSelected] : [])
     }
 
@@ -648,7 +656,9 @@ import os.log
 
     private func trialCampaignTerms(_ offer: IAPOffer) -> some View {
         let credits = IAPDisplay.credits(offer.credits)
-        let renewal = offer.isEmployee
+        let renewal = offer.employeeRegularProduct != nil
+            ? L10n.text("iap.employee.trial_recurring", offer.displayPrice, credits)
+            : offer.employeeOffer != nil
             ? L10n.text("trial.campaign.employee_renewal", offer.displayPrice, offer.store.displayPrice, credits)
             : L10n.text("trial.campaign.renewal", offer.store.displayPrice, credits)
         return VStack(alignment: .leading, spacing: 8) {
@@ -697,7 +707,9 @@ import os.log
                             .lobsterFont(.secondaryBody).foregroundColor(muted)
                         Text(L10n.text("trial.eligibility")).lobsterFont(.secondaryBody).foregroundColor(muted)
                     }
-                    Text(offer.isEmployee
+                    Text(offer.employeeRegularProduct != nil
+                         ? L10n.text("iap.employee.trial_recurring", offer.displayPrice, credits)
+                         : offer.employeeOffer != nil
                          ? L10n.text("iap.employee.trial_note", offer.displayPrice, offer.store.displayPrice, credits)
                          : L10n.text("trial.renewal", offer.store.displayPrice, credits))
                         .lobsterFont(size: 15, weight: .semibold).foregroundColor(titleInk)
@@ -871,7 +883,10 @@ import os.log
     private var checkoutChecksMembership: Bool { awaitsDowngradeSchedule || model.renewalCheck?.productID == selectedPlanID }
 
     private var checkoutUnavailableMessage: String? {
-        if selectedOffer?.unavailableReason == "employee_offer_unavailable" { return selectedOffer?.unavailableMessage }
+        if let reason = selectedOffer?.unavailableReason,
+           ["employee_offer_unavailable", "employee_product_unavailable", "apple_group_pending"].contains(reason) {
+            return selectedOffer?.unavailableMessage
+        }
         guard !checkoutChecksMembership, !model.isCurrentPlan(selectedPlanID) || model.canApplyEmployeeRenewal(selectedPlanID),
               model.scheduledSource(for: selectedPlanID) == nil else { return nil }
         return selectedOffer?.unavailableMessage
@@ -916,7 +931,7 @@ import os.log
         }
         let action: String
         if model.startsTrial(offer) {
-            action = offer.isEmployee ? L10n.text("iap.employee.trial_cta") : L10n.text("trial.start", offer.store.displayPrice)
+            action = offer.employeeOffer != nil ? L10n.text("iap.employee.trial_cta") : L10n.text("trial.start", offer.store.displayPrice)
         } else {
             action = "\(checkoutTitle) · \(offer.displayPrice)\(billingPeriodText)"
         }
@@ -926,6 +941,10 @@ import os.log
     private var employeeTerms: String? {
         guard let plan = selectedOffer, plan.isEmployee, plan.purchasable, appleManagementNotice == nil,
               !checkoutChecksMembership, model.scheduledSource(for: plan.id) == nil else { return nil }
+        if plan.employeeRegularProduct != nil {
+            guard !model.isCurrentPlan(plan.id), !model.startsTrial(plan) else { return nil }
+            return L10n.text("iap.employee.recurring", plan.displayPrice)
+        }
         if model.employeeRenews(plan.id) {
             return L10n.text("iap.employee.active", plan.displayPrice, plan.store.displayPrice)
         }

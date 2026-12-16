@@ -78,9 +78,14 @@ internal data class PurchasePlan(
 )
 
 internal data class EmployeeSubscriptionDiscount(val rate: BigDecimal, val originalFen: Long) {
+    private val rateText get() = rate.movePointRight(1).stripTrailingZeros().toPlainString()
     val label: String get() = if (L10n.languageTag.startsWith("en"))
         "Staff ${BigDecimal.ONE.subtract(rate).movePointRight(2).stripTrailingZeros().toPlainString()}% off"
-    else "员工 ${rate.movePointRight(1).stripTrailingZeros().toPlainString()} 折"
+    else "员工${rateText}折"
+
+    val renewalNote: String get() = if (L10n.languageTag.startsWith("en"))
+        "Renews monthly at the staff price while eligible. Cancel anytime."
+    else "员工资格有效期间，每月按 $rateText 折自动续订，可随时取消。"
 
     companion object {
         fun read(data: JSONObject?, monthlyFen: Long?): EmployeeSubscriptionDiscount? {
@@ -89,6 +94,9 @@ internal data class EmployeeSubscriptionDiscount(val rate: BigDecimal, val origi
             val original = discount.optString("originalMonthlyAmountFen").toLongOrNull() ?: return null
             val rate = discount.optString("subscriptionRate").toBigDecimalOrNull() ?: return null
             if (amount != monthlyFen || amount <= 0 || amount >= original || rate <= BigDecimal.ZERO || rate >= BigDecimal.ONE) return null
+            // The server rounds the employee price to whole yuan, with a one-yuan minimum.
+            val expected = BigDecimal.valueOf(original, 2).multiply(rate).setScale(0, RoundingMode.HALF_UP).max(BigDecimal.ONE)
+            if (expected.compareTo(BigDecimal.valueOf(amount, 2)) != 0) return null
             return EmployeeSubscriptionDiscount(rate, original)
         }
     }

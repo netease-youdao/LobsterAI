@@ -1002,7 +1002,14 @@
 
 "iap.restore.pending" = "暂时还未确认订阅结果，稍后会继续确认，请勿重复付款。";
 
-"iap.employee.label" = "员工 7 折";
+"iap.employee.label" = "员工7折";
+"iap.employee.original" = "原价 %@/月";
+"iap.employee.recurring" = "员工7折，按 %@/月自动续订，优惠无期限，可随时取消。";
+"iap.employee.trial_recurring" = "试用到期后按员工7折价 %@/月自动续订，每月获得 %@ 积分，可随时取消。";
+"iap.employee.switch_renewing" = "当前 Apple 订阅仍在自动续费。请先在 Apple 订阅管理中取消续订，等本期到期后再切换，避免重复扣费。";
+"iap.employee.switch_active" = "已关闭自动续订，当前权益仍然有效。请在本期到期后再切换订阅。";
+"iap.employee.switch_other" = "此 Apple 账户仍有其他有效订阅。请先确认已关闭自动续订，等原订阅到期后再切换。";
+"iap.employee.switch_pending" = "Apple 正在核对另一笔订阅。请稍后刷新，避免重复扣费。";
 "iap.employee.apply" = "确认七折续费";
 "iap.employee.extend" = "续享员工七折";
 "iap.employee.confirmed" = "下期已享七折";

@@ -311,7 +311,8 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                     Column(Modifier.padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(L10n.source("选择适合你的套餐"), color = ink,
                             style = LobsterTypography.PageTitle.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold))
-                        val subtitle = plan?.monthlyPresentation?.subscriptionText ?: L10n.source("每月自动续订，可随时取消。")
+                        val subtitle = plan?.checkoutPrice?.discount?.renewalNote
+                            ?: plan?.monthlyPresentation?.subscriptionText ?: L10n.source("每月自动续订，可随时取消。")
                         Text(subtitle, color = muted, style = LobsterTypography.SecondaryBody)
                     }
                     if (loading || checkoutPrices == null) {
@@ -511,10 +512,15 @@ private fun SubscriptionPlanSelector(items: List<PurchasePlan>, selectedIndex: I
         ?: if (english) "${item.points} credits monthly" else "${item.points}积分每月"
     val summaryStyle = LobsterTypography.Caption.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
     val measurer = rememberTextMeasurer()
+    val period = if (english) "/month" else "/月"
     val widestSummary = items.maxOfOrNull { item ->
         val credits = measurer.measure(creditSummary(item), summaryStyle.copy(fontWeight = FontWeight.Medium), maxLines = 1).size.width
         val employee = item.checkoutPrice?.discount?.let {
-            measurer.measure("${it.label}  ${subscriptionMoney(it.originalFen)}", summaryStyle, maxLines = 1).size.width
+            val price = measurer.measure(item.displayPrice, LobsterTypography.SectionTitle.copy(fontSize = 23.sp,
+                fontWeight = FontWeight.Bold), maxLines = 1).size.width
+            val details = measurer.measure("$period${it.label}${subscriptionMoney(it.originalFen)}$period",
+                summaryStyle, maxLines = 1).size.width
+            price + details + with(density) { 25.dp.roundToPx() }
         } ?: 0
         maxOf(credits, employee)
     } ?: 0
@@ -523,8 +529,7 @@ private fun SubscriptionPlanSelector(items: List<PurchasePlan>, selectedIndex: I
         val fittedWidth = (maxWidth - 10.dp * (visibleCount - 1)) / visibleCount
         val minimumWidth = (132 * scale).dp
         val itemWidth = maxOf(minimumWidth, fittedWidth, with(density) { widestSummary.toDp() } + 27.dp)
-        val hasDiscount = items.any { it.checkoutPrice?.discount != null }
-        val itemHeight = ((if (hasDiscount) 142 else 122) * scale).dp
+        val itemHeight = (122 * scale).dp
         LaunchedEffect(selectedIndex, itemWidth, maxWidth) {
             // Wait for measurement so the initial selection doesn't hide earlier plans.
             withFrameNanos { }
@@ -559,22 +564,24 @@ private fun SubscriptionPlanSelector(items: List<PurchasePlan>, selectedIndex: I
                             overflow = TextOverflow.Ellipsis,
                             style = LobsterTypography.CardTitle.copy(fontSize = 13.5.sp, lineHeight = 17.sp, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium))
                         Spacer(Modifier.height(3.dp))
-                        Text(buildAnnotatedString {
-                            withStyle(LobsterTypography.SectionTitle.toSpanStyle().copy(fontSize = (23 * priceScale).sp, fontWeight = FontWeight.Bold, color = if (chosen) accent else ink)) { append(item.displayPrice) }
-                            withStyle(LobsterTypography.Caption.toSpanStyle().copy(fontSize = (11.5f * priceScale).sp, color = muted)) {
-                                append(if (L10n.languageTag.startsWith("en")) " / month" else " / 月")
-                            }
-                        },
-                            maxLines = 1,
-                            overflow = TextOverflow.Clip,
-                            onTextLayout = { result ->
-                                if (result.hasVisualOverflow && priceScale > 0.72f) priceScale = (priceScale - 0.05f).coerceAtLeast(0.72f)
-                            },
-                            style = LobsterTypography.SectionTitle.copy(lineHeight = 27.sp))
-                        item.checkoutPrice?.discount?.let { discount ->
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(discount.label, color = purchaseBadgeText(), style = summaryStyle, maxLines = 1)
-                                Text(subscriptionMoney(discount.originalFen), color = muted, textDecoration = TextDecoration.LineThrough,
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            val discount = item.checkoutPrice?.discount
+                            Text(buildAnnotatedString {
+                                withStyle(LobsterTypography.SectionTitle.toSpanStyle().copy(fontSize = (23 * priceScale).sp, fontWeight = FontWeight.Bold, color = if (chosen) accent else ink)) { append(item.displayPrice) }
+                                withStyle(LobsterTypography.Caption.toSpanStyle().copy(fontSize = (11.5f * priceScale).sp, color = muted)) {
+                                    append(if (discount != null) period else if (english) " / month" else " / 月")
+                                }
+                            }, modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 1,
+                                overflow = TextOverflow.Clip,
+                                onTextLayout = { result ->
+                                    if (result.hasVisualOverflow && priceScale > 0.72f) priceScale = (priceScale - 0.05f).coerceAtLeast(0.72f)
+                                },
+                                style = LobsterTypography.SectionTitle.copy(lineHeight = 27.sp))
+                            if (discount != null) {
+                                PurchaseBadge(discount.label, highlighted = true)
+                                Text(subscriptionMoney(discount.originalFen) + period, color = muted, textDecoration = TextDecoration.LineThrough,
                                     style = summaryStyle, maxLines = 1)
                             }
                         }

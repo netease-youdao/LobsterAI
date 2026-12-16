@@ -205,12 +205,13 @@ internal fun SubscriptionConfirmation(
                         formattedCreditCount(trial.value("renewalCredits"))?.let {
                             SubscriptionDetailRow(checkoutLabel("续订每月积分", "Monthly credits"), it)
                         }
-                        Text(checkoutLabel("体验结束后自动续订，可在订阅管理中取消。",
+                        if (discount == null) Text(checkoutLabel("体验结束后自动续订，可在订阅管理中取消。",
                             "Renews automatically after the trial. Cancel in subscription settings."),
                             color = muted, style = LobsterTypography.SecondaryBody)
                     } else {
                         renewal?.let { SubscriptionDetailRow(checkoutLabel("每月自动续费", "Monthly renewal"), renewalPrice(it, discount)) }
                     }
+                    discount?.let { Text(it.renewalNote, color = muted, style = LobsterTypography.SecondaryBody) }
                     credits?.takeIf { trial == null }?.let { creditInfo ->
                         formatQuoteCredits(creditInfo.value("base"))?.let { base ->
                             SubscriptionDetailRow(checkoutLabel("每月基础积分", "Monthly base credits"), base)

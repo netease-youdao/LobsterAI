@@ -115,8 +115,19 @@ enum IAPRecoveryEntry {
         guard !groupID.isEmpty else { throw IAPPreflightIssue.historyNotReady }
         let generation = historyGeneration
         let includeRecovery = recoverySawUnverifiedEntry
+        // The reference product is in the regular group. Its period may still be active
+        // after cancellation, and billing retry can outlive the latest paid transaction.
+        let otherGroup = loaded.values.first { $0.quote.subscriptionGroupID != groupID }?.product.subscription
         let history = try await Self.withStoreKitTimeout(historyTimeoutNanoseconds, timeoutEvent: "apple_history_timeout") { [historyReader] in
             if let historyReader { return try await historyReader(groupID) }
+            if let otherGroup {
+                for status in try await otherGroup.status {
+                    guard case .verified = status.transaction, case .verified = status.renewalInfo else {
+                        throw IAPPreflightIssue.historyNotReady
+                    }
+                    guard status.state == .expired || status.state == .revoked else { throw IAPPreflightIssue.otherGroup }
+                }
+            }
             return try await Self.readHistory(groupID: groupID, includeRecovery: includeRecovery)
         }
         try Task.checkCancellation()
@@ -214,8 +225,12 @@ enum IAPRecoveryEntry {
                     continue
                 }
             }
-            guard transaction.productType == .autoRenewable,
-                  transaction.subscriptionGroupID == groupID else { continue }
+            guard transaction.productType == .autoRenewable else { continue }
+            // Include live cross-group evidence for server preflight, never expired unrelated history.
+            if transaction.subscriptionGroupID != groupID {
+                guard transaction.revocationDate == nil, !transaction.isUpgraded,
+                      (transaction.expirationDate ?? .distantFuture) > Date() else { continue }
+            }
             try accumulator.add(originalID: String(transaction.originalID), signedAt: transaction.signedDate,
                                 jws: jws, accountToken: transaction.appAccountToken,
                                 expirationDate: transaction.expirationDate,
@@ -328,7 +343,7 @@ enum IAPRecoveryEntry {
         defer { IAPDiagnostics.record("apple_request_end elapsed_ms=\(IAPDiagnostics.elapsed(since: started))") }
         let result: Product.PurchaseResult
         var options: Set<Product.PurchaseOption> = [.appAccountToken(token)]
-        if promotion != nil || quote.freeWeek {
+        if promotion != nil || quote.freeWeek || loaded.values.contains(where: { $0.quote.subscriptionGroupID != quote.subscriptionGroupID }) {
             // A different storefront may not have the displayed price or the same free trial.
             options.insert(.onStorefrontChange { _ in false })
         }

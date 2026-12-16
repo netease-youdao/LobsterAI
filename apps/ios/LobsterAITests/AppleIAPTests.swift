@@ -1615,6 +1615,86 @@ import Combine
 
     private let staffOfferID = "employee_standard_70"
 
+    private func recurringStaffCatalog(_ api: IAPAPIStub, _ store: IAPStoreStub) {
+        api.catalogProduct.employeeRegularProductId = "regular"
+        api.catalogProduct.employeeRegularGroupId = "regular-group"
+        store.storeProducts = [
+            .init(id: "monthly", displayName: "Standard", displayPrice: "¥48", subscriptionGroupID: "group",
+                  price: 48, currency: "CNY"),
+            .init(id: "regular", displayName: "Standard", displayPrice: "¥69", subscriptionGroupID: "regular-group",
+                  price: 69, currency: "CNY")
+        ]
+    }
+
+    func testRecurringStaffPriceRequiresTwoMatchingStorefrontProducts() throws {
+        let api = IAPAPIStub(), store = IAPStoreStub()
+        recurringStaffCatalog(api, store)
+        func resolve() throws -> IAPOffer {
+            let catalog = IAPCatalog(environment: "sandbox", products: [api.catalogProduct])
+            XCTAssertEqual(catalog.storeProductIDs, ["monthly", "regular"])
+            let offers = IAPOffer.intersect(catalog, store.storeProducts)
+            XCTAssertEqual(offers.count, 1)
+            return try XCTUnwrap(offers.first)
+        }
+        let offer = try resolve()
+        XCTAssertTrue(offer.isEmployee)
+        XCTAssertEqual(offer.displayPrice, "¥48")
+        XCTAssertEqual(offer.regularPrice, "¥69")
+        XCTAssertNil(offer.employeeOffer)
+        XCTAssertTrue(offer.purchasable)
+        store.storeProducts[0].price = 49
+        XCTAssertFalse(try resolve().purchasable)
+        store.storeProducts[0].price = 48
+        store.storeProducts[1].currency = "USD"
+        XCTAssertFalse(try resolve().purchasable)
+        store.storeProducts[1].currency = "CNY"
+        api.catalogProduct.employeeRegularGroupId = "group"
+        XCTAssertFalse(try resolve().purchasable)
+        api.catalogProduct.employeeRegularGroupId = "regular-group"
+        store.storeProducts.removeLast()
+        XCTAssertFalse(try resolve().purchasable)
+    }
+
+    func testStaffCheckoutUsesBasePriceWithoutRedeemingAPromotion() async throws {
+        let api = IAPAPIStub(), store = IAPStoreStub()
+        recurringStaffCatalog(api, store)
+        api.membershipActive = false
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user); try await idle(model)
+        model.buy("monthly"); try await idle(model)
+        XCTAssertEqual(store.purchasedIDs, ["monthly"])
+        XCTAssertTrue(api.employeeActions.isEmpty)
+        XCTAssertTrue(store.signedOfferIDs.isEmpty)
+        model.configure(user: nil)
+    }
+
+    func testOrdinaryMembershipDoesNotCountAsTheSameStaffProductOrPermitDoubleBilling() async throws {
+        for reason in ["apple_group_renewing", "apple_group_active", "apple_group_pending"] {
+            let api = IAPAPIStub(), store = IAPStoreStub()
+            recurringStaffCatalog(api, store)
+            var item = IAPFixture.productJSON
+            item["purchasable"] = false
+            item["unavailableReason"] = reason
+            item["employeeRegularProductId"] = "regular"
+            item["employeeRegularGroupId"] = "regular-group"
+            api.catalogProduct = try JSONDecoder().decode(IAPProduct.self, from: JSONSerialization.data(withJSONObject: item))
+            var source = staffSource()
+            source.currentProductId = "regular"
+            api.currentPlanID = "1"
+            api.membershipSources = [source]
+            let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+            model.configure(user: user); try await idle(model)
+            XCTAssertFalse(model.isCurrentPlan("monthly"))
+            XCTAssertFalse(model.canPurchase("monthly"))
+            XCTAssertEqual(model.needsAppleManagement(for: "monthly"), reason != "apple_group_pending")
+            model.buy("monthly"); try await idle(model)
+            XCTAssertTrue(store.purchasedIDs.isEmpty)
+            XCTAssertTrue(api.keys.isEmpty)
+            model.configure(user: nil)
+        }
+    }
+
     private func staffCatalog(_ api: IAPAPIStub, _ store: IAPStoreStub, trial: Bool = false) {
         api.catalogProduct.employeeOfferId = staffOfferID
         api.catalogProduct.introTrialDays = 7

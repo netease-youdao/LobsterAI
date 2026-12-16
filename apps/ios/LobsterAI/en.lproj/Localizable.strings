@@ -1003,6 +1003,13 @@
 "iap.restore.pending" = "Your subscription is still being confirmed. We’ll check again later. Please don’t pay again.";
 
 "iap.employee.label" = "Staff save 30%";
+"iap.employee.original" = "Regular price %@/month";
+"iap.employee.recurring" = "The staff price of %@/month applies to every renewal. Cancel anytime.";
+"iap.employee.trial_recurring" = "After your trial, renew automatically at the staff price of %@/month with %@ credits per month. Cancel anytime.";
+"iap.employee.switch_renewing" = "To avoid two charges, cancel auto-renewal in Apple Subscriptions and wait until your current subscription expires before switching.";
+"iap.employee.switch_active" = "Auto-renewal is off. Your benefits remain active until your current subscription expires. You can switch then.";
+"iap.employee.switch_other" = "This Apple Account has another active subscription. Turn off auto-renewal and wait for that subscription to expire before switching.";
+"iap.employee.switch_pending" = "Another Apple subscription is still being checked. Refresh later to avoid a duplicate charge.";
 "iap.employee.apply" = "Confirm staff rate";
 "iap.employee.extend" = "Renew staff discount";
 "iap.employee.confirmed" = "Staff rate confirmed";

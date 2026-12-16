@@ -77,7 +77,8 @@ struct IAPCatalog: Decodable {
     let environment: String
     let products: [IAPProduct]
 
-    var storeProductIDs: [String] { products.map(\.productId) }
+    // The reference product supplies the storefront price only. It is never a second checkout choice.
+    var storeProductIDs: [String] { products.map(\.productId) + products.compactMap(\.employeeRegularProductId) }
 }
 
 struct IAPProduct: Decodable {
@@ -98,6 +99,8 @@ struct IAPProduct: Decodable {
     var introTrialEntry: Bool? = nil
     var grantUpgrade: String? = nil
     var employeeOfferId: String? = nil
+    var employeeRegularProductId: String? = nil
+    var employeeRegularGroupId: String? = nil
     var presentation: IAPProductPresentation? = nil
     var subscriptionChannelConflict: IAPSubscriptionConflict? = nil
     var purchaseCredits: String? = nil
@@ -108,6 +111,7 @@ extension IAPProduct {
         case productId, productType, displayName, subscriptionGroupId, period, creditsPerPeriod, planId
         case mainCreditsPerPeriod, bonusCreditsPerPeriod, entitlementLevel, purchasable, unavailableReason, presentation
         case subscriptionChannelConflict, purchaseCredits, introTrialDays, introTrialCredits, introTrialEntry, employeeOfferId, grantUpgrade
+        case employeeRegularProductId, employeeRegularGroupId
     }
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -128,6 +132,8 @@ extension IAPProduct {
         introTrialEntry = try fields.decodeIfPresent(Bool.self, forKey: .introTrialEntry)
         grantUpgrade = try fields.decodeIfPresent(String.self, forKey: .grantUpgrade)
         employeeOfferId = try fields.decodeIfPresent(String.self, forKey: .employeeOfferId)
+        employeeRegularProductId = try fields.decodeIfPresent(String.self, forKey: .employeeRegularProductId)
+        employeeRegularGroupId = try fields.decodeIfPresent(String.self, forKey: .employeeRegularGroupId)
         presentation = try? fields.decode(IAPProductPresentation.self, forKey: .presentation)
         purchaseCredits = try? fields.decode(String.self, forKey: .purchaseCredits)
         subscriptionChannelConflict = try? fields.decode(IAPSubscriptionConflict.self, forKey: .subscriptionChannelConflict)
@@ -387,6 +393,7 @@ struct IAPPurchasePreflight: Decodable {
         guard eligibility.allowed else {
             switch (eligibility.reason, eligibility.nextAction) {
             case ("SUBSCRIPTION_ACCOUNT_CONFLICT", "SWITCH_ACCOUNT"): throw IAPPreflightIssue.accountConflict
+            case ("APPLE_GROUP_ACTIVE", "MANAGE_SUBSCRIPTIONS"): throw IAPPreflightIssue.otherGroup
             case ("OWNERSHIP_REVIEW_REQUIRED", "CONTACT_SUPPORT"): throw IAPPreflightIssue.reviewRequired
             case ("HISTORY_NOT_READY", "RETRY_HISTORY"): throw IAPPreflightIssue.historyNotReady
             default: throw IAPPreflightIssue.unavailable
@@ -414,12 +421,13 @@ struct IAPPurchasePreflight: Decodable {
 
 enum IAPPreflightIssue: Error, LocalizedError {
     case historyNotReady, historyTooLarge, historyRejected, changed, catalogEnvironmentChanged, expired, accountConflict, reviewRequired, unavailable
-    case employeeAccount, renewalChanged, employeeTrialRequired, promotionUnavailable
+    case employeeAccount, renewalChanged, employeeTrialRequired, promotionUnavailable, otherGroup
 
     var errorDescription: String? {
         let key: String
         switch self {
         case .employeeAccount: key = "iap.employee.account"
+        case .otherGroup: key = "iap.employee.switch_other"
         case .employeeTrialRequired: key = "iap.employee.trial_required"
         case .promotionUnavailable: key = "iap.employee.unavailable"
         case .renewalChanged: key = "iap.employee.changed"
@@ -743,16 +751,21 @@ struct IAPOffer: Identifiable {
 
     var purchaseCredits: String? = nil
     var employeeOffer: IAPMonthlyPromotion? = nil
+    var employeeRegularProduct: IAPStoreProduct? = nil
     var trialEntry = false
     var grantVersion: String? = nil
     var grantUpgrade: Bool { grantVersion != nil }
     var offersStandardTrial: Bool { trialEntry && store.freeWeek && purchasable && !grantUpgrade }
 
     var title: String { presentation?.title ?? store.displayName }
-    var isEmployee: Bool { employeeOffer != nil }
+    var isEmployee: Bool { employeeOffer != nil || employeeRegularProduct != nil }
+    var regularPrice: String { employeeRegularProduct?.displayPrice ?? store.displayPrice }
+    var storeProducts: [IAPStoreProduct] { [store] + [employeeRegularProduct].compactMap { $0 } }
+    var otherGroupOccupied: Bool { unavailableReason == "apple_group_renewing" || unavailableReason == "apple_group_active" }
     var displayPrice: String { employeeOffer?.displayPrice ?? store.displayPrice }
     func matchesProduct(_ other: IAPOffer) -> Bool {
         store == other.store && planId == other.planId && employeeOffer == other.employeeOffer
+            && employeeRegularProduct == other.employeeRegularProduct
     }
 
     func matchesCheckout(_ other: IAPOffer) -> Bool {
@@ -776,7 +789,21 @@ struct IAPOffer: Identifiable {
                IAPEmployeePrice.matches(regular: regular, discounted: candidate.price, currency: currency) {
                 promotion = candidate
             }
-            let offerMissing = item.purchasable && item.employeeOfferId != nil && promotion == nil
+            var reference: IAPStoreProduct?
+            let staff = item.employeeRegularProductId != nil || item.employeeRegularGroupId != nil
+            if staff {
+                guard item.employeeOfferId == nil else { return nil }
+                if let regularID = item.employeeRegularProductId, !regularID.isEmpty, regularID != product.id,
+                   let group = item.employeeRegularGroupId, !group.isEmpty, group != product.subscriptionGroupID,
+                   let regular = products.first(where: { $0.id == regularID && $0.subscriptionGroupID == group }),
+                   let currency = product.currency, !currency.isEmpty, currency == regular.currency,
+                   let price = product.price, let regularPrice = regular.price,
+                   IAPEmployeePrice.matches(regular: regularPrice, discounted: price, currency: currency) {
+                    reference = regular
+                }
+            }
+            let offerMissing = item.purchasable && ((item.employeeOfferId != nil && promotion == nil)
+                || (staff && reference == nil))
             // Do not advertise a trial or sell it as a full month against a server without trial fulfillment.
             if product.freeWeek {
                 guard item.introTrialDays == 7, let credits = item.introTrialCredits,
@@ -790,7 +817,7 @@ struct IAPOffer: Identifiable {
                             presentation: item.presentation?.version == 1 ? item.presentation : nil,
                             subscriptionChannelConflict: item.subscriptionChannelConflict,
                             purchaseCredits: item.purchaseCredits,
-                            employeeOffer: promotion, trialEntry: item.introTrialEntry == true,
+                            employeeOffer: promotion, employeeRegularProduct: reference, trialEntry: item.introTrialEntry == true,
                             grantVersion: item.grantUpgrade))
         }.sorted {
             let left = $0.1.presentation?.sortOrder ?? 0
@@ -803,7 +830,10 @@ struct IAPOffer: Identifiable {
         guard !purchasable else { return nil }
         switch unavailableReason {
         case "subscription_overlap": return subscriptionChannelConflict?.explanation() ?? L10n.text("iap.error.overlap")
-        case "employee_offer_unavailable": return L10n.text("iap.employee.unavailable")
+        case "employee_offer_unavailable", "employee_product_unavailable": return L10n.text("iap.employee.unavailable")
+        case "apple_group_renewing": return L10n.text("iap.employee.switch_renewing")
+        case "apple_group_active": return L10n.text("iap.employee.switch_active")
+        case "apple_group_pending": return L10n.text("iap.employee.switch_pending")
         case "grant_not_higher": return L10n.text("iap.grant.higher_only")
         case "product_unavailable": return L10n.text("iap.error.product_unavailable")
         default: return L10n.text("iap.error.unavailable")
