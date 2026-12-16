@@ -72,6 +72,7 @@ import { SnapshotRateLimit, SnapshotReadRetry } from '../model/RemoteReadRetry';
 import { downloadInputFile, InputConnection } from '../model/RemoteInputFile';
 import { ToolBlock, ToolState } from '../model/ToolCalls';
 import { ConversationDrafts } from '../model/ConversationDrafts';
+import { ConversationStores } from '../model/ConversationStores';
 import { util } from '@kit.ArkTS';
 import { Desktop, deviceStatus,deviceName, openable, readable, syncOnly } from '../model/DesktopCatalog';
 import { readDesktopCatalog, requestAccess, DesktopApproval, DesktopSnapshot } from '../model/RemoteDesktopPages';
@@ -397,7 +398,9 @@ struct Index {
   @State liveControl?:StopTarget = undefined;
   @State stopRecords:Map<string,string> = new Map();
   private stopPoll:number = -1;
-  @State pageVisible:boolean = true;
+  @State pageVisible:boolean = false;
+  @State private storesReady:boolean = false;
+  private readonly stores = new ConversationStores();
   private stopIds:Map<string,string> = new Map();
   private stopKey(t:StopTarget):string { return JSON.stringify([this.historyScope,t.device,t.session,t.run]); }
   private recordStop(key:string,status:string):void {
@@ -529,8 +532,9 @@ struct Index {
     this.historyEpoch++; this.catalogEpoch++; this.agentEpoch++; this.desktopEpoch++;
     this.flushDraft();
     this.configureReadSync(undefined);
-    this.snapshotStore?.close(); this.snapshotStore = undefined;
-    this.draftStore?.close();
+    this.draftAccountRequest++;
+    this.stores.close();
+    this.snapshotStore = undefined;
     this.draftStore = undefined;
     this.timers.forEach((timer: number) => { clearInterval(timer); });
     this.timers.clear();
@@ -1872,7 +1876,6 @@ struct Index {
     this.host().getApplicationContext().eventHub.on('lobsterForeground',this.appForeground);
     this.host().getApplicationContext().eventHub.on('cloudTaskRetired',this.onCloudRetired);
     this.host().getApplicationContext().eventHub.on('lobsterBackground',this.appBackground);
-    try { this.snapshotStore = new ConversationCache(this.getUIContext().getHostContext()!); } catch (_) {}
     if (localPreview) {
       this.sessions = [{ id: 'example', updatedAt:new Date().toISOString(), title: '示例对话', messages: [
         { messageId: 'sample-user', role: 'user', text: '帮我整理今天的待办。' },
@@ -1923,7 +1926,7 @@ struct Index {
   }
 
   private draftDatabase(): ConversationDrafts {
-    if (!this.draftStore) { this.draftStore = new ConversationDrafts(this.getUIContext().getHostContext()!); }
+    if (!this.draftStore) throw new Error(this.tr('草稿读取失败，请稍后重试'));
     return this.draftStore;
   }
 
@@ -1932,14 +1935,14 @@ struct Index {
     if (cached !== undefined) { return cached; }
     if (!this.draftOwner) { return ''; }
     try { return this.draftDatabase().read(this.draftOwner,id); }
-    catch (_) { this.getUIContext().getPromptAction().showToast({message:'草稿读取失败，请稍后重试'}); return ''; }
+    catch (_) { this.getUIContext().getPromptAction().showToast({message:this.tr('草稿读取失败，请稍后重试')}); return ''; }
   }
 
   private writeDraft(id: string, value: string): void {
     this.draftMemory.set(id,value);
     if (!this.draftOwner) { return; }
     try { this.draftDatabase().write(this.draftOwner,id,value); }
-    catch (_) { this.getUIContext().getPromptAction().showToast({message:'草稿保存失败，请稍后重试'}); }
+    catch (_) { this.getUIContext().getPromptAction().showToast({message:this.tr('草稿保存失败，请稍后重试')}); }
   }
 
   private replaceDraft(value: string): void {
@@ -1960,6 +1963,7 @@ struct Index {
     this.draftTimer = setTimeout(() => this.flushDraft(),250);
   }
   onPageHide(): void {
+    this.stores.hide();
     this.host().getApplicationContext().eventHub.emit('lobsterIndexHidden');
     this.pageVisible = false; this.shellBars.hide();
     this.stopRealtime();
@@ -3219,7 +3223,7 @@ struct Index {
         Text(d.name?.trim() ? d.name : d.hostName || this.tr('未命名电脑')).fontSize(15).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
           .maxLines(this.pickerLargeText() ? 100 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
         Row({space:6}) {
-          Circle().width(6).height(6).fill(d.connectionStatus === 'online' && readable(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
+          Circle().width(6).height(6).foregroundColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
           Text(this.tr(this.pickerStatus(d))).fontSize(12.5).lineHeight('17fp')
             .fontColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
         }
@@ -3695,6 +3699,14 @@ struct Index {
     }
   }
   onPageShow(): void {
+    this.stores.show(this.host(),(cache,drafts) => {
+      this.snapshotStore = cache;
+      this.draftStore = drafts;
+      this.storesReady = true;
+      this.resumePage();
+    });
+  }
+  private resumePage():void {
     this.openingGiftLogin = false;
     analytics.page(this.devicesOpen ? 'devices' : this.searchOpen ? 'search' : this.historyOpen ? 'history' :
       this.homeCloud.length ? 'cloud_conversation' : this.currentId ? 'conversation' : 'new_task');
@@ -4051,6 +4063,7 @@ struct Index {
         }.width('100%').height('100%').hitTestBehavior(HitTestMode.None)
       }
     }.width('100%').height('100%').clip(true).backgroundColor($r('app.color.drawer_canvas'))
+    .enabled(this.storesReady)
     .expandSafeArea([SafeAreaType.SYSTEM,SafeAreaType.CUTOUT],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
     .onAreaChange((_old: Area, area: Area) => {
       this.visibleHeight = parseFloat(String(area.height));

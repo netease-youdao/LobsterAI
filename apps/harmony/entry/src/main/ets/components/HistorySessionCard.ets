@@ -41,7 +41,7 @@ export struct HistorySessionCard {
   @Builder
   deviceLabel() {
     Row({space:6}) {
-      Circle().width(6).height(6).fill(this.online ? $r('app.color.cloud_online') : $r('app.color.history_neutral'))
+      Circle().width(6).height(6).foregroundColor(this.online ? $r('app.color.cloud_online') : $r('app.color.history_neutral'))
       this.caption(this.item.deviceHostName || this.item.deviceName || this.tr('未命名电脑'))
     }.flexShrink(1)
   }
@@ -53,7 +53,7 @@ export struct HistorySessionCard {
           .fontColor($r('app.color.ink')).maxLines(this.large() ? undefined : 2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
         Row({space:12}) {
           if (this.failedUnread || this.completedUnread) {
-            Circle().width(8).height(8).fill(this.failedUnread ? $r('app.color.login_error') : $r('app.color.unread_done'))
+            Circle().width(8).height(8).foregroundColor(this.failedUnread ? $r('app.color.login_error') : $r('app.color.unread_done'))
               .accessibilityText(this.tr(this.failedUnread ? '执行失败' : '已完成，未查看'))
           }
           Image($r('app.media.next')).width(16).height(16).colorFilter(iconTint($r('app.color.history_neutral')))

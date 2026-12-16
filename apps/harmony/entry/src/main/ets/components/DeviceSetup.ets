@@ -486,7 +486,7 @@ export struct DeviceSetup {
       Row() {
         Text(this.tr('我的电脑')).fontSize(22).lineHeight('29fp').fontWeight(600).layoutWeight(1)
         Row({space:6}) {
-          Circle().width(6).height(6).fill(this.onlineCount() > 0 ? $r('app.color.cloud_online') : $r('app.color.supporting_icon'))
+          Circle().width(6).height(6).foregroundColor(this.onlineCount() > 0 ? $r('app.color.cloud_online') : $r('app.color.supporting_icon'))
           Text(this.tr('在线')+' '+this.onlineCount()+(this.maximum && this.maximum > 0 ? ' / '+this.maximum : ''))
             .fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.history_neutral'))
         }.padding({left:10,right:10,top:5,bottom:5}).backgroundColor($r('app.color.surface'))
@@ -501,7 +501,7 @@ export struct DeviceSetup {
                   $r('app.media.device_laptop') : $r('app.media.drawer_computer'),19,
                   this.connected(d) ? $r('app.color.ink') : $r('app.color.device_inactive_icon'))
               }.width(44).height(44).borderRadius(12).backgroundColor($r('app.color.device_secondary_surface'))
-              Circle().id('device-status-dot-'+d.deviceId).width(9).height(9).fill(this.statusColor(d,true))
+              Circle().id('device-status-dot-'+d.deviceId).width(9).height(9).foregroundColor(this.statusColor(d,true))
                 .border({width:2,color:$r('app.color.surface'),radius:5}).translate({x:2,y:-2})
             }
             Column({space:4}) {

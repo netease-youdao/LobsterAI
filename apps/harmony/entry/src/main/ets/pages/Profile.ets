@@ -326,7 +326,7 @@ struct Profile {
           .fontSize(14.5).lineHeight('20fp').fontColor($r('app.color.secondary'))
       }
       if (versionRow && this.availableVersion) {
-        Circle().width(7).height(7).fill($r('app.color.coral')).id('profile-update-dot').accessibilityLevel('no')
+        Circle().width(7).height(7).foregroundColor($r('app.color.coral')).id('profile-update-dot').accessibilityLevel('no')
       }
       Image(trailing).width(title === '主题' ? 11 : 12).height(title === '主题' ? 11 : 12)
         .scale({x:title === '主题' ? 1.05 : 1,y:title === '主题' ? 1.05 : 1}).colorFilter(iconTint($r('app.color.profile_menu_arrow')))

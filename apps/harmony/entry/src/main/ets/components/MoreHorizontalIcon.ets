@@ -3,8 +3,8 @@
 @Builder
 export function moreHorizontalIcon(size:number,tint:ResourceColor) {
   Row({space:size/8}) {
-    Circle().width(size/6).height(size/6).fill(tint)
-    Circle().width(size/6).height(size/6).fill(tint)
-    Circle().width(size/6).height(size/6).fill(tint)
+    Circle().width(size/6).height(size/6).foregroundColor(tint)
+    Circle().width(size/6).height(size/6).foregroundColor(tint)
+    Circle().width(size/6).height(size/6).foregroundColor(tint)
   }.width(size).height(size).justifyContent(FlexAlign.Center).accessibilityLevel('no')
 }

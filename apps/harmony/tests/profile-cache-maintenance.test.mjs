@@ -37,6 +37,7 @@ function simulate(){
     }
   };
   class ConversationCache{
+    static async open(){ return new ConversationCache(); }
     async maintain(){ return 12; }
     close(){}
   }

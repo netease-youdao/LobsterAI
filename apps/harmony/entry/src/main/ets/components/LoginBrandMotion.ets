@@ -55,9 +55,9 @@ export struct LoginBrandMotion {
     if (this.eyebrow) {
       Row({space:7}) {
         Stack() {
-          Circle().width(12).height(12).fill(this.dark ? '#47FF785A' : '#38EF5038')
+          Circle().width(12).height(12).foregroundColor(this.dark ? '#47FF785A' : '#38EF5038')
             .scale({x:this.scaleFactor(),y:this.scaleFactor()}).opacity(this.running ? .9 - .75 * this.phase : 1)
-          Circle().width(7).height(7).fill($r('app.color.coral'))
+          Circle().width(7).height(7).foregroundColor($r('app.color.coral'))
         }.width(12).height(12)
         Text(this.label).fontSize(13).lineHeight('16fp').fontWeight(FontWeight.Medium)
           .fontColor(this.dark ? '#D4D8E5' : '#4A4552')

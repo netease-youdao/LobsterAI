@@ -96,7 +96,7 @@ LobsterAI 由[网易有道](https://www.youdao.com/)出品，是国内大厂首�
 | **Windows** | Electron · React · 内置 DSH | Windows 10/11（x64） | [`src/`](src) | [Windows x64（.exe）](https://github.com/netease-youdao/LobsterAI/releases/latest/download/LobsterAI--win-x64.exe) |
 | **iOS** | Swift · SwiftUI · SQLite | iOS 15.0+（iPhone · iPad · Duo） | [`apps/ios/`](apps/ios) | [App 下载页](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [构建指南](apps/ios/README_zh.md) |
 | **Android** | Kotlin · Jetpack Compose · Material 3 | Android 7.0+（API 24） | [`apps/android/`](apps/android) | [App 下载页](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [构建指南](apps/android/README_zh.md) |
-| **HarmonyOS** | ArkTS · ArkUI · C++ | HarmonyOS 5.0+（API 12，手机和平板） | [`apps/harmony/`](apps/harmony) | [构建与测试指南](apps/harmony/README_zh.md) |
+| **HarmonyOS** | ArkTS · ArkUI · C++ | HarmonyOS 6.0+（API 20，手机和平板） | [`apps/harmony/`](apps/harmony) | [构建与测试指南](apps/harmony/README_zh.md) |
 
 ## 核心功能
 

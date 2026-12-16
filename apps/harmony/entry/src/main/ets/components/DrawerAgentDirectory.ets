@@ -172,7 +172,7 @@ export struct DrawerAgentDirectory {
                 } else if (a.badge==='attention') {
                   drawerAttentionBadge(this.tr('待确认'))
                 } else if (a.badge==='unread') {
-                  Circle().width(8).height(8).fill($r('app.color.unread_done')).accessibilityText(this.tr('已完成，未查看'))
+                  Circle().width(8).height(8).foregroundColor($r('app.color.unread_done')).accessibilityText(this.tr('已完成，未查看'))
                 }
               }.id('directory-row-'+a.id).constraintSize({minHeight:52}).padding({left:14,right:4,top:9,bottom:9}).layoutWeight(1).onClick(() => {
                 if (this.current()) { this.open = false; this.openAgent(a); }
@@ -269,7 +269,7 @@ export struct DrawerAgentDirectory {
     if (value==='failed') {
       drawerFailureBadge(this.tr('执行失败'),12)
     } else if (value==='attention' || value==='unread') {
-      Circle().width(6).height(6).fill(value==='attention' ? $r('app.color.drawer_attention') : $r('app.color.unread_done'))
+      Circle().width(6).height(6).foregroundColor(value==='attention' ? $r('app.color.drawer_attention') : $r('app.color.unread_done'))
         .accessibilityText(this.tr(value==='attention' ? '待确认' : '已完成，未查看'))
     } else if (pinned) {
       Image($r('app.media.drawer_pushpin_filled')).width(9).height(9).rotate({angle:35}).opacity(0.6)

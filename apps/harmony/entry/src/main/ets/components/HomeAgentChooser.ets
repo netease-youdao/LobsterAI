@@ -54,7 +54,7 @@ export struct HomeAgentChooser {
           }.layoutWeight(1).constraintSize({minHeight:54}).padding({top:13,bottom:13}).opacity(usableAgent(agent) ? 1 : 0.62)
             .id('chooser-select-'+agent.agentId).accessibilitySelected(agent.agentId === this.active()).enabled(usableAgent(agent)).onClick(() => { if (agent.agentId !== this.active()) playTapFeedback(); this.choose(agent); })
           Button({type:ButtonType.Circle,stateEffect:false}) {
-            Row({space:2}) { ForEach([0,1,2],(i:number) => { Circle().width(3).height(3).fill($r('app.color.supporting_icon')) },(i:number) => i.toString()) }
+            Row({space:2}) { ForEach([0,1,2],(i:number) => { Circle().width(3).height(3).foregroundColor($r('app.color.supporting_icon')) },(i:number) => i.toString()) }
           }.id('chooser-configure-'+agent.agentId).width(44).height(44).padding(0)
             .backgroundColor(Color.Transparent).accessibilityText(this.tr('配置 %@').replace('%@',catalogLabel(agent,this.tr('主 Agent')))).onClick(() => { playTapFeedback(); this.configure(agent); })
           if (agent.agentId === this.active()) { Stack() { Image($r('app.media.device_check')).width(15.75).height(15.75).colorFilter(iconTint($r('app.color.ink'))) }.width(24).height(24) }

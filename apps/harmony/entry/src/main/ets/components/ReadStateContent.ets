@@ -37,7 +37,7 @@ export struct ReadStateContent {
         .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
       if (this.deviceLabel) {
         Row({space:6}) {
-          Circle().width(6).height(6).fill($r('app.color.history_neutral'))
+          Circle().width(6).height(6).foregroundColor($r('app.color.history_neutral'))
           Text(this.deviceLabel).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.history_neutral')).flexShrink(1)
             .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
         }.margin({top:10}).backgroundColor($r('app.color.context')).borderRadius(30)

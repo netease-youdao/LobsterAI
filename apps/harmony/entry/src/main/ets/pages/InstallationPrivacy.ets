@@ -55,7 +55,7 @@ struct InstallationPrivacy {
       Column() {
         Text('LobsterAI').fontSize(34).fontWeight(700).fontColor($r('app.color.ink')).margin({top:64})
       }.width('100%').height('100%').backgroundColor($r('app.color.device_auxiliary')).accessibilityLevel('no-hide-descendants')
-      Rect().width('100%').height('100%').fill($r('app.color.modal_scrim')).accessibilityLevel('no')
+      Rect().width('100%').height('100%').foregroundColor($r('app.color.modal_scrim')).accessibilityLevel('no')
       Column({space:24}) {
         Scroll() {
           Column({space:16}) {

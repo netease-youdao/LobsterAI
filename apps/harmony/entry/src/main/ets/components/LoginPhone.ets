@@ -139,7 +139,7 @@ export struct LoginPhone {
             if (this.reserveClear()) {
               Button({ type: ButtonType.Circle, stateEffect: false }) {
                 Stack() {
-                  Circle().width(20).height(20).fill(this.darkMode ? '#52FFFFFF' : '#4D000000')
+                  Circle().width(20).height(20).foregroundColor(this.darkMode ? '#52FFFFFF' : '#4D000000')
                   Image($r('app.media.login_phone_clear')).width(20).height(20).colorFilter(iconTint($r('app.color.login_focused')))
                 }
               }.width(44).height(44).visibility(this.focused ? Visibility.Visible : Visibility.Hidden)

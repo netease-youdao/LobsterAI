@@ -284,7 +284,7 @@ export struct SessionDrawer {
       } else if (!row.cloud && this.unreadFailed.includes(row.id)) {
         drawerFailureBadge(this.tr('执行失败'))
       } else if (!row.cloud && this.unreadDone.includes(row.id)) {
-        Circle().width(8).height(8).fill($r('app.color.unread_done')).accessibilityText(this.tr('已完成，未查看'))
+        Circle().width(8).height(8).foregroundColor($r('app.color.unread_done')).accessibilityText(this.tr('已完成，未查看'))
       }
     }.width('100%').padding({left:10,right:10,top:4,bottom:4})
   }
@@ -393,8 +393,8 @@ export struct SessionDrawer {
           .colorFilter(iconTint(row.selected ? $r('app.color.ink') : $r('app.color.secondary')))
       }.width(18).height(18)
       if (row.online !== undefined) {
-        Circle().width(7).height(7).fill(row.online ? $r('app.color.cloud_online') : $r('app.color.profile_tertiary'))
-          .stroke(row.selected ? $r('app.color.drawer_selected') : $r('app.color.surface')).strokeWidth(1.5)
+        Row().width(7).height(7).backgroundColor(row.online ? $r('app.color.cloud_online') : $r('app.color.profile_tertiary'))
+          .border({width:1.5,radius:3.5,color:row.selected ? $r('app.color.drawer_selected') : $r('app.color.surface')})
       }
     }.width(18).height(18).accessibilityLevel('no')
   }
@@ -656,7 +656,7 @@ export struct SessionDrawer {
         if (deviceRow) {
           Row({space:5}) {
             if (this.devices.length) {
-              Circle().width(6).height(6).fill(this.devices.some((device:Desktop) => device.connectionStatus === 'online') ?
+              Circle().width(6).height(6).foregroundColor(this.devices.some((device:Desktop) => device.connectionStatus === 'online') ?
                 $r('app.color.cloud_online') : $r('app.color.profile_tertiary'))
             }
             Text(drawerDeviceStatus(this.devices,(label:string) => this.tr(label))).fontSize(12.5).lineHeight('17fp')
@@ -761,7 +761,7 @@ export struct SessionDrawer {
             else {
               Stack({alignContent:Alignment.Center}) {
                 Image($r('app.media.drawer_gift')).width(18).height(18).colorFilter(iconTint($r('app.color.supporting_icon')))
-                Circle().width(6).height(6).fill('#F8796E').offset({x:9,y:-9})
+                Circle().width(6).height(6).foregroundColor('#F8796E').offset({x:9,y:-9})
               }.width(24).height(24)
             }
           }.width(48).height(48).padding(0).backgroundColor(Color.Transparent).id('drawer-gift')

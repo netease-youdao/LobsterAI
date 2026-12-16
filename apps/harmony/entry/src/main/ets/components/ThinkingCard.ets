@@ -66,7 +66,7 @@ export struct ThinkingCard {
           Image($r('app.media.activity_thinking')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
           Text(this.title()).fontSize(14).fontColor($r('app.color.secondary'))
           if (this.summary) {
-            Circle().width(2.5).height(2.5).fill($r('app.color.secondary'))
+            Circle().width(2.5).height(2.5).foregroundColor($r('app.color.secondary'))
             Text(this.summary).fontSize(14).fontColor($r('app.color.secondary')).opacity(0.75)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           }

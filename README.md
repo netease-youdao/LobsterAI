@@ -96,7 +96,7 @@ What you can do from your phone:
 | **Windows** | Electron · React · Bundled DSH | Windows 10/11 (x64) | [`src/`](src) | [Windows x64 (.exe)](https://github.com/netease-youdao/LobsterAI/releases/latest/download/LobsterAI--win-x64.exe) |
 | **iOS** | Swift · SwiftUI · SQLite | iOS 15.0+ (iPhone · iPad · Duo) | [`apps/ios/`](apps/ios) | [App download](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [Build guide](apps/ios/README.md) |
 | **Android** | Kotlin · Jetpack Compose · Material 3 | Android 7.0+ (API 24) | [`apps/android/`](apps/android) | [App download](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [Build guide](apps/android/README.md) |
-| **HarmonyOS** | ArkTS · ArkUI · C++ | HarmonyOS 5.0+ (API 12, phone and tablet) | [`apps/harmony/`](apps/harmony) | [Build and test guide](apps/harmony/README.md) |
+| **HarmonyOS** | ArkTS · ArkUI · C++ | HarmonyOS 6.0+ (API 20, phone and tablet) | [`apps/harmony/`](apps/harmony) | [Build and test guide](apps/harmony/README.md) |
 
 ## Features
 

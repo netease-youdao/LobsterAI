@@ -68,7 +68,7 @@ export struct ConversationMoreButton {
     Button({type:ButtonType.Circle,stateEffect:false}) {
       Row({space:3.5}) {
         ForEach([0,1,2],(dot:number) => {
-          Circle().width(3).height(3).fill($r('app.color.ink')).opacity(this.available ? 1 : .4)
+          Circle().width(3).height(3).foregroundColor($r('app.color.ink')).opacity(this.available ? 1 : .4)
         },(dot:number) => dot.toString())
       }.width(40).height(40).justifyContent(FlexAlign.Center).borderRadius(20)
         .attributeModifier(glassControl)

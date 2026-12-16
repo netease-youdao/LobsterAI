@@ -12,8 +12,13 @@ export function cacheGeneration():number { return generation; }
 export class ConversationCache {
   private db:relationalStore.RdbStore;
   private earlyReads:Map<string,RemoteReadReceipt[]> = new Map();
-  constructor(ctx:common.Context) {
-    this.db = relationalStore.getRdbStoreSync(ctx,{name:'remote_conversations.db',securityLevel:relationalStore.SecurityLevel.S3,encrypt:true});
+  static async open(ctx:common.Context):Promise<ConversationCache> {
+    const db = await relationalStore.getRdbStore(ctx,{name:'remote_conversations.db',securityLevel:relationalStore.SecurityLevel.S3,encrypt:true});
+    try { return new ConversationCache(db); }
+    catch (error) { await db.close(); throw error as Error; }
+  }
+  private constructor(db:relationalStore.RdbStore) {
+    this.db = db;
     this.db.executeSync(createSnapshots);
     this.db.executeSync('CREATE TABLE IF NOT EXISTS catalog_pages (scope TEXT, session TEXT, body TEXT NOT NULL, PRIMARY KEY(scope,session))');
     this.db.executeSync('CREATE TABLE IF NOT EXISTS catalogs (scope TEXT PRIMARY KEY, body TEXT NOT NULL)');
@@ -265,5 +270,5 @@ export class ConversationCache {
     }
     return bytes;
   }
-  close():void { this.db.close(); }
+  close():void { this.db.close().catch(() => console.warn('[ConversationCache] Unable to close cache')); }
 }

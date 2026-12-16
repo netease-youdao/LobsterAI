@@ -10,7 +10,7 @@
 
 ## 构建与运行
 
-使用 DevEco Studio 打开 `apps/harmony`，安装 HarmonyOS SDK 和原生编译工具链，同步后构建 **entry** 模块。支持 HarmonyOS 5.0（API 12）及以上的手机和平板。真机运行时请在本机配置自己的包名与签名。
+使用 DevEco Studio 打开 `apps/harmony`，安装 HarmonyOS SDK 和原生编译工具链，同步后构建 **entry** 模块。支持 HarmonyOS 6.0（API 20）及以上的手机和平板。真机运行时请在本机配置自己的包名与签名。
 
 新检出的工程默认构建公开版。配置好 DevEco Studio 命令行工具后，也可以从仓库根目录执行以下命令，直接使用 Hvigor 构建。
 

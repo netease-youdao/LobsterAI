@@ -466,7 +466,7 @@ struct AgentSettings {
                   if (this.draftMembers.some(v => v.agentId === m.agentId)) {
                     Stack() { Image($r('app.media.device_check')).width(11).height(11).colorFilter(iconTint($r('app.color.primary_action_text'))) }
                       .width(20).height(20).borderRadius(10).backgroundColor($r('app.color.primary_action_surface'))
-                  } else { Circle().width(20).height(20).fill(Color.Transparent).stroke($r('app.color.history_neutral')).strokeWidth(1) }
+                  } else { Row().width(20).height(20).border({width:1,radius:10,color:$r('app.color.history_neutral')}) }
                 }.width(24).height(24)
               }.width('100%').constraintSize({minHeight:52}).padding({left:16,right:16,top:8,bottom:8})
                 .id('collaborator-'+m.agentId).accessibilityRole(AccessibilityRoleType.CHECKBOX).accessibilityChecked(this.draftMembers.some(v => v.agentId === m.agentId)).enabled(this.draftMembers.length < 50 || this.draftMembers.some(v => v.agentId === m.agentId))
@@ -546,7 +546,7 @@ struct AgentSettings {
       }.width('100%')
       Row({space:6}) {
         if (['online','offline'].includes(this.params.deviceStatus || '')) {
-          Circle().width(6).height(6).fill(this.params.deviceStatus === 'online' ? $r('app.color.history_success') : $r('app.color.profile_tertiary'))
+          Circle().width(6).height(6).foregroundColor(this.params.deviceStatus === 'online' ? $r('app.color.history_success') : $r('app.color.profile_tertiary'))
         } else {
           Image($r('app.media.drawer_computer')).width(12).height(12).colorFilter(iconTint($r('app.color.secondary')))
         }

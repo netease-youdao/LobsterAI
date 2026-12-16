@@ -168,7 +168,7 @@ struct PurchasePlans {
             Row() {
               if (row.tier === this.chosen()?.tier) {
                 Image($r('app.media.subscription_consent_checked')).width(18.9).height(18.9)
-              } else { Circle().width(18).height(18).fill(Color.Transparent).stroke($r('app.color.secondary')).strokeWidth(1) }
+              } else { Row().width(18).height(18).border({width:1,radius:9,color:$r('app.color.secondary')}) }
               Blank()
               if (row.id === this.currentId || row.tag) { this.badge(row.id === this.currentId ? this.t('当前套餐','Current plan') : row.tag,row.id !== this.currentId) }
             }.width('100%')

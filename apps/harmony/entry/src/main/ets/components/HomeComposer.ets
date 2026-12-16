@@ -1077,8 +1077,8 @@ export struct HomeComposer {
               .align(Alignment.Center).colorFilter(iconTint($r('app.color.supporting_icon')))
             if (!this.cloudLocation && this.targetConnectionStatus) {
               Stack() {
-                Circle().width(7.5).height(7.5).fill($r('app.color.context'))
-                Circle().width(6).height(6).fill(this.targetConnectionStatus === 'online' ? $r('app.color.cloud_online') : $r('app.color.secondary'))
+                Circle().width(7.5).height(7.5).foregroundColor($r('app.color.context'))
+                Circle().width(6).height(6).foregroundColor(this.targetConnectionStatus === 'online' ? $r('app.color.cloud_online') : $r('app.color.secondary'))
               }.translate({x:2,y:-2})
             }
           }.width(16).height(16)
@@ -1110,7 +1110,7 @@ export struct HomeComposer {
                   DraftAttachmentPreview({item:item})
                   Button({ type: ButtonType.Circle, stateEffect: false }) {
                     Stack() {
-                      Circle().width(16).height(16).fill($r('app.color.surface'))
+                      Circle().width(16).height(16).foregroundColor($r('app.color.surface'))
                       Image($r('app.media.attachment_close_circle_filled')).width(18).height(18)
                         .colorFilter(iconTint($r('app.color.supporting_icon')))
                     }

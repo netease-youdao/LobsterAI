@@ -85,7 +85,7 @@ export struct CloudRunNotice {
       Column({space:4}) {
         Row({space:8}) {
           if (this.notice.process) {
-            Circle().width(8).height(8).fill($r('app.color.running_indicator'))
+            Circle().width(8).height(8).foregroundColor($r('app.color.running_indicator'))
               .opacity(this.reduced ? 0.7 : 0.35+0.55*this.pulse())
               .scale({x:this.reduced ? 1 : 0.8+0.2*this.pulse(),y:this.reduced ? 1 : 0.8+0.2*this.pulse()})
           } else if (this.notice.active) { LoadingProgress().width(14).height(14) }

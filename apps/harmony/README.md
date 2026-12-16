@@ -10,7 +10,7 @@ The default bundle name is `com.example.lobsterai`. After accepting the privacy 
 
 ## Build and run
 
-Open `apps/harmony` in DevEco Studio, install the HarmonyOS SDK and native toolchain, sync the project and build **entry**. The app targets phones and tablets running HarmonyOS 5.0 (API 12) or later. Configure your own bundle name and signing locally to run on a device.
+Open `apps/harmony` in DevEco Studio, install the HarmonyOS SDK and native toolchain, sync the project and build **entry**. The app targets phones and tablets running HarmonyOS 6.0 (API 20) or later. Configure your own bundle name and signing locally to run on a device.
 
 A fresh checkout builds the public app by default. With the DevEco Studio command-line tools configured, you can also build from the repository root using Hvigor.
 

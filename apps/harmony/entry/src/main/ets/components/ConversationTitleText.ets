@@ -26,7 +26,7 @@ export struct ConversationTitleText {
       }
       if (this.subtitle) {
         Row({space:5}) {
-          if (this.moving) { Circle().width(6).height(6).fill(this.tint) }
+          if (this.moving) { Circle().width(6).height(6).foregroundColor(this.tint) }
           Text(this.subtitle).id('conversation-subtitle').fontSize(11.5).lineHeight(13.5)
             .fontWeight(this.emphasized ? FontWeight.Medium : FontWeight.Normal).fontColor(this.tint)
             .constraintSize({maxWidth:Math.max(0,this.textWidth() - (this.moving ? 11 : 0))})

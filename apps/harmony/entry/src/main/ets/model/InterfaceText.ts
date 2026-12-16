@@ -1276,6 +1276,8 @@ const english:Record<string,string> = {
   "未获得麦克风权限，请在系统设置中允许 LobsterAI 使用麦克风。": "Microphone access is off. Allow LobsterAI to use the microphone in Settings.",
   "未连接": "Not Connected",
   "本地任务读取失败，请重试": "Could not read local tasks. Try again.",
+  "草稿读取失败，请稍后重试": "Couldn’t read drafts. Try again later.",
+  "草稿保存失败，请稍后重试": "Couldn’t save your draft. Try again later.",
   "本地调试账号": "Local debug account",
   "本机保存的对话消息与执行记录，再次查看需重新同步": "Locally cached messages and run records; re-syncs when reopened",
   "标准": "Standard",

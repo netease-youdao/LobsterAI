@@ -306,7 +306,7 @@ struct ReplyContent {
     Column() {
       Row({space:12}) {
         Stack() {
-          Rect().width(40).height(40).radius(10).fill($r('app.color.file_table')).opacity(0.14)
+          Rect().width(40).height(40).radius(10).foregroundColor($r('app.color.file_table')).opacity(0.14)
           Image($r('app.media.attachment_table')).width(23.1).height(23.1).colorFilter(iconTint($r('app.color.file_table')))
         }.width(40).height(40)
         Column({space:2}) {

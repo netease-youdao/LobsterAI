@@ -521,7 +521,7 @@ export struct ConversationShare {
       } else if (index === this.stage) {
         LoadingProgress().width(16).height(16).color($r('app.color.process_text'))
       } else {
-        Circle().width(23).height(23).fill(Color.Transparent).stroke($r('app.color.supporting_icon')).strokeWidth(1)
+        Row().width(23).height(23).border({width:1,radius:11.5,color:$r('app.color.supporting_icon')})
       }
     }.width(24).height(24).borderRadius(12).accessibilityLevel('no-hide-descendants')
       .backgroundColor(index < this.stage ? $r('app.color.history_success_fill') : $r('app.color.share_step_fill'))

@@ -5,9 +5,15 @@ import { relationalStore } from '@kit.ArkData';
 // Drafts are pending user input and live outside the clearable conversation cache.
 export class ConversationDrafts {
   private store: relationalStore.RdbStore;
-  constructor(context: common.Context) {
-    this.store = relationalStore.getRdbStoreSync(context,{name:'conversation_drafts.db',
+  static async open(context: common.Context): Promise<ConversationDrafts> {
+    const store = await relationalStore.getRdbStore(context,{name:'conversation_drafts.db',
       securityLevel:relationalStore.SecurityLevel.S3,encrypt:true});
+    try { return new ConversationDrafts(store); }
+    catch (error) { await store.close(); throw error as Error; }
+  }
+
+  private constructor(store: relationalStore.RdbStore) {
+    this.store = store;
     this.store.executeSync('CREATE TABLE IF NOT EXISTS drafts (owner TEXT NOT NULL, session TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(owner,session))');
     this.store.executeSync('CREATE TABLE IF NOT EXISTS pending_text (scope TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(scope,session))');
   }
@@ -82,5 +88,5 @@ export class ConversationDrafts {
     this.store.executeSync('INSERT OR REPLACE INTO drafts(owner,session,body) VALUES(?,?,?)',[owner,session,body]);
   }
 
-  close(): void { this.store.close(); }
+  close(): void { this.store.close().catch(() => console.warn('[ConversationDrafts] Unable to close drafts')); }
 }

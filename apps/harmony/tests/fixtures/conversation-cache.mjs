@@ -19,7 +19,6 @@ export function openCache(sqlite){
   };
   const ets=readFileSync(new URL('../../entry/src/main/ets/model/ConversationCache.ets',import.meta.url),'utf8')
     .replace(/^import .*?;$/gm,'').replace(/^export /gm,'');
-  const Cache=runInNewContext(stripTypeScriptTypes(ets)+'\nConversationCache',{...unread,createSnapshots,writeSnapshot,readSnapshot,
-    relationalStore:{getRdbStoreSync:()=>store,SecurityLevel:{S3:3}}});
-  return {cache:new Cache({}),store};
+  const Cache=runInNewContext(stripTypeScriptTypes(ets)+'\nConversationCache',{...unread,createSnapshots,writeSnapshot,readSnapshot});
+  return {cache:new Cache(store),store};
 }

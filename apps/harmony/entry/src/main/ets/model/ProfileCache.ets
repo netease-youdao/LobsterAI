@@ -77,7 +77,7 @@ async function maintainTableExports(directory:string,remove:boolean,result:Cache
 
 async function maintainConversations(ctx:common.Context,remove:boolean,result:CacheSizes):Promise<void> {
   try {
-    const cache = new ConversationCache(ctx);
+    const cache = await ConversationCache.open(ctx);
     try { result.conversations = await cache.maintain(remove); } finally { cache.close(); }
   } catch (_) { result.conversationsFailed = true; }
 }
@@ -85,8 +85,7 @@ async function maintainConversations(ctx:common.Context,remove:boolean,result:Ca
 export async function maintainCache(ctx:common.Context, remove: boolean): Promise<CacheSizes> {
   const cacheDir = ctx.cacheDir;
   const result: CacheSizes = {conversations:0,conversationsFailed:false,files:0,temporary:0,filesFailed:false,temporaryFailed:false};
-  // Invalidate old conversation reads immediately. Do not wait for filesystem
-  // scans or DB compaction before reserving this cleanup's place in the queue.
+  // Open the conversation cache in parallel with the queued file scan.
   await Promise.all([maintainConversations(ctx,remove,result),withFileQueue(() => maintainFiles(cacheDir,remove,result))]);
   return result;
 }

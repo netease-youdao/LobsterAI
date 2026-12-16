@@ -3,7 +3,7 @@ import { iconTint } from './IconTint';
 @Builder
 export function drawerAttentionBadge(label: string) {
   Row({ space: 4 }) {
-    Circle().width(4.5).height(4.5).fill($r('app.color.drawer_attention_dot'))
+    Circle().width(4.5).height(4.5).foregroundColor($r('app.color.drawer_attention_dot'))
     Text(label).fontSize(11).lineHeight('17fp').fontWeight(FontWeight.Medium)
       .fontColor($r('app.color.drawer_attention')).maxLines(1)
   }.padding({ left: 6.5, right: 6.5, top: 3, bottom: 3 }).borderRadius(16)
@@ -13,7 +13,7 @@ export function drawerAttentionBadge(label: string) {
 @Builder
 export function drawerFailureBadge(label: string, size: number = 13) {
   Stack() {
-    Circle().width(size).height(size).fill($r('app.color.drawer_failure'))
+    Circle().width(size).height(size).foregroundColor($r('app.color.drawer_failure'))
     Image($r('app.media.drawer_failure_mark')).width(size).height(size)
   }.width(size).height(size).accessibilityText(label)
 }

@@ -151,9 +151,9 @@ function database(t){
     constructor(table){this.table=table;this.params=[];this.where=[];}
     equalTo(name,value){this.where.push(name+'=?');this.params.push(value);return this;}
   }
-  const relationalStore={getRdbStoreSync:()=>store,SecurityLevel:{S3:3},RdbPredicates};
+  const relationalStore={RdbPredicates};
   const code=source('model/ConversationDrafts').replace(/^import .*;$/gm,'').replace('export class','class');
-  const instance=runInNewContext(stripTypeScriptTypes(code+'\nnew ConversationDrafts({})'),{relationalStore});
+  const instance=runInNewContext(stripTypeScriptTypes(code+'\nnew ConversationDrafts(store)'),{relationalStore,store});
   return {instance,store};
 }
 test('SQLite reservations are scoped and durable against simultaneous reads, changed requests and restart',t=>{

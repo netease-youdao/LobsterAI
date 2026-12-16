@@ -37,7 +37,7 @@ export struct CloudReplyDetails {
   build() {
     Button({type:ButtonType.Normal,stateEffect:false}) {
       Row({space:2}) {
-        ForEach([0,1,2],(n:number) => { Circle().width(2).height(2).fill($r('app.color.secondary')) })
+        ForEach([0,1,2],(n:number) => { Circle().width(2).height(2).foregroundColor($r('app.color.secondary')) })
       }
     }.width(32).height(44).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(interfaceText('更多信息',this.language)).onClick(() => { this.open = true; })
