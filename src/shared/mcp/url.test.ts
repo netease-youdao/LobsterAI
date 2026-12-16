@@ -31,3 +31,14 @@ test('normalizeMcpServerUrlInput rejects text with multiple URLs', () => {
     error: McpUrlValidationError.Multiple,
   });
 });
+
+test('normalizeMcpServerUrlInput rejects URLs with embedded credentials', () => {
+  expect(normalizeMcpServerUrlInput('https://user:secret@mcp.example.com/mcp')).toEqual({
+    ok: false,
+    error: McpUrlValidationError.Invalid,
+  });
+  expect(normalizeMcpServerUrlInput('https://user@mcp.example.com/mcp')).toEqual({
+    ok: false,
+    error: McpUrlValidationError.Invalid,
+  });
+});

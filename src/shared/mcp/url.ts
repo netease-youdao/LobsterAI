@@ -28,6 +28,10 @@ function parseHttpUrl(value: string): string | null {
     if (url.protocol !== McpUrlProtocol.Http && url.protocol !== McpUrlProtocol.Https) {
       return null;
     }
+    // Credentials belong in headers, not in a stored/logged endpoint URL.
+    if (url.username || url.password) {
+      return null;
+    }
     return url.href;
   } catch {
     return null;
