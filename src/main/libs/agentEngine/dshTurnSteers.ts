@@ -30,8 +30,9 @@ interface SteerOptions {
 
 class SteerTurnClosed extends Error {}
 
-export function noActiveSteer(clientSteerId: string): CoworkSteerResponse {
-  return { success: false, status: CoworkSteerStatus.Rejected, clientSteerId, reason: CoworkSteerRejectReason.NoActiveTurn };
+export function noActiveSteer(clientSteerId: string, stopping = false): CoworkSteerResponse {
+  const reason = stopping ? CoworkSteerRejectReason.StopPending : CoworkSteerRejectReason.NoActiveTurn;
+  return { success: false, status: CoworkSteerStatus.Rejected, clientSteerId, reason };
 }
 
 /** One instance per turn. Admission and the user/message event can arrive in either order. */

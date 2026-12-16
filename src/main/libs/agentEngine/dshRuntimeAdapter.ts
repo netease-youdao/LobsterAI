@@ -1147,7 +1147,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         return;
       }
       const finalizedOrphans = !turn ? (this.store.finalizeStreamingMessages?.(id) ?? []) : [];
-      this.store.updateSession(id, { status: local });
+      if (turn || this.store.getSession(id, 0)?.status !== local) this.store.updateSession(id, { status: local });
       this.store.remote!.afterCommit(() => {
         if (turn && this.activeTurns.get(id) === turn) {
           this.activeTurns.delete(id);
@@ -1513,11 +1513,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       throw new Error('Steer text cannot be empty');
     }
     const requestId = clientSteerId || randomUUID();
+    const stopping = () => this.desktopStops.isPending(sessionId) || this.pendingCancels.has(sessionId);
 
     const fallbackToContinuation = async (): Promise<CoworkSteerResponse> => {
-      if (dispatch?.activeOnly || this.desktopStops.isPending(sessionId) || this.pendingCancels.has(sessionId)) {
-        return noActiveSteer(clientSteerId);
-      }
+      if (dispatch?.activeOnly || stopping()) return noActiveSteer(clientSteerId, stopping());
       if (dispatch) {
         dispatch.checkAccess();
         await dispatch.submitContinuation();
@@ -1556,10 +1555,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     dispatch?.checkAccess();
     const isCurrent = () => this.activeTurns.get(sessionId) === activeTurn && !activeTurn.turnCompleted
       && !activeTurn.turnAborted && !activeTurn.abortController.signal.aborted
-      && !this.desktopStops.isPending(sessionId) && !this.pendingCancels.has(sessionId);
+      && !stopping();
     const canSubmit = () => isCurrent() && !activeTurn.awaitingInteractionResume
       && !this.hasPendingInteractionForSession(sessionId);
-    if (!canSubmit()) return noActiveSteer(clientSteerId);
+    if (!canSubmit()) return noActiveSteer(clientSteerId, stopping());
     const dshSessionId = activeTurn.dshSessionId;
     const remote = this.store.remote;
     remote?.assertNoDeletionEffect(sessionId);

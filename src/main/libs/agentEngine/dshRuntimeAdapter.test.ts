@@ -29,7 +29,7 @@ import {
   type CoworkSelectedTextSnippet,
   CoworkSelectedTextSource,
 } from '../../../shared/cowork/selectedText';
-import { CoworkSteerStatus } from '../../../shared/cowork/steer';
+import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import {
   DSH_SESSION_ID_PREFIX,
   DshApprovalPermissionAction,
@@ -6087,6 +6087,9 @@ describe('DshRuntimeAdapter', () => {
       ));
 
       let waitDone = false;
+      expect(await adapter.submitSteer(session.id, 'change direction', 'pending-stop')).toMatchObject({
+        success: false, reason: CoworkSteerRejectReason.StopPending,
+      });
       const waitPromise = adapter.waitForPendingStops(1_500).then(() => { waitDone = true; });
       await new Promise<void>(resolve => setTimeout(resolve, 20));
       expect(waitDone).toBe(false);

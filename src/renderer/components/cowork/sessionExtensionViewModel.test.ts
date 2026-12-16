@@ -205,4 +205,25 @@ describe('sessionExtensionViewModel', () => {
     expect(resolveEffectiveSessionViewId('fleet', ['context', 'trajectory'])).toBe(BuiltinSessionViewId.Chat);
     expect(resolveEffectiveSessionViewId('context', ['context', 'trajectory'])).toBe('context');
   });
+
+  test('suppresses rendering while hydrating so unpinned built-ins do not backfill missing pinned plugin views', () => {
+    const layout = computeSessionHeaderExtensionLayout({
+      catalog: EMPTY_SESSION_EXTENSION_CATALOG,
+      settings: {
+        enabled: true,
+        builtinViews: { trajectory: true, stats: true },
+        pinnedViewIds: [BuiltinSessionViewId.Trajectory, 'context'],
+        alwaysShowWorkbench: false,
+      },
+      requestedViewId: BuiltinSessionViewId.Chat,
+      headerWidthPx: 900,
+      hasDshSession: true,
+      ready: false,
+      language: 'zh',
+      t,
+    });
+    expect(layout.shouldRender).toBe(false);
+    expect(layout.visibleViews).toEqual([]);
+    expect(layout.canOpenStatsView).toBe(false);
+  });
 });

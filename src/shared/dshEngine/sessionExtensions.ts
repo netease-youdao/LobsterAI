@@ -27,6 +27,7 @@ export type SessionExtensionIpc =
 
 export const SessionViewReadyState = {
   Loading: 'loading',
+  Slow: 'slow',
   Ready: 'ready',
   Missing: 'missing',
   Error: 'error',
@@ -118,6 +119,8 @@ export interface SessionExtensionCatalogSnapshot {
   items: SessionExtensionItem[];
   hasWorkbenchFeatures: boolean;
   runtimeCalibrated: boolean;
+  /** True when built from pre-boot fallback metadata before live DSH host plugins load. */
+  provisional?: boolean;
 }
 
 export interface DshSessionExtensionSettings {

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { TaskStatus } from '../../../scheduledTask/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction, type DshRemoteTurnUnknownReason } from '../../../shared/dshEngine/hostConstants';
+import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
@@ -120,7 +121,7 @@ export class DshRemoteTurnEvidence {
 
   constructor(
     private readonly getStore: () => { remote?: RemoteStore; runSessionTransaction: CoworkStore['runSessionTransaction'];
-      getSession(id: string, limit?: number): { claudeSessionId?: string | null; scheduledTaskId?: string | null } | null | undefined },
+      getSession(id: string, limit?: number): { claudeSessionId?: string | null; scheduledTaskId?: string | null; status?: string } | null | undefined },
     private readonly getClient: () => DshTypertClient | null,
     private readonly applyPage?: (id: string, nativeId: string, requestId: string, events: Record<string, unknown>[]) => void,
   ) {}
@@ -286,6 +287,24 @@ export class DshRemoteTurnEvidence {
         return true;
       });
       if (committed && !evidence.hasMore) break;
+    }
+    // A pre-receipt CUA cancellation could clear the program environment and
+    // leave the already delivered *next* turn unresolved without a stop intent.
+    const canRecoverReset = () => store && cowork.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed
+      && store.run(sessionId)?.status === RemoteRunStatus.Reconciling && store.isPriorDesktopDispatch(sessionId, binding.remoteRunId)
+      && store.get(`runCommand:${sessionId}`) === null && !store.get(`inputFence:${sessionId}`);
+    if (beforeApply && evidence.status === DshRemoteTurnStatus.Unknown && evidence.accepted === true
+      && evidence.hasActiveRun === false && evidence.unknownReason === DshRemoteTurnUnknownReason.ForeignInput
+      && evidence.foreignSourceKinds?.length === 1 && evidence.foreignSourceKinds[0] === DshStepContextSource.PtcMode
+      && canRecoverReset()) {
+      const proof = await client.callOps<Evidence & { recoveredCompletedCua?: boolean }>(DshOpsAction.InspectDesktopTurn, {
+        sessionId: binding.sessionKey, requestId: binding.runId, recoverCompletedCua: true,
+      }, AbortSignal.timeout(4_000));
+      beforeApply();
+      const current = this.binding(sessionId, binding.runId);
+      if (current?.sessionKey !== binding.sessionKey || current.remoteRunId !== binding.remoteRunId) return null;
+      if (proof.recoveredCompletedCua && proof.turn === evidence.turn && proof.hasActiveRun === false && canRecoverReset()
+        && proof.status === DshRemoteTurnStatus.Succeeded) evidence = proof;
     }
     const status = evidence.status === DshRemoteTurnStatus.Queued ? DshRemoteTurnStatus.Running : evidence.status;
     // An accepted turn can disappear with a damaged journal tail. Only a previous

@@ -6,10 +6,13 @@ import {
   type CoworkSteerRequest,
   type CoworkSteerResponse,
   CoworkSteerStatus,
+  CoworkStopPhase,
 } from '../../shared/cowork/steer';
 import { buildCoworkContinuationSystemPrompt } from '../components/cowork/skillSystemPrompt';
 import type { AppDispatch, RootState } from '../store';
 import {
+  beginStopRequest,
+  markStopUnconfirmed,
   removePendingSteer,
   setDraftKitIds,
   setDraftSkillIds,
@@ -62,6 +65,7 @@ export class CoworkQueuedFollowUpCoordinator {
   private readonly inFlightBySessionId = new Map<string, QueuedFollowUpOperation>();
   private readonly startingQueuedTurnSessionIds = new Set<string>();
   private readonly pausedAfterStop = new Set<string>();
+  private stopSequence = 0;
 
   constructor(private readonly dependencies: CoworkQueuedFollowUpCoordinatorDependencies) {}
 
@@ -113,11 +117,20 @@ export class CoworkQueuedFollowUpCoordinator {
     this.cancelPendingClick(sessionId);
   }
 
-  handleStopRequested(sessionId: string): void {
-    if (this.dependencies.getState().cowork.pendingSteers[sessionId]?.length) {
-      this.pausedAfterStop.add(sessionId);
-    }
+  handleStopRequested(sessionId: string): number | undefined {
+    if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) return;
+    const id = ++this.stopSequence;
+    this.dependencies.dispatch(beginStopRequest({ sessionId, id }));
+    // Also protect messages queued after the click but before the engine replies.
+    this.pausedAfterStop.add(sessionId);
     this.cancelPendingClick(sessionId);
+    return id;
+  }
+
+  handleStopUnconfirmed(sessionId: string, id: number): boolean {
+    if (this.dependencies.getState().cowork.stopRequests[sessionId]?.id !== id) return false;
+    this.dependencies.dispatch(markStopUnconfirmed({ sessionId, id }));
+    return true;
   }
 
   private cancelPendingClick(sessionId: string): void {
@@ -132,6 +145,7 @@ export class CoworkQueuedFollowUpCoordinator {
   }
 
   submitSelected(sessionId: string, steerId: string): Promise<boolean> {
+    if (this.dependencies.getState().cowork.stopRequests[sessionId]) return Promise.resolve(false);
     const rejected = this.dependencies.getState().cowork.rejectedSteers[sessionId]?.find(item => item.id === steerId);
     if (rejected) {
       if (this.inFlightBySessionId.has(sessionId) || !this.isQueuedSteerCurrent(rejected)) return Promise.resolve(false);
@@ -293,6 +307,13 @@ export class CoworkQueuedFollowUpCoordinator {
           return true;
         }
         if (operation.cancelled) return false;
+        if (result.reason === CoworkSteerRejectReason.StopPending) {
+          if (this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Running) {
+            const id = this.handleStopRequested(sessionId);
+            if (id !== undefined) this.handleStopUnconfirmed(sessionId, id);
+          }
+          return false;
+        }
         if (result.reason !== CoworkSteerRejectReason.NoActiveTurn) {
           this.dependencies.dispatch(updateSteerStatus({
             sessionId, steerId, status: CoworkSteerStatus.Rejected, error: result.error, reason: result.reason,

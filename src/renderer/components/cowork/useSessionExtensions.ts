@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   fetchSessionExtensionCatalog,
+  getCachedDshSessionExtensionSettings,
+  getCachedSessionExtensionCatalog,
   loadDshSessionExtensionSettings,
   saveDshSessionExtensionSettings,
   subscribeDshSessionExtensionSettings,
@@ -57,10 +59,13 @@ export function useSessionExtensions({
   isExportingImage,
 }: UseSessionExtensionsOptions): UseSessionExtensionsResult {
   const [settings, setSettings] = useState<DshSessionExtensionSettings>(
-    DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
+    () => getCachedDshSessionExtensionSettings() ?? DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
   );
   const [catalog, setCatalog] = useState<SessionExtensionCatalogSnapshot>(
-    EMPTY_SESSION_EXTENSION_CATALOG,
+    () => getCachedSessionExtensionCatalog() ?? EMPTY_SESSION_EXTENSION_CATALOG,
+  );
+  const [isReady, setIsReady] = useState<boolean>(
+    () => getCachedDshSessionExtensionSettings() !== null && getCachedSessionExtensionCatalog() !== null,
   );
   const [headerWidthPx, setHeaderWidthPx] = useState<number | null>(null);
   const [requestedViewId, setRequestedViewId] = useState<string>(BuiltinSessionViewId.Chat);
@@ -70,18 +75,62 @@ export function useSessionExtensions({
 
   useEffect(() => {
     let active = true;
-    void loadDshSessionExtensionSettings().then((loaded) => {
-      if (active) setSettings(loaded);
-    });
+    const initialCachedSettings = getCachedDshSessionExtensionSettings();
+    const initialCachedCatalog = getCachedSessionExtensionCatalog();
+    let settingsDone = initialCachedSettings !== null;
+    let catalogDone = initialCachedCatalog !== null;
+    let hasLiveSettings = false;
+    let hasLiveCatalog = false;
+    let pendingSettings: DshSessionExtensionSettings | null = initialCachedSettings;
+    let pendingCatalog: SessionExtensionCatalogSnapshot | null = initialCachedCatalog;
+
+    // Wait until both settings and catalog have hydrated at least once before
+    // revealing the switcher so unpinned built-ins never flash in place of pinned plugins.
+    const commitIfReady = () => {
+      if (!active || !settingsDone || !catalogDone) return;
+      if (pendingSettings) {
+        const nextSettings = pendingSettings;
+        pendingSettings = null;
+        setSettings((prev) => (prev === nextSettings ? prev : nextSettings));
+      }
+      if (pendingCatalog) {
+        const nextCatalog = pendingCatalog;
+        pendingCatalog = null;
+        setCatalog((prev) => (prev === nextCatalog ? prev : nextCatalog));
+      }
+      setIsReady(true);
+    };
+
+    commitIfReady();
+
     const offSettings = subscribeDshSessionExtensionSettings((next) => {
-      if (active) setSettings(next);
-    });
-    void fetchSessionExtensionCatalog().then((snapshot) => {
-      if (active) setCatalog(snapshot);
+      if (!active) return;
+      hasLiveSettings = true;
+      settingsDone = true;
+      pendingSettings = next;
+      commitIfReady();
     });
     const offCatalog = subscribeSessionExtensionCatalog((snapshot) => {
-      if (active) setCatalog(snapshot);
+      if (!active) return;
+      hasLiveCatalog = true;
+      catalogDone = true;
+      pendingCatalog = snapshot;
+      commitIfReady();
     });
+
+    void loadDshSessionExtensionSettings().then((loaded) => {
+      if (!active || hasLiveSettings) return;
+      settingsDone = true;
+      pendingSettings = loaded;
+      commitIfReady();
+    });
+    void fetchSessionExtensionCatalog().then((snapshot) => {
+      if (!active || hasLiveCatalog) return;
+      catalogDone = true;
+      pendingCatalog = snapshot;
+      commitIfReady();
+    });
+
     return () => {
       active = false;
       offSettings();
@@ -99,6 +148,7 @@ export function useSessionExtensions({
         : requestedViewId,
       headerWidthPx,
       hasDshSession: Boolean(dshSessionId),
+      ready: isReady,
       language,
       t: (key) => i18nService.t(key),
     }),
@@ -108,6 +158,7 @@ export function useSessionExtensions({
       headerWidthPx,
       isConversationSearchOpen,
       isExportingImage,
+      isReady,
       language,
       requestedViewId,
       settings,
@@ -124,12 +175,13 @@ export function useSessionExtensions({
   }, [effectiveViewId]);
 
   useEffect(() => {
+    if (!isReady) return;
     if (!settings.enabled || !dshSessionId) {
       setRequestedViewId(BuiltinSessionViewId.Chat);
       setHasActivatedView(false);
       setLastActiveExtensionViewId(null);
     }
-  }, [dshSessionId, settings.enabled]);
+  }, [dshSessionId, isReady, settings.enabled]);
 
   useEffect(() => {
     setRequestedViewId(BuiltinSessionViewId.Chat);
@@ -147,6 +199,11 @@ export function useSessionExtensions({
       setWorkbenchState({ open: false });
     }
   }, [canOpenWorkbench, workbenchState.open]);
+
+  const handleHeaderWidthChange = useCallback((width: number | null) => {
+    if (width !== null && (!Number.isFinite(width) || width <= 0)) return;
+    setHeaderWidthPx((prev) => (prev === width ? prev : width));
+  }, []);
 
   const selectView = useCallback((viewId: string) => {
     setRequestedViewId(viewId || BuiltinSessionViewId.Chat);
@@ -183,7 +240,7 @@ export function useSessionExtensions({
     mountedViewId,
     hasActivatedView: hasActivatedView && Boolean(dshSessionId) && settings.enabled && Boolean(mountedViewId),
     workbenchState,
-    setHeaderWidthPx,
+    setHeaderWidthPx: handleHeaderWidthChange,
     selectView,
     togglePin,
     openWorkbench,

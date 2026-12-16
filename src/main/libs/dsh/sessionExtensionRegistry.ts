@@ -53,6 +53,8 @@ export interface SyncSessionExtensionsOptions {
   runtimeVersion: string;
   plugins: readonly RegistryPluginInput[];
   safeMode: boolean;
+  /** True when `plugins` came from offline/pre-boot fallback rather than the live host. */
+  provisional?: boolean;
 }
 
 type RuntimeLocaleBucket = SessionExtensionLocale | typeof DEFAULT_LOCALE_BUCKET;
@@ -60,12 +62,42 @@ type RuntimeLocaleBucket = SessionExtensionLocale | typeof DEFAULT_LOCALE_BUCKET
 interface PersistedRuntimeCache {
   runtimeVersion: string;
   pluginsFingerprint: string;
+  installedFingerprint?: string;
   updatedAt: number;
   byLocale: Partial<Record<RuntimeLocaleBucket, RuntimeSessionCatalogPayload>>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isActivePlugin(plugin: RegistryPluginInput): boolean {
+  return !plugin.managed && plugin.enabled && plugin.health !== DshPluginHealth.Failed;
+}
+
+function hasUnsettledPluginLiveness(plugins: readonly RegistryPluginInput[]): boolean {
+  return plugins.some(
+    (plugin) => isActivePlugin(plugin) && (plugin.activeRowCount === undefined || plugin.health === DshPluginHealth.Starting),
+  );
+}
+
+function computeInstalledPluginFingerprint(
+  runtimeVersion: string,
+  plugins: readonly RegistryPluginInput[],
+  safeMode: boolean,
+): string {
+  if (safeMode) {
+    return `${runtimeVersion}:safe`;
+  }
+  const active = plugins
+    .filter(isActivePlugin)
+    .map((plugin) => `${plugin.name}@${plugin.version ?? ''}`)
+    .sort();
+  const digest = createHash('sha256')
+    .update(JSON.stringify({ runtimeVersion, active }))
+    .digest('hex')
+    .slice(0, 16);
+  return `${runtimeVersion}:${digest}`;
 }
 
 export function computeSessionExtensionFingerprint(
@@ -77,7 +109,7 @@ export function computeSessionExtensionFingerprint(
     return `${runtimeVersion}:safe`;
   }
   const active = plugins
-    .filter((plugin) => !plugin.managed && plugin.enabled && plugin.health !== DshPluginHealth.Failed)
+    .filter(isActivePlugin)
     .map((plugin) => `${plugin.name}@${plugin.version ?? ''}:${plugin.activeRowCount ?? ''}`)
     .sort();
   const digest = createHash('sha256')
@@ -135,6 +167,7 @@ function snapshotSignature(snapshot: SessionExtensionCatalogSnapshot): string {
     items: snapshot.items,
     hasWorkbenchFeatures: snapshot.hasWorkbenchFeatures,
     runtimeCalibrated: snapshot.runtimeCalibrated,
+    provisional: Boolean(snapshot.provisional),
   });
 }
 
@@ -143,7 +176,10 @@ export class SessionExtensionRegistry {
   private readonly onChanged?: (snapshot: SessionExtensionCatalogSnapshot) => void;
   private runtimeVersion = '';
   private pluginsFingerprint = '';
+  private installedFingerprint = '';
   private safeMode = false;
+  private provisional = false;
+  private hasAuthoritativeSync = false;
   private plugins: RegistryPluginInput[] = [];
   private runtimeByLocale: Partial<Record<RuntimeLocaleBucket, RuntimeSessionCatalogPayload>> = {};
   private latestBucket: RuntimeLocaleBucket = DEFAULT_LOCALE_BUCKET;
@@ -187,20 +223,34 @@ export class SessionExtensionRegistry {
   }
 
   syncPlugins(options: SyncSessionExtensionsOptions): SessionExtensionCatalogSnapshot {
+    const nextProvisional = Boolean(options.provisional) && !options.safeMode;
+    // Never downgrade an already-authoritative snapshot during a brief host restart;
+    // entering safe mode is always authoritative and clears third-party items.
+    if (nextProvisional && this.hasAuthoritativeSync) {
+      return this.snapshot;
+    }
+
     const nextVersion = options.runtimeVersion.trim();
     const nextFingerprint = computeSessionExtensionFingerprint(nextVersion, options.plugins, options.safeMode);
+    const nextInstalledFingerprint = computeInstalledPluginFingerprint(nextVersion, options.plugins, options.safeMode);
     const fingerprintChanged = nextFingerprint !== this.pluginsFingerprint;
+    const allowInstalledFallback = nextProvisional || hasUnsettledPluginLiveness(options.plugins);
 
     this.runtimeVersion = nextVersion;
     this.pluginsFingerprint = nextFingerprint;
+    this.installedFingerprint = nextInstalledFingerprint;
     this.safeMode = options.safeMode;
+    this.provisional = nextProvisional;
+    if (!nextProvisional) {
+      this.hasAuthoritativeSync = true;
+    }
     this.plugins = [...options.plugins];
 
     if (fingerprintChanged) {
       this.runtimeByLocale = {};
       this.latestBucket = DEFAULT_LOCALE_BUCKET;
       if (!this.safeMode) {
-        this.hydrateRuntimeCache();
+        this.hydrateRuntimeCache(allowInstalledFallback);
       }
     }
 
@@ -232,14 +282,21 @@ export class SessionExtensionRegistry {
     return this.snapshot;
   }
 
-  private hydrateRuntimeCache(): void {
-    if (!this.kv) return;
+  private hydrateRuntimeCache(allowInstalledFallback: boolean): void {
+    if (!this.kv || !this.runtimeVersion) return;
     try {
       const raw = this.kv.get(DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY);
       if (!raw) return;
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) return;
-      if (parsed.runtimeVersion !== this.runtimeVersion || parsed.pluginsFingerprint !== this.pluginsFingerprint) {
+      if (parsed.runtimeVersion !== this.runtimeVersion) {
+        return;
+      }
+      const matchesExact = parsed.pluginsFingerprint === this.pluginsFingerprint;
+      const matchesInstalled = allowInstalledFallback
+        && typeof parsed.installedFingerprint === 'string'
+        && parsed.installedFingerprint === this.installedFingerprint;
+      if (!matchesExact && !matchesInstalled) {
         return;
       }
       if (!isRecord(parsed.byLocale)) return;
@@ -254,17 +311,23 @@ export class SessionExtensionRegistry {
         }
       }
       this.runtimeByLocale = restored;
+      // Backfill installedFingerprint on legacy exact-match entries once live so the
+      // next cold start can hydrate immediately while plugins are still starting.
+      if (matchesExact && !parsed.installedFingerprint && !this.provisional && Object.keys(restored).length > 0) {
+        this.persistRuntimeCache();
+      }
     } catch {
       // Ignore malformed cache entries; static scan continues cleanly.
     }
   }
 
   private persistRuntimeCache(): void {
-    if (!this.kv || !this.pluginsFingerprint || this.safeMode) return;
+    if (!this.kv || !this.pluginsFingerprint || this.safeMode || this.provisional) return;
     try {
       const payload: PersistedRuntimeCache = {
         runtimeVersion: this.runtimeVersion,
         pluginsFingerprint: this.pluginsFingerprint,
+        installedFingerprint: this.installedFingerprint,
         updatedAt: Date.now(),
         byLocale: this.runtimeByLocale,
       };
@@ -490,6 +553,7 @@ export class SessionExtensionRegistry {
       items,
       hasWorkbenchFeatures,
       runtimeCalibrated,
+      ...(this.provisional ? { provisional: true } : {}),
     };
   }
 }

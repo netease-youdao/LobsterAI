@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
 
 // Session-local durable evidence. Inherited input belongs to the original request's session.
@@ -61,8 +62,13 @@ function isCompactionReplacement(event, previous) {
 // DSH journals its own step context as user/message rows alongside the real input.
 // Only skip these native projections; inbox admissions and unknown message sources
 // can carry a competing command, even when they have no RPC ID.
-function isStepContext(source) {
+function isStepContext(message, ids) {
+  const source = message?.source;
   if (!source || source.rpcId !== undefined) return false;
+  // macOS CUA adds window activity directly in agent/pre-step. Require the
+  // native producer's receipt and never extend this exception to the inbox.
+  if (source.kind === CUA_ACTIVITY) return ids.get(message.id) === source.kind && isCuaNotice(message);
+  if (source.kind === PTC_MODE) return ids.get(message.id) === source.kind && isPtcResetNotice(message);
   if (source.kind === 'agent-instructions') return source.form === 'instructions' && Array.isArray(source.changes);
   return (source.kind === 'runtime-context' || source.kind === 'time-context')
     && source.form === 'snapshot' && Array.isArray(source.sections);
@@ -119,7 +125,7 @@ export function ownsLocalChildRelay(agent, parentId, messageIds) {
     if (event.type === 'turn/end') open = false;
     if (!open || event.type !== 'user/message') continue;
     const message = event.data;
-    if (attestedContext(message, ids) || isStepContext(message.source)) continue;
+    if (attestedContext(message, ids) || isStepContext(message, ids)) continue;
     if (message.source?.kind === 'agent-message' && message.source.form === 'relay' && message.source.rpcId === undefined
       && message.source.senderSessionId === parentId && messageIds.has(message.id)) linked = true;
     else foreign = true;
@@ -457,7 +463,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
       if (data.inserted.some(owns)) { accepted = true; status = 'queued'; unknownReason = undefined; unknownForeignSources = undefined; }
     } else if (type === 'user/message') {
-      if (isStepContext(data.source) || attestedContext(data, passiveIds, originalInputs)) continue;
+      if (isStepContext(data, passiveIds) || attestedContext(data, passiveIds, originalInputs)) continue;
       if (inherited) inheritedIds.add(data.id);
       else {
         if (owns(data)) { accepted = true; consumedOwnMessage = true; }
@@ -568,7 +574,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     : undefined;
   const resolvedForeignSources = finalStatus === UNKNOWN && unknownForeignSources?.length
     ? unknownForeignSources
-    : undefined;
+    : desktopStop && finalStatus === 'running' && openTurn === ownedTurn && foreignInput && turnForeignSources.size
+      ? [...turnForeignSources] : undefined;
   return { status: finalStatus, accepted, ...(resolvedUnknownReason ? { unknownReason: resolvedUnknownReason } : {}), ...(resolvedForeignSources ? { foreignSourceKinds: resolvedForeignSources } : {}), ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
     hasActiveRun: openTurn !== null || queued.length > 0 || activeChildren.size > 0,
     canCancel: (localTurn || !policyNoticeInTurn && !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
@@ -636,7 +643,7 @@ function inspectChildJournal(events, header, parentId, { interaction, inheritedC
     const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted : event.type === 'user/message' ? [event.data] : [];
     for (const message of messages) {
       if (attestedContext(message, contextIds) || isVerifiedContinuation(message, continuationNotices)
-        || event.type === 'user/message' && isStepContext(message.source)) continue;
+        || event.type === 'user/message' && isStepContext(message, contextIds)) continue;
       if (message.source?.kind === 'subagent-settled' && children.has(message.source.senderSessionId)) {
         if (open && event.type === 'user/message') receivedSettlement = true;
         continue;
@@ -785,6 +792,19 @@ async function inspectOverflowRollback(ctx, sessionId, successorId, requestId) {
   } finally { await source.close(); }
 }
 
+function recoverCompletedStop(events, inheritedCount, payload, evidence, cancel) {
+  const source = evidence.foreignSourceKinds?.[0];
+  if (payload.recoverCompletedCua !== true || payload.interaction || payload.afterSeq !== undefined
+    || inheritedCount !== 0 || !payload.requestId.startsWith('desktop-') || evidence.status !== UNKNOWN
+    || !evidence.accepted || evidence.hasActiveRun !== false || evidence.unknownReason !== REMOTE_TURN_UNKNOWN_REASON.ForeignInput
+    || evidence.foreignSourceKinds?.length !== 1 || !(source === PTC_MODE || cancel && source === CUA_ACTIVITY)) return evidence;
+  const idle = analyzeSessionEventsIdle(events);
+  if (!idle.valid || idle.openTurn !== null || idle.hasQueued || idle.hasUnsettledJobs || idle.ambiguousChildren
+    || idle.hasActiveExternalChildren || idle.activeInternalChildren.length
+    || !completedLegacyCuaTurn(events, payload.requestId, evidence.turn)) return evidence;
+  return { status: 'succeeded', turn: evidence.turn, accepted: true, hasActiveRun: false, canCancel: false, recoveredCompletedCua: true };
+}
+
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.InvalidPayload };
@@ -830,6 +850,7 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     return inspectOverflowRollback(ctx, sessionId, payload.overflowRollbackSession, requestId);
   }
   const replay = !cancel && !desktopStop && !payload.interaction && Number.isSafeInteger(payload.afterSeq) && payload.afterSeq >= -1;
+  const recoverCua = desktopStop && payload.recoverCompletedCua === true;
   const key = replay ? JSON.stringify([sessionId, requestId, payload.localSteerIds ?? null]) : undefined;
   const agent = ctx.get('agents')?.get(sessionId);
   if (agent) {
@@ -841,6 +862,9 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
         evidence = inspectRemoteTurn(events, agent.session.inheritedEventCount,
           requestId, cancel ? undefined : payload.afterSeq, payload.interaction, (!cancel || desktopStop) && !payload.interaction ? payload.localSteerIds : undefined,
           desktopStop, revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
+        if (recoverCua && agent.status === 'idle' && agent.inbox?.hasPending === false) {
+          evidence = recoverCompletedStop(events, agent.session.inheritedEventCount, payload, evidence, cancel);
+        }
         if (revision !== undefined) evidence = replayPage(agent.session, key, revision, payload.afterSeq, evidence);
       }
       if (evidence.interactionOwned && payload.interaction?.childId) {
@@ -912,13 +936,16 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     const cached = replayPage(persistence, key, revision, payload.afterSeq);
     if (cached) return stripInternal(cached);
   }
-  const handle = await openForInspection(persistence, sessionId, desktopStop && cancel ? 'write' : 'read');
+  const handle = await openForInspection(persistence, sessionId, desktopStop && (cancel || recoverCua) ? 'write' : 'read');
   if (!handle) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.SessionMissing };
   try {
     const { events } = await handle.read(0);
     let evidence = inspectRemoteTurn(events, handle.inheritedEventCount, requestId, cancel ? undefined : payload.afterSeq,
       payload.interaction, (!cancel || desktopStop) && !payload.interaction ? payload.localSteerIds : undefined, desktopStop,
       revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
+    if (recoverCua && handle.access === 'write' && handle.id === sessionId && !ctx.get('agents')?.get(sessionId)) {
+      evidence = recoverCompletedStop(events, handle.inheritedEventCount, payload, evidence, cancel);
+    }
     if (evidence._stoppedNotices && cancel && handle.access === 'write' && handle.id === sessionId
       && events.every((event, index) => event.seq === index) && Number.isFinite(events.at(-1)?.time)
       && await allChildrenEnded(ctx, sessionId, evidence._stoppedNotices.map(item => item.source.senderSessionId), desktopStop)

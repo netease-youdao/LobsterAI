@@ -13,6 +13,9 @@ const producers = [
     'agent.session', 'notice'],
   ['dsh-working-directory', 'try {\n\t\t\tagent.inject(notice);', 'agent.session', 'notice'],
   ['dsh-repeat-tool-reminder', 'if (!reminder) return downstream;', 'exec.agent.session', 'reminder'],
+  ['dsh-cua-macos', 'text: activityText(rows)\n\t\t\t}]\n\t\t});', 'agent.session', 'notice'],
+  // Only the pre-step reset notice. Deferred tool output shares its ptc-mode source kind.
+  ['dsh-tool-registry-ptc', 'const message = stateResetMessage(agent, toolName);', 'agent.session', 'message'],
 ];
 
 module.exports = {
@@ -20,6 +23,8 @@ module.exports = {
   apply(runtimeRoot) {
     for (const [pkg, anchor, session, message] of producers) {
       const file = path.join(runtimeRoot, 'node_modules/@deepseek-ai', pkg, 'lib/index.js');
+      // Optional on non-Mac targets. The builder requires this producer for both Mac targets.
+      if (pkg === 'dsh-cua-macos' && !fs.existsSync(file)) continue;
       const source = fs.readFileSync(file, 'utf8');
       if (source.includes(record)) continue;
       if (source.split(anchor).length !== 2) throw new Error('Pinned passive context producer changed in ' + pkg);

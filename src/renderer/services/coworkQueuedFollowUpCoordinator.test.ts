@@ -7,6 +7,7 @@ import {
   type CoworkSteerRequest,
   type CoworkSteerResponse,
   CoworkSteerStatus,
+  CoworkStopPhase,
 } from '../../shared/cowork/steer';
 import type { AppDispatch, RootState } from '../store';
 import coworkReducer, { addMessage, addPendingSteer, setCurrentSession } from '../store/slices/coworkSlice';
@@ -219,6 +220,45 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
     expect(h.submitSteer).not.toHaveBeenCalled();
     expect(h.continueSession).not.toHaveBeenCalled();
     expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.delivery)).toEqual([undefined, undefined]);
+  });
+
+  test('stop coalesces clicks, keeps later input and rejects stale confirmations after a retry or completion', async () => {
+    const h = createHarness();
+    const session = 'session-a';
+    h.openSession(session, CoworkSessionStatusValue.Running);
+    const first = h.coordinator.handleStopRequested(session)!;
+    expect(h.coordinator.handleStopRequested(session)).toBeUndefined();
+    h.enqueue(makeSteer('later'));
+    expect(h.coordinator.handleStopUnconfirmed(session, first)).toBe(true);
+    expect(h.getCoworkState().stopRequests[session].phase).toBe(CoworkStopPhase.Unconfirmed);
+    const second = h.coordinator.handleStopRequested(session)!;
+    expect(h.coordinator.handleStopUnconfirmed(session, first)).toBe(false);
+    expect(h.getCoworkState().stopRequests[session].phase).toBe(CoworkStopPhase.Requesting);
+    expect(await h.coordinator.submitSelected(session, 'later')).toBe(false);
+    h.openSession(session, CoworkSessionStatusValue.Completed);
+    h.coordinator.handleSessionCompleted(session);
+    expect(h.coordinator.handleStopUnconfirmed(session, second)).toBe(false);
+    expect(h.getCoworkState().stopRequests[session]).toBeUndefined();
+    expect(h.submitSteer).not.toHaveBeenCalled();
+    expect(h.continueSession).not.toHaveBeenCalled();
+    expect(await h.coordinator.submitSelected(session, 'later')).toBe(true);
+    expect(h.continueSession).toHaveBeenCalledOnce();
+  });
+
+  test('a stop learned through steering keeps the message for manual sending', async () => {
+    const h = createHarness();
+    const session = 'session-a';
+    h.openSession(session, CoworkSessionStatusValue.Running);
+    h.enqueue(makeSteer('a'));
+    h.submitSteer.mockResolvedValueOnce({ success: false, clientSteerId: 'a',
+      status: CoworkSteerStatus.Rejected, reason: CoworkSteerRejectReason.StopPending });
+    expect(await h.coordinator.submitSelected(session, 'a')).toBe(false);
+    expect(h.getCoworkState().stopRequests[session].phase).toBe(CoworkStopPhase.Unconfirmed);
+    h.openSession(session, CoworkSessionStatusValue.Completed);
+    h.coordinator.handleSessionCompleted(session);
+    expect(h.continueSession).not.toHaveBeenCalled();
+    expect(h.getCoworkState().pendingSteers[session][0].delivery).toBeUndefined();
+    expect(h.getCoworkState().rejectedSteers[session]).toBeUndefined();
   });
 
   test('late completion after a stop cannot send a cancelled click until a fresh turn runs', async () => {

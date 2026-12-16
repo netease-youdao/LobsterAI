@@ -106,6 +106,7 @@ import {
   type DshPluginsChangedDetail,
   mapDshPluginModelsToStoreModels,
 } from './services/dshHost';
+import { warmupSessionExtensions } from './services/dshSessionExtensions';
 import { openExpertDraft } from './services/expertOnboarding';
 import { i18nService } from './services/i18n';
 import type { PreparedImageExampleReference } from './services/imageCreationDraft';
@@ -884,6 +885,10 @@ const App: React.FC = () => {
       window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, scheduleRefresh);
     };
   }, [dispatch]);
+
+  // Preload session header extension settings and catalog on app startup so
+  // opening a conversation renders the final view switcher on the first frame.
+  useEffect(() => warmupSessionExtensions(), []);
 
   useEffect(() => {
     const handleOpenCloudLibrary = (): void => {

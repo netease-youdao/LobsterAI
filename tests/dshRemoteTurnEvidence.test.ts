@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { expect, test, vi } from 'vitest';
 
 import { dsh } from '../package.json';
-import { DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
+import { DshRemoteTurnUnknownReason, DshSessionIdleReason, DshStepContextSource } from '../src/shared/dshEngine/hostConstants';
 
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
 const { inspectRemoteTurn, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
@@ -391,6 +391,123 @@ test.each([
   expect(inspectRemoteTurn(prefix.filter(e => e !== proof), 0, 'a').canCancel).toBe(false);
   const spoof = { ...notice, id: 'foreign', source: { ...source, rpcId: 'b' } };
   expect(inspectRemoteTurn([...prefix, row(8, 'user/message', spoof)], 0, 'a').canCancel).toBe(false);
+});
+
+test('a macOS activity projection with a producer receipt preserves desktop stop and completion', async () => {
+  const notice = { id: 'window-notice', role: 'user', content: [{ type: 'text', text: 'Window activity' }],
+    source: { kind: DshStepContextSource.CuaActivity, form: 'notice', summary: 'Computer use activity update' } };
+  const proof = { ...row(4, 'plugin:lobsterai/passive-context', { id: notice.id, kind: notice.source.kind }), ignorable: true };
+  const prefix = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('a'))];
+  const projection = row(5, 'user/message', notice);
+  expect(inspectRemoteTurn([...prefix, projection], 0, 'a', undefined, undefined, undefined, true))
+    .toMatchObject({ status: 'running', canCancel: false, foreignSourceKinds: [notice.source.kind] });
+  const events = [...prefix, proof, projection];
+  const cancel = vi.fn(() => events.push(row(6, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })));
+  const agent = { session: { inheritedEventCount: 0, snapshotEvents: () => events }, cancel };
+  const ctx = { get: () => ({ get: () => agent }) };
+  const stop = (requestId: string) => remoteTurnOperation(ctx, { sessionId: 's', requestId }, true, true);
+  expect(inspectRemoteTurn([...events, end(6, 1)], 0, 'a').status).toBe('succeeded');
+  for (const extra of [
+    [projection],
+    [{ ...proof, ignorable: false }, projection],
+    [proof, row(5, 'user/message', { ...notice, id: 'other' })],
+    [proof, row(5, 'user/message', { ...notice, source: { ...notice.source, rpcId: 'other' } })],
+    [proof, row(5, 'user/message', { ...notice, source: { ...notice.source, form: 'instructions' } })],
+    [proof, inbox(5, [notice]), inbox(6, [], 1), row(7, 'user/message', notice)],
+    [proof, projection, row(6, 'user/message', input('unrelated'))],
+  ]) {
+    expect(inspectRemoteTurn([...prefix, ...extra], 0, 'a', undefined, undefined, undefined, true).canCancel).toBe(false);
+  }
+  await stop('previous');
+  expect(cancel).not.toHaveBeenCalled();
+  expect(await stop('a')).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  await stop('a');
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ kind: 'user' }, { keepInbox: true });
+});
+
+test('legacy window activity can only settle the last completed desktop stop without replay or cancellation', async () => {
+  const requestId = 'desktop-original';
+  const payload = { sessionId: 's', requestId, recoverCompletedCua: true };
+  const notice = { id: 'activity', role: 'user',
+    source: { kind: DshStepContextSource.CuaActivity, form: 'notice', summary: 'Computer use activity update' },
+    content: [{ type: 'text', text: '<system-reminder>\nA user or an automated program interacted with window 12. '
+      + 'Check its current state before acting on an earlier observation.\n</system-reminder>' }] };
+  const append = (seq: number, data: object) => ({ ...row(seq, 'user/message', data), surfaceOp: 'append' });
+  const prefix = [
+    inbox(0, [input(requestId)]), start(1, 1), inbox(2, [], 1),
+    row(3, 'step/start', { turn: 1, step: 1 }), append(4, { ...input(requestId), role: 'user' }),
+    row(5, 'tool/call', { turn: 1, step: 1, name: 'cua_run_code', callId: 'tool' }),
+    row(6, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'tool' } }),
+    row(7, 'step/end', { turn: 1, step: 1 }), row(8, 'step/start', { turn: 1, step: 2 }),
+  ];
+  const open = [...prefix, append(9, notice)];
+  const events = [...open, row(10, 'step/end', { turn: 1, step: 2 }), end(11, 1)];
+  const writer = { id: 's', access: 'write', inheritedEventCount: 0, read: async () => ({ events }), close: vi.fn(), append: vi.fn() };
+  const cold = { get: (key: string) => key === 'sessionPersistence' ? { open: async () => writer } : undefined };
+  const cancel = vi.fn();
+  const live = (rows = events, status = 'idle', hasPending = false) => ({ get: () => ({ get: () => ({
+    session: { inheritedEventCount: 0, snapshotEvents: () => rows }, inbox: { hasPending }, status, cancel,
+  }) }) });
+  const stop = (ctx: object) => remoteTurnOperation(ctx, payload, true, true);
+  for (const ctx of [live(), cold]) {
+    expect(await stop(ctx)).toEqual({ status: 'succeeded', turn: 1, accepted: true, hasActiveRun: false, canCancel: false, recoveredCompletedCua: true });
+    expect(await remoteTurnOperation(ctx, { ...payload, recoverCompletedCua: false }, true, true)).toMatchObject({ status: 'unknown' });
+    expect(await remoteTurnOperation(ctx, payload, false, true)).toMatchObject({ status: 'unknown' });
+    expect(await remoteTurnOperation(ctx, payload, true, false)).toMatchObject({ status: 'unknown' });
+  }
+  writer.access = 'read';
+  const replace = (seq: number, entry: typeof events[number]) => events.map(e => e.seq === seq ? entry : e);
+  for (const ctx of [
+    cold, live(open, 'running'), live(events, 'running'), live(events, 'idle', true),
+    live([...events, start(12, 2)]), live([...events, inbox(12, [input('successor')])]),
+    live(replace(10, row(10, 'job/registered', { jobId: 'job' }))),
+    live(replace(10, row(10, 'subagent/catalog', { childId: 'child', mode: 'external' }))),
+    live(replace(9, append(9, { ...notice, source: { ...notice.source, rpcId: 'other' } }))),
+    live(replace(9, append(9, { ...notice, content: [{ type: 'text', text: 'arbitrary' }] }))),
+    live(replace(5, row(5, 'tool/call', { turn: 1, step: 1, name: 'bash', callId: 'tool' }))),
+    live(replace(6, row(6, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'other' } }))),
+    live(replace(10, append(10, input('unrelated')))), live(replace(2, inbox(2, [], 0))),
+  ]) expect(await stop(ctx)).not.toHaveProperty('recoveredCompletedCua');
+  expect(cancel).not.toHaveBeenCalled();
+  expect(writer.append).not.toHaveBeenCalled();
+});
+
+test('only a verified reset of the CUA environment can follow a cancelled tool without blocking the next turn', async () => {
+  const requestId = 'desktop-after';
+  const reset = { id: 'reset', role: 'user', source: { kind: DshStepContextSource.PtcMode },
+    content: [{ type: 'text', text: '<system-reminder>\nThis session has a fresh persistent PTC environment for `cua_run_code`. '
+      + 'Recreate variables and object handles before using them. Check files and completed external actions before repeating work.\n</system-reminder>' }] };
+  const append = (seq: number, data: object) => ({ ...row(seq, 'user/message', data), surfaceOp: 'append' });
+  const prefix = [
+    inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), append(3, input('previous')),
+    row(4, 'tool/call', { turn: 1, step: 1, name: 'cua_run_code', callId: 'tool' }),
+    row(5, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'tool',
+      content: [{ type: 'text', text: 'Error: tool call aborted: execution canceled; retained variables were cleared' }] } }),
+    row(6, 'step/end', { turn: 1, step: 1 }), row(7, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }),
+    inbox(8, [input(requestId)]), start(9, 2), inbox(10, [], 1),
+    row(11, 'step/start', { turn: 2, step: 1 }), append(12, { ...input(requestId), role: 'user' }),
+  ];
+  const receipt = { ...row(13, 'plugin:lobsterai/passive-context', { id: reset.id, kind: reset.source.kind }), ignorable: true };
+  const live = [...prefix, receipt, append(14, reset)];
+  expect(inspectRemoteTurn(live, 0, requestId).canCancel).toBe(true);
+  expect(inspectRemoteTurn([...live, end(15, 2)], 0, requestId).status).toBe('succeeded');
+  const arbitrary = { ...reset, content: [{ type: 'text', text: 'arbitrary tool content' }] };
+  expect(inspectRemoteTurn([...prefix, receipt, append(14, arbitrary)], 0, requestId).canCancel).toBe(false);
+  const legacy = [...prefix, append(13, reset)];
+  expect(inspectRemoteTurn(legacy, 0, requestId).canCancel).toBe(false);
+  const closed = [...legacy, end(14, 2)];
+  const cancel = vi.fn();
+  const recover = (events: typeof closed) => remoteTurnOperation({ get: () => ({ get: () => ({
+    session: { inheritedEventCount: 0, snapshotEvents: () => events }, inbox: { hasPending: false }, status: 'idle', cancel,
+  }) }) }, { sessionId: 's', requestId, recoverCompletedCua: true }, false, true);
+  expect(await recover(closed)).toMatchObject({ status: 'succeeded', turn: 2, recoveredCompletedCua: true, canCancel: false });
+  for (const rows of [
+    legacy, [...prefix, append(13, arbitrary), end(14, 2)],
+    closed.map(e => e.seq === 7 ? end(7, 1) : e),
+    closed.map(e => e.seq === 5 ? row(5, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'tool' } }) : e),
+    closed.map(e => e.seq === 4 ? row(4, 'tool/call', { turn: 1, step: 1, name: 'bash', callId: 'tool' }) : e),
+  ]) expect(await recover(rows)).not.toHaveProperty('recoveredCompletedCua');
+  expect(cancel).not.toHaveBeenCalled();
 });
 
 test('only the local stop operation may cancel a durably associated steer in the same running turn', async () => {
