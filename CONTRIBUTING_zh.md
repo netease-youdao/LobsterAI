@@ -8,7 +8,7 @@
 - [测试与 Lint](#测试与-lint)
 - [DeepSeek Harness Runtime](#deepseek-harness-runtime)
 - [打包](#打包)
-- [移动端客户端（iOS & Android）](#移动端客户端ios--android)
+- [移动端客户端（iOS, Android, HarmonyOS）](#移动端客户端ios-android-harmonyos)
 - [项目地图](#项目地图)
 - [提交改动](#提交改动)
 
@@ -196,9 +196,9 @@ npm run dist:win:web -- --keyfrom <渠道> [--silent] [--pkg-base-url <CDN 目�
 - `LOBSTERAI_PORTABLE_GIT_ARCHIVE`
 - `LOBSTERAI_PORTABLE_GIT_URL`
 
-## 移动端客户端（iOS & Android）
+## 移动端客户端（iOS, Android, HarmonyOS）
 
-LobsterAI 的原生移动端客户端位于 `apps/ios/`（Swift / SwiftUI）和 `apps/android/`（Kotlin / Jetpack Compose）。两端均默认采用公开开源构建模式，默认关闭客户端统计并将私有账号登录解耦隔离。
+LobsterAI 的原生移动端客户端位于 `apps/ios/`（Swift / SwiftUI）、`apps/android/`（Kotlin / Jetpack Compose）和 `apps/harmony/`（ArkTS / ArkUI）。三个客户端默认构建公开版，关闭客户端统计，账号登录由可选扩展提供。
 
 ### iOS（`apps/ios`）
 
@@ -223,6 +223,10 @@ LobsterAI 的原生移动端客户端位于 `apps/ios/`（Swift / SwiftUI）和 
   ```
 - 提交改动前，请运行相关测试及 `./scripts/audit_open_source.sh`（仓库的 Husky 提交钩子也会对已暂存的 Android 文件运行 `./scripts/audit_staged_open_source.sh`）。
 - 完整说明见 [`apps/android/README_zh.md`](apps/android/README_zh.md)。
+
+### HarmonyOS（`apps/harmony`）
+
+使用 DevEco Studio 构建 `entry`。在 `apps/harmony` 下运行 `node --test tests/*.test.mjs` 和 `node scripts/audit-open-source.mjs`。详见[鸿蒙构建指南](apps/harmony/README_zh.md)。
 
 ## 项目地图
 
@@ -254,6 +258,7 @@ LobsterAI 的原生移动端客户端位于 `apps/ios/`（Swift / SwiftUI）和 
 | `src/main/scheduledTask/` | 基于 SQLite 的调度、DSH 会话执行及结果投递 |
 | `apps/ios/` | 原生 iOS 客户端（Swift / SwiftUI / SQLite `RemoteStore` / `LoginProviding` 抽象边界） |
 | `apps/android/` | 原生 Android 客户端（Kotlin / Jetpack Compose / Material 3 / `auth-api` 与 `auth-public`） |
+| `apps/harmony/` | 原生鸿蒙客户端（ArkTS / ArkUI / C++ / `AccountService`） |
 | `SKILLs/` | LobsterAI 内置技能 |
 | `dsh-bundles/` | 面向 DSH 的 LobsterAI 内置宿主工具和 IM 渠道驱动 |
 | `scripts/` | runtime 构建、补丁和打包脚本 |

@@ -1,0 +1,319 @@
+:root {
+  color-scheme: light dark;
+  -webkit-tap-highlight-color: transparent;
+  --ink: #151821;
+  --muted: #5e6475;
+  --line: #dcdde2;
+  --panel: #f4f5f8;
+  --link: #4f46e5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #eef0f6;
+    --muted: #b1b6c6;
+    --line: #424656;
+    --panel: #222635;
+    --link: #818cf8;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  color: var(--ink);
+  font: 16px/1.62 sans-serif;
+  overflow-wrap: anywhere;
+}
+strong, b {
+  font-weight: 600;
+}
+/* Markdown can emphasize text inside an already weighted heading or label. */
+:is(h1, h2, h3, h4, h5, h6, th, summary) :is(strong, b) {
+  font-weight: inherit;
+}
+hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+main > :first-child {
+  margin-top: 0;
+}
+main > :last-child {
+  margin-bottom: 0;
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-size: 1em;
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 16px 0 8px;
+}
+h1 {
+  font-size: 1.25em;
+}
+h2 {
+  font-size: 1.15em;
+}
+h3 {
+  font-size: 1.06em;
+}
+p,
+ul,
+ol,
+blockquote,
+pre,
+.code,
+.table,
+details {
+  margin: 8px 0;
+}
+ul,
+ol {
+  padding-inline-start: 26px;
+}
+blockquote {
+  border-inline-start: 3px solid var(--line);
+  padding-inline-start: 12px;
+  color: var(--muted);
+}
+a {
+  color: var(--link);
+  text-decoration: none;
+}
+a.attachment {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  padding: 0 .55em;
+  font-size: .88em;
+  line-height: 1.45;
+  font-weight: 500;
+  color: #4b5060;
+  background: #f3f4f8;
+  border: 1px solid #0f172a24;
+  border-radius: .4em;
+}
+a.attachment svg {
+  width: .91em;
+  height: .91em;
+  margin-inline-end: .35em;
+  vertical-align: -.1em;
+  color: #646a7a;
+}
+a.attachment.ready {
+  color: #1e2235;
+  background: #f2f4fb;
+  border-color: #4a4dee40;
+}
+a.attachment.ready svg { color: #4a4dee; }
+@media (prefers-color-scheme: dark) {
+  a.attachment, a.attachment.ready { color: #e1e5ee; background: #1e2236; }
+  a.attachment svg, a.attachment.ready svg { color: #818cf8; }
+}
+code {
+  background: var(--panel);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.code,
+details,
+.table {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.code header,
+.table header {
+  display: flex;
+  align-items: center;
+  background: var(--panel);
+  padding: 2px 8px;
+  font-size: 13px;
+}
+header span {
+  flex: 1;
+}
+button {
+  width: 44px;
+  height: 44px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font-size: 19px;
+}
+button[aria-pressed="true"] {
+  background: var(--line);
+  border-radius: 8px;
+}
+pre {
+  overflow-x: auto;
+  font: 15px/1.5 monospace;
+  margin: 0;
+  padding: 14px;
+}
+pre code {
+  padding: 0;
+  background: none;
+}
+.wrap {
+  white-space: pre-wrap;
+}
+.table > div,
+.katex-display {
+  overflow-x: auto;
+}
+.table > div.more-left { --left: transparent; }
+.table > div.more-right { --right: transparent; }
+.table > div.more-left,
+.table > div.more-right {
+  -webkit-mask-image: linear-gradient(to right, var(--left, black), black 22px, black calc(100% - 22px), var(--right, black));
+  mask-image: linear-gradient(to right, var(--left, black), black 22px, black calc(100% - 22px), var(--right, black));
+}
+table {
+  width: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 14px;
+  line-height: 1.48;
+}
+th,
+td {
+  padding: .68em .88em;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  border-bottom: 1px solid var(--grid);
+}
+/* Contain unbreakable formulas inside their cell, including at maximum scroll. */
+:is(th, td) .katex {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+}
+th { font-weight: 600; border-color: var(--table-line); }
+th:not(:last-child), td:not(:last-child) { border-inline-end: 1px solid var(--grid); }
+body:not(.expanded-table) tbody tr:last-child td { border-bottom: 0; }
+.expanded-table th, .expanded-table td { padding: .85em 1.15em; }
+.table {
+  --table-line: #e6e8ee;
+  --grid: #eceef3;
+  --toolbar: #626570;
+  --toolbar-bg: #f5f6f9;
+  background: #fff;
+  border-color: var(--table-line);
+}
+.table header {
+  gap: 2px;
+  padding: 2px 5px 2px 14px;
+  font-weight: 600;
+  color: var(--toolbar);
+  background: var(--toolbar-bg);
+  border-bottom: 1px solid var(--table-line);
+}
+details {
+  border-color: #dfe1e8;
+  border-radius: 10px;
+  padding: 0 12px;
+}
+details[open] { padding-bottom: 12px; }
+details > :last-child { margin-bottom: 0; }
+summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-height: 44px;
+  margin: 0 -12px;
+  padding: 9px 12px;
+  font-weight: 500;
+  list-style: none;
+}
+summary::-webkit-details-marker { display:none; }
+summary::before {
+  content: "";
+  flex: 0 0 7px;
+  height: 7px;
+  margin: 0 4px 0 3px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+details[open] > summary::before { transform: rotate(45deg); }
+@media (prefers-color-scheme: dark) {
+  details { border-color: #444750; }
+  .table {
+    --table-line: #ffffff17;
+    --grid: #ffffff0f;
+    --toolbar: #9ea4b8;
+    --toolbar-bg: #1a1e29;
+    background: #13161e;
+  }
+}
+
+button svg {
+  width: 20px;
+  height: 20px;
+  vertical-align: middle;
+  pointer-events: none;
+}
+.code button {
+  width: 48px;
+  height: 48px;
+}
+.table button {
+  width: 34px;
+  height: 34px;
+  color: var(--toolbar);
+}
+.table button svg {
+  width: 16px;
+  height: 16px;
+}
+button[data-action="collapse"]:not([aria-expanded="false"]) svg {
+  transform: rotate(180deg);
+}
+.expanded-table .table { border: 0; border-radius: 0; margin: 0; }
+.expanded-table .table header { display: none; }
+.expanded-table table { font-size: 15.04px; }
+
+.expanded-table [data-action="expandCode"],
+.expanded-table [data-action="collapse"] {
+  display: none;
+}
+.code {
+  background: #eceef3;
+  color: #383a42;
+  border-color: #dfe1e8;
+}
+.code header {
+  background: inherit;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 4px 8px;
+}
+.code header span {
+  padding: 4px 8px;
+  flex: 0 1 auto;
+}
+.code-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.code pre {
+  border-top: 1px solid #dfe1e8;
+}
+@media (prefers-color-scheme: dark) {
+  .code { background: #2c2e34; color: #d6dae3; }
+  .code, .code pre { border-color: #444750; }
+}

@@ -1,0 +1,79 @@
+import { protectCacheFile } from './ProfileCache';
+import { util } from '@kit.ArkTS';
+import { common, wantConstant } from '@kit.AbilityKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { uniformTypeDescriptor } from '@kit.ArkData';
+import { systemShare } from '@kit.ShareKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { Artifact, ext, safeName } from './Artifacts';
+
+export async function exportArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext): Promise<boolean> {
+  const uris = await new picker.DocumentViewPicker(ctx).save({ newFileNames: [safeName(file.name)] });
+  if (!uris.length) { return false; }
+  await copyArtifact(path, uris[0]);
+  return true;
+}
+export async function copyArtifact(path: string, uri: string): Promise<void> {
+  const dest = await fileIo.open(uri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+  try { await fileIo.copyFile(path, dest.fd); } finally { await fileIo.close(dest); }
+}
+
+export async function saveArtifactPhoto(file: Artifact, path: string, ctx: common.UIAbilityContext, current: () => boolean): Promise<void> {
+  const suffix = ext(file);
+  const name = safeName(file.name);
+  const title = (suffix ? name.slice(0, -suffix.length - 1) : name)
+    .replace(/[\\/:*?"'`<>|{}\[\]]|\.{2,}/g,'_') || 'Image';
+  let extension = suffix;
+  if (!extension) {
+    const mime = (file.mimeType ?? '').split(';')[0].trim().toLowerCase();
+    const type = uniformTypeDescriptor.getUniformDataTypeByMIMEType(mime);
+    extension = uniformTypeDescriptor.getTypeDescriptor(type)?.filenameExtensions[0]?.replace(/^\./,'') ?? '';
+    if (!extension) { throw new Error('Unknown image format'); }
+  }
+  // addResource checks the sandbox URI's extension, including for extensionless downloads.
+  const uri = path.toLowerCase().endsWith('.' + extension) ? fileUri.getUriFromPath(path) :
+    await namedUri({name:safeName(path) + '.' + extension},path);
+  if (!current()) { return; }
+  const album = photoAccessHelper.getPhotoAccessHelper(ctx);
+  const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(ctx,photoAccessHelper.PhotoType.IMAGE,extension,{title});
+  request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE,uri);
+  await album.applyChanges(request);
+}
+async function namedUri(file: Artifact, path: string): Promise<string> {
+  // Receivers may use the URI basename even when the share sheet displays a title.
+  const name = safeName(file.name);
+  const parent = path.slice(0,path.lastIndexOf('/'));
+  const directory = parent + '/shared';
+  if (!await fileIo.access(directory)) {
+    try { await fileIo.mkdir(directory); }
+    catch (e) { if (!await fileIo.access(directory)) { throw e as Error; } }
+  }
+  const named = directory + '/' + name;
+  protectCacheFile(named);
+  if (!await fileIo.access(named)) {
+    const tmp = parent + '/share-' + util.generateRandomUUID();
+    try {
+      await fileIo.copyFile(path,tmp);
+      try { await fileIo.rename(tmp,named); }
+      catch (e) { if (!await fileIo.access(named)) { throw e as Error; } }
+    } finally { if (await fileIo.access(tmp)) { await fileIo.unlink(tmp); } }
+  }
+  return fileUri.getUriFromPath(named);
+}
+
+export async function openArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext, current: () => boolean): Promise<void> {
+  const uri = await namedUri(file,path);
+  if (!current()) { return; }
+  await ctx.startAbility({action:'ohos.want.action.viewData',uri:uri,type:file.mimeType ?? 'application/octet-stream',
+    flags:wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION});
+}
+
+export async function shareArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext, current: () => boolean): Promise<void> {
+  const uri = await namedUri(file,path);
+  if (!current()) { return; }
+  const data = new systemShare.SharedData({
+    utd: uniformTypeDescriptor.getUniformDataTypeByFilenameExtension('.' + ext(file)) || 'general.file',
+    uri: uri, title: safeName(file.name)
+  });
+  await new systemShare.ShareController(data).show(ctx, {});
+}
