@@ -1,5 +1,5 @@
 import { type Contents, type Illustration, layoutOptions, transition } from './layout';
-import type { PreparedPlan } from './plan';
+import { type PreparedPlan, Theme } from './plan';
 
 /** Maximise fit and continuity jointly. Up to three fits per slide, nine transitions per page turn.
  * Backtracking lets a dense answer change the layout of its preceding question, never the text or order. */
@@ -12,7 +12,9 @@ export function layoutSequence(plan: PreparedPlan, assets: ReadonlyMap<string, I
       let total = -Infinity, previous = 0;
       for (const [j, last] of paths[i - 1].entries()) {
         const prior = options[i - 1][j].candidate;
-        const next = last.score + score + transition(prior, candidate, plan.pages[i - 1], plan.pages[i]);
+        const repeatedRows = plan.theme === Theme.Story && !plan.pages[i - 1].role && !plan.pages[i].role
+          && prior.text.some(t => t.name === 'explanation-1') && candidate.text.some(t => t.name === 'explanation-1');
+        const next = last.score + score + (repeatedRows ? -22 : transition(prior, candidate, plan.pages[i - 1], plan.pages[i]));
         if (next > total) {
           total = next;
           previous = j;

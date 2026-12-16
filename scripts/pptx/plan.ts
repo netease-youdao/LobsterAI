@@ -53,11 +53,13 @@ const shared = {
 const body = text(640).optional();
 const image = z.strictObject({ asset: key, alt: label(180) });
 const page = z.discriminatedUnion('kind', [
-  z.strictObject({ ...shared, kind: z.enum([Kind.Cover, Kind.Section, Kind.Closing]), body, image: image.optional() }),
+  z.strictObject({ ...shared, kind: z.enum([Kind.Cover, Kind.Section, Kind.Closing]), body,
+    image: image.extend({ bleed: z.boolean().optional(), frame: z.string().regex(/^\d+(?:@[1-9]\d*)?$/).optional() }).optional() }),
   z.strictObject({ ...shared, kind: z.enum([Kind.Photo, Kind.Case]), body, image, caption: text(120).optional(),
     alongside: image.extend({ caption: text(120).optional() }).optional() }),
   z.strictObject({ ...shared, kind: z.literal(Kind.Decision), body, focus: text(96), caption: text(160) }),
   z.strictObject({ ...shared, kind: z.enum([Kind.Structure, Kind.Timeline, Kind.Process, Kind.Compare]),
+    image: image.optional(),
     connections: z.array(z.strictObject({ from: z.int().min(1).max(4), to: z.int().min(1).max(4), when: label(28).optional() })).min(1).max(4).optional(),
     items: z.array(z.strictObject({ title: text(120), body: text(320).optional(), grouping: grouping.optional() })).min(2).max(4) }),
   z.strictObject({ ...shared, kind: z.literal(Kind.Flow),
@@ -179,6 +181,16 @@ export function preparePlan(input: unknown, files: ReadonlyMap<string, SourceFil
     if (id) anchors.add(id);
   }
   settings.pages.forEach((p, index) => {
+    if ('image' in p && p.image && 'frame' in p.image && p.image.frame && (!capacity || !p.templatePage || p.kind !== Kind.Section)) {
+      throw new Error('Select a picture frame only on a reviewed template section.');
+    }
+    if ('image' in p && p.image && 'bleed' in p.image && p.image.bleed
+      && (capacity || settings.appearance || settings.theme !== Theme.Story || p.role)) {
+      throw new Error('Reserve full-bleed pictures for unstyled story openers without template or role constraints.');
+    }
+    if ('items' in p && p.image && (p.connections || p.role || p.display)) {
+      throw new Error('Use a separate illustration page for connected flows, role pairs and template displays.');
+    }
     if (p.kind === Kind.Flow) {
       validateFlow(p);
       p.nodes.forEach(node => anchor(node.title));

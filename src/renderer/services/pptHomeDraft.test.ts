@@ -2,12 +2,14 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { pptCatalogFixture } from '../../../tests/fixtures/pptCreation';
 import { getBuiltinShowcaseExamples } from '../../shared/homeShowcase/catalogs';
-import { HomeShowcaseCategoryId } from '../../shared/homeShowcase/constants';
+import { HomeShowcaseCategoryId, ShowcasePreviewKind } from '../../shared/homeShowcase/constants';
+import { PptWorkflow } from '../../shared/pptCreation/constants';
 import {
   TemplateAction,
   type TemplateRevision,
   TemplateScope,
 } from '../../shared/pptCreation/library';
+import { builtinDirection, exampleDirection } from '../../shared/pptCreation/templateDirection';
 import {
   activeLibraryTemplates,
   buildPptStarterPrompt,
@@ -22,6 +24,61 @@ afterEach(() => {
 });
 
 describe('pptHomeDraft', () => {
+  test('both localized entry points use the selected style, including built-in fallback demos', () => {
+    const entries = getBuiltinShowcaseExamples(HomeShowcaseCategoryId.Pptx);
+    const directions = new Set<string>();
+    for (const example of entries) {
+      if (example.preview.kind !== ShowcasePreviewKind.SlidesTemplate) throw new Error('Expected slide template');
+      const guide = builtinDirection[example.preview.theme];
+      directions.add(guide.zh);
+      for (const locale of ['en', 'zh'] as const) {
+        const prompt = composePptHomePrompt('Test topic', {
+          source: PptHomeDraftSource.Builtin, id: example.id, label: example.title[locale],
+          builtinExample: example, confirmOutline: false,
+        }, locale);
+        expect(prompt).toContain('Test topic');
+        expect(prompt.split(guide[locale])).toHaveLength(2);
+        expect(example.demoPrompt[locale]).toContain(guide[locale]);
+        expect(prompt).not.toContain('{{input}}');
+      }
+    }
+    expect(directions.size).toBe(entries.length);
+  });
+
+  test.each([
+    ['product-launch', '对应型号', 'exact model'],
+    ['water-cycle', '学生判断', 'answers in notes'],
+    ['quarterly-review', '百分点', 'percentage points'],
+    ['ai-office', '人工核对', 'human review'],
+    ['thesis-proposal', '研究路径图', 'study and schedule'],
+    ['career-plan', '不搜索个人信息', 'Never search'],
+    ['industry-brief', '原始报告', 'original reports'],
+  ])('the online %s card passes its own guidance without injecting demo facts', (id, zh, en) => {
+    const example = { ...pptCatalogFixture().examples[0], id };
+    const draft = { source: PptHomeDraftSource.Remote, id, label: 'Renamed', remoteExample: example, confirmOutline: true };
+    for (const locale of ['zh', 'en'] as const) {
+      const text = composePptHomePrompt('6 slides', draft, locale);
+      expect(text).toContain(locale === 'zh' ? zh : en);
+      expect(text).not.toContain(example.prompt[locale]);
+      expect(text).toContain('<proposed_plan>');
+    }
+    expect(exampleDirection('unknown-' + id, 'zh')).toBe('');
+  });
+
+  test('a strict homepage edit retains page scope even if outline confirmation is toggled', () => {
+    const example = { ...pptCatalogFixture().examples[0], id: 'deck-refresh', defaultWorkflow: PptWorkflow.Strict };
+    const draft = { source: PptHomeDraftSource.Remote, id: example.id, label: '', remoteExample: example, confirmOutline: false };
+    expect(buildPptStarterPrompt(draft, 'zh').text).toContain('页码与修改要求');
+    const text = composePptHomePrompt('只改第 4 页', draft, 'zh');
+    expect(text).toContain('只修改我指定的内容');
+    expect(text).toContain('未经要求不换图');
+    expect(text).not.toContain('目标页数：10');
+    expect(text).not.toContain('同型号');
+    const outline = composePptHomePrompt('Only slide 4', { ...draft, confirmOutline: true }, 'en');
+    expect(outline).toContain('<proposed_plan>');
+    expect(outline).not.toContain('Target slide count：');
+  });
+
   test('builds fill-in-the-blank starter prompt highlighting the topic token', () => {
     const builtin = buildPptStarterPrompt(
       { source: PptHomeDraftSource.Builtin, id: 'ppt-tpl-mckinsey', label: '极简咨询风' },

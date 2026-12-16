@@ -1,3 +1,4 @@
+import { builtinDirection } from '../../pptCreation/templateDirection';
 import {
   HomeShowcaseCategoryId,
   type HomeShowcaseExample,
@@ -63,7 +64,7 @@ export const PPT_TEMPLATE_FILTERS: HomeShowcaseFilterOption[] = [
   { id: 'makeover', label: { zh: '旧稿美化', en: 'Makeover' } },
 ];
 
-export const PPT_TEMPLATE_EXAMPLES: HomeShowcaseExample[] = [
+const styles: HomeShowcaseExample[] = [
   {
     id: 'ppt-tpl-mckinsey',
     categoryId: HomeShowcaseCategoryId.Pptx,
@@ -436,3 +437,14 @@ export const PPT_TEMPLATE_EXAMPLES: HomeShowcaseExample[] = [
     },
   },
 ];
+
+// Keep the preview, demo and custom entry tied to the same style.
+export const PPT_TEMPLATE_EXAMPLES = styles.map(example => {
+  if (example.preview.kind !== ShowcasePreviewKind.SlidesTemplate) return example;
+  const guide = builtinDirection[example.preview.theme];
+  const withStyle = (text: HomeShowcaseExample['demoPrompt']) => ({
+    zh: text.zh + '\n\n' + guide.zh,
+    en: text.en + '\n\n' + guide.en,
+  });
+  return { ...example, demoPrompt: withStyle(example.demoPrompt), customPromptTemplate: withStyle(example.customPromptTemplate) };
+});
