@@ -1,2 +1,3 @@
 sh apps/ios/.githooks/pre-commit || exit $?
-sh apps/android/.githooks/pre-commit
+sh apps/android/.githooks/pre-commit || exit $?
+sh apps/harmony/.githooks/pre-commit

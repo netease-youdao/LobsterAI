@@ -1,0 +1,13 @@
+{
+  "color": [
+    { "name": "login_ink", "value": "#15171C" },
+    { "name": "login_secondary", "value": "#615E69" },
+    { "name": "login_field", "value": "#F6F7FA" },
+    { "name": "login_focused", "value": "#FFFFFF" },
+    { "name": "login_divider", "value": "#170F172A" },
+    { "name": "login_digit_border", "value": "#4715171C" },
+    { "name": "login_placeholder", "value": "#8A8F9E" },
+    { "name": "login_send_disabled", "value": "#E9ECF2" },
+    { "name": "login_send_label_disabled", "value": "#9BA1B2" }
+  ]
+}

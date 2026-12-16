@@ -1,0 +1,212 @@
+import {confirmedDraftIds} from '../entry/src/main/ets/model/RemoteContinue.ts';
+import {analytics} from './fixtures/analytics.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DesktopOutgoingTurn } from '../entry/src/main/ets/model/DesktopOutgoingTurn.ts';
+
+const row=(id,role,ordinal,data={})=>({messageId:id,role,ordinal:String(ordinal),...data});
+const oldUser=row('old user','user',1,{text:'重复提问'});
+const oldAnswer=row('old answer','assistant',2,{runId:'previous'});
+const previous=[oldUser,oldAnswer];
+const answer=row('new reply','assistant',4,{runId:'next',commandId:'c'});
+const user=row('new user','user',3,{commandId:'c',text:'重复提问'});
+const ids=rows=>Array.from(rows,row=>row.messageId);
+function send() {
+  return new DesktopOutgoingTurn('scope','device','session','tap',' 重复提问 ',[],previous,'previous');
+}
+
+test('a desktop continuation shows immediately, before preparation, a receipt or any remote rows',()=>{
+  const turn=send();
+  assert.deepEqual(ids(turn.forDisplay(previous)),['old user','old answer','pending:tap']);
+  assert.equal(turn.forDisplay(previous).at(-1).text,'重复提问');
+  assert.deepEqual(ids(previous),['old user','old answer']);
+});
+
+test('a reply may arrive before the command receipt or the desktop user row',()=>{
+  const turn=send();
+  let history=[...previous,answer];
+  assert.deepEqual(ids(turn.forDisplay(history)),['old user','old answer','pending:tap','new reply']);
+  turn.commandId='c';
+  assert.deepEqual(ids(turn.forDisplay(history)),['old user','old answer','pending:tap','new reply']);
+  turn.runId='next';
+  history=[...previous,answer,user];
+  assert.deepEqual(ids(turn.forDisplay(history)),['old user','old answer','new user','new reply']);
+  assert.deepEqual(ids(history),['old user','old answer','new reply','new user']);
+  assert.equal(turn.canRetire(history),false);
+  assert.equal(turn.canRetire([...previous,user,answer]),true);
+});
+
+test('anonymous fragments wait for their user, previous run updates and older pages remain visible',()=>{
+  const turn=send();
+  turn.commandId='c';
+  const earlier=row('old page','assistant',0);
+  const oldTool=row('old tool','assistant',3,{runId:'previous'});
+  const fragment=row('fragment','assistant',5);
+  const history=[earlier,...previous,oldTool,fragment];
+  assert.deepEqual(ids(turn.forDisplay(history)),['old page','old user','old answer','old tool','pending:tap']);
+  const update=row('server user','user',4,{blocks:[{type:'text',text:'重复提问'}]});
+  assert.deepEqual(ids(turn.forDisplay([...history.slice(0,-1),update,fragment])),
+    ['old page','old user','old answer','old tool','server user','fragment']);
+});
+
+test('a concurrent user with the same text and a different command cannot acknowledge this send',()=>{
+  const turn=send();
+  turn.commandId='c';
+  const other=row('other user','user',3,{text:'重复提问',commandId:'other'});
+  const otherReply=row('other reply','assistant',4,{commandId:'other',runId:'other run'});
+  assert.deepEqual(ids(turn.forDisplay([...previous,other,otherReply])),
+    ['old user','old answer','other user','other reply','pending:tap']);
+});
+
+test('home creation preserves its bubble across session promotion and a reply-only first snapshot',()=>{
+  const turn=new DesktopOutgoingTurn('s','device','','home','greet',[],[]);
+  assert.deepEqual(ids(turn.forDisplay([])),['pending:home']);
+  turn.commandId='c'; turn.session='real id'; turn.runId='next';
+  assert.deepEqual(ids(turn.forDisplay([answer])),['pending:home','new reply']);
+  assert.deepEqual(ids(turn.forDisplay([user,answer])),['new user','new reply']);
+});
+
+test('attachment-only input is replaced by the user directly preceding its correlated response',()=>{
+  const file={id:'f',label:'photo.png',uri:'local',image:true};
+  const turn=new DesktopOutgoingTurn('s','d','task','id','',[file],previous);
+  turn.commandId='c';
+  assert.deepEqual(turn.forDisplay(previous).at(-1).attachments,[file]);
+  const attachment=row('file user','user',3,{blocks:[{type:'attachment',name:'photo.png'}]});
+  assert.deepEqual(ids(turn.forDisplay([...previous,attachment,answer])),['old user','old answer','file user','new reply']);
+});
+
+import {readFileSync} from 'node:fs';
+import {stripTypeScriptTypes} from 'node:module';
+import {runInNewContext} from 'node:vm';
+
+const indexSource=readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
+const method=name=>{
+  const lines=indexSource.split('\n');
+  const start=lines.findIndex(line=>new RegExp('^  private (async )?'+name+'\\(').test(line));
+  assert.ok(start>=0,name);
+  return lines.slice(start,lines.indexOf('  }',start+1)+1).join('\n');
+};
+const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject};};
+function detailFixture() {
+  const prep=deferred(),command=deferred(),saved=[],failures=[];
+  const target={device:'pc',session:'session',run:'previous',version:'2',inputVersion:'1',status:'succeeded'};
+  const device={deviceId:'pc'};
+  const conn={}; let seq=0;
+  const globals={analytics,confirmedDraftIds,DesktopOutgoingTurn,AppStorage:{get:()=>conn},canContinue:()=>true,prepareText:()=>prep.promise,
+    util:{generateRandomUUID:()=>String(++seq)},settingsRequest:()=>()=>command.promise,settingsConversation:{submitted(){},observe(){}},parseSend:JSON.parse,
+    clearTimeout, SettingsRejected:class extends Error {},ModelSelectionUnavailable:class extends Error {},
+    commandErrorMessage:(_,reason)=>reason};
+  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+['submitText','releaseSubmittedFiles','desktopDisplayMessages'].map(method).join('\n')+'\n}'),globals);
+  const session={deviceId:'pc',id:'session',messages:[...previous]};
+  Object.assign(view,{requestNotificationAccess(){this.requested=true},sendEpoch:1,currentId:'session',historyScope:'u',pageVisible:true,liveControl:target,attachments:[],draft:'重复提问',
+    detailChoice:{},detailChanges:{notices:[]},current:()=>session,findDesktop:()=>device,remoteTextEnabled:()=>true,
+    draftDatabase:()=>({write:()=>{},savePending:(_,p)=>saved.push(p),finishPending:()=>saved.pop()}),tr:x=>x,
+    getUIContext:()=>({getPromptAction:()=>({showToast:({message})=>failures.push(message)})}),
+    replaceDraft:text=>{view.draft=text},writeDraft:()=>{},cancelDraftSave:()=>{},scheduleLive:()=>{},queueTextCheck:()=>{}});
+  return {view,session,prep,command,saved,failures};
+}
+
+test('normal send entry displays before preparation, then survives an AI-only snapshot and applied receipt',async()=>{
+  const {view,session,prep,command,saved}=detailFixture();
+  const done=view.submitText();
+  assert.equal(view.desktopDisplayMessages().at(-1).text,'重复提问');
+  assert.equal(view.requested,true);
+  assert.equal(saved.length,0);
+  const pending={id:'c',body:'{}',draft:'重复提问',device:'pc',session:'session'};
+  prep.resolve(pending);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saved[0].baselineOrdinal,'2');
+  session.messages.push(answer);
+  assert.deepEqual(ids(view.desktopDisplayMessages()).slice(-2),['pending:1','new reply']);
+  command.resolve(JSON.stringify({commandId:'c',status:'applied',runId:'next'}));await done;
+  assert.equal(view.pendingText,undefined);
+  assert.deepEqual(ids(view.desktopDisplayMessages()).slice(-2),['pending:1','new reply']);
+  session.messages.push(user);
+  assert.deepEqual(ids(view.desktopDisplayMessages()).slice(-2),['new user','new reply']);
+  assert.equal(view.draft,'');
+});
+
+test('failed desktop preparation removes the local bubble and preserves the draft',async()=>{
+  const {view,prep,failures}=detailFixture();
+  const done=view.submitText();
+  assert.equal(view.desktopDisplayMessages().length,3);
+  prep.reject(new Error('准备失败'));await done;
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['old user','old answer']);
+  assert.equal(view.draft,'重复提问');
+  assert.deepEqual(failures,['准备失败']);
+});
+
+test('an uncertain receipt keeps the local user in its original account scope',async()=>{
+  const {view,prep,command}=detailFixture();
+  const done=view.submitText();
+  prep.resolve({id:'c',body:'{}',draft:'重复提问',device:'pc',session:'session'});
+  await new Promise(resolve=>setImmediate(resolve));
+  command.reject(new Error('network'));await done;
+  assert.equal(view.pendingText.id,'c');
+  assert.deepEqual(ids(view.desktopDisplayMessages()).slice(-1),['pending:1']);
+  view.historyScope='another user';
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['old user','old answer']);
+});
+
+test('a projected home session discovered in the catalog first retains its local bubble through promotion',()=>{
+  const existing={id:'assigned',deviceId:'pc',messages:[answer]};
+  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+['openCreated','releaseSubmittedFiles','restoreOutgoing','desktopDisplayMessages'].map(method).join('\n')+'\n}'),{DesktopOutgoingTurn});
+  const pending={id:'c',device:'pc',draft:'hello',session:''};
+  Object.assign(view,{historyScope:'s',currentId:'',selectedDesktop:'pc',sessions:[existing],remoteIds:new Set(),draft:'hello',attachments:[],
+    current:()=>view.sessions.find(s=>s.id===view.currentId),activeAgent:()=>undefined,findDesktop:()=>({name:'pc'}),
+    draftDatabase:()=>({finishPending:()=>{}}),replaceDraft:text=>{view.draft=text},cancelDraftSave:()=>{},writeDraft:()=>{},
+    selectSession:id=>{view.currentId=id}});
+  view.restoreOutgoing(pending);
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['pending:c']);
+  view.openCreated(pending,'assigned','next');
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['pending:c','new reply']);
+  assert.deepEqual(ids(existing.messages),['new reply']);
+  existing.messages=[user,answer];
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['new user','new reply']);
+});
+
+test('legacy persisted sends keep unrelated anonymous history visible during recovery',()=>{
+  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+['restoreOutgoing','desktopDisplayMessages'].map(method).join('\n')+'\n}'),{DesktopOutgoingTurn});
+  const historical=row('old anonymous fragment','assistant',5);
+  const session={id:'session',deviceId:'pc',messages:[...previous,historical]};
+  Object.assign(view,{currentId:'session',historyScope:'s',attachments:[],current:()=>session});
+  view.restoreOutgoing({id:'c',session:'session',device:'pc',draft:'重复提问'});
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['old user','old answer','old anonymous fragment','pending:c']);
+  session.messages.push({...user,ordinal:'6'});
+  assert.deepEqual(ids(view.desktopDisplayMessages()),['old user','old answer','old anonymous fragment','new user']);
+});
+
+test('the timeline binds the current source index if a previously hidden process row appears before an existing reply',async()=>{
+  const {timelineParts}=await import('../entry/src/main/ets/model/ToolCalls.ts');
+  const source=readFileSync(new URL('../entry/src/main/ets/components/ConversationTimeline.ets',import.meta.url),'utf8');
+  const keyExpr=source.match(/\}, \(part: TimelinePart,index:number\) => (this\.sessionId[^\n]+)\)/)?.[1];
+  assert.ok(keyExpr,'read the same key function used for each production timeline row');
+  const key=runInNewContext('(function(part,index){return '+keyExpr+'})').bind({sessionId:'s'});
+  const turn=send(); turn.commandId='c';
+  const fragment=row('fragment','assistant',3,{blocks:[{type:'tool',toolCallId:'x'}]});
+  const ai={...answer,blocks:[{type:'text',text:'answer'}]};
+  const parts=messages=>timelineParts(turn.forDisplay(messages),[]);
+  const before=parts([...previous,ai]);
+  const after=parts([...previous,user,fragment,ai]);
+  const first=before.findIndex(part=>part.key==='message:new reply:text:0');
+  const next=after.findIndex(part=>part.key==='message:new reply:text:0');
+  assert.ok(first>=0 && next>=0);
+  assert.notEqual(before[first].source,after[next].source);
+  assert.notEqual(key(before[first],first),key(after[next],next));
+});
+
+test('desktop continuation keeps rejected attachments and consumes only matching submitted IDs on confirmation',async()=>{
+  for(const status of ['rejected','expired','reconciling','accepted','received','applied']) {
+    const {view,prep,command}=detailFixture();
+    const file={id:'old',uri:'cache://one',image:false,label:'report.pdf'};
+    view.attachments=[file];
+    const send=view.submitText();
+    prep.resolve({id:'c',body:'{}',draft:view.draft,session:view.currentId,device:'pc',attachmentIds:['old']});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(view.pendingText.id,'c');
+    view.attachments.push({...file,id:'new'});
+    command.resolve(JSON.stringify({commandId:'c',status,runId:'next'}));
+    await send;
+    const confirmed=['accepted','received','applied'].includes(status);
+    assert.deepEqual(view.attachments.map(file=>file.id),confirmed?['new']:['old','new']);
+  }
+});

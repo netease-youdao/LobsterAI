@@ -1,0 +1,6 @@
+{
+  "layered-image": {
+    "background": "$media:launcher_background",
+    "foreground": "$media:app_icon"
+  }
+}

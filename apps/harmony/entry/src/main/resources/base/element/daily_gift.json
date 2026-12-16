@@ -1,0 +1,12 @@
+{
+  "color": [
+    {
+      "name": "gift_reward",
+      "value": "#B44D18"
+    },
+    {
+      "name": "gift_circle_border",
+      "value": "#F3D4C2"
+    }
+  ]
+}
