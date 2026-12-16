@@ -351,6 +351,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
     }
     var taskUsage: RemoteTaskUsage? = nil
     var historyCoverage: RemoteHistoryCoverage? = nil
+    var lastReadRunId: String? = nil
 
     var id: String { sessionId }
     var statusPresentation: RemoteSessionStatusPresentation? {
@@ -368,7 +369,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
 // caches omitted nil fields; they remain unknown until an authoritative refresh.
 extension RemoteSessionSummary {
     private enum CodingKeys: String, CodingKey {
-        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked, historyCoverage
+        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked, historyCoverage, lastReadRunId
     }
 
     init(from decoder: Decoder) throws {
@@ -411,6 +412,7 @@ extension RemoteSessionSummary {
         agent = try values.decodeIfPresent(RemoteAgentSummary.self, forKey: .agent)
         deletionGuard = try values.decodeIfPresent(RemoteSessionDeletionGuard.self, forKey: .deletionGuard)
         taskUsage = (try? values.decodeIfPresent(RemoteTaskUsage.self, forKey: .taskUsage))?.validated
+        lastReadRunId = try? values.decodeIfPresent(String.self, forKey: .lastReadRunId)
         historyCoverage = try? values.decodeIfPresent(RemoteHistoryCoverage.self, forKey: .historyCoverage)
         hasExplicitNullRun = try values.contains(.run) && values.decodeNil(forKey: .run)
     }
@@ -444,6 +446,7 @@ extension RemoteSessionSummary {
         try values.encodeIfPresent(deletionGuard, forKey: .deletionGuard)
         try values.encode(isForked, forKey: .isForked)
         try values.encodeIfPresent(taskUsage, forKey: .taskUsage)
+        try values.encodeIfPresent(lastReadRunId, forKey: .lastReadRunId)
         try values.encodeIfPresent(historyCoverage, forKey: .historyCoverage)
         if run == nil, hasExplicitNullRun { try values.encodeNil(forKey: .run) }
     }

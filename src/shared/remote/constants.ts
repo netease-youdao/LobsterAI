@@ -6,6 +6,7 @@ import type { RemoteTelemetryUiInput } from './telemetryUi';
 /** Remote transport values are shared by main, preload and settings. */
 export const RemoteIpc = {
   DesktopDelivery: 'remote:desktop-delivery',
+  Reads: 'remote:reads', ReadRequest: 'remote:reads:request',
   Changed: 'remote:changed', State: 'remote:state', Configure: 'remote:configure', Decide: 'remote:decide',
   Connections: 'remote:connections', RemoveConnection: 'remote:connection:remove', ResumeConnection: 'remote:connection:resume', ConnectionOperation: 'remote:connection:operation',
 } as const;
@@ -182,8 +183,22 @@ export interface RemoteConfigureRequest {
   enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
   name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
 }
+export const RemoteRead = {
+  Capability: 'session_reads_v1', Header: 'X-Remote-Session-Reads', Changed: 'session.read.changed', Access: 'session.read.access',
+  Ready: 'ready', Displayed: 'displayed', Query: 'query', Applied: 'applied', QueryPath: '/session-reads/query',
+} as const;
+export type RemoteReadRequest =
+  | { kind: 'ready' }
+  | { kind: 'displayed'; token: string; sessionId: string; runId: string }
+  | { kind: 'query'; token: string; sessionIds: string[] };
+export type RemoteReadEvent =
+  | { kind: 'ready'; token: string | null }
+  | { kind: 'applied'; token: string; sessionId: string; runId: string };
+
 export interface RemoteSettingsApi {
   desktopDelivery?(input: DesktopDeliveryRequest): Promise<DesktopDeliveryResult>;
+  readRequest?(request: RemoteReadRequest): void;
+  onReadEvent?(listener: (event: RemoteReadEvent) => void): () => void;
   telemetry?(input: RemoteTelemetryUiInput): void;
   onChanged(listener: (state: RemoteSettingsState) => void): () => void;
   state(details?: boolean): Promise<RemoteSettingsState>;

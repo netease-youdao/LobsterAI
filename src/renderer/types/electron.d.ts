@@ -1588,7 +1588,7 @@ interface IElectronAPI {
     getPendingQuestions?: () => Promise<CoworkPermissionRequest[]>;
     mediaConfirmation?: (command: import('../../shared/media/confirmation').MediaConfirmationCommand) => Promise<{ success: boolean }>;
     onStreamComplete: (
-      callback: (data: { sessionId: string; claudeSessionId: string | null }) => void,
+      callback: (data: { sessionId: string; claudeSessionId: string | null; remoteRunId?: string }) => void,
     ) => () => void;
     onStreamError: (callback: (data: { sessionId: string; error: string }) => void) => () => void;
     onSessionsChanged: (

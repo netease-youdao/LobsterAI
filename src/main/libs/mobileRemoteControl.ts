@@ -52,6 +52,7 @@ interface MobileRemoteDependencies {
   syncSettings: AgentSettingsFactoryOptions['syncAndConfirmConfig'];
   agentWorkspace(id: string): string;
   notifyAgents(): void;
+  onReadEvent?(event: import('../../shared/remote/constants').RemoteReadEvent): void;
   library(): LibraryIndexService | null;
   captureFile: LibraryFileAccessPolicy['capture'];
   owner(): RemoteOwner | null;
@@ -147,6 +148,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     const registrationIdentities = new RemoteRegistrationIdentityStore(identityRoot, rawUserData, cipher, identity);
     stage = RemoteInitializationStage.BridgeConstruct;
     remoteBridge = new RemoteBridge({
+      onReadEvent: deps.onReadEvent,
       security, requiresExplicitEnable: !!namespace,
       recoveredStartupHistory: !!namespace && remoteStore.get(RemoteHistoryRestore.StartupHistoryRecovered) === true,
       getAuthAccessPolicy: deps.getAuthAccessPolicy,

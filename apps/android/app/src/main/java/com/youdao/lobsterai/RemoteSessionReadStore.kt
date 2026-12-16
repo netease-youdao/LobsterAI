@@ -27,14 +27,7 @@ internal class RemoteSessionReadStore(context: Context, name: String = "remote-s
         val entries = mutableMapOf<String, RemoteSessionReadState.Entry>()
         db.rawQuery("SELECT body FROM entries WHERE scope=?", arrayOf(scope)).use { cursor ->
             while (cursor.moveToNext()) {
-                val json = JSONObject(cursor.getString(0))
-                val entry = RemoteSessionReadState.Entry(json.getString("sessionId"), json.getString("deviceId"),
-                    if (json.isNull("runId")) null else json.getString("runId"),
-                    json.getString("statusVersion"), json.getString("controlVersion"), json.getString("latestSeq"),
-                    json.getBoolean("completed"), json.getBoolean("unread"), json.optBoolean("failed"), json.optBoolean("failedUnread"))
-                check(entry.sessionId.isNotBlank() && entry.deviceId.isNotBlank() && entry.runId?.isBlank() != true && (!entry.unread || entry.completed))
-                check((!entry.failedUnread || entry.failed) && !(entry.failed && entry.completed))
-                check(listOf(entry.statusVersion, entry.controlVersion, entry.latestSeq).all { RemoteSessionReadState.decimal(it) == it })
+                val entry = RemoteReadEntryJson.decode(JSONObject(cursor.getString(0)))
                 entries[entry.sessionId] = entry
             }
         }
@@ -47,11 +40,7 @@ internal class RemoteSessionReadStore(context: Context, name: String = "remote-s
         try {
             db.execSQL("INSERT OR IGNORE INTO baselines(scope,since) VALUES(?,?)", arrayOf(scope, baseline.toString()))
             entries.forEach { entry ->
-                val body = JSONObject().put("sessionId", entry.sessionId).put("deviceId", entry.deviceId)
-                    .put("runId", entry.runId ?: JSONObject.NULL).put("statusVersion", entry.statusVersion)
-                    .put("controlVersion", entry.controlVersion).put("latestSeq", entry.latestSeq)
-                    .put("completed", entry.completed).put("unread", entry.unread)
-                    .put("failed", entry.failed).put("failedUnread", entry.failedUnread).toString()
+                val body = RemoteReadEntryJson.encode(entry).toString()
                 val values = ContentValues().apply {
                     put("scope", scope); put("session_id", entry.sessionId); put("device_id", entry.deviceId); put("body", body)
                 }
@@ -79,4 +68,29 @@ internal class RemoteSessionReadStore(context: Context, name: String = "remote-s
         }
     }
 
+}
+
+/** The optional pending flag lives in the existing entry JSON, including across app upgrades. */
+internal object RemoteReadEntryJson {
+    fun decode(json: JSONObject): RemoteSessionReadState.Entry {
+        val completed = json.getBoolean("completed")
+        val unread = json.getBoolean("unread")
+        val runId = if (json.isNull("runId")) null else json.getString("runId")
+        val entry = RemoteSessionReadState.Entry(json.getString("sessionId"), json.getString("deviceId"), runId,
+            json.getString("statusVersion"), json.getString("controlVersion"), json.getString("latestSeq"),
+            completed, unread, json.optBoolean("failed"), json.optBoolean("failedUnread"),
+            pendingRead = json.opt("pendingRead") == true && !unread && completed && runId != null)
+        check(entry.sessionId.isNotBlank() && entry.deviceId.isNotBlank() && runId?.isBlank() != true && (!unread || completed))
+        check((!entry.failedUnread || entry.failed) && !(entry.failed && completed))
+        check(listOf(entry.statusVersion, entry.controlVersion, entry.latestSeq).all { RemoteSessionReadState.decimal(it) == it })
+        return entry
+    }
+
+    fun encode(entry: RemoteSessionReadState.Entry): JSONObject =
+        JSONObject().put("sessionId", entry.sessionId).put("deviceId", entry.deviceId)
+            .put("runId", entry.runId ?: JSONObject.NULL).put("statusVersion", entry.statusVersion)
+            .put("controlVersion", entry.controlVersion).put("latestSeq", entry.latestSeq)
+            .put("completed", entry.completed).put("unread", entry.unread)
+            .put("failed", entry.failed).put("failedUnread", entry.failedUnread)
+            .put("pendingRead", entry.pendingRead)
 }

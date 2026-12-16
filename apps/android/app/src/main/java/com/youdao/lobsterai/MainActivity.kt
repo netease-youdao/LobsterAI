@@ -220,7 +220,8 @@ class MainActivity : AdaptiveOrientationActivity() {
     private data class LegalDocument(val title: String, val url: String, val returnScreen: Screen)
     private data class HomeAttachment(val id: String, val label: String, val isImage: Boolean,
         val uri: Uri? = null, val previewBitmap: Bitmap? = null, val temporary: Boolean = false,
-        val originalMimeType: String? = null, val cloudMetadata: Pair<String, Long>? = null)
+        val originalMimeType: String? = null, val cloudMetadata: Pair<String, Long>? = null,
+        val draftFile: RemoteDraftFile? = null)
     internal data class RemoteOptimisticCreate(
         val sessionId: String,
         val deviceId: String,
@@ -557,6 +558,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     private val remoteSessionDeletionRequestIds = mutableMapOf<String, String>()
     private var remoteDetailDraft by mutableStateOf("")
     private val remoteDetailAttachments = mutableStateListOf<HomeAttachment>()
+    private val detailDraftSubmission = RemoteDraftSubmission()
     private var showRemoteDetailAttachmentMenu by mutableStateOf(false)
     private var pendingRemoteDetailCameraUri: Uri? = null
     private var remoteDetailMetadata by mutableStateOf<RemoteHomeMetadata?>(null)
@@ -1054,6 +1056,8 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     override fun onDestroy() {
+        attachments.forEach { it.draftFile?.close() }
+        remoteDetailAttachments.forEach { it.draftFile?.close() }
         RemoteBackgroundSyncService.cancel(this)
         remoteClient?.sessionReads?.configure(null)
         snapshotRetry.cancel()
@@ -1812,10 +1816,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         remoteHomeSubmissionStatus = null
         draft = ""
         selectedRecommendation = null
-        attachments.filter { it.temporary }.forEach { attachment ->
-            attachment.uri?.let(::deleteTemporaryAttachment)
-        }
-        attachments.clear()
+        clearHomeAttachments()
         showAttachmentMenu = false
         draftSaveJob?.cancel()
         user?.let { account -> runCatching {
@@ -2321,12 +2322,20 @@ class MainActivity : AdaptiveOrientationActivity() {
             requestedAlbumDestination = null
             if (destination == inputDestination) importAlbum(uris)
         }
+        val (importingDocument, importDocument) = rememberDesktopDocumentImport(
+            inputDestination, "new_task", ::sameInput, add = { attachments.add(it) },
+            report = { showHomeAlert(t("无法添加附件"), it) },
+        )
         var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
         val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             val expected = fileDestination; fileDestination = null
             if (uri != null && expected == inputDestination && sameInput()) {
                 if (remainingFileSlots() == 0) {
                     toast(t("附件数量已达上限，超出的附件未添加。"))
+                    return@rememberLauncherForActivityResult
+                }
+                if (!inCloud) {
+                    importDocument(uri)
                     return@rememberLauncherForActivityResult
                 }
                 runCatching {
@@ -2516,7 +2525,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 TaskComposerField(
                         compactHomeLayout = !cloudDetail,
                         onEditingChanged = onEditingChanged,
-                        attachmentEnabled = fileLimit > 0,
+                        attachmentEnabled = fileLimit > 0 && !importingDocument,
                         inputLocked = homeLocked != null && composerDraft.isEmpty() && composerFiles.isEmpty(),
                         onLockedTap = { LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged); statusHighlightToken++ },
                         stopControl = if (cloudDetail && ws?.active == true) TaskComposerStopControl(!ws.writing && ws.run?.field("status") != "cancelling", ws.run?.field("status") == "cancelling") { cloudCommand("cancel") } else null,
@@ -2551,7 +2560,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             ?.let { t("向 %@ 发送任务…").replace("%@", it.name) }
                             ?: "分配一个任务或提问任何问题",
                         hasAttachments = composerFiles.isNotEmpty(),
-                        canSend = if (ws == null) targetReady && options != null && !remoteHomeSubmitting && !customUnavailable else cloudFileChecks == 0 && !cloudSubmitting && !ws.writing && (if (cloudDetail) ws.canContinue && !ws.followModelNeedsReview else ws.canChooseCreationModel),
+                        canSend = if (ws == null) !importingDocument && targetReady && options != null && !remoteHomeSubmitting && !customUnavailable else cloudFileChecks == 0 && !cloudSubmitting && !ws.writing && (if (cloudDetail) ws.canContinue && !ws.followModelNeedsReview else ws.canChooseCreationModel),
                         canStartVoiceInput = targetReady && !composerSubmitting && !customUnavailable,
                         onAttachment = {
                             if (canAddFiles) {
@@ -2580,7 +2589,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 composerFiles.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (ws != null) discardCloudUploads()
                                     if (composerFiles.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "new_task", "attachment_count" to 1)
-                                    if (attachment.temporary) attachment.uri?.let(::deleteTemporaryAttachment)
+                                    releaseAttachment(attachment)
                                 } }
                             }
                         }},
@@ -3605,7 +3614,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                 } == true)
                 val preview = loadImagePreview(uri, cancellation)
                 cancellation.throwIfCanceled()
-                HomeAttachment(UUID.randomUUID().toString(), "图片", true, uri, preview)
+                HomeAttachment(UUID.randomUUID().toString(), "图片", true, uri, preview,
+                    draftFile = if (cloudInput) null else RemoteDraftFile(cacheDir))
             }
             AlbumMediaPolicy.Kind.VIDEO -> {
                 if (!cloudInput) check(AlbumMediaPolicy.validSize(metadata?.second))
@@ -3614,7 +3624,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                     asset.createInputStream().use { it.read() >= 0 }
                 } == true)
                 HomeAttachment(UUID.randomUUID().toString(), AlbumMediaPolicy.videoName(name, mime),
-                    false, uri, originalMimeType = mime, cloudMetadata = metadata?.second?.takeIf { it > 0 }?.let { AlbumMediaPolicy.videoName(name, mime) to it })
+                    false, uri, originalMimeType = mime, cloudMetadata = metadata?.second?.takeIf { it > 0 }?.let { AlbumMediaPolicy.videoName(name, mime) to it },
+                    draftFile = if (cloudInput) null else RemoteDraftFile(cacheDir))
             }
             null -> error("Unsupported media")
         }
@@ -3638,6 +3649,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         val directory = File(cacheDir, "camera-attachments").apply { mkdirs() }
         val file = File.createTempFile("camera-", ".jpg", directory)
         return FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    }
+
+    private fun clearHomeAttachments() {
+        attachments.forEach(::releaseAttachment)
+        attachments.clear()
+    }
+
+    private fun releaseAttachment(attachment: HomeAttachment) {
+        attachment.draftFile?.close()
+        if (attachment.temporary) attachment.uri?.let(::deleteTemporaryAttachment)
     }
 
     private fun deleteTemporaryAttachment(uri: Uri) {
@@ -3684,9 +3705,64 @@ class MainActivity : AdaptiveOrientationActivity() {
         } finally { cloudFileChecks-- }
     }
 
-    private fun fileAttachment(uri: Uri): HomeAttachment {
+    @Composable
+    private fun rememberDesktopDocumentImport(
+        destination: String, page: String, isCurrent: () -> Boolean,
+        add: (HomeAttachment) -> Unit, report: (String) -> Unit,
+    ): Pair<Boolean, (Uri) -> Unit> {
+        val scope = rememberCoroutineScope()
+        var job by remember(destination) { mutableStateOf<Job?>(null) }
+        DisposableEffect(destination) { onDispose { job?.cancel() } }
+        if (job != null) {
+            var showProgress by remember { mutableStateOf(false) }
+            LaunchedEffect(job) { delay(350); showProgress = true }
+            if (showProgress) LobsterAlertDialog(
+                onDismissRequest = { job?.cancel() },
+                title = { Text(t("正在读取附件…")) },
+                text = { Text(t("正在读取所选内容，云端内容可能需要下载。可取消后重新选择。")) },
+                confirmButton = { LobsterPrimaryButton(onClick = { job?.cancel() }) { Text(t("取消")) } },
+            )
+        }
+        return (job != null) to { uri ->
+            if (job == null && isCurrent()) {
+                val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "add", "page" to page, "resource_source" to "file")
+                job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    val draft = RemoteDraftFile(cacheDir)
+                    var accepted = false
+                    try {
+                        val item = kotlinx.coroutines.withTimeoutOrNull(120_000) {
+                            val signal = android.os.CancellationSignal()
+                            AlbumReadOperation.read(onCancel = { signal.cancel() }) {
+                                fileAttachment(uri, draft, signal)
+                            }
+                        } ?: error("Document import timed out")
+                        ensureActive()
+                        if (!isDestroyed && isCurrent()) {
+                            add(item)
+                            accepted = true
+                        }
+                        analytics.record("end", if (accepted) "success" else "cancelled", "attachment_count" to if (accepted) 1 else 0)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        analytics.record("end", "cancelled", "attachment_count" to 0)
+                        throw cancelled
+                    } catch (error: Exception) {
+                        analytics.record("end", "failed", "attachment_count" to 0)
+                        if (!isDestroyed && isCurrent()) report(t(if (error is RemoteDraftFile.TooLarge)
+                            "单个附件大小超过当前客户端允许的上限。" else "无法读取所选附件，请重新选择。"))
+                    } finally {
+                        if (!accepted) draft.close()
+                        job = null
+                    }
+                }
+                job?.start()
+            }
+        }
+    }
+
+    private fun fileAttachment(uri: Uri, draft: RemoteDraftFile? = null,
+        signal: android.os.CancellationSignal? = null): HomeAttachment {
         val metadata = runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null, signal)?.use { cursor ->
                 if (!cursor.moveToFirst()) return@use null
                 val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -3696,6 +3772,15 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         }.getOrNull()
         val video = metadata?.first?.let { DownloadedVideo.verify(this, uri, it) }
+        if (draft != null) {
+            signal?.throwIfCanceled()
+            val name = video ?: metadata?.first?.takeIf { it.isNotBlank() }?.take(180) ?: "文件"
+            val mime = video?.let(DownloadedVideo::mime) ?: runCatching { contentResolver.getType(uri) }.getOrNull()
+                ?: mimeTypeForName(name)
+            val asset = checkNotNull(contentResolver.openAssetFileDescriptor(uri, "r", signal))
+            asset.use { it.createInputStream().use { input -> draft.importDocument(name, mime, input) } }
+            return HomeAttachment(UUID.randomUUID().toString(), video ?: name.take(80), false, draftFile = draft)
+        }
         if (video != null) return HomeAttachment(UUID.randomUUID().toString(), video, false, uri,
             originalMimeType = DownloadedVideo.mime(video), cloudMetadata = metadata.second?.let { video to it })
         return HomeAttachment(UUID.randomUUID().toString(), metadata?.first?.take(80) ?: "文件", false, uri,
@@ -5193,9 +5278,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 runCatching { commandStore.saveDraft(owner.userId, "__new__", "") }
                             }
                             attachments.removeAll { it.id in submittedAttachmentIds }
-                            submittedAttachments.filter { it.temporary }.forEach { attachment ->
-                                attachment.uri?.let(::deleteTemporaryAttachment)
-                            }
+                            submittedAttachments.forEach(::releaseAttachment)
                             remoteHomeSubmitting = false
                             remoteHomeSubmissionStatus = null
                             if (screen == Screen.SESSION_DETAIL && selectedSession?.id == sessionId) {
@@ -5219,9 +5302,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 remoteHomeActiveOperationGeneration = null
             }
             if (submissionGeneration != remoteHomeSubmissionGeneration) {
-                submittedAttachments.filter { it.temporary && attachments.none { current -> current.id == it.id } }.forEach { attachment ->
-                    attachment.uri?.let(::deleteTemporaryAttachment)
-                }
+                submittedAttachments.filter { item -> attachments.none { it.id == item.id } }.forEach(::releaseAttachment)
             }
             if (!isCurrentHomeSubmission(submissionGeneration, owner.userId)) {
                 Log.i("LobsterRemote", "Home submission result discarded after cancellation or account change generation=$submissionGeneration")
@@ -5405,7 +5486,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         } else CloudUploadFile(stageHomeAttachment(file))
     }
 
-    private fun stageHomeAttachment(attachment: HomeAttachment): RemoteUploadInput {
+    private fun stageHomeAttachment(attachment: HomeAttachment): RemoteUploadInput =
+        attachment.draftFile?.upload { prepareAttachment(attachment) } ?: prepareAttachment(attachment)
+
+    private fun prepareAttachment(attachment: HomeAttachment): RemoteUploadInput {
         val uri = attachment.uri
         if (uri != null) {
             attachment.originalMimeType?.let { mime ->
@@ -5493,7 +5577,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         while (true) {
             val count = input.read(buffer)
             if (count < 0) break
-            check(output.size() + count <= 64 * 1024 * 1024) { "单个附件大小超过当前客户端允许的上限。" }
+            check(output.size() + count <= RemoteDraftFile.MAX_BYTES) { "单个附件大小超过当前客户端允许的上限。" }
             output.write(buffer, 0, count)
         }
         check(output.size() > 0) { "无法读取所选附件，请重新选择。" }
@@ -5844,8 +5928,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         clearRemoteDevices()
         feedbackState.reset()
         remoteHomeActiveOperationGeneration = null
-        attachments.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
-        attachments.clear()
+        clearHomeAttachments()
         pendingCameraUri?.let(::deleteTemporaryAttachment)
         pendingCameraUri = null
         pendingCameraDestination = null
@@ -7397,30 +7480,19 @@ class MainActivity : AdaptiveOrientationActivity() {
             requestedAlbumDestination = null
             if (destination == albumDestination) importAlbum(uris)
         }
+        fun currentDocumentDestination() = "detail:${user?.ownerId}:${selectedSession?.id}:$screen:${AppConfiguration.environment.name}:$remoteDetailEpoch"
+        val documentDestination = currentDocumentDestination()
+        val (importingDocument, importDocument) = rememberDesktopDocumentImport(
+            documentDestination, "conversation",
+            isCurrent = { screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id &&
+                currentDocumentDestination() == documentDestination },
+            add = { remoteDetailAttachments.add(it) }, report = { attachmentFailure(it) },
+        )
+        var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
         val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "add", "page" to "conversation", "resource_source" to "file")
-                lifecycleScope.launch {
-                    runCatching { withContext(Dispatchers.IO) { fileAttachment(uri) } }
-                        .onSuccess { attachment ->
-                            if (screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id) {
-                                remoteDetailAttachments.add(attachment)
-                                analytics.success("attachment_count" to 1)
-                            } else {
-                                analytics.record("end", "cancelled", "attachment_count" to 0)
-                            }
-                        }
-                        .onFailure { error ->
-                            if (error is java.util.concurrent.CancellationException) {
-                                analytics.failure(error)
-                                throw error
-                            }
-                            analytics.record("end", "failed", "attachment_count" to 0)
-                            attachmentFailure("所选文件无法读取，请重新选择。")
-                        }
-                }
-            }
+            val expected = fileDestination
+            fileDestination = null
+            if (uri != null && expected == documentDestination) importDocument(uri)
         }
         val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
             val uri = pendingRemoteDetailCameraUri
@@ -7639,7 +7711,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         placeholder = detailLock ?: "分配一个任务或提问任何问题",
                         inputLocked = lockedEmpty,
                         onLockedTap = { detailLock?.let { toast(t(it)) } },
-                        attachmentEnabled = !session.id.startsWith("pending:"),
+                        attachmentEnabled = !importingDocument && !session.id.startsWith("pending:"),
                         inlineModel = if (lockedEmpty || session.id.startsWith("pending:") || !supportsInputV2) null else {{
                             val label = when {
                                 selectedDetailModel != null -> listOfNotNull(selectedDetailModel.displayName,
@@ -7658,7 +7730,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             }
                         }},
                         hasAttachments = remoteDetailAttachments.isNotEmpty(),
-                        canSend = detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
+                        canSend = !importingDocument && detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
                         canStartVoiceInput = !lockedEmpty && !remoteCommandBusy,
                         onAttachment = {
                             focusManager.clearFocus(); keyboardController?.hide()
@@ -7695,7 +7767,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 remoteDetailAttachments.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (remoteDetailAttachments.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "conversation", "attachment_count" to 1)
-                                    if (attachment.temporary) attachment.uri?.let(::deleteTemporaryAttachment)
+                                    releaseAttachment(attachment)
                                 } }
                             }
                         }},
@@ -8064,6 +8136,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 },
                 onFile = {
                     showRemoteDetailAttachmentMenu = false
+                    fileDestination = documentDestination
                     file.launch(arrayOf("*/*"))
                 },
             )
@@ -10324,10 +10397,17 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private fun releaseConfirmedAttachments(pending: RemotePendingSend, messageVisible: Boolean = false) {
+        val ids = detailDraftSubmission.takeConfirmed(pending, messageVisible)
+        if (ids.isEmpty()) return
+        val sent = remoteDetailAttachments.filter { it.id in ids }
+        remoteDetailAttachments.removeAll(sent)
+        sent.forEach(::releaseAttachment)
+    }
+
     private fun clearRemoteDetailAttachments() {
-        remoteDetailAttachments.filter { it.temporary }.forEach { attachment ->
-            attachment.uri?.let(::deleteTemporaryAttachment)
-        }
+        detailDraftSubmission.clear()
+        remoteDetailAttachments.forEach(::releaseAttachment)
         remoteDetailAttachments.clear()
         pendingRemoteDetailCameraUri?.let(::deleteTemporaryAttachment)
         pendingRemoteDetailCameraUri = null
@@ -10910,6 +10990,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (commandGeneration == remoteCommandGeneration &&
                         epoch == remoteDetailEpoch && selectedSession?.id == session.id) {
                         pending?.let {
+                            detailDraftSubmission.bind(it.id, submittedAttachmentIds)
                             detailModelDraftSubmission.bind(preparationId, it.id)
                             remoteOptimisticContinuation = remoteOptimisticContinuation?.copy(commandId = it.id)
                         }
@@ -10928,10 +11009,6 @@ class MainActivity : AdaptiveOrientationActivity() {
             remoteCommandBusy = false
             remoteDetailSubmissionStatus = null
             result.onSuccess { command ->
-                remoteDetailAttachments.removeAll { it.id in submittedAttachmentIds }
-                submittedAttachments.filter { it.temporary }.forEach { attachment ->
-                    attachment.uri?.let(::deleteTemporaryAttachment)
-                }
                 pending?.let { applyRemoteCommandResult(ownerId, it, command) }
             }
                 .onFailure { failure ->
@@ -11119,6 +11196,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (user?.userId == ownerId && selectedSession?.id == pending.sessionId &&
             remotePendingSend?.id == pending.id) {
+            detailDraftSubmission.clear()
             detailModelDraftSubmission.observe(pending.id, "rejected")
             remotePendingSend = null
             if (remoteDetailDraft.isBlank()) updateRemoteDetailDraft(pending.text)
@@ -11163,6 +11241,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (user?.userId != ownerId || selectedSession?.id != pending.sessionId) return
         remotePendingSend = updated
+        releaseConfirmedAttachments(updated)
         detailModelDraftSubmission.observe(updated.id, updated.status)
         reconcileDetailModelDraft()
         if (remoteOptimisticContinuation?.commandId == updated.id) {
@@ -11410,6 +11489,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         !RemoteRunControlResolver.commandRunIsNewerThanProjection(
                             pending, commandMessage, projectedSession, remoteMessages)) {
                         if (runCatching { remoteCommandStore.removePending(ownerId, session.id) }.isSuccess) {
+                            releaseConfirmedAttachments(pending, messageVisible = true)
                             remotePendingSend = null
                             remoteCommandError = null
                         } else {
@@ -12886,6 +12966,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (logoutProvider) runCatching { LoginGateway.logout(this@MainActivity) }
         accounts.clear()
+        clearHomeAttachments()
         user = null
         feedbackState.configure(null)
         FeedbackDiagnostics.configure(applicationContext, null)

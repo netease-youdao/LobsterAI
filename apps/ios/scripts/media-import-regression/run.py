@@ -17,7 +17,8 @@ prepare_core(repo, root)
 shutil.copy(repo / "LobsterAI/App/StorageMaintenance.swift", root)
 shutil.copy(repo / "LobsterAI/Remote/WrappedVideoFile.swift", root)
 source = (repo / 'LobsterAI/Home/HomeView.swift').read_text()
-prefix = source[:source.index('struct HomeView:')].replace('import Toaster', '')
+prefix = source[:source.index('extension CloudCatalog.InputPolicy')].replace('import Toaster', '')
+prefix += source[source.index('enum HomeAttachmentPolicy'):source.index('struct HomeView:')]
 media = source[source.index('/// Owns the copy'):source.index('private enum ComposerTextStyle')]
 (root / 'Production.swift').write_text(prefix + media)
 shutil.copy(Path(__file__).with_name('MediaImportTests.swift'), root)
@@ -28,13 +29,12 @@ enum L10n {
  static func source(_ key: String, _ args: CVarArg...) -> String { key }
 }
 enum AppLog { static let renderer = OSLog.default }
-struct RemoteUploadAttachment {
- enum Intent { case image, file }
- let mimeType: String
- static func stage(fileName: String, mimeType: String, data: Data, intent: Intent) throws -> Self { Self(mimeType: mimeType) }
- static func stage(fileName: String, mimeType: String, sourceURL: URL, intent: Intent) throws -> Self { Self(mimeType: mimeType) }
-}
 """)
+# Exercise the same per-attempt staging, hashing and cleanup used by desktop sends.
+models = (repo / 'LobsterAI/Remote/RemoteSessionModels.swift').read_text()
+intent = models[models.index('enum RemotePreparationAttachmentIntent:'):models.index('struct RemotePreparationAttachment:')]
+upload = models[models.index('struct RemoteUploadAttachment:'):models.index('enum RemoteArtifactFileError:')]
+(root / 'Upload.swift').write_text('import Foundation\nimport CryptoKit\n' + intent + upload)
 (root / 'create.rb').write_text('''require 'xcodeproj'
 root = ARGV.fetch(0)
 p = Xcodeproj::Project.new("#{root}/MediaImport.xcodeproj")

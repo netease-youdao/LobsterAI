@@ -334,7 +334,8 @@ private struct RemoteSessionCreateComposer: View {
                 placeholder: L10n.text("home.input.placeholder"),
                 voiceInput: voiceInput,
                 attachments: $attachments,
-                canSend: viewModel.isNetworkAvailable && !viewModel.isSubmittingCommand && !isPreparingAttachments,
+                canSend: viewModel.isNetworkAvailable && activeAttachmentPicker != .file
+                    && !viewModel.isSubmittingCommand && !isPreparingAttachments,
                 canStartVoiceInput: !viewModel.isSubmittingCommand && !isPreparingAttachments,
                 onEditingEnded: persistDraft,
                 toggleAttachmentMenu: toggleAttachmentMenu,
@@ -352,8 +353,7 @@ private struct RemoteSessionCreateComposer: View {
                 picker: $activeAttachmentPicker,
                 photoSelectionLimit: remainingImageSlots,
                 addImages: addImages,
-                addFile: addFile,
-                addVideo: { attachments.append($0) },
+                addFile: { attachments.append($0) },
                 reportError: reportAttachmentError,
                 modalPresentationStyle: .overFullScreen
             )
@@ -538,8 +538,6 @@ private struct RemoteSessionCreateComposer: View {
             .image(id: UUID(), image: $0)
         })
     }
-
-    private func addFile(_ url: URL) { attachments.append(.file(id: UUID(), url: url)) }
 
     private func reportAttachmentError(title: String = L10n.source("无法添加附件"), message: String) {
         attachmentErrorTitle = title
@@ -1377,7 +1375,6 @@ private struct RemoteConversationDetail: View {
                     photoSelectionLimit: self.remainingImageSlots,
                     addImages: self.addImages,
                     addFile: self.addFile,
-                    addVideo: { self.attachments.append($0) },
                     reportError: self.reportAttachmentError,
                     modalPresentationStyle: .overFullScreen,
                     analyticsPage: "conversation"
@@ -3532,6 +3529,7 @@ private struct RemoteConversationDetail: View {
                 voiceInput: detailVoiceInput,
                 attachments: $attachments,
                 canSend: viewModel.canContinueCurrentSession
+                    && activeAttachmentPicker != .file
                     && !viewModel.isSubmittingCommand
                     && !isPreparingAttachments,
                 canStartVoiceInput: !isInputVisuallyLocked
@@ -4028,8 +4026,8 @@ private struct RemoteConversationDetail: View {
                images.count, accepted.count, attachments.count)
     }
 
-    private func addFile(_ url: URL) {
-        attachments.append(.file(id: UUID(), url: url))
+    private func addFile(_ attachment: HomeAttachment) {
+        attachments.append(attachment)
         os_log("Remote conversation file added; total=%{public}d",
                log: AppLog.renderer, type: .info, attachments.count)
     }
