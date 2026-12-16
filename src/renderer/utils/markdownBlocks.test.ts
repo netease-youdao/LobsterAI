@@ -285,3 +285,103 @@ describe('chunk batching, intrinsic height estimation, and deferred hydration th
     expect(splitFence).toHaveLength(1);
   });
 });
+
+describe('oversized atomic blocks in settled Markdown documents', () => {
+  const createCodeBody = (indent: string, newline = '\n'): string => {
+    const line = `${indent}const message = 'keep the complete code block';`;
+    const lineCount = Math.ceil(
+      (LARGE_MARKDOWN_SINGLE_BLOCK_SPLIT_THRESHOLD + 8192) / (line.length + newline.length),
+    );
+    return Array.from({ length: lineCount }, () => line).join(newline);
+  };
+
+  const expectAtomicChunk = (structured: string, newline = '\n'): string => {
+    const document = ['Before.', structured, 'Following prose. '.repeat(3000)].join(`${newline}${newline}`);
+    expect(document.length).toBeGreaterThan(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD);
+    expect(structured.length).toBeGreaterThan(LARGE_MARKDOWN_SINGLE_BLOCK_SPLIT_THRESHOLD);
+
+    const originalBlocks = splitMarkdownIntoBlocks(document);
+    expect(originalBlocks).toHaveLength(3);
+    const atomicBlock = originalBlocks[1];
+    expect(atomicBlock.content).toContain(structured);
+
+    const splitBlocks = splitOversizedPlainBlocks(originalBlocks);
+    const structuredBlocks = splitBlocks.filter(block => (
+      block.start >= atomicBlock.start && block.start < atomicBlock.end
+    ));
+    // The complete content, offsets and stable key must reach the same parser.
+    expect(structuredBlocks).toEqual([atomicBlock]);
+
+    const chunks = groupMarkdownBlocksIntoChunks(splitBlocks);
+    const structuredChunks = chunks.filter(chunk => (
+      chunk.blocks.some(block => block.start === atomicBlock.start)
+    ));
+    expect(structuredChunks).toHaveLength(1);
+    expect(structuredChunks[0].blocks).toEqual([atomicBlock]);
+    expect(structuredChunks[0].content).toBe(atomicBlock.content);
+    return structuredChunks[0].content;
+  };
+
+  test.each([
+    ['ordered list', '1.', '2.', '   ', '\n'],
+    ['unordered list', '-', '-', '  ', '\n'],
+    ['unordered list with CRLF', '-', '-', '  ', '\r\n'],
+  ])('keeps a large %s and its nested fence in one chunk', (_name, first, second, indent, newline) => {
+    const opening = `${indent}\`\`\`ts`;
+    const closing = `${indent}\`\`\``;
+    const secondItem = `${second} Second item`;
+    const structured = [
+      `${first} First item`,
+      '',
+      opening,
+      createCodeBody(indent, newline),
+      closing,
+      '',
+      secondItem,
+    ].join(newline);
+
+    const chunk = expectAtomicChunk(structured, newline);
+    const lines = chunk.split(/\r?\n/).map(line => line.replace(/\r$/, ''));
+    expect(lines.filter(line => line === opening)).toHaveLength(1);
+    expect(lines.filter(line => line === closing)).toHaveLength(1);
+    expect(lines[lines.length - 2]).toBe('');
+    expect(lines[lines.length - 1]).toBe(secondItem);
+  });
+
+  test.each([
+    ['four spaces', '    '],
+    ['a tab', '\t'],
+  ])('keeps a large code block indented with %s in one chunk', (_name, indent) => {
+    expectAtomicChunk(createCodeBody(indent));
+  });
+
+  test('continues splitting a large plain paragraph with an indented continuation', () => {
+    const line = 'Ordinary prose keeps its existing plain-wall splitting behavior.\n';
+    const content = [
+      'Plain paragraph starts here.',
+      line.repeat(700).trimEnd(),
+      '    An indented continuation does not start a new block here.',
+      line.repeat(700).trimEnd(),
+    ].join('\n');
+    const originalBlocks = splitMarkdownIntoBlocks(content);
+    expect(content.length).toBeGreaterThan(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD);
+    expect(originalBlocks).toHaveLength(1);
+
+    const splitBlocks = splitOversizedPlainBlocks(originalBlocks);
+    expect(splitBlocks.length).toBeGreaterThan(3);
+    expect(splitBlocks.map(block => block.content).join('\n')).toBe(content);
+    expect(groupMarkdownBlocksIntoChunks(splitBlocks).length).toBeGreaterThan(1);
+  });
+
+  test('preserves an ordinary short loose list', () => {
+    const content = '- First item\n\n  Continued text\n\n- Second item';
+    const originalBlocks = splitMarkdownIntoBlocks(content);
+    expect(originalBlocks).toHaveLength(1);
+    expect(splitOversizedPlainBlocks(originalBlocks)).toEqual(originalBlocks);
+  });
+
+  test('continues preserving large top-level tilde fences', () => {
+    const content = `~~~ts\n${createCodeBody('')}\n~~~`;
+    expectAtomicChunk(content);
+  });
+});

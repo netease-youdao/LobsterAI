@@ -487,8 +487,11 @@ export const scanMarkdownDocumentMetadata = (content: string): MarkdownMetadataS
 };
 
 const isAtomicSpecialBlock = (blockContent: string): boolean => {
+  // Preserve the indentation that distinguishes code blocks from prose.
+  const firstLine = blockContent.split('\n', 1)[0];
   const trimmed = blockContent.trimStart();
-  return trimmed.startsWith('```')
+  return classifyBlockStart(firstLine) !== BlockKind.Other
+    || trimmed.startsWith('```')
     || trimmed.startsWith('~~~')
     || trimmed.startsWith('$$')
     || trimmed.startsWith('\\[')
