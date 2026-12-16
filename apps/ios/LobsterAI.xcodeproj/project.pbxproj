@@ -35,6 +35,7 @@
 		A30000000000000000000002 /* HomeContentProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000012 /* HomeContentProvider.swift */; };
 		A30000000000000000000003 /* HomeViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000013 /* HomeViewModel.swift */; };
 		A30000000000000000000004 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000014 /* HomeView.swift */; };
+		BC91EE8C74AB46BBAA6A0512 /* MobilePromotions.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC91EE8C74AB46BBAA6A0513 /* MobilePromotions.swift */; };
 		A30000000000000000000005 /* VoiceInputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000015 /* VoiceInputController.swift */; };
 		A40000000000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000015 /* Assets.xcassets */; };
 		A40000000000000000000002 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000016 /* LaunchScreen.storyboard */; };
@@ -44,6 +45,7 @@
 		A60000000000000000000003 /* ProfileViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000013 /* ProfileViewModel.swift */; };
 		A60000000000000000000004 /* ProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000014 /* ProfileView.swift */; };
 		A60000000000000000000005 /* PurchaseView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000015 /* PurchaseView.swift */; };
+		B6FAD9FDE24E4C5085EC31E3 /* AppleRefundReviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A68FDA5238149F4991CB36F /* AppleRefundReviewView.swift */; };
 		A70000000000000000000001 /* RemoteModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000011 /* RemoteModels.swift */; };
 		A70000000000000000000002 /* RemoteAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000012 /* RemoteAPIClient.swift */; };
 		A70000000000000000000003 /* RemoteCredentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000013 /* RemoteCredentials.swift */; };
@@ -257,6 +259,7 @@
 		A30000000000000000000012 /* HomeContentProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeContentProvider.swift; sourceTree = "<group>"; };
 		A30000000000000000000013 /* HomeViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeViewModel.swift; sourceTree = "<group>"; };
 		A30000000000000000000014 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		BC91EE8C74AB46BBAA6A0513 /* MobilePromotions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobilePromotions.swift; sourceTree = "<group>"; };
 		A30000000000000000000015 /* VoiceInputController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceInputController.swift; sourceTree = "<group>"; };
 		A3515F9C2FB4CE1432243106 /* Pods_LobsterAI.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_LobsterAI.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		A50000000000000000000011 /* AppDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDiagnostics.swift; sourceTree = "<group>"; };
@@ -265,6 +268,7 @@
 		A60000000000000000000013 /* ProfileViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileViewModel.swift; sourceTree = "<group>"; };
 		A60000000000000000000014 /* ProfileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileView.swift; sourceTree = "<group>"; };
 		A60000000000000000000015 /* PurchaseView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PurchaseView.swift; sourceTree = "<group>"; };
+		4A68FDA5238149F4991CB36F /* AppleRefundReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleRefundReviewView.swift; sourceTree = "<group>"; };
 		A70000000000000000000011 /* RemoteModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteModels.swift; sourceTree = "<group>"; };
 		A70000000000000000000012 /* RemoteAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAPIClient.swift; sourceTree = "<group>"; };
 		A70000000000000000000013 /* RemoteCredentials.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteCredentials.swift; sourceTree = "<group>"; };
@@ -524,6 +528,7 @@
 				A30000000000000000000012 /* HomeContentProvider.swift */,
 				A30000000000000000000013 /* HomeViewModel.swift */,
 				A30000000000000000000014 /* HomeView.swift */,
+				BC91EE8C74AB46BBAA6A0513 /* MobilePromotions.swift */,
 				A30000000000000000000015 /* VoiceInputController.swift */,
 			);
 			path = Home;
@@ -549,6 +554,7 @@
 				AD2300000000000000000100 /* UsageModels.swift */,
 				AA0100000000000000000012 /* ProfileFontSizeView.swift */,
 				A60000000000000000000015 /* PurchaseView.swift */,
+				4A68FDA5238149F4991CB36F /* AppleRefundReviewView.swift */,
 				F10000000000000000000105 /* AppleIAPCoordinator.swift */,
 				F10000000000000000000104 /* AppleIAPRecoveryStore.swift */,
 				F10000000000000000000103 /* AppleIAPStore.swift */,
@@ -937,6 +943,7 @@
 				1B647F6D52B8445E8E107532 /* VoiceHoldTrackingState.swift in Sources */,
 				B9E8C4FC01EA4DE9B4B93F83 /* VoiceHoldTouchSurface.swift in Sources */,
 				A30000000000000000000004 /* HomeView.swift in Sources */,
+				BC91EE8C74AB46BBAA6A0512 /* MobilePromotions.swift in Sources */,
 				A30000000000000000000005 /* VoiceInputController.swift in Sources */,
 				A60000000000000000000001 /* ProfileModels.swift in Sources */,
 				A60000000000000000000002 /* ProfileContentProvider.swift in Sources */,
@@ -955,6 +962,7 @@
 				AD2300000000000000000000 /* UsageModels.swift in Sources */,
 				AA0100000000000000000002 /* ProfileFontSizeView.swift in Sources */,
 				A60000000000000000000005 /* PurchaseView.swift in Sources */,
+				B6FAD9FDE24E4C5085EC31E3 /* AppleRefundReviewView.swift in Sources */,
 				F10000000000000000000205 /* AppleIAPCoordinator.swift in Sources */,
 				F10000000000000000000204 /* AppleIAPRecoveryStore.swift in Sources */,
 				F10000000000000000000203 /* AppleIAPStore.swift in Sources */,

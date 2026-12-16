@@ -45,10 +45,11 @@ private const val UsageDisclosureDurationMillis = 240
 @Composable private fun usagePalette(): DrawerPalette = drawerPalette().copy(
     secondary = if (isSystemInDarkTheme()) LobsterColors.DarkCatalogSecondaryText else LobsterColors.CatalogSecondaryText)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, modifier: Modifier = Modifier,
     activityOnly: Boolean = false, initialBalance: String? = null, onUpgrade: (() -> Unit)? = null,
+    onTrial: (() -> Unit)? = null,
     state: UsageState = remember(api) { UsageState(api, { Log.i("LobsterUsage", it) }) },
     onBalanceChanged: (String) -> Unit = {}, onLogin: () -> Unit) {
     LaunchedEffect(state.balance) {
@@ -89,13 +90,20 @@ internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, mod
             verticalArrangement=Arrangement.spacedBy(0.dp)) {
             if (!activityOnly) {
                 item("balance") { UsageCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // Flow the action below the balance when a large number or text size needs the width.
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(text("balance"), color = colors.secondary, style = LobsterTypography.SecondaryBody)
                             Text(state.balance?.total?.let(UsageFormat::credits) ?: initialBalance ?: "—", style = LobsterTypography.DisplayTitle)
                         }
-                        onUpgrade?.let { upgrade ->
-                            Button(onClick = upgrade, modifier = Modifier.heightIn(min = 36.dp),
+                        if (onTrial != null) {
+                            Box(Modifier.align(Alignment.CenterVertically)) {
+                                TrialEntry(language, compact = true, onClick = onTrial)
+                            }
+                        } else if (onUpgrade != null) {
+                            Button(onClick = onUpgrade, modifier = Modifier.align(Alignment.CenterVertically).heightIn(min = 36.dp),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                                 colors = primaryActionButtonColors()) {
                                 Text(storageText("升级", "Upgrade", language),
@@ -103,9 +111,9 @@ internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, mod
                             }
                         }
                     }
-                    onUpgrade?.let { upgrade ->
+                    if (onTrial == null && onUpgrade != null) {
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(profileCanvas())
-                            .clickable(role = Role.Button, onClick = upgrade).heightIn(min = 44.dp).padding(horizontal = 12.dp),
+                            .clickable(role = Role.Button, onClick = onUpgrade).heightIn(min = 44.dp).padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             LobsterIcon(LobsterIconName.Sparkles, 13.5.dp, tint = colors.primary)
                             Text(storageText("升级解锁更多积分与权益", "Upgrade for more credits and benefits", language),

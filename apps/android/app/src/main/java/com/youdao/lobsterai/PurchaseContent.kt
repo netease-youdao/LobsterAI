@@ -88,6 +88,7 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
     catalog: PurchasePlanLoading = HttpPurchasePlanCatalog,
     wechatCheckout: (@Composable (PurchasePlan?) -> Unit)? = null,
     currentPlanId: String? = null,
+    checkoutPrices: Map<String, SubscriptionPrice>? = emptyMap(),
     onAgreement: (String, String) -> Unit) {
     var plans by remember { mutableStateOf(emptyList<PurchasePlan>()) }
     var loading by remember { mutableStateOf(true) }
@@ -186,9 +187,13 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
     }
     var selectedTier by remember(environment) { mutableStateOf<String?>(null) }
     val choices = remember(environment) { androidx.compose.runtime.mutableStateMapOf<String, String>() }
-    val tiers = remember(plans, campaign, language, serverDriven) {
+    val tiers = remember(plans, campaign, language, serverDriven, checkoutPrices) {
+        if (checkoutPrices == null) return@remember emptyList<PurchasePlanTier>()
         val active = if (serverDriven) null else campaign
-        purchasePlanTiers(if (active == null) plans else plans.map { active.applyTo(it, language) })
+        purchasePlanTiers(plans.map { plan ->
+            val priced = checkoutPrices[plan.id]?.applyTo(plan) ?: plan
+            active?.applyTo(priced, language) ?: priced
+        })
     }
     val planIndex = tiers.indexOfFirst { it.key == selectedTier }.takeIf { it >= 0 }
         ?: tiers.indexOfFirst { it.key == "advanced" }.coerceAtLeast(0)
@@ -309,7 +314,7 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                         val subtitle = plan?.monthlyPresentation?.subscriptionText ?: L10n.source("每月自动续订，可随时取消。")
                         Text(subtitle, color = muted, style = LobsterTypography.SecondaryBody)
                     }
-                    if (loading) {
+                    if (loading || checkoutPrices == null) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             repeat(3) { Spacer(Modifier.weight(1f).height(122.dp).profileCard(16)) }
                         }
@@ -506,15 +511,20 @@ private fun SubscriptionPlanSelector(items: List<PurchasePlan>, selectedIndex: I
         ?: if (english) "${item.points} credits monthly" else "${item.points}积分每月"
     val summaryStyle = LobsterTypography.Caption.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
     val measurer = rememberTextMeasurer()
-    val widestSummary = items.maxOfOrNull {
-        measurer.measure(creditSummary(it), summaryStyle.copy(fontWeight = FontWeight.Medium), maxLines = 1).size.width
+    val widestSummary = items.maxOfOrNull { item ->
+        val credits = measurer.measure(creditSummary(item), summaryStyle.copy(fontWeight = FontWeight.Medium), maxLines = 1).size.width
+        val employee = item.checkoutPrice?.discount?.let {
+            measurer.measure("${it.label}  ${subscriptionMoney(it.originalFen)}", summaryStyle, maxLines = 1).size.width
+        } ?: 0
+        maxOf(credits, employee)
     } ?: 0
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val visibleCount = items.size.coerceAtLeast(1)
         val fittedWidth = (maxWidth - 10.dp * (visibleCount - 1)) / visibleCount
         val minimumWidth = (132 * scale).dp
         val itemWidth = maxOf(minimumWidth, fittedWidth, with(density) { widestSummary.toDp() } + 27.dp)
-        val itemHeight = (122 * scale).dp
+        val hasDiscount = items.any { it.checkoutPrice?.discount != null }
+        val itemHeight = ((if (hasDiscount) 142 else 122) * scale).dp
         LaunchedEffect(selectedIndex, itemWidth, maxWidth) {
             // Wait for measurement so the initial selection doesn't hide earlier plans.
             withFrameNanos { }
@@ -561,6 +571,13 @@ private fun SubscriptionPlanSelector(items: List<PurchasePlan>, selectedIndex: I
                                 if (result.hasVisualOverflow && priceScale > 0.72f) priceScale = (priceScale - 0.05f).coerceAtLeast(0.72f)
                             },
                             style = LobsterTypography.SectionTitle.copy(lineHeight = 27.sp))
+                        item.checkoutPrice?.discount?.let { discount ->
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Text(discount.label, color = purchaseBadgeText(), style = summaryStyle, maxLines = 1)
+                                Text(subscriptionMoney(discount.originalFen), color = muted, textDecoration = TextDecoration.LineThrough,
+                                    style = summaryStyle, maxLines = 1)
+                            }
+                        }
                         Spacer(Modifier.height(4.dp))
                         Text(creditSummary(item), maxLines = 1, color = if (chosen) ink.copy(alpha = .75f) else muted,
                             style = summaryStyle.copy(fontWeight = if (chosen) FontWeight.Medium else FontWeight.Normal))

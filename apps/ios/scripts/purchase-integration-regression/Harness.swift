@@ -27,6 +27,18 @@ final class LobsterLegalDocumentPresenter {
     func present(url: URL, title: String) {}
 }
 @MainActor final class FixtureAPI: AppleIAPServing {
+    private var refundAllowed = true
+    private var consentRevision = 1
+    func refundReview(_ change: IAPRefundChange?, user: LoginUser) async throws -> IAPRefundReview {
+        if case let .consent(allowed, revision)? = change {
+            guard revision == String(consentRevision) else { throw IAPError.invalidResponse }
+            if refundAllowed != allowed { consentRevision += 1 }
+            refundAllowed = allowed
+        }
+        return .init(policyVersion: 1, consentRevision: String(consentRevision), allowed: refundAllowed,
+                     capPercent: 50, offsetsEnabled: true, cases: [])
+    }
+
     private var catalogReads = 0
     private var entitlementReads = 0
     var renewalPhase = 0
@@ -64,7 +76,7 @@ final class LobsterLegalDocumentPresenter {
             displayName: "标准版", subscriptionGroupId: "group", period: "P1M", creditsPerPeriod: "5000", planId: "1",
             mainCreditsPerPeriod: "5000", bonusCreditsPerPeriod: "0", entitlementLevel: 1, purchasable: true, unavailableReason: nil)])
     }
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser) async throws -> IAPPurchasePreflight {
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?) async throws -> IAPPurchasePreflight {
         if ProcessInfo.processInfo.arguments.contains("--persistent-unverified") {
             precondition(history.complete && history.signedTransactions == ["verified-chain", "old-opaque-jws"])
             if ProcessInfo.processInfo.arguments.contains("--invalid-server-proof") {
@@ -181,6 +193,9 @@ private let reviewOffers = [
         return .init(history: .init(complete: true, signedTransactions: needsSync ? [] : ["fixture-signed-history"]),
                      generation: historyGeneration)
     }
+    func employeeRenewal(productID: String, originalID: String, nextProductID: String) async throws -> IAPEmployeeRenewal {
+        throw IAPPreflightIssue.historyNotReady // This fixture has no signed renewal preferences.
+    }
     func products(ids: [String]) async throws -> [IAPStoreProduct] {
         if firstCatalogTimeout {
             firstCatalogTimeout = false
@@ -192,12 +207,12 @@ private let reviewOffers = [
             ? [standard, .init(id: "advanced", displayName: "进阶版", displayPrice: "¥99", subscriptionGroupID: "group")]
             : [standard]
     }
-    func purchase(id: String, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval) async throws -> IAPStorePurchase {
+    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion?) async throws -> IAPStorePurchase {
         if ProcessInfo.processInfo.arguments.contains("--purchase-request-failure") {
             throw IAPStoreRequestFailure(underlying: URLError(.networkConnectionLost))
         }
         if ProcessInfo.processInfo.arguments.contains("--legacy-unknown") {
-            precondition(id == "elite")
+            precondition(quote.id == "elite")
             return .pending
         }
         fatalError("Unexpected purchase in UI fixture")

@@ -22,9 +22,62 @@ enum IAPDiagnosticContext {
     @TaskLocal static var reference: String?
 }
 
+struct IAPRefundReview: Decodable {
+    let policyVersion: Int
+    let consentRevision: String
+    let allowed: Bool
+    let capPercent: Int
+    let offsetsEnabled: Bool
+    let cases: [Item]
+
+    // Only a new account's checkout defaults to selected. Reading the page never grants consent.
+    var checkoutConsentSelected: Bool { allowed || consentRevision == "0" }
+
+    struct Item: Decodable, Identifiable {
+        let id, version, appleOrderId, purchaseAt, refundedAt: String
+        let state, reviewState, granted, used, loss, recovered, pending: String
+        let refundPercentage: Int?
+        let authorized: Bool
+        let restrictedUntil: String?
+
+        var hasPending: Bool { (IAPDisplay.nonNegativeDecimal(pending) ?? 0) > 0 }
+        var canAppeal: Bool {
+            state == "confirmed" && reviewState != "waived" && reviewState != "appealed"
+                && (IAPDisplay.nonNegativeDecimal(loss) ?? 0) > 0
+        }
+    }
+}
+
+enum IAPRefundChange {
+    case consent(allowed: Bool, revision: String)
+    case adjust(item: IAPRefundReview.Item, action: Action, reason: String? = nil)
+    enum Action: String { case authorize, pause, appeal }
+
+    func encoded() throws -> (String, Data) {
+        switch self {
+        case let .consent(allowed, revision):
+            return ("refund-review/consent", try JSONSerialization.data(withJSONObject: [
+                "allowed": allowed, "consentRevision": revision, "policyVersion": 1,
+                "entryPoint": "purchase"
+            ] as [String: Any]))
+        case let .adjust(item, action, reason):
+            guard let id = Int64(item.id), id > 0 else { throw IAPError.invalidResponse }
+            var body: [String: Any] = ["action": action.rawValue, "version": item.version, "policyVersion": 1]
+            if action == .appeal {
+                guard let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      reason.utf16.count <= 200 else { throw IAPError.invalidResponse }
+                body["reason"] = reason
+            }
+            return ("refund-review/cases/" + String(id), try JSONSerialization.data(withJSONObject: body))
+        }
+    }
+}
+
 struct IAPCatalog: Decodable {
     let environment: String
     let products: [IAPProduct]
+
+    var storeProductIDs: [String] { products.map(\.productId) }
 }
 
 struct IAPProduct: Decodable {
@@ -40,16 +93,21 @@ struct IAPProduct: Decodable {
     let entitlementLevel: Int
     let purchasable: Bool
     let unavailableReason: String?
+    var introTrialDays: Int? = nil
+    var introTrialCredits: String? = nil
+    var introTrialEntry: Bool? = nil
+    var grantUpgrade: String? = nil
+    var employeeOfferId: String? = nil
     var presentation: IAPProductPresentation? = nil
     var subscriptionChannelConflict: IAPSubscriptionConflict? = nil
-
+    var purchaseCredits: String? = nil
 }
 
 extension IAPProduct {
     enum CodingKeys: String, CodingKey {
         case productId, productType, displayName, subscriptionGroupId, period, creditsPerPeriod, planId
         case mainCreditsPerPeriod, bonusCreditsPerPeriod, entitlementLevel, purchasable, unavailableReason, presentation
-        case subscriptionChannelConflict
+        case subscriptionChannelConflict, purchaseCredits, introTrialDays, introTrialCredits, introTrialEntry, employeeOfferId, grantUpgrade
     }
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -65,7 +123,13 @@ extension IAPProduct {
         entitlementLevel = try fields.decode(Int.self, forKey: .entitlementLevel)
         purchasable = try fields.decode(Bool.self, forKey: .purchasable)
         unavailableReason = try fields.decodeIfPresent(String.self, forKey: .unavailableReason)
+        introTrialDays = try? fields.decode(Int.self, forKey: .introTrialDays)
+        introTrialCredits = try? fields.decode(String.self, forKey: .introTrialCredits)
+        introTrialEntry = try fields.decodeIfPresent(Bool.self, forKey: .introTrialEntry)
+        grantUpgrade = try fields.decodeIfPresent(String.self, forKey: .grantUpgrade)
+        employeeOfferId = try fields.decodeIfPresent(String.self, forKey: .employeeOfferId)
         presentation = try? fields.decode(IAPProductPresentation.self, forKey: .presentation)
+        purchaseCredits = try? fields.decode(String.self, forKey: .purchaseCredits)
         subscriptionChannelConflict = try? fields.decode(IAPSubscriptionConflict.self, forKey: .subscriptionChannelConflict)
     }
 }
@@ -283,10 +347,19 @@ struct IAPHistoryAccumulator {
     }
 }
 
+enum IAPEmployeeAction: String, Codable { case trial, redeem }
+
+struct IAPSignedPromotion {
+    let id: String
+    let compactJWS: String
+}
+
 struct IAPPreflightRequest: Encodable {
     let productId: String
     let idempotencyKey: String
     let history: IAPPurchaseHistory
+    var employeeOffer: IAPEmployeeAction? = nil
+    var grantUpgrade: String? = nil
 
     func encoded() throws -> Data {
         guard history.complete else { throw IAPPreflightIssue.historyNotReady }
@@ -341,10 +414,15 @@ struct IAPPurchasePreflight: Decodable {
 
 enum IAPPreflightIssue: Error, LocalizedError {
     case historyNotReady, historyTooLarge, historyRejected, changed, catalogEnvironmentChanged, expired, accountConflict, reviewRequired, unavailable
+    case employeeAccount, renewalChanged, employeeTrialRequired, promotionUnavailable
 
     var errorDescription: String? {
         let key: String
         switch self {
+        case .employeeAccount: key = "iap.employee.account"
+        case .employeeTrialRequired: key = "iap.employee.trial_required"
+        case .promotionUnavailable: key = "iap.employee.unavailable"
+        case .renewalChanged: key = "iap.employee.changed"
         case .historyNotReady: key = "iap.preflight.history_unavailable"
         case .historyTooLarge: key = "iap.preflight.history_limit"
         case .historyRejected: key = "iap.preflight.history_rejected"
@@ -377,6 +455,28 @@ struct IAPPurchaseContext: Decodable {
     let productId: String
     let environment: String
     let expiresAt: String
+    var employeeOfferId: String? = nil
+    var employeeOfferJws: String? = nil
+
+    // In particular, a response from an older server cannot turn an employee checkout into
+    // an ordinary full-price purchase. The compact JWS stays in memory for this request only.
+    func signedPromotion(action: IAPEmployeeAction?, expectedID: String?) throws -> IAPSignedPromotion? {
+        guard employeeOfferId == expectedID else { throw IAPPreflightIssue.promotionUnavailable }
+        switch action {
+        case nil:
+            guard expectedID == nil, employeeOfferJws == nil else { throw IAPPreflightIssue.promotionUnavailable }
+            return nil
+        case .trial:
+            guard expectedID != nil, employeeOfferJws == nil else { throw IAPPreflightIssue.promotionUnavailable }
+            return nil
+        case .redeem:
+            guard let id = expectedID, !id.isEmpty, let jws = employeeOfferJws,
+                  jws.utf8.count <= 8192 else { throw IAPPreflightIssue.promotionUnavailable }
+            let parts = jws.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty }) else { throw IAPPreflightIssue.promotionUnavailable }
+            return IAPSignedPromotion(id: id, compactJWS: jws)
+        }
+    }
 
     static func date(_ raw: String) -> Date? {
         let formatter = ISO8601DateFormatter()
@@ -459,7 +559,63 @@ struct IAPEntitlements: Decodable {
             }
         }
     }
-    struct Source: Decodable, Identifiable {
+    struct Upgrade: Decodable, Equatable {
+        let transactionId: String
+        let productId: String
+        let adjustmentCredits: String
+        let targets: [String]
+        let differenceMilliunits: String?
+        let currency: String?
+        var settledTotalCredits: String? = nil
+
+        struct Preview: Equatable {
+            let transactionId: String
+            let adjustment: Decimal
+            let available: Decimal
+
+            var summary: String {
+                let total = IAPDisplay.credits(NSDecimalNumber(decimal: available).stringValue)
+                if adjustment == 0 { return L10n.text("iap.upgrade.even", total) }
+                let amount = IAPDisplay.credits(NSDecimalNumber(decimal: abs(adjustment)).stringValue)
+                return adjustment > 0 ? L10n.text("iap.upgrade.preview_bonus", amount, total)
+                                      : L10n.text("iap.upgrade.preview_freeze", amount, total)
+            }
+        }
+
+        private func signedDecimal(_ raw: String) -> Decimal? {
+            let negative = raw.hasPrefix("-")
+            guard let n = IAPDisplay.nonNegativeDecimal(negative ? String(raw.dropFirst()) : raw) else { return nil }
+            return negative ? -n : n
+        }
+
+        // Only an estimate. The server settles using the signed prices and the usage at upgrade.
+        func estimate(for offer: IAPOffer) -> Preview? {
+            guard targets.contains(offer.id), let currency, currency == offer.store.currency,
+                  let raw = differenceMilliunits, let difference = signedDecimal(raw),
+                  let price = offer.employeeOffer?.price ?? offer.store.price, price > 0,
+                  let rawTotal = offer.purchaseCredits,
+                  let total = IAPDisplay.nonNegativeDecimal(rawTotal), total > 0 else { return nil }
+            // The recurring catalog total can omit first-month and campaign bonuses.
+            var value = abs(difference) * total / (price * 1000)
+            guard !value.isNaN else { return nil }
+            var rounded = Decimal()
+            NSDecimalRound(&rounded, &value, 0, .plain)
+            let adjustment = difference < 0 ? -min(total, rounded) : rounded
+            return Preview(transactionId: transactionId, adjustment: adjustment, available: total + adjustment)
+        }
+
+        var settledMessage: String? {
+            guard let value = signedDecimal(adjustmentCredits), let raw = settledTotalCredits,
+                  IAPDisplay.nonNegativeDecimal(raw) != nil else { return nil }
+            let total = IAPDisplay.credits(raw)
+            if value == 0 { return L10n.text("iap.upgrade.settled_even", total) }
+            let formatted = IAPDisplay.credits(NSDecimalNumber(decimal: abs(value)).stringValue)
+            return value > 0 ? L10n.text("iap.upgrade.bonus", formatted, total)
+                             : L10n.text("iap.upgrade.freeze", formatted, total)
+        }
+    }
+
+    struct Source: Decodable, Identifiable, Equatable {
         var id: String { sourceId }
         let sourceId: String
         let provider: String
@@ -469,18 +625,21 @@ struct IAPEntitlements: Decodable {
         let entitlementExpiresAt: String?
         let autoRenew: Bool?
         var planId: String? = nil
+        var currentProductId: String? = nil
         var renewalProductId: String? = nil
         var renewalDate: String? = nil
         var originalTransactionId: String? = nil
         var currentPeriodEnd: String? = nil
         var currentPeriodStart: String? = nil
+        var upgrade: Upgrade? = nil
 
         // Renewal intent is not an active entitlement. Only a verified active Apple
         // source can describe an upcoming change; web sources and cancelled renewal cannot.
         func schedules(productID: String, planID: String, originalID: String? = nil) -> Bool {
             guard !productID.isEmpty, !planID.isEmpty, provider == "apple", active, autoRenew == true,
-                  let currentPlan = planId, !currentPlan.isEmpty, currentPlan != planID,
-                  renewalProductId == productID else { return false }
+                  let currentPlan = planId, !currentPlan.isEmpty, renewalProductId == productID,
+                  currentProductId != productID else { return false }
+            if currentPlan == planID && (currentProductId ?? "").isEmpty { return false }
             return originalID == nil || originalTransactionId == originalID
         }
 
@@ -505,17 +664,73 @@ struct IAPEntitlements: Decodable {
     let membership: Membership
 }
 
-struct IAPStoreProduct: Identifiable {
+enum IAPEmployeePrice {
+    // Compare StoreKit's actual price. The calculated amount is never shown or submitted for payment.
+    static func matches(regular: Decimal, discounted: Decimal, currency: String) -> Bool {
+        guard discounted > 0, discounted < regular else { return false }
+        var target = regular * 7 / 10
+        if discounted == target { return true }
+        guard currency == "CNY" else { return false }
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &target, 0, .plain)
+        return discounted == rounded
+    }
+}
+
+struct IAPMonthlyPromotion: Equatable {
+    let id: String
+    let price: Decimal
+    let displayPrice: String
+    let months: Int
+}
+
+/// Snapshot of one verified StoreKit subscription and its signed next renewal, never inferred
+/// from membership level, the presence of a purchase context or the purchase sheet returning.
+struct IAPEmployeeRenewal: Equatable {
+    let productID: String
+    let originalID: String
+    let currentOfferID: String?
+    let nextOfferID: String?
+    let isTrial: Bool
+    let expiration: Date
+    var nextPrice: Decimal? = nil
+    var nextCurrency: String? = nil
+    var currentPrice: Decimal? = nil
+    var currentCurrency: String? = nil
+
+    func applied(_ promotion: IAPMonthlyPromotion, currency: String?) -> Bool {
+        currentOfferID == promotion.id && (currentPrice == nil || currentPrice == promotion.price)
+            && (currentCurrency == nil || currentCurrency == currency)
+    }
+
+    // Older signed renewals may omit price/currency. Never ignore a conflicting quoted amount.
+    func confirms(_ promotion: IAPMonthlyPromotion, currency: String?) -> Bool {
+        nextOfferID == promotion.id && (nextPrice == nil || nextPrice == promotion.price)
+            && (nextCurrency == nil || nextCurrency == currency)
+    }
+
+    func canApply(_ promotion: IAPMonthlyPromotion, currency: String?) -> Bool {
+        // A subscriber can still have an earlier, price-protected renewal on the ordinary SKU.
+        guard nextOfferID == nil, nextCurrency == nil || nextCurrency == currency else { return false }
+        return nextPrice.map { $0 > promotion.price } ?? true
+    }
+}
+
+struct IAPStoreProduct: Identifiable, Equatable {
     let id: String
     let displayName: String
     let displayPrice: String
     let subscriptionGroupID: String
     var groupLevel: Int? = nil
+    var freeWeek = false
+    var price: Decimal? = nil
+    var currency: String? = nil
+    var promotions: [IAPMonthlyPromotion] = []
 }
 
 struct IAPOffer: Identifiable {
     var id: String { store.id }
-    let store: IAPStoreProduct
+    var store: IAPStoreProduct
     let credits: String
     let mainCredits: String
     let bonusCredits: String
@@ -526,7 +741,23 @@ struct IAPOffer: Identifiable {
     var presentation: IAPProductPresentation? = nil
     var subscriptionChannelConflict: IAPSubscriptionConflict? = nil
 
+    var purchaseCredits: String? = nil
+    var employeeOffer: IAPMonthlyPromotion? = nil
+    var trialEntry = false
+    var grantVersion: String? = nil
+    var grantUpgrade: Bool { grantVersion != nil }
+    var offersStandardTrial: Bool { trialEntry && store.freeWeek && purchasable && !grantUpgrade }
+
     var title: String { presentation?.title ?? store.displayName }
+    var isEmployee: Bool { employeeOffer != nil }
+    var displayPrice: String { employeeOffer?.displayPrice ?? store.displayPrice }
+    func matchesProduct(_ other: IAPOffer) -> Bool {
+        store == other.store && planId == other.planId && employeeOffer == other.employeeOffer
+    }
+
+    func matchesCheckout(_ other: IAPOffer) -> Bool {
+        matchesProduct(other) && grantVersion == other.grantVersion && purchaseCredits == other.purchaseCredits
+    }
 
     static func intersect(_ catalog: IAPCatalog, _ products: [IAPStoreProduct]) -> [IAPOffer] {
         var seen = Set<String>()
@@ -538,12 +769,29 @@ struct IAPOffer: Identifiable {
                   let bonus = IAPDisplay.nonNegativeDecimal(item.bonusCreditsPerPeriod), total == main + bonus,
                   seen.insert(item.productId).inserted,
                   let product = products.first(where: { $0.id == item.productId && $0.subscriptionGroupID == item.subscriptionGroupId }) else { return nil }
+            var promotion: IAPMonthlyPromotion?
+            if let id = item.employeeOfferId, !id.isEmpty,
+               let candidate = product.promotions.first(where: { $0.id == id && $0.months == 12 }),
+               let regular = product.price, let currency = product.currency, !currency.isEmpty,
+               IAPEmployeePrice.matches(regular: regular, discounted: candidate.price, currency: currency) {
+                promotion = candidate
+            }
+            let offerMissing = item.purchasable && item.employeeOfferId != nil && promotion == nil
+            // Do not advertise a trial or sell it as a full month against a server without trial fulfillment.
+            if product.freeWeek {
+                guard item.introTrialDays == 7, let credits = item.introTrialCredits,
+                      IAPDisplay.nonNegativeDecimal(credits) == 1000 else { return nil }
+            }
             return (index, IAPOffer(store: product, credits: item.creditsPerPeriod,
                             mainCredits: item.mainCreditsPerPeriod, bonusCredits: item.bonusCreditsPerPeriod,
                             entitlementLevel: item.entitlementLevel,
-                            purchasable: item.purchasable, unavailableReason: item.unavailableReason, planId: item.planId,
+                            purchasable: item.purchasable && !offerMissing,
+                            unavailableReason: offerMissing ? "employee_offer_unavailable" : item.unavailableReason, planId: item.planId,
                             presentation: item.presentation?.version == 1 ? item.presentation : nil,
-                            subscriptionChannelConflict: item.subscriptionChannelConflict))
+                            subscriptionChannelConflict: item.subscriptionChannelConflict,
+                            purchaseCredits: item.purchaseCredits,
+                            employeeOffer: promotion, trialEntry: item.introTrialEntry == true,
+                            grantVersion: item.grantUpgrade))
         }.sorted {
             let left = $0.1.presentation?.sortOrder ?? 0
             let right = $1.1.presentation?.sortOrder ?? 0
@@ -555,6 +803,8 @@ struct IAPOffer: Identifiable {
         guard !purchasable else { return nil }
         switch unavailableReason {
         case "subscription_overlap": return subscriptionChannelConflict?.explanation() ?? L10n.text("iap.error.overlap")
+        case "employee_offer_unavailable": return L10n.text("iap.employee.unavailable")
+        case "grant_not_higher": return L10n.text("iap.grant.higher_only")
         case "product_unavailable": return L10n.text("iap.error.product_unavailable")
         default: return L10n.text("iap.error.unavailable")
         }
@@ -562,12 +812,17 @@ struct IAPOffer: Identifiable {
 }
 
 struct IAPPurchaseFeedback: Identifiable {
-    enum Kind: Equatable { case success, scheduledChange, failure, preflightBlocked, ownershipReviewRequired, subscriptionConflict, unconfirmed, restoreResult, restoreFailure, restoreAccountConflict }
+    enum Kind: Equatable { case success, scheduledChange, employeeTrial, employeeRenewal, failure, preflightBlocked, ownershipReviewRequired, subscriptionConflict, unconfirmed, restoreResult, restoreFailure, restoreAccountConflict }
     let id = UUID()
     let kind: Kind
     let message: String
     var canManageApple = false
-    var confirmsPurchase: Bool { kind == .success || kind == .scheduledChange }
+    var trialProductID: String? = nil
+    var confirmsPurchase: Bool { kind == .success || kind == .scheduledChange || kind == .employeeTrial || kind == .employeeRenewal }
+
+    static func unverifiedEmployeeRenewal() -> Self {
+        .init(kind: .unconfirmed, message: L10n.text("iap.employee.unverified"), canManageApple: true)
+    }
 }
 
 enum IAPDisplay {

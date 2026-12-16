@@ -45,6 +45,10 @@ struct AppRootView: View {
     @State private var isShowingProfile = false
     @State private var profileEntry: ProfileEntry = .settings
     @State private var isShowingPurchase = false
+    @State private var trialProductID: String?
+    @StateObject private var promotions = MobilePromotions()
+    @ObservedObject private var purchases = AppleIAPCoordinator.shared
+    @Environment(\.openURL) private var openPromotionURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appIsActive = UIApplication.shared.applicationState == .active
     @State private var navigation = AppNavigationState()
@@ -183,7 +187,7 @@ struct AppRootView: View {
     private var purchaseNavigation: some View {
         VStack(spacing: 0) {
             ZStack {
-                Text(L10n.text("purchase.title"))
+                Text(L10n.text(trialProductID == nil ? "purchase.title" : "trial.page.title"))
                     .lobsterFont(.navigationTitle)
                     .foregroundColor(LobsterTheme.Colors.titleText)
                 HStack {
@@ -198,7 +202,7 @@ struct AppRootView: View {
 
     private var purchasePage: some View {
         VStack(spacing: 0) {
-            PurchaseView(model: AppleIAPCoordinator.shared) {
+            PurchaseView(model: purchases, trialProductID: trialProductID) {
                 profileViewModel.refreshAfterEntitlementChange()
                 closePurchase()
             }
@@ -323,6 +327,16 @@ struct AppRootView: View {
                 }
             }
 
+            if let ad = visiblePromotion {
+                MobilePromotionSheet(ad: ad, mark: { promotions.mark(ad) }) { target in
+                    promotions.dismiss(ad)
+                    if let target, !target.isEmpty { openMobilePromotion(target) }
+                }
+                .id(ad.key)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                .zIndex(2.8)
+            }
+
             if let ad = launchAdCoordinator.activeAd {
                 ColdLaunchAdSlotView(
                     ad: ad,
@@ -416,6 +430,12 @@ struct AppRootView: View {
             UIAccessibility.post(notification: .announcement, argument: message)
         }
         .environment(\.openPurchasePage, openPurchasePageFromOffer)
+        .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, open: openMobilePromotion,
+                                                               close: promotions.dismiss))
+        .task(id: promotionIdentity) {
+            await promotions.monitor(user: loginClient.currentUser, active: appIsActive,
+                                     trialEligible: purchases.trialOffer != nil)
+        }
         .task(id: recoveryIdentity) {
             guard let identity = recoveryIdentity else { return }
             var delay: UInt64 = 2
@@ -750,8 +770,41 @@ struct AppRootView: View {
         isDeviceSwitcherPresented || (isShowingProfile && !navigation.showsHistory) || blocksBusinessPages
     }
 
+    private var promotionIdentity: String {
+        [MobilePromotions.identity(loginClient.currentUser), AppConfiguration.requestRevision,
+         String(appIsActive), purchases.trialOffer?.id ?? ""].joined(separator: "|")
+    }
+
+    private var visiblePromotion: MobileAd? {
+        guard appIsActive, !isShowingProfile, !isShowingPurchase, !launchAdCoordinator.isPresenting,
+              !isDeviceSwitcherPresented, !isDrawerPresented, !homeInteractionActive,
+              !isSessionDeletionLoading, !hasSessionListAction, !loginClient.requiresMandatoryLogin,
+              !loginClient.isSessionExpired, !loginClient.isLoginInProgress, !loginClient.isAccountClosurePresented,
+              appUpdate.version == nil || appUpdate.dismissed, cloud.sharingRequest == nil,
+              protocolBlockAlert == nil, !isShowingManualDisconnectAlert,
+              navigation.destination == .home || navigation.showsConversation else { return nil }
+        return promotions.sheet
+    }
+
+    private func openMobilePromotion(_ link: String) {
+        switch link {
+        case MobileAd.trial:
+            guard let offer = purchases.trialOffer else { return }
+            trialProductID = offer.id
+            showPromotionCheckout()
+        case MobileAd.purchase: openPurchasePageFromOffer()
+        case MobileAd.settings: openProfile(entry: "mobile_ad")
+        case MobileAd.usage: openCreditsDetail(entry: "mobile_ad")
+        default:
+            guard let url = MobileAd.webURL(link) else { return }
+            openPromotionURL(url) { accepted in
+                if !accepted { Toast(text: L10n.text("help.open_failed"), duration: 2).show() }
+            }
+        }
+    }
+
     private var blocksBusinessPages: Bool {
-        isShowingPurchase || launchAdCoordinator.isPresenting
+        isShowingPurchase || launchAdCoordinator.isPresenting || visiblePromotion != nil
     }
 
     @ViewBuilder private var businessPages: some View {
@@ -1179,6 +1232,7 @@ struct AppRootView: View {
     }
 
     private func openCreditsFromHome() {
+        trialProductID = nil
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "home_credits"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
@@ -1392,6 +1446,11 @@ struct AppRootView: View {
     }
 
     private func openPurchasePageFromOffer() {
+        trialProductID = nil
+        showPromotionCheckout()
+    }
+
+    private func showPromotionCheckout() {
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "account_offer"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),

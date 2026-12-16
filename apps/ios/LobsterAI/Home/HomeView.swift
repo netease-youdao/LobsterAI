@@ -399,7 +399,12 @@ private struct HomeMainContent: View {
                 }
             }
             .lobsterReadingWidth()
-            .lobsterTopBar { self.header }
+            .lobsterTopBar {
+                VStack(spacing: 0) {
+                    self.header
+                    if self.dockedKeyboardFrame.isNull { MobileTopBanner() }
+                }
+            }
             .lobsterDuoPageInset()
             .allowsHitTesting(!isAttachmentMenuPresented)
             .accessibilityElement(children: .contain)

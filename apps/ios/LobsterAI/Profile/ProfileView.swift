@@ -206,7 +206,7 @@ struct ProfileView: View {
         case .billing, .usage, .usageActivity:
             if let user = loginClient.currentUser {
                 if destination == .billing {
-                    BillingView(service: BillingService(user: user, client: loginClient)) {
+                    BillingView(service: BillingService(user: user, client: loginClient), purchases: subscription) {
                         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                             loginClient.login { continuation.resume(with: $0) }
                         }
@@ -220,6 +220,7 @@ struct ProfileView: View {
                         loginClient: loginClient,
                         initialBalanceText: viewModel.content.creditsBalance,
                         isFreeUser: isFreeUser,
+                        showsTrial: showsTrial,
                         onUpgrade: { navigate(to: .purchase) }
                     ) { balance in
                         viewModel.updateCreditsBalance(balance, for: user)
@@ -451,6 +452,21 @@ struct ProfileView: View {
         subscription.entitlements?.membership.active != true
     }
 
+    private var showsTrial: Bool {
+        loginClient.currentUser != nil && subscription.trialOffer != nil
+    }
+
+    private var planActionTitle: String {
+        if let plan = subscription.offers.first(where: {
+            subscription.canApplyEmployeeRenewal($0.id) && !subscription.isDowngradeAwaitingSchedule($0.id)
+        }) {
+            if subscription.employeePriceEnding(plan.id) { return L10n.text("iap.employee.extend") }
+            if subscription.employeeTrialPending(plan.id) { return L10n.text("iap.employee.apply") }
+            return L10n.text("iap.employee.label")
+        }
+        return isFreeUser ? L10n.source("升级") : L10n.text("purchase.entry.title")
+    }
+
     /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
     private var accountPlanCard: some View {
         let displayName = loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName
@@ -477,7 +493,7 @@ struct ProfileView: View {
                             )
                             .lineLimit(1)
                     }
-                    if isFreeUser {
+                    if isFreeUser && !showsTrial {
                         Text(L10n.source("升级解锁更多积分与权益"))
                             .lobsterFont(.caption)
                             .foregroundColor(LobsterTheme.Colors.secondaryText)
@@ -492,7 +508,7 @@ struct ProfileView: View {
                     os_log("Profile purchase screen opened; source=plan_row", log: AppLog.renderer, type: .info)
                     navigate(to: .purchase)
                 } label: {
-                    Text(isFreeUser ? L10n.source("升级") : L10n.text("purchase.entry.title"))
+                    Text(planActionTitle)
                         .lobsterFont(size: 14, weight: .semibold)
                         .foregroundColor(
                             isFreeUser
@@ -550,6 +566,9 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
+            if showsTrial {
+                TrialEntryButton(placement: .settings)
+            }
         }
     }
 

@@ -90,8 +90,12 @@ if (providers.gradleProperty('lobster.analytics.disabled').getOrElse('false') ==
 }
 
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
-    def checkoutSources = subscriptionsEnabled ? 'wechat' : 'noCheckout'
-    variant.sources.manifests.addStaticManifestFile("src/${checkoutSources}/AndroidManifest.xml")
+    if (subscriptionsEnabled) {
+        variant.sources.manifests.addStaticManifestFile('src/wechat/AndroidManifest.xml')
+    } else if (internalBuild) {
+        // Only the internal account SDK contributes WeChat entries that need removing.
+        variant.sources.manifests.addStaticManifestFile('src/noCheckout/AndroidManifest.xml')
+    }
 }
 
 android.applicationVariants.all { variant ->

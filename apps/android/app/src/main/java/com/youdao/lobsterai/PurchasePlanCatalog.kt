@@ -73,7 +73,36 @@ internal data class PurchasePlan(
     val monthlyCredits: BigDecimal = BigDecimal.ZERO,
     val hasMonthlyPresentation: Boolean = false,
     val monthlyPresentation: ServerMonthlyPresentation? = null,
+    val trial: TrialOffer? = null,
+    val checkoutPrice: SubscriptionPrice? = null,
 )
+
+internal data class EmployeeSubscriptionDiscount(val rate: BigDecimal, val originalFen: Long) {
+    val label: String get() = if (L10n.languageTag.startsWith("en"))
+        "Staff ${BigDecimal.ONE.subtract(rate).movePointRight(2).stripTrailingZeros().toPlainString()}% off"
+    else "员工 ${rate.movePointRight(1).stripTrailingZeros().toPlainString()} 折"
+
+    companion object {
+        fun read(data: JSONObject?, monthlyFen: Long?): EmployeeSubscriptionDiscount? {
+            val discount = data?.optJSONObject("employeeDiscount") ?: return null
+            val amount = discount.optString("monthlyAmountFen").toLongOrNull() ?: return null
+            val original = discount.optString("originalMonthlyAmountFen").toLongOrNull() ?: return null
+            val rate = discount.optString("subscriptionRate").toBigDecimalOrNull() ?: return null
+            if (amount != monthlyFen || amount <= 0 || amount >= original || rate <= BigDecimal.ZERO || rate >= BigDecimal.ONE) return null
+            return EmployeeSubscriptionDiscount(rate, original)
+        }
+    }
+}
+
+internal data class SubscriptionPrice(val amountFen: Long, val discount: EmployeeSubscriptionDiscount?) {
+    fun applyTo(plan: PurchasePlan): PurchasePlan {
+        val price = BigDecimal.valueOf(amountFen, 2)
+        val display = if (price.compareTo(plan.monthlyPrice) == 0) plan.displayPrice else subscriptionMoney(amountFen)
+        return plan.copy(displayPrice = display, checkoutPrice = this)
+    }
+}
+
+internal fun subscriptionMoney(fen: Long) = "¥" + BigDecimal.valueOf(fen, 2).stripTrailingZeros().toPlainString()
 
 internal data class SubscriptionBonusCampaign(val rate: BigDecimal, val endsAtElapsedMs: Long) {
     companion object {
@@ -137,7 +166,7 @@ internal fun interface PurchasePlanLoading {
     fun withModelDiscount(plans: List<PurchasePlan>, language: String, scope: EnvironmentScope): List<PurchasePlan> = plans
 }
 
-/** Prices, credits and the set of selectable plans always come from the public catalog. */
+/** Public plan details. Signed-in checkout supplies each account's payable monthly price. */
 internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
     const val renewalUrl = "https://c.youdao.com/dict/hardware/law/auto_penewal.html"
     const val agreementUrl = "https://c.youdao.com/dict/hardware/law/service_terms.html"

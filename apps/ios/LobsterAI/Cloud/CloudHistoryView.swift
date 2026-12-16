@@ -441,47 +441,50 @@ struct CloudTaskDetailView: View {
                                 completedHighlight: headerCompletionHighlighted,
                                 idleFallback: L10n.text("cloud.target.title")
                             )
-                            HStack(spacing: 8) {
-                                if usesDrawer { AppDrawerButton(action: leadingAction) }
-                                else { LobsterNavigationBackButton(action: leadingAction) }
-                                Spacer(minLength: 4)
-                                ConversationHeaderPill(
-                                    title: displayTitle,
-                                    subtitle: subtitle,
-                                    status: headerStatus,
-                                    isVisible: isActive
-                                ) {
-                                    ConversationActivityAvatarBadge(
-                                        snapshot: headerActivity,
-                                        isVisible: isActive,
-                                        size: 28,
-                                        onCompletionHighlightChange: { headerCompletionHighlighted = $0 }
+                            VStack(spacing: 0) {
+                                HStack(spacing: 8) {
+                                    if usesDrawer { AppDrawerButton(action: leadingAction) }
+                                    else { LobsterNavigationBackButton(action: leadingAction) }
+                                    Spacer(minLength: 4)
+                                    ConversationHeaderPill(
+                                        title: displayTitle,
+                                        subtitle: subtitle,
+                                        status: headerStatus,
+                                        isVisible: isActive
                                     ) {
-                                        ZStack {
-                                            Circle()
-                                                .fill(LobsterTheme.Colors.accent.opacity(0.14))
-                                                .frame(width: 28, height: 28)
-                                            Image(systemName: "cloud.fill")
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .foregroundColor(LobsterTheme.Colors.accent)
+                                        ConversationActivityAvatarBadge(
+                                            snapshot: headerActivity,
+                                            isVisible: isActive,
+                                            size: 28,
+                                            onCompletionHighlightChange: { headerCompletionHighlighted = $0 }
+                                        ) {
+                                            ZStack {
+                                                Circle()
+                                                    .fill(LobsterTheme.Colors.accent.opacity(0.14))
+                                                    .frame(width: 28, height: 28)
+                                                Image(systemName: "cloud.fill")
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundColor(LobsterTheme.Colors.accent)
+                                            }
                                         }
+                                        .id(task.id)
                                     }
-                                    .id(task.id)
-                                }
-                                .accessibilityAddTraits(.isHeader)
-                                .accessibilityValue(Text(subtitle))
-                                Spacer(minLength: 4)
-                                if activeSnapshot != nil {
-                                    ConversationMenuButton(disabled: cloud.transferring || uploadStatus != nil) {
-                                        dismissConversationKeyboard()
-                                        withAnimation(LobsterTheme.Motion.snappy) { taskAction = .menu }
+                                    .accessibilityAddTraits(.isHeader)
+                                    .accessibilityValue(Text(subtitle))
+                                    Spacer(minLength: 4)
+                                    if activeSnapshot != nil {
+                                        ConversationMenuButton(disabled: cloud.transferring || uploadStatus != nil) {
+                                            dismissConversationKeyboard()
+                                            withAnimation(LobsterTheme.Motion.snappy) { taskAction = .menu }
+                                        }
+                                    } else {
+                                        ConversationMenuButton(disabled: true) {}
                                     }
-                                } else {
-                                    ConversationMenuButton(disabled: true) {}
                                 }
+                                .padding(.horizontal, LobsterTheme.Spacing.large)
+                                .padding(.top, 6).padding(.bottom, 8)
+                                MobileTopBanner()
                             }
-                            .padding(.horizontal, LobsterTheme.Spacing.large)
-                            .padding(.top, 6).padding(.bottom, 8)
                         }
                     if let snapshot = cloud.snapshot, snapshot.task.id == task.id {
                         if snapshot.allowsComposing {
