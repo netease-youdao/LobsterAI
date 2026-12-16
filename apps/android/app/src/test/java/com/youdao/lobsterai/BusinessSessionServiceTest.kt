@@ -202,6 +202,25 @@ class BusinessSessionServiceTest {
         }; fail() } catch (_: RemoteApiException) {}
         assertEquals(2, attempts)
     }
+    @Test fun idempotentSessionReadPostCanRecoverOnceAfterAuthenticationRejection() {
+        val attempts = mutableListOf<String?>()
+        val result = withBusinessReadRecovery("POST", "old", { "fresh" }, idempotentSessionRead = true) {
+            attempts += it
+            if (it == "old") throw RemoteApiException(401, 40101, "expired")
+            "accepted"
+        }
+        assertEquals("accepted", result)
+        assertEquals(listOf("old", "fresh"), attempts)
+        attempts.clear()
+        try {
+            withBusinessReadRecovery("POST", "old", { "fresh" }, idempotentSessionRead = true) {
+                attempts += it
+                throw RemoteApiException(401, 40101, "expired")
+            }
+        } catch (_: RemoteApiException) { }
+        assertEquals(listOf("old", "fresh"), attempts)
+    }
+
     @Test fun serverFailureAndPermissionErrorsNeverTriggerReadRefresh() {
         for (error in listOf(RemoteApiException(500, 500, "server"), RemoteApiException(403, 47000, "denied"), SocketTimeoutException())) {
             try { withBusinessReadRecovery("GET", "token", { fail(); "new" }) { throw error }; fail() }

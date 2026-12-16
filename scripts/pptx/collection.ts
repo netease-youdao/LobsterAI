@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { Audience, designs, directions, scenarios } from '../../src/shared/pptCreation/scenarios';
+import { Audience, findDesign, scenarios, visualStyles } from '../../src/shared/pptCreation/scenarios';
 import { Arrangement, ChartType, Kind, type Page, Theme } from './plan';
 
 export const CollectionRecipe = 'collection' as const;
@@ -24,13 +24,13 @@ const examples = {
 
 export function collectionPlan(input: unknown) {
   const { design } = z.strictObject({ recipe: z.literal(CollectionRecipe), design: z.string() }).parse(input);
-  const match = designs.find(d => d.id === design);
+  const match = findDesign(design);
   if (!match) throw new Error('Unknown template design.');
-  const { role, theme } = match;
+  const { role, style, theme } = match;
   const scene = scenarios[role];
   const [problem, action, measure, a, b, owner, output, risk, first, second, third] = examples[role];
   const stack = theme === Theme.Brief ? Arrangement.Side : Arrangement.Stack;
-  const body = scene.title.zh + '  /  ' + directions[theme].zh + '  ·  演示样稿';
+  const body = scene.title.zh + '  /  ' + visualStyles[style].zh + '  ·  演示样稿';
   const source = '示例数据，使用前请替换';
   const headline: Page = { kind: Kind.Decision, title: problem, focus: b, caption: action, arrangement: stack };
   const choice: Page = { kind: Kind.Compare, title: '两种做法如何取舍', items: [

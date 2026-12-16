@@ -191,6 +191,7 @@ final class RemoteRealtimeCoordinator {
     private var heartbeatTimeoutWork: DispatchWorkItem?
     private var stableConnectionWork: DispatchWorkItem?
     private var reconcileWork: DispatchWorkItem?
+    private var readRecoveryWork: DispatchWorkItem?
 
     init(
         api: RemoteAPIClient,
@@ -304,6 +305,12 @@ final class RemoteRealtimeCoordinator {
                 self.requiresTokenRefresh = false
                 self.suspendedCode = nil
                 self.manualDisconnectPaused = false
+            } else if let previous = self.context, !self.automaticReconnectBlocked,
+                      previous.capabilities.capabilities.contains(RemoteReadReceipt.capability) !=
+                        capabilities.capabilities.contains(RemoteReadReceipt.capability) {
+                // The ticket binds session-read support for the lifetime of the socket.
+                self.resetConnection(incrementGeneration: true)
+                self.phase = .inactive
             }
             self.context = Context(
                 user: user,
@@ -578,6 +585,9 @@ private extension RemoteRealtimeCoordinator {
         }
 
         let currentGeneration = generation
+        if context.capabilities.capabilities.contains(RemoteReadReceipt.capability) {
+            scheduleReadRecovery(scope: context.scope, generation: currentGeneration)
+        }
         phase = .requestingTicket
         os_log(
             "Remote realtime connection started; generation=%{public}d projection=%{public}d token_refresh=%{public}@",
@@ -639,7 +649,9 @@ private extension RemoteRealtimeCoordinator {
             accessToken: token,
             deviceCredential: credential,
             projectionVersion: context.projectionVersion == .v1 ? nil : context.projectionVersion,
-            syncTarget: context.localDevice.registration?.syncTarget
+            syncTarget: context.localDevice.registration?.syncTarget,
+            additionalHeaders: context.capabilities.capabilities.contains(RemoteReadReceipt.capability)
+                ? RemoteReadReceipt.headers : [:]
         ) { [weak self] (result: Result<RemoteConnectionTicket, RemoteAPIError>) in
             self?.queue.async {
                 guard let self = self, self.generation == generation, self.isActive else { return }
@@ -816,6 +828,7 @@ private extension RemoteRealtimeCoordinator {
             }
             guard ack.catalog == true, ack.requestId == catalogSubscriptionRequestId else { return }
             phase = .connected
+            cancelReadRecovery()
             scheduleStableReset(generation: generation)
             scheduleReconcile(generation: generation)
             post(.remoteReconcileRequested)
@@ -893,6 +906,11 @@ private extension RemoteRealtimeCoordinator {
         case .inputPreparationUpdated(let update):
             guard phase == .connected else { return }
             post(.remoteInputPreparationUpdated, object: update)
+        case .sessionRead(let receipt):
+            // The server can deliver these immediately after hello, before the catalog ack.
+            guard phase == .connected || phase == .subscribingCatalog, let context,
+                  context.capabilities.capabilities.contains(RemoteReadReceipt.capability) else { return }
+            post(.remoteSessionRead, object: (context.scope, receipt))
         case .sessionDeletionUpdated(let update):
             guard phase == .connected else { return }
             os_log(
@@ -976,6 +994,25 @@ private extension RemoteRealtimeCoordinator {
         }
         stableConnectionWork = work
         queue.asyncAfter(deadline: .now() + 30, execute: work)
+    }
+
+    // HTTP can recover before the socket. Keep the work item across backoff attempts so
+    // a prolonged outage triggers just one check, followed by a fresh check on subscription.
+    func scheduleReadRecovery(scope: RemoteOwnerScope, generation: Int) {
+        guard readRecoveryWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == generation, self.context?.scope == scope,
+                  self.isActive, self.networkAvailable, !self.automaticReconnectBlocked,
+                  self.phase != .connected else { return }
+            self.post(.remoteReadRecoveryRequested, object: scope)
+        }
+        readRecoveryWork = work
+        queue.asyncAfter(deadline: .now() + 5, execute: work)
+    }
+
+    func cancelReadRecovery() {
+        readRecoveryWork?.cancel()
+        readRecoveryWork = nil
     }
 
     func scheduleReconcile(generation: Int) {
@@ -1127,6 +1164,7 @@ private extension RemoteRealtimeCoordinator {
     }
 
     func resetConnection(incrementGeneration: Bool) {
+        cancelReadRecovery()
         if incrementGeneration { generation += 1 }
         reconnectWork?.cancel()
         reconnectWork = nil
@@ -1156,6 +1194,7 @@ private extension RemoteRealtimeCoordinator {
     }
 
     func cancelScheduledWork() {
+        cancelReadRecovery()
         reconnectWork?.cancel()
         reconnectWork = nil
         cancelConnectionTimers()

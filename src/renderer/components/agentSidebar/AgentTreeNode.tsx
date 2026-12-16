@@ -11,6 +11,7 @@ import ComposeIcon from '../icons/ComposeIcon';
 import DefaultAgentIcon from '../icons/DefaultAgentIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
+import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskRow from './AgentTaskRow';
@@ -132,6 +133,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     task,
   }));
   const isHighlighted = isCurrentAgent;
+  const showCollapsedRunningIndicator = !agent.isExpanded && agent.hasRunningTask;
+  const runningLabel = i18nService.t('myAgentSidebarRunning');
   const menuItemClassName =
     'flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
   const dangerMenuItemClassName =
@@ -391,6 +394,21 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               strokeWidth={2}
             />
           </button>
+
+          {showCollapsedRunningIndicator && (
+            <span
+              className={`pointer-events-none absolute right-2 top-1/2 inline-flex h-3 w-3 -translate-y-1/2 items-center justify-center transition-opacity ${
+                isMenuOpen
+                  ? 'opacity-0'
+                  : 'opacity-100 group-hover/agent-section:opacity-0 group-has-[:focus-visible]/agent-header:opacity-0'
+              }`}
+              role="img"
+              title={runningLabel}
+              aria-label={runningLabel}
+            >
+              <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+            </span>
+          )}
 
           <div
             className={`absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity ${

@@ -23,12 +23,15 @@ import { assertRemoteExecutionPermit, currentRemoteExecution, DSH_REMOTE_BINDING
 it('recognizes the stored desktop request before admitting a replay, including while the original is active', async () => {
   const id = '710503fe-80a0-416f-9e64-fa03a932a831';
   const runtime = Object.assign(new EventEmitter(), { isSessionActive: () => true });
-  const store = { remote: { setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(), assertActor: vi.fn() },
+  const store = { remote: { setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(), assertActor: vi.fn(), run: vi.fn(() => null) },
     getMessage: (_session: string, key: string) => key === id ? { type: 'user', metadata: { requestId: desktopRequestId(id) } } : null };
   const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
   const send = vi.fn();
   await expect(service.submit({ sessionId: 's', submissionId: id }, false, send)).resolves.toEqual({ success: true });
-  await expect(service.submit({ sessionId: 's', submissionId: 'new' }, false, send)).resolves.toMatchObject({ success: false });
+  expect(store.remote.run).not.toHaveBeenCalled();
+  await expect(service.submit({ sessionId: 's', submissionId: 'new' }, false, send)).resolves.toMatchObject({
+    success: false, error: t('coworkSessionCommandBusy'),
+  });
   expect(store.remote.assertActor).toHaveBeenCalledWith('s', owner);
   expect(send).not.toHaveBeenCalled();
 });

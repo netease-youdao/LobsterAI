@@ -1,0 +1,28 @@
+{
+  "color": [
+    {
+      "name": "purchase_selected_card",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "purchase_badge_ink",
+      "value": "#0066D6"
+    },
+    {
+      "name": "purchase_badge_fill",
+      "value": "#1F0066D6"
+    },
+    {
+      "name": "purchase_badge_neutral",
+      "value": "#F1F2F7"
+    },
+    {
+      "name": "purchase_disabled_fill",
+      "value": "#E5E7EE"
+    },
+    {
+      "name": "purchase_muted",
+      "value": "#5E6370"
+    }
+  ]
+}

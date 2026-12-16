@@ -2,9 +2,11 @@ import { describe, expect, test } from 'vitest';
 
 import {
   type CoworkPendingSteer,
+  CoworkSteerDelivery,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
-import { selectQueuedFollowUp } from './queuedFollowUpSelection';
+import { MediaPreferenceMode, MediaSelectionMode } from '../../shared/media/defaultPolicy';
+import { requiresNewTurn, selectQueuedFollowUp } from './queuedFollowUpSelection';
 
 const makePendingSteer = (id: string): CoworkPendingSteer => ({
   id,
@@ -38,5 +40,27 @@ describe('selectQueuedFollowUp', () => {
 
   test('returns undefined for an empty queue', () => {
     expect(selectQueuedFollowUp([])).toBeUndefined();
+  });
+});
+
+describe('steer eligibility', () => {
+  const item = makePendingSteer('a');
+
+  test('a single inherited media default permits steering, unlike explicit model and reference changes', () => {
+    const mediaSelection = { mode: MediaSelectionMode.Image, imageModelId: 'default', imagePreference: MediaPreferenceMode.Inherit };
+    expect(requiresNewTurn({ ...item, mediaSelection })).toBe(false);
+    expect(requiresNewTurn({ ...item, hasMediaReferences: true })).toBe(true);
+    expect(requiresNewTurn({ ...item, mediaSelection: {
+      ...mediaSelection, mode: MediaSelectionMode.Auto, videoPreference: MediaPreferenceMode.Selected, videoModelId: 'chosen',
+    } })).toBe(true);
+  });
+
+  test('automatic continuation skips inputs being sent or already admitted', () => {
+    const next = makePendingSteer('c');
+    expect(selectQueuedFollowUp([
+      { ...item, delivery: CoworkSteerDelivery.Waiting },
+      { ...makePendingSteer('b'), delivery: CoworkSteerDelivery.Sending },
+      next,
+    ])).toBe(next);
   });
 });

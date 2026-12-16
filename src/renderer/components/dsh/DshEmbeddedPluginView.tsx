@@ -1,22 +1,20 @@
 import {
   ArrowPathIcon,
-  ArrowsPointingInIcon,
-  ArrowsPointingOutIcon,
-  ArrowTopRightOnSquareIcon,
+  ArrowUturnLeftIcon,
   Cog6ToothIcon,
+  EllipsisHorizontalIcon,
   ExclamationTriangleIcon,
   PuzzlePieceIcon,
+  ViewColumnsIcon,
 } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
-import {
-  type DshEmbeddedPluginTarget,
-  dshHostService,
-} from '@/services/dshHost';
+import { type DshEmbeddedPluginTarget } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
 import { MANAGEMENT_PAGE_TITLE_TEXT } from '../common/managementTypography';
+import { isDismissEscapeEvent } from '../common/modalEscape';
 import ComposeIcon from '../icons/ComposeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { MAC_TRAFFIC_LIGHT_INSET_CLASS } from '../window/windowZoom';
@@ -73,8 +71,10 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
   const [missingKey, setMissingKey] = useState<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const expanded = expandedKey === panelKey;
 
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<DshPluginWebviewElement | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshPluginWebviewElement | null>(null);
   const latestTargetRef = useRef({
@@ -188,7 +188,37 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
 
   useEffect(() => {
     setExpandedKey(null);
+    setMoreMenuOpen(false);
   }, [panelKey]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return undefined;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isDismissEscapeEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMoreMenuOpen(false);
+    };
+    // Electron <webview> captures clicks without bubbling pointerdown to the host document.
+    const handleClose = () => setMoreMenuOpen(false);
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('blur', handleClose);
+    window.addEventListener('resize', handleClose);
+    webviewNode?.addEventListener('focus', handleClose);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('blur', handleClose);
+      window.removeEventListener('resize', handleClose);
+      webviewNode?.removeEventListener('focus', handleClose);
+    };
+  }, [moreMenuOpen, webviewNode]);
 
   const handleReload = () => {
     setLoadError(null);
@@ -210,7 +240,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
       className="relative z-10 flex h-full flex-col bg-background"
     >
       {/* Native LobsterAI Header Strip */}
-      <div className="draggable flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+      <div className="draggable relative z-20 flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
         <div className="flex min-w-0 items-center gap-2.5 h-8">
           {isSidebarCollapsed && !isWindows && (
             <div className={`non-draggable flex items-center gap-1 ${isMac ? MAC_TRAFFIC_LIGHT_INSET_CLASS : ''}`}>
@@ -250,48 +280,93 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
           </div>
         </div>
 
-        <div className="non-draggable flex shrink-0 items-center gap-1">
+        <div ref={moreMenuRef} className="non-draggable relative shrink-0">
           <button
             type="button"
-            onClick={handleReload}
-            title={t('dshPluginsEmbeddedReload')}
-            aria-label={t('dshPluginsEmbeddedReload')}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+            onClick={() => setMoreMenuOpen((prev) => !prev)}
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            aria-label={t('dshPluginsMoreActions')}
+            title={t('dshPluginsMoreActions')}
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised hover:text-foreground ${
+              moreMenuOpen ? 'bg-surface-raised text-foreground' : ''
+            }`}
           >
-            <ArrowPathIcon className={`h-4 w-4 ${showLoadingOverlay ? 'animate-spin' : ''}`} />
+            <EllipsisHorizontalIcon className="h-4 w-4" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => setExpandedKey(expanded ? null : panelKey)}
-            title={t(expanded ? 'dshPanelRestore' : 'dshPanelExpand')}
-            className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-secondary hover:bg-surface-raised hover:text-foreground"
-          >
-            {expanded ? <ArrowsPointingInIcon className="h-4 w-4" /> : <ArrowsPointingOutIcon className="h-4 w-4" />}
-            {t(expanded ? 'dshPanelRestore' : 'dshPanelExpand')}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void dshHostService.openEcosystemView()}
-            title={t('dshPluginsEmbeddedOpenFullView')}
-            aria-label={t('dshPluginsEmbeddedOpenFullView')}
-            className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
-          >
-            <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden sm:inline">{t('dshPluginsEmbeddedOpenFullView')}</span>
-          </button>
-
-          {onManagePlugins && (
-            <button
-              type="button"
-              onClick={onManagePlugins}
-              title={t('dshPluginsEmbeddedManage')}
-              aria-label={t('dshPluginsEmbeddedManage')}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+          {moreMenuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 z-30 mt-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-1 shadow-popover"
             >
-              <Cog6ToothIcon className="h-4 w-4" />
-            </button>
+              {expanded ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setExpandedKey(null);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
+                >
+                  <ArrowUturnLeftIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                  <span className="min-w-0 flex-1 truncate">{t('dshPanelRestore')}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setExpandedKey(panelKey);
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-raised"
+                >
+                  <ViewColumnsIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-secondary" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs text-foreground">
+                      {t('dshPanelExpand')}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-secondary">
+                      {t('dshPanelExpandHint')}
+                    </span>
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                title={t('dshPluginsEmbeddedReloadHint')}
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  handleReload();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
+              >
+                <ArrowPathIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                <span className="min-w-0 flex-1 truncate">{t('dshPluginsEmbeddedReload')}</span>
+              </button>
+
+              {onManagePlugins && (
+                <>
+                  <div className="my-1 h-px bg-border" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onManagePlugins();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
+                  >
+                    <Cog6ToothIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                    <span className="min-w-0 flex-1 truncate">{t('dshPluginsEmbeddedManage')}</span>
+                  </button>
+                </>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -314,8 +389,8 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
             <ExclamationTriangleIcon className="h-6 w-6 text-amber-500" />
             {t('dshPanelUnavailable')}
             <div className="flex items-center gap-4">
+              <button type="button" className="text-action underline" onClick={handleReload}>{t('dshPluginsEmbeddedReload')}</button>
               <button type="button" className="text-action underline" onClick={() => setExpandedKey(panelKey)}>{t('dshPanelExpand')}</button>
-              <button type="button" className="text-action underline" onClick={handleReload}>{t('dshPluginsEmbeddedRetry')}</button>
             </div>
           </div>
         )}

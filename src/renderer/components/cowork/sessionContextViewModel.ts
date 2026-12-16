@@ -1,45 +1,12 @@
 import { i18nService } from '../../services/i18n';
 import type { Agent } from '../../types/agent';
-import type { CoworkContextUsage } from '../../types/cowork';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
 import {
   formatTaskWorkspaceDisplay,
   type TaskWorkspaceDisplay,
 } from '../agentSidebar/taskHoverCard';
-import { buildSessionTelemetryViewModel } from './sessionTelemetry';
 
 const LIVE_TELEMETRY_VISIBLE_STORAGE_KEY = 'lobsterai:sessionLiveTelemetryVisible';
-
-export interface LiveTelemetrySummary {
-  speedText: string | null;
-  cacheText: string | null;
-  fullText: string;
-}
-
-export function buildLiveTelemetrySummary(
-  usage: CoworkContextUsage | undefined,
-): LiveTelemetrySummary | null {
-  const telemetry = buildSessionTelemetryViewModel(usage);
-  if (!telemetry.speed && !telemetry.cacheHit) {
-    return null;
-  }
-  const speedText = telemetry.speed
-    ? i18nService.t('coworkSessionSpeed').replace('{tps}', telemetry.speed.formattedValue)
-    : null;
-  const cacheText = telemetry.cacheHit
-    ? i18nService.t('coworkSessionCacheHit').replace('{percent}', telemetry.cacheHit.percentText)
-    : null;
-  const parts = [speedText, cacheText].filter((part): part is string => Boolean(part));
-  const fullText = parts.join(' · ');
-  if (!fullText) {
-    return null;
-  }
-  return {
-    speedText,
-    cacheText,
-    fullText,
-  };
-}
 
 export function readLiveTelemetryVisible(): boolean {
   try {

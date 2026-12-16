@@ -30,6 +30,7 @@ import { remotePerformance, RemotePerformanceStage } from './remotePerformanceLo
 import { unsafePublication } from './remotePublicationPrivacy';
 import { recoveryEvents, recoveryRequired, recoverySourceManifest } from './remoteRecoveryProof';
 import { replyModelPresetNames } from './remoteReplyModel';
+import { startupHistoryDeferred } from './remoteStartup';
 import type { CoreRemoteBinding, RemoteStore } from './remoteStore';
 import { RemoteAvailabilityDiagnosticError, remoteDiagnosticLog, remoteSyncErrorMetadata } from './remoteSyncLog';
 import type { RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
@@ -458,7 +459,7 @@ export class RemoteAvailabilityPublisher {
         });
         this.liveWork = work; this.liveSlot = work;
       }
-      if (!this.historyWork && !this.historySlot) {
+      if (!this.historyWork && !this.historySlot && !startupHistoryDeferred()) {
         const work = remotePerformance.async(RemotePerformanceStage.AvailabilityHistory, () => this.history(context)).catch(error => { if (this.current(context)) this.fail(`${context.scope}:history`, error, context); }).finally(() => {
           if (this.historyWork === work) this.historyWork = null;
           if (this.historySlot === work) this.historySlot = null;
@@ -1697,7 +1698,7 @@ export class RemoteAvailabilityPublisher {
       return next?.phase === 'active' && next.sessionId === state.sessionId && next.sessionId === row.session_id
         && next.writerGeneration === state.writerGeneration && next.controlEpoch === state.controlEpoch;
     };
-    let sent = 0, encoded = 0, hasBacklog = false;
+    let sent = 0, encoded = 0, hasBacklog = false, waitingForEncoder = false;
     sessions: for (const row of this.candidates(context, 'live')) {
       const pause = yieldIfNeeded();
       if (pause) await pause;
@@ -1724,7 +1725,7 @@ export class RemoteAvailabilityPublisher {
         const visit = this.backfill.turn(state), recoveryFirst = visit % 2 === 0, annotationFirst = visit % 4 === 0;
         let history: RecoveryCandidate[] = [];
         const backgroundKey = context.scope + ':discovery:' + row.local_id;
-        if (this.eligible(backgroundKey)) try {
+        if (!startupHistoryDeferred() && this.eligible(backgroundKey)) try {
           history = this.backfill.candidates(this.deps.store.db, state, supportsHistory(context), historyRepairPaused(context));
           this.failures.delete(backgroundKey);
           this.checkHistory(context, state);
@@ -1889,12 +1890,19 @@ export class RemoteAvailabilityPublisher {
               continue;
             }
             if (this.ledger.hasPendingObject(context.scope, row.local_id, candidate.kind, candidate.object_id)) continue;
+            // A cold process must not consume an upgrade retry or turn a pending
+            // object into local_only. Re-read the latest candidate once ready.
+            if (!this.encoder.ensureReady(this.deps.store.db, () => { if (current()) this.rescheduleSoon(0); })) {
+              waitingForEncoder = true;
+              break;
+            }
             const recoveryPublication = protectHot || candidate.history || candidate.repair || repairAnnotation || !!fault;
             if (!this.liveRecovery.claim(context.scope, row.local_id, objectKey, fingerprint)) continue;
             encoding = true; encoded++;
             const projection = await this.encoder.project(this.deps.store.db, { database: this.deps.store.db.name, modelPresetNames: replyModelPresetNames(), annotationLanguage: getLanguage(),
               localId: row.local_id, sessionId: row.session_id, deviceId: context.deviceId, owner: context.owner,
-              environment: context.environment, taskCreditsSupported: context.taskCreditsSupported, replyModelLabelSupported: context.replyModelLabelSupported, objectId: candidate.object_id, objectKind: candidate.kind, revision: String(candidate.revision) });
+              environment: context.environment, taskCreditsSupported: context.taskCreditsSupported, replyModelLabelSupported: context.replyModelLabelSupported, objectId: candidate.object_id, objectKind: candidate.kind, revision: String(candidate.revision) },
+              () => current() && resumed(row, state));
             encoding = false;
             if (!current()) return;
             if (projection?.encodingStats) remoteDiagnosticLog('remote.record.probe', { localSessionId: row.local_id,
@@ -2013,7 +2021,7 @@ export class RemoteAvailabilityPublisher {
         }
       } catch (error) { if (current()) this.fail(taskKey, error, context, row.local_id); }
     }
-    if (hasBacklog && current()) this.rescheduleSoon(LIVE_BACKLOG_RESCHEDULE_MS);
+    if (hasBacklog && !waitingForEncoder && current()) this.rescheduleSoon(LIVE_BACKLOG_RESCHEDULE_MS);
   }
   private async resolveLive(context: AvailabilityContext, state: AvailabilitySession, publicationId: string, rebuildRequest?: AvailabilityRequest): Promise<void> {
     context = this.capture(context);

@@ -12,7 +12,6 @@
 // Zero Electron imports — paths and executable are injected via options so this
 // module stays directly testable under Node Vitest.
 
-import { type ChildProcess, spawn } from 'child_process';
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
@@ -36,7 +35,13 @@ import {
   DshSearchPolicy,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
 import type { McpToolFilter } from '../../../shared/mcp/toolFilter';
+import type {
+  DiscoveredModel,
+  ProviderConnectionTestRequest,
+  ProviderConnectionTestResult,
+} from '../../../shared/providers';
 import type { LOBSTERAI_REQUEST_OPTIONS_VERSION } from '../../../shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '../../../shared/providers/modelRuntimeProfiles';
 import type {
@@ -45,20 +50,25 @@ import type {
 } from '../../../shared/providers/modelThinking';
 import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
+import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
+import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
 } from './dshPluginModelCatalog';
+import { assertProfileDirectory } from './dshProfileFiles';
 import {
   buildIsolatedDshBaseEnv,
   type DshNodeToolchain,
   ensureAppOwnedProfile,
   type EnsureAppOwnedProfileResult,
+  isDisposableBaseProfile,
   prepareDshLaunchEntry,
   resolveLobsterDshProfileDir,
   shouldStripDshInheritedEnvKey,
   writeDshCliShim,
 } from './dshProfileManager';
+import { DshExtensionBootError, DshProfileRecovery, ExtensionBootDiagnostics } from './dshProfileRecovery';
 import { DshTypertClient } from './dshTypertClient';
 import { PluginRecovery } from './pluginRecovery';
 
@@ -92,6 +102,8 @@ export interface DshHostProviderModelSpec {
   contextWindowDefault?: string;
   maxTokens?: number;
   defaultMaxTokens?: number;
+  /** Let DSH end the turn on truncation and fit the output budget to the available context. */
+  nativeOutputLimit?: boolean;
   input?: Array<'text' | 'image'>;
   supportsImage?: boolean;
   reasoning?: boolean;
@@ -109,8 +121,8 @@ export interface DshHostProviderSpec {
   id: string;
   displayName?: string;
   catalogProvider?: string;
-  api: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
-  baseURL: string;
+  api?: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
+  baseURL?: string;
   apiKey?: string;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
@@ -353,6 +365,7 @@ export type DshBridgeWebSearchHandler = (
 
 export interface DshHostStatus {
   phase: DshHostPhase;
+  profileRecovery?: DshProfileRecoveryState;
   origin: string | null;
   authenticatedWebUrl: string | null;
   pid: number | null;
@@ -363,6 +376,11 @@ export interface DshHostStatus {
   lastError: string | null;
   startedAt: number | null;
   restartCount: number;
+}
+
+interface DshRestartOptions {
+  restorePlugins?: boolean;
+  repairProfile?: boolean;
 }
 
 export interface DshChildEnvAdditions {
@@ -657,7 +675,7 @@ export class DshHostManager extends EventEmitter {
   private readonly bridgeSecret: string;
 
   private phase: DshHostPhase = DshHostPhase.Stopped;
-  private child: ChildProcess | null = null;
+  private child: SupervisedProcess | null = null;
   private client: DshTypertClient | null = null;
   private bridgeServer: http.Server | null = null;
   private bridgeUrl = '';
@@ -672,7 +690,7 @@ export class DshHostManager extends EventEmitter {
   private startPromise: Promise<void> | null = null;
   private restartPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
-  private terminatingChild: ChildProcess | null = null;
+  private terminatingChild: SupervisedProcess | null = null;
   private disconnectedAt: number | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -710,13 +728,15 @@ export class DshHostManager extends EventEmitter {
 
   readonly pluginRecovery: PluginRecovery;
   private launchProfile: string = DSH_PROFILE_NAME;
+  private profileRecovery?: DshProfileRecoveryState;
+  private temporaryProfile?: { dir: string; identity: fs.BigIntStats };
 
   constructor(options: DshHostManagerOptions) {
     super();
     this.options = options;
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
-    this.pluginRecovery = new PluginRecovery(this.profileDir);
+    this.pluginRecovery = new PluginRecovery(this.profileDir, () => isAutomaticBaseMode(this.profileRecovery));
     this.workspacesDir = path.join(options.userDataDir, WORKSPACES_DIR_NAME);
     this.emailConfigDir = options.emailConfigDir ?? path.join(options.userDataDir, EMAIL_SKILL_CONFIG_DIR_NAME);
     this.bridgeSecret = randomBytes(32).toString('hex');
@@ -742,6 +762,7 @@ export class DshHostManager extends EventEmitter {
   getStatus(): DshHostStatus {
     return {
       phase: this.phase,
+      profileRecovery: this.profileRecovery,
       origin: this.origin,
       authenticatedWebUrl: this.authenticatedWebUrl,
       pid: this.child?.pid ?? null,
@@ -868,7 +889,7 @@ export class DshHostManager extends EventEmitter {
     return this.startPromise;
   }
 
-  async restart(restorePlugins = false): Promise<void> {
+  async restart(options: DshRestartOptions = {}): Promise<void> {
     if (this.stopPromise) throw new DshHostStoppingError();
     if (this.restartPromise) return this.restartPromise;
     this.stopping = false;
@@ -877,7 +898,7 @@ export class DshHostManager extends EventEmitter {
       this.setPhase(DshHostPhase.Restarting);
       await this.stopProcessOnly();
       this.restartCount = 0;
-      if (!this.stopping) await this.doStart(restorePlugins);
+      if (!this.stopping) await this.doStart(options);
     })().finally(() => { this.restartPromise = null; });
     return this.restartPromise;
   }
@@ -896,6 +917,8 @@ export class DshHostManager extends EventEmitter {
       await this.stopBridgeServer();
       this.invalidatePluginModelsCache();
       this.setDisconnectedAt(null);
+      this.launchProfile = DSH_PROFILE_NAME;
+      this.profileRecovery = undefined;
       this.setPhase(DshHostPhase.Stopped);
     })().finally(() => { this.stopPromise = null; });
     return this.stopPromise;
@@ -1009,6 +1032,26 @@ export class DshHostManager extends EventEmitter {
     return Array.isArray(res?.skills) ? res.skills : [];
   }
 
+  private applySyncProvidersResult(result: Record<string, unknown> | null | undefined): void {
+    if (!result || typeof result !== 'object') return;
+    if (Array.isArray(result.registeredRoutes)) {
+      this.syncedProviderIds = new Set(
+        result.registeredRoutes
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id) => id.trim()),
+      );
+      this.invalidatePluginModelsCache();
+    }
+    if (Array.isArray(result.skippedConflicts) && result.skippedConflicts.length > 0) {
+      const conflicts = result.skippedConflicts.filter((id): id is string => typeof id === 'string');
+      if (conflicts.length > 0) {
+        console.warn(
+          `[DshHostManager] Skipped provider route(s) already owned by another DSH plugin: ${conflicts.join(', ')}`,
+        );
+      }
+    }
+  }
+
   async syncProviders(payload: {
     providers: DshHostProviderSpec[];
     virtualAliases?: Record<string, { provider: string; model: string }>;
@@ -1021,7 +1064,26 @@ export class DshHostManager extends EventEmitter {
     );
     this.invalidatePluginModelsCache();
     if (!this.isReady()) return { deferred: true };
-    return this.getClient().callOps(DshOpsAction.SyncProviders, payload);
+    const result = await this.getClient().callOps(DshOpsAction.SyncProviders, payload);
+    this.applySyncProvidersResult(result);
+    return result;
+  }
+
+  async listCatalogModels(providerId: string): Promise<{ models: DiscoveredModel[] }> {
+    const result = await this.getClient().callOps<{ models?: DiscoveredModel[] }>(
+      DshOpsAction.ListCatalogModels,
+      { providerId },
+    );
+    return { models: Array.isArray(result?.models) ? result.models : [] };
+  }
+
+  async testProviderConnection(
+    request: ProviderConnectionTestRequest & { catalogProvider?: string },
+  ): Promise<ProviderConnectionTestResult> {
+    return this.getClient().callOps<ProviderConnectionTestResult>(
+      DshOpsAction.TestProviderConnection,
+      request,
+    );
   }
 
   async syncMcpServers(
@@ -1206,10 +1268,13 @@ export class DshHostManager extends EventEmitter {
 
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
-  private async doStart(restorePlugins = false): Promise<void> {
+  private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState): Promise<void> {
     const startRequestedAt = performance.now();
     this.lastError = null;
+    this.profileRecovery = undefined;
     this.setPhase(DshHostPhase.Starting);
+    let preparingProfile = false;
+    let canRetryBase = false;
 
     try {
       const runtimeBinPath = path.join(this.options.runtimeDir, ...DSH_RUNTIME_ENTRY_RELPATH.split('/'));
@@ -1218,11 +1283,35 @@ export class DshHostManager extends EventEmitter {
       }
       this.runtimeVersion = this.readRuntimeVersion();
 
+      assertProfileDirectory(this.dshHomeDir);
+      assertProfileDirectory(path.dirname(this.profileDir));
       fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.workspacesDir, { recursive: true });
-      this.launchProfile = await this.pluginRecovery.beforeBoot(restorePlugins)
-        ? `lobsterai-base-${randomBytes(8).toString('hex')}` : DSH_PROFILE_NAME;
-      this.ensureProfileIntegrity();
+      const recovery = new DshProfileRecovery(this.profileDir, this.runtimeVersion);
+      preparingProfile = !fallback;
+      const manualBase = !fallback && await this.pluginRecovery.beforeBoot(options.restorePlugins);
+      this.profileRecovery = fallback ?? (manualBase ? undefined : await recovery.prepare(
+        options.repairProfile, () => this.stopping || this.pluginRecovery.switching,
+      ));
+      if (this.stopping) throw new DshHostStoppingError();
+      const base = manualBase || isAutomaticBaseMode(this.profileRecovery);
+      preparingProfile = !base;
+      if (base && this.pluginRecovery.switching) throw new Error('Cannot verify a plugin update in base mode');
+      this.launchProfile = base ? `lobsterai-base-${randomBytes(8).toString('hex')}` : DSH_PROFILE_NAME;
+      if (base) {
+        const parent = path.dirname(this.profileDir);
+        fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+        if (!fs.lstatSync(parent).isDirectory()) throw new Error('Invalid DSH profiles directory');
+        const dir = path.join(parent, this.launchProfile);
+        fs.mkdirSync(dir, { mode: 0o700 });
+        this.temporaryProfile = { dir, identity: fs.lstatSync(dir, { bigint: true }) };
+      }
+      const profile = this.ensureProfileIntegrity();
+      if (!base) {
+        recovery.capture();
+        canRetryBase = profile.preservedUserBundles.length > 0 || recovery.hasOverrides();
+      }
+      preparingProfile = false;
 
       await this.ensureBridgeServer();
       if (this.stopping) throw new Error('DSH host stopped during startup');
@@ -1291,9 +1380,10 @@ export class DshHostManager extends EventEmitter {
         this.emit('pluginsChanged', change && typeof change === 'object' ? change : {});
       });
       await client.connect(launchUrl);
-      const health = await client.callOps<{ ok?: boolean }>(DshOpsAction.Health);
-      if (health && 'ok' in health && health.ok === false) {
-        throw new Error(`DSH host health check failed: ${JSON.stringify(health)}`);
+      const health = await client.callOps<{ ok?: boolean; pluginsReady?: Record<string, boolean> }>(DshOpsAction.Health);
+      if (health?.ok !== true) throw new Error('DSH host health check failed');
+      if (health.pluginsReady?.approvalGuard !== true) {
+        throw new DshExtensionBootError('DSH host health check failed: approval guard unavailable');
       }
       await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();
@@ -1309,7 +1399,8 @@ export class DshHostManager extends EventEmitter {
       // callers waiting on host readiness never race against replay.
       await this.replayCachedSyncs(client);
       await this.pluginRecovery.commit(() => !this.stopping && this.child === owner && client.isConnected());
-      if (this.child !== owner) throw new Error('DSH host exited during startup');
+      if (this.stopping || this.child !== owner || !client.isConnected()) throw new Error('DSH host exited during startup');
+      if (!base) recovery.commit();
       this.setDisconnectedAt(null);
       const readyAt = performance.now();
       console.log(`${startupTag} stage=host-ready phaseMs=${Math.round(readyAt - healthyAt)}`
@@ -1327,6 +1418,16 @@ export class DshHostManager extends EventEmitter {
         console.warn('[DSH Host] Reverted a failed staged plugin update before retrying startup');
         return this.doStart();
       }
+      if (!fallback && !this.stopping && !this.pluginRecovery.switching) {
+        if (preparingProfile) {
+          console.warn('[DSH Host] Could not prepare the normal profile, using built-in bundles');
+          return this.doStart({}, DshProfileRecoveryState.BaseBlocked);
+        }
+        if (canRetryBase && error instanceof DshExtensionBootError) {
+          console.warn('[DSH Host] Extension startup failed, retrying once with built-in bundles');
+          return this.doStart({}, DshProfileRecoveryState.BasePlugin);
+        }
+      }
       this.setPhase(DshHostPhase.Failed);
       this.emit('error', error instanceof Error ? error : new Error(message));
       throw error;
@@ -1337,7 +1438,8 @@ export class DshHostManager extends EventEmitter {
     const client = clientArg ?? this.client;
     if (!client || !client.isConnected()) return;
     if (this.lastProvidersPayload) {
-      await client.callOps(DshOpsAction.SyncProviders, this.lastProvidersPayload);
+      const result = await client.callOps(DshOpsAction.SyncProviders, this.lastProvidersPayload);
+      this.applySyncProvidersResult(result);
     }
     if (this.lastSkillsPolicy) {
       await client.callOps(DshOpsAction.SyncSkillsPolicy, this.lastSkillsPolicy);
@@ -1375,14 +1477,16 @@ export class DshHostManager extends EventEmitter {
         replace: true,
       });
     }
-    await client.callOps(DshOpsAction.SetPermissionPreset, {
-      preset: this.lastPermissionPreset,
-    });
+    const preset = this.lastPermissionPreset;
+    const verifyPermissions = this.isBaseProfile() || !!this.profileRecovery;
+    const applied = await client.callOps(DshOpsAction.SetPermissionPreset, { preset });
+    if (verifyPermissions && applied?.defaultPermissionPreset !== preset) throw new Error('DSH default permission replay failed');
     for (const [sessionId, sessionPreset] of this.lastSessionPermissionPresets.entries()) {
-      await client.callOps(DshOpsAction.SetPermissionPreset, {
+      const result = await client.callOps(DshOpsAction.SetPermissionPreset, {
         preset: sessionPreset,
         sessionId,
       });
+      if (verifyPermissions && result?.preset !== sessionPreset) throw new Error('DSH session permission replay failed');
     }
   }
 
@@ -1470,55 +1574,70 @@ export class DshHostManager extends EventEmitter {
       '0',
     ];
     fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
-    const child = spawn(this.options.executablePath, args, {
-      cwd: this.dshHomeDir,
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
+    if (this.child && !this.child.closed) throw new Error('Previous DSH host is still terminating');
+    const requestedAt = performance.now();
+    const child = new SupervisedProcess({
+      executable: this.options.executablePath, args,
+      options: { cwd: this.dshHomeDir, env: childEnv, windowsHide: true },
     });
     this.child = child;
-    const spawnStartedAt = performance.now();
-
     const bootTimeoutMs = this.options.bootTimeoutMs ?? resolveDefaultDshBootTimeoutMs();
-    const startupTag = `[DshStartup] pid=${child.pid ?? 'unknown'}`;
     const layout = path.normalize(this.options.runtimeDir).split(path.sep).includes('app.asar') ? 'asar' : 'directory';
-    console.log(`${startupTag} stage=spawn prepareMs=${Math.round(spawnStartedAt - startRequestedAt)}`
-      + ` runtime=${this.runtimeVersion ?? 'unknown'} layout=${layout} target=${process.platform}-${process.arch}`);
 
     return new Promise<string>((resolve, reject) => {
       let stderrBuf = '';
+      const diagnostics = new ExtensionBootDiagnostics();
       let settled = false;
 
-      const timer = setTimeout(() => {
+      const timeout = (budget: number): void => {
         if (settled) return;
         settled = true;
-        reject(new DshHostBootTimeoutError(bootTimeoutMs, stderrBuf));
-      }, bootTimeoutMs);
+        reject(new DshHostBootTimeoutError(budget, stderrBuf));
+      };
+      let timer = setTimeout(timeout, PROCESS_START_TIMEOUT_MS, PROCESS_START_TIMEOUT_MS);
+      let spawnStartedAt: number | undefined;
+      let launchUrl: string | undefined;
+      const startupTag = (): string => `[DshStartup] pid=${child.pid ?? 'unknown'}`;
+      // Worker stdout and the spawn acknowledgement use different channels.
+      // Bind the client only after we know the PID belonging to this URL.
+      const ready = (): void => {
+        if (settled || spawnStartedAt === undefined || !launchUrl) return;
+        settled = true;
+        clearTimeout(timer);
+        const spawnToUrlMs = Math.round(performance.now() - spawnStartedAt);
+        console.log(`[DSH Host] ready URL received in ${spawnToUrlMs}ms ${startupTag()} stage=ready-url spawnToUrlMs=${spawnToUrlMs}`);
+        resolve(launchUrl);
+        launchUrl = undefined;
+      };
+      child.once('spawn', (createMs: number) => {
+        if (settled) return;
+        clearTimeout(timer);
+        spawnStartedAt = performance.now();
+        timer = setTimeout(timeout, bootTimeoutMs, bootTimeoutMs);
+        console.log(`${startupTag()} stage=spawn prepareMs=${Math.round(requestedAt - startRequestedAt)}`
+          + ` runtime=${this.runtimeVersion ?? 'unknown'} layout=${layout} target=${process.platform}-${process.arch}`
+          + ` createMs=${Math.round(createMs)} launchMs=${Math.round(spawnStartedAt - requestedAt)}`);
+        ready();
+      });
 
       createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
         // Keep the launch credential for the handshake only.
         this.emit('log', { stream: 'stdout', text: line.replace(/([?&]token=)[^&#\s]+/gi, '$1[redacted]') });
-        if (!settled) {
-          const match = LAUNCH_URL_PATTERN.exec(line);
-          if (match) {
-            settled = true;
-            clearTimeout(timer);
-            const spawnToUrlMs = Math.round(performance.now() - spawnStartedAt);
-            console.log(`[DSH Host] ready URL received in ${spawnToUrlMs}ms ${startupTag} stage=ready-url spawnToUrlMs=${spawnToUrlMs}`);
-            resolve(match[1]);
-          }
+        if (!settled && !launchUrl) {
+          launchUrl = LAUNCH_URL_PATTERN.exec(line)?.[1];
+          ready();
         }
       });
 
       createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', (text) => {
         this.emit('log', { stream: 'stderr', text });
         if (!settled) {
+          diagnostics.observe(text);
           stderrBuf = (stderrBuf + text + '\n').slice(-2000);
         }
       });
 
-      child.once('error', (error) => {
-        if (!child.pid && this.child === child) this.child = null;
+      child.once('error', (error: Error) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -1526,17 +1645,15 @@ export class DshHostManager extends EventEmitter {
         }
       });
 
-      child.once('exit', (code, signal) => {
+      child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
         if (this.child !== child) return;
         this.child = null;
+        this.releaseTemporaryProfile();
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          reject(
-            new Error(
-              `DSH host exited before ready (code=${String(code)}, signal=${String(signal)}).\nSTDERR:\n${stderrBuf.slice(-2000)}`,
-            ),
-          );
+          const Failure = code === 1 && !signal && diagnostics.canFallback ? DshExtensionBootError : Error;
+          reject(new Failure(`DSH host exited before ready (code=${String(code)}, signal=${String(signal)}).\nSTDERR:\n${stderrBuf.slice(-2000)}`));
           return;
         }
         if (!this.stopping && this.terminatingChild !== child && this.phase === DshHostPhase.Ready) {
@@ -1575,6 +1692,21 @@ export class DshHostManager extends EventEmitter {
     }, delayMs);
   }
 
+  private releaseTemporaryProfile(): void {
+    if (!this.temporaryProfile) return;
+    const { dir, identity } = this.temporaryProfile;
+    this.temporaryProfile = undefined;
+    try {
+      assertProfileDirectory(this.dshHomeDir);
+      assertProfileDirectory(path.dirname(dir));
+      const current = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+      if (!current?.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino) return;
+      if (isDisposableBaseProfile(dir)) removeTreeNoFollowSync(dir);
+    } catch {
+      console.warn('[DSH Host] Could not remove the temporary base profile');
+    }
+  }
+
   private async stopProcessOnly(): Promise<void> {
     const child = this.child;
     this.terminatingChild = child;
@@ -1586,7 +1718,11 @@ export class DshHostManager extends EventEmitter {
       await client.close().catch((): void => undefined);
     }
 
-    if (!child || child.exitCode !== null || child.signalCode != null) return;
+    if (!child || child.closed || child.exitCode !== null || child.signalCode != null) {
+      if (!child || child.closed) this.releaseTemporaryProfile();
+      this.terminatingChild = null;
+      return;
+    }
     await new Promise<void>((resolve, reject) => {
       const exited = () => {
         clearTimeout(escalate);

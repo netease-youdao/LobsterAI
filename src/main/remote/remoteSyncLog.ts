@@ -6,6 +6,7 @@ import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
 import { RemoteImportValidation } from '../../shared/remote/retention';
+import { RemoteRecoveryTrigger } from './remoteConnectionSupervisor';
 import { RemoteDeletionReason } from './remoteDeletionSyncPolicy';
 import { HistoryProtocol, HistoryRoute } from './remoteHistoryProtocol';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
@@ -245,7 +246,8 @@ const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','close
 const diagnosticBooleans = new Set(['wasClean', 'opened']);
 const diagnosticConnectionReasons = new Set<string>(Object.values(RemoteConnectionReason));
 const diagnosticValues = new Set(['desktop','mobile','im','cron','control','live','history','files','transport','success','failed','unknown','deferred','corrupt','active','ready','blocked','fencing','stopping','validating','recovery_required','prepared','executing','applied','rejected','accepted','superseded','starting','running','waiting_approval','waiting_local','waiting_user','succeeded','cancelled','interrupted','complete','error']);
-const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
+const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason),
+  ...Object.values(RemoteRecoveryTrigger), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
 const diagnosticWindows = new Map<string, { at: number; count: number }>();
 /** Never let diagnostic output or an injected logger change a committed business result. */
 export function remoteLogMessage(level: 'debug' | 'warn' | 'error' | 'info', message: string, fields: Record<string, unknown>): void {

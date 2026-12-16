@@ -1452,7 +1452,8 @@ private struct ConversationArtifactReader: View {
     let item: ConversationArtifactPreviewItem
     let back: () -> Void
 
-    @State private var markdownShowsSource = false
+    @State private var showsSource = false
+    @State private var spreadsheetFailed = false
     @State private var textPage: TextPreviewPage?
     @State private var pageIndex = 0
     @State private var textLoadFailed = false
@@ -1466,6 +1467,28 @@ private struct ConversationArtifactReader: View {
     @State private var savingPhoto = false
 
     private var descriptor: ConversationArtifactDescriptor { item.descriptor }
+
+    private var spreadsheet: SpreadsheetPreview.Format? {
+        guard case .quickLook = descriptor.previewMode else { return nil }
+        return SpreadsheetPreview.Format(url: item.url, fileExtension: descriptor.fileExtension)
+    }
+
+    private var sourceButtonTitle: String? {
+        if spreadsheet == .csv {
+            return showsSource ? L10n.source("表格") : L10n.text("artifact.preview.rawText")
+        }
+        if case .markdown = descriptor.previewMode, textPage?.count == 1 {
+            return L10n.text(showsSource ? "artifact.preview.rendered" : "artifact.preview.source")
+        }
+        return nil
+    }
+
+    private var requestedTextPage: Int? {
+        switch descriptor.previewMode {
+        case .markdown, .code: return pageIndex
+        default: return spreadsheet == .csv && showsSource ? pageIndex : nil
+        }
+    }
 
     private var effectiveTitle: String {
         if case .html = descriptor.previewMode,
@@ -1516,7 +1539,7 @@ private struct ConversationArtifactReader: View {
                 }
             }
         }
-        .task(id: pageIndex) { await loadTextIfNeeded() }
+        .task(id: requestedTextPage) { await loadTextIfNeeded() }
     }
 
     private var navigationBar: some View {
@@ -1534,19 +1557,22 @@ private struct ConversationArtifactReader: View {
 
                 Spacer(minLength: 4)
 
-                if case .markdown = descriptor.previewMode, textPage?.count == 1 {
+                if let sourceButtonTitle {
                     Button {
                         LobsterHaptics.play(.selectionChanged)
-                        markdownShowsSource.toggle()
+                        showsSource.toggle()
                     } label: {
-                        Text(L10n.text(markdownShowsSource ? "artifact.preview.rendered" : "artifact.preview.source"))
+                        Text(sourceButtonTitle)
                             .lobsterFont(size: 12.5, weight: .medium)
                             .foregroundColor(LobsterTheme.Colors.primaryText)
                             .padding(.horizontal, 10)
                             .frame(height: 30)
                             .background(Capsule().fill(LobsterTheme.Colors.secondarySurface))
                             .overlay(Capsule().strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityIdentifier("artifactPreview.toggleSource")
                     .buttonStyle(PlainButtonStyle())
                 }
 
@@ -1592,36 +1618,14 @@ private struct ConversationArtifactReader: View {
     }
 
     private var showsSecondaryTopControl: Bool {
-        switch descriptor.previewMode {
-        case .markdown: return textPage?.count == 1
-        case .image: return true
-        default: return false
-        }
+        if case .image = descriptor.previewMode { return true }
+        return sourceButtonTitle != nil
     }
 
     @ViewBuilder private var previewBody: some View {
         switch descriptor.previewMode {
         case .markdown, .code:
-            if textLoadFailed {
-                unsupportedExportView
-            } else if let page = textPage {
-                if page.count > 1 {
-                    pagedText(page)
-                } else if case .code(let language) = descriptor.previewMode {
-                    RemoteCodeReaderWebView(code: page.text, language: language, showsCloseButton: false)
-                } else if markdownShowsSource {
-                    RemoteCodeReaderWebView(code: page.text, language: "markdown", showsCloseButton: false)
-                } else {
-                    ScrollView {
-                        RemoteMarkdownView(source: page.text, tone: .primary)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 16)
-                    }
-                }
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            textPreview
 
         case .html:
             if htmlLoadFailed {
@@ -1638,6 +1642,10 @@ private struct ConversationArtifactReader: View {
         case .quickLook:
             if item.previewKind == "video" || descriptor.iconStyle == .video {
                 ArtifactVideoReader(url: item.url) { unsupportedExportView }
+            } else if spreadsheet == .csv && showsSource {
+                textPreview
+            } else if let spreadsheet, !spreadsheetFailed {
+                SpreadsheetPreview(url: item.url, format: spreadsheet) { spreadsheetFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
                 RemoteQuickLookPreview(url: item.url)
             } else {
@@ -1646,6 +1654,33 @@ private struct ConversationArtifactReader: View {
 
         case .exportOnly:
             unsupportedExportView
+        }
+    }
+
+    @ViewBuilder private var textPreview: some View {
+        if textLoadFailed {
+            unsupportedExportView
+        } else if let page = textPage {
+            if page.count > 1 {
+                pagedText(page)
+            } else if case .code(let language) = descriptor.previewMode {
+                RemoteCodeReaderWebView(code: page.text, language: language, showsCloseButton: false)
+            } else if spreadsheet == .csv {
+                // The Markdown-backed code reader otherwise renders CRLF as two line breaks.
+                RemoteCodeReaderWebView(code: page.text.replacingOccurrences(of: "\r\n", with: "\n"),
+                                        language: "csv", showsCloseButton: false)
+            } else if showsSource {
+                RemoteCodeReaderWebView(code: page.text, language: "markdown", showsCloseButton: false)
+            } else {
+                ScrollView {
+                    RemoteMarkdownView(source: page.text, tone: .primary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                }
+            }
+        } else {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -1752,19 +1787,14 @@ private struct ConversationArtifactReader: View {
     }
 
     private func loadTextIfNeeded() async {
-        switch descriptor.previewMode {
-        case .markdown, .code:
-            guard textPage?.index != pageIndex else { return }
-            let url = item.url
-            let index = pageIndex
-            let result = await Task.detached(priority: .userInitiated) {
-                try? TextPreviewPage.read(url, index: index)
-            }.value
-            guard !Task.isCancelled else { return }
-            textPage = result
-            textLoadFailed = result == nil
-        default: break
-        }
+        guard let index = requestedTextPage, textPage?.index != index else { return }
+        let url = item.url
+        let result = await Task.detached(priority: .userInitiated) {
+            try? TextPreviewPage.read(url, index: index)
+        }.value
+        guard !Task.isCancelled else { return }
+        textPage = result
+        textLoadFailed = result == nil
     }
 
     private func triggerExport(toFiles: Bool) {

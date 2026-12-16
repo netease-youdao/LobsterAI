@@ -42,6 +42,7 @@ export const RemoteSocketCloseReason = {
   TransportError: 'SOCKET_TRANSPORT_ERROR',
   HandshakeTimeout: 'SOCKET_HANDSHAKE_TIMEOUT',
   HeartbeatTimeout: 'SOCKET_HEARTBEAT_TIMEOUT',
+  HeartbeatUnanswered: 'SOCKET_HEARTBEAT_UNANSWERED',
   HeartbeatFailed: 'SOCKET_HEARTBEAT_FAILED',
   ProtocolError: 'SOCKET_PROTOCOL_ERROR',
   PayloadTooLarge: 'SOCKET_PAYLOAD_TOO_LARGE',
@@ -126,7 +127,8 @@ export const RemoteNetworkFailure = {
   RestartBudget: 'REMOTE_NETWORK_RESTART_BUDGET', SocketNotReady: 'REMOTE_NETWORK_SOCKET_NOT_READY',
 } as const;
 export type RemoteNetworkFailure = typeof RemoteNetworkFailure[keyof typeof RemoteNetworkFailure];
-export type RemoteNetworkLane = 'control' | 'live' | 'background';
+export const RemoteNetworkLane = { Control: 'control', Live: 'live', Background: 'background' } as const;
+export type RemoteNetworkLane = typeof RemoteNetworkLane[keyof typeof RemoteNetworkLane];
 export const remoteNetworkCapacities = { control: 3, live: 2, background: 1 } as const;
 /** Only immutable input asset downloads use binary IPC; errors keep the JSON response contract. */
 export function remoteNetworkBinaryDownload(url: string, method = 'GET'): boolean {
@@ -137,16 +139,18 @@ export function remoteNetworkBinaryDownload(url: string, method = 'GET'): boolea
 /** Keep the supervisor and worker on the same physical admission policy. */
 export function remoteNetworkRequestLane(url: string, method = 'GET'): RemoteNetworkLane {
   const path = new URL(url).pathname;
-  if (remoteNetworkBinaryDownload(url, method) || remoteNetworkUploadBytes(url, method)) return 'background';
+  if (remoteNetworkBinaryDownload(url, method) || remoteNetworkUploadBytes(url, method)) return RemoteNetworkLane.Background;
   // A download must never occupy the permit needed to renew its preparation lease or report its result.
-  if (method.toUpperCase() === 'POST' && /^\/api\/remote\/v1\/input-preparations\/[^/]+\/(?:renew|result)$/u.test(path)) return 'control';
-  if (method.toUpperCase() === 'GET' && /^\/api\/remote\/v[12]\/devices\/[^/]+\/input-preparations$/u.test(path)) return 'background';
+  if (method.toUpperCase() === 'POST' && /^\/api\/remote\/v1\/input-preparations\/[^/]+\/(?:renew|result)$/u.test(path)) return RemoteNetworkLane.Control;
+  if (method.toUpperCase() === 'GET' && /^\/api\/remote\/v[12]\/devices\/[^/]+\/input-preparations$/u.test(path)) return RemoteNetworkLane.Background;
   const receipt = method.toUpperCase() === 'GET' && (/^\/api\/remote\/v3\/sync\/(?:state|(?:recoveries|live-projections|mode-activations)\/[^/]+)$/u.test(path)
     || /^\/api\/remote\/v1\/sync\/imports\/[^/]+$/u.test(path));
   const abort = /^\/api\/remote\/(?:v3\/sync\/recoveries|v1\/sync\/imports)\/[^/]+\/abort$/u.test(path);
   const control = receipt || abort || /\/(?:control|commands|connection-tickets|capabilities|mode-activations|device-connections|device-connection-operations)(?:\/|$)/u.test(path)
     || /\/devices\/(?:register|connections|[^/]+\/connection\/(?:remove|resume))(?:\/|$)/u.test(path);
-  return control ? 'control' : /\/(?:live-projections|sessions|devices)(?:\/|$)/u.test(path) && !/\/(?:files|contents)\//u.test(path) ? 'live' : 'background';
+  if (control) return RemoteNetworkLane.Control;
+  return /\/(?:live-projections|sessions|devices)(?:\/|$)/u.test(path) && !/\/(?:files|contents)\//u.test(path)
+    ? RemoteNetworkLane.Live : RemoteNetworkLane.Background;
 }
 export function remoteNetworkFailureValue(value: unknown): RemoteNetworkFailure | null {
   return typeof value === 'string' && Object.values(RemoteNetworkFailure).some(code => code === value) ? value as RemoteNetworkFailure : null;

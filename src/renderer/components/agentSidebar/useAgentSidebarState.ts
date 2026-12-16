@@ -119,6 +119,20 @@ export const deriveAgentSidebarIndicator = (
   return AgentSidebarIndicator.None;
 };
 
+export const hasRunningAgentSidebarTask = (
+  sessions: readonly CoworkSessionSummary[],
+  completedUnreadSessionIds: Set<string>,
+  pendingPermissionSessionIds: Set<string>,
+): boolean => {
+  return sessions.some((session) => (
+    deriveAgentSidebarIndicator(
+      session,
+      completedUnreadSessionIds,
+      pendingPermissionSessionIds,
+    ) === AgentSidebarIndicator.Running
+  ));
+};
+
 export const sortAgentSidebarTasks = (
   tasks: CoworkSessionSummary[],
 ): CoworkSessionSummary[] => {
@@ -1078,6 +1092,11 @@ export const useAgentSidebarState = () => {
       const taskPreviews = taskPreviewsByAgentId[agent.id] ?? [];
       const sortedTaskPreviews = sortAgentSidebarTasks(taskPreviews);
       previewsByEnabledAgent.push(sortedTaskPreviews);
+      const hasRunningTask = hasRunningAgentSidebarTask(
+        sortedTaskPreviews,
+        completedUnreadSessionIdSet,
+        pendingPermissionSessionIdSet,
+      );
       const isTaskListExpanded = expandedTaskListAgentIdSet.has(agent.id);
       const visibleTaskLimit =
         visibleTaskLimitByAgentId[agent.id]
@@ -1105,6 +1124,7 @@ export const useAgentSidebarState = () => {
         canCollapseTasks,
         isLoadingTasks: loadingAgentIdSet.has(agent.id),
         hasLoadError: failedAgentIdSet.has(agent.id),
+        hasRunningTask,
         tasks,
       };
       visibleNodes.push(node);

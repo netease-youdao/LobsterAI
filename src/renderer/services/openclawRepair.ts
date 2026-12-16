@@ -1,4 +1,5 @@
-import { OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import { isAutomaticBaseMode } from '../../shared/dshEngine/pluginRecovery';
+import { OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
 import { OpenClawRepairStage } from '../../shared/openclawEngine/repair';
 import type { OpenClawGatewayRepairResult, OpenClawLoopbackRepairResult } from '../types/cowork';
 import { i18nService } from './i18n';
@@ -44,6 +45,8 @@ export function resolveOpenClawRepairError(result: OpenClawGatewayRepairResult, 
   if (result.errorCode === OpenClawGatewayRepairErrorCode.ConfigApplyPending) return i18nService.t('openClawRepairConfigApplyPendingError');
   const credentialHint = credentialStartupHintKey(result.error) ?? credentialStartupHintKey(result.status?.message);
   if (credentialHint) return i18nService.t(credentialHint);
+  if (result.status?.profileRecovery && result.status.phase === OpenClawEnginePhase.Error) return i18nService.t('dshProfileBootFailed');
+  if (isAutomaticBaseMode(result.status?.profileRecovery)) return i18nService.t('dshProfileStillLimited');
   const stageKey = result.failedStage ? stageMessages[result.failedStage] : undefined;
   return [
     stageKey ? i18nService.t(stageKey) : undefined,

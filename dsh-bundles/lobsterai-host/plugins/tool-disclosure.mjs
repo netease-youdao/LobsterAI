@@ -36,6 +36,7 @@ import {
   hasAnyProgressiveToolMounted,
   listMountedToolsForCapability,
   normalizeCapabilityIds,
+  PRIVATE_TERMINAL_TOOLS,
   PROGRESSIVE_CAPABILITY_IDS,
   PROGRESSIVE_TOOL_GROUPS,
   renderEnableToolsOutput,
@@ -318,6 +319,11 @@ export function apply(ctx) {
   // tool directly, including tools admitted in a previous turn.
   const disposeToolGuard = ctx.tools.guard((exec) => {
     const toolName = exec?.name;
+    // The optional DSH terminal-panel plugin can register both tools even
+    // though desktop user terminals are private to the person at the keyboard.
+    if (PRIVATE_TERMINAL_TOOLS.has(toolName)) {
+      return { reason: 'Desktop user terminals are private.' };
+    }
     const bound = resolveSessionContext(ctx, state, exec.agent?.id);
     const pluginBlock = plugins.guard(exec);
     if (pluginBlock) return pluginBlock;

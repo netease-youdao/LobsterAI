@@ -49,7 +49,17 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps): void {
           return false;
         }
       };
-      return await workbench.open(owner, url, target, nativeId, current);
+      const allowInitialTab = Boolean(
+        target.tabId && bootstrap.sessionExtensionRegistry?.hasKnownRightSidebarTab(target.tabId),
+      );
+      return await workbench.open(
+        owner,
+        url,
+        target,
+        nativeId,
+        current,
+        ...(allowInitialTab ? [{ allowInitialTab: true }] : []),
+      );
     } catch {
       return { ok: false };
     }

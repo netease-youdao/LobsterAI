@@ -33,6 +33,21 @@ const largeContent = (count: number): ReplyContentUpload => {
 };
 afterEach(() => { telemetryEvents.length = 0; vi.restoreAllMocks(); });
 describe('reply body upload', () => {
+  it('keeps a growing outbox from restarting an in-flight content publication', async () => {
+    const options = setup(), transport = new RemoteReplyTransport();
+    const events = [{ eventId: 'a', sourceSeq: '1', occurredAt: '', eventType: 'message.upsert',
+      payload: { message: { blocks: [{ contentRef: content }] } } }];
+    for (let step = 0; step < 3; step++) {
+      const batch = transport.batch(options.sessionId, events);
+      expect(batch).toHaveLength(1);
+      expect(await transport.upload({ ...options, publicationId: hash(JSON.stringify(batch)) }, 1)).toBe(step === 2);
+      events.push({ ...events[0], eventId: String(step), sourceSeq: String(step + 2) });
+    }
+    expect(options.api).toHaveBeenCalledTimes(2);
+    expect(transport.batch(options.sessionId, events.slice(1))).toHaveLength(3);
+    transport.clear();
+    expect(transport.batch(options.sessionId, events)).toHaveLength(4);
+  });
   it('validates a large reply once across finite slices without retaining its body in the cursor', async () => {
     const options = { ...setup(), publicationId: 'large-reply', uploads: [largeContent(128)] };
     const transport = new RemoteReplyTransport(), buffers = vi.spyOn(Buffer, 'from');

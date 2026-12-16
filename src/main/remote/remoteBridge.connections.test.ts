@@ -2,9 +2,12 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReleaseState, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, type RemoteOwner, RemoteSyncHealthStatus } from '../../shared/remote/constants';
+import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteOwner, RemoteRead, RemoteRunStatus, RemoteSyncHealthStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
+import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
+import { payloadHash } from './canonical';
+import { RemoteCommandStatus } from './legacyRunEvidence';
 import { type InboxEntry, RemoteApiError, RemoteBridge } from './remoteBridge';
 import { HistoryProtocol } from './remoteHistoryProtocol';
 import { RemoteNetworkFailure, RemoteSocketCloseCode, RemoteSocketCloseReason, remoteSocketPeerCloseReason } from './remoteNetworkProtocol';
@@ -13,7 +16,7 @@ import { RemoteStore } from './remoteStore';
 
 const owner: RemoteOwner = { userId: '10001', scopeKey: 'personal' };
 const dispose: Array<() => void> = [];
-function fixture(managed = true, identified = false) {
+function fixture(managed = true, identified = false, reads = false) {
   const db = new Database(':memory:');
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
     CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
@@ -29,7 +32,7 @@ function fixture(managed = true, identified = false) {
     const body = init.body ? JSON.parse(String(init.body)) : null;
     let data: unknown;
     if (path.endsWith('/capabilities')) data = { enabled: true, protocolVersions: [1],
-      capabilities: [RemoteCapability.SameAccountAccess, ...(managed ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : [])],
+      capabilities: [RemoteCapability.SameAccountAccess, ...(reads ? [RemoteRead.Capability] : []), ...(managed ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : [])],
       syncTarget, deviceConnectionPolicy: managed ? { version: 2 } : undefined };
     else if (path.endsWith('/devices/register')) data = { deviceId: 'desktop', ...owner, metadataVersion: '1', syncTarget };
     else if (path.endsWith('/device-connections')) data = { observedAt: new Date().toISOString(), presenceAvailable: true,
@@ -75,9 +78,9 @@ class TestConnection extends EventTarget {
   readonly readyState = 1;
   close = vi.fn();
   send = vi.fn();
-  hello(generation: number) {
+  hello(generation: number, timing = {}) {
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
-      type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: String(generation),
+      type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: String(generation), ...timing,
     }) }));
   }
   drop(code: number, reason = '') {
@@ -85,9 +88,9 @@ class TestConnection extends EventTarget {
   }
 }
 
-async function onlineFixture(managed = true) {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  const f = fixture(managed);
+async function onlineFixture(managed = true, automatic = false, timing = {}, reads = false) {
+  vi.useFakeTimers(automatic ? {} : { toFake: ['Date'] });
+  const f = fixture(managed, false, reads);
   const { bridge, request } = f;
   const original = request.getMockImplementation()!;
   const socket = (): TestConnection => bridge.socket;
@@ -99,7 +102,12 @@ async function onlineFixture(managed = true) {
     return original(actor, path, init);
   });
   await bridge.tick();
-  socket().hello(1);
+  socket().hello(1, timing);
+  if (automatic) {
+    bridge.schedule.mockRestore();
+    bridge.start();
+    await vi.advanceTimersByTimeAsync(5);
+  }
   request.mockClear();
   const paths = () => request.mock.calls.map(([, path]) => path);
   const retry = async () => {
@@ -108,6 +116,427 @@ async function onlineFixture(managed = true) {
   };
   return { ...f, paths, retry, socket };
 }
+
+describe('read notifications on the desktop transport', () => {
+  it('ignores unsolicited read frames when an older server did not advertise support', async () => {
+    const { bridge, deps, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: true });
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    socket().dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({ type: RemoteRead.Access, hasAuthorizedMobile: true }),
+    }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Ready });
+    expect(onReadEvent).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('renegotiates the socket ticket when read support changes without a projection change', async () => {
+    const { bridge, socket, request, deps } = await onlineFixture();
+    const legacy = socket();
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    const support = bridge.capabilitySnapshot;
+    await bridge.refreshCapabilities({ ...support, capabilities: [...support.capabilities, RemoteRead.Capability] });
+    expect(legacy.close).toHaveBeenCalledOnce();
+    await bridge.connect();
+    expect(request).toHaveBeenCalledWith(owner, ticketPath, expect.objectContaining({
+      headers: expect.objectContaining({ [RemoteRead.Header]: '1' }),
+    }));
+    const upgraded = socket();
+    upgraded.hello(2, { hasAuthorizedMobile: true });
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    await bridge.refreshCapabilities(bridge.capabilitySnapshot);
+    expect(upgraded.close).not.toHaveBeenCalled();
+    await bridge.refreshCapabilities(support);
+    expect(upgraded.close).toHaveBeenCalledOnce();
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Ready, token: null });
+  });
+
+  it('can reconcile by HTTP during a prolonged socket outage only with a prior mobile grant', async () => {
+    const { bridge, deps, store, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: true }, true);
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?)').run('local', 'test', 1, 2, 'completed');
+      store.assignNew('local', owner, 'local_create');
+      store.bindRemote('local', 'remote', 'desktop', bridge.targetId);
+      store.beginRun('local', 'latest');
+      store.updateRun('local', RemoteRunStatus.Succeeded);
+    });
+    socket().drop(1001);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    const token = onReadEvent.mock.calls[0][0].token;
+    request.mockResolvedValueOnce(reply({ items: [{ sessionId: 'remote', runId: 'latest' }] }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Query, token, sessionIds: ['local'] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Applied, token, sessionId: 'local', runId: 'latest' });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('enables after a new grant and maps only the current remote completion through SQLite', async () => {
+    const { bridge, deps, store, socket, request } = await onlineFixture(true, false, { hasAuthorizedMobile: false }, true);
+    const onReadEvent = vi.fn();
+    Object.assign(deps, { onReadEvent });
+    const deliver = (frame: object) => socket().dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Ready });
+    expect(onReadEvent).not.toHaveBeenCalled();
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?)').run('local', 'test', 1, 2, 'completed');
+      store.assignNew('local', owner, 'local_create');
+      store.bindRemote('local', 'remote', 'desktop', bridge.targetId);
+      store.beginRun('local', 'latest');
+      store.updateRun('local', RemoteRunStatus.Succeeded);
+    });
+    deliver({ type: RemoteRead.Access, hasAuthorizedMobile: true });
+    expect(onReadEvent).toHaveBeenCalledWith({ kind: RemoteRead.Ready, token: expect.any(String) });
+    const token = onReadEvent.mock.calls[0][0].token;
+    deliver({ type: RemoteRead.Changed, deviceId: 'desktop', sessionId: 'remote', runId: 'old' });
+    expect(onReadEvent).toHaveBeenCalledTimes(1);
+    deliver({ type: RemoteRead.Changed, deviceId: 'desktop', sessionId: 'remote', runId: 'latest' });
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Applied, token, sessionId: 'local', runId: 'latest' });
+    request.mockResolvedValueOnce(reply({ accepted: true }));
+    bridge.sessionReads.handle({ kind: RemoteRead.Displayed, token, sessionId: 'local', runId: 'latest' });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith(owner, '/api/remote/v1/sessions/remote/read',
+      expect.objectContaining({ body: JSON.stringify({ runId: 'latest' }) })));
+    deliver({ type: RemoteRead.Access, hasAuthorizedMobile: false });
+    expect(onReadEvent).toHaveBeenLastCalledWith({ kind: RemoteRead.Ready, token: null });
+  });
+});
+
+describe('unattended desktop recovery with the real bridge scheduler', () => {
+  const serverTiming = { heartbeatIntervalSeconds: 30, heartbeatTimeoutSeconds: 90 };
+
+  it.each([serverTiming, {}])('confirms silence and reclaims commands once without any network event (%j)', async timing => {
+    const { bridge, socket, paths, request } = await onlineFixture(true, true, timing);
+    const first = socket();
+    const interval = 'heartbeatIntervalSeconds' in timing ? 30_000 : 25_000;
+    await vi.advanceTimersByTimeAsync(interval - 50);
+    expect(first.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5200);
+    expect(first.send).toHaveBeenCalledTimes(2);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(paths()).not.toContain(ticketPath);
+    first.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong', id: 'stale' }) }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+    expect(bridge.transportBackoff).toBe(10_000);
+    socket().hello(2, timing);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(bridge.state().connected).toBe(true);
+    const claims = request.mock.calls.filter(([, path, init]) => path.endsWith('/commands/claim')
+      && JSON.parse(String(init.body)).connectionGeneration === '2');
+    expect(claims).toHaveLength(1);
+    first.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong' }) }));
+    socket().drop(1006);
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(20_000);
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+  });
+
+  it('does not replace a live connection after a single lost pong or move the next regular heartbeat', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true, serverTiming);
+    const first = socket();
+    first.send.mockImplementationOnce(() => undefined).mockImplementation((data: string) => {
+      first.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong', id: JSON.parse(data).id }) }));
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(first.send).toHaveBeenCalledTimes(3);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(paths()).not.toContain(ticketPath);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('respects a throttled replacement ticket after confirmed silence even across network events', async () => {
+    const { bridge, request, paths } = await onlineFixture(true, true, serverTiming);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation((actor, path, init) => path === ticketPath
+      ? Promise.resolve(Response.json({ code: 47011 }, { status: 429, headers: { 'Retry-After': '90' } }))
+      : original(actor, path, init));
+    await vi.advanceTimersByTimeAsync(46_000);
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+  });
+
+  it('recovers a 4403 while the settings page stays closed and polls commands on the new generation', async () => {
+    const { bridge, socket, paths, request } = await onlineFixture(true, true);
+    const previous = socket();
+    previous.drop(RemoteSocketCloseCode.AuthorizationChanged);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(paths()).toEqual([policyPath, ticketPath]);
+    expect(socket()).not.toBe(previous);
+    socket().hello(2);
+    await vi.advanceTimersByTimeAsync(100);
+    const claims = request.mock.calls.filter(([, path]) => path.endsWith('/commands/claim'));
+    expect(claims).toHaveLength(1);
+    expect(JSON.parse(String(claims[0][2].body))).toMatchObject({ connectionGeneration: '2' });
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('coalesces online notifications, wakes from a local outage and ignores late frames', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    const previous = socket();
+    previous.drop(1006);
+    for (let i = 0; i < 20; i++) bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(paths()).toEqual([ticketPath]);
+    previous.hello(7);
+    expect(bridge.state().connected).toBe(false);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('executes a mobile command once when it is redelivered after a second disconnection', async () => {
+    const { bridge, socket, request, store, deps, execute } = await onlineFixture(true, true);
+    const original = request.getMockImplementation()!;
+    const input = { commandId: 'mobile-1', type: RemoteCommandKind.SendMessage, payload: { text: 'Continue' } };
+    const deliveries: string[] = [], receipts: string[] = [];
+    deps.prepare.mockImplementation(() => {
+      store.db.exec("INSERT INTO cowork_sessions VALUES ('local', 'Task', 1, 1, 'idle')");
+      store.assignNew('local', owner, 'local_create');
+      return { localSessionId: 'local', remoteSessionId: 'session', runId: 'run' };
+    });
+    execute.mockResolvedValue({ outcome: 'accepted' });
+    request.mockImplementation(async (actor, path, init) => {
+      if (path.endsWith('/commands/claim')) {
+        deliveries.push(JSON.parse(String(init.body)).connectionGeneration);
+        const until = new Date(Date.now() + 60_000).toISOString();
+        return reply({ items: [{ commandId: input.commandId, type: input.type, request: input, requestHash: payloadHash(input),
+          sessionId: 'session', runId: 'run', status: RemoteCommandStatus.Accepted, statusVersion: '2',
+          claimId: 'claim', claimToken: 'test', claimUntil: until, expiresAt: until }] });
+      }
+      if (path.endsWith('/ack')) {
+        const { status } = JSON.parse(String(init.body));
+        receipts.push(status);
+        return reply({ status, statusVersion: status === RemoteCommandStatus.Received ? '3' : '4' });
+      }
+      return original(actor, path, init);
+    });
+    for (const generation of [2, 3]) {
+      socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+      await vi.advanceTimersByTimeAsync(12_000);
+      socket().hello(generation);
+      socket().dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong' }) }));
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(bridge.state().connected).toBe(true);
+    expect(deliveries).toEqual(['2', '3']);
+    expect(receipts).toEqual([RemoteCommandStatus.Received, RemoteCommandStatus.Applied]);
+    expect(deps.prepare).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('checks a surviving socket on network change and keeps it if it answers', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    const original = socket();
+    bridge.networkRestored();
+    bridge.networkRestored();
+    expect(original.send).toHaveBeenCalledTimes(1);
+    original.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong' }) }));
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(original.close).not.toHaveBeenCalled();
+    expect(paths()).not.toContain(ticketPath);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('replaces a silently dead socket after going online without waiting for the normal 90s timeout', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    const original = socket();
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(original.close).toHaveBeenCalledOnce();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('checks a socket on resume without suspend and rejects a delayed echo of an old ping', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    const old = socket();
+    resumeMobileRemoteOnWake(true, bridge, vi.fn());
+    bridge.networkRestored();
+    expect(old.send).toHaveBeenCalledOnce();
+    old.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong', id: 'old' }) }));
+    await vi.advanceTimersByTimeAsync(22_000);
+    expect(old.close).toHaveBeenCalledOnce();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('repairs a lost retry timer and preserves the authorization check', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    clearTimeout(bridge.timer);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(paths()).toEqual([policyPath, ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it.each([false, true])('bounds a stuck eligibility read (body=%s) and ignores its late completion', async body => {
+    const { bridge, request, socket, paths } = await onlineFixture(true, true);
+    const pending = Promise.withResolvers<Response>();
+    const abort = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(abort.signal);
+    try {
+      request.mockImplementationOnce(async () => {
+        if (!body) return pending.promise;
+        const response = policy();
+        response.text = () => pending.promise.then(value => value.text());
+        return response;
+      });
+      socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(paths()).toEqual([policyPath]);
+      expect(timeout).toHaveBeenCalledWith(20_000);
+      abort.abort(new DOMException('Timed out', 'TimeoutError'));
+      await vi.advanceTimersByTimeAsync(23_000);
+      expect(paths()).toEqual([policyPath, policyPath, ticketPath]);
+      socket().hello(2);
+      pending.resolve(policy({ connectionState: RemoteDeviceConnectionState.Removed, connectionVersion: '3' }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(bridge.state().connected).toBe(true);
+      expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it('recovers the same installation after each of three overnight outages without using settings', async () => {
+    const { bridge, request, paths, socket } = await onlineFixture(true, true);
+    for (let generation = 2; generation <= 4; generation++) {
+      socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+      request.mockResolvedValueOnce(Response.json({ code: 47011 }, { status: 429, headers: { 'Retry-After': '120' } }));
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(paths()).toEqual([policyPath]);
+      bridge.stop();
+      vi.setSystemTime(Date.now() + 4 * 3_600_000);
+      bridge.start();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(paths()).toEqual([policyPath, policyPath, ticketPath]);
+      socket().hello(generation);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(bridge.state().connected).toBe(true);
+      expect(paths().filter(path => path.endsWith('/commands/claim'))).toHaveLength(1);
+      // Only a pong resets transport backoff, a hello by itself is insufficient.
+      bridge.networkRestored();
+      socket().dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong' }) }));
+      request.mockClear();
+    }
+  });
+
+  it('rechecks once after suspend, ignores old timers and does not bypass a long Retry-After', async () => {
+    const { bridge, request, socket, paths } = await onlineFixture(true, true);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    request.mockResolvedValueOnce(Response.json({ code: 47011 }, { status: 429, headers: { 'Retry-After': '110' } }));
+    await vi.advanceTimersByTimeAsync(12_000);
+    const deadline = bridge.transportRetryAt;
+    expect(deadline - Date.now()).toBeGreaterThan(100_000);
+    bridge.stop();
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(30_000);
+    bridge.start();
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(deadline - Date.now() - 1);
+    expect(paths()).toEqual([policyPath]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(paths()).toEqual([policyPath, policyPath, ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('expedites a local failure on OS resume even if the renderer reports no network change', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    socket().drop(1006);
+    bridge.stop();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(paths()).toEqual([]);
+    bridge.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(paths()).toEqual([ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('waits for quota without taking over another connection, then succeeds with no external wake', async () => {
+    const { bridge, socket, request, paths } = await onlineFixture(true, true);
+    request.mockResolvedValueOnce(policy({ admissionState: RemoteDeviceAdmissionState.QuotaBlocked, retryAfterMs: 90_000 }))
+      .mockResolvedValueOnce(policy({ admissionState: RemoteDeviceAdmissionState.Online, slotOccupied: true }));
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    await vi.advanceTimersByTimeAsync(12_000);
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(85_000);
+    expect(paths()).toEqual([policyPath]);
+    await vi.advanceTimersByTimeAsync(22_000);
+    expect(paths()).toEqual([policyPath, policyPath]);
+    await vi.advanceTimersByTimeAsync(bridge.transportRetryAt - Date.now() + 1200);
+    expect(paths()).toEqual([policyPath, policyPath, policyPath, ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('stays offline after an explicit disable during recovery, including across wake and reconnect', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    await bridge.configure({ enabled: false });
+    bridge.stop();
+    bridge.start(true);
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(bridge.state()).toMatchObject({ connected: false, enabled: false });
+    expect(paths()).not.toContain(ticketPath);
+    expect(paths().some(path => path.endsWith('/commands/claim'))).toBe(false);
+  });
+
+  it('honors a planned rotation delay even across a network transition and local writes', async () => {
+    const { bridge, socket, paths } = await onlineFixture(true, true);
+    socket().dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'reconnect.required', retryAfterMs: 40_000 }) }));
+    bridge.networkRestored();
+    bridge.agentCatalogChanged();
+    await vi.advanceTimersByTimeAsync(39_999);
+    expect(paths()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it.each([RemoteSocketCloseCode.AuthorizationChanged, RemoteSocketCloseCode.Replaced, RemoteSocketCloseCode.PolicyViolation])(
+    'never promotes explicit close %i to a live connection on resume, network restoration or timer expiry', async code => {
+      const { bridge, socket, paths } = await onlineFixture(true, true);
+      socket().drop(code, 'Device revoked');
+      await vi.advanceTimersByTimeAsync(15_000);
+      bridge.stop();
+      bridge.start();
+      bridge.networkRestored();
+      await vi.advanceTimersByTimeAsync(125_000);
+      expect(paths()).toEqual(code === RemoteSocketCloseCode.AuthorizationChanged ? [policyPath] : []);
+      expect(bridge.state().connected).toBe(false);
+    },
+  );
+
+  it('does not multiply outstanding probes or apply a response from before logout', async () => {
+    const { bridge, socket, paths, switchAccount, request } = await onlineFixture(true, true);
+    const pending = Promise.withResolvers<Response>();
+    request.mockImplementationOnce(() => pending.promise);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    await vi.advanceTimersByTimeAsync(12_000);
+    bridge.networkRestored();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(paths()).toEqual([policyPath]);
+    switchAccount(null);
+    pending.resolve(policy());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(paths()).toEqual([policyPath]);
+    expect(bridge.state().connected).toBe(false);
+  });
+});
 
 describe('recovering an interrupted desktop connection', () => {
   it('recovers a legacy 4403 followed by 500 and 429 without relogin, settings writes or a manual retry', async () => {
@@ -317,8 +746,33 @@ describe('recovering an interrupted desktop connection', () => {
     expect(paths()).toEqual([policyPath]);
   });
 
-  it.each([[false, 4403], [true, 4409], [true, 4410]] as const)('keeps manual recovery for managed=%s and code=%s', async (managed, code) => {
-    const { bridge, paths, socket, retry } = await onlineFixture(managed);
+  it('can verify a previously unadvertised policy after a server upgrade, without writing settings', async () => {
+    const { bridge, paths, socket, request, retry } = await onlineFixture(false);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    await retry();
+    expect(paths()).toEqual([policyPath, ticketPath]);
+    expect(request.mock.calls[0][2].method).toBe('GET');
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it.each([() => Response.json({ code: 404 }, { status: 404 }), () => reply({
+    supported: false, presenceAvailable: false, quota: {}, connections: [], currentDevice: null,
+  })])('requires explicit recovery if the server cannot prove eligibility (%#)', async unsupported => {
+    const { bridge, paths, socket, request, retry } = await onlineFixture(false);
+    request.mockResolvedValueOnce(unsupported());
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    await retry();
+    await retry();
+    expect(paths()).toEqual([policyPath]);
+    expect(bridge.suspended).toBe(true);
+    await bridge.configure({ retry: true });
+    await retry();
+    expect(paths()).toContain(ticketPath);
+  });
+
+  it.each([RemoteSocketCloseCode.Replaced, RemoteSocketCloseCode.PolicyViolation])('keeps manual recovery for code=%s', async code => {
+    const { bridge, paths, socket, retry } = await onlineFixture();
     socket().drop(code);
     await retry();
     expect(bridge.suspended).toBe(true);

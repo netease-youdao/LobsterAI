@@ -24,6 +24,7 @@ const HomeSkinEmblem: React.FC<HomeSkinEmblemProps> = ({ className, onlyWhenCust
   return (
     <img
       src={shouldUseSkinAsset ? assetUrl ?? 'logo.png' : 'logo.png'}
+      decoding={shouldUseSkinAsset ? 'async' : undefined}
       alt="LobsterAI"
       draggable={false}
       onError={() => {

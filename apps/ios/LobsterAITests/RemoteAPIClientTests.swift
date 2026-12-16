@@ -49,6 +49,34 @@ final class RemoteAPIClientTests: XCTestCase {
         }
     }
 
+    func testReadQueryIgnoresInvalidAndUnrequestedReceiptsAndRefreshesAuthenticationOnce() {
+        let finished = expectation(description: "read query")
+        var attempts = 0
+        RemoteURLProtocolStub.install { request in
+            attempts += 1
+            XCTAssertEqual(request.url?.path, "/api/remote/v1/session-reads/query")
+            XCTAssertEqual(request.httpMethod, "POST")
+            if attempts == 1 {
+                return .init(statusCode: 401, data: Data(#"{"code":40100,"message":"expired"}"#.utf8))
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer refreshed-token")
+            return .init(statusCode: 200, data: Data(#"""
+            {"code":0,"data":{"items":[null,{"sessionId":"s","runId":false},
+             {"sessionId":"s","runId":"wrong","deviceId":"another"},
+             {"sessionId":"not_requested","runId":"r"},{"sessionId":"s","runId":"r"}]}}
+            """#.utf8))
+        }
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
+        service.sessionReadsEnabled = true
+        service.queryReads(deviceId: "d", sessionIds: ["s"], user: RemoteTestFixture.user,
+                           localDevice: RemoteTestFixture.localDevice) { receipts in
+            XCTAssertEqual(receipts, [.init(deviceId: "d", sessionId: "s", runId: "r")])
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 3)
+        XCTAssertEqual(attempts, 2)
+    }
+
     func testCatalogServicePausesOtherAgentsDuringRateLimitAndRetriesReadOnly() {
         let finished = expectation(description: "both lists complete")
         finished.expectedFulfillmentCount = 2

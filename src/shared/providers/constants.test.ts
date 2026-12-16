@@ -17,9 +17,9 @@ describe('ProviderName constants', () => {
 });
 
 describe('ProviderRegistry', () => {
-  test('providerIds returns 18 providers (no custom)', () => {
+  test('providerIds returns 21 providers (no custom)', () => {
     const ids = ProviderRegistry.providerIds;
-    expect(ids.length).toBe(18);
+    expect(ids.length).toBe(21);
     expect(ids).not.toContain(ProviderName.Custom);
     expect(ids).not.toContain(ProviderName.LobsteraiServer);
   });
@@ -263,14 +263,17 @@ describe('ProviderRegistry', () => {
     expect(china).not.toContain(ProviderName.OpenAI);
   });
 
-  test('idsByRegion global returns 6 providers', () => {
+  test('idsByRegion global returns 9 providers', () => {
     const global = ProviderRegistry.idsByRegion('global');
-    expect(global.length).toBe(6);
+    expect(global.length).toBe(9);
     expect(global).toContain(ProviderName.OpenAI);
     expect(global).toContain(ProviderName.Gemini);
     expect(global).toContain(ProviderName.Xai);
     expect(global).toContain(ProviderName.Anthropic);
     expect(global).toContain(ProviderName.OpenRouter);
+    expect(global).toContain(ProviderName.Nvidia);
+    expect(global).toContain(ProviderName.OpenCode);
+    expect(global).toContain(ProviderName.OpenCodeGo);
     expect(global).toContain(ProviderName.Copilot);
   });
 
@@ -297,6 +300,9 @@ describe('ProviderRegistry', () => {
       ProviderName.Xai,
       ProviderName.Copilot,
       ProviderName.OpenRouter,
+      ProviderName.Nvidia,
+      ProviderName.OpenCode,
+      ProviderName.OpenCodeGo,
       ProviderName.Ollama,
       ProviderName.LmStudio,
     ]);
@@ -321,11 +327,34 @@ describe('ProviderRegistry', () => {
     expect(new Set(en).size).toBe(en.length);
   });
 
-  test('every definition has non-empty defaultBaseUrl', () => {
+  test('every non-catalog-routed definition has non-empty defaultBaseUrl and catalog-routed definitions declare catalogProvider', () => {
     for (const id of ProviderRegistry.providerIds) {
       const def = ProviderRegistry.get(id)!;
-      expect(def.defaultBaseUrl.length).toBeGreaterThan(0);
+      if (def.catalogRouted) {
+        expect(def.catalogProvider?.length ?? 0).toBeGreaterThan(0);
+      } else {
+        expect(def.defaultBaseUrl.length).toBeGreaterThan(0);
+      }
     }
+  });
+
+  test('exposes catalogProvider/catalogRouted metadata without polluting cross-provider fallback indexes', () => {
+    expect(ProviderRegistry.getCatalogProvider(ProviderName.Nvidia)).toBe('nvidia');
+    expect(ProviderRegistry.isCatalogRouted(ProviderName.Nvidia)).toBe(false);
+    expect(ProviderRegistry.getCatalogProvider(ProviderName.OpenCode)).toBe('opencode');
+    expect(ProviderRegistry.isCatalogRouted(ProviderName.OpenCode)).toBe(true);
+    expect(ProviderRegistry.getCatalogProvider(ProviderName.OpenCodeGo)).toBe('opencode-go');
+    expect(ProviderRegistry.isCatalogRouted(ProviderName.OpenCodeGo)).toBe(true);
+    expect(ProviderRegistry.isCatalogRouted(ProviderName.OpenAI)).toBe(false);
+
+    // OpenCode / OpenCode Go models must not leak into cross-provider fallback maps.
+    expect(ProviderRegistry.resolveModelContextWindow('custom_0', 'deepseek-v4.1-flash-free')).toBeUndefined();
+    expect(ProviderRegistry.resolveModelContextWindow('custom_0', 'gemini-4-neon')).toBeUndefined();
+    expect(ProviderRegistry.resolveModelSupportsImage('custom_0', 'deepseek-v4.1-flash-free')).toBe(false);
+    expect(ProviderRegistry.resolveModelMaxTokens(ProviderName.DeepSeek, 'deepseek-v4-pro')).toBeUndefined();
+    // Provider-scoped lookups for catalog-routed defaults still work.
+    expect(ProviderRegistry.resolveModelContextWindow(ProviderName.OpenCode, 'deepseek-v4.1-flash-free')).toBe(200_000);
+    expect(ProviderRegistry.resolveModelSupportsImage(ProviderName.OpenCode, 'deepseek-v4.1-flash-free')).toBe(true);
   });
 
   test('every definition has valid ApiFormat', () => {

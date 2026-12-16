@@ -1,21 +1,17 @@
 import {
-  ArrowRightIcon,
-  ChartBarIcon,
   ChevronUpIcon,
   EllipsisHorizontalIcon,
   GlobeAltIcon,
   MagnifyingGlassCircleIcon,
   PhotoIcon,
-  XMarkIcon,
+  PresentationChartBarIcon,
 } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
-import { ExpertUiEvent } from '../../../shared/agent/presets';
 import {
   BUILTIN_SHOWCASE_CATALOGS,
   type BuiltinShowcaseCategoryId,
-  getAllBuiltinShowcaseExamples,
   getBuiltinShowcaseExamples,
   getRecommendedShowcaseExamples,
   isBuiltinShowcaseCategory,
@@ -41,16 +37,22 @@ import {
 } from '../../services/homeShowcaseDraft';
 import { i18nService } from '../../services/i18n';
 import { prepareImageCreationDraft } from '../../services/imageCreationDraft';
+import {
+  buildPptStarterPrompt,
+  type PptHomeDraft,
+  PptHomeDraftSource,
+  type PptStarterPrompt,
+} from '../../services/pptHomeDraft';
 import type { RootState } from '../../store';
-import Modal from '../common/Modal';
 import { CoworkUiEvent } from '../cowork/constants';
 import { reportPromptTemplateAction } from '../cowork/promptAnalytics';
 import ImageExampleDialog from '../imageCreation/ImageExampleDialog';
 import ImageExampleShelf from '../imageCreation/ImageExampleShelf';
 import { useImageCreationCatalog } from '../imageCreation/useImageCreationCatalog';
-import HomePptCreation from '../pptCreation/HomePptCreation';
+import PptShowcaseShelf from '../pptCreation/PptShowcaseShelf';
 import { usePptCatalog } from '../pptCreation/usePptCatalog';
 import { QuickActionChip } from '../quick-actions';
+import { getShowcaseCoverImage } from './coverImages';
 import RemixExampleDialog from './RemixExampleDialog';
 import { ShowcaseCardThumbnail } from './ShowcasePreviewCard';
 
@@ -62,11 +64,11 @@ interface PrimaryCardMeta {
 }
 
 const PRIMARY_CARDS: Record<HomeShowcasePrimaryEntryId, PrimaryCardMeta> = {
-  [HomeShowcaseCategoryId.DataAnalysis]: {
-    id: HomeShowcaseCategoryId.DataAnalysis,
-    titleKey: 'homeCategoryDataAnalysis',
-    icon: ChartBarIcon,
-    iconAccent: 'text-emerald-600 dark:text-emerald-400',
+  [HomeShowcaseCategoryId.Pptx]: {
+    id: HomeShowcaseCategoryId.Pptx,
+    titleKey: 'homeCategoryPptx',
+    icon: PresentationChartBarIcon,
+    iconAccent: 'text-rose-500 dark:text-rose-400',
   },
   [HomeShowcaseCategoryId.DeepResearch]: {
     id: HomeShowcaseCategoryId.DeepResearch,
@@ -113,37 +115,32 @@ const CATEGORY_TITLE_KEYS: Record<HomeShowcaseCategoryId, string> = {
   [HomeShowcaseCategoryId.DocWriting]: 'homeCategoryDocWriting',
 };
 
-const HIDE_BELOW_FOUR_COLUMNS = '[@container_(max-width:639px)]:hidden';
-const HIDE_BELOW_THREE_COLUMNS = '[@container_(max-width:459px)]:hidden';
-
-function hiddenWhenNarrow(index: number): string {
-  if (index >= 6) return HIDE_BELOW_FOUR_COLUMNS;
-  if (index >= 4) return HIDE_BELOW_THREE_COLUMNS;
-  return '';
-}
-
 interface HomeShowcaseHubProps {
   selectedCategoryId: string | null;
+  selectedPptDraftId?: string | null;
+  pptAdvancedTrigger?: number;
   onCategorySelect: (entryId: HomeShowcasePrimaryEntryId | null) => void;
   onDraftReady: (prompt: string) => void;
+  onSelectPptDraft?: (draft: PptHomeDraft, starter: PptStarterPrompt) => void;
 }
 
 const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
   selectedCategoryId,
+  selectedPptDraftId,
+  pptAdvancedTrigger = 0,
   onCategorySelect,
   onDraftReady,
+  onSelectPptDraft,
 }) => {
   const t = (key: string) => i18nService.t(key);
   const language = i18nService.getLanguage();
   const { catalog: imageCatalog, failed: imageFailed, retry: retryImageCatalog } = useImageCreationCatalog();
-  const { catalog: remotePptCatalog } = usePptCatalog();
+  // Warm the catalog once for both Slides entry points. Covers and personal templates load on open.
+  const { catalog: pptCatalog, failed: pptFailed } = usePptCatalog();
   const owner = useSelector((state: RootState) => `${state.auth.ownerAccountKey}:${state.auth.accountGeneration}`);
 
   const [activeFilter, setActiveFilter] = useState<string>('all');
   const [exploreTab, setExploreTab] = useState<HomeShowcaseExploreTabId>(HOME_SHOWCASE_EXPLORE_RECOMMENDED_ID);
-  const [browseAllOpen, setBrowseAllOpen] = useState(false);
-  const [pptBrowseAllTrigger, setPptBrowseAllTrigger] = useState(0);
-  const [modalTab, setModalTab] = useState<'all' | BuiltinShowcaseCategoryId>('all');
   const [selectedExample, setSelectedExample] = useState<HomeShowcaseExample | null>(null);
   const [selectedImage, setSelectedImage] = useState<ImageCreationExample | null>(null);
 
@@ -172,7 +169,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
       preparationRef.current += 1;
       setSelectedExample(null);
       setSelectedImage(null);
-      setBrowseAllOpen(false);
       setActiveFilter('all');
       setExploreTab(HOME_SHOWCASE_EXPLORE_RECOMMENDED_ID);
     };
@@ -192,7 +188,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
     preparationRef.current += 1;
     setSelectedExample(null);
     setSelectedImage(null);
-    setBrowseAllOpen(false);
     setActiveFilter('all');
   }, [owner]);
 
@@ -216,11 +211,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
     onCategorySelect(entryId);
   };
 
-  const handleOpenBrowseAll = (initialCategory?: BuiltinShowcaseCategoryId | 'all') => {
-    setModalTab(initialCategory ?? 'all');
-    setBrowseAllOpen(true);
-  };
-
   const handleApplyShowcase = async (
     example: HomeShowcaseExample,
     options: ShowcaseRemixOptions,
@@ -232,7 +222,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
       () => mountedRef.current && preparationRef.current === request,
     );
     if (!result) return false;
-    setBrowseAllOpen(false);
     onCategorySelect(null);
     onDraftReady(result.prompt);
     reportPromptTemplateAction({
@@ -273,35 +262,38 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
     activeEntry
     && activeEntry !== HOME_SHOWCASE_EXPLORE_MORE_ID
     && activeEntry !== HomeShowcaseCategoryId.ImageCreation
+    && activeEntry !== HomeShowcaseCategoryId.Pptx
     && isBuiltinShowcaseCategory(activeEntry)
   ) ? activeEntry : null;
 
+  const isDirectPpt = activeEntry === HomeShowcaseCategoryId.Pptx;
   const isDirectImageCreation = activeEntry === HomeShowcaseCategoryId.ImageCreation;
   const isExploreMore = activeEntry === HOME_SHOWCASE_EXPLORE_MORE_ID;
-  const useRemotePptInExplore = (
-    isExploreMore
-    && exploreTab === HomeShowcaseCategoryId.Pptx
-    && Boolean(remotePptCatalog?.enabled)
-  );
+  const isExplorePptTab = isExploreMore && exploreTab === HomeShowcaseCategoryId.Pptx;
   const isExploreImageTab = isExploreMore && exploreTab === HomeShowcaseCategoryId.ImageCreation;
 
-  const handleOpenImagePlaza = () => {
-    if (!imageCatalog?.enabled) return;
-    window.dispatchEvent(
-      new CustomEvent(ExpertUiEvent.OpenPlaza, { detail: { presetId: imageCatalog.expertPresetId } }),
-    );
+  const handleSelectPptDraft = (draft: PptHomeDraft, starter: PptStarterPrompt) => {
+    if (onSelectPptDraft) {
+      onSelectPptDraft(draft, starter);
+    } else {
+      onDraftReady(starter.text);
+    }
   };
 
-  const handleExploreBrowseAll = () => {
-    if (useRemotePptInExplore) {
-      setPptBrowseAllTrigger(count => count + 1);
+  const handleOpenShowcaseExample = (example: HomeShowcaseExample) => {
+    if (example.categoryId === HomeShowcaseCategoryId.Pptx && onSelectPptDraft) {
+      const draft: PptHomeDraft = {
+        source: PptHomeDraftSource.Builtin,
+        id: example.id,
+        label: example.title[language],
+        previewUrl: getShowcaseCoverImage(example.id),
+        builtinExample: example,
+        confirmOutline: false,
+      };
+      handleSelectPptDraft(draft, buildPptStarterPrompt(draft, language));
       return;
     }
-    if (isExploreImageTab) {
-      handleOpenImagePlaza();
-      return;
-    }
-    handleOpenBrowseAll(isBuiltinShowcaseCategory(exploreTab) ? exploreTab : 'all');
+    setSelectedExample(example);
   };
 
   const directExamples = useMemo(
@@ -310,7 +302,7 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
   );
 
   const exploreExamples = useMemo(() => {
-    if (!isExploreMore || useRemotePptInExplore || isExploreImageTab) {
+    if (!isExploreMore || isExplorePptTab || isExploreImageTab) {
       return [];
     }
     if (exploreTab === HOME_SHOWCASE_EXPLORE_RECOMMENDED_ID) {
@@ -320,12 +312,7 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
       return getBuiltinShowcaseExamples(exploreTab);
     }
     return [];
-  }, [exploreTab, isExploreImageTab, isExploreMore, useRemotePptInExplore]);
-
-  const modalExamples = useMemo(() => {
-    if (modalTab === 'all') return getAllBuiltinShowcaseExamples();
-    return getBuiltinShowcaseExamples(modalTab);
-  }, [modalTab]);
+  }, [exploreTab, isExploreImageTab, isExploreMore, isExplorePptTab]);
 
   const renderImageShelfBody = () => {
     if (imageCatalog?.enabled) {
@@ -355,20 +342,18 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
     );
   };
 
-  const renderCoverGrid = (examples: HomeShowcaseExample[], full = false) => (
+  const renderCoverGrid = (examples: HomeShowcaseExample[]) => (
     <div className="[container-type:inline-size]">
       <div className="grid grid-cols-4 gap-x-4 gap-y-5 [@container_(max-width:459px)]:grid-cols-2 [@container_(min-width:460px)_and_(max-width:639px)]:grid-cols-3">
-        {(full ? examples : examples.slice(0, 8)).map((example, index) => (
+        {examples.map(example => (
           <button
             key={example.id}
             type="button"
             data-showcase-example={example.id}
             title={example.title[language]}
             aria-label={`${example.title[language]} · ${t('homeShowcasePreviewAria')}`}
-            onClick={() => setSelectedExample(example)}
-            className={`group min-w-0 rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-4 focus-visible:ring-offset-background ${
-              !full && activeFilter === 'all' ? hiddenWhenNarrow(index) : ''
-            }`}
+            onClick={() => handleOpenShowcaseExample(example)}
+            className="group min-w-0 rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-4 focus-visible:ring-offset-background"
           >
             <ShowcaseCardThumbnail example={example} />
             <p className="mt-2 truncate px-0.5 text-xs font-medium leading-5 text-foreground">
@@ -408,7 +393,29 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
         </div>
       </div>
 
-      {/* Direct primary category visual cover gallery (Data Analysis / Deep Research / Website) */}
+      {/* Direct primary Slides gallery (style covers, My Templates tab & read-only sample peek) */}
+      {isDirectPpt && (
+        <section
+          data-home-showcase-gallery={HomeShowcaseCategoryId.Pptx}
+          className="mt-6 w-full animate-fade-in-up pb-4 motion-reduce:animate-none"
+          aria-label={t('homeCategoryPptx')}
+        >
+          <PptShowcaseShelf
+            catalog={pptCatalog}
+            catalogFailed={pptFailed}
+            selectedDraftId={selectedPptDraftId}
+            advancedTrigger={pptAdvancedTrigger}
+            onCollapse={() => onCategorySelect(null)}
+            onSelectPptDraft={handleSelectPptDraft}
+            onDemoDraftReady={prompt => {
+              onCategorySelect(null);
+              onDraftReady(prompt);
+            }}
+          />
+        </section>
+      )}
+
+      {/* Direct primary category visual cover gallery (Deep Research / Website) */}
       {activeDirectBuiltinCategory && (
         <section
           data-home-showcase-gallery={activeDirectBuiltinCategory}
@@ -437,14 +444,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
               })}
             </div>
             <div className="flex shrink-0 items-center gap-2 text-xs text-secondary">
-              <button
-                type="button"
-                onClick={() => handleOpenBrowseAll(activeDirectBuiltinCategory)}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-surface-raised hover:text-foreground"
-              >
-                {t('homeExploreBrowseAll')}
-                <ArrowRightIcon aria-hidden="true" className="h-3.5 w-3.5" />
-              </button>
               <button
                 type="button"
                 onClick={() => onCategorySelect(null)}
@@ -482,16 +481,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
               </button>
             </div>
             <div className="flex shrink-0 items-center gap-2 text-xs text-secondary">
-              {imageCatalog?.enabled && (
-                <button
-                  type="button"
-                  onClick={handleOpenImagePlaza}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-surface-raised hover:text-foreground"
-                >
-                  {t('homeExploreBrowseAll')}
-                  <ArrowRightIcon aria-hidden="true" className="h-3.5 w-3.5" />
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => onCategorySelect(null)}
@@ -538,16 +527,6 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
               })}
             </div>
             <div className="flex shrink-0 items-center gap-2 text-xs text-secondary">
-              {(!isExploreImageTab || Boolean(imageCatalog?.enabled)) && (
-                <button
-                  type="button"
-                  onClick={handleExploreBrowseAll}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-surface-raised hover:text-foreground"
-                >
-                  {t('homeExploreBrowseAll')}
-                  <ArrowRightIcon aria-hidden="true" className="h-3.5 w-3.5" />
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => onCategorySelect(null)}
@@ -560,84 +539,25 @@ const HomeShowcaseHub: React.FC<HomeShowcaseHubProps> = ({
             </div>
           </div>
 
-          <HomePptCreation
-            active={useRemotePptInExplore}
-            embedded
-            browseAllTrigger={pptBrowseAllTrigger}
-            onClose={() => onCategorySelect(null)}
-            onDraftReady={(prompt) => {
-              onCategorySelect(null);
-              onDraftReady(prompt);
-            }}
-          >
-            {null}
-          </HomePptCreation>
+          {isExplorePptTab && (
+            <PptShowcaseShelf
+              embedded
+              catalog={pptCatalog}
+              catalogFailed={pptFailed}
+              selectedDraftId={selectedPptDraftId}
+              advancedTrigger={pptAdvancedTrigger}
+              onSelectPptDraft={handleSelectPptDraft}
+              onDemoDraftReady={prompt => {
+                onCategorySelect(null);
+                onDraftReady(prompt);
+              }}
+            />
+          )}
 
           {isExploreImageTab && renderImageShelfBody()}
 
-          {!useRemotePptInExplore && !isExploreImageTab && renderCoverGrid(exploreExamples)}
+          {!isExplorePptTab && !isExploreImageTab && renderCoverGrid(exploreExamples)}
         </section>
-      )}
-
-      {/* Full "Explore More Possibilities" browse-all modal */}
-      {browseAllOpen && (
-        <Modal
-          onClose={() => setBrowseAllOpen(false)}
-          onEscape={() => setBrowseAllOpen(false)}
-          overlayClassName={selectedExample ? 'hidden' : undefined}
-          className="non-draggable w-[min(1040px,94vw)] overflow-hidden rounded-3xl border border-border bg-surface shadow-modal"
-        >
-          <div role="dialog" aria-modal="true" aria-labelledby="explore-more-modal-title" className="flex max-h-[88vh] flex-col">
-            <div className="flex shrink-0 items-start justify-between gap-4 border-b border-border px-6 py-4">
-              <div>
-                <h2 id="explore-more-modal-title" className="text-lg font-semibold text-foreground">
-                  {t('homeExploreModalTitle')}
-                </h2>
-                <p className="mt-0.5 text-xs text-secondary">{t('homeExploreModalHint')}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBrowseAllOpen(false)}
-                aria-label={t('close')}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
-              >
-                <XMarkIcon aria-hidden="true" className="h-5 w-5" />
-              </button>
-            </div>
-            <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 px-6 py-2.5 scrollbar-hidden">
-              {([
-                'all',
-                HomeShowcaseCategoryId.Pptx,
-                HomeShowcaseCategoryId.DocWriting,
-                HomeShowcaseCategoryId.DataAnalysis,
-                HomeShowcaseCategoryId.DeepResearch,
-                HomeShowcaseCategoryId.Website,
-              ] as const).map((tab) => {
-                const selected = modalTab === tab;
-                const label = tab === 'all'
-                  ? t('homeShowcaseAllFilter')
-                  : t(EXPLORE_TAB_LABEL_KEYS[tab]);
-                return (
-                  <button
-                    key={tab}
-                    type="button"
-                    onClick={() => setModalTab(tab)}
-                    className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
-                      selected
-                        ? 'bg-surface-raised text-foreground'
-                        : 'text-secondary hover:bg-surface-raised/60 hover:text-foreground'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-6 scrollbar-hidden">
-              {renderCoverGrid(modalExamples, true)}
-            </div>
-          </div>
-        </Modal>
       )}
 
       {selectedExample && (

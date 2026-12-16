@@ -3,11 +3,14 @@ import { describe, expect, test } from 'vitest';
 import type { CoworkContextUsage } from '../../types/cowork';
 import {
   buildSessionTelemetryViewModel,
+  CenteredFooterLayoutMode,
   formatCacheHitPercent,
   formatCompactDurationParts,
   formatTokensPerSecond,
+  hasSessionPerformanceTelemetry,
   hasSessionTelemetryContent,
   ReadOnlyFooterLayoutMode,
+  resolveCenteredFooterLayout,
   resolveReadOnlyFooterLayout,
   SessionTelemetryDensity,
 } from './sessionTelemetry';
@@ -172,5 +175,64 @@ describe('sessionTelemetry', () => {
       showDisclaimer: false,
       telemetryDensity: SessionTelemetryDensity.Compact,
     });
+  });
+
+  test('resolves centered footer telemetry density across desktop, split, and narrow widths', () => {
+    expect(resolveCenteredFooterLayout(728, false)).toEqual({
+      mode: CenteredFooterLayoutMode.DisclaimerOnly,
+      showTelemetry: false,
+      telemetryDensity: SessionTelemetryDensity.Detailed,
+    });
+    expect(resolveCenteredFooterLayout(0, true)).toEqual({
+      mode: CenteredFooterLayoutMode.Detailed,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Detailed,
+    });
+    expect(resolveCenteredFooterLayout(580, true)).toEqual({
+      mode: CenteredFooterLayoutMode.Detailed,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Detailed,
+    });
+    expect(resolveCenteredFooterLayout(432, true)).toEqual({
+      mode: CenteredFooterLayoutMode.Full,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Full,
+    });
+    expect(resolveCenteredFooterLayout(360, true)).toEqual({
+      mode: CenteredFooterLayoutMode.Compact,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Compact,
+    });
+    expect(resolveCenteredFooterLayout(320, true)).toEqual({
+      mode: CenteredFooterLayoutMode.DisclaimerOnly,
+      showTelemetry: false,
+      telemetryDensity: SessionTelemetryDensity.Compact,
+    });
+  });
+
+  test('detects session performance telemetry separately from context occupancy', () => {
+    expect(hasSessionPerformanceTelemetry(undefined)).toBe(false);
+    expect(hasSessionPerformanceTelemetry({
+      sessionId: 's-context-only',
+      percent: 24,
+      status: 'normal',
+      updatedAt: 1,
+    })).toBe(false);
+    expect(hasSessionPerformanceTelemetry({
+      sessionId: 's-steps-only',
+      percent: 24,
+      sessionStats: {
+        turns: 1,
+        steps: 2,
+        llmMs: 0,
+        toolMs: 0,
+        ttftMs: 0,
+        ttftSteps: 0,
+        decodeMs: 0,
+        decodeTokens: 0,
+      },
+      status: 'normal',
+      updatedAt: 2,
+    })).toBe(true);
   });
 });

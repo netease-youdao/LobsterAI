@@ -22,6 +22,7 @@ interface ConversationSessionRestoreOptions {
   scrollContainerRef: RefObject<HTMLElement | null>;
   canRestore: () => boolean;
   onRestored?: (snapshot: SessionViewportSnapshot, matchedAnchor: boolean) => void;
+  onPaginationUnlocked?: () => void;
   onInterrupt?: () => void;
 }
 
@@ -41,6 +42,7 @@ export function useConversationSessionRestore({
   scrollContainerRef,
   canRestore,
   onRestored,
+  onPaginationUnlocked,
   onInterrupt,
 }: ConversationSessionRestoreOptions) {
   const [contentElement, setContentElement] = useState<HTMLElement | null>(null);
@@ -53,6 +55,8 @@ export function useConversationSessionRestore({
   canRestoreRef.current = canRestore;
   const onRestoredRef = useRef(onRestored);
   onRestoredRef.current = onRestored;
+  const onPaginationUnlockedRef = useRef(onPaginationUnlocked);
+  onPaginationUnlockedRef.current = onPaginationUnlocked;
   const onInterruptRef = useRef(onInterrupt);
   onInterruptRef.current = onInterrupt;
 
@@ -153,7 +157,10 @@ export function useConversationSessionRestore({
     });
 
     paginationLockTimer = setTimeout(() => {
+      if (!isRestoringRef.current) return;
       releasePaginationLock();
+      // Restoring near the loaded edge can consume the only scroll event.
+      if (canRestoreRef.current()) onPaginationUnlockedRef.current?.();
     }, CONVERSATION_SESSION_RESTORE_PAGINATION_LOCK_MS);
 
     settleEndTimer = setTimeout(() => {

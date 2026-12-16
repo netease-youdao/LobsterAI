@@ -1,0 +1,43 @@
+<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8"><style>
+:root{color-scheme:light dark}body{margin:14px;font:15px/1.25 monospace;color:#383a42}
+main{counter-reset:line;width:max-content;min-width:100%}main.wrap{width:auto}
+.line{counter-increment:line;position:relative;padding-inline-start:var(--gutter);white-space:pre;min-height:1.25em}
+.wrap .line{white-space:pre-wrap;overflow-wrap:anywhere}.line:before{content:counter(line);position:absolute;left:0;width:calc(var(--gutter) - 1ch);text-align:right;color:#70727a;user-select:none}
+@media(prefers-color-scheme:dark){body{background:#13161e;color:#d6dae3}.line:before{color:#9aa3b2}}
+</style><link rel="stylesheet" href="code-colors.css"><script src="prism-reader.min.js" data-manual></script><script src="code-tokens.js"></script></head><body><main class="syntax"></main><script>
+const chunks=[], main=document.querySelector('main');
+function setWrap(wrap){main.classList.toggle('wrap',wrap)}
+function render(wrap,language){
+  setWrap(wrap);
+  const source=chunks.join('');chunks.length=0;
+  const lines=source.split(/\r\n|\n|\r/);
+  main.style.setProperty('--gutter',(String(lines.length).length+1)+'ch');
+  const tokens=codeTokens(source,language);
+  const colored=tokens ? [document.createDocumentFragment()] : null;
+  if(tokens){
+    for(const token of tokens){
+      token.text.split(/\r\n|\n|\r/).forEach((part,i)=>{
+        if(i)colored.push(document.createDocumentFragment());
+        const span=document.createElement('span');span.className=token.style;span.textContent=part;
+        colored[colored.length-1].append(span);
+      });
+    }
+  }
+  let i=0;
+  function append(){
+    const fragment=document.createDocumentFragment(),end=Math.min(i+256,lines.length);
+    for(;i<end;i++){
+      const el=document.createElement('div');el.className='line';
+      if(colored && colored[i])el.append(colored[i]);else el.textContent=lines[i];
+      fragment.append(el);
+    }
+    main.append(fragment);
+  }
+  function fill(){
+    append();
+    if(i<lines.length && main.getBoundingClientRect().bottom<innerHeight*2)requestAnimationFrame(fill);
+  }
+  fill();addEventListener('scroll',()=>{if(i<lines.length && main.getBoundingClientRect().bottom<innerHeight*2)fill()},{passive:true});
+}
+</script></body></html>

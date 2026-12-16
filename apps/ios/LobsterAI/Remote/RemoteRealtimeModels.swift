@@ -171,6 +171,24 @@ struct RemoteInputPreparationUpdate: Decodable, Equatable {
     let statusVersion: String
 }
 
+struct RemoteReadReceipt: Decodable, Hashable {
+    static let capability = "session_reads_v1"
+    static let headers = ["X-Remote-Session-Reads": "1"]
+
+    // One malformed identifier would invalidate the whole server-side batch.
+    static func validID(_ id: String) -> Bool {
+        (1...64).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+
+    var isValid: Bool { Self.validID(deviceId) && Self.validID(sessionId) && Self.validID(runId) }
+
+    let deviceId: String
+    let sessionId: String
+    let runId: String
+}
+
 struct RemoteSessionDeletionUpdate: Decodable, Equatable {
     let type: String
     let operationId: String
@@ -294,6 +312,7 @@ enum RemoteInboundFrame: Equatable {
     case operationError(RemoteSocketErrorFrame)
     case sessionEvent(Data)
     case inputPreparationUpdated(RemoteInputPreparationUpdate)
+    case sessionRead(RemoteReadReceipt)
     case sessionDeletionUpdated(RemoteSessionDeletionUpdate)
     case unknown(String)
 }
@@ -319,6 +338,9 @@ enum RemoteFrameCodec {
         case "session.event": return .sessionEvent(data)
         case "input.preparation.updated":
             return .inputPreparationUpdated(try decoder.decode(RemoteInputPreparationUpdate.self, from: data))
+        case "session.read.changed":
+            guard let receipt = try? decoder.decode(RemoteReadReceipt.self, from: data), receipt.isValid else { return .unknown(type) }
+            return .sessionRead(receipt)
         case "deletion.changed":
             return .sessionDeletionUpdated(try decoder.decode(RemoteSessionDeletionUpdate.self, from: data))
         default:
@@ -421,6 +443,8 @@ extension Notification.Name {
     static let remoteRealtimeConnected = Notification.Name("RemoteRealtimeConnected")
     static let remoteReconcileRequested = Notification.Name("RemoteReconcileRequested")
     static let remoteInputPreparationUpdated = Notification.Name("RemoteInputPreparationUpdated")
+    static let remoteReadRecoveryRequested = Notification.Name("RemoteReadRecoveryRequested")
+    static let remoteSessionRead = Notification.Name("RemoteSessionRead")
     static let remoteSessionDeletionUpdated = Notification.Name("RemoteSessionDeletionUpdated")
     static let remoteProtocolBlocked = Notification.Name("RemoteProtocolBlocked")
     static let remoteProtocolRetryRequested = Notification.Name("RemoteProtocolRetryRequested")

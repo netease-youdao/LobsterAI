@@ -241,3 +241,113 @@ export function createDevelopmentMainWindowLoadRecovery(
     },
   };
 }
+
+const PACKAGED_RETRY_DELAYS = [30_000, 45_000, 60_000, 90_000];
+const SAMPLE_MS = 500;
+const RetryReason = { Failed: 'did-fail-load', Watchdog: 'load-watchdog' } as const;
+type RetryReason = typeof RetryReason[keyof typeof RetryReason];
+
+/** A blocked main loop cannot observe Chromium progress. Charge only responsive
+ * intervals to the navigation and let queued events run before retrying it. */
+export function createPackagedMainWindowLoadRecovery(options: {
+  isTargetAvailable(): boolean;
+  isLoadingMainFrame(): boolean;
+  reload(reason: RetryReason): void;
+  reloadDelayMs?: () => number;
+  logger?: MainWindowLoadRecoveryLogger;
+  now?: () => number;
+}) {
+  const logger = options.logger ?? console;
+  const now = options.now ?? (() => performance.now());
+  const requestedAt = now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false, painted = false, pendingFailure = false;
+  let generation = 0, attempts = 0, activeMs = 0, sampledAt = 0;
+
+  function clear(): void {
+    generation++;
+    clearTimeout(timer);
+    timer = undefined;
+    pendingFailure = false;
+  }
+
+  function schedule(reason: RetryReason): void {
+    clear();
+    pendingFailure = reason === RetryReason.Failed;
+    if (attempts >= PACKAGED_RETRY_DELAYS.length) {
+      logger.error(`[Main] window still not loaded after ${attempts} reload attempts, giving up`);
+      return;
+    }
+    const latest = generation;
+    const scheduledAt = now();
+    const confirm = (): void => {
+      if (disposed || generation !== latest || !options.isTargetAvailable()) return;
+      if (reason === RetryReason.Watchdog) {
+        if (painted || !options.isLoadingMainFrame()) return;
+        // A stall even during confirmation must not pre-empt a queued finish.
+        if (now() - scheduledAt > 2 * SAMPLE_MS) return progress();
+      }
+      // An immediate failure can arrive inside Electron's shared reload
+      // cooldown. Wait for the actual slot instead of dropping the retry.
+      const delay = options.reloadDelayMs?.() ?? 0;
+      if (delay > 0) {
+        timer = setTimeout(confirm, delay);
+        return;
+      }
+      attempts++;
+      logger.warn(`[Main] retrying window load (${reason}, activeMs=${Math.round(activeMs)}, attempt ${attempts}/${PACKAGED_RETRY_DELAYS.length})`);
+      start();
+      options.reload(reason);
+    };
+    timer = setTimeout(confirm, pendingFailure ? DEFAULT_RETRY_DELAY_MS : SAMPLE_MS);
+  }
+
+  function progress(stage?: string): void {
+    if (disposed || painted || pendingFailure) return;
+    if (stage) logger.debug(`[Main] initial window stage=${stage} elapsedMs=${Math.round(now() - requestedAt)} retry=${attempts}`);
+    clear();
+    activeMs = 0;
+    sampledAt = now();
+    const latest = generation;
+    const delay = PACKAGED_RETRY_DELAYS[Math.min(attempts, PACKAGED_RETRY_DELAYS.length - 1)];
+    const sample = (): void => {
+      if (disposed || generation !== latest || !options.isTargetAvailable()) return;
+      const next = now();
+      const elapsed = next - sampledAt;
+      sampledAt = next;
+      if (elapsed <= SAMPLE_MS * 2) activeMs += Math.max(0, elapsed);
+      else logger.warn(`[Main] window load watchdog excluded a delayed main-loop sample (${Math.round(elapsed)}ms)`);
+      if (activeMs >= delay) {
+        if (options.isLoadingMainFrame()) schedule(RetryReason.Watchdog);
+        return;
+      }
+      timer = setTimeout(sample, SAMPLE_MS);
+    };
+    timer = setTimeout(sample, SAMPLE_MS);
+  }
+
+  function start(stage?: string): void {
+    clear();
+    progress(stage);
+  }
+
+  return {
+    start, progress,
+    failed(): void {
+      if (disposed || pendingFailure) return;
+      painted = false;
+      schedule(RetryReason.Failed);
+    },
+    finished(): boolean {
+      // Chromium also paints and finishes its built-in error document. Only
+      // a new navigation may supersede a confirmed main-frame failure.
+      if (disposed || pendingFailure) return false;
+      if (!painted) logger.debug(`[Main] initial window stage=ready elapsedMs=${Math.round(now() - requestedAt)} retry=${attempts}`);
+      clear();
+      painted = true;
+      attempts = 0;
+      return true;
+    },
+    dispose(): void { disposed = true; clear(); },
+  };
+}

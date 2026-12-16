@@ -264,6 +264,7 @@ internal data class RemoteSessionSummary(
     val agentState: String? = null,
     val agentKind: String? = null,
     val isForked: Boolean = false,
+    val lastReadRunId: String? = null,
 ) {
     val displayTitle: String
         get() = title.ifBlank { L10n.source("未命名会话") }
@@ -727,16 +728,34 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     private val app = context.applicationContext
     private val sessionCache = RemoteSessionCache(app)
     internal val sessionReads = RemoteSessionReadTracker.create(app)
+    // Publish support only after registration and sync-target verification have both succeeded.
+    @Volatile internal var sessionReadScope: String? = null
+        private set
+
+    internal fun resumeSessionReads(epoch: Int, scope: String?, reconcile: Boolean) = synchronized(cacheLock) {
+        if (scope != null && epoch == identityEpoch && scope == sessionReadScope && isReady)
+            sessionReads.resumeSync(scope, reconcile)
+    }
+
+    internal fun receiveSessionRead(epoch: Int, scope: String?, frame: JSONObject) = synchronized(cacheLock) {
+        if (scope != null && epoch == identityEpoch && scope == sessionReadScope && isReady) {
+            RemoteSessionReads.receipt(frame)?.takeUnless { it.deviceId in restrictedCacheDevices }
+                ?.let { sessionReads.receive(scope, it) }
+        }
+    }
+
     internal val backgroundActivity = RemoteBackgroundActivity()
-    private fun observeSessionReads(scope: String, sessions: List<RemoteSessionSummary>, serverTime: String?) {
-        sessionReads.observe(scope, sessions, serverTime, backgroundActivity.locallyCreatedSessionIds(sessions))
+    private fun observeSessionReads(scope: String, sessions: List<RemoteSessionSummary>, serverTime: String?,
+                                    catalogVersion: Long? = null) {
+        sessionReads.observe(scope, sessions, serverTime, backgroundActivity.locallyCreatedSessionIds(sessions), catalogVersion)
         backgroundActivity.observe(sessions)
         sessions.forEach(settingsConversation::observeRun)
     }
 
     fun markSessionDisplayed(session: RemoteSessionSummary) = synchronized(cacheLock) {
         cacheScope?.takeIf { session.deviceId !in restrictedCacheDevices }?.let {
-            sessionReads.markDisplayed(it, session)
+            // Cached offline scopes have not negotiated yet. Known legacy servers stay local.
+            sessionReads.markDisplayed(it, session, queueRead = activeOwner == null || sessionReadScope == it)
         }
     }
     private val cacheScopes = app.getSharedPreferences("remote_cache_scopes", Context.MODE_PRIVATE)
@@ -781,16 +800,22 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     val hasServerClock: Boolean get() = serverClockOffsetMs != null
     override val isReady: Boolean get() = AppConfiguration.capture() === environmentScope && accessToken != null && deviceCredential != null
 
-    fun clearSession() {
+    fun clearSession() = resetSession(null)
+
+    private fun resetSession(reconnectingOwner: String?) {
         settingsConversation.clear()
         synchronized(cacheLock) {
             identityEpoch++
             readRoute.reset()
             cacheGeneration++
-            cacheScope = null
+            sessionReadScope = null
             backgroundActivity.forget()
-            sessionReads.configure(null)
-            restrictedCacheDevices.clear()
+            // A failed same-owner login must not detach the cached offline read tracker.
+            if (reconnectingOwner == null || activeOwner != null || cacheOwnerId != reconnectingOwner) {
+                cacheScope = null
+                sessionReads.configure(null)
+                restrictedCacheDevices.clear()
+            }
         }
         accessToken = null
         authenticationUser = null
@@ -820,12 +845,14 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             else session.sessionCookie.isNotBlank() && session.loginCookie.isNotBlank()) {
             "登录票据不可用，请重新登录"
         }
-        if (activeOwner != owner.ownerId) clearSession()
+        if (activeOwner != owner.ownerId) resetSession(owner.ownerId)
+        val expectedEpoch = connectionEpoch
         authenticationUser = owner
         authenticationSession = session
         val initialToken = authenticate(owner, session)
         accessToken = initialToken
-        val capability = get("/api/remote/v1/capabilities", token = initialToken)
+        val capability = request("GET", "/api/remote/v1/capabilities", null, initialToken, null, null,
+            headers = RemoteSessionReads.headers)
         // A cached JWT may have been refreshed by the safe capabilities read.
         val token = checkNotNull(accessToken) { "登录状态已变化，请重新操作" }
         val versions = capability.optJSONArray("protocolVersions")
@@ -925,6 +952,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             projectionVersion = projectionVersion,
             syncTarget = registeredSyncTarget,
         )
+        if (connectionEpoch != expectedEpoch) throw java.util.concurrent.CancellationException("Connection changed")
         RemoteCacheMigrationPolicy.staleScope(
             cacheScopes.getString("${baseUrl.host}|${owner.ownerId}", null), negotiatedCacheScope)
             ?.let { oldScope ->
@@ -932,22 +960,33 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 runCatching { sessionCache.deleteScope(oldScope) }
                     .onFailure { Log.w("LobsterRemote", "Previous projection cache cleanup failed") }
             }
+        val sendRead: RemoteReadPost? = if (RemoteSessionReads.CAPABILITY in capabilityNames) { path, body ->
+            request("POST", path, body, checkNotNull(accessToken), credential, null, requireReadConnection = {
+                synchronized(cacheLock) {
+                    if (connectionEpoch != expectedEpoch || cacheScope != negotiatedCacheScope ||
+                        credential != deviceCredential || sessionReadScope != negotiatedCacheScope)
+                        throw java.util.concurrent.CancellationException("Session read connection changed")
+                }
+            })
+        } else null
         synchronized(cacheLock) {
+            if (connectionEpoch != expectedEpoch) throw java.util.concurrent.CancellationException("Connection changed")
             if (cacheScope != negotiatedCacheScope) backgroundActivity.forget()
             cacheScope = negotiatedCacheScope
-            sessionReads.configure(negotiatedCacheScope)
+            cacheOwnerId = owner.ownerId
+            accessToken = token
+            syncTarget = registeredSyncTarget
+            activeOwner = owner.ownerId
+            deviceCredential = credential
+            sessionReads.configure(negotiatedCacheScope, sendRead)
+            sessionReadScope = negotiatedCacheScope.takeIf { sendRead != null }
         }
-        cacheScopes.edit().putString("${baseUrl.host}|${owner.ownerId}", cacheScope).commit()
-        cacheOwnerId = owner.ownerId
-        accessToken = token
+        cacheScopes.edit().putString("${baseUrl.host}|${owner.ownerId}", negotiatedCacheScope).commit()
         // Match the server's App Connections label for this mobile registration.
         currentMobileDeviceShortLabel = userId.toLongOrNull()?.let { numericId ->
             val input = JSONArray(listOf(numericId, scopeKey, mobileId)).toString().replace("\\/", "/")
             sha256(input.toByteArray(Charsets.UTF_8)).take(6).uppercase()
         }
-        deviceCredential = credential
-        syncTarget = registeredSyncTarget
-        activeOwner = owner.ownerId
     }
 
     fun devicesWithAutoAccess(automaticAccessSuppressedDeviceIds: Set<String> = emptySet()): RemoteDesktopSnapshot {
@@ -1134,8 +1173,11 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
         val token = checkNotNull(accessToken) { "远程登录已失效，请刷新电脑列表" }
         val credential = checkNotNull(deviceCredential) { "手机尚未登记，请刷新电脑列表" }
+        val includeReadState = expectedScope != null && expectedScope == sessionReadScope
+        val catalogVersion = if (includeReadState) sessionReads.reconciliationVersion else null
         val query = buildList {
             add("limit=${limit.coerceIn(1, 100)}")
+            if (includeReadState) add("readState=1")
             if (deviceId != null) add("deviceId=${encode(deviceId)}")
             if (deviceId != null && agentId != null) add("agentId=${encode(agentId)}")
             if (cursor != null) add("cursor=${encode(cursor)}")
@@ -1149,7 +1191,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             get("/api/remote/v1/sessions?$query", accessToken ?: token, credential)
         }
         val array = data.optJSONArray("items") ?: error("会话列表响应缺少 items")
-        val items = (0 until array.length()).map { parseSession(array.getJSONObject(it)) }
+        val items = (0 until array.length()).map { parseSession(array.getJSONObject(it), includeReadState) }
         val nextCursor = data.nullableString("nextCursor")
         if (cursor == null) {
             synchronized(cacheLock) {
@@ -1185,7 +1227,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 runCatching { sessionCache.saveSearchItems(expectedScope, data) }.onFailure {
                     Log.w("LobsterRenderer", "Local search index write failed type=${it.javaClass.simpleName}")
                 }
-                observeSessionReads(expectedScope, items.filter { it.deviceId !in restrictedCacheDevices }, data.nullableString("serverTime"))
+                observeSessionReads(expectedScope, items.filter { it.deviceId !in restrictedCacheDevices },
+                    data.nullableString("serverTime"), catalogVersion)
             }
         }
         return RemoteSessionPage(items, nextCursor)
@@ -1338,11 +1381,16 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
 
     /** Re-reads authoritative device connection state without re-registering the phone. */
     fun devices(): RemoteDesktopSnapshot {
+        val expectedEpoch = connectionEpoch
+        val expectedScope = cacheScope
         val result = fetchPages(
             checkNotNull(accessToken) { "远程登录已失效，请刷新电脑列表" },
             checkNotNull(deviceCredential) { "手机尚未登记，请刷新电脑列表" },
         )
         synchronized(cacheLock) {
+            // A previous account's delayed device list must not delete the current read queue.
+            if (expectedEpoch != connectionEpoch || expectedScope != cacheScope)
+                throw java.util.concurrent.CancellationException("Device connection changed")
             result.items.filter { it.hasReadAccess }.forEach { restrictedCacheDevices.remove(it.id) }
             cacheScope?.let { scope ->
                 result.items.filterNot { it.hasReadAccess }.forEach {
@@ -1594,6 +1642,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         cacheGeneration++
         cacheScope?.let { sessionReads.forget(it); runCatching { sessionCache.deleteScope(it) } }
         backgroundActivity.forget()
+        sessionReadScope = null
         sessionReads.configure(null)
         cacheOwnerId?.let { cacheScopes.edit().remove("${baseUrl.host}|$it").commit() }
         cacheOwnerId = null
@@ -1603,7 +1652,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     fun connectionTicket(): String {
         val data = post("/api/remote/v1/connection-tickets", JSONObject()
             .put("protocolVersion", 1).put("projectionVersion", projectionVersion),
-            checkNotNull(accessToken), checkNotNull(deviceCredential))
+            checkNotNull(accessToken), checkNotNull(deviceCredential),
+            headers = if (sessionReadScope != null) RemoteSessionReads.headers else emptyMap())
         check(data.optInt("protocolVersion") == 1) { "WebSocket 协议版本不匹配" }
         check(data.optInt("projectionVersion", projectionVersion) == projectionVersion) {
             "WebSocket 投影版本不匹配"
@@ -1683,7 +1733,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
     }
 
-    private fun parseSession(item: JSONObject): RemoteSessionSummary {
+    private fun parseSession(item: JSONObject): RemoteSessionSummary = parseSession(item, includeReadState = false)
+
+    private fun parseSession(item: JSONObject, includeReadState: Boolean): RemoteSessionSummary {
         val runPresence = RemoteRunPresence.parse(item)
         val wireTitle = item.nullableString("title") ?: "未命名会话"
         val isForked = wireTitle.startsWith(FORK_TITLE_PREFIX)
@@ -1693,6 +1745,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             deviceName = item.nullableString("deviceName") ?: item.nullableString("deviceHostName") ?: "未命名电脑",
             title = wireTitle.removePrefix(if (isForked) FORK_TITLE_PREFIX else LITERAL_TITLE_PREFIX),
             isForked = isForked,
+            lastReadRunId = if (includeReadState) item.opt("lastReadRunId") as? String else null,
             preview = item.nullableString("preview").orEmpty(),
             updatedAt = item.nullableString("updatedAt").orEmpty(),
             createdAt = item.nullableString("createdAt"),
@@ -2863,8 +2916,10 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
 
     private fun request(method: String, path: String, body: JSONObject?, token: String?,
                         credential: String?, cookie: String?,
-                        headers: Map<String, String> = emptyMap(), attribution: TaskAttribution? = null): JSONObject {
+                        headers: Map<String, String> = emptyMap(), attribution: TaskAttribution? = null,
+                        requireReadConnection: (() -> Unit)? = null): JSONObject {
         environmentScope.requireCurrent()
+        requireReadConnection?.invoke()
         val owner = authenticationUser
         val session = authenticationSession
         val stamp = identityEpoch
@@ -2881,13 +2936,15 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         // Prepare a usable JWT before mutations; never resend a submitted command or upload.
         var currentToken = if (token != null) accessToken ?: token else null
         if (currentToken != null && businessJWTNeedsRefresh(currentToken)) currentToken = refreshed(currentToken)
-        return withBusinessReadRecovery(method, currentToken, refresh = { rejected ->
+        return withBusinessReadRecovery(method, currentToken, idempotentSessionRead = requireReadConnection != null, refresh = { rejected ->
+            requireReadConnection?.invoke()
             val fresh = refreshed(rejected)
             Log.i("LobsterRemote", "Business JWT recovered; retrying read once path=${RemoteLogPath.redacted(path)}")
             fresh
         }) { current ->
             val id = if (current != null && identityEpoch == stamp) attribution?.installationId(environmentScope, owner?.ownerId) else null
             val requestHeaders = if (id == null) headers else headers + (AndroidAttribution.INSTALLATION_HEADER to id)
+            requireReadConnection?.invoke()
             performRequest(method, path, body, current, credential, cookie, requestHeaders)
         }
     }

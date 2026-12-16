@@ -1,6 +1,6 @@
 import { type DesignMark, designMarks, Mark } from '../../src/shared/pptCreation/designMarks';
 import { MetricLanguage } from '../../src/shared/pptCreation/metrics';
-import { designs } from '../../src/shared/pptCreation/scenarios';
+import { findDesign } from '../../src/shared/pptCreation/scenarios';
 import { composeEditorial, editorial } from './editorial';
 import { PageRole, returnEdges } from './narrative';
 import { photoPalette } from './photoPalette';
@@ -235,7 +235,7 @@ function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, 
     text('title', page.title, rect(52, 132, 850, 170), [60, 54, 48, 40, 34], ink, true);
     text('body', page.body, rect(54, 324, 810, 134), [38, 32, 28, 24, minimum], accent);
   } else if (opener) {
-    const design = plan.design && designs.find(d => d.id === plan.design);
+    const design = findDesign(plan.design);
     if (design && fits(plan.format(page.title), 42, 534, 178)
       && (!page.body || fits(plan.format(page.body), minimum, 528, 135))
       && (!page.kicker || fits(plan.format(page.kicker), 16, 528, 40))) {

@@ -44,9 +44,15 @@ enum HomeAttachment: Identifiable {
         }
     }
 
-    static func verifiedVideo(from url: URL) async -> HomeAttachment? {
-        guard let file = await WrappedVideoFile.resolve(url, name: url.lastPathComponent) else { return nil }
-        return .file(id: UUID(), url: file.url, name: file.url.lastPathComponent, mimeType: file.mimeType, ownedFile: file)
+    static func importedDocument(from url: URL, keepCopy: Bool) async throws -> HomeAttachment {
+        if let file = await WrappedVideoFile.resolve(url, name: url.lastPathComponent) {
+            return .file(id: UUID(), url: file.url, name: file.url.lastPathComponent, mimeType: file.mimeType, ownedFile: file)
+        }
+        guard keepCopy else { return .file(id: UUID(), url: url) }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let file = try ComposerFileCopy(copying: url)
+        return .file(id: UUID(), url: file.url, ownedFile: file)
     }
 
     func cloudFileMetadata() throws -> (name: String, bytes: Int64) {
@@ -211,6 +217,7 @@ private struct HomeMainContent: View {
 
     private var isPreparingAttachments: Bool {
         preparingDesktopAttachments || preparingCloudIdentity == cloud.identityGeneration
+            || (!cloud.isCloud && activeAttachmentPicker == .file)
     }
 
     private var awaitingCloudInitialTarget: Bool {
@@ -430,8 +437,8 @@ private struct HomeMainContent: View {
                     picker: self.$activeAttachmentPicker,
                     photoSelectionLimit: self.remainingImageSlots,
                     addImages: self.addImages,
+                    keepsDocumentCopy: !cloud.isCloud,
                     addFile: self.addFile,
-                    addVideo: { self.appendPicked([$0]) },
                     reportError: self.reportAttachmentError
                 )
                 .frame(width: 0, height: 0)
@@ -512,6 +519,7 @@ private struct HomeMainContent: View {
             cloud.skills.removeAll()
             dismissAttachmentMenu()
             dismissRecommendationExamples()
+            if activeAttachmentPicker == .file { activeAttachmentPicker = nil }
             composerGeneration += 1
             viewModel.draft = ""
             attachments = []
@@ -680,8 +688,8 @@ private struct HomeMainContent: View {
         )
     }
 
-    private func addFile(_ url: URL) {
-        appendPicked([.file(id: UUID(), url: url)])
+    private func addFile(_ attachment: HomeAttachment) {
+        appendPicked([attachment])
         os_log("Home attachment added; kind=file", log: AppLog.renderer, type: .info)
     }
 
@@ -5039,17 +5047,18 @@ private struct AttachmentPreviewStrip: View {
     }
 }
 
-/// Owns the copy made before NSItemProvider removes its temporary representation.
-/// Attachment snapshots retain this owner until staging finishes, even after removal from the UI.
-final class PhotoVideoFile: OwnedAttachmentFile {
+/// Owns the copy of a picker file for the lifetime of the draft and any in-flight snapshots.
+/// Each upload stages a separate file, so cleaning up a failed attempt leaves this copy intact.
+final class ComposerFileCopy: OwnedAttachmentFile {
     let url: URL
     private let directory: URL
 
     init(copying source: URL) throws {
-        let values = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
+        let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? 0) > 0 else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        // Keep the existing temporary directory prefix recognized by StorageMaintenance.
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("photo-video-\(UUID().uuidString)", isDirectory: true)
         StorageMaintenance.shared.protect(directory)
@@ -5139,7 +5148,7 @@ final class PhotoLibraryImport {
         if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
             progress = provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { url, _ in
                 // Must copy synchronously within this callback: the provider owns the original URL.
-                guard let url = url, let file = try? PhotoVideoFile(copying: url) else {
+                guard let url = url, let file = try? ComposerFileCopy(copying: url) else {
                     receive(nil)
                     return
                 }
@@ -5177,8 +5186,8 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
     @Binding var picker: HomeAttachmentPicker?
     let photoSelectionLimit: Int
     let addImages: ([UIImage]) -> Void
-    let addFile: (URL) -> Void
-    let addVideo: (HomeAttachment) -> Void
+    var keepsDocumentCopy = true
+    let addFile: (HomeAttachment) -> Void
     let reportError: (String, String) -> Void
     var modalPresentationStyle: UIModalPresentationStyle = .fullScreen
     var analyticsPage: String = "new_task"
@@ -5210,7 +5219,14 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
         UIImagePickerControllerDelegate,
         UINavigationControllerDelegate,
         UIDocumentPickerDelegate {
-        var parent: AttachmentPickerPresenter
+        var parent: AttachmentPickerPresenter {
+            didSet {
+                if presentedPicker == .file, oldValue.keepsDocumentCopy != parent.keepsDocumentCopy {
+                    documentDestinationChanged = true
+                }
+            }
+        }
+        private var documentDestinationChanged = false
         private var presentedPicker: HomeAttachmentPicker?
         private var isRequestingCameraPermission = false
         private var analyticsImport: AnalyticsUserAction?
@@ -5298,6 +5314,7 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             // the controls on the home screen underneath.
             pickerController.modalPresentationStyle = parent.modalPresentationStyle
             presentedPicker = picker
+            documentDestinationChanged = false
             presentedController = pickerController
             presentationHost = presenter
             presentationID = UUID()
@@ -5397,27 +5414,44 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             _ controller: UIDocumentPickerViewController,
             didPickDocumentsAt urls: [URL]
         ) {
-            guard isCurrent(controller) else { return }
-            if let url = urls.first {
-                let analytics = beginImport()
-                if WrappedVideoFile.candidate(url.lastPathComponent) != nil {
-                    Task { @MainActor in
-                        let verified = await HomeAttachment.verifiedVideo(from: url)
-                        guard self.isCurrent(controller) else { return }
-                        if let verified {
-                            self.parent.addVideo(verified)
-                        } else {
-                            self.parent.addFile(url)
-                        }
-                        analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
-                        self.finish(controller, outcome: "selected")
-                    }
+            guard isCurrent(controller), analyticsImport == nil else { return }
+            guard !documentDestinationChanged else {
+                finish(controller, outcome: "cancelled")
+                return
+            }
+            guard let url = urls.first else {
+                finish(controller, outcome: "empty_selection")
+                return
+            }
+            let analytics = beginImport()
+            let keepCopy = parent.keepsDocumentCopy
+            if !keepCopy, WrappedVideoFile.candidate(url.lastPathComponent) == nil {
+                parent.addFile(.file(id: UUID(), url: url))
+                analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                finish(controller, outcome: "selected")
+                return
+            }
+            Task { @MainActor in
+                guard self.isCurrent(controller) else { return }
+                let attachment = try? await HomeAttachment.importedDocument(from: url, keepCopy: keepCopy)
+                guard self.isCurrent(controller) else { return }
+                guard !self.documentDestinationChanged else {
+                    analytics.finish(outcome: "cancelled")
+                    self.finish(controller, outcome: "cancelled")
                     return
                 }
-                parent.addFile(url)
-                analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                if let attachment {
+                    self.parent.addFile(attachment)
+                    analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                    self.finish(controller, outcome: "selected")
+                } else {
+                    analytics.finish(outcome: "failed", reason: "read")
+                    self.finish(controller, outcome: "failed") {
+                        guard !self.documentDestinationChanged else { return }
+                        self.parent.reportError(L10n.source("无法添加附件"), HomeAttachmentConversionError.unreadable.localizedDescription)
+                    }
+                }
             }
-            finish(controller, outcome: urls.isEmpty ? "empty_selection" : "selected")
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -5464,7 +5498,7 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
                                 self.parent.addImages([image])
                             case .video(let file):
                                 accepted += 1
-                                self.parent.addVideo(.file(id: UUID(), url: file.url, ownedFile: file))
+                                self.parent.addFile(.file(id: UUID(), url: file.url, ownedFile: file))
                             }
                         }
                         analytics.finish(outcome: accepted == 0 ? "failed" : (failed > 0 || accepted < items.count ? "partial" : "success"),
@@ -5546,8 +5580,7 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             let token = presentationID
             isFinishing = true
             cancelMediaImport()
-            // Dismiss from the owning host so a loading alert and its picker close together.
-            host.dismiss(animated: true) {
+            let complete = {
                 guard self.presentationID == token, self.presentedController === controller else { return }
                 os_log(
                     "Home attachment picker dismissed; kind=%{public}@ outcome=%{public}@",
@@ -5562,6 +5595,14 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
                 self.isFinishing = false
                 self.parent.picker = nil
                 completion?()
+            }
+            // UIKit can finish dismissing a document picker while its file is being copied.
+            if controller is UIDocumentPickerViewController,
+               controller.isBeingDismissed || host.presentedViewController !== controller {
+                complete()
+            } else {
+                // Dismiss from the owning host so a loading alert and its picker close together.
+                host.dismiss(animated: true, completion: complete)
             }
         }
     }
@@ -6405,7 +6446,7 @@ struct AgentSpaceView: View {
                         placeholder: L10n.text("agentSpace.composer.placeholder", agentName),
                         voiceInput: voiceInput,
                         attachments: $attachments,
-                        canSend: canCreateTasks && !preparingAttachments && !viewModel.isSubmittingCommand,
+                        canSend: canCreateTasks && activeAttachmentPicker != .file && !preparingAttachments && !viewModel.isSubmittingCommand,
                         canStartVoiceInput: canCreateTasks && !preparingAttachments && !viewModel.isSubmittingCommand,
                         onEditingEnded: {},
                         toggleAttachmentMenu: toggleAttachmentMenu,
@@ -6450,8 +6491,7 @@ struct AgentSpaceView: View {
                     picker: $activeAttachmentPicker,
                     photoSelectionLimit: remainingImageSlots,
                     addImages: addImages,
-                    addFile: addFile,
-                    addVideo: { attachments.append($0) },
+                    addFile: { attachments.append($0) },
                     reportError: reportAttachmentError
                 )
                 .frame(width: 0, height: 0)
@@ -6489,6 +6529,7 @@ struct AgentSpaceView: View {
             pendingSubmission = nil
             preparingAttachments = false
             isAttachmentMenuPresented = false
+            if activeAttachmentPicker == .file { activeAttachmentPicker = nil }
             composerGeneration += 1
             if let device {
                 viewModel.selectAgent(nextAgentID, on: device, entry: "agent_space")
@@ -6993,10 +7034,6 @@ struct AgentSpaceView: View {
 
     private func addImages(_ images: [UIImage]) {
         attachments.append(contentsOf: images.prefix(remainingImageSlots).map { .image(id: UUID(), image: $0) })
-    }
-
-    private func addFile(_ url: URL) {
-        attachments.append(.file(id: UUID(), url: url))
     }
 
     private func reportAttachmentError(title: String = L10n.source("无法添加附件"), message: String) {

@@ -3,6 +3,8 @@ import { describe, expect, test } from 'vitest';
 import {
   getAdjacentSidebarCarouselKey,
   resolveSidebarCarouselIndex,
+  resolveSidebarCarouselSwipeOffset,
+  resolveSidebarCarouselWheelOffset,
   shouldShowSidebarCarouselControls,
 } from './sidebarExperienceCarouselState';
 
@@ -33,5 +35,16 @@ describe('sidebar experience carousel state', () => {
       'banner:43',
       1,
     )).toBe('activity:daily');
+  });
+
+  test('resolves horizontal drag and trackpad wheel swipe directions', () => {
+    expect(resolveSidebarCarouselSwipeOffset(-40, 5)).toBe(1);
+    expect(resolveSidebarCarouselSwipeOffset(40, -5)).toBe(-1);
+    expect(resolveSidebarCarouselSwipeOffset(-20, 0)).toBe(0);
+    expect(resolveSidebarCarouselSwipeOffset(-40, 45)).toBe(0);
+
+    expect(resolveSidebarCarouselWheelOffset(40)).toBe(1);
+    expect(resolveSidebarCarouselWheelOffset(-40)).toBe(-1);
+    expect(resolveSidebarCarouselWheelOffset(20)).toBe(0);
   });
 });

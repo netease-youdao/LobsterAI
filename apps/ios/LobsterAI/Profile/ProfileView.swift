@@ -1159,10 +1159,10 @@ struct ProfileView: View {
                     Image("LaunchLogo")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 84, height: 84)
-                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5)
                                 .allowsHitTesting(false)
                         )
@@ -1173,12 +1173,12 @@ struct ProfileView: View {
                             }
                             .id(testModeEnabled)
                         )
-                        .padding(.top, 32)
+                        .padding(.top, 16)
 
                     Text(L10n.text("profile.about.version_format", appVersionLabel))
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .lobsterFont(.secondaryBody)
-                    .padding(.top, 12)
+                        .foregroundColor(LobsterTheme.Colors.secondaryText)
+                        .lobsterFont(.secondaryBody)
+                        .padding(.top, 8)
 
                     profileCard {
                         if testModeUnlocked || testModeEnabled {
@@ -1204,8 +1204,25 @@ struct ProfileView: View {
                         documentRow(.personalInformation)
                         profileDivider(inset: 18)
                         documentRow(.thirdPartySharing)
+                        profileDivider(inset: 18)
+                        Link(destination: AppConfiguration.repositoryURL) {
+                            documentRowLabel(L10n.text("profile.about.source_code"),
+                                             subtitle: AppConfiguration.repositoryURL.absoluteString)
+                        }
+                        .buttonStyle(HomeRecentTaskButtonStyle())
+                        .accessibilityIdentifier("profile.about.source_code")
+                        profileDivider(inset: 18)
+                        Link(destination: AppConfiguration.licenseURL) {
+                            documentRowLabel(L10n.text("profile.about.license"),
+                                             detail: L10n.text("profile.about.license_mit"))
+                        }
+                        .buttonStyle(HomeRecentTaskButtonStyle())
+                        .accessibilityIdentifier("profile.about.license")
                     }
-                    .padding(.top, 24)
+                    .padding(.top, 16)
+
+                    openSourceCard
+                        .padding(.top, 16)
                 }
                 .padding(.horizontal, horizontalInset)
                 .padding(.bottom, 24)
@@ -1236,19 +1253,91 @@ struct ProfileView: View {
         Button(action: {
             openDocument(document)
         }) {
-            HStack(spacing: 12) {
-                Text(document.title)
+            documentRowLabel(document.title)
+        }
+        .buttonStyle(HomeRecentTaskButtonStyle())
+    }
+
+    private func documentRowLabel(_ title: String, detail: String? = nil, subtitle: String? = nil) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
                     .lobsterFont(size: 15, weight: .regular)
                     .foregroundColor(LobsterTheme.Colors.primaryText)
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(LobsterTheme.Colors.tertiaryText)
-                    .accessibilityHidden(true)
+                if let subtitle {
+                    Text(subtitle)
+                        .lobsterFont(.caption)
+                        .foregroundColor(LobsterTheme.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, subtitle == nil ? 0 : 12)
+            if let detail {
+                Text(detail)
+                    .lobsterFont(.secondaryBody)
+                    .foregroundColor(LobsterTheme.Colors.secondaryText)
+                    .multilineTextAlignment(.trailing)
+            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(LobsterTheme.Colors.tertiaryText)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 18)
+        .frame(minHeight: 54)
+        .contentShape(Rectangle())
+    }
+
+    private var openSourceCard: some View {
+        profileCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 12) {
+                    LobsterIcon(.githubMark, size: 24)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.text("profile.about.open_source.title"))
+                            .lobsterFont(.cardTitle)
+                        Text(L10n.text("profile.about.open_source.prompt"))
+                            .lobsterFont(.secondaryBody)
+                            .foregroundColor(LobsterTheme.Colors.secondaryText)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if sizeCategory.isAccessibilityCategory {
+                    VStack(spacing: 10) { openSourceLinks }
+                } else {
+                    HStack(spacing: 10) { openSourceLinks }
+                }
+            }
+            .foregroundColor(LobsterTheme.Colors.primaryText)
             .padding(.horizontal, 18)
-            .frame(minHeight: 54)
-            .contentShape(Rectangle())
+            .padding(.vertical, 16)
+        }
+    }
+
+    @ViewBuilder private var openSourceLinks: some View {
+        openSourceLink(L10n.text("profile.about.open_source.star"), destination: AppConfiguration.repositoryURL) {
+            Image(systemName: "star.fill")
+                .foregroundColor(.yellow)
+                .accessibilityHidden(true)
+        }
+        .accessibilityIdentifier("profile.about.open_source.star")
+        openSourceLink(L10n.text("profile.about.open_source.fork"), destination: AppConfiguration.forkURL) {
+            LobsterIcon(.repoForked, size: 16)
+        }
+        .accessibilityIdentifier("profile.about.open_source.fork")
+    }
+
+    private func openSourceLink<Icon: View>(_ title: String, destination: URL, @ViewBuilder icon: () -> Icon) -> some View {
+        Link(destination: destination) {
+            HStack(spacing: 6) {
+                icon()
+                Text(title)
+            }
+            .lobsterFont(.emphasis)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(HomeRecentTaskButtonStyle())
     }

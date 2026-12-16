@@ -68,6 +68,7 @@ import {
   appendBtwEntry,
   appendNewerMessages,
   appendSessions,
+  applyRemoteCompletionRead,
   clearCurrentSession,
   clearPendingPermissions,
   deleteSession as deleteSessionAction,
@@ -104,7 +105,6 @@ import {
   updateSessionPinned,
   updateSessionStatus,
   updateSessionTitle,
-  updateSteerStatus,
   updateToolUseMediaStatus,
 } from '../store/slices/coworkSlice';
 import { FollowUpPhase, markFollowUpUnsent, setFollowUpPhase } from '../store/slices/followUpSlice';
@@ -140,6 +140,7 @@ import { restoreNativeQuestionPermissions } from './nativeQuestionRecovery';
 import { reportOnboardingAction } from './onboardingAnalytics';
 import { isConfigApplyPendingStatus, resolveEngineNotReadyMessage } from './openclawEngineStatus';
 import { resolveOpenClawRepairHistoryWarning } from './openclawRepair';
+import { listenForSessionReads, recordSessionCompletion } from './remoteSessionReads';
 import { beginTaskSubmission, finishTaskSubmission, resetDraftAnalytics } from './usageAnalytics';
 
 const STREAM_ERROR_DUPLICATE_WINDOW_MS = 10_000;
@@ -251,7 +252,11 @@ class CoworkService {
     getState: () => store.getState(),
     dispatch: store.dispatch,
     continueSession: options => this.continueSession(options),
-    stopSession: sessionId => this.stopSessionRuntime(sessionId),
+    submitSteer: options => accountBoundRequest(() => {
+      const cowork = window.electron?.cowork;
+      if (!cowork?.submitSteer) throw new Error(i18nService.t('coworkSteerUnavailable'));
+      return cowork.submitSteer(options);
+    }),
     log: (level, message, error) => {
       this.logDiagnostic(level, `[CoworkSteer] ${message}`, error);
     },
@@ -453,6 +458,11 @@ class CoworkService {
     // Clean up any existing listeners
     this.cleanupListeners();
 
+    this.streamListenerCleanups.push(listenForSessionReads(
+      window.electron.remote, () => store.getState().cowork.completedUnreadSessionIds,
+      sessionId => store.dispatch(applyRemoteCompletionRead(sessionId)),
+    ));
+
     // Message listener - also check if session exists (for IM-created sessions)
     const messageCleanup = cowork.onStreamMessage(async ({ sessionId, message, beforeMessageId }) => {
       // Debug: log user messages to check if imageAttachments are preserved
@@ -486,7 +496,7 @@ class CoworkService {
       // (especially important for IM-triggered turns that do not call continueSession from renderer).
       if (message.type === 'user' || message.type === 'assistant' || message.type === 'tool_use' || message.type === 'tool_result') {
         store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, message.type === 'user' && !message.metadata?.steer);
       }
       if (beforeMessageId) {
         console.log('[ThinkingOrder] renderer received message with beforeMessageId=', beforeMessageId, 'messageId=', message.id, 'isThinking=', !!(message.metadata as any)?.isThinking);
@@ -545,7 +555,7 @@ class CoworkService {
       store.dispatch(updateSessionStatus({ sessionId, status }));
       this.setCurrentSessionStreaming(sessionId, status === 'running', `stream_status_${status}`);
       if (status === CoworkSessionStatusValue.Running) {
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, previousStatus !== CoworkSessionStatusValue.Running);
       } else if (status === CoworkSessionStatusValue.Completed) {
         this.queuedFollowUpCoordinator.handleSessionCompleted(sessionId);
       } else if (status === CoworkSessionStatusValue.Error) {
@@ -679,9 +689,10 @@ class CoworkService {
     this.streamListenerCleanups.push(permissionDismissCleanup);
 
     // Complete listener
-    const completeCleanup = cowork.onStreamComplete(({ sessionId }) => {
+    const completeCleanup = cowork.onStreamComplete(({ sessionId, remoteRunId }) => {
       this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
       store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
+      if (recordSessionCompletion(sessionId, remoteRunId)) store.dispatch(applyRemoteCompletionRead(sessionId));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_complete');
       this.clearAutomaticContextUsageSuppression(sessionId);
       this.contextUsageBackoffUntil.delete(sessionId);
@@ -1481,8 +1492,13 @@ class CoworkService {
       throw error;
     });
     finishTaskSubmission(analytics, result.success ? options.sessionId : undefined, result.code ?? result.error);
-    if (result.cancelled && options.submissionId) {
-      store.dispatch(setFollowUpPhase({ sessionId: options.sessionId, submissionId: options.submissionId, phase: FollowUpPhase.Cancelled }));
+    if (result.cancelled) {
+      if (options.submissionId) {
+        store.dispatch(setFollowUpPhase({ sessionId: options.sessionId, submissionId: options.submissionId, phase: FollowUpPhase.Cancelled }));
+      } else {
+        // Stop publishes the authoritative outcome. Do not turn it into a send error.
+        this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_cancelled');
+      }
       return false;
     }
     if (!result.success) {
@@ -1570,16 +1586,23 @@ class CoworkService {
       return false;
     }
 
-    const text = options.text.trim();
-    if (!text) {
-      return false;
+    const { sessionId, clientSteerId, imageAttachments, stagedAttachments, selectedTextSnippets, browserAnnotations } = options;
+    if (store.getState().cowork.pendingSteers[sessionId]?.some(item => item.id === clientSteerId)) {
+      return this.submitQueuedFollowUp(sessionId, clientSteerId);
     }
+    const text = options.text.trim();
+    if (!text && !imageAttachments?.length && !stagedAttachments?.length && !selectedTextSnippets?.length
+      && !browserAnnotations?.length) return false;
 
     const now = Date.now();
     const authStateAtStart = store.getState().auth;
     store.dispatch(addPendingSteer({
-      id: options.clientSteerId,
-      sessionId: options.sessionId,
+      id: clientSteerId,
+      sessionId,
+      imageAttachments,
+      stagedAttachments,
+      selectedTextSnippets,
+      browserAnnotations,
       ownerAccountKey: authStateAtStart.ownerAccountKey,
       accountGeneration: authStateAtStart.accountGeneration,
       text,
@@ -1588,77 +1611,7 @@ class CoworkService {
       updatedAt: now,
     }));
 
-    this.logDiagnostic(
-      'debug',
-      `submitting steer ${options.clientSteerId} for session ${options.sessionId}; chars=${text.length}`,
-    );
-
-    try {
-      const result = await accountBoundRequest(async () => cowork.submitSteer({
-        ...options,
-        text,
-      }));
-      const currentAuthState = store.getState().auth;
-      if (
-        currentAuthState.ownerAccountKey !== authStateAtStart.ownerAccountKey
-        || currentAuthState.accountGeneration !== authStateAtStart.accountGeneration
-      ) {
-        this.logDiagnostic(
-          'warn',
-          `discarded steer ${options.clientSteerId} response after the account changed`,
-        );
-        return false;
-      }
-      if (result?.success && result.status === CoworkSteerStatus.Accepted) {
-        store.dispatch(updateSteerStatus({
-          sessionId: options.sessionId,
-          steerId: options.clientSteerId,
-          status: CoworkSteerStatus.Accepted,
-        }));
-        this.logDiagnostic(
-          'debug',
-          `steer ${options.clientSteerId} accepted for session ${options.sessionId}`,
-        );
-        return true;
-      }
-
-      const error = result?.error || i18nService.t('coworkSteerRejected');
-      store.dispatch(updateSteerStatus({
-        sessionId: options.sessionId,
-        steerId: options.clientSteerId,
-        status: CoworkSteerStatus.Rejected,
-        error,
-        reason: result?.reason,
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error }));
-      this.logDiagnostic(
-        'warn',
-        `steer ${options.clientSteerId} rejected for session ${options.sessionId}; `
-        + `reason=${result?.reason ?? 'unknown'}; error=${error}`,
-      );
-      return false;
-    } catch (error) {
-      const currentAuthState = store.getState().auth;
-      if (
-        currentAuthState.ownerAccountKey !== authStateAtStart.ownerAccountKey
-        || currentAuthState.accountGeneration !== authStateAtStart.accountGeneration
-      ) {
-        return false;
-      }
-      const message = error instanceof Error ? error.message : 'Failed to submit steer input';
-      store.dispatch(updateSteerStatus({
-        sessionId: options.sessionId,
-        steerId: options.clientSteerId,
-        status: CoworkSteerStatus.Rejected,
-        error: message,
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
-      this.logDiagnostic(
-        'error',
-        `steer ${options.clientSteerId} failed for session ${options.sessionId}; error=${message}`,
-      );
-      return false;
-    }
+    return this.submitQueuedFollowUp(options.sessionId, options.clientSteerId);
   }
 
   async submitBtw(
@@ -1947,34 +1900,25 @@ class CoworkService {
     return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
   }
 
-  async interruptForQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
-    return this.queuedFollowUpCoordinator.interruptAndSubmit(sessionId, steerId);
-  }
-
   private async stopSessionRuntime(sessionId: string): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
+    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
+    if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
-    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopRequested') }));
-    }
-    const result = await accountBoundRequest(async () => cowork.stopSession(sessionId));
-    if (result.success && result.pending) {
-      if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopAwaitingConfirmation') }));
-      }
+    const result = await accountBoundRequest(() => cowork.stopSession(sessionId)).catch((error: unknown) => ({
+      success: false, pending: false, error: String(error),
+    }));
+    if (!result.success || result.pending) {
+      this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
+      if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
       return false;
     }
-    if (result.success) {
-      this.clearPendingStreamMessageUpdates(sessionId);
-      // Main publishes the observed outcome, including natural completion racing a stop.
-      this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
-      return true;
-    }
-
-    this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
-    return false;
+    // Main publishes the observed outcome. A late reply must not discard a successor's stream.
+    if (store.getState().cowork.stopRequests[sessionId]?.id === id) this.clearPendingStreamMessageUpdates(sessionId);
+    this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
+    return true;
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {

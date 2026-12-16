@@ -11,6 +11,7 @@ import {
   Squares2X2Icon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
+import { PptPath, pptPathEnabled } from '@shared/pptCreation/authoring';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -18,6 +19,7 @@ import { i18nService } from '@/services/i18n';
 import { OfficeSaveState } from '@/services/office/core/officeDocument';
 import { SlidesRefusal } from '@/services/office/slides/slidesDeck';
 import { acquireSlidesEditor, type SlidesChatReference, type SlidesEditorSession } from '@/services/office/slides/slidesEditorSession';
+import { InlineLinkedMetricResultStatus } from '@/services/office/slides/slidesInlineMetricPrompt';
 import { SlidesThumbLayout } from '@/services/office/slides/slidesLayout';
 
 import { SlidesReadOnlyReason } from '../../../../../../shared/office/slides/slidesFile';
@@ -115,6 +117,13 @@ function ActiveSlidesEditor({
   const [showSlowSaving, setShowSlowSaving] = useState(false);
   const [presentingStartIndex, setPresentingStartIndex] = useState<number | null>(null);
   const [slideMenu, setSlideMenu] = useState<SlideContextMenuState | null>(null);
+  const [linkedMetricNotice, setLinkedMetricNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!linkedMetricNotice) return undefined;
+    const timer = window.setTimeout(() => setLinkedMetricNotice(null), REFUSAL_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [linkedMetricNotice]);
 
   const readOnly = state.readOnlyReasons.length > 0;
   useEffect(() => {
@@ -199,6 +208,29 @@ function ActiveSlidesEditor({
   const isBottomLayout = session.thumbLayout === SlidesThumbLayout.Bottom;
   const canNavigate = !session.editingText && slideCount > 1 && index >= 0;
   const toolbarDisabled = state.needsResolution || !state.ready;
+  const pendingLinkedMetric = !readOnly && pptPathEnabled[PptPath.Revision]
+    ? session.pendingLinkedMetric
+    : undefined;
+
+  const handleApplyLinkedMetric = useCallback(() => {
+    const result = session.applyPendingLinkedMetric();
+    if (result.status === InlineLinkedMetricResultStatus.Applied) {
+      setLinkedMetricNotice(
+        t('slidesInlineMetricUpdated').replace('{n}', String(result.count ?? 0)),
+      );
+      void session.document.flush();
+    } else if (result.status === InlineLinkedMetricResultStatus.Blocked) {
+      setLinkedMetricNotice(
+        result.slide
+          ? t('slidesReviewLayoutBlocked').replace('{n}', String(result.slide))
+          : t('slidesInlineMetricBlocked'),
+      );
+    }
+  }, [session]);
+
+  const activeNoticeText = !readOnly && refusedAt > 0 && now - refusedAt < REFUSAL_NOTICE_MS
+    ? t(REFUSAL_LABEL[session.lastRefusalCode] ?? 'slidesRefused')
+    : linkedMetricNotice;
 
   return (
     <OfficeEditorShell
@@ -208,9 +240,9 @@ function ActiveSlidesEditor({
       className="lobster-slides-editor"
       keepToolbarWhenReadOnly
       hideFooter
-      notices={!readOnly && refusedAt > 0 && now - refusedAt < REFUSAL_NOTICE_MS && (
+      notices={activeNoticeText && (
         <div className="lobster-office-notice" role="status">
-          <p>{t(REFUSAL_LABEL[session.lastRefusalCode] ?? 'slidesRefused')}</p>
+          <p>{activeNoticeText}</p>
         </div>
       )}
       toolbar={(
@@ -265,7 +297,43 @@ function ActiveSlidesEditor({
 
         {/* Compact controls strip positioned between stage/notes and the bottom thumbnail filmstrip */}
         {createPortal(
-          <div className="lobster-slides-controls-bar" onPointerUp={event => event.stopPropagation()}>
+          <>
+            {pendingLinkedMetric && (
+              <div
+                role="status"
+                data-slides-inline-metric-prompt
+                onPointerUp={event => event.stopPropagation()}
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-primary-muted/70 px-3 py-2 text-xs text-foreground"
+              >
+                <span className="min-w-0 flex-1 leading-5">
+                  {t('slidesInlineMetricPrompt')
+                    .replace('{label}', pendingLinkedMetric.label)
+                    .replace('{value}', String(pendingLinkedMetric.value))
+                    .replace('{unit}', pendingLinkedMetric.unit ? ` ${pendingLinkedMetric.unit}` : '')
+                    .replace('{count}', String(pendingLinkedMetric.otherTargetCount))
+                    .replace('{slides}', String(pendingLinkedMetric.affectedSlides))}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onMouseDown={keepFocus}
+                    onClick={() => session.dismissLinkedMetricPrompt()}
+                    className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
+                  >
+                    {t('slidesInlineMetricOnlyHere')}
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={keepFocus}
+                    onClick={handleApplyLinkedMetric}
+                    className="rounded-lg bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground transition-colors hover:opacity-90"
+                  >
+                    {t('slidesInlineMetricUpdateAll')}
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="lobster-slides-controls-bar" onPointerUp={event => event.stopPropagation()}>
             <div className="lobster-slides-controls-start">
               {index >= 0 && (
                 <div className="lobster-slides-nav">
@@ -331,7 +399,8 @@ function ActiveSlidesEditor({
                 </button>
               )}
             </div>
-          </div>,
+          </div>
+          </>,
           session.controlsSlot,
         )}
       </div>

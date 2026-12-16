@@ -1,12 +1,14 @@
 import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, ShieldCheckIcon, WrenchScrewdriverIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useState } from 'react';
 
+import type { DshProfileRecoveryState } from '../../../shared/dshEngine/pluginRecovery';
 import { OpenClawEngineErrorCode, OpenClawEnginePhase, OpenClawLoopbackRepairOutcome } from '../../../shared/openclawEngine/constants';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
 import { credentialStartupHintKey, resolveOpenClawLoopbackRepairMessage, resolveOpenClawRepairError } from '../../services/openclawRepair';
 import type { OpenClawEngineStatus } from '../../types/cowork';
+import { DshRecoveryNotice } from '../dsh/DshRecoveryNotice';
 import type { SettingsOpenOptions } from '../Settings';
 
 interface EngineFailureOverlayProps {
@@ -23,6 +25,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   );
   const [isRestartingGateway, setIsRestartingGateway] = useState(false);
   const [isRepairingGateway, setIsRepairingGateway] = useState(false);
+  const [repairingNotice, setRepairingNotice] = useState<DshProfileRecoveryState>();
   const [isAllowingLoopback, setIsAllowingLoopback] = useState(false);
   const [gatewayRepairError, setGatewayRepairError] = useState<string | null>(null);
   const [isDeferred, setIsDeferred] = useState(false);
@@ -74,6 +77,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   const handleQuickRepairGateway = async () => {
     if (isActionRunning) return;
     setIsRepairingGateway(true);
+    setRepairingNotice(status?.phase === OpenClawEnginePhase.Running ? status.profileRecovery : undefined);
     setGatewayRepairError(null);
     try {
       const result = await coworkService.repairOpenClawGatewayState();
@@ -99,6 +103,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
         source: 'cowork_engine_failure_overlay',
       });
     } finally {
+      setRepairingNotice(undefined);
       setIsRepairingGateway(false);
     }
   };
@@ -128,6 +133,11 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
     }
   };
 
+  const notice = repairingNotice ?? (status?.phase === OpenClawEnginePhase.Running ? status.profileRecovery : undefined);
+  if (notice && !isConfigStalled) {
+    return <DshRecoveryNotice key={notice} state={notice} suspended={suspended} repairing={isRepairingGateway}
+      error={gatewayRepairError} onRepair={handleQuickRepairGateway} />;
+  }
   if (suspended || !status || (status.phase !== OpenClawEnginePhase.Error && !isRepairingGateway && !isConfigStalled)) {
     return null;
   }
@@ -170,8 +180,10 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
     : isLoopbackBlocked ? 'coworkOpenClawLoopbackBlockedShort' : 'coworkOpenClawErrorShort';
   const credentialHint = status.phase === OpenClawEnginePhase.Error && !status.errorCode
     ? credentialStartupHintKey(status.message) : undefined;
-  const hint = i18nService.t(credentialHint ?? hintKey);
-  const detail = gatewayRepairError || (credentialHint ? undefined
+  const startupHint = credentialHint ?? (status.profileRecovery && status.phase === OpenClawEnginePhase.Error
+    && !status.errorCode ? 'dshProfileBootFailed' : undefined);
+  const hint = i18nService.t(startupHint ?? hintKey);
+  const detail = gatewayRepairError || (startupHint ? undefined
     : isConfigStalled ? status.configApplyStalled?.detail : status.message);
 
   if (isCollapsed) {

@@ -424,7 +424,7 @@ export class ImCommandRouter {
       }
     });
     this.inFlightReceipts.set(receiptKey, tracked);
-    return current;
+    return tracked;
   }
 
   private async reply(event: ImCommandEvent, text: string): Promise<void> {
@@ -448,11 +448,11 @@ export class ImCommandRouter {
 
   private buildCommandExecutionContext(
     route: ResolvedImConversationRoute,
-    reusedExistingSession: boolean,
+    sessionId: string,
   ): ImCommandExecutionContext {
     return {
       sourceId: route.sourceId,
-      ...(reusedExistingSession && route.canResumeClaim ? { canResumeClaim: route.canResumeClaim } : {}),
+      ...(route.canResumeClaim ? { canResumeClaim: route.canResumeClaim.bind(null, sessionId) } : {}),
     };
   }
 
@@ -501,8 +501,9 @@ export class ImCommandRouter {
   ): Promise<CommandActionResult<TEvent>> {
     const route = this.resolveRoute(event);
     if (!route) {
-      return { replyText: '', sessionId: null };
+      return { replyText: t('imCommandRouteUnavailable'), sessionId: null };
     }
+    if (route.restored && !parsed.args) return { replyText: t('imCommandStatusRestored'), sessionId: null };
     const existingSession = route.existingSession;
     if (existingSession) {
       if (typeof this.deps.runtime.resetSessionContext === 'function') {
@@ -566,8 +567,8 @@ export class ImCommandRouter {
     queueControl: ImQueueControlPort,
   ): Promise<CommandActionResult> {
     const route = this.resolveRoute(event);
-    const session = route?.existingSession ?? null;
-    const agentId = route?.agentId ?? (event.agentId?.trim() || 'main');
+    if (!route) return { replyText: t('imCommandRouteUnavailable'), sessionId: null };
+    const { existingSession: session, agentId } = route;
     const snapshot = queueControl.getQueueSnapshot(queueKey);
     const isRuntimeActive = Boolean(session && this.deps.runtime.isSessionActive?.(session.id));
 
@@ -589,7 +590,7 @@ export class ImCommandRouter {
 
     const sessionValue = session
       ? `${session.title} (${session.id.slice(0, 8)})`
-      : t('imCommandStatusNoSessionValue');
+      : route.restored ? t('imCommandStatusRestored') : t('imCommandStatusNoSessionValue');
     lines.push(`${t('imCommandStatusSession')}${sep}${sessionValue}`);
 
     const agentName = this.deps.getAgentName?.(agentId)?.trim();
@@ -641,8 +642,9 @@ export class ImCommandRouter {
     queueControl: ImQueueControlPort,
   ): Promise<CommandActionResult> {
     const route = this.resolveRoute(event);
-    const session = route?.existingSession ?? null;
-    const agentId = route?.agentId ?? (event.agentId?.trim() || 'main');
+    if (!route) return { replyText: t('imCommandRouteUnavailable'), sessionId: null };
+    if (route.restored && parsed.args) return { replyText: t('imCommandStatusRestored'), sessionId: null };
+    const { existingSession: session, agentId } = route;
     const snapshot = queueControl.getQueueSnapshot(queueKey);
     const isBusy = Boolean(snapshot.hasActiveRun || (session && this.deps.runtime.isSessionActive?.(session.id)));
 
@@ -671,7 +673,7 @@ export class ImCommandRouter {
           };
         }
         try {
-          await this.deps.resetModelToDefault(session.id, this.buildCommandExecutionContext(route!, true));
+          await this.deps.resetModelToDefault(session.id, this.buildCommandExecutionContext(route, session.id));
         } catch (error) {
           return {
             replyText: t('imCommandModelSwitchFailed', { error: formatErrorMessage(error) }),
@@ -712,7 +714,7 @@ export class ImCommandRouter {
       return { replyText: text, sessionId: session?.id ?? null };
     }
 
-    if (!this.deps.applyModelSelection || !route) {
+    if (!this.deps.applyModelSelection) {
       return {
         replyText: t('imCommandModelSwitchFailed', { error: 'Model switching is unavailable' }),
         sessionId: session?.id ?? null,
@@ -729,7 +731,7 @@ export class ImCommandRouter {
       const result = await this.deps.applyModelSelection(
         targetSession.id,
         match.entry,
-        this.buildCommandExecutionContext(route, Boolean(session)),
+        this.buildCommandExecutionContext(route, targetSession.id),
       );
       const switchedLabel = (result ? result.displayLabel : undefined) || match.entry.label || match.entry.ref;
       const appliesNextTurn = result && result.appliesNextTurn !== undefined ? result.appliesNextTurn : isBusy;
@@ -753,7 +755,9 @@ export class ImCommandRouter {
     queueControl: ImQueueControlPort,
   ): Promise<CommandActionResult> {
     const route = this.resolveRoute(event);
-    const session = route?.existingSession ?? null;
+    if (!route) return { replyText: t('imCommandRouteUnavailable'), sessionId: null };
+    if (route.restored) return { replyText: t('imCommandStatusRestored'), sessionId: null };
+    const session = route.existingSession;
     if (!session) {
       return { replyText: t('imCommandNoSession'), sessionId: null };
     }
@@ -797,7 +801,9 @@ export class ImCommandRouter {
     queueControl: ImQueueControlPort,
   ): Promise<CommandActionResult> {
     const route = this.resolveRoute(event);
-    const session = route?.existingSession ?? null;
+    if (!route) return { replyText: t('imCommandRouteUnavailable'), sessionId: null };
+    if (route.restored && parsed.args) return { replyText: t('imCommandStatusRestored'), sessionId: null };
+    const session = route.existingSession;
 
     if (!parsed.args) {
       const current = this.deps.getPermissionPreset
@@ -824,7 +830,7 @@ export class ImCommandRouter {
       };
     }
 
-    if (!this.deps.setPermissionPreset || !route) {
+    if (!this.deps.setPermissionPreset) {
       return {
         replyText: t('imCommandPermissionUnavailable'),
         sessionId: session?.id ?? null,
@@ -844,7 +850,7 @@ export class ImCommandRouter {
       await this.deps.setPermissionPreset(
         preset,
         targetSession.id,
-        this.buildCommandExecutionContext(route, Boolean(session)),
+        this.buildCommandExecutionContext(route, targetSession.id),
       );
       this.deps.notifySessionsChanged?.(targetSession.id);
       const label = formatPermissionPresetLabel(preset);

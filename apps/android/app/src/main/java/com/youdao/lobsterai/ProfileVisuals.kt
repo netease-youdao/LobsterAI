@@ -111,6 +111,64 @@ internal fun ProfileDisclosure(tint: Color, size: Dp = 12.dp) {
 }
 
 @Composable
+internal fun ProfileAboutRow(title: String, detail: String? = null, subtitle: String? = null, onClick: () -> Unit) {
+    val colors = drawerPalette()
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+        .heightIn(min = 54.dp).padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, color = colors.primary, style = LobsterTypography.Body.copy(fontSize = 15.sp))
+            if (subtitle != null) Text(subtitle, color = colors.secondary, style = LobsterTypography.Caption)
+        }
+        if (detail != null) {
+            Text(detail, Modifier.weight(1f), textAlign = TextAlign.End,
+                color = colors.secondary, style = LobsterTypography.SecondaryBody)
+        }
+        ProfileDisclosure(colors.tertiary)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ProfileOpenSourceCard(language: AppLanguage, openLink: (String) -> Unit) {
+    val colors = drawerPalette()
+    Column(Modifier.fillMaxWidth().profileCard().padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ProfileSymbol(R.drawable.profile_github_mark, 24.dp, colors.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(L10n.text("profile.about.open_source.title", language),
+                    color = colors.primary, style = LobsterTypography.CardTitle)
+                Text(L10n.text("profile.about.open_source.prompt", language),
+                    color = colors.secondary, style = LobsterTypography.SecondaryBody)
+            }
+        }
+        FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.4f) 1 else 2,
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            OpenSourceButton(L10n.text("profile.about.open_source.star", language),
+                R.drawable.profile_star, Color(0xFFFBBF24), Modifier.weight(1f)) {
+                openLink(AppConfiguration.REPOSITORY_URL)
+            }
+            OpenSourceButton(L10n.text("profile.about.open_source.fork", language),
+                R.drawable.profile_repo_forked, colors.primary, Modifier.weight(1f)) {
+                openLink(AppConfiguration.FORK_URL)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenSourceButton(title: String, @DrawableRes icon: Int, tint: Color, modifier: Modifier, onClick: () -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(12.dp)).background(profileCanvas())
+        .clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically) {
+        ProfileSymbol(icon, 16.dp, tint)
+        Text(title, style = LobsterTypography.Emphasis, color = drawerPalette().primary)
+    }
+}
+
+@Composable
 internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, language: String,
     balanceLabel: String, planName: String, languageLabel: String, privacyLabel: String,
     logoutLabel: String, onLanguage: () -> Unit,

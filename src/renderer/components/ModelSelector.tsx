@@ -53,6 +53,7 @@ import PurchaseOfferCountdown from './PurchaseOfferCountdown';
 import Tooltip, { TooltipPosition } from './ui/Tooltip';
 
 interface ModelSelectorProps {
+  openMenuRef?: React.Ref<() => boolean>;
   contextWindowSessionId?: string;
   allowContextWindowSelection?: boolean;
   contextWindowDisabled?: boolean;
@@ -578,6 +579,7 @@ const MODEL_ICON_PROVIDER_HINTS: Array<{ pattern: RegExp; providerName: Provider
 ];
 
 const ModelSelector: React.FC<ModelSelectorProps> = ({
+  openMenuRef,
   contextWindowSessionId,
   allowContextWindowSelection = false,
   contextWindowDisabled = false,
@@ -1014,6 +1016,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       setIsOpen(false);
     }
   };
+
+  React.useImperativeHandle(openMenuRef, () => () => {
+    if (disabled || !availableModels.length) return false;
+    if (!isOpen) toggleOpen();
+    return true;
+  });
 
   const resolveThinkingLevel = (
     model: Model,

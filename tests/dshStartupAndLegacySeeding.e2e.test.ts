@@ -53,7 +53,10 @@ interface MockOpenAiServer {
   close: () => Promise<void>;
 }
 
-async function startMockOpenAiServer(replyText = 'Mock reply: acknowledged'): Promise<MockOpenAiServer> {
+async function startMockOpenAiServer(
+  replyText = 'Mock reply: acknowledged',
+  failures: number[] = [],
+): Promise<MockOpenAiServer> {
   const capturedRequests: Array<Record<string, unknown>> = [];
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -67,6 +70,12 @@ async function startMockOpenAiServer(replyText = 'Mock reply: acknowledged'): Pr
       }
 
       if (req.url?.includes('/chat/completions')) {
+        const status = failures.shift();
+        if (status) {
+          res.writeHead(status, { 'content-type': 'text/html', 'retry-after-ms': '20' });
+          res.end(`<html><h1>${status}</h1></html>`);
+          return;
+        }
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
@@ -135,7 +144,7 @@ async function sendPromptAndCollectReply(params: {
   sessionId: string;
   prompt: string;
   timeoutMs?: number;
-}): Promise<{ assistantText: string; sawTurnEnd: boolean }> {
+}) {
   const { client, sessionId, prompt, timeoutMs = 20_000 } = params;
   const abortController = new AbortController();
   const timer = setTimeout(() => abortController.abort(new Error('Timed out waiting for DSH turn/end')), timeoutMs);
@@ -150,6 +159,7 @@ async function sendPromptAndCollectReply(params: {
   );
 
   let assistantText = '';
+  const retries: Array<{ retry: number; retryId: string; maxRetries: number; delayMs: number }> = [];
   let sawTurnEnd = false;
   let promptSent = false;
 
@@ -160,7 +170,9 @@ async function sendPromptAndCollectReply(params: {
       }
       const item = frame.event as Record<string, unknown>;
       const eventType = typeof item.type === 'string' ? item.type : '';
-      if (eventType === 'assistant/message') {
+      if (eventType === 'llm/retry') {
+        retries.push(item.data as typeof retries[number]);
+      } else if (eventType === 'assistant/message') {
         const data = item.data as { message?: { content?: Array<{ type?: string; text?: string }> } } | undefined;
         const blocks = data?.message?.content ?? [];
         for (const block of blocks) {
@@ -198,7 +210,7 @@ async function sendPromptAndCollectReply(params: {
   } finally {
     clearTimeout(timer);
   }
-  return { assistantText, sawTurnEnd };
+  return { assistantText, sawTurnEnd, retries };
 }
 
 afterEach(async () => {
@@ -215,7 +227,8 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
   test(
     'Test A (Fresh): deduplicates concurrent DshBootstrap.start(), gates turns on initial config sync, and completes a live turn against mock OpenAI',
     async () => {
-      const mockServer = await startMockOpenAiServer('Fresh E2E reply OK');
+      const failures: number[] = [];
+      const mockServer = await startMockOpenAiServer('Fresh E2E reply OK', failures);
       cleanups.push(() => mockServer.close());
 
       const userDataDir = createTempDir('lobsterai-e2e-fresh-');
@@ -310,6 +323,34 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       expect(mockServer.capturedRequests.length).toBeGreaterThanOrEqual(1);
       const bodyStr = JSON.stringify(mockServer.capturedRequests[0]);
       expect(bodyStr).toContain('Hello fresh DSH host!');
+
+      // Mixed failures share a step budget. In particular a 500 must not get a
+      // fresh counter when gateway backoff is in effect, or vice versa.
+      const runWithFailures = async (...statuses: number[]) => {
+        failures.push(...statuses);
+        const { sessionId } = await client.createSession({ cwd: projectDir });
+        await client.selectModel({ sessionId, ...selection });
+        const before = mockServer.capturedRequests.length;
+        const result = await sendPromptAndCollectReply({ client, sessionId, prompt: 'Gateway retry check' });
+        expect(result.sawTurnEnd).toBe(true);
+        expect(mockServer.capturedRequests.length - before).toBe(result.retries.length + 1);
+        return result;
+      };
+      const recovered = await runWithFailures(502, 500, 503, 504, 502);
+      expect(recovered.assistantText).toContain('Fresh E2E reply OK');
+      expect(new Set(recovered.retries.map(event => event.retryId)).size).toBe(1);
+      expect(recovered.retries.map(event => [event.retry, event.maxRetries, event.delayMs])).toEqual([
+        [1, 5, 20], [2, 3, 20], [3, 5, 20], [4, 5, 20], [5, 5, 20],
+      ]);
+      const stopped = await runWithFailures(502, 503, 504, 500);
+      expect(stopped.retries).toHaveLength(3);
+      expect(stopped.assistantText).toBe('');
+      const exhausted = await runWithFailures(502, 502, 502, 502, 502, 502);
+      expect(exhausted.retries).toHaveLength(5);
+      expect(exhausted.assistantText).toBe('');
+      const unauthorized = await runWithFailures(401);
+      expect(unauthorized.retries).toHaveLength(0);
+      expect(unauthorized.assistantText).toBe('');
     },
     45_000,
   );

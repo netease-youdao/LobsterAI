@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { i18nService } from '../../services/i18n';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import { MANAGEMENT_BODY_TEXT } from './managementTypography';
+import { isDismissEscapeEvent } from './modalEscape';
 
 const MENU_WIDTH_PX = 152;
 const MENU_EDGE_GAP_PX = 8;
@@ -101,18 +102,20 @@ const CardOverflowMenu: React.FC<CardOverflowMenuProps> = ({
       setIsOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (!isDismissEscapeEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
       if (expandedItemKey) setExpandedItemKey(undefined);
       else setIsOpen(false);
     };
     const handleReflow = () => setIsOpen(false);
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', handleReflow);
     window.addEventListener('scroll', handleReflow, true);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', handleReflow);
       window.removeEventListener('scroll', handleReflow, true);
     };

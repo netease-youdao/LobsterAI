@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
+import { SupervisedProcess } from './supervisedProcess';
+
 const runProcess = promisify(execFile);
 
 export interface ProcessTreeMemory {
@@ -50,15 +52,47 @@ const WINDOWS_PROCESS_QUERY = [
   "ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, [math]::Floor($_.WorkingSetSize / 1KB) }",
 ].join(' | ');
 
+// The diagnostic itself must not block Electron when Windows stalls creating
+// PowerShell. Skip overlapping samples, even if an earlier launch is retiring.
+let sampling = false;
+async function windowsProcessTable(): Promise<string> {
+  if (sampling) return '';
+  const child = new SupervisedProcess({
+    executable: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_QUERY],
+    options: { windowsHide: true, env: process.env, cwd: process.cwd() },
+  });
+  sampling = true;
+  return new Promise(resolve => {
+    let table = '';
+    const cancel = (): void => {
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      resolve('');
+    };
+    const timer = setTimeout(cancel, 4000);
+    child.once('error', cancel);
+    child.stderr.resume();
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      if (table.length + chunk.length > 2 * 1024 * 1024) cancel();
+      else table += chunk;
+    });
+    child.once('exit', (code: number | null) => {
+      sampling = false;
+      clearTimeout(timer);
+      resolve(code === 0 ? table : '');
+    });
+  });
+}
+
 export async function readProcessTreeMemory(
   pid: number,
   appPids: ReadonlySet<number>,
 ): Promise<ProcessTreeMemory | null> {
   const options = { windowsHide: true, timeout: 4000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' as const };
   try {
-    const { stdout } = process.platform === 'win32'
-      ? await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_QUERY], options)
-      : await runProcess('ps', ['-axo', 'pid=,ppid=,rss='], options);
+    const stdout = process.platform === 'win32'
+      ? await windowsProcessTable()
+      : (await runProcess('ps', ['-axo', 'pid=,ppid=,rss='], options)).stdout;
     return summarizeProcessTree(stdout, pid, appPids);
   } catch {
     // A missing OS utility, timeout or an exiting host must not delay the next sample.

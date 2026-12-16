@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import {
   SkinAssetSlot,
@@ -11,7 +11,98 @@ import {
   buildSkinAssetUrl,
   normalizeActiveSkin,
   normalizeSkinList,
+  observeSkinFrameDelays,
+  skinService,
 } from './skin';
+
+test('uses only the current compositor hint and leaves saved skin metadata intact', async () => {
+  const activeSkin = {
+    id: 'art',
+    softwareCompositing: true,
+    assets: { [SkinAssetSlot.WorkspaceBackdrop]: 'lobster-skin://asset/art/workspace.backdrop' },
+  };
+  const getActive = vi.fn()
+    .mockResolvedValueOnce({ success: true, activeSkin })
+    .mockResolvedValueOnce({ success: true, activeSkin, softwareCompositing: true })
+    .mockResolvedValueOnce({ success: true, activeSkin, softwareCompositing: false })
+    .mockResolvedValueOnce({ success: true, activeSkin: null, softwareCompositing: true });
+  try {
+    vi.stubGlobal('window', { electron: { skin: { getActive } } });
+    const original = normalizeActiveSkin(activeSkin);
+    expect(original).not.toHaveProperty('softwareCompositing');
+    await expect(skinService.getActive()).resolves.toEqual(original);
+    await expect(skinService.getActive()).resolves.toEqual({ ...original, softwareCompositing: true });
+    await expect(skinService.getActive()).resolves.toEqual(original);
+    await expect(skinService.getActive()).resolves.toBeNull();
+    expect(normalizeSkinList([activeSkin])).toEqual([original]);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+test('keeps sparse particles static only for large active backgrounds on software compositing', async () => {
+  const url = 'lobster-skin://asset/art/workspace.backdrop';
+  const activeSkin = {
+    id: 'art',
+    staticParticles: true,
+    assets: {
+      [SkinAssetSlot.WorkspaceBackdrop]: { url, width: 7680, height: 4320 },
+      [SkinAssetSlot.HomeEmblem]: { url: 'lobster-skin://asset/art/home.emblem', width: 512, height: 512 },
+    },
+  };
+  const smaller = {
+    ...activeSkin,
+    assets: { [SkinAssetSlot.WorkspaceBackdrop]: { url, width: 3840, height: 2160 } },
+  };
+  const getActive = vi.fn()
+    .mockResolvedValueOnce({ success: true, activeSkin, softwareCompositing: true })
+    .mockResolvedValueOnce({ success: true, activeSkin, softwareCompositing: false })
+    .mockResolvedValueOnce({ success: true, activeSkin: smaller, softwareCompositing: true })
+    .mockResolvedValueOnce({ success: true, activeSkin: { manifest: activeSkin }, softwareCompositing: true });
+  try {
+    vi.stubGlobal('window', { electron: { skin: { getActive } } });
+    const original = normalizeActiveSkin(activeSkin);
+    expect(original).not.toHaveProperty('staticParticles');
+    await expect(skinService.getActive()).resolves.toEqual({ ...original, softwareCompositing: true, staticParticles: true });
+    await expect(skinService.getActive()).resolves.toEqual(original);
+    await expect(skinService.getActive()).resolves.toEqual({ ...normalizeActiveSkin(smaller), softwareCompositing: true });
+    await expect(skinService.getActive()).resolves.toEqual({ ...original, softwareCompositing: true });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+test('reports only slow visible frames, once per minute, without content or attribution', () => {
+  const log = vi.fn(), disconnect = vi.fn();
+  const visibility = { hidden: true };
+  let callback: (list: { getEntries(): Array<{ duration: number }> }) => void;
+  const sample = (duration: number) => callback({ getEntries: () => [{ duration, name: 'private-asset' }] });
+  try {
+    vi.useFakeTimers();
+    vi.stubGlobal('document', visibility);
+    vi.stubGlobal('window', { electron: { log: { fromRenderer: log } } });
+    vi.stubGlobal('PerformanceObserver', class {
+      static supportedEntryTypes = ['long-animation-frame'];
+      constructor(fn: typeof callback) { callback = fn; }
+      observe = vi.fn();
+      disconnect = disconnect;
+    });
+    const stop = observeSkinFrameDelays(true);
+    sample(250);
+    visibility.hidden = false;
+    sample(140);
+    expect(log).not.toHaveBeenCalled();
+    sample(286.8);
+    sample(480);
+    expect(log.mock.calls).toEqual([['warn', 'Skin', 'Long animation frame active=true durationMs=287']]);
+    vi.advanceTimersByTime(60_000);
+    sample(300);
+    expect(log).toHaveBeenCalledTimes(2);
+    stop?.();
+    expect(disconnect).toHaveBeenCalledOnce();
+    vi.stubGlobal('PerformanceObserver', undefined);
+    expect(observeSkinFrameDelays(false)).toBeUndefined();
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
 
 describe('normalizeActiveSkin', () => {
   test('keeps only the supported image slots and theme binding metadata', () => {

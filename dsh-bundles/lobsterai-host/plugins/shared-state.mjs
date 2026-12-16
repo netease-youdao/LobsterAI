@@ -92,6 +92,10 @@ export function getHostState(ctx) {
       },
       /** @type {((payload: unknown) => Promise<unknown>) | null} */
       syncProviders: null,
+      /** @type {((payload: unknown) => Promise<unknown>) | null} */
+      listCatalogModels: null,
+      /** @type {((payload: unknown, signal?: AbortSignal) => Promise<unknown>) | null} */
+      testProviderConnection: null,
       /** @type {((providerId: unknown) => { apiKey: string, baseURL: string, api: string } | null) | null} */
       getProviderAuth: null,
       /**

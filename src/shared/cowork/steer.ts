@@ -1,5 +1,6 @@
 import type { CoworkStagedAttachmentInput } from '../attachments/types';
 import type { KitReference, ResolvedKitCapabilities } from '../kit/constants';
+import type { MediaSelection } from '../media/defaultPolicy';
 import type { CoworkBrowserAnnotationMessageBatch } from './browserAnnotations';
 import type { CoworkImageAttachmentPayload } from './imageAttachments';
 import type { CoworkSelectedTextSnippet } from './selectedText';
@@ -12,6 +13,7 @@ export const CoworkSteerStatus = {
 export type CoworkSteerStatus = typeof CoworkSteerStatus[keyof typeof CoworkSteerStatus];
 
 export const CoworkSteerRejectReason = {
+  StopPending: 'stop_pending',
   NoActiveTurn: 'no_active_turn',
   NotStreaming: 'not_streaming',
   ContextMaintenance: 'context_maintenance',
@@ -23,13 +25,36 @@ export const CoworkSteerRejectReason = {
 export type CoworkSteerRejectReason =
   typeof CoworkSteerRejectReason[keyof typeof CoworkSteerRejectReason];
 
-export interface CoworkSteerRequest {
+export const CoworkStopPhase = {
+  Requesting: 'requesting',
+  Unconfirmed: 'unconfirmed',
+} as const;
+export type CoworkStopPhase = typeof CoworkStopPhase[keyof typeof CoworkStopPhase];
+
+export const CoworkSteerDelivery = {
+  Sending: 'sending',
+  Waiting: 'waiting',
+} as const;
+export type CoworkSteerDelivery = typeof CoworkSteerDelivery[keyof typeof CoworkSteerDelivery];
+
+export interface CoworkSteerContent {
+  imageAttachments?: CoworkImageAttachmentPayload[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
+  selectedTextSnippets?: CoworkSelectedTextSnippet[];
+  browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+}
+
+export interface CoworkSteerRequest extends CoworkSteerContent {
+  /** A local queued item keeps its own continuation and stop policy. */
+  activeOnly?: boolean;
   sessionId: string;
   text: string;
   clientSteerId: string;
 }
 
 export interface CoworkSteerResponse {
+  /** Accepted by the inbox but not yet appended to the transcript. */
+  awaitingStep?: boolean;
   success: boolean;
   status: CoworkSteerStatus;
   clientSteerId: string;
@@ -37,17 +62,14 @@ export interface CoworkSteerResponse {
   reason?: CoworkSteerRejectReason;
 }
 
-export interface CoworkPendingSteer {
+export interface CoworkPendingSteer extends CoworkSteerContent {
+  delivery?: CoworkSteerDelivery;
   id: string;
   sessionId: string;
   ownerAccountKey: string | null;
   accountGeneration: number;
   text: string;
   attachments?: CoworkSteerAttachment[];
-  imageAttachments?: CoworkImageAttachmentPayload[];
-  stagedAttachments?: CoworkStagedAttachmentInput[];
-  selectedTextSnippets?: CoworkSelectedTextSnippet[];
-  browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   modelSupportsImage?: boolean;
   skillPrompt?: string;
   selectedSkillIds?: string[];
@@ -56,7 +78,8 @@ export interface CoworkPendingSteer {
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
-  mediaSelection?: CoworkQueuedMediaSelection;
+  mediaSelection?: MediaSelection;
+  hasMediaReferences?: boolean;
   status: CoworkSteerStatus;
   createdAt: number;
   updatedAt: number;
@@ -76,12 +99,4 @@ export interface CoworkSteerAttachment {
   mimeType?: string;
   byteSize?: number;
   sourceLocalPath?: string;
-}
-
-export interface CoworkQueuedMediaSelection {
-  mode: 'auto' | 'image' | 'video' | 'none';
-  modelId?: string;
-  modelName?: string;
-  imageModelId?: string;
-  videoModelId?: string;
 }

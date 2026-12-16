@@ -19,6 +19,7 @@ import coworkReducer, {
   addSession,
   appendBtwEntry,
   appendNewerMessages,
+  applyRemoteCompletionRead,
   clearBtwComposerIfUnchanged,
   clearCurrentSession,
   clearMediaAccountState,
@@ -990,6 +991,15 @@ test('updateSessionStatus marks completed inactive sessions unread', () => {
 
   expect(completedState.unreadSessionIds).toEqual(['session-1']);
   expect(completedState.completedUnreadSessionIds).toEqual(['session-1']);
+});
+
+test('remote receipts clear completed unread only and leave a new running turn alone', () => {
+  const complete = coworkReducer(undefined, updateSessionStatus({ sessionId: 's', status: CoworkSessionStatusValue.Completed }));
+  const read = coworkReducer(complete, applyRemoteCompletionRead('s'));
+  expect(read.unreadSessionIds).toEqual([]);
+  expect(read.completedUnreadSessionIds).toEqual([]);
+  const running = coworkReducer(complete, updateSessionStatus({ sessionId: 's', status: CoworkSessionStatusValue.Running }));
+  expect(coworkReducer(running, applyRemoteCompletionRead('s')).unreadSessionIds).toEqual(['s']);
 });
 
 test('agent-scoped session refresh preserves unread tasks from other agents', () => {

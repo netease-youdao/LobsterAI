@@ -1,9 +1,10 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 
-import { DshHostIpc, DshOpsAction, DshPluginUpdateOutcomeKind } from '../../../shared/dshEngine/hostConstants';
+import { DshHostIpc, DshHostPhase, DshOpsAction, DshPluginUpdateOutcomeKind } from '../../../shared/dshEngine/hostConstants';
 import { type PluginRecoveryStatus, RecoveryAction, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
 import { t } from '../../i18n';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
+import { findProfileBackupDirectory } from '../../libs/dsh/dshProfileRecovery';
 
 export function registerPluginRecovery(
   getManager: () => DshHostManager | null | undefined,
@@ -38,7 +39,25 @@ export function registerPluginRecovery(
     if (!manager) return failed;
     const recovery = manager.pluginRecovery;
     try {
-      if (action === RecoveryAction.Status) return await recovery.status();
+      if (action === RecoveryAction.Status) {
+        const { profileDir } = manager.getStatus();
+        const [status, backupPath] = await Promise.all([recovery.status(), findProfileBackupDirectory(profileDir)]);
+        if (!allowed(event) || manager !== getManager()) return failed;
+        const { phase, profileRecovery } = manager.getStatus();
+        return { ...status, profileRecovery: phase === DshHostPhase.Ready ? profileRecovery : undefined, backupPath };
+      }
+      if (action === RecoveryAction.VerifyRestore) {
+        const current = await recovery.status();
+        if (current.phase !== RecoveryPhase.Applied || current.safe || current.error || current.canRestore === false) {
+          return current;
+        }
+        const canRestore = await recovery.canRestore().catch(() => false);
+        const latest = await recovery.status();
+        if (latest.id !== current.id || latest.phase !== RecoveryPhase.Applied || latest.safe || latest.error) {
+          return latest;
+        }
+        return { ...latest, canRestore };
+      }
       return await recovery.exclusive(async () => {
         if (!allowed(event) || manager !== getManager()) return failed;
         if (action === RecoveryAction.Discard) {
@@ -49,8 +68,9 @@ export function registerPluginRecovery(
         if (!await idle(manager)) return { ...await recovery.status(), error: RecoveryError.Busy };
         if (!allowed(event) || manager !== getManager()) return failed;
         if (action !== RecoveryAction.Restore) await recovery.setSafe(action === RecoveryAction.Safe);
-        await manager.restart(action === RecoveryAction.Restore);
+        await manager.restart({ restorePlugins: action === RecoveryAction.Restore });
         const status = await recovery.status();
+        if (action === RecoveryAction.Normal && status.safe) return { ...status, error: RecoveryError.Failed };
         if (action === RecoveryAction.Restore && status.phase !== RecoveryPhase.Restored) {
           return { ...status, error: RecoveryError.Failed };
         }

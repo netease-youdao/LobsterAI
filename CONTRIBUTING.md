@@ -8,7 +8,7 @@ Thanks for helping improve LobsterAI. This guide covers setting up a development
 - [Tests and lint](#tests-and-lint)
 - [DeepSeek Harness runtime](#deepseek-harness-runtime)
 - [Packaging](#packaging)
-- [Mobile clients (iOS & Android)](#mobile-clients-ios--android)
+- [Mobile clients (iOS, Android, HarmonyOS)](#mobile-clients-ios-android-harmonyos)
 - [Project map](#project-map)
 - [Submitting changes](#submitting-changes)
 
@@ -210,9 +210,9 @@ Offline or private-source packaging can use:
 - `LOBSTERAI_PORTABLE_GIT_ARCHIVE`
 - `LOBSTERAI_PORTABLE_GIT_URL`
 
-## Mobile clients (iOS & Android)
+## Mobile clients (iOS, Android, HarmonyOS)
 
-LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI) and `apps/android/` (Kotlin / Jetpack Compose). Both default to public open-source builds with telemetry disabled and private auth cleanly decoupled.
+LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI), `apps/android/` (Kotlin / Jetpack Compose), and `apps/harmony/` (ArkTS / ArkUI). All three default to public open-source builds with telemetry disabled and private auth cleanly decoupled.
 
 ### iOS (`apps/ios`)
 
@@ -237,6 +237,10 @@ LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI
   ```
 - Before submitting changes, run the relevant tests and `./scripts/audit_open_source.sh` (the repository Husky pre-commit hook also runs `./scripts/audit_staged_open_source.sh` on staged Android files).
 - Full details: [`apps/android/README.md`](apps/android/README.md).
+
+### HarmonyOS (`apps/harmony`)
+
+Build `entry` in DevEco Studio. From `apps/harmony`, run `node --test tests/*.test.mjs` and `node scripts/audit-open-source.mjs`. See the [HarmonyOS guide](apps/harmony/README.md).
 
 ## Project map
 
@@ -268,6 +272,7 @@ LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI
 | `src/main/scheduledTask/` | SQLite scheduler, DSH turn execution, and result delivery |
 | `apps/ios/` | Native iOS companion app (Swift / SwiftUI / SQLite `RemoteStore` / `LoginProviding` boundary) |
 | `apps/android/` | Native Android companion app (Kotlin / Jetpack Compose / Material 3 / `auth-api` & `auth-public`) |
+| `apps/harmony/` | Native HarmonyOS companion app (ArkTS / ArkUI / C++ / `AccountService`) |
 | `SKILLs/` | Bundled LobsterAI skills |
 | `dsh-bundles/` | Bundled LobsterAI host tools and IM channel drivers for DSH |
 | `scripts/` | Runtime build, patch, and packaging scripts |

@@ -3,6 +3,7 @@
 // DSH Web View.
 
 import { homedir } from 'node:os';
+import * as path from 'node:path';
 
 import { type BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron';
 import * as fs from 'fs';
@@ -19,6 +20,10 @@ import {
   type DshSessionRecovery,
 } from '../../../shared/dshEngine/hostConstants';
 import { RECOVERABLE_PLUGINS } from '../../../shared/dshEngine/pluginRecovery';
+import {
+  EMPTY_SESSION_EXTENSION_CATALOG,
+  SessionExtensionIpc,
+} from '../../../shared/dshEngine/sessionExtensions';
 import { t } from '../../i18n';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type { DshNodeToolchain } from '../../libs/dsh/dshProfileManager';
@@ -30,6 +35,7 @@ import type {
   DshTypertClient,
 } from '../../libs/dsh/dshTypertClient';
 import { stagePluginUpdate } from '../../libs/dsh/pluginStaging';
+import type { SessionExtensionRegistry } from '../../libs/dsh/sessionExtensionRegistry';
 import { matchesDesktopPlugin, readDesktopPlugins } from './desktopPlugins';
 import {
   buildEnrichedPluginEntries,
@@ -116,6 +122,7 @@ export interface CheckPluginVersionsResponse {
 export interface DshHostIpcDeps {
   getMainWindow?: () => BrowserWindow | null;
   getHostManager: () => DshHostManager | null;
+  getSessionExtensionRegistry?: () => SessionExtensionRegistry | null;
   getRecoveryTask?: (sessionId: string) => DshSessionRecovery | null;
   getRuntimeDir: () => string;
   getExecutablePath: () => string;
@@ -149,7 +156,7 @@ function getLivePluginClient(manager: DshHostManager): DshTypertClient | null {
   return null;
 }
 
-async function listEnrichedPlugins(
+export async function listEnrichedPlugins(
   manager: DshHostManager,
   profileDir: string,
   runtimeDir: string,
@@ -265,7 +272,54 @@ function parseUpdatePluginRequest(raw: unknown): UpdatePluginPayload | null {
   };
 }
 
+function readRuntimeVersionFallback(runtimeDir: string): string {
+  if (!runtimeDir) return '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'package.json'), 'utf8')) as { version?: unknown };
+    return typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
+  let inFlightExtensionListRefresh: Promise<void> | null = null;
+
+  const loadEnrichedPlugins = async (
+    manager: DshHostManager,
+    profileDir: string,
+    runtimeDir: string,
+  ): Promise<{ plugins: DshEnrichedPluginEntry[]; hmrAvailable: boolean }> => {
+    const result = await listEnrichedPlugins(manager, profileDir, runtimeDir);
+    const registry = deps.getSessionExtensionRegistry?.();
+    if (registry) {
+      const status = typeof manager.getStatus === 'function' ? manager.getStatus() : null;
+      const safeMode = Boolean(manager.isBaseProfile?.());
+      registry.syncPlugins({
+        runtimeVersion: status?.runtimeVersion?.trim() || readRuntimeVersionFallback(runtimeDir),
+        plugins: result.plugins,
+        safeMode,
+        provisional: !result.hmrAvailable && !safeMode,
+      });
+    }
+    return result;
+  };
+
+  const runCoalescedExtensionRefresh = (
+    manager: DshHostManager,
+    profileDir: string,
+    runtimeDir: string,
+  ): Promise<void> => {
+    if (!inFlightExtensionListRefresh) {
+      inFlightExtensionListRefresh = loadEnrichedPlugins(manager, profileDir, runtimeDir)
+        .then((): void => undefined)
+        .finally(() => {
+          inFlightExtensionListRefresh = null;
+        });
+    }
+    return inFlightExtensionListRefresh;
+  };
+
   ipcMain.handle(DshHostIpc.GetStatus, () => {
     const manager = deps.getHostManager();
     return manager ? manager.getStatus() : null;
@@ -337,7 +391,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     const manager = deps.getHostManager();
     if (!manager) return { ok: false, plugins: [], hmrAvailable: false };
     const status = manager.getStatus();
-    const { plugins, hmrAvailable } = await listEnrichedPlugins(
+    const { plugins, hmrAvailable } = await loadEnrichedPlugins(
       manager,
       status.profileDir,
       deps.getRuntimeDir(),
@@ -349,6 +403,34 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       hmrAvailable,
       plugins,
     };
+  });
+
+  ipcMain.handle(SessionExtensionIpc.List, async () => {
+    const manager = deps.getHostManager();
+    const registry = deps.getSessionExtensionRegistry?.();
+    if (!manager || !registry) {
+      return { ok: false, catalog: EMPTY_SESSION_EXTENSION_CATALOG };
+    }
+    const status = manager.getStatus();
+    const runtimeDir = deps.getRuntimeDir();
+    const current = registry.getSnapshot();
+    if (current.pluginsFingerprint) {
+      // Return the already-synced snapshot immediately so opening a session does not
+      // stall on plugin RPCs; promote a provisional snapshot once the host is ready.
+      if (current.provisional && typeof manager.isReady === 'function' && manager.isReady()) {
+        void runCoalescedExtensionRefresh(manager, status.profileDir, runtimeDir).catch((error) => {
+          console.warn('[DSH Host] Failed to refresh session extensions:', error);
+        });
+      }
+      return { ok: true, catalog: current };
+    }
+    try {
+      await runCoalescedExtensionRefresh(manager, status.profileDir, runtimeDir);
+      return { ok: true, catalog: registry.getSnapshot() };
+    } catch (error) {
+      console.warn('[DSH Host] Failed to list session extensions:', error);
+      return { ok: false, catalog: registry.getSnapshot() };
+    }
   });
 
   ipcMain.handle(
@@ -603,14 +685,14 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         } catch (error) {
           console.warn('[DSH Host] Failed to re-ensure profile integrity after live plugin install:', error);
         }
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
         );
         return normalizePluginChangeOutcome(change, plugins);
       } catch (error) {
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -641,7 +723,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     if (res.ok) {
       await manager.restart().catch((): void => undefined);
     }
-    const { plugins } = await listEnrichedPlugins(
+    const { plugins } = await loadEnrichedPlugins(
       manager,
       status.profileDir,
       deps.getRuntimeDir(),
@@ -694,14 +776,14 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         } catch (error) {
           console.warn('[DSH Host] Failed to re-ensure profile integrity after live plugin remove:', error);
         }
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
         );
         return normalizePluginChangeOutcome(change, plugins);
       } catch (error) {
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -732,7 +814,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     if (res.ok) {
       await manager.restart().catch((): void => undefined);
     }
-    const { plugins } = await listEnrichedPlugins(
+    const { plugins } = await loadEnrichedPlugins(
       manager,
       status.profileDir,
       deps.getRuntimeDir(),
@@ -756,7 +838,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       const name = validatePluginPackageName(packageName);
       if (!name) {
         const status = manager.getStatus();
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -780,14 +862,14 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
           } catch (error) {
             console.warn('[DSH Host] Failed to re-ensure profile integrity after live plugin toggle:', error);
           }
-          const { plugins } = await listEnrichedPlugins(
+          const { plugins } = await loadEnrichedPlugins(
             manager,
             status.profileDir,
             deps.getRuntimeDir(),
           );
           return normalizePluginChangeOutcome(change, plugins);
         } catch (error) {
-          const { plugins } = await listEnrichedPlugins(
+          const { plugins } = await loadEnrichedPlugins(
             manager,
             status.profileDir,
             deps.getRuntimeDir(),
@@ -890,7 +972,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       const name = parsed ? validatePluginPackageName(parsed.name) : null;
       const version = parsed ? validatePluginTargetVersion(parsed.version) : null;
       if (!parsed || !name || !version) {
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -907,7 +989,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       }
       const registry = validateOptionalRegistryUrl(parsed.registry);
       if (registry === false) {
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -925,7 +1007,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       const validatedSpec =
         parsed.spec !== undefined ? validatePluginInstallSpecifier(parsed.spec) : undefined;
       if (parsed.spec !== undefined && !validatedSpec) {
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -943,7 +1025,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
 
       const client = getLivePluginClient(manager);
       if (!client || typeof client.updatePluginBundle !== 'function') {
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -972,7 +1054,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         } catch (error) {
           console.warn('[DSH Host] Failed to re-ensure profile integrity after live plugin update:', error);
         }
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),
@@ -980,7 +1062,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         return normalizePluginUpdateOutcome(rawOutcome, plugins);
       } catch (error) {
         if (RECOVERABLE_PLUGINS.includes(name)) {
-          const { plugins } = await listEnrichedPlugins(manager, status.profileDir, deps.getRuntimeDir());
+          const { plugins } = await loadEnrichedPlugins(manager, status.profileDir, deps.getRuntimeDir());
           return {
             ok: false, outcome: DshPluginUpdateOutcomeKind.CheckRefused,
             from: '', to: version, error: t('dshPluginStageFailed'), plugins,
@@ -994,7 +1076,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
             integrityError,
           );
         }
-        const { plugins } = await listEnrichedPlugins(
+        const { plugins } = await loadEnrichedPlugins(
           manager,
           status.profileDir,
           deps.getRuntimeDir(),

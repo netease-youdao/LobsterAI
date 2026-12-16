@@ -52,14 +52,20 @@ const normalizeBanner = (value: unknown): ClientBanner | null => {
   if (!isRecord(value)
       || typeof value.id !== 'number'
       || !isNonEmptyString(value.activityDescription)
-      || !isNonEmptyString(value.linkUrl)
+      || (value.linkUrl !== null
+        && value.linkUrl !== undefined
+        && typeof value.linkUrl !== 'string')
       || !hasRenderableContent(value)
       || (value.minClientVersion !== null
         && value.minClientVersion !== undefined
         && typeof value.minClientVersion !== 'string')) {
     return null;
   }
-  return value as unknown as ClientBanner;
+  const normalizedLinkUrl = typeof value.linkUrl === 'string' ? value.linkUrl.trim() : '';
+  return {
+    ...(value as unknown as ClientBanner),
+    linkUrl: normalizedLinkUrl,
+  };
 };
 
 const isBannerCompatible = (

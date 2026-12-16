@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import {
   ContextOverflowFailureCode,
@@ -9,12 +9,15 @@ import {
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import { CoworkErrorModelSource } from '../../../shared/cowork/errorDetail';
+import { MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
 import { t } from '../../i18n';
 import { ModelRetryPhase } from './constants';
 import {
   buildPersistedDshErrorMetadata,
   DshStreamDropFailureCode,
   formatDshTurnFailure,
+  logGatewayRetry,
+  normalizedGatewayMessage,
   parseDshLlmRetryEvent,
   resolveDshModelErrorSource,
   shouldSettleDshReconnectAsFailed,
@@ -23,6 +26,24 @@ import {
 import type { ModelReconnectState } from './modelReconnect';
 
 describe('parseDshLlmRetryEvent', () => {
+  test('keeps only the HTTP status for a gateway response and never includes its HTML', () => {
+    const failure = { code: MODEL_SERVER_ERROR, status: 503, message: '502 <html>internal error</html>' };
+    expect(parseDshLlmRetryEvent({ step: 7, retry: 4, maxRetries: 5, delayMs: 8020, failure })).toEqual({
+      phase: ModelRetryPhase.Retrying,
+      step: 7,
+      attempt: 4,
+      maxAttempts: 5,
+      delayMs: 8020,
+      httpCode: '503',
+      errorCode: MODEL_SERVER_ERROR,
+    });
+    expect(normalizedGatewayMessage(failure.code, failure.status, failure.message)).toBe('HTTP 503');
+    expect(normalizedGatewayMessage(failure.code, 500, failure.message)).toBe('HTTP 500');
+    expect(normalizedGatewayMessage(failure.code, undefined, failure.message)).toBe('HTTP 502');
+    expect(normalizedGatewayMessage(failure.code, 500, '500 internal')).toBeUndefined();
+    expect(parseDshLlmRetryEvent({ retry: 1, maxRetries: 3, failure: { ...failure, status: 500 } })).toBeNull();
+  });
+
   test.each([
     DshStreamDropFailureCode.Transport,
     DshStreamDropFailureCode.StreamClosed,
@@ -79,7 +100,31 @@ describe('shouldSettleDshReconnectAsFailed', () => {
     expect(shouldSettleDshReconnectAsFailed(activeReconnect, 'TIMEOUT', 'timed out')).toBe(true);
   });
 
+  test('logs gateway timing by step without provider name, URL or response body', () => {
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+    try {
+      logGatewayRetry(
+        { provider: 'private-provider', traceId: 'trace-1', modelRequestStartedAt: 3200 },
+        { ...activeReconnect, step: 8, error: 'https://invalid.test <html>', httpCode: '502', errorCode: MODEL_SERVER_ERROR },
+        3300,
+        4000,
+      );
+      expect(debug).toHaveBeenCalledTimes(1);
+      const line = debug.mock.calls[0].join(' ');
+      expect(line).toContain('trace=trace-1');
+      expect(line).toContain('step=8 status=retrying httpCode=502');
+      expect(line).toContain('requestElapsedMs=100 delayMs=4000 recoveryElapsedMs=2300');
+      expect(line).not.toMatch(/private-provider|https|html/);
+    } finally {
+      debug.mockRestore();
+    }
+  });
+
   test('returns false when final failure is an unrelated auth or context error', () => {
+    const gateway = { ...activeReconnect, httpCode: '502', errorCode: MODEL_SERVER_ERROR };
+    expect(shouldSettleDshReconnectAsFailed(gateway, MODEL_SERVER_ERROR, 'HTTP 504')).toBe(true);
+    expect(shouldSettleDshReconnectAsFailed(gateway, MODEL_SERVER_ERROR, '500 internal error')).toBe(false);
+    expect(shouldSettleDshReconnectAsFailed(gateway, 'AUTH', '401 Unauthorized')).toBe(false);
     expect(shouldSettleDshReconnectAsFailed(activeReconnect, 'AUTH', '401 Unauthorized')).toBe(false);
     expect(shouldSettleDshReconnectAsFailed(activeReconnect, ContextOverflowFailureCode.ContextWindowExceeded, 'too long')).toBe(false);
   });

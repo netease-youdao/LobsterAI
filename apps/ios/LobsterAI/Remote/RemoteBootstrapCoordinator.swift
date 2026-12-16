@@ -113,7 +113,7 @@ final class RemoteBootstrapCoordinator: ObservableObject {
         mayRetrySyncTarget: Bool = true
     ) {
         state = .checkingCapabilities
-        api.get(path: "/api/remote/v1/capabilities", accessToken: token) { [weak self] (result: Result<RemoteCapabilities, RemoteAPIError>) in
+        api.get(path: "/api/remote/v1/capabilities", accessToken: token, additionalHeaders: RemoteReadReceipt.headers) { [weak self] (result: Result<RemoteCapabilities, RemoteAPIError>) in
             guard let self = self, self.isCurrent(generation, ownerKey: ownerKey) else { return }
             switch result {
             case .success(let capabilities):

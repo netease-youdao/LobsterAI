@@ -5,7 +5,13 @@ const path = require('node:path');
 // step result keeps the current turn (and its cancellation signal) alive.
 function continueTruncatedStep(agent, decision, message, signal) {
   signal.throwIfAborted();
+  // DSH keeps max-tokens for the rest of the turn, even after a successful
+  // follow-up. Let any already queued steer determine the final outcome.
   if (agent.inbox.nextStep.length > 0) return null;
+
+  if (agent.loopCtx.bail(agent, 'lobsterai/native-output-limit', message.source) === true) {
+    return { kind: 'max-tokens' };
+  }
 
   const sourceKind = 'lobsterai-output-continuation';
   const hasText = message.content.some(block => block.type === 'text' && block.text.trim().length > 0);

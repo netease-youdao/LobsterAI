@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
-import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
+import { ContextCompactionStatus, CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
 import {
   type CoworkErrorDetail,
@@ -12,6 +12,7 @@ import {
   parseCoworkErrorDetail,
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
+import { gatewayFailureLabel, getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { hasLayerDecompositionWarning } from '../../../shared/media/warnings';
 import purchaseOfferFirstBadge from '../../assets/purchase-offer-first.svg';
 import purchaseOfferLimitedBadge from '../../assets/purchase-offer-limited.svg';
@@ -548,9 +549,10 @@ const AssistantTurnBlock: React.FC<{
   isStreamingTurn?: boolean;
   /** True while subagents spawned in this turn are still running; keeps the process unfolded. */
   hasRunningSubagents?: boolean;
-  /** Error message whose card offers to continue a turn cut short by a dropped model stream. */
-  streamInterruptedErrorMessageId?: string | null;
-  onContinueAfterStreamInterruption?: () => void;
+  /** Only the latest interrupted turn can offer a manual continuation. */
+  continuationMessageId?: string | null;
+  onContinueGeneration?: (messageId: string, prompt: string) => void;
+  onSwitchModel?: () => void;
   /** Hide transient recoveryRequired system cards when the docked SessionRecoveryNotice is shown. */
   hideRecoveryErrorMessages?: boolean;
 }> = ({
@@ -581,8 +583,9 @@ const AssistantTurnBlock: React.FC<{
   searchTargetMessageId,
   isStreamingTurn = false,
   hasRunningSubagents = false,
-  streamInterruptedErrorMessageId,
-  onContinueAfterStreamInterruption,
+  continuationMessageId,
+  onContinueGeneration,
+  onSwitchModel,
   hideRecoveryErrorMessages = false,
 }) => {
   const creditQuotaSnapshot = useSelector((state: RootState) => state.auth.creditQuotaSnapshot);
@@ -785,6 +788,7 @@ const AssistantTurnBlock: React.FC<{
       return (
         <ModelReconnectStatusLine
           label={getModelReconnectMessageLabel(message)}
+          gateway={!!getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode)}
           status={message.metadata?.status}
         />
       );
@@ -808,7 +812,10 @@ const AssistantTurnBlock: React.FC<{
         ? null
         : <CreditQuotaExhaustedBanner offer={creditQuotaSnapshot.purchaseOffer} creditsRemaining={creditQuotaSnapshot.creditsRemaining} />;
     }
-    const displayContent = getSystemMessageDisplayContent(message, normalizedContent);
+    const gatewayCode = getGatewayErrorCode(message.metadata);
+    const displayContent = gatewayCode
+      ? gatewayFailureLabel(gatewayCode, message.metadata?.errorDetail?.retryAttempts, key => i18nService.t(key))
+      : getSystemMessageDisplayContent(message, normalizedContent);
     const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
     if (!content.trim() && !isContextCompactionMessage(message)) return null;
 
@@ -851,15 +858,28 @@ const AssistantTurnBlock: React.FC<{
           <div className="mt-1 pl-6 text-xs text-muted">{errorModelLine}</div>
         )}
         {errorDetail && <SystemErrorTechnicalDetail detail={errorDetail} />}
-        {onContinueAfterStreamInterruption && message.id === streamInterruptedErrorMessageId && (
-          <div className="mt-2 pl-6">
+        {onContinueGeneration && message.id === continuationMessageId && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 pl-6">
             <button
               type="button"
-              onClick={onContinueAfterStreamInterruption}
+              onClick={() => onContinueGeneration(message.id, i18nService.t(
+                gatewayCode ? 'coworkGatewayContinuePrompt' : 'coworkModelReconnectContinuePrompt',
+              ))}
               className="inline-flex h-7 items-center justify-center rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.98]"
             >
-              {i18nService.t('coworkModelReconnectContinueAction')}
+              {message.metadata?.kind === CoworkSystemMessageKind.OutputLimit
+                ? i18nService.t('coworkOutputLimitContinueAction')
+                : i18nService.t(gatewayCode ? 'coworkGatewayContinue' : 'coworkModelReconnectContinueAction')}
             </button>
+            {gatewayCode && onSwitchModel && (
+              <button
+                type="button"
+                onClick={onSwitchModel}
+                className="inline-flex h-7 items-center rounded-lg px-3 text-xs font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/30"
+              >
+                {i18nService.t('coworkModelSwitchConfirmAction')}
+              </button>
+            )}
           </div>
         )}
       </div>

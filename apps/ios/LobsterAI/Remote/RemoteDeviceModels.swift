@@ -268,8 +268,10 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
         grant?.status == "active" && grant?.permissions.contains("sessions:control") == true
     }
 
+    var isOnline: Bool { connectionStatus == "online" }
+
     var isReadyForControl: Bool {
-        protocolVersion == 1 && connectionStatus == "online" && remoteEnabled && hasControlAccess
+        protocolVersion == 1 && isOnline && remoteEnabled && hasControlAccess
     }
 
     var supportsSessionCreation: Bool {
@@ -543,6 +545,29 @@ enum RemoteDesktopPresentationState: Equatable {
         case .blocked(let reason): return reason
         case .unavailable: return L10n.source("状态未知")
         }
+    }
+}
+
+struct RemoteDeviceListItem: Identifiable {
+    let device: RemoteDesktopDevice
+    let state: RemoteDesktopPresentationState
+
+    var id: String { device.id }
+
+    private var sortRank: Int {
+        switch state {
+        case .available, .syncing, .stale, .syncError:
+            return device.isAvailableForHomeTask ? 0 : 1
+        case .needsAccess, .waitingForApproval:
+            return device.isOnline ? 2 : 4
+        case .offline, .remoteDisabled, .blocked, .unavailable:
+            return device.hasReadAccess ? 3 : 4
+        }
+    }
+
+    static func ordered(_ items: [Self]) -> [Self] {
+        // Swift's stable sort preserves the server order within each group.
+        items.sorted { $0.sortRank < $1.sortRank }
     }
 }
 

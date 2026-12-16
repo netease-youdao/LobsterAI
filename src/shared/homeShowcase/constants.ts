@@ -10,7 +10,7 @@ export type HomeShowcaseCategoryId = typeof HomeShowcaseCategoryId[keyof typeof 
 
 export const HOME_SHOWCASE_EXPLORE_MORE_ID = 'explore-more' as const;
 export type HomeShowcasePrimaryEntryId =
-  | typeof HomeShowcaseCategoryId.DataAnalysis
+  | typeof HomeShowcaseCategoryId.Pptx
   | typeof HomeShowcaseCategoryId.DeepResearch
   | typeof HomeShowcaseCategoryId.Website
   | typeof HomeShowcaseCategoryId.ImageCreation
@@ -18,7 +18,7 @@ export type HomeShowcasePrimaryEntryId =
 
 /** The 4 default homepage quick-entry categories plus the 5th Explore More card. */
 export const HOME_SHOWCASE_PRIMARY_ORDER: readonly HomeShowcasePrimaryEntryId[] = [
-  HomeShowcaseCategoryId.DataAnalysis,
+  HomeShowcaseCategoryId.Pptx,
   HomeShowcaseCategoryId.DeepResearch,
   HomeShowcaseCategoryId.Website,
   HomeShowcaseCategoryId.ImageCreation,
@@ -30,23 +30,23 @@ export type HomeShowcaseExploreTabId =
   | typeof HOME_SHOWCASE_EXPLORE_RECOMMENDED_ID
   | HomeShowcaseCategoryId;
 
-/** Tabs displayed inside the Explore More discovery bar (Slides & Docs featured upfront). */
+/** Tabs displayed inside the Explore More discovery bar (Data Analysis & Docs featured upfront). */
 export const HOME_SHOWCASE_EXPLORE_TAB_ORDER: readonly HomeShowcaseExploreTabId[] = [
   HOME_SHOWCASE_EXPLORE_RECOMMENDED_ID,
-  HomeShowcaseCategoryId.Pptx,
-  HomeShowcaseCategoryId.DocWriting,
   HomeShowcaseCategoryId.DataAnalysis,
+  HomeShowcaseCategoryId.DocWriting,
+  HomeShowcaseCategoryId.Pptx,
   HomeShowcaseCategoryId.DeepResearch,
   HomeShowcaseCategoryId.Website,
   HomeShowcaseCategoryId.ImageCreation,
 ];
 
 export const HOME_SHOWCASE_CATEGORY_ORDER: readonly HomeShowcaseCategoryId[] = [
-  HomeShowcaseCategoryId.DataAnalysis,
+  HomeShowcaseCategoryId.Pptx,
   HomeShowcaseCategoryId.DeepResearch,
   HomeShowcaseCategoryId.Website,
   HomeShowcaseCategoryId.ImageCreation,
-  HomeShowcaseCategoryId.Pptx,
+  HomeShowcaseCategoryId.DataAnalysis,
   HomeShowcaseCategoryId.DocWriting,
 ];
 

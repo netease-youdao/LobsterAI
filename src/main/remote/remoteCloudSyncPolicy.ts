@@ -3,9 +3,12 @@ import type Database from 'better-sqlite3';
 import { stateIdentitySql } from './remoteDisplayHealthAdmission';
 
 export const AUTOMATION_OWNERSHIP_SOURCE = 'bound_automation';
+// A replacement for a restored claim belongs to one IM conversation only.
+// Keep it local even if its mapping is subsequently removed or reassigned.
+export const RESTORED_IM_CLAIM_SOURCE = 'restored_im_claim';
 
 export function isCloudSyncExcludedOwnershipSource(source: string | null | undefined): boolean {
-  return source === AUTOMATION_OWNERSHIP_SOURCE;
+  return source === AUTOMATION_OWNERSHIP_SOURCE || source === RESTORED_IM_CLAIM_SOURCE;
 }
 
 interface PolicySchemaCache {
@@ -91,7 +94,7 @@ export function cloudSyncExcludedSessionSql(db: Database.Database, sessionIdExpr
     clauses.push(`EXISTS(SELECT 1 FROM im_session_mappings im_excl WHERE im_excl.cowork_session_id=${sessionIdExpr})`);
   }
   if (cache.hasOwnershipSourceColumn) {
-    clauses.push(`EXISTS(SELECT 1 FROM cowork_session_ownership own_excl WHERE own_excl.session_id=${sessionIdExpr} AND own_excl.source='${AUTOMATION_OWNERSHIP_SOURCE}')`);
+    clauses.push(`EXISTS(SELECT 1 FROM cowork_session_ownership own_excl WHERE own_excl.session_id=${sessionIdExpr} AND own_excl.source IN ('${AUTOMATION_OWNERSHIP_SOURCE}','${RESTORED_IM_CLAIM_SOURCE}'))`);
   }
   if (cache.hasRemoteStateTable) {
     clauses.push(`EXISTS(SELECT 1 FROM remote_state st_excl WHERE st_excl.key='executionSource:'||${sessionIdExpr})`);

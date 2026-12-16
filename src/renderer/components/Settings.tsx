@@ -43,6 +43,7 @@ import { coworkService } from '../services/cowork';
 import { i18nService, LanguageType } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
 import { resolveOpenClawRepairError, resolveOpenClawRepairHistoryWarning } from '../services/openclawRepair';
+import { testCatalogProviderConnection } from '../services/providerModelDiscovery';
 import { clearPendingPublishingConversionAttribution } from '../services/publishingConversionAttribution';
 import { clearPublishingSubscriptionRecoveryAnalytics } from '../services/publishingSubscriptionRecovery';
 import { remoteSettingsService } from '../services/remoteSettings';
@@ -1095,7 +1096,7 @@ const Settings: React.FC<SettingsProps> = ({
   const dispatch = useDispatch();
   const showCloudSync = ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide';
   const remoteSyncSnapshot = useSyncExternalStore(
-    showCloudSync ? remoteSettingsService.subscribe : skipCloudSyncSubscription,
+    showCloudSync ? remoteSettingsService.subscribeSummary : skipCloudSyncSubscription,
     remoteSettingsService.getSnapshot,
     remoteSettingsService.getSnapshot,
   );
@@ -1116,7 +1117,6 @@ const Settings: React.FC<SettingsProps> = ({
   const [codeFontSize, setCodeFontSize] = useState<number>(FontPreferences.CodeFontSizeDefault);
   const [language, setLanguage] = useState<LanguageType>('zh');
   const [artifactAutoPreviewEnabled, setArtifactAutoPreviewEnabled] = useState(false);
-  const [developerModeEnabled, setDeveloperModeEnabled] = useState(false);
   const [autoLaunch, setAutoLaunchState] = useState(false);
   const [useSystemProxy, setUseSystemProxy] = useState(false);
   const [usageAnalyticsEnabled, setUsageAnalyticsEnabled] = useState(true);
@@ -1749,7 +1749,6 @@ const Settings: React.FC<SettingsProps> = ({
       setArtifactAutoPreviewEnabled(
         resolveArtifactAutoPreviewEnabled(config.artifactAutoPreviewEnabled),
       );
-      setDeveloperModeEnabled(Boolean(config.developerModeEnabled));
       setUseSystemProxy(config.useSystemProxy ?? false);
       setUsageAnalyticsEnabled(config.usageAnalyticsEnabled !== false);
       {
@@ -3128,24 +3127,6 @@ const Settings: React.FC<SettingsProps> = ({
     }
   }, [artifactAutoPreviewEnabled, usageAnalyticsEnabled]);
 
-  const handleToggleDeveloperMode = useCallback(async () => {
-    const previous = developerModeEnabled;
-    const next = !previous;
-    setError(null);
-    setDeveloperModeEnabled(next);
-    try {
-      await configService.updateConfig({ developerModeEnabled: next });
-      console.log(`[Settings] developer mode preference updated: enabled=${next}`);
-      if (usageAnalyticsEnabled) {
-        reportGeneralSettingChanged('developerModeEnabled', next, previous);
-      }
-    } catch (saveErr) {
-      console.error('[Settings] failed to update developer mode:', saveErr);
-      setDeveloperModeEnabled(previous);
-      setError(saveErr instanceof Error ? saveErr.message : i18nService.t('failedToSaveSettings'));
-    }
-  }, [developerModeEnabled, usageAnalyticsEnabled]);
-
   const handleTaskCompletionNotificationModeChange = useCallback(async (nextMode: TaskCompletionNotificationMode) => {
     const previousMode = taskCompletionNotificationMode;
     if (nextMode === previousMode) return;
@@ -3925,7 +3906,22 @@ const Settings: React.FC<SettingsProps> = ({
       const useAnthropicFormat = effectiveApiFormat === 'anthropic';
       const useGeminiFormat = effectiveApiFormat === 'gemini';
 
-      if (useGeminiFormat) {
+      if (ProviderRegistry.isCatalogRouted(testingProvider)) {
+        const probe = await testCatalogProviderConnection({
+          provider: testingProvider,
+          modelId: firstModel.id,
+          apiKey: effectiveApiKey,
+        });
+        response = probe.ok
+          ? { ok: true, status: 200, statusText: 'OK', headers: {}, data: {} }
+          : {
+              ok: false,
+              status: probe.status ?? 0,
+              statusText: '',
+              headers: {},
+              data: { error: { message: probe.message } },
+            };
+      } else if (useGeminiFormat) {
         const geminiRequest = buildGeminiConnectionTestRequest(normalizedBaseUrl, firstModel.id);
         response = await window.electron.api.fetch({
           url: geminiRequest.url,
@@ -4520,10 +4516,6 @@ const Settings: React.FC<SettingsProps> = ({
             artifactAutoPreviewEnabled={artifactAutoPreviewEnabled}
             onToggleArtifactAutoPreview={() => {
               void handleToggleArtifactAutoPreview();
-            }}
-            developerModeEnabled={developerModeEnabled}
-            onToggleDeveloperMode={() => {
-              void handleToggleDeveloperMode();
             }}
             taskCompletionNotificationMode={taskCompletionNotificationMode}
             onTaskCompletionNotificationModeChange={(nextMode) => {

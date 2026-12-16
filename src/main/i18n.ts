@@ -13,6 +13,7 @@
  */
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
+import { modelGatewayTranslations } from '../shared/cowork/modelGateway';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
 import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
@@ -29,6 +30,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
     coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     coworkOutputNoProgress: '模型续写时再次达到输出上限，仍未生成答复，本轮已停止。',
+    coworkOutputLimitReached: '本轮已达到输出上限，已生成的内容会保留。发送“继续”可接着生成。',
     remoteDecisionDesktopTitle: '需要确认操作',
     remoteDecisionDesktopSummary: '请在电脑查看完整操作并处理。',
     remoteDecisionReadDirectoryTitle: '查看当前工作目录',
@@ -101,6 +103,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: '无法访问本机远程凭据文件，请检查文件权限和磁盘后重新检查。',
     remoteInitializationUnavailable: '本机远程模块未能初始化，请重新检查或联系技术支持。',
     ...messageEditTranslations.zh,
+    ...modelGatewayTranslations.zh,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: '连接器授权',
     mcpQichachaTitle: '连接企查查',
@@ -377,6 +380,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       '当前团队身份与登录凭证不一致。相关图片和视频任务已停止轮询，请重新登录或重新选择团队身份后再试。',
     enterpriseAccountContextMismatchConfirm: '知道了',
+    terminalCloseTitle: '要关闭终端「{title}」吗？',
+    terminalCloseDetail: '终端中可能有任务正在运行，关闭后将终止这些任务。',
+    terminalKeep: '保留终端',
+    terminalEnd: '结束并关闭',
     authAccountChanged: '登录账号已发生变化，请重试。',
     authLoginRequired: '请先登录后再试。',
     mediaTaskAccountMismatch: '该媒体任务属于其他账号，无法操作。',
@@ -650,6 +657,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
     coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     coworkOutputNoProgress: 'The model reached the output limit again while continuing. This turn stopped without an answer.',
+    coworkOutputLimitReached: 'This turn reached the output limit. Any output has been kept. Send “Continue” to resume.',
     remoteDecisionDesktopTitle: 'Confirm this action',
     remoteDecisionDesktopSummary: 'Review and respond to the full request on your computer.',
     remoteDecisionReadDirectoryTitle: 'Read current directory',
@@ -722,6 +730,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: 'Local remote credential files cannot be accessed. Check file permissions and disk access, then check again.',
     remoteInitializationUnavailable: 'The local remote module could not initialize. Check again or contact support.',
     ...messageEditTranslations.en,
+    ...modelGatewayTranslations.en,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: 'Connector authorization',
     mcpQichachaTitle: 'Connect Qichacha',
@@ -1018,6 +1027,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       'Your team identity no longer matches the login credentials. Related image and video polling has stopped. Sign in again or choose a team identity before retrying.',
     enterpriseAccountContextMismatchConfirm: 'OK',
+    terminalCloseTitle: 'Close terminal “{title}”?',
+    terminalCloseDetail: 'Closing will terminate any tasks still running in this terminal.',
+    terminalKeep: 'Keep open',
+    terminalEnd: 'Terminate and close',
     authAccountChanged: 'The signed-in account changed. Try again.',
     authLoginRequired: 'Sign in and try again.',
     mediaTaskAccountMismatch: 'This media task belongs to another account.',

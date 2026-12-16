@@ -67,11 +67,11 @@ class UnifiedTaskSourcesUiTest {
         try {
             inst.runOnMainSync {
                 activity.setContent { LobsterTheme {
-                    DrawerFilterHeader(filter.value, emptyList(), true, agent.value, null,
-                        if (showDock.value) ({}) else null, {}, {
-                            filter.value = it
-                            agent.value = null
-                        })
+                    DrawerFilterHeader(filter.value, emptyList(), true, agent.value,
+                        if (showDock.value) ({}) else null) {
+                        filter.value = it
+                        agent.value = null
+                    }
                 } }
             }
             click(L10n.source("我的 Agent"))
@@ -89,6 +89,38 @@ class UnifiedTaskSourcesUiTest {
         }
     }
 
+    @Test fun agentHeaderKeepsDirectoryAndUsesOnlyTheFilterToChooseAComputer() {
+        val activity = foregroundUiTestActivity(separateTask = true)
+        val desktop = RemoteDesktop("desk", "Office Mac.local", null, null, "online", null, true, true, true,
+            capabilities = emptySet())
+        val devices = listOf(desktop, desktop.copy(id = "home", name = "Home Mac"))
+        val filter = mutableStateOf(DrawerSourceFilter())
+        var openedDirectory = false
+        try {
+            inst.runOnMainSync {
+                activity.setContent { LobsterTheme {
+                    Column(Modifier.fillMaxSize()) {
+                        DrawerFilterHeader(filter.value, devices, true, null, { openedDirectory = true }) {
+                            filter.value = it
+                        }
+                    }
+                } }
+            }
+            click(L10n.source("我的 Agent"))
+            assertTrue(openedDirectory)
+            assertRowHidden("Office Mac")
+            assertRowHidden("Home Mac")
+            click(L10n.source("筛选任务"))
+            click("Home Mac")
+            assertEquals(DrawerSourceFilter(TaskSource.DESKTOP, "home"), filter.value)
+            click(L10n.source("清除"))
+            assertEquals(DrawerSourceFilter(), filter.value)
+            assertRowHidden("Home Mac")
+        } finally {
+            inst.runOnMainSync { activity.finish() }
+        }
+    }
+
     @Test fun drawerFilterPopupDismissesAndCanBeReopenedToSelectAComputer() {
         val activity = foregroundUiTestActivity(separateTask = true)
         val desktop = RemoteDesktop("desk", "Office Mac", null, null, "online", null, true, true, true,
@@ -99,7 +131,7 @@ class UnifiedTaskSourcesUiTest {
                 activity.setContent { LobsterTheme {
                     Column(Modifier.fillMaxSize()) {
                         DrawerFilterHeader(filter.value, listOf(desktop, desktop.copy(id = "home", name = "Home Mac")),
-                            true, null, null, null, {}, { filter.value = it })
+                            true, null, null) { filter.value = it }
                     }
                 } }
             }

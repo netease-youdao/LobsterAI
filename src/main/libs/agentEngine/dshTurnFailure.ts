@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import {
   ContextOverflowFailureCode,
   ContextOverflowRecoveryOutcome,
@@ -11,8 +13,10 @@ import {
   type CoworkErrorDetail,
   CoworkErrorModelSource,
 } from '../../../shared/cowork/errorDetail';
+import { gatewayFailureLabel, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { OpenClawProviderId, ProviderName } from '../../../shared/providers';
 import type { CoworkMessageMetadata } from '../../coworkStore';
+import { t } from '../../i18n';
 import { ModelRetryPhase } from './constants';
 import {
   type ModelReconnectState,
@@ -56,11 +60,20 @@ export function isDshStreamDropFailureCode(code: unknown): code is DshStreamDrop
   return DSH_STREAM_DROP_FAILURE_CODES.has(code.trim().toUpperCase());
 }
 
+/** Keep the response status authoritative when DSH passes only text to the turn formatter. */
+export function normalizedGatewayMessage(code: unknown, status: unknown, message: unknown): string | undefined {
+  const gateway = getGatewayHttpCode(code, status, message);
+  if (gateway) return `HTTP ${gateway}`;
+  if (status != null && getGatewayHttpCode(code, undefined, message)) {
+    return /^(?:4|5)\d\d$/.test(String(status)) ? `HTTP ${status}` : undefined;
+  }
+  return undefined;
+}
+
 /**
  * Translate a DSH `llm/retry` session event into a Cowork `ModelRetryEvent`
- * when the retry was triggered by a dropped or timed-out model stream.
- * Non-transport retries (such as `EMPTY_RESPONSE` or `RATE_LIMIT`) stay
- * silent so we never show "Connection dropped" for an unrelated retry.
+ * for stream drops and transient HTTP gateway failures. Other retries
+ * (such as EMPTY_RESPONSE and RATE_LIMIT) stay silent.
  */
 export function parseDshLlmRetryEvent(data: unknown): ModelRetryEvent | null {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
@@ -73,9 +86,12 @@ export function parseDshLlmRetryEvent(data: unknown): ModelRetryEvent | null {
   if (!failure || typeof failure !== 'object' || Array.isArray(failure)) return null;
   const failureRecord = failure as Record<string, unknown>;
   const errorCode = readNonEmptyString(failureRecord.code);
-  if (!isDshStreamDropFailureCode(errorCode)) return null;
+  const httpCode = getGatewayHttpCode(errorCode, failureRecord.status, failureRecord.message);
+  if (!httpCode && !isDshStreamDropFailureCode(errorCode)) return null;
 
-  const error = readNonEmptyString(failureRecord.message);
+  // Never copy a gateway's HTML or provider payload into the reconnect row.
+  const error = httpCode ? undefined : readNonEmptyString(failureRecord.message);
+  const step = httpCode && readPositiveInteger(record.step);
   const delayMs = typeof record.delayMs === 'number' && Number.isFinite(record.delayMs)
     ? Math.max(0, Math.round(record.delayMs))
     : undefined;
@@ -85,16 +101,16 @@ export function parseDshLlmRetryEvent(data: unknown): ModelRetryEvent | null {
     attempt,
     maxAttempts,
     ...(delayMs !== undefined ? { delayMs } : {}),
+    ...(step ? { step } : {}),
+    ...(httpCode ? { httpCode } : {}),
     ...(error ? { error } : {}),
     errorCode,
   };
 }
 
 /**
- * Whether an active reconnect row should settle as Failed (and replace the
- * final error copy with the stream-interrupted prompt + Continue action) vs.
- * Stopped (when the final retry failed for an unrelated reason such as 401 or
- * context overflow).
+ * Settle a visible retry as failed only for a connection or gateway failure.
+ * An unrelated terminal error (e.g. auth) needs its own recovery instructions.
  */
 export function shouldSettleDshReconnectAsFailed(
   reconnectState: ModelReconnectState | undefined,
@@ -102,6 +118,7 @@ export function shouldSettleDshReconnectAsFailed(
   errorMessage: string,
 ): boolean {
   if (reconnectState?.status !== ModelReconnectStatus.Retrying) return false;
+  if (getGatewayHttpCode(errorCode, undefined, errorMessage)) return true;
   if (isDshStreamDropFailureCode(errorCode)) return true;
   const normalizedCode = readNonEmptyString(errorCode);
   if (!normalizedCode) {
@@ -121,6 +138,24 @@ export function resolveDshModelErrorSource(provider?: string | null): CoworkErro
     return CoworkErrorModelSource.LobsterAIPlan;
   }
   return undefined;
+}
+
+/** Keep provider bodies, headers and URLs out of desktop diagnostics. */
+export function logGatewayRetry(
+  turn: { traceId: string; provider?: string; modelRequestStartedAt?: number },
+  state: ModelReconnectState,
+  now: number,
+  delayMs?: number,
+): void {
+  if (!state.httpCode) return;
+  const providerHash = turn.provider ? createHash('sha256').update(turn.provider).digest('hex').slice(0, 12) : 'unknown';
+  const elapsed = turn.modelRequestStartedAt === undefined ? undefined : Math.max(0, now - turn.modelRequestStartedAt);
+  console.debug(
+    `[DSH] Gateway retry trace=${turn.traceId} providerHash=${providerHash} step=${state.step ?? 'unknown'} `
+    + `status=${state.status} httpCode=${state.httpCode} `
+    + `attempt=${state.attempt}/${state.maxAttempts} requestElapsedMs=${elapsed ?? 'unknown'} `
+    + `delayMs=${delayMs ?? 0} recoveryElapsedMs=${now - state.startedAt}`,
+  );
 }
 
 export interface FormatDshTurnFailureParams {
@@ -148,6 +183,25 @@ export function formatDshTurnFailure(params: FormatDshTurnFailureParams): Format
   const model = readNonEmptyString(params.model);
   const providerDisplayName = readNonEmptyString(params.providerDisplayName);
   const modelSource = params.modelSource ?? resolveDshModelErrorSource(provider);
+  const httpCode = getGatewayHttpCode(normalizedCode, undefined, rawMessage);
+  if (httpCode) {
+    const reconnect = params.reconnectState;
+    const retryAttempts = reconnect?.status === ModelReconnectStatus.Failed ? String(reconnect.attempt) : undefined;
+    return {
+      errorText: gatewayFailureLabel(httpCode, retryAttempts, t),
+      errorDetail: buildCoworkErrorDetail({
+        metadata: {
+          provider,
+          model,
+          httpCode,
+          providerErrorType: normalizedCode,
+          retryAttempts,
+        },
+        modelSource,
+        providerDisplayName,
+      }),
+    };
+  }
 
   const isContextOverflow =
     normalizedCode === ContextOverflowFailureCode.ContextWindowExceeded

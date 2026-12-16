@@ -50,7 +50,9 @@ import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
   type CoworkPendingSteer,
+  CoworkSteerDelivery,
   CoworkSteerStatus,
+  CoworkStopPhase,
 } from '../../../shared/cowork/steer';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import { hasImageEditModel } from '../../../shared/imageEditing/availability';
@@ -101,6 +103,7 @@ import {
 import { setMediaPreference } from '../../services/mediaPreferences';
 import { modelPresetName } from '../../services/modelPresets';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
+import { requiresNewTurn } from '../../services/queuedFollowUpSelection';
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import { getDraftAnalytics } from '../../services/usageAnalytics';
 import { useMediaPreferences } from '../../services/useMediaPreferences';
@@ -456,8 +459,10 @@ const AgentContextAvatar: React.FC<{ agent: AgentPickerOption; className?: strin
 };
 
 export interface CoworkPromptInputRef {
+  openModelSelector: () => void;
+  isModelChangePending: () => boolean;
   /** 设置输入框值 */
-  setValue: (value: string, inputSource?: 'template') => void;
+  setValue: (value: string, inputSource?: 'template', selectRange?: { start: number; end: number }) => void;
   /** 设置图片附件（用于重新编辑消息时还原图片） */
   setImageAttachments: (images: CoworkImageAttachment[]) => void;
   /** 设置选中的 assistant 文本片段（用于重新编辑消息时还原上下文） */
@@ -504,6 +509,8 @@ interface CoworkPromptInputProps {
   onDshAgentPresetChange?: (presetId: string) => void;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
+  /** Optional replacement for the centered footer row below the active-session composer. */
+  readOnlyContextFooter?: React.ReactNode;
   onManageSkills?: () => void;
   onManageKits?: () => void;
   sessionId?: string;
@@ -531,6 +538,8 @@ interface CoworkPromptInputProps {
    * to the input box.
    */
   enablePageFileDrop?: boolean;
+  /** Optional compact header slot rendered above attachments inside the composer box. */
+  topSlot?: React.ReactNode;
 }
 
 const EMPTY_ATTACHMENTS: CoworkAttachment[] = [];
@@ -559,6 +568,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onDshAgentPresetChange,
       showReadOnlyContext = false,
       readOnlyContextTrailingText,
+      readOnlyContextFooter,
       onManageSkills,
       onManageKits,
       sessionId,
@@ -575,6 +585,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onLoginPromptVisibilityChange,
       narrow = false,
       enablePageFileDrop = false,
+      topSlot,
       analyticsSurface,
     } = props;
     const dispatch = useDispatch<AppDispatch>();
@@ -631,6 +642,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     ));
     const pendingSteers = useSelector((state: RootState) => (
       sessionId ? state.cowork.pendingSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
+    ));
+    const stopPhase = useSelector((state: RootState) => (
+      isStreaming && sessionId ? state.cowork.stopRequests[sessionId]?.phase : undefined
     ));
     const rejectedSteers = useSelector((state: RootState) => (
       sessionId ? state.cowork.rejectedSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
@@ -718,6 +732,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const dragDepthRef = useRef(0);
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const modelPatchRequestIdRef = useRef(0);
+    const openModelMenuRef = useRef<() => boolean>(null);
     const skillSubmenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const goalInputBaselineRef = useRef<string | null>(null);
     const goalInputReturnDraftRef = useRef<string | null>(null);
@@ -730,7 +745,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // 暴露方法给父组件
   React.useImperativeHandle(ref, () => ({
-    setValue: (newValue: string, inputSource?: 'template') => {
+    isModelChangePending: () => modelChangePending || !!pendingModelSwitch,
+    openModelSelector: () => {
+      if (!openModelMenuRef.current?.()) {
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t(availableModels.length ? 'coworkGatewayModelBusy' : 'modelSelectorNoModels'),
+        }));
+      }
+    },
+    setValue: (newValue: string, inputSource?: 'template', selectRange?: { start: number; end: number }) => {
       setValue(newValue);
       if (inputSource) {
         inputSourceOverrideRef.current = inputSource;
@@ -739,12 +762,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
       // Height sync happens in the auto-resize effect after re-render.
       if (inputSource === 'template') {
-        // Anchor the filled template at its start so it reads top-down — the
-        // controlled value swap otherwise leaves the caret/scroll at the end.
+        // Anchor the filled template at its start (or select a placeholder range).
         requestAnimationFrame(() => {
           const textarea = textareaRef.current;
           if (!textarea) return;
-          textarea.setSelectionRange(0, 0);
+          if (selectRange) {
+            textarea.setSelectionRange(selectRange.start, selectRange.end);
+          } else {
+            textarea.setSelectionRange(0, 0);
+          }
           textarea.scrollTop = 0;
         });
       }
@@ -864,7 +890,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       : isLarge
         ? useHomeContextLayout
           ? hasAttachments ? 34 : 52
-          : hasAttachments ? 38 : 60
+          : 38
         : 24;
   const maxHeight = isCompact ? 96 : narrow ? 240 : 200;
 
@@ -1663,6 +1689,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       && canSteer
       && !remoteManaged;
     if (shouldSubmitAsSteer) {
+      if (sessionId && store.getState().cowork.stopRequests[sessionId]) return;
       if (!sessionId) {
         showToast(i18nService.t('coworkSteerNoActiveTurn'));
         return;
@@ -1820,6 +1847,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           ? queuedCapabilities.resolvedKitCapabilities
           : undefined,
         mediaSelection: queuedMediaSelection,
+        hasMediaReferences: queuedReferenceCount > 0,
         status: CoworkSteerStatus.Pending,
         createdAt: now,
         updatedAt: now,
@@ -2379,7 +2407,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const textareaClass = isCompact
     ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/80 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] pt-2`
     : isLarge
-    ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/80 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
+    ? `w-full resize-none bg-transparent px-4 ${useHomeContextLayout ? 'pb-2' : 'pb-1'} text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/80 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
       useHomeContextLayout
         ? `${narrow ? 'pt-2' : 'pt-3'} text-sm leading-[var(--lobster-leading-prompt)]`
         : 'pt-2.5 text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]'
@@ -3009,7 +3037,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     () => configService.getConfig().shortcuts?.sendMessage ?? 'Enter'
   );
   const sendButtonTitle = `${i18nService.t('sendMessage')} (${getSendShortcutLabel(currentSendShortcut)})`;
-  const stopButtonLabel = i18nService.t('stop');
+  const stopping = stopPhase === CoworkStopPhase.Requesting;
+  const stopButtonLabel = i18nService.t(stopping ? 'coworkStopRequested' : stopPhase ? 'coworkStopRetry' : 'stop');
   const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
   const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
   const streamingSubmitCanRun = goalCommandCanRunWhileStreaming || followUpCanQueueWhileStreaming;
@@ -3158,6 +3187,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       title={sessionModelBusy ? i18nService.t('modelPresetSessionBusy') : undefined}
     >
       <ModelSelector
+        openMenuRef={openModelMenuRef}
         allowPresets
         allowContextWindowSelection={!sessionId || !!currentSession && isManualContextWindowSession(currentSession)}
         contextWindowSessionId={sessionId ?? undefined}
@@ -3454,15 +3484,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     largeSendIconSizeClass,
   ) : null;
 
-  const largeTaskStopButton = (
+  const taskStopButton = (
     <button
       type="button"
       onClick={handleStopClick}
-      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none"
+      disabled={stopping}
+      aria-busy={stopping}
+      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none disabled:cursor-wait"
       aria-label={stopButtonLabel}
       title={stopButtonLabel}
     >
-      <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
+      {stopping
+        ? <span className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true" />
+        : <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />}
     </button>
   );
 
@@ -3487,7 +3521,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   );
 
   const largeSendButton = voiceRecordingUiState.showTaskStopButton
-    ? largeTaskStopButton
+    ? taskStopButton
     : largeSubmitButton;
 
   const attachmentPreviewContent = hasAttachments ? (
@@ -3580,23 +3614,21 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
   };
 
+  const queueSending = pendingSteers.some(item => item.delivery === CoworkSteerDelivery.Sending);
   const handleSteerQueuedInput = (steer: CoworkPendingSteer) => {
-    if (!sessionId || remoteManaged || disabled) return;
-    if (!isStreaming) {
-      logCoworkSteer(
-        'debug',
-        `submitting queued follow-up from idle click; `
-        + `session=${sessionId}; id=${steer.id}; chars=${steer.text.length}.`,
-      );
-      void coworkService.submitQueuedFollowUp(sessionId, steer.id);
+    if (!sessionId || remoteManaged || disabled || queueSending || modelChangePending) return;
+    if (isStreaming && (!canSteer || requiresNewTurn(steer))) return;
+    if (steer.status === CoworkSteerStatus.Rejected && pendingSteers.length >= COWORK_STEER_QUEUE_LIMIT) {
+      showToast(i18nService.t('coworkSteerQueueFull'));
       return;
     }
-    logCoworkSteer(
-      'debug',
-      `interrupting active turn for queued steer follow-up; `
-      + `session=${sessionId}; id=${steer.id}; chars=${steer.text.length}.`,
-    );
-    void coworkService.interruptForQueuedFollowUp(sessionId, steer.id);
+    void coworkService.submitQueuedFollowUp(sessionId, steer.id).then(sent => {
+      const { currentSession, pendingSteers: queue, stopRequests } = store.getState().cowork;
+      if (!sent && currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running
+        && queue[sessionId]?.some(item => item.id === steer.id && !item.delivery)) {
+        showToast(i18nService.t(stopRequests[sessionId] ? 'coworkStopQueueHeld' : 'coworkSteerBusy'));
+      }
+    });
   };
 
   const shouldUseExternalSteerPreview = steerPreviewPortalTarget !== undefined;
@@ -3606,10 +3638,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     options: { external?: boolean; separated?: boolean } = {},
   ) => {
     const isRejected = source === 'rejected';
-    const displayText = steer.text || steer.attachments?.map(attachment => attachment.imageEdit ? imageEditUserPrompt(attachment.imageEdit) : attachment.name).join(', ') || '';
-    const title = isRejected && steer.error
-      ? `${i18nService.t('coworkSteerRejected')}: ${steer.error}`
-      : `${i18nService.t('coworkSteerQueued')}: ${displayText}`;
+    const sending = steer.delivery === CoworkSteerDelivery.Sending;
+    const needsNewTurn = isStreaming && requiresNewTurn(steer);
+    const actionLabel = i18nService.t(isRejected ? 'retry' : isStreaming ? 'coworkSteer' : 'coworkSteerSendNow');
+    const tooltip = i18nService.t(stopPhase ? 'coworkStopQueueHeld' : !isStreaming ? 'coworkSteerSendNow' : needsNewTurn ? 'coworkSteerNextTurn'
+      : canSteer ? 'coworkSteerTooltip' : 'coworkSteerBusy');
+    const statusLabel = i18nService.t(isRejected ? 'coworkSteerRejected' : sending ? 'coworkDeliverySending'
+      : stopPhase ? 'coworkStopHeld' : 'coworkSteerQueued');
+    const displayText = steer.text
+      || steer.attachments?.map(attachment => attachment.imageEdit ? imageEditUserPrompt(attachment.imageEdit) : attachment.name).join(', ')
+      || steer.browserAnnotations?.[0]?.pageTitle || i18nService.t('browserAnnotationsTitle');
+    const title = `${statusLabel}: ${isRejected && steer.error ? steer.error : displayText}`;
     const shapeClass = options.external
       ? ''
       : 'rounded-lg';
@@ -3629,27 +3668,26 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           ? <ExclamationTriangleIcon className="h-4 w-4 shrink-0 text-warning" />
           : <SteerQueueStatusIcon className="h-4 w-4 shrink-0" />}
         <span className={`shrink-0 font-medium ${isRejected ? 'text-warning' : 'text-foreground'}`}>
-          {isRejected ? i18nService.t('coworkSteerRejected') : i18nService.t('coworkSteerQueued')}
+          {statusLabel}
         </span>
         <span className="min-w-0 flex-1 truncate">
           {displayText}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {!isRejected && (
-            <button
-              type="button"
-              onClick={() => handleSteerQueuedInput(steer)}
-              disabled={remoteManaged}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-              title={i18nService.t('coworkSteerInterruptTooltip')}
-              aria-label={i18nService.t('coworkSteerInterruptTooltip')}
-            >
-              <SteerQueueIcon className="h-3.5 w-3.5" />
-              <span>{i18nService.t('coworkSteer')}</span>
-            </button>
-          )}
           <button
             type="button"
+            onClick={() => handleSteerQueuedInput(steer)}
+            disabled={!!stopPhase || remoteManaged || disabled || queueSending || modelChangePending || needsNewTurn || (isStreaming && !canSteer)}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+            title={tooltip}
+            aria-label={actionLabel}
+          >
+            <SteerQueueIcon className="h-3.5 w-3.5" />
+            <span>{actionLabel}</span>
+          </button>
+          <button
+            type="button"
+            disabled={sending}
             onClick={() => handleEditQueuedSteer(steer, source)}
             className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground"
             title={i18nService.t('edit')}
@@ -3659,6 +3697,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           </button>
           <button
             type="button"
+            disabled={sending}
             onClick={() => handleDeleteQueuedSteer(steer, source)}
             className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground"
             title={i18nService.t('delete')}
@@ -3672,7 +3711,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const steerPreviewItems = [
-    ...pendingSteers.map(steer => ({ steer, source: 'pending' as const })),
+    ...pendingSteers.filter(steer => steer.delivery !== CoworkSteerDelivery.Waiting)
+      .map(steer => ({ steer, source: 'pending' as const })),
     ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
   ];
   const externalSteerPreviewClass = `${isCompact ? 'mx-3' : 'mx-5'} max-h-[156px] overflow-y-auto rounded-t-2xl rounded-b-none border border-b-0 border-border bg-surface-raised/60`;
@@ -3922,16 +3962,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     );
   };
 
-  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout && readOnlyContextTrailingText ? (
-    <div
-      data-session-footer-row="true"
-      className="mt-1.5 flex min-h-4 items-center justify-center px-4"
-    >
-      <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
-        {readOnlyContextTrailingText}
-      </span>
-    </div>
-  ) : null;
+  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout
+    ? (readOnlyContextFooter ?? (readOnlyContextTrailingText ? (
+      <div
+        data-session-footer-row="true"
+        className="mt-1.5 flex min-h-4 items-center justify-center px-4"
+      >
+        <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+          {readOnlyContextTrailingText}
+        </span>
+      </div>
+    ) : null))
+    : null;
 
   const homeContextSelectors = useHomeContextLayout ? (
     <div
@@ -4136,6 +4178,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && selectedTextSnippetPreview}
       {!isLarge && browserAnnotationPreview}
       {!isLarge && steerPreview}
+      {stopPhase && (
+        <div role="status" className={`px-4 py-1.5 text-xs ${stopping ? 'text-secondary' : 'text-warning'}`}>
+          {i18nService.t(stopping ? 'coworkStopRequested' : 'coworkStopAwaitingConfirmation')}
+          {steerPreviewItems.length > 0 && <span className="ml-1">{i18nService.t('coworkStopQueueHeld')}</span>}
+        </div>
+      )}
       {attachmentPermissionError && (
         <AttachmentPermissionBanner
           error={attachmentPermissionError}
@@ -4185,6 +4233,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   ? 'relative z-10 rounded-t-2xl'
                   : 'relative z-10 -mx-px -mb-px rounded-[23px] border border-border bg-surface'}
               >
+              {topSlot && <div className={isCompact ? 'px-3 pt-2' : 'px-4 pt-2.5'}>{topSlot}</div>}
               {largeAttachmentPreview}
               {selectedTextSnippetPreview}
               {browserAnnotationPreview}
@@ -4252,13 +4301,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             </>
           ) : (
             <>
+              {topSlot && <div className={isCompact ? 'px-3 pt-2' : 'px-4 pt-2.5'}>{topSlot}</div>}
               {largeAttachmentPreview}
               {selectedTextSnippetPreview}
               {browserAnnotationPreview}
               {steerPreview}
               {sessionGoalStatusBar}
               {renderMentionTextarea({
-                rows: isCompact ? 1 : 2,
+                rows: 1,
                 placeholder: textareaPlaceholder,
                 style: { minHeight: `${minHeight}px` },
               })}
@@ -4400,15 +4450,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             {isStreaming ? (
               <div className="flex flex-shrink-0 items-center gap-3">
                 {contextUsageControl}
-                <button
-                  type="button"
-                  onClick={handleStopClick}
-                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none"
-                  aria-label={stopButtonLabel}
-                  title={stopButtonLabel}
-                >
-                  <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
-                </button>
+                {taskStopButton}
               </div>
             ) : (
               <div className="flex flex-shrink-0 items-center gap-3">

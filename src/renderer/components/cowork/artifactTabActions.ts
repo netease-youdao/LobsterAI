@@ -2,7 +2,7 @@ export interface ArtifactTabActionTarget {
   id: string;
   active: boolean;
   activate: () => void;
-  close: () => void;
+  close: () => void | Promise<boolean>;
 }
 
 export interface ArtifactTabMenuActionOptions {
@@ -41,17 +41,21 @@ export function artifactTabMenuActions(
   const target = tabs[index];
   const others = tabs.filter(tab => tab.id !== targetId);
   const right = tabs.slice(index + 1);
-  const close = (closing: ArtifactTabActionTarget[], keep: ArtifactTabActionTarget) => {
-    for (const tab of closing) tab.close();
+  const close = async (closing: ArtifactTabActionTarget[], keep?: ArtifactTabActionTarget) => {
+    for (const tab of closing) {
+      const result = tab.close();
+      if (result && !await result) {
+        tab.activate();
+        return;
+      }
+    }
     // Special-tab close handlers may choose a fallback. The final selection must survive the whole batch.
-    keep.activate();
+    if (keep) keep.activate();
+    else options?.onClosePanel?.();
   };
   return {
     onCloseOthers: others.length ? () => close(others, target) : undefined,
     onCloseToRight: right.length ? () => close(right, tabs.slice(0, index + 1).find(tab => tab.active) ?? target) : undefined,
-    onCloseAll: tabs.length > 1 ? () => {
-      for (const tab of tabs) tab.close();
-      options?.onClosePanel?.();
-    } : undefined,
+    onCloseAll: tabs.length > 1 ? () => close(tabs) : undefined,
   };
 }

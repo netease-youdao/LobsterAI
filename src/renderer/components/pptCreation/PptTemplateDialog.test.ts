@@ -10,8 +10,7 @@ import { PptDelivery } from '../../../shared/pptCreation/authoring';
 import { PptExampleMode, PptWorkflow } from '../../../shared/pptCreation/constants';
 import { TemplateAction as A, type TemplateRequest, TemplateScope as S } from '../../../shared/pptCreation/library';
 import { MaterialRole } from '../../../shared/pptCreation/materials';
-import { Audience } from '../../../shared/pptCreation/scenarios';
-import { Theme } from '../../../shared/pptCreation/style';
+import { Audience, VisualStyle } from '../../../shared/pptCreation/scenarios';
 import { i18nService } from '../../services/i18n';
 import { TemplateSelection as T } from '../../services/pptTemplateSelection';
 import PptExampleDialog from './PptExampleDialog';
@@ -52,7 +51,7 @@ async function mount(selectSaved: boolean, topic = '大会演示') {
       initialState: {
         mode: PptExampleMode.Guided, prompt: '试用', topic, audience: '现场', slideCount: 8, slide: 0,
         delivery: PptDelivery.Auto, workflow: PptWorkflow.Generate, useDemo: false,
-        templateId: selectSaved ? T.Library + id : '', files: [], choice: { role: Audience.Conference, theme: Theme.Story },
+        templateId: selectSaved ? T.Library + id : '', files: [], choice: { role: Audience.Conference, style: VisualStyle.Creative },
       },
     }),
   } as React.ComponentProps<typeof Provider>)));
@@ -99,7 +98,7 @@ test('shows an original design and uses the selected scenario without attaching 
   expect(document.querySelector('svg[role="img"] ellipse')).toBeTruthy();
   await act(async () => submit.click());
   expect(onUse).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-    useDemo: false, files: [], prompt: expect.stringContaining('conference.story'),
+    useDemo: false, files: [], prompt: expect.stringContaining('conference.creative'),
   }));
 });
 
@@ -110,4 +109,57 @@ test('a removed team file or revoked permission blocks submission of the cached 
   expect(onUse).not.toHaveBeenCalled();
   expect(onClose).not.toHaveBeenCalled();
   expect(document.body.textContent).toContain(i18nService.t('pptPinMissing'));
+});
+
+test('switches from template tab to smart design, updates live preview via scenario and style cards, and submits design id', async () => {
+  const { onUse, submit } = await mount(true);
+  const designTab = [...document.querySelectorAll('button')].find(b => b.textContent?.includes(i18nService.t('pptStageDesignTab')))!;
+  await act(async () => designTab.click());
+  const financePill = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('财务与投资') || b.textContent?.includes('Finance'))!;
+  await act(async () => financePill.click());
+  const minimalCard = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('极简留白') || b.textContent?.includes('Minimal'))!;
+  await act(async () => minimalCard.click());
+  expect(document.querySelector('svg[role="img"]')).toBeTruthy();
+  await act(async () => submit.click());
+  expect(onUse).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    files: [],
+    prompt: expect.stringContaining('finance.minimal'),
+  }));
+});
+
+test('picking a scenario keeps the style on auto instead of forcing one', async () => {
+  const { onUse, submit } = await mount(false);
+  const buttons = () => [...document.querySelectorAll('button')];
+  const autoStyleCard = buttons().find(b => b.textContent === i18nService.t('pptStyleAuto'))!;
+  await act(async () => autoStyleCard.click());
+  expect(autoStyleCard.getAttribute('aria-pressed')).toBe('true');
+  const financePill = buttons().find(b => b.textContent?.includes('财务与投资') || b.textContent?.includes('Finance'))!;
+  await act(async () => financePill.click());
+  expect(document.body.textContent).toContain(i18nService.t('pptStyleAutoBadge'));
+  await act(async () => submit.click());
+  const prompt = (onUse.mock.calls[0] as unknown[])[1] as { prompt: string };
+  expect(prompt.prompt).not.toContain('design=');
+});
+
+test('picking a style keeps the scenario on auto and lets the model choose it', async () => {
+  const { onUse, submit } = await mount(false);
+  const autoPill = [...document.querySelectorAll('button')]
+    .find(b => b.getAttribute('aria-pressed') !== null && b.textContent === i18nService.t('pptScenarioAuto'))!;
+  await act(async () => autoPill.click());
+  await act(async () => submit.click());
+  expect(onUse).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    prompt: expect.stringMatching(/design="<(?:场景|scenario)>\.creative"/),
+  }));
+});
+
+test('shows source deck refinement stage in strict workflow and toggles custom slide count without duplicate preset input', async () => {
+  await mount(false);
+  expect(document.querySelector('input[type="number"]')).toBeNull();
+  const customBtn = [...document.querySelectorAll('button')].find(b => b.textContent === i18nService.t('pptSlideCountCustom'))!;
+  await act(async () => customBtn.click());
+  expect(document.querySelector('input[type="number"]')).toBeTruthy();
+
+  const strictBtn = [...document.querySelectorAll('button')].find(b => b.textContent === i18nService.t('pptWorkflowStrictShort'))!;
+  await act(async () => strictBtn.click());
+  expect(document.body.textContent).toContain(i18nService.t('pptStrictModeTitle'));
 });

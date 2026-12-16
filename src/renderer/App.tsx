@@ -26,6 +26,7 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { isCliConnectorId } from '../shared/mcp/cliConnector';
+import { NetworkStatus } from '../shared/network/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
 import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
@@ -105,6 +106,7 @@ import {
   type DshPluginsChangedDetail,
   mapDshPluginModelsToStoreModels,
 } from './services/dshHost';
+import { warmupSessionExtensions } from './services/dshSessionExtensions';
 import { openExpertDraft } from './services/expertOnboarding';
 import { i18nService } from './services/i18n';
 import type { PreparedImageExampleReference } from './services/imageCreationDraft';
@@ -716,13 +718,13 @@ const App: React.FC = () => {
   useEffect(() => {
     const handleOnline = () => {
       console.log('[Renderer] Network online');
-      window.electron.networkStatus.send('online');
+      window.electron.networkStatus.send(NetworkStatus.Online);
       void authService.recoverAccount();
     };
 
     const handleOffline = () => {
       console.log('[Renderer] Network offline');
-      window.electron.networkStatus.send('offline');
+      window.electron.networkStatus.send(NetworkStatus.Offline);
     };
 
     window.addEventListener('online', handleOnline);
@@ -884,6 +886,10 @@ const App: React.FC = () => {
     };
   }, [dispatch]);
 
+  // Preload session header extension settings and catalog on app startup so
+  // opening a conversation renders the final view switcher on the first frame.
+  useEffect(() => warmupSessionExtensions(), []);
+
   useEffect(() => {
     const handleOpenCloudLibrary = (): void => {
       setLibraryNavigationRequest(current => ({
@@ -926,31 +932,6 @@ const App: React.FC = () => {
       window.removeEventListener(ExpertUiEvent.OpenPlaza, handleShowExperts);
     };
   }, [handleShowExperts]);
-
-  // In-app links from ads and other server-configured entries (lobsterai://settings/…, lobsterai://view/…).
-  useEffect(() => {
-    const handleDeepLink = (event: Event) => {
-      if (isAuthGateRestricted) return;
-      const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
-      if (!target) return;
-      if (target.kind === RemoteControlDeepLink) {
-        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
-        return;
-      }
-      setPendingRemoteControl(null);
-      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
-      if (target.kind === 'settings') {
-        handleShowSettings({ initialTab: target.tab });
-        return;
-      }
-      setShowSettings(false);
-      if (target.view === MainView.Experts) handleShowExperts();
-      else if (target.view === MainView.Library) handleShowLibrary();
-      else setMainView(target.view);
-    };
-    window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-    return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [accountGeneration, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
 
   const handleExpertSummon = useCallback((agent: Agent, prompt: string, reference?: PreparedImageExampleReference) => {
     openExpertDraft(agent, prompt);
@@ -1092,6 +1073,32 @@ const App: React.FC = () => {
       }));
     }, 0);
   }, [dispatch, mainView, currentSessionId]);
+
+  // In-app links from ads and other server-configured entries (lobsterai://settings/…, lobsterai://view/…).
+  useEffect(() => {
+    const handleDeepLink = (event: Event) => {
+      if (isAuthGateRestricted) return;
+      const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
+      if (!target) return;
+      if (target.kind === RemoteControlDeepLink) {
+        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
+        return;
+      }
+      setPendingRemoteControl(null);
+      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
+      if (target.kind === 'settings') {
+        handleShowSettings({ initialTab: target.tab });
+        return;
+      }
+      setShowSettings(false);
+      if (target.view === MainView.Cowork) handleNewChat();
+      else if (target.view === MainView.Experts) handleShowExperts();
+      else if (target.view === MainView.Library) handleShowLibrary();
+      else setMainView(target.view);
+    };
+    window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
+    return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
+  }, [accountGeneration, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
 
   const handleCreateSkillByChat = useCallback(() => {
     dispatch(setDraftPrompt({ sessionId: '__home__', draft: i18nService.t('skillCreatorPrompt') }));

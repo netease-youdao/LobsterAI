@@ -1,0 +1,6 @@
+.syntax .keyword,.syntax .atrule{color:#a626a4}.syntax .property,.syntax .tag,.syntax .variable,.syntax .deleted{color:#e45649}.syntax .function{color:#4078f2}
+.syntax .boolean,.syntax .constant,.syntax .builtin{color:#986801}.syntax .number,.syntax .class-name{color:#c18401}.syntax .operator,.syntax .url,.syntax .regex,.syntax .entity{color:#0184bc}
+.syntax .comment,.syntax .prolog,.syntax .doctype,.syntax .cdata{color:#70727a}.syntax .string,.syntax .char,.syntax .attr-value,.syntax .inserted,.syntax .selector,.syntax .symbol{color:#50a14f}
+@media(prefers-color-scheme:dark){.syntax .keyword,.syntax .atrule{color:#c678dd}.syntax .property,.syntax .tag,.syntax .variable,.syntax .deleted{color:#e06c75}.syntax .function{color:#61afef}
+.syntax .boolean,.syntax .constant,.syntax .builtin{color:#d19a66}.syntax .number,.syntax .class-name{color:#e5c07b}.syntax .operator,.syntax .url,.syntax .regex,.syntax .entity{color:#56b6c2}
+.syntax .comment,.syntax .prolog,.syntax .doctype,.syntax .cdata{color:#9aa3b2}.syntax .string,.syntax .char,.syntax .attr-value,.syntax .inserted,.syntax .selector,.syntax .symbol{color:#98c379}}
