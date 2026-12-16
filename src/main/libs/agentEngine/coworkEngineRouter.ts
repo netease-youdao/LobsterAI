@@ -232,7 +232,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     }) ?? null;
   }
 
-  restoreSessionObservation(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean {
+  restoreSessionObservation(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean | Promise<boolean> {
     this.assertSessionAccess(sessionId);
     return this.runtime.restoreSessionObservation?.(sessionId, remoteRunId, snapshot, () => {
       this.assertSessionAccess(sessionId); beforeApply?.();

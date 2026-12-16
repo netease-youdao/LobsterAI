@@ -37,8 +37,10 @@ import { getSideChatDisplayTitle } from '../cowork/sideChatHelpers';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SideChatIcon from '../icons/SideChatIcon';
+import TerminalLauncher, { type TerminalLauncherProps } from '../terminal/TerminalLauncher';
 import {
   ArtifactNewTabCardId,
+  ArtifactNewTabMode,
   classifyOmniBarInput,
   dedupeLibraryItemsAgainstSession,
   extractSessionLocalServicePorts,
@@ -139,6 +141,7 @@ export interface ArtifactNewTabContentProps {
   onOpenAgentBrowser?: () => void;
   onOpenSubagents?: () => void;
   onOpenWorkspaceChanges?: () => Promise<void> | void;
+  terminal?: TerminalLauncherProps;
   onCreateSideChat?: () => void;
   onOpenSideChat?: (sideChatId: string) => void;
   onRenameSideChat?: (sideChatId: string, nextTitle: string) => Promise<boolean> | boolean;
@@ -161,6 +164,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   onOpenAgentBrowser,
   onOpenSubagents,
   onOpenWorkspaceChanges,
+  terminal,
   onCreateSideChat,
   onOpenSideChat,
   onRenameSideChat,
@@ -804,6 +808,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
                 ref={overflowMenuRef}
                 className="absolute right-0 top-8 z-30 w-52 overflow-hidden rounded-xl border border-border bg-background p-1.5 shadow-xl dark:bg-surface-raised"
               >
+                {terminal && mode === ArtifactNewTabMode.Work && <TerminalLauncher {...terminal} compact />}
                 {overflowItems.map(cardId => {
                   const meta = getCardMeta(cardId);
                   return (
@@ -857,6 +862,8 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
             );
           })}
         </div>
+
+        {terminal && mode === ArtifactNewTabMode.Code && <TerminalLauncher {...terminal} />}
 
         {/* Contextual Live Strip (shown only when relevant) */}
         {hasContextualItems && (

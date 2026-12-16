@@ -40,10 +40,16 @@ import {
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
+import {
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionIpc,
+} from '../../../shared/dshEngine/sessionExtensions';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
+  OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
@@ -54,6 +60,7 @@ import {
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
 import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
+import { listEnrichedPlugins } from '../../ipcHandlers/dshHost/handlers';
 import {
   decodePlainOrBase64McpOAuthToken,
   type McpOAuthFetch,
@@ -134,6 +141,7 @@ import {
 import { classifyMcpTools, type DshMcpToolHealth } from './dshMcpToolStatus';
 import { resolveInitialDshPermissionPreset } from './dshPermissionPresetStorage';
 import type { DshNodeToolchain } from './dshProfileManager';
+import { profileRecoveryDirectory } from './dshProfileRecovery';
 import {
   buildDshMcpServerSpecs,
   buildDshProvidersPayload,
@@ -149,10 +157,12 @@ import {
   isPendingMessageEditDshSession,
   LocalDshSessionDeletions,
 } from './localDshSessionDeletions';
+import { SessionExtensionRegistry } from './sessionExtensionRegistry';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
   version: string;
+  profileRecovery?: DshProfileRecoveryState;
   message?: string;
   progress?: number;
   errorCode?: OpenClawEngineErrorCode;
@@ -381,9 +391,10 @@ export function runPreBootLegacyOpenClawMigration(options: {
 
 export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCompatEngineStatus {
   const version = hostStatus.runtimeVersion ?? '';
+  const recovery = hostStatus.profileRecovery ? { profileRecovery: hostStatus.profileRecovery } : {};
   switch (hostStatus.phase) {
     case DshHostPhase.Ready:
-      return { phase: OpenClawEnginePhase.Running, version };
+      return { phase: OpenClawEnginePhase.Running, version, ...recovery };
     case DshHostPhase.Starting:
     case DshHostPhase.Restarting:
       return {
@@ -395,6 +406,7 @@ export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCo
       return {
         phase: OpenClawEnginePhase.Error,
         version,
+        ...recovery,
         message: hostStatus.lastError ?? 'DeepSeek Harness host failed to start',
       };
     case DshHostPhase.Stopped:
@@ -579,6 +591,7 @@ export class DshBootstrap {
     dispose: () => void;
   };
   readonly workbench: DshWorkbench;
+  readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
   private started = false;
@@ -597,7 +610,12 @@ export class DshBootstrap {
 
   constructor(options: DshBootstrapOptions) {
     this.options = options;
-    this.workbench = new DshWorkbench(options.ecosystemWindowTitle ?? 'DeepSeek Harness');
+    this.workbench = new DshWorkbench(
+      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
+      (payload) => {
+        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      },
+    );
     const bundled = options.runtimePaths ?? resolveBundledDshPaths({
       isPackaged: app.isPackaged,
       appRootDir: app.getAppPath(),
@@ -613,6 +631,12 @@ export class DshBootstrap {
     fs.mkdirSync(this.workspacesDir, { recursive: true });
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
+    this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      kvStorage: this.kvStorage,
+      onChanged: (snapshot) => {
+        this.broadcastSessionExtensionsChanged(snapshot);
+      },
+    });
     this.defaultPermissionPreset = resolveInitialDshPermissionPreset(options.db, this.kvStorage);
     this.cleanShutdownMarkerPath = path.join(
       options.userDataDir,
@@ -954,16 +978,30 @@ export class DshBootstrap {
     }
 
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
-      if (hostStatus.phase !== DshHostPhase.Ready) this.workbench.dispose();
+      if (hostStatus.phase !== DshHostPhase.Ready) {
+        this.workbench.dispose();
+        if (this.hostManager.isBaseProfile?.()) {
+          this.sessionExtensionRegistry.syncPlugins({
+            runtimeVersion: hostStatus.runtimeVersion,
+            plugins: [],
+            safeMode: true,
+          });
+        }
+      }
       options.onStatusChange?.(this.mapEffectiveEngineStatus(hostStatus), hostStatus);
       if (hostStatus.phase === DshHostPhase.Ready) {
         this.runtimeAdapter.syncHostConnection();
+        void this.refreshSessionExtensions();
       }
       if (hostStatus.phase === DshHostPhase.Ready && this.lastImInstances) {
         void this.channelsBridge.syncInstances(this.lastImInstances).catch((error) => {
           console.warn('[DshBootstrap] Failed to replay IM channels after host ready:', error);
         });
       }
+    });
+
+    this.hostManager.on('pluginsChanged', () => {
+      void this.refreshSessionExtensions();
     });
 
     this.hostManager.on('log', (entry: { stream: string; text: string }) => {
@@ -1116,6 +1154,27 @@ export class DshBootstrap {
     }
     await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
+  }
+
+  async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
+    try {
+      const status = this.hostManager.getStatus();
+      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      const safeMode = Boolean(this.hostManager.isBaseProfile?.());
+      return this.sessionExtensionRegistry.syncPlugins({
+        runtimeVersion: status.runtimeVersion ?? '',
+        plugins,
+        safeMode,
+        provisional: !hmrAvailable && !safeMode,
+      });
+    } catch (error) {
+      console.warn('[DshBootstrap] Failed to refresh session extensions:', error);
+      return this.sessionExtensionRegistry.getSnapshot();
+    }
+  }
+
+  private broadcastSessionExtensionsChanged(snapshot: SessionExtensionCatalogSnapshot): void {
+    this.broadcastScheduledTaskEvent(SessionExtensionIpc.Changed, snapshot);
   }
 
   private broadcastScheduledTaskEvent(channel: string, payload?: unknown): void {
@@ -1477,7 +1536,8 @@ export class DshBootstrap {
       try {
         await this.hostManager.start();
       } catch (error) {
-        if (!(error instanceof DshHostBootTimeoutError) || !this.startingInProgress) throw error;
+        if (!(error instanceof DshHostBootTimeoutError) || !this.startingInProgress
+          || isAutomaticBaseMode(this.hostManager.getStatus().profileRecovery)) throw error;
         // A later host-only start cannot restore initial IM configuration or
         // activate the scheduler. Keep the retry inside this bootstrap.
         console.warn('[DshBootstrap] Host launch timed out, retrying startup with the saved configuration');
@@ -1585,7 +1645,40 @@ export class DshBootstrap {
     return run;
   }
 
-  async restart(options?: DshBootstrapStartOptions): Promise<DshCompatEngineStatus> {
+  /** Quick Repair may be invoked while the user is working in base mode. */
+  async repair(desktopBusy: () => boolean) {
+    const manager = this.hostManager;
+    const generation = this.lifecycleGeneration;
+    const busy = () => ({
+      success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy, status: this.getEngineStatus(),
+    });
+    return manager.pluginRecovery.exclusive(async () => {
+      const { phase, profileRecovery } = manager.getStatus();
+      if (desktopBusy() || this.isBootstrapInProgress()
+        || phase === DshHostPhase.Starting || phase === DshHostPhase.Restarting) return busy();
+      if (phase === DshHostPhase.Ready) {
+        if (!manager.isReady()) return busy();
+        const client = manager.getClient();
+        const check = await client.callOps<{ idle: boolean }>(
+          DshOpsAction.PluginRecoveryIdle, {}, AbortSignal.timeout(3_000),
+        ).catch((): null => null);
+        if (check?.idle !== true || !manager.isReady() || client !== manager.getClient()) return busy();
+      }
+      if (desktopBusy() || generation !== this.lifecycleGeneration || this.isBootstrapInProgress() || manager.isStopping()) return busy();
+      // A plain retry from a plugin failure or a busy reader must not reset
+      // files that may have changed while the notice was on screen.
+      const repairProfile = !isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig;
+      const status = await this.restart({ repairProfile });
+      return {
+        success: status.phase === OpenClawEnginePhase.Running && !isAutomaticBaseMode(status.profileRecovery),
+        status,
+        ...(status.profileRecovery === DshProfileRecoveryState.Restored || status.profileRecovery === DshProfileRecoveryState.Defaults
+          ? { backupPath: profileRecoveryDirectory(manager.getStatus().profileDir) } : {}),
+      };
+    });
+  }
+
+  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean }): Promise<DshCompatEngineStatus> {
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
     }
@@ -1596,7 +1689,7 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
-      await this.hostManager.restart();
+      await this.hostManager.restart({ repairProfile: options?.repairProfile });
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
       });

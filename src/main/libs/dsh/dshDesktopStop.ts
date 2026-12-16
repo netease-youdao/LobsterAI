@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import { DshOpsAction, DshRemoteTurnUnknownReason } from '../../../shared/dshEngine/hostConstants';
 import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/constants';
 import { sameOwner } from '../../remote/canonical';
 import type { RemoteStore } from '../../remote/remoteStore';
@@ -11,7 +11,8 @@ const prefix = 'desktopStop:';
 const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as const;
 type End = typeof terminal[number];
 type Intent = { requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
-type Status = { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean };
+type Status = { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
+  unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
 
 export class DshDesktopStop {
   private readonly pending = new Map<string, { requestId: string; work: Promise<boolean> }>();
@@ -83,10 +84,15 @@ export class DshDesktopStop {
           observed = await client.callOps<Status>(DshOpsAction.InspectBoundDesktopTurn, target, signal);
         } while (observed.status === DshRemoteTurnStatus.Running);
       } else {
+        let attemptedFinalization = false;
         while (observed.status === DshRemoteTurnStatus.Running || observed.status === DshRemoteTurnStatus.Queued) {
           await delay(100, undefined, { signal });
           check();
           observed = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal);
+          if (observed.canFinalizeStop && !attemptedFinalization) {
+            attemptedFinalization = true;
+            observed = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, guard);
+          }
         }
       }
       check();
@@ -99,6 +105,11 @@ export class DshDesktopStop {
     const intent = this.deps.store()?.get<Intent>(prefix + id);
     return !!intent && this.deps.evidence.binding(id, intent.requestId)?.remoteRunId === intent.runId
       && !terminal.includes(this.deps.store()?.run(id)?.status as End);
+  }
+
+  resumePending(id: string, requestId: string, checkAccess: () => void): Promise<boolean> | undefined {
+    const intent = this.deps.store()?.get<Intent>(prefix + id);
+    if (intent?.requestId === requestId && this.isPending(id)) return this.resume(id, intent, checkAccess);
   }
 
   async waitForPending(timeoutMs: number): Promise<void> {
@@ -195,32 +206,55 @@ export class DshDesktopStop {
       return true;
     }
     const binding = this.deps.evidence.binding(id, intent.requestId)!;
+    const priorDesktopStop = () => store.run(id)?.status === RemoteRunStatus.Reconciling
+      && store.get('runCommand:' + id) === null && store.isPriorDesktopDispatch(id, intent.runId);
     const params = { sessionId: intent.nativeId, requestId: intent.requestId,
-      ...(store.get('runCommand:' + id) === null ? { localSteerIds: binding.localSteerIds } : {}) };
-    let observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
-    let attemptedTurn = observation.turn;
-    for (;;) {
-      check();
-      if (terminal.includes(observation.status as End)) {
-        // A successor visible in the native session owns its own status and controls.
-        if (observation.hasActiveRun === true) return false;
-        if (this.deps.beforeOfflineSettle) {
-          await this.deps.beforeOfflineSettle(id, intent.requestId, check);
+      ...(store.get('runCommand:' + id) === null ? {
+        localSteerIds: binding.localSteerIds,
+        ...(priorDesktopStop() ? { recoverCompletedCua: true } : {}),
+      } : {}) };
+    let observation: Status = {};
+    const report = (timeout: boolean) => console.warn('[DshDesktopStop] Stop unconfirmed', {
+      timeout, status: observation.status, turn: observation.turn, canCancel: observation.canCancel,
+      reason: observation.unknownReason ?? (observation.foreignSourceKinds?.length ? DshRemoteTurnUnknownReason.ForeignInput : undefined),
+      sources: observation.foreignSourceKinds,
+    });
+    signal.onabort = () => report(true);
+    try {
+      observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
+      let attemptedTurn = observation.canCancel === false ? undefined : observation.turn;
+      let attemptedFinalization = false;
+      if (observation.status === DshRemoteTurnStatus.Unknown
+        || (observation.status === DshRemoteTurnStatus.Running && observation.canCancel === false)) report(false);
+      for (;;) {
+        check();
+        if (terminal.includes(observation.status as End)) {
+          // A successor visible in the native session owns its own status and controls.
+          if (observation.hasActiveRun === true) return false;
+          if (observation.recoveredCompletedCua) {
+            if (!params.recoverCompletedCua || observation.status !== DshRemoteTurnStatus.Succeeded
+              || observation.hasActiveRun !== false || !priorDesktopStop()) return false;
+          } else if (this.deps.beforeOfflineSettle) {
+            await this.deps.beforeOfflineSettle(id, intent.requestId, check);
+          }
+          this.deps.runSessionTransaction(() => {
+            check();
+            this.deps.settle(id, intent.requestId, observation.status as End);
+            store.remove(prefix + id);
+          });
+          return true;
         }
-        this.deps.runSessionTransaction(() => {
-          check();
-          this.deps.settle(id, intent.requestId, observation.status as End);
-          store.remove(prefix + id);
-        });
-        return true;
+        if (observation.status !== DshRemoteTurnStatus.Running && observation.status !== DshRemoteTurnStatus.Queued) return false;
+        await delay(200, undefined, { signal });
+        observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
+        if ((observation.canCancel && observation.turn !== attemptedTurn) || (observation.canFinalizeStop && !attemptedFinalization)) {
+          attemptedFinalization = observation.canFinalizeStop === true;
+          attemptedTurn = observation.turn;
+          observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
+        }
       }
-      if (observation.status !== DshRemoteTurnStatus.Running && observation.status !== DshRemoteTurnStatus.Queued) return false;
-      await delay(200, undefined, { signal });
-      observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
-      if (observation.canCancel && observation.turn !== attemptedTurn) {
-        attemptedTurn = observation.turn;
-        observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
-      }
+    } finally {
+      signal.onabort = null;
     }
   }
 }

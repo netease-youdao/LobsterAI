@@ -39,6 +39,9 @@ function fixture() {
       open: vi.fn().mockResolvedValue({ ok: true }), resize: vi.fn(), hide: vi.fn(), detach: vi.fn(() => true),
       mountedSession: (id: string) => id === target.viewId && state.current ? state.id : null,
     },
+    sessionExtensionRegistry: {
+      hasKnownRightSidebarTab: vi.fn((tabId: string) => tabId === '@pkg/shelf'),
+    },
   };
   registerWorkbenchHandlers({
     getWindow: () => owner,
@@ -132,5 +135,14 @@ describe('workbench IPC', () => {
       expect(await f.invoke(WorkbenchIpc.Open, f.event, value)).toEqual({ ok: false });
     }
     expect(f.workbench.open).not.toHaveBeenCalled();
+  });
+
+  test('authorizes cold initial tabId only when recognized by sessionExtensionRegistry', async () => {
+    const f = fixture();
+    await f.invoke(WorkbenchIpc.Open, f.event, { ...f.target, tabId: '@pkg/shelf' });
+    expect(f.workbench.open.mock.lastCall?.[5]).toEqual({ allowInitialTab: true });
+
+    await f.invoke(WorkbenchIpc.Open, f.event, { ...f.target, tabId: '@pkg/unknown' });
+    expect(f.workbench.open.mock.lastCall?.[5]).toBeUndefined();
   });
 });

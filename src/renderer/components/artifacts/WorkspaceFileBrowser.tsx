@@ -26,6 +26,7 @@ import { i18nService } from '@/services/i18n';
 import LocalFileContextMenu from '../common/LocalFileContextMenu';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
+import { DesktopDeliveryButton } from './DesktopDeliveryButton';
 import {
   type DirectoryLoadState,
   filterRefreshableExpandedDirs,
@@ -693,6 +694,7 @@ const WorkspaceFileBrowser: React.FC<WorkspaceFileBrowserProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {isActive && <DesktopDeliveryButton key={sessionId} sessionId={sessionId} />}
           <ToolbarIconButton
             label={t('workspaceFilesToggleFilter')}
             active={showFilter || Boolean(filterQuery.trim())}

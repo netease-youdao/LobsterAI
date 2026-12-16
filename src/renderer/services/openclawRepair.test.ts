@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import { DshProfileRecoveryState } from '../../shared/dshEngine/pluginRecovery';
+import { OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
 import { OpenClawRepairStage } from '../../shared/openclawEngine/repair';
 import { i18nService } from './i18n';
 import {
@@ -11,6 +12,18 @@ import {
 } from './openclawRepair';
 
 afterEach(() => vi.restoreAllMocks());
+
+test('a failed repair distinguishes base mode from a stopped engine and prioritizes the idle and credential checks', () => {
+  vi.spyOn(i18nService, 't').mockImplementation(key => key);
+  const result = { success: false, status: {
+    version: '1', profileRecovery: DshProfileRecoveryState.BasePlugin, phase: OpenClawEnginePhase.Running, canRetry: true,
+  } };
+  expect(resolveOpenClawRepairError(result)).toBe('dshProfileStillLimited');
+  expect(resolveOpenClawRepairError({ ...result, errorCode: OpenClawGatewayRepairErrorCode.Busy })).toBe('openClawRepairBusyError');
+  const failed = { ...result, status: { ...result.status, phase: OpenClawEnginePhase.Error } };
+  expect(resolveOpenClawRepairError(failed)).toBe('dshProfileBootFailed');
+  expect(resolveOpenClawRepairError({ ...failed, error: 'EPERM: cannot open C:\\private\\.credentials.yaml' })).toBe('dshCredentialAccessHint');
+});
 
 test.each([
   ['atomic-write: timed out waiting for the writer lock at /test/.credentials.yaml.lock', 'dshCredentialLockHint'],

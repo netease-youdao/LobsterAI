@@ -132,6 +132,8 @@ describe('HomeShowcaseHub single-row Manus layout & cover image gallery', () => 
     const html = renderSlides(null);
     expect(usePptCatalog).toHaveBeenCalledTimes(1);
     expect(html).toContain('aria-busy="true"');
+    expect(html).toContain('aspect-video');
+    expect(html).not.toContain('aspect-[16/10]');
     expect(html).toContain('data-ppt-filter="all"');
     expect(html).toContain('data-ppt-filter="my-templates"');
     expect(html).toContain('收起');
@@ -145,6 +147,11 @@ describe('HomeShowcaseHub single-row Manus layout & cover image gallery', () => 
     const html = renderSlides(pptCatalogFixture(), failed);
     expect(usePptCatalog).toHaveBeenCalledTimes(1);
     expect(html).toContain('data-ppt-example="quarterly-report"');
+    expect(html).toContain('aspect-video');
+    expect(html).toContain('object-cover');
+    expect(html).not.toContain('aspect-[16/10]');
+    expect(html).not.toContain('object-contain');
+    expect(html).not.toContain('blur-2xl');
     expect(html).not.toContain('aria-busy="true"');
     expect(html).not.toContain('data-ppt-filter="business"');
     expect(html).not.toContain('data-showcase-example=');
@@ -165,6 +172,8 @@ describe('HomeShowcaseHub single-row Manus layout & cover image gallery', () => 
     expect(html).toContain('aria-label="预览样张"');
     expect(html).not.toContain('>看样张<');
     expect(html).toContain('data-showcase-example="ppt-tpl-mckinsey"');
+    expect(html).toContain('aspect-video');
+    expect(html).not.toContain('aspect-[16/10]');
   });
 
   test('renders pure full-bleed cover image cards when a primary category is selected', () => {
@@ -182,6 +191,7 @@ describe('HomeShowcaseHub single-row Manus layout & cover image gallery', () => 
     expect(html).toContain('data-showcase-example="research-appliance-buy"');
     expect(html).toContain('<img ');
     expect(html).toContain('research-appliance-buy.jpg');
+    expect(html).toContain('aspect-[16/10]');
     expect(html).toContain('text-xs font-medium leading-5 text-foreground');
     expect(html).not.toContain('text-[13px]');
   });
@@ -263,7 +273,10 @@ describe('HomeShowcaseHub single-row Manus layout & cover image gallery', () => 
 
     expect(html).toContain('data-ppt-creation-home');
     expect(html).toContain('data-ppt-example="quarterly-report"');
-    expect(html).toContain('aspect-[16/10]');
+    expect(html).toContain('aspect-video');
+    expect(html).toContain('object-cover');
+    expect(html).not.toContain('object-contain');
+    expect(html).not.toContain('blur-2xl');
     expect(html).toContain('gap-x-4 gap-y-5');
     expect(html).toContain('text-xs font-medium leading-5 text-foreground');
     // Embedded PPT gallery must not render standalone heading/intro/browse-all/collapse chrome or white card frames.

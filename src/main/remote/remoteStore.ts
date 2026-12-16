@@ -18,7 +18,7 @@ import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGat
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
-import { isCloudSyncExcludedSession, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
+import { isCloudSyncExcludedOwnershipSource, isCloudSyncExcludedSession, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
@@ -1311,7 +1311,7 @@ export class RemoteStore {
   }
   assignNew(sessionId: string, owner: RemoteOwner | null, source: string, parentId?: string, publicationSourceId?: string, syncEnabled = true): void {
     if (owner && (!this.db.inTransaction || this.depth === 0)) throw new Error('Ownership must be recorded in the creation transaction');
-    if (source === 'bound_automation') this.publicationOrigins.inheritAutomationSession(sessionId, publicationSourceId, owner);
+    if (isCloudSyncExcludedOwnershipSource(source)) this.publicationOrigins.inheritAutomationSession(sessionId, publicationSourceId, owner);
     else if (!owner || syncEnabled || isCloudSyncExcludedSession(this.db, sessionId)) {
       this.publicationOrigins.capture(RemotePublicationKind.Session, sessionId, owner, parentId);
     }

@@ -1,9 +1,11 @@
 import type { RemoteConnectionOperation, RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest, RemoteConnectionsSnapshot } from './connections';
+import type { DesktopDeliveryRequest, DesktopDeliveryResult } from './desktopDelivery';
 import type { RemoteSyncRecoveryDisplay } from './recovery';
 import type { RemoteTelemetryUiInput } from './telemetryUi';
 
 /** Remote transport values are shared by main, preload and settings. */
 export const RemoteIpc = {
+  DesktopDelivery: 'remote:desktop-delivery',
   Reads: 'remote:reads', ReadRequest: 'remote:reads:request',
   Changed: 'remote:changed', State: 'remote:state', Configure: 'remote:configure', Decide: 'remote:decide',
   Connections: 'remote:connections', RemoveConnection: 'remote:connection:remove', ResumeConnection: 'remote:connection:resume', ConnectionOperation: 'remote:connection:operation',
@@ -194,6 +196,7 @@ export type RemoteReadEvent =
   | { kind: 'applied'; token: string; sessionId: string; runId: string };
 
 export interface RemoteSettingsApi {
+  desktopDelivery?(input: DesktopDeliveryRequest): Promise<DesktopDeliveryResult>;
   readRequest?(request: RemoteReadRequest): void;
   onReadEvent?(listener: (event: RemoteReadEvent) => void): () => void;
   telemetry?(input: RemoteTelemetryUiInput): void;

@@ -13,7 +13,7 @@ import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageAttachments';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
-import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
+import type { CoworkSteerContent, CoworkSteerResponse } from '../../../shared/cowork/steer';
 import type { DshRemoteTurnUnknownReason, DshSessionIdleReason, RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
@@ -168,6 +168,8 @@ export type CoworkMediaAttachmentRef = {
 export type CoworkMediaSelection = MediaSelection;
 
 export interface CoworkSteerDispatch {
+  content?: CoworkSteerContent;
+  activeOnly?: boolean;
   checkAccess(): void;
   submitContinuation(): Promise<void>;
 }
@@ -311,7 +313,7 @@ export interface CoworkRuntime {
   getRecoveryGatewayProcessPid?(): number | undefined;
   querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
   querySessionIdle?(sessionId: string, options?: { allowOrphanedOpenTurn?: boolean }, beforeApply?: () => void): Promise<CoworkSessionIdleProof | null>;
-  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
+  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean | Promise<boolean>;
   reconcileTerminalActiveTurn?(
     sessionId: string,
     gatewayRunId: string,

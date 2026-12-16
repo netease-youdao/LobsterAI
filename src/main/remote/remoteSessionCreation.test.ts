@@ -9,7 +9,7 @@ vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
@@ -494,6 +494,91 @@ function detachedDesktopTurn() {
   return { ...f, id, native, requestId, run, binding, terminal };
 }
 
+function closingDesktopFixture() {
+  const f = detachedDesktopTurn();
+  f.store.updateSession(f.id, { status: CoworkSessionStatusValue.Completed });
+  f.remote.updateRun(f.id, RemoteRunStatus.Running);
+  const send = vi.fn(async () => ({ success: true }));
+  const submit = () => f.service.submit({ sessionId: f.id, submissionId: 'queued', prompt: 'continue' }, false, send);
+  return { ...f, submit, send };
+}
+
+it('holds one desktop follow-up across a late native completion and never retries the dispatch', async () => {
+  const { service, runtime, terminal, submit, send, id, remote } = closingDesktopFixture();
+  const query = vi.fn().mockResolvedValueOnce({ ...terminal, status: DshRemoteTurnStatus.Running, hasActiveRun: true })
+    .mockResolvedValue(terminal);
+  runtime.querySessionRecovery = query;
+  const result = submit();
+  expect(service.isSubmitting(id)).toBe(true);
+  expect((await submit()).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(await result).toEqual({ success: true });
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Succeeded);
+  expect(send).toHaveBeenCalledOnce();
+  expect(service.isSubmitting(id)).toBe(false);
+});
+
+it('a closing local stream releases a follow-up only after the exact terminal and adapter cleanup', async () => {
+  const { runtime, submit, send, id, requestId } = closingDesktopFixture();
+  runtime.isSessionActive = () => true;
+  const result = submit();
+  runtime.emit('runTermination', id, requestId, RemoteRunStatus.Succeeded);
+  expect(send).not.toHaveBeenCalled();
+  runtime.isSessionActive = () => false;
+  expect(await result).toEqual({ success: true });
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('stop cancels a waiting follow-up even when the original completion arrives afterwards', async () => {
+  const { runtime, service, submit, send, id, requestId } = closingDesktopFixture();
+  runtime.isSessionActive = () => true;
+  const result = submit();
+  service.cancelPendingFollowUp(id);
+  runtime.isSessionActive = () => false;
+  runtime.emit('runTermination', id, requestId, RemoteRunStatus.Succeeded);
+  expect(await result).toMatchObject({ success: false, cancelled: true });
+  expect(send).not.toHaveBeenCalled();
+  expect(service.isSubmitting(id)).toBe(false);
+});
+
+it('never transfers waiting input to another run, even if the successor also finished', async () => {
+  const { remote, runtime, id, submit, send } = closingDesktopFixture();
+  runtime.isSessionActive = () => true;
+  const result = submit();
+  remote.updateRun(id, RemoteRunStatus.Succeeded);
+  remote.beginRun(id);
+  remote.updateRun(id, RemoteRunStatus.Succeeded);
+  runtime.isSessionActive = () => false;
+  expect((await result).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('keeps an unproven follow-up unsent and never surfaces the remote protocol busy code', async () => {
+  const { runtime, submit, send, terminal, remote, id } = closingDesktopFixture();
+  const query = vi.fn().mockResolvedValueOnce({ ...terminal, sessionKey: 'other' })
+    .mockResolvedValue({ ...terminal, hasActiveRun: true });
+  runtime.querySessionRecovery = query;
+  expect(await submit()).toMatchObject({ success: false, error: expect.not.stringContaining('REMOTE_SESSION_BUSY') });
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Running);
+  expect(send).not.toHaveBeenCalled();
+  expect(query).toHaveBeenCalledTimes(2);
+});
+
+it('a stop issued while the observation opens cannot be overwritten by its late receipt', async () => {
+  const { id, runtime, remote, service, binding, run } = closingDesktopFixture();
+  remote.updateRun(id, RemoteRunStatus.Reconciling);
+  const opening = Promise.withResolvers<boolean>();
+  runtime.querySessionRecovery = vi.fn().mockResolvedValue({ ...binding, status: DshRemoteTurnStatus.Running, hasActiveRun: true });
+  runtime.restoreSessionObservation = vi.fn(() => opening.promise);
+  const result = service.reconcileSession(id);
+  await vi.waitFor(() => expect(runtime.restoreSessionObservation).toHaveBeenCalledOnce());
+  remote.put(`desktopStop:${id}`, { runId: run.runId, requestId: binding.runId });
+  opening.resolve(true);
+  expect(await result).toBe(false);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+});
+
 it('recovers a detached desktop question only after the original native turn ends and replays its missing reply once', async () => {
   const { id, native, requestId, store, remote, runtime, service } = detachedDesktopTurn();
   const toolName = 'mcp__lobster-browser__list_pages';
@@ -633,6 +718,27 @@ it('acknowledges an engine-confirmed stop after committing the idle session and 
   expect(await stop.request(id, requestId)).toBe(true);
   expect(onCommit).toHaveBeenCalledExactlyOnceWith(false, null, CoworkSessionStatusValue.Idle);
   expect(remote.run(id)?.status).toBe(DshRemoteTurnStatus.Cancelled);
+});
+
+it('finalizes a verified late child notice once even if the parent turn number did not advance', async () => {
+  const { remote, store, requestId, id } = closingDesktopFixture();
+  const callOps = vi.fn()
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running, turn: 2 })
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running, turn: 2, canFinalizeStop: true })
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false });
+  const client = { callOps } as unknown as DshTypertClient;
+  const stop = new DshDesktopStop({
+    store: () => remote, runSessionTransaction: operation => store.runSessionTransaction(operation),
+    owner: () => owner, route: () => RemoteEnvironment.Test, client: () => client,
+    evidence: new DshRemoteTurnEvidence(() => store, () => client),
+    settle: (sessionId, _, status) => remote.updateRun(sessionId, status),
+  });
+  expect(await stop.request(id, requestId)).toBe(true);
+  expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn, DshOpsAction.CancelDesktopTurn,
+  ]);
+  expect(remote.get(`desktopStop:${id}`)).toBeNull();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
 });
 
 it('persists a desktop stop while the Host is offline and rechecks the original owner and route before recovery', async () => {

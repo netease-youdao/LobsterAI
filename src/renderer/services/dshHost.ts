@@ -13,6 +13,7 @@ import {
 import {
   DEFAULT_DSH_AGENT_PRESET_ID,
   DEFAULT_DSH_PERMISSION_PRESET,
+  DshHostPhase,
   type DshPermissionPreset,
   type DshPluginApplicationStatus,
   type DshPluginAvailability,
@@ -24,6 +25,7 @@ import {
   type DshPluginUpdateOutcomeKind,
   type DshPluginUpdateStep,
 } from '../../shared/dshEngine/hostConstants';
+import { RECOVERABLE_PLUGINS, RecoveryAction } from '../../shared/dshEngine/pluginRecovery';
 import type { Model } from '../store/slices/modelSlice';
 
 export const DSH_PERMISSION_PRESET_CHANGED_EVENT = 'dsh:permissionPresetChanged';
@@ -31,9 +33,11 @@ export const DSH_PLUGINS_CHANGED_EVENT = 'dsh:pluginsChanged';
 export const DSH_PLUGIN_ORDER_CHANGED_EVENT = 'dsh:pluginOrderChanged';
 export const DSH_OPEN_EMBEDDED_PLUGIN_EVENT = 'dsh:openEmbeddedPlugin';
 export const DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT = 'dsh:agentPresetSettingsChanged';
+export const DSH_PLUGIN_RESTART_REQUIRED_CHANGED_EVENT = 'dsh:pluginRestartRequiredChanged';
 export const DSH_PLUGIN_ORDER_STORAGE_KEY = 'dsh.plugins.displayOrder';
 export const DSH_PLUGIN_INSTALL_REGISTRY_STORAGE_KEY = 'dsh.plugins.installRegistry';
 export const DSH_AGENT_PRESET_SETTINGS_STORAGE_KEY = 'dsh.plugins.agentPresetSettings';
+export const DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY = 'dsh.plugins.dismissedRecoveryId';
 
 export interface DshAgentPresetSettings {
   enabled: boolean;
@@ -196,6 +200,91 @@ export async function saveDshPluginInstallRegistry(
   } catch (error) {
     console.warn('[dshHost] failed to save plugin install registry choice:', error);
   }
+}
+
+export async function loadDismissedDshRecoveryId(): Promise<string | null> {
+  try {
+    const raw = await window.electron?.store?.get?.(DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY);
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+    return null;
+  } catch (error) {
+    console.warn('[dshHost] failed to load dismissed recovery notice id:', error);
+    return null;
+  }
+}
+
+export async function saveDismissedDshRecoveryId(id: string): Promise<void> {
+  const trimmed = id.trim();
+  if (!trimmed) return;
+  try {
+    await window.electron?.store?.set?.(DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY, trimmed);
+  } catch (error) {
+    console.warn('[dshHost] failed to save dismissed recovery notice id:', error);
+  }
+}
+
+let pendingPluginRestartRequired = false;
+let pendingRestartHostStartedAt: number | null = null;
+let lastObservedHostStartedAt: number | null = null;
+
+function dispatchDshPluginRestartRequiredChanged(required: boolean): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(DSH_PLUGIN_RESTART_REQUIRED_CHANGED_EVENT, { detail: { required } }));
+}
+
+export function getDshPluginRestartRequired(): boolean {
+  return pendingPluginRestartRequired;
+}
+
+export function setDshPluginRestartRequired(required: boolean): void {
+  const changed = pendingPluginRestartRequired !== required;
+  pendingPluginRestartRequired = required;
+  pendingRestartHostStartedAt = required ? lastObservedHostStartedAt : null;
+  if (changed) {
+    dispatchDshPluginRestartRequiredChanged(required);
+  }
+}
+
+export function subscribeDshPluginRestartRequired(listener: (required: boolean) => void): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => undefined;
+  }
+  const handler = (event: Event) => {
+    const detail = (event as CustomEvent<{ required?: boolean }>).detail;
+    if (typeof detail?.required === 'boolean') {
+      listener(detail.required);
+    }
+  };
+  window.addEventListener(DSH_PLUGIN_RESTART_REQUIRED_CHANGED_EVENT, handler);
+  return () => {
+    window.removeEventListener(DSH_PLUGIN_RESTART_REQUIRED_CHANGED_EVENT, handler);
+  };
+}
+
+function syncDshPluginRestartRequiredWithStatus(
+  status: Pick<DshHostStatusSnapshot, 'phase' | 'startedAt'> | null,
+): void {
+  if (status?.phase !== DshHostPhase.Ready || typeof status.startedAt !== 'number') {
+    return;
+  }
+  const nextStartedAt = status.startedAt;
+  if (
+    pendingPluginRestartRequired
+    && pendingRestartHostStartedAt !== null
+    && nextStartedAt !== pendingRestartHostStartedAt
+  ) {
+    lastObservedHostStartedAt = nextStartedAt;
+    setDshPluginRestartRequired(false);
+    return;
+  }
+  if (pendingPluginRestartRequired && pendingRestartHostStartedAt === null) {
+    pendingRestartHostStartedAt = nextStartedAt;
+  }
+  lastObservedHostStartedAt = nextStartedAt;
 }
 
 export function dispatchDshPluginsChanged(plugins?: DshPluginEntry[]): void {
@@ -608,8 +697,10 @@ export function mapDshPluginModelsToStoreModels(
 
 export const dshHostService = {
   get workbench() { return window.electron.dshHost.workbench; },
-  getStatus(): Promise<DshHostStatusSnapshot | null> {
-    return window.electron.dshHost.getStatus();
+  async getStatus(): Promise<DshHostStatusSnapshot | null> {
+    const status = await window.electron.dshHost.getStatus();
+    syncDshPluginRestartRequiredWithStatus(status);
+    return status;
   },
 
   onConnectionChanged(listener: () => void): () => void {
@@ -623,6 +714,7 @@ export const dshHostService = {
   async restart(): Promise<{ ok: boolean; error?: string }> {
     const res = await window.electron.dshHost.restart();
     if (res?.ok) {
+      setDshPluginRestartRequired(false);
       dispatchDshPluginsChanged();
     }
     return res;
@@ -640,8 +732,18 @@ export const dshHostService = {
     return window.electron.dshHost.closeEcosystemView();
   },
 
-  pluginRecovery(action: import('../../shared/dshEngine/pluginRecovery').RecoveryAction) {
-    return window.electron.dshHost.pluginRecovery(action);
+  async pluginRecovery(action: RecoveryAction) {
+    const res = await window.electron.dshHost.pluginRecovery(action);
+    if (
+      !res?.error
+      && (action === RecoveryAction.Safe
+        || action === RecoveryAction.Normal
+        || action === RecoveryAction.Restore)
+    ) {
+      setDshPluginRestartRequired(false);
+      dispatchDshPluginsChanged();
+    }
+    return res;
   },
 
   listDesktopPlugins() { return window.electron.dshHost.listDesktopPlugins(); },
@@ -702,6 +804,9 @@ export const dshHostService = {
   async installPlugin(request: string | DshPluginInstallRequest): Promise<DshPluginMutationResult> {
     const res = await window.electron.dshHost.installPlugin(request);
     if (res?.ok) {
+      if (res.restartRequired) {
+        setDshPluginRestartRequired(true);
+      }
       dispatchDshPluginsChanged(res.plugins);
     }
     return res;
@@ -734,6 +839,9 @@ export const dshHostService = {
   async removePlugin(packageName: string): Promise<DshPluginMutationResult> {
     const res = await window.electron.dshHost.removePlugin(packageName);
     if (res?.ok) {
+      if (res.restartRequired) {
+        setDshPluginRestartRequired(true);
+      }
       dispatchDshPluginsChanged(res.plugins);
     }
     return res;
@@ -742,6 +850,9 @@ export const dshHostService = {
   async setPluginEnabled(packageName: string, enabled: boolean): Promise<DshPluginMutationResult> {
     const res = await window.electron.dshHost.setPluginEnabled(packageName, enabled);
     if (res?.ok) {
+      if (res.restartRequired) {
+        setDshPluginRestartRequired(true);
+      }
       dispatchDshPluginsChanged(res.plugins);
     }
     return res;
@@ -755,6 +866,9 @@ export const dshHostService = {
 
   async updatePlugin(request: DshPluginUpdateRequest): Promise<DshPluginUpdateOutcome> {
     const res = await window.electron.dshHost.updatePlugin(request);
+    if (res?.ok && res.restartRequired && !RECOVERABLE_PLUGINS.includes(request.name)) {
+      setDshPluginRestartRequired(true);
+    }
     if (res?.plugins) {
       dispatchDshPluginsChanged(res.plugins);
     }

@@ -155,6 +155,7 @@ import {
 import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   CoworkSteerRejectReason,
+  type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../shared/cowork/steer';
 import { stripNullChars } from '../shared/cowork/text';
@@ -173,6 +174,7 @@ import {
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
+import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   EnterpriseAccountIpcChannel,
   EnterpriseAccountMode,
@@ -414,6 +416,7 @@ import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnos
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
 import { registerSubscriptionTrialIpcHandlers } from './ipcHandlers/subscriptionTrial';
+import { registerTerminalHandlers } from './ipcHandlers/terminal/handlers';
 import { registerWordPanelHandlers } from './ipcHandlers/wordPanel';
 import { LibraryFileAccessError, LibraryFileAccessPolicy } from './library/libraryFileAccess';
 import { LibraryIndexService } from './library/libraryIndexService';
@@ -570,6 +573,7 @@ import {
 import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
 import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
 import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
+import { workbenchOriginMatches } from './libs/dsh/workbenchPolicy';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
 import {
   getExpertStoreUrl,
@@ -4559,6 +4563,10 @@ const BROWSER_ANNOTATION_PRELOAD_PATH = app.isPackaged
   ? path.join(__dirname, 'browserAnnotationPreload.js')
   : path.join(__dirname, '../dist-electron/browserAnnotationPreload.js');
 
+const DSH_EMBED_CATALOG_PRELOAD_PATH = app.isPackaged
+  ? path.join(__dirname, 'dshEmbedCatalogPreload.js')
+  : path.join(__dirname, '../dist-electron/dshEmbedCatalogPreload.js');
+
 // 获取应用图标路径（Windows 使用 .ico，其他平台使用 .png）
 const getAppIconPath = (): string | undefined => {
   if (process.platform !== 'win32' && process.platform !== 'linux') return undefined;
@@ -6293,6 +6301,7 @@ if (!gotTheLock) {
     sessionDeletionService ??= new SessionDeletionService(getCoworkStore(), getCoworkEngineRouter(), sessionId => {
       let cleanupFailed = false;
       try {
+        releaseTerminals(sessionId);
         dshBootstrap?.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
         mediaSelectionBySession.delete(sessionId);
         mediaTurnAccountScopeBySession.delete(sessionId);
@@ -6460,6 +6469,13 @@ if (!gotTheLock) {
     try { initializeRemoteBridge(); } catch { /* The settings snapshot exposes the recovery reason. */ }
   };
   const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
+  const releaseTerminals = registerTerminalHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: getDshBootstrap,
+    epoch: getRemoteAccountEpoch,
+    canUse: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id)
+      && !getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(id),
+  });
   captureCoworkPermissionAccount = () => {
     const epoch = getRemoteAccountEpoch();
     const owner = JSON.stringify(getCurrentRemoteOwner());
@@ -6712,6 +6728,7 @@ if (!gotTheLock) {
       remoteCredentialsAllowed = false;
       accountRuntimeReady = false;
       dshBootstrap?.closeEcosystemWindow();
+      releaseTerminals();
       dshBootstrap?.sideChatManager.stopAll();
       const identity = payloadHash([actor, route]);
       resumeHost ||= Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || dshBootstrap?.isReadyForTurns());
@@ -10955,8 +10972,7 @@ if (!gotTheLock) {
   ipcMain.handle(OpenClawEngineIpc.RepairGatewayState, async () => {
     if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
-      const status = await getDshBootstrap().restart();
-      return { success: status.phase === 'running', status };
+      return await getDshBootstrap().repair(hasActiveGatewayWorkloads);
     } catch (error) {
       return {
         success: false,
@@ -11246,6 +11262,7 @@ if (!gotTheLock) {
   registerDshHostHandlers({
     getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
+    getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
     getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
@@ -12258,7 +12275,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.SubmitSteer, async (
     _event,
-    options: { sessionId: string; text: string; clientSteerId: string },
+    options: CoworkSteerRequest,
   ) => {
     const clientSteerId = typeof options?.clientSteerId === 'string' && options.clientSteerId.trim()
       ? options.clientSteerId.trim()
@@ -12267,7 +12284,12 @@ if (!gotTheLock) {
       const requestAccountScope = getCurrentMediaAccountScope();
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const text = typeof options?.text === 'string' ? options.text.trim() : '';
-      if (!sessionId || !text) {
+      const selectedTextSnippets = normalizeSelectedTextSnippetsForIpc(options?.selectedTextSnippets);
+      const browserAnnotations = normalizeBrowserAnnotationBatches(options?.browserAnnotations);
+      const images = validateCoworkImageAttachmentsForRuntime(options?.imageAttachments);
+      if (images.ok === false) throw new Error(images.error);
+      if (!sessionId || !(text || options.imageAttachments?.length || options.stagedAttachments?.length
+        || selectedTextSnippets.length || browserAnnotations.length)) {
         return {
           success: false,
           status: CoworkSteerStatus.Rejected,
@@ -12342,10 +12364,18 @@ if (!gotTheLock) {
       }
 
       checkAccess();
+      const content = {
+        imageAttachments: getCoworkImageOriginals().retain(sessionId, options.imageAttachments),
+        stagedAttachments: options.stagedAttachments,
+        selectedTextSnippets,
+        browserAnnotations,
+      };
       const result = await runtime.submitSteer(sessionId, text, clientSteerId, {
+        content,
+        activeOnly: options.activeOnly,
         checkAccess,
         submitContinuation: async () => {
-          const submission = await submitContinue({ sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
+          const submission = await submitContinue({ ...content, sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
           if (!submission.success) throw new Error(submission.error || t('remoteExecutionFailed'));
         },
       });
@@ -12493,6 +12523,7 @@ if (!gotTheLock) {
         if (getRemoteAccountEpoch() !== epoch) throw new Error(t('authAccountChanged'));
       });
       preparingContinuations.get(sessionId)?.abort();
+      remoteSessionCommands?.cancelPendingFollowUp(sessionId);
       return { success: true, pending: (await stopping) === false };
     } catch (error) {
       return {
@@ -16441,6 +16472,7 @@ if (!gotTheLock) {
 
       if (isDshEmbedWebview) {
         webPreferences.partition = DSH_ECOSYSTEM_PARTITION;
+        webPreferences.preload = DSH_EMBED_CATALOG_PRELOAD_PATH;
         params.partition = DSH_ECOSYSTEM_PARTITION;
         params.allowpopups = 'true';
       } else {
@@ -16461,6 +16493,18 @@ if (!gotTheLock) {
 
     mainWindow.webContents.on('did-attach-webview', (_event, guestWebContents) => {
       if (guestWebContents.session === session.fromPartition(DSH_ECOSYSTEM_PARTITION)) {
+        guestWebContents.ipc.on(SessionExtensionIpc.RuntimeCatalog, (ipcEvent, payload) => {
+          const dshOrigin = dshBootstrap?.hostManager?.getStatus().origin ?? null;
+          if (
+            !dshOrigin
+            || ipcEvent.sender !== guestWebContents
+            || ipcEvent.senderFrame !== guestWebContents.mainFrame
+            || !workbenchOriginMatches(guestWebContents.getURL(), dshOrigin)
+          ) {
+            return;
+          }
+          dshBootstrap?.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+        });
         guestWebContents.setWindowOpenHandler(({ url }) => {
           if (/^https?:\/\//i.test(url)) {
             void shell.openExternal(url);

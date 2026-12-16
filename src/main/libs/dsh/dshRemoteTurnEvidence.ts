@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { TaskStatus } from '../../../scheduledTask/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction, type DshRemoteTurnUnknownReason } from '../../../shared/dshEngine/hostConstants';
+import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
@@ -37,56 +38,90 @@ interface OverflowRollback {
 const rollbackKey = (nativeId: string) => `dshOverflowRollback:${nativeId}`;
 
 export class DshRemoteTurnEvidence {
-  private readonly observers = new Map<string, { requestId: string; abort: AbortController }>();
+  private readonly observers = new Map<string, { client: DshTypertClient; binding: Binding; abort: AbortController; ready: Promise<boolean> }>();
 
   stopObservation(sessionId: string): void {
     this.observers.get(sessionId)?.abort.abort();
     this.observers.delete(sessionId);
   }
 
-  observe(sessionId: string, runId: string, snapshot: CoworkSessionRecoverySnapshot,
-    onTerminal: (status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted') => void, onLost: () => void, beforeApply?: () => void): boolean {
+  async observe(sessionId: string, runId: string, snapshot: CoworkSessionRecoverySnapshot,
+    onTerminal: (status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted') => void, onLost: () => void, beforeApply?: () => void): Promise<boolean> {
     const client = this.getClient();
     const binding = this.binding(sessionId, snapshot.runId);
-    if (!client || !binding || snapshot.status !== DshRemoteTurnStatus.Running || binding.remoteRunId !== runId
+    if (!client || !binding || snapshot.runId !== binding.runId || snapshot.status !== DshRemoteTurnStatus.Running || binding.remoteRunId !== runId
       || binding.sessionKey !== snapshot.sessionKey || snapshot.gatewayBootId !== DSH_REMOTE_BINDING_VERSION) return false;
-    if (this.observers.get(sessionId)?.requestId === binding.runId) return true;
+    const existing = this.observers.get(sessionId);
+    if (existing?.client === client && existing.binding.runId === binding.runId && existing.binding.remoteRunId === runId
+      && existing.binding.sessionKey === binding.sessionKey) return existing.ready;
     this.stopObservation(sessionId);
     const abort = new AbortController();
-    this.observers.set(sessionId, { requestId: binding.runId, abort });
+    const ready = Promise.withResolvers<boolean>();
+    const timeout = setTimeout(() => {
+      if (this.observers.get(sessionId)?.abort === abort) this.stopObservation(sessionId);
+    }, 4000);
+    timeout.unref();
+    abort.signal.addEventListener('abort', () => {
+      clearTimeout(timeout);
+      ready.resolve(false);
+    }, { once: true });
+    this.observers.set(sessionId, { client, binding, abort, ready: ready.promise });
+    const check = () => {
+      abort.signal.throwIfAborted();
+      beforeApply?.();
+      const current = this.binding(sessionId, binding.runId);
+      if (current?.remoteRunId !== runId || current.sessionKey !== binding.sessionKey || this.getClient() !== client) {
+        throw new Error('DSH observation binding changed');
+      }
+    };
     // Observation cannot start an agent, enqueue input, or resend a pending decision.
     void (async () => {
+      let opened = false;
       let settled = false;
       try {
+        // The wire schema accepts only literal true or omission for assistantStream.
         const stream = client.followSession({ address: { kind: 'session', sessionId: binding.sessionKey },
-          assistantStream: false, activate: false }, abort.signal);
+          activate: false }, abort.signal);
         for await (const frame of stream) {
-          if (abort.signal.aborted || this.binding(sessionId, binding.runId)?.remoteRunId !== runId) return;
+          check();
+          if (!opened && frame.type !== 'snapshot') throw new Error('Missing opening DSH session snapshot');
           const type = (frame.event as { type?: string } | undefined)?.type;
           if (frame.type !== 'snapshot' && type !== 'turn/end' && type !== 'agent/inbox/spliced') continue;
-          const evidence = await this.query(sessionId, binding.runId, beforeApply);
-          beforeApply?.();
-          if (!abort.signal.aborted && evidence?.hasActiveRun === false && (evidence.status === DshRemoteTurnStatus.Cancelled
+          const evidence = await this.query(sessionId, binding.runId, check);
+          check();
+          if (evidence?.hasActiveRun === false && (evidence.status === DshRemoteTurnStatus.Cancelled
             || evidence.status === DshRemoteTurnStatus.Failed || evidence.status === DshRemoteTurnStatus.Interrupted || evidence.status === DshRemoteTurnStatus.Succeeded)) {
             onTerminal(evidence.status);
             settled = true;
             return;
           }
+          // No more events are guaranteed after a terminal frame. If it is
+          // ambiguous or still busy, return control to bounded reconciliation.
+          if (evidence?.status !== DshRemoteTurnStatus.Running) return;
+          if (!opened) {
+            clearTimeout(timeout);
+            opened = true;
+            ready.resolve(true);
+          }
         }
-      } catch { /* A later recovery probe can acquire a fresh read-only stream. */ }
-      finally {
+      } catch (error) {
+        if (!abort.signal.aborted) console.warn('[DshRemoteTurnEvidence] Session observation failed', {
+          sessionId, runId, opened, code: (error as { code?: string })?.code ?? (error instanceof Error ? error.name : undefined),
+        });
+      } finally {
         if (this.observers.get(sessionId)?.abort === abort) {
           this.stopObservation(sessionId);
-          if (!settled) onLost();
+          // An opening failure stays in the existing bounded recovery schedule.
+          if (opened && !settled) onLost();
         }
       }
     })();
-    return true;
+    return await ready.promise && this.observers.get(sessionId)?.abort === abort;
   }
 
   constructor(
     private readonly getStore: () => { remote?: RemoteStore; runSessionTransaction: CoworkStore['runSessionTransaction'];
-      getSession(id: string, limit?: number): { claudeSessionId?: string | null; scheduledTaskId?: string | null } | null | undefined },
+      getSession(id: string, limit?: number): { claudeSessionId?: string | null; scheduledTaskId?: string | null; status?: string } | null | undefined },
     private readonly getClient: () => DshTypertClient | null,
     private readonly applyPage?: (id: string, nativeId: string, requestId: string, events: Record<string, unknown>[]) => void,
   ) {}
@@ -162,7 +197,7 @@ export class DshRemoteTurnEvidence {
 
   /** A late ACK may describe an already finished turn. Observe only the exact admitted steer. */
   async reconcileDesktopSteer(sessionId: string, requestId: string, steerId: string, check: () => void,
-    restore: (runId: string, snapshot: CoworkSessionRecoverySnapshot) => void): Promise<void> {
+    restore: (runId: string, snapshot: CoworkSessionRecoverySnapshot) => boolean | Promise<boolean>): Promise<void> {
     const binding = this.binding(sessionId, requestId);
     const client = this.getClient();
     if (!client || !binding?.localSteerIds?.includes(steerId)) return;
@@ -172,7 +207,9 @@ export class DshRemoteTurnEvidence {
     if (proof.accepted !== true || this.binding(sessionId, requestId)?.remoteRunId !== binding.remoteRunId) return;
     const original = await this.query(sessionId, requestId, check);
     if (original?.hasActiveRun && (proof.status === DshRemoteTurnStatus.Running || proof.status === DshRemoteTurnStatus.Queued)) {
-      restore(binding.remoteRunId, { ...original, status: DshRemoteTurnStatus.Running });
+      if (await restore(binding.remoteRunId, { ...original, status: DshRemoteTurnStatus.Running }) === false) {
+        throw new Error('Could not observe admitted DSH steer');
+      }
     }
   }
 
@@ -250,6 +287,24 @@ export class DshRemoteTurnEvidence {
         return true;
       });
       if (committed && !evidence.hasMore) break;
+    }
+    // A pre-receipt CUA cancellation could clear the program environment and
+    // leave the already delivered *next* turn unresolved without a stop intent.
+    const canRecoverReset = () => store && cowork.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed
+      && store.run(sessionId)?.status === RemoteRunStatus.Reconciling && store.isPriorDesktopDispatch(sessionId, binding.remoteRunId)
+      && store.get(`runCommand:${sessionId}`) === null && !store.get(`inputFence:${sessionId}`);
+    if (beforeApply && evidence.status === DshRemoteTurnStatus.Unknown && evidence.accepted === true
+      && evidence.hasActiveRun === false && evidence.unknownReason === DshRemoteTurnUnknownReason.ForeignInput
+      && evidence.foreignSourceKinds?.length === 1 && evidence.foreignSourceKinds[0] === DshStepContextSource.PtcMode
+      && canRecoverReset()) {
+      const proof = await client.callOps<Evidence & { recoveredCompletedCua?: boolean }>(DshOpsAction.InspectDesktopTurn, {
+        sessionId: binding.sessionKey, requestId: binding.runId, recoverCompletedCua: true,
+      }, AbortSignal.timeout(4_000));
+      beforeApply();
+      const current = this.binding(sessionId, binding.runId);
+      if (current?.sessionKey !== binding.sessionKey || current.remoteRunId !== binding.remoteRunId) return null;
+      if (proof.recoveredCompletedCua && proof.turn === evidence.turn && proof.hasActiveRun === false && canRecoverReset()
+        && proof.status === DshRemoteTurnStatus.Succeeded) evidence = proof;
     }
     const status = evidence.status === DshRemoteTurnStatus.Queued ? DshRemoteTurnStatus.Running : evidence.status;
     // An accepted turn can disappear with a damaged journal tail. Only a previous

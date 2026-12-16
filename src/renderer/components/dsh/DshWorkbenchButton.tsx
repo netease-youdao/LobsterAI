@@ -13,6 +13,7 @@ import { WorkbenchResultKind, workbenchResultKind } from './workbenchResults';
 interface Props {
   sessionId: string;
   history?: WorkbenchResultKind;
+  initialTabId?: string;
 }
 
 const t = (key: string) => i18nService.t(key);
@@ -115,7 +116,7 @@ function DesignHelp() {
   );
 }
 
-function Workbench({ sessionId, history, close }: Props & { close: () => void }) {
+export function DshWorkbenchOverlay({ sessionId, history, initialTabId, close }: Props & { close: () => void }) {
   const [viewId] = useState(() => crypto.randomUUID());
   const [result, setResult] = useState<WorkbenchResult>();
   const [busy, setBusy] = useState(true);
@@ -147,7 +148,7 @@ function Workbench({ sessionId, history, close }: Props & { close: () => void })
     const observer = new ResizeObserver(resize);
     observer.observe(bar);
     window.addEventListener('resize', resize);
-    void navigate();
+    void navigate(initialTabId);
     return () => {
       attempts.current++;
       observer.disconnect();
@@ -155,7 +156,7 @@ function Workbench({ sessionId, history, close }: Props & { close: () => void })
       unsubscribe();
       api.hide(viewId);
     };
-  }, [api, close, navigate, viewId]);
+  }, [api, close, initialTabId, navigate, viewId]);
 
   return createPortal(
     <div role="dialog" aria-modal="true" aria-label={t('dshWorkbench')}
@@ -217,7 +218,7 @@ export function DshWorkbenchHistoryButton({ sessionId, items }: { sessionId: str
   return kind ? <DshWorkbenchButton sessionId={sessionId} history={kind} /> : null;
 }
 
-export function DshWorkbenchButton({ sessionId, history }: Props) {
+export function DshWorkbenchButton({ sessionId, history, initialTabId }: Props) {
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
   const label = t(history ? 'dshWorkbenchHistory' : 'dshWorkbench');
@@ -227,7 +228,7 @@ export function DshWorkbenchButton({ sessionId, history }: Props) {
         <PuzzlePieceIcon className="h-4 w-4" />
         {history && label}
       </button>
-      {open && <Workbench sessionId={sessionId} history={history} close={close} />}
+      {open && <DshWorkbenchOverlay sessionId={sessionId} history={history} initialTabId={initialTabId} close={close} />}
     </>
   );
 }

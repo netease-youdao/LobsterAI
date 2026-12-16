@@ -14,12 +14,15 @@ import {
 import { i18nService } from '../../services/i18n';
 import { getShowcaseCoverImage } from './coverImages';
 
-export const ShowcaseCardThumbnail: React.FC<{ example: HomeShowcaseExample }> = ({ example }) => {
+export const ShowcaseCardThumbnail: React.FC<{
+  example: HomeShowcaseExample;
+  aspectClassName?: string;
+}> = ({ example, aspectClassName = 'aspect-[16/10]' }) => {
   const coverUrl = getShowcaseCoverImage(example.id);
   const [failed, setFailed] = useState(false);
 
   return (
-    <div className="relative aspect-[16/10] w-full overflow-hidden rounded-2xl bg-surface-raised">
+    <div className={`relative ${aspectClassName} w-full overflow-hidden rounded-2xl bg-surface-raised`}>
       {coverUrl && !failed ? (
         <img
           src={coverUrl}

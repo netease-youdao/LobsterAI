@@ -83,6 +83,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-app-boot', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    ['dsh-config-editor', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    ['dsh-api-session-controller', 'if (!process.env.LOBSTERAI_DSH_BRIDGE_URL) this.ctx.agentDefaultModel.saveSelection(selected)'],
+    ['dsh-app-boot', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
+    ['dsh-atomic-write', 'flush: !!lobsterProfile'],
+  ].map(([pkg, expect]) => ({
+    patch: '21-profile-recovery.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
   {
     patch: '20-gateway-retry.cjs',
     file: 'node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js',
@@ -222,12 +234,19 @@ const PATCH_SENTINELS = [
     expect: 'plugin:lobsterai/quiet-job-receipt',
     occurrences: 1,
   },
-  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder'].map((pkg) => ({
+  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder', 'dsh-tool-registry-ptc'].map((pkg) => ({
     patch: '06-remote-passive-context.cjs',
     file: 'node_modules/@deepseek-ai/' + pkg + '/lib/index.js',
     expect: 'plugin:lobsterai/passive-context',
     occurrences: 1,
   })),
+  {
+    patch: '06-remote-passive-context.cjs',
+    platform: 'darwin',
+    file: 'node_modules/@deepseek-ai/dsh-cua-macos/lib/index.js',
+    expect: 'plugin:lobsterai/passive-context',
+    occurrences: 1,
+  },
   {
     patch: '08-attest-requested-skill.cjs',
     file: 'node_modules/@deepseek-ai/dsh-tool-skill/lib/index.js',
@@ -706,6 +725,7 @@ function directorySize(dir) {
 
 function assertPatchesLanded({ quiet = false } = {}) {
   for (const sentinel of PATCH_SENTINELS) {
+    if (sentinel.platform && sentinel.platform !== target.platform) continue;
     const filePath = path.join(outDir, ...sentinel.file.split('/'));
     if (!fs.existsSync(filePath)) {
       fail(`Patch ${sentinel.patch} target is missing: ${sentinel.file}`);

@@ -226,7 +226,7 @@ LobsterAI/
 
 ### 桌面端（macOS & Windows）
 
-**环境要求：** Node.js `>=24.22.3 <25`、npm `>=11.17.0 <12`、Git 和 `tar`。（`better-sqlite3@13.0.3` 已自带预编译 N-API 二进制文件，Windows 下不需要 Visual Studio C++ Build Tools。）
+**环境要求：** Node.js `>=24.22.3 <25`、npm `>=11.17.0 <12`、Git 和 `tar`。（`.npmrc` 启用了 `engine-strict=true`，其他版本的 Node.js 或 npm 会在安装时报错；旧版 npm 可运行 `npm install -g npm@11.17.0` 升级。）
 
 ```bash
 git clone https://github.com/netease-youdao/LobsterAI.git
@@ -237,6 +237,8 @@ npm install
 npm run electron:dev
 ```
 
+- 无需全局安装 `pnpm`（DSH 运行时构建会自动打包 `package.json` 锁定的 `pnpm`）；`better-sqlite3` 自带预编译 N-API 二进制文件，Windows 下执行 `npm install` 或 `electron:dev` 不需要 Visual Studio C++ Build Tools。
+- 在已有本地仓库拉取 DSH 升级后，请先确认 Node.js 满足 `>=24.22.3 <25`，再重新执行 `npm install`（或 `npm ci`）使 `electron` 与 `package.json` 锁定版本一致（该版本提供 DSH 实际运行的内置 Node.js）；随后 `npm run electron:dev` 会自动重建 `vendor/dsh-runtime/current`。
 - 可用 `DSH_NPM_REGISTRY=<地址>` 覆盖拉取 `@deepseek-ai/dsh` 的 npm registry，用 `DSH_FORCE_BUILD=1` 强制重建运行时。
 - 调整运行时或补丁后，可依次执行验证：`npm run dsh:runtime:verify` · `npm run dsh:upgrade-check` · `npm run dsh:e2e`。
 
@@ -266,7 +268,7 @@ cd apps/android
 
 ### 打包桌面端安装程序
 
-请在与目标操作系统和架构一致的机器上打包，确保原生依赖匹配；构建产物输出到 `release/`。
+请在与目标操作系统和架构一致的机器上打包，确保原生依赖匹配；构建产物输出到 `release/`。在 Windows 上，`dist:win` 还会编译打过补丁的 `selection-hook` 原生模块（`build:selection-hook`），需要安装 Visual Studio C++ Build Tools（“使用 C++ 的桌面开发”）。
 
 ```bash
 npm ci

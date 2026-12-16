@@ -1,0 +1,153 @@
+// Cross-process constants and contracts for DSH session-level plugin extensions
+// (conversation views, right-sidebar tabs, and session header actions).
+
+export const SessionExtensionKind = {
+  ConversationView: 'conversation-view',
+  RightSidebarTab: 'right-sidebar-tab',
+  HeaderActionGroup: 'header-action-group',
+} as const;
+export type SessionExtensionKind =
+  typeof SessionExtensionKind[keyof typeof SessionExtensionKind];
+
+export const BuiltinSessionViewId = {
+  Chat: 'chat',
+  Trajectory: 'trajectory',
+  Stats: 'stats',
+} as const;
+export type BuiltinSessionViewId =
+  typeof BuiltinSessionViewId[keyof typeof BuiltinSessionViewId];
+
+export const SessionExtensionIpc = {
+  List: 'dshHost:sessionExtensions:list',
+  Changed: 'dshHost:sessionExtensions:changed',
+  RuntimeCatalog: 'dshHost:sessionExtensions:runtimeCatalog',
+} as const;
+export type SessionExtensionIpc =
+  typeof SessionExtensionIpc[keyof typeof SessionExtensionIpc];
+
+export const SessionViewReadyState = {
+  Loading: 'loading',
+  Slow: 'slow',
+  Ready: 'ready',
+  Missing: 'missing',
+  Error: 'error',
+} as const;
+export type SessionViewReadyState =
+  typeof SessionViewReadyState[keyof typeof SessionViewReadyState];
+
+export const SessionExtensionUiEvent = {
+  SettingsChanged: 'dsh:sessionExtensionSettingsChanged',
+  OpenSettings: 'dsh:openSessionExtensionSettings',
+} as const;
+export type SessionExtensionUiEvent =
+  typeof SessionExtensionUiEvent[keyof typeof SessionExtensionUiEvent];
+
+export const DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY = 'dsh.plugins.sessionExtensionSettings';
+export const DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY = 'dsh.plugins.sessionExtensionRuntimeCache';
+export const MAX_PINNED_SESSION_VIEWS = 2;
+export const UNATTRIBUTED_HEADER_ACTIONS_ID = 'dsh-plugin-header-actions';
+export const SESSION_EXTENSION_ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
+
+export function isValidSessionExtensionId(value: unknown): value is string {
+  return typeof value === 'string' && SESSION_EXTENSION_ID_PATTERN.test(value);
+}
+
+export type SessionExtensionLocale = 'zh' | 'en';
+
+export interface LocalizedLabelMap {
+  zh?: string;
+  en?: string;
+}
+
+export interface StaticConversationViewMeta {
+  id: string;
+  label?: LocalizedLabelMap;
+  order?: number;
+}
+
+export interface StaticRightSidebarTabMeta {
+  id: string;
+  kind?: string;
+  label?: LocalizedLabelMap;
+}
+
+export interface DshPluginSessionCapabilities {
+  conversationViews?: StaticConversationViewMeta[];
+  rightSidebarTabs?: StaticRightSidebarTabMeta[];
+  hasHeaderActions?: boolean;
+  hasWorkbenchFeatures?: boolean;
+}
+
+export interface RuntimeSessionViewEntry {
+  id: string;
+  label: string;
+  order: number;
+}
+
+export interface RuntimeSidebarTabEntry {
+  id: string;
+  kind: string;
+  title: string;
+}
+
+export interface RuntimeSessionCatalogPayload {
+  locale?: SessionExtensionLocale;
+  views: RuntimeSessionViewEntry[];
+  tabs: RuntimeSidebarTabEntry[];
+  headerActionCount: number;
+  /** True when the sender had access to `sidebarRightTabs` (e.g. workbench client). */
+  hasTabsInfo: boolean;
+}
+
+export interface SessionExtensionItem {
+  id: string;
+  kind: SessionExtensionKind;
+  label: string;
+  localizedLabel?: LocalizedLabelMap;
+  pluginName?: string;
+  pluginTitle?: LocalizedLabelMap;
+  builtin: boolean;
+  order: number;
+  targetKey?: string;
+  verifiedAtRuntime: boolean;
+}
+
+export interface SessionExtensionCatalogSnapshot {
+  version: number;
+  runtimeVersion: string;
+  pluginsFingerprint: string;
+  items: SessionExtensionItem[];
+  hasWorkbenchFeatures: boolean;
+  runtimeCalibrated: boolean;
+  /** True when built from pre-boot fallback metadata before live DSH host plugins load. */
+  provisional?: boolean;
+}
+
+export interface DshSessionExtensionSettings {
+  enabled: boolean;
+  builtinViews: {
+    trajectory: boolean;
+    stats: boolean;
+  };
+  pinnedViewIds: string[];
+  alwaysShowWorkbench: boolean;
+}
+
+export const DEFAULT_DSH_SESSION_EXTENSION_SETTINGS: DshSessionExtensionSettings = {
+  enabled: true,
+  builtinViews: {
+    trajectory: false,
+    stats: false,
+  },
+  pinnedViewIds: [],
+  alwaysShowWorkbench: false,
+};
+
+export const EMPTY_SESSION_EXTENSION_CATALOG: SessionExtensionCatalogSnapshot = {
+  version: 0,
+  runtimeVersion: '',
+  pluginsFingerprint: '',
+  items: [],
+  hasWorkbenchFeatures: false,
+  runtimeCalibrated: false,
+};

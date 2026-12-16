@@ -1,6 +1,21 @@
+import {
+  BuiltinSessionViewId,
+  type RuntimeSessionCatalogPayload,
+  type RuntimeSessionViewEntry,
+  type RuntimeSidebarTabEntry,
+  SESSION_EXTENSION_ID_PATTERN,
+} from '../../../shared/dshEngine/sessionExtensions';
 import type { WorkbenchRequest, WorkbenchTab } from '../../../shared/dshEngine/workbench';
 
-const ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
+const ID_PATTERN = SESSION_EXTENSION_ID_PATTERN;
+const MAX_RUNTIME_CATALOG_ITEMS = 24;
+const MAX_HEADER_ACTION_COUNT = 64;
+const BUILTIN_PACKAGE_PREFIX = '@deepseek-ai/';
+
+function cleanLabel(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 80);
+}
 
 export function validWorkbenchRequest(input: unknown): input is WorkbenchRequest {
   const request = input as Partial<WorkbenchRequest> | null;
@@ -14,12 +29,59 @@ export function validWorkbenchRequest(input: unknown): input is WorkbenchRequest
 export function workbenchTabs(value: unknown): WorkbenchTab[] {
   if (!Array.isArray(value)) return [];
   const tabs = new Map<string, WorkbenchTab>();
-  for (const item of value.slice(0, 24)) {
+  for (const item of value.slice(0, MAX_RUNTIME_CATALOG_ITEMS)) {
     if (typeof item?.id !== 'string' || !ID_PATTERN.test(item.id) || typeof item.title !== 'string') continue;
-    const title = item.title.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 80);
+    const title = cleanLabel(item.title);
     if (title && !tabs.has(item.id)) tabs.set(item.id, { id: item.id, title });
   }
   return [...tabs.values()];
+}
+
+export function sanitizeRuntimeSessionCatalog(value: unknown): RuntimeSessionCatalogPayload | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const rawLocale = typeof record.locale === 'string' ? record.locale.trim().toLowerCase() : '';
+  const locale = rawLocale.startsWith('zh') ? 'zh' : (rawLocale.startsWith('en') ? 'en' : undefined);
+
+  const viewsMap = new Map<string, RuntimeSessionViewEntry>();
+  if (Array.isArray(record.views)) {
+    for (const raw of record.views.slice(0, MAX_RUNTIME_CATALOG_ITEMS)) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      if (typeof item.id !== 'string' || !ID_PATTERN.test(item.id)) continue;
+      if (item.id === BuiltinSessionViewId.Chat || viewsMap.has(item.id)) continue;
+      const label = cleanLabel(item.label) || item.id;
+      const order = typeof item.order === 'number' && Number.isFinite(item.order) ? item.order : 100;
+      viewsMap.set(item.id, { id: item.id, label, order });
+    }
+  }
+
+  const tabsMap = new Map<string, RuntimeSidebarTabEntry>();
+  if (Array.isArray(record.tabs)) {
+    for (const raw of record.tabs.slice(0, MAX_RUNTIME_CATALOG_ITEMS)) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      if (typeof item.id !== 'string' || !ID_PATTERN.test(item.id)) continue;
+      if (item.id.startsWith(BUILTIN_PACKAGE_PREFIX) || tabsMap.has(item.id)) continue;
+      const title = cleanLabel(item.title);
+      if (!title) continue;
+      const kind = typeof item.kind === 'string' && ID_PATTERN.test(item.kind) ? item.kind : item.id;
+      tabsMap.set(item.id, { id: item.id, kind, title });
+    }
+  }
+
+  const rawCount = typeof record.headerActionCount === 'number' && Number.isFinite(record.headerActionCount)
+    ? Math.floor(record.headerActionCount)
+    : 0;
+  const headerActionCount = Math.max(0, Math.min(MAX_HEADER_ACTION_COUNT, rawCount));
+
+  return {
+    ...(locale ? { locale } : {}),
+    views: [...viewsMap.values()],
+    tabs: [...tabsMap.values()],
+    headerActionCount,
+    hasTabsInfo: record.hasTabsInfo === true,
+  };
 }
 
 // Only copy a single slash command, never arguments, descriptions, or control characters.

@@ -5,6 +5,7 @@ import { dialog, ipcMain, type WebContents } from 'electron';
 
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../../../shared/remote/connections';
 import { type RemoteConfigureRequest, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, RemoteSettingsError, type RemoteSettingsState } from '../../../shared/remote/constants';
+import { type DesktopDeliveryRequest, DesktopDeliveryState } from '../../../shared/remote/desktopDelivery';
 import { RemoteTelemetryEvent, RemoteTelemetryIpc } from '../../../shared/remote/telemetry';
 import { validRemoteTelemetryUi } from '../../../shared/remote/telemetryUi';
 import { sameOwner } from '../../remote/canonical';
@@ -34,6 +35,15 @@ export function registerRemoteHandlers(deps: {
   const { owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, state: readRemoteState, bridge: initializeRemoteBridge } = deps;
   let disableRevision = 0;
   const handle = mainWindowHandler(deps.sender);
+  handle(RemoteIpc.DesktopDelivery, async (_event, input: DesktopDeliveryRequest) => {
+    const epoch = getRemoteAccountEpoch(), owner = getCurrentRemoteOwner();
+    const current = () => !!owner && !!epoch && input?.expectedAccountEpoch === epoch
+      && epoch === getRemoteAccountEpoch() && sameOwner(owner, getCurrentRemoteOwner());
+    const unavailable = { state: DesktopDeliveryState.Unavailable };
+    if (!current() || deps.hasBridge?.() === false) return unavailable;
+    const result = await initializeRemoteBridge().desktopDelivery(input, current);
+    return current() ? result : unavailable;
+  });
   handle(RemoteIpc.State, (_event, details?: boolean) => {
     if (details === true) deps.sampleDisplay();
     return deps.controller()?.state() ?? readRemoteState();

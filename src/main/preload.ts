@@ -130,6 +130,7 @@ import {
   type CoworkSideChatStreamPermissionResolvedEvent,
   type CoworkSideChatStreamStatusEvent,
 } from '../shared/cowork/sideChat';
+import type { CoworkSteerRequest } from '../shared/cowork/steer';
 import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
@@ -151,6 +152,10 @@ import { CompanionResultIpc } from '../shared/desktopCompanion/results';
 import { CompanionScreenshotIpc } from '../shared/desktopCompanion/screenshot';
 import { DialogIpc } from '../shared/dialog/constants';
 import { DshHostIpc } from '../shared/dshEngine/hostConstants';
+import {
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionIpc,
+} from '../shared/dshEngine/sessionExtensions';
 import { type WorkbenchApi, WorkbenchIpc } from '../shared/dshEngine/workbench';
 import {
   EnterpriseAccountIpcChannel,
@@ -229,6 +234,7 @@ import {
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
 import { type RemoteConfigureRequest, RemoteIpc, type RemoteReadEvent, type RemoteReadRequest, type RemoteSettingsState } from '../shared/remote/constants';
+import type { DesktopDeliveryRequest } from '../shared/remote/desktopDelivery';
 import { RemoteTelemetryIpc } from '../shared/remote/telemetry';
 import type { RemoteTelemetryUiInput } from '../shared/remote/telemetryUi';
 import {
@@ -263,6 +269,7 @@ import type {
   SkinSetBackdropVisibilityResponse,
 } from '../shared/skin/types';
 import { SubscriptionTrialIpc } from '../shared/subscriptionTrial/constants';
+import { type TerminalBridge, TerminalIpc } from '../shared/terminal/constants';
 import { createMessageSpeechBridge } from './conversation/messageSpeechPreload';
 import { createLanguageToolsBridge } from './desktopCompanion/languageToolsPreload';
 import { createImageEditingBridge } from './imageEditingPreload';
@@ -386,6 +393,7 @@ contextBridge.exposeInMainWorld('electron', {
     },
     telemetry: (input: RemoteTelemetryUiInput) => ipcRenderer.send(RemoteTelemetryIpc.Ui, input),
     state: (details?: boolean) => ipcRenderer.invoke(RemoteIpc.State, details),
+    desktopDelivery: (input: DesktopDeliveryRequest) => ipcRenderer.invoke(RemoteIpc.DesktopDelivery, input),
     queryConnections: (input: RemoteConnectionsRequest) => ipcRenderer.invoke(RemoteIpc.Connections, input),
     removeConnection: (input: RemoteConnectionRemoveRequest) => ipcRenderer.invoke(RemoteIpc.RemoveConnection, input),
     resumeCurrentConnection: (input: RemoteConnectionResumeRequest) => ipcRenderer.invoke(RemoteIpc.ResumeConnection, input),
@@ -1047,7 +1055,7 @@ contextBridge.exposeInMainWorld('electron', {
         return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamPermissionResolved, handler);
       },
     },
-    submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) =>
+    submitSteer: (options: CoworkSteerRequest) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubmitSteer, options),
     runGoalCommand: (options: { sessionId: string; command: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GoalCommand, options),
@@ -2110,6 +2118,22 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener('xai-oauth:device-code', handler);
     },
   },
+  terminal: {
+    list: session => ipcRenderer.invoke(TerminalIpc.List, session),
+    shells: session => ipcRenderer.invoke(TerminalIpc.Shells, session),
+    create: (session, shell, preferred) => ipcRenderer.invoke(TerminalIpc.Create, session, shell, preferred),
+    rename: (session, id, title) => ipcRenderer.invoke(TerminalIpc.Rename, session, id, title),
+    close: (session, id) => ipcRenderer.invoke(TerminalIpc.Close, session, id),
+    attach: (session, id, view) => ipcRenderer.send(TerminalIpc.Attach, session, id, view),
+    detach: view => ipcRenderer.send(TerminalIpc.Detach, view),
+    input: (view, input) => ipcRenderer.send(TerminalIpc.Input, view, input),
+    rendered: (view, sequence) => ipcRenderer.send(TerminalIpc.Rendered, view, sequence),
+    onFrame: callback => {
+      const handler = (_event: unknown, ...args: Parameters<typeof callback>) => callback(...args);
+      ipcRenderer.on(TerminalIpc.Frame, handler);
+      return () => ipcRenderer.removeListener(TerminalIpc.Frame, handler);
+    },
+  } satisfies TerminalBridge,
   dshHost: {
     workbench: {
       open: request => ipcRenderer.invoke(WorkbenchIpc.Open, request),
@@ -2233,6 +2257,15 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(DshHostIpc.PluginsChanged, handler);
       return () => {
         ipcRenderer.removeListener(DshHostIpc.PluginsChanged, handler);
+      };
+    },
+    listSessionExtensions: () => ipcRenderer.invoke(SessionExtensionIpc.List),
+    onSessionExtensionsChanged: (listener: (catalog: SessionExtensionCatalogSnapshot) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, catalog: SessionExtensionCatalogSnapshot) =>
+        listener(catalog);
+      ipcRenderer.on(SessionExtensionIpc.Changed, handler);
+      return () => {
+        ipcRenderer.removeListener(SessionExtensionIpc.Changed, handler);
       };
     },
     getPluginRegistries: () => ipcRenderer.invoke(DshHostIpc.GetPluginRegistries),

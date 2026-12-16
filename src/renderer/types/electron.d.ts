@@ -143,6 +143,7 @@ import type {
   CoworkSideChatStreamPermissionResolvedEvent,
   CoworkSideChatStreamStatusEvent,
 } from '../../shared/cowork/sideChat';
+import type { CoworkSteerRequest, CoworkSteerResponse } from '../../shared/cowork/steer';
 import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
@@ -510,6 +511,7 @@ interface CoworkPermissionRequest {
 type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 interface OpenClawEngineStatus {
+  profileRecovery?: import('../../shared/dshEngine/pluginRecovery').DshProfileRecoveryState;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -1261,20 +1263,7 @@ interface IElectronAPI {
       onStreamPermission: (callback: (data: CoworkSideChatPermissionRequest) => void) => () => void;
       onStreamPermissionResolved: (callback: (data: CoworkSideChatStreamPermissionResolvedEvent) => void) => () => void;
     };
-    submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) => Promise<{
-      success: boolean;
-      status: 'pending' | 'accepted' | 'rejected';
-      clientSteerId: string;
-      error?: string;
-      reason?:
-        | 'no_active_turn'
-        | 'not_streaming'
-        | 'context_maintenance'
-        | 'runtime_unsupported'
-        | 'runtime_rejected'
-        | 'empty_input'
-        | 'unknown';
-    }>;
+    submitSteer: (options: CoworkSteerRequest) => Promise<CoworkSteerResponse>;
     runGoalCommand: (options: { sessionId: string; command: string }) => Promise<{
       success: boolean;
       goal?: CoworkGoal | null;
@@ -2630,6 +2619,7 @@ interface IElectronAPI {
       }) => void,
     ) => () => void;
   };
+  terminal: import('../../shared/terminal/constants').TerminalBridge;
   dshHost: {
     workbench: import('../../shared/dshEngine/workbench').WorkbenchApi;
     getSessionRecovery: (sessionId: string) => Promise<import('../../shared/dshEngine/hostConstants').DshSessionRecovery | null>;
@@ -2760,6 +2750,13 @@ interface IElectronAPI {
     }) => Promise<DshHostPluginUpdateOutcome>;
     onPluginUpdateState: (listener: (progress: DshHostPluginUpdateProgress) => void) => () => void;
     onPluginsChanged: (listener: (change: { reason?: string }) => void) => () => void;
+    listSessionExtensions: () => Promise<{
+      ok: boolean;
+      catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot;
+    }>;
+    onSessionExtensionsChanged: (
+      listener: (catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot) => void,
+    ) => () => void;
     getPluginRegistries: () => Promise<{
       ok: boolean;
       registry?: string | null;

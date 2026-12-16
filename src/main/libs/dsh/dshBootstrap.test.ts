@@ -48,10 +48,12 @@ import {
   DECISION_EVALUATE_TOOL_NAME,
   DecisionModelProvider,
 } from '../../../shared/decisionModel/constants';
-import { DshHostPhase } from '../../../shared/dshEngine/hostConstants';
+import { DshHostPhase, DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState as State } from '../../../shared/dshEngine/pluginRecovery';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
+  OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
 import { type DecisionModelConfig, DEFAULT_DECISION_MODEL_CONFIG } from '../decisionModelConfig';
 import { type LoopbackBlockCheck, LoopbackSelfTestOutcome } from '../loopbackSelfTest';
@@ -62,6 +64,7 @@ import {
 } from './dshBootstrap';
 import { createDshDecisionToolProvider } from './dshDecisionTool';
 import { DshHostBootTimeoutError } from './dshHostManager';
+import type { DshTypertClient } from './dshTypertClient';
 
 const tempDirs: string[] = [];
 const openDbs: Database.Database[] = [];
@@ -146,6 +149,48 @@ test('preserves Cordis severity and the default levels of ordinary host output',
     await bootstrap.stop();
     db.close();
   }
+});
+
+describe('DSH Quick Repair', () => {
+  test('requires idle confirmation and only reports success once the original profile is usable', async () => {
+    const { bootstrap, db } = createTestBootstrap();
+    const manager = bootstrap.hostManager;
+    const status = { ...manager.getStatus(), phase: DshHostPhase.Ready, profileRecovery: State.BaseConfig };
+    vi.spyOn(manager, 'getStatus').mockReturnValue(status);
+    vi.spyOn(manager, 'isReady').mockReturnValue(true);
+    const callOps = vi.fn().mockResolvedValueOnce({ idle: false }).mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValue({ idle: true });
+    vi.spyOn(manager, 'getClient').mockReturnValue({ callOps } as unknown as DshTypertClient);
+    const restart = vi.spyOn(bootstrap, 'restart').mockResolvedValueOnce({ phase: OpenClawEnginePhase.Running,
+      version: '1', profileRecovery: State.BasePlugin }).mockResolvedValue({ phase: OpenClawEnginePhase.Running,
+      version: '1', profileRecovery: State.Defaults });
+    try {
+      const desktopIdle = () => false;
+      expect(await bootstrap.repair(() => true)).toMatchObject({ success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy });
+      expect(callOps).not.toHaveBeenCalled();
+      for (let i = 0; i < 2; i++) {
+        expect(await bootstrap.repair(desktopIdle)).toMatchObject({
+          success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy, status: { profileRecovery: State.BaseConfig },
+        });
+      }
+      const queuedDuringCheck = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+      expect(await bootstrap.repair(queuedDuringCheck)).toMatchObject({ success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy });
+      expect(restart).not.toHaveBeenCalled();
+      expect(callOps).toHaveBeenCalledWith(DshOpsAction.PluginRecoveryIdle, {}, expect.any(AbortSignal));
+      expect((await bootstrap.repair(desktopIdle)).success).toBe(false);
+      expect(restart).toHaveBeenCalledWith({ repairProfile: true });
+      expect(await bootstrap.repair(desktopIdle)).toMatchObject({
+        success: true, backupPath: path.join(status.profileDir, '.lobsterai-recovery'),
+      });
+      vi.mocked(manager.getStatus).mockReturnValue({ ...status, profileRecovery: State.BaseBlocked });
+      await bootstrap.repair(desktopIdle);
+      expect(restart).toHaveBeenLastCalledWith({ repairProfile: false });
+    } finally {
+      vi.restoreAllMocks();
+      await bootstrap.stop();
+      db.close();
+    }
+  });
 });
 
 describe('DshBootstrap startup deduplication and initial config sync gate', () => {

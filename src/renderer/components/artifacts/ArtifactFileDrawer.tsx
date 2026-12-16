@@ -16,6 +16,7 @@ import type { Artifact } from '@/types/artifact';
 
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import { ArtifactPreviewGlobeIcon } from './ArtifactPreviewIdentity';
+import { DesktopDeliveryButton } from './DesktopDeliveryButton';
 import {
   getPreviewCardDescriptor,
   PreviewCardIconKind,
@@ -120,6 +121,7 @@ const ArtifactFileDrawer: React.FC<ArtifactFileDrawerProps> = ({
             </button>
           )}
         </div>
+        {isOpen && <DesktopDeliveryButton key={sessionId} sessionId={sessionId} />}
         <button
           type="button"
           onClick={onClose}
