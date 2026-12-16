@@ -3,7 +3,6 @@ import {
   ArrowsRightLeftIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  PresentationChartBarIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import React, { useEffect, useRef, useState } from 'react';
@@ -13,6 +12,9 @@ import {
   PPT_HOME_SLIDE_COUNT_PRESETS,
   type PptHomeDraft,
 } from '../../services/pptHomeDraft';
+import PptLibraryTemplateThumb from './PptLibraryTemplateThumb';
+import PptTemplateCoverArt from './PptTemplateCoverArt';
+import { TemplateCoverSize } from './templateCoverModel';
 
 interface PptDraftChipProps {
   draft: PptHomeDraft;
@@ -34,9 +36,19 @@ function StyleThumb({ draft, size }: { draft: PptHomeDraft; size: 'sm' | 'lg' })
       />
     );
   }
+  const coverSize = size === 'sm' ? TemplateCoverSize.Pill : TemplateCoverSize.Compact;
   return (
-    <span className={`${box} flex shrink-0 items-center justify-center bg-gradient-to-br from-primary-muted to-surface-raised text-primary ring-1 ring-inset ring-primary/15`}>
-      <PresentationChartBarIcon aria-hidden="true" className={size === 'sm' ? 'h-3 w-3' : 'h-4 w-4'} />
+    <span className={`${box} relative block shrink-0 overflow-hidden bg-surface-raised ring-1 ring-inset ring-black/[0.08] dark:ring-white/[0.12]`}>
+      {draft.libraryRevision ? (
+        <PptLibraryTemplateThumb
+          revision={draft.libraryRevision}
+          project={draft.libraryProject ?? ''}
+          size={coverSize}
+          cacheOnly
+        />
+      ) : (
+        <PptTemplateCoverArt seed={draft.label} size={coverSize} />
+      )}
     </span>
   );
 }

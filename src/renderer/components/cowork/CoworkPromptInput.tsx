@@ -509,6 +509,8 @@ interface CoworkPromptInputProps {
   onDshAgentPresetChange?: (presetId: string) => void;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
+  /** Optional replacement for the centered footer row below the active-session composer. */
+  readOnlyContextFooter?: React.ReactNode;
   onManageSkills?: () => void;
   onManageKits?: () => void;
   sessionId?: string;
@@ -566,6 +568,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onDshAgentPresetChange,
       showReadOnlyContext = false,
       readOnlyContextTrailingText,
+      readOnlyContextFooter,
       onManageSkills,
       onManageKits,
       sessionId,
@@ -887,7 +890,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       : isLarge
         ? useHomeContextLayout
           ? hasAttachments ? 34 : 52
-          : hasAttachments ? 38 : 60
+          : 38
         : 24;
   const maxHeight = isCompact ? 96 : narrow ? 240 : 200;
 
@@ -2404,7 +2407,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const textareaClass = isCompact
     ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/80 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] pt-2`
     : isLarge
-    ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/80 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
+    ? `w-full resize-none bg-transparent px-4 ${useHomeContextLayout ? 'pb-2' : 'pb-1'} text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/80 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
       useHomeContextLayout
         ? `${narrow ? 'pt-2' : 'pt-3'} text-sm leading-[var(--lobster-leading-prompt)]`
         : 'pt-2.5 text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]'
@@ -3959,16 +3962,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     );
   };
 
-  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout && readOnlyContextTrailingText ? (
-    <div
-      data-session-footer-row="true"
-      className="mt-1.5 flex min-h-4 items-center justify-center px-4"
-    >
-      <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
-        {readOnlyContextTrailingText}
-      </span>
-    </div>
-  ) : null;
+  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout
+    ? (readOnlyContextFooter ?? (readOnlyContextTrailingText ? (
+      <div
+        data-session-footer-row="true"
+        className="mt-1.5 flex min-h-4 items-center justify-center px-4"
+      >
+        <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+          {readOnlyContextTrailingText}
+        </span>
+      </div>
+    ) : null))
+    : null;
 
   const homeContextSelectors = useHomeContextLayout ? (
     <div
@@ -4303,7 +4308,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               {steerPreview}
               {sessionGoalStatusBar}
               {renderMentionTextarea({
-                rows: isCompact ? 1 : 2,
+                rows: 1,
                 placeholder: textareaPlaceholder,
                 style: { minHeight: `${minHeight}px` },
               })}

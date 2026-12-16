@@ -1,6 +1,5 @@
 import {
   ArchiveBoxArrowDownIcon,
-  ArrowDownIcon,
   ComputerDesktopIcon,
   DocumentArrowDownIcon,
   ExclamationTriangleIcon,
@@ -255,6 +254,7 @@ import {
   shouldKeepBottomOnViewportResize,
   shouldLoadNewerConversationMessages,
 } from './conversationScrollPolicy';
+import ConversationScrollToBottomButton from './ConversationScrollToBottomButton';
 import {
   applyConversationSearchHighlights,
   clearConversationSearchHighlights,
@@ -332,7 +332,6 @@ import {
   mergeCoworkTextExportMessages,
 } from './sessionExport';
 import SessionHeaderExtensionBar from './SessionHeaderExtensionBar';
-import SessionLiveTelemetryPill from './SessionLiveTelemetryPill';
 import {
   CoworkSessionViewMode,
   extractDshSessionId,
@@ -343,6 +342,7 @@ import {
   resolveSessionRecoveryPresentation,
   SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT,
 } from './sessionRecoveryPresentation';
+import { SessionFooterRow } from './SessionTelemetryBar';
 import {
   getOpenSideChatTabTitle,
   isDefaultSideChatTitle,
@@ -7529,6 +7529,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       usage={contextUsage}
                       isPerformancePinned={isLiveTelemetryVisible}
                       onTogglePerformancePin={handleToggleLiveTelemetryVisible}
+                      onOpenStats={sessionExtensions.layout.canOpenStatsView
+                        ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
+                        : undefined}
                       onOpenWorkingDirectory={sessionWorkingDirectory
                         ? () => { void openWorkspaceDirectoryInSystem(sessionWorkingDirectory); }
                         : undefined}
@@ -8045,7 +8048,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </div>
               </div>
             )}
-            <div className={hasDockedInteraction ? 'h-4' : 'h-20'} />
+            <div className={hasDockedInteraction ? 'h-4' : 'h-10'} />
           </div>
         </div>
 
@@ -8060,40 +8063,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           />
         )}
         {!exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
-          <div className="pointer-events-none absolute bottom-3 left-0 right-0 z-20 flex items-center justify-center gap-2 px-3">
-            {shouldShowScrollToBottom && (
-              <button
-                type="button"
-                onClick={handleScrollToBottom}
-                onWheel={handleScrollToBottomWheel}
-                className={hasNewProgressBelow
-                  ? 'pointer-events-auto inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-primary/40 bg-background/95 px-3 text-xs font-medium text-foreground shadow-[0_3px_12px_rgba(15,23,42,0.16)] backdrop-blur-sm transition-colors hover:bg-surface-raised dark:shadow-[0_4px_16px_rgba(0,0,0,0.42)]'
-                  : 'pointer-events-auto inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-background text-foreground/85 shadow-[0_2px_10px_rgba(15,23,42,0.12)] transition-colors hover:bg-surface-raised hover:text-foreground dark:shadow-[0_2px_14px_rgba(0,0,0,0.36)]'}
-                aria-label={i18nService.t(hasNewProgressBelow ? 'coworkNewProgressScrollToBottom' : 'coworkScrollToBottom')}
-                title={i18nService.t('coworkScrollToBottom')}
-              >
-                {hasNewProgressBelow && (
-                  <>
-                    <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
-                    <span>{i18nService.t('coworkNewProgressScrollToBottom')}</span>
-                  </>
-                )}
-                <ArrowDownIcon className={hasNewProgressBelow ? 'h-3.5 w-3.5 stroke-[2.2]' : 'h-4 w-4 stroke-[2.1]'} />
-              </button>
-            )}
-            {!isArtifactPanelExpanded && (
-              <SessionLiveTelemetryPill
-                sessionId={currentSession.id}
-                usage={contextUsage}
-                isStreaming={isStreaming}
-                visible={isLiveTelemetryVisible}
-                onToggleVisible={handleToggleLiveTelemetryVisible}
-                onOpenStats={sessionExtensions.layout.canOpenStatsView
-                  ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
-                  : undefined}
-              />
-            )}
-          </div>
+          <ConversationScrollToBottomButton
+            visible={shouldShowScrollToBottom}
+            hasNewProgress={hasNewProgressBelow}
+            scrollContainerRef={scrollContainerRef}
+            onClick={handleScrollToBottom}
+            onWheel={handleScrollToBottomWheel}
+          />
         )}
       </div>
 
@@ -8329,6 +8305,19 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             showNewUserWelcomeLoginOverlay={isNewUserWelcomeSession}
             enablePageFileDrop={true}
             readOnlyContextTrailingText={isArtifactPanelExpanded ? undefined : i18nService.t('aiGeneratedDisclaimer')}
+            readOnlyContextFooter={isArtifactPanelExpanded ? undefined : (
+              <SessionFooterRow
+                disclaimer={i18nService.t('aiGeneratedDisclaimer')}
+                sessionId={currentSession.id}
+                usage={contextUsage}
+                isStreaming={isStreaming}
+                showTelemetry={isLiveTelemetryVisible}
+                onToggleTelemetryVisible={handleToggleLiveTelemetryVisible}
+                onOpenStats={sessionExtensions.layout.canOpenStatsView
+                  ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
+                  : undefined}
+              />
+            )}
             workingDirectory={currentSession?.cwd ?? ''}
             sessionId={currentSession?.id}
             goal={!remoteManaged ? currentSession?.goal : null}

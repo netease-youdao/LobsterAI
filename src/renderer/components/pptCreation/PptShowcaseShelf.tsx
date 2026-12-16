@@ -6,7 +6,6 @@ import {
   EllipsisHorizontalIcon,
   EyeIcon,
   MapPinIcon,
-  PresentationChartBarIcon,
 } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -55,7 +54,14 @@ import { getShowcaseCoverImage } from '../homeShowcase/coverImages';
 import { ShowcaseCardThumbnail } from '../homeShowcase/ShowcasePreviewCard';
 import PptCoverWizard, { type PptCoverSeed, type PptCoverSession } from './PptCoverWizard';
 import PptExampleDialog, { type PptExampleDialogState } from './PptExampleDialog';
+import PptLibraryTemplateThumb, {
+  preloadTemplateSlideCover,
+  primeTemplateCoverFromBase64,
+} from './PptLibraryTemplateThumb';
 import PptSamplePeekModal, { type PptSamplePeekTarget } from './PptSamplePeekModal';
+import PptTemplateCoverArt from './PptTemplateCoverArt';
+import { buildTemplateCoverSessionKey } from './templateCoverCache';
+import { TemplateCoverSize } from './templateCoverModel';
 import { useTemplateLibrary } from './useTemplateLibrary';
 
 export const PptShelfTab = {
@@ -115,13 +121,13 @@ function PeekIconButton({ label, disabled, onClick }: { label: string; disabled?
   );
 }
 
-function RemoteCoverImage({ url, alt }: { url: string; alt: string }) {
+function RemoteCoverImage({ url, alt, fallbackSeed }: { url: string; alt: string; fallbackSeed?: string }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-surface-raised">
       {failedUrl === url ? (
-        <div className="flex h-full w-full items-center justify-center text-secondary">
-          <PresentationChartBarIcon aria-hidden="true" className="h-7 w-7 opacity-40" />
+        <div className="h-full w-full transition-transform duration-300 ease-out group-hover:scale-[1.03] motion-reduce:transition-none">
+          <PptTemplateCoverArt seed={fallbackSeed || alt || url} size={TemplateCoverSize.Card} />
         </div>
       ) : (
         <img
@@ -167,9 +173,11 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
   const language = i18nService.getLanguage();
   const templateEnabled = pptPathEnabled[PptPath.Template];
   const library = useTemplateLibrary(templateEnabled);
-  const owner = useSelector(
-    (state: RootState) => `${state.auth.ownerAccountKey}:${state.auth.accountGeneration}`,
-  );
+  const ownerAccountKey = useSelector((state: RootState) => state.auth.ownerAccountKey);
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const enterpriseId = useSelector((state: RootState) => state.auth.quota?.enterpriseId);
+  const owner = `${ownerAccountKey}:${accountGeneration}`;
+  const coverSessionKey = buildTemplateCoverSessionKey(ownerAccountKey, accountGeneration, enterpriseId);
 
   const [selectedTab, setSelectedTab] = useState<string>(PptShelfTab.All);
   const [peekTarget, setPeekTarget] = useState<PptSamplePeekTarget | null>(null);
@@ -452,6 +460,7 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
           && rev.name.normalize().toLowerCase() === name.normalize().toLowerCase(),
       );
       if (saved && mountedRef.current) {
+        primeTemplateCoverFromBase64(coverSessionKey, saved, base64Data);
         selectLibraryRevision(saved);
       }
     } catch {
@@ -482,7 +491,11 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                 }`}
               >
                 {example.previews[0] && (
-                  <RemoteCoverImage url={example.previews[0].url} alt="" />
+                  <RemoteCoverImage
+                    url={example.previews[0].url}
+                    alt=""
+                    fallbackSeed={example.title[language]}
+                  />
                 )}
                 <p className="mt-2 truncate px-0.5 text-xs font-medium leading-5 text-foreground">
                   {example.title[language]}
@@ -558,27 +571,41 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                   type="button"
                   disabled={busy || library.busy}
                   data-ppt-library-template={revision.id}
-                  title={revision.name}
+                  title={`${revision.name} · ${meta}`}
                   onClick={() => selectLibraryRevision(revision)}
-                  className={`block w-full rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-4 focus-visible:ring-offset-background ${
-                    isSelected ? 'ring-2 ring-primary ring-offset-2 ring-offset-background' : ''
-                  }`}
+                  className="block w-full rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-4 focus-visible:ring-offset-background disabled:opacity-60"
                 >
-                  {/* Clean thumbnail: one centered glyph, status chip top-left, meta chip bottom-left. */}
-                  <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br from-surface-raised to-surface ring-1 ring-inset ring-border transition-colors group-hover:ring-primary/40">
-                    <PresentationChartBarIcon aria-hidden="true" className="h-9 w-9 text-primary/45" strokeWidth={1.25} />
+                  {/* Full-bleed cover matching the sample gallery: real first slide with crafted miniature fallback. */}
+                  <div
+                    className={`relative aspect-video w-full overflow-hidden rounded-2xl bg-surface-raised transition-shadow duration-200 ${
+                      isSelected
+                        ? 'ring-2 ring-primary ring-offset-2 ring-offset-background'
+                        : 'group-hover:shadow-card'
+                    }`}
+                  >
+                    <div className="h-full w-full transition-transform duration-300 ease-out group-hover:scale-[1.03] motion-reduce:transition-none">
+                      <PptLibraryTemplateThumb
+                        revision={revision}
+                        project={library.project}
+                        size={TemplateCoverSize.Card}
+                      />
+                    </div>
                     {isPinned && (
-                      <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-xs font-medium text-primary-foreground shadow-subtle">
+                      <span className="absolute left-2 top-2 z-10 inline-flex items-center gap-1 rounded-full bg-primary/95 px-2 py-0.5 text-[11px] font-medium leading-4 text-primary-foreground shadow-subtle ring-1 ring-inset ring-white/15 backdrop-blur-sm">
                         <MapPinIcon aria-hidden="true" className="h-3 w-3" />
                         {t('pptPinned')}
                       </span>
                     )}
-                    <span className="absolute bottom-2 left-2 rounded-md bg-surface/90 px-1.5 py-0.5 text-xs text-secondary backdrop-blur-sm">
-                      {meta}
-                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-black/[0.08] transition-colors duration-200 group-hover:ring-black/[0.14] dark:ring-white/[0.11] dark:group-hover:ring-white/[0.2]"
+                    />
                   </div>
                   <p className="mt-2 truncate px-0.5 text-xs font-medium leading-5 text-foreground">
                     {revision.name}
+                  </p>
+                  <p className="truncate px-0.5 text-[11px] leading-4 tabular-nums text-secondary">
+                    {meta}
                   </p>
                 </button>
 
@@ -595,7 +622,7 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                       event.stopPropagation();
                       setCardMenuId(menuOpen ? null : revision.id);
                     }}
-                    className={`flex h-7 w-7 items-center justify-center rounded-full bg-black/45 text-white shadow-subtle backdrop-blur-md transition-all duration-150 hover:bg-black/65 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                    className={`flex h-7 w-7 items-center justify-center rounded-full bg-black/50 text-white shadow-subtle ring-1 ring-inset ring-white/15 backdrop-blur-md transition-all duration-150 hover:bg-black/70 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
                       menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                     }`}
                   >
@@ -650,7 +677,7 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                 type="button"
                 disabled={busy || library.busy}
                 onClick={() => importInputRef.current?.click()}
-                className="flex aspect-video w-full flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-border-input bg-surface-raised/40 px-3 text-xs font-medium text-secondary transition-colors hover:border-primary/50 hover:bg-primary-muted/30 hover:text-primary disabled:opacity-50"
+                className="flex aspect-video w-full flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-foreground/[0.15] bg-surface-raised/40 px-3 text-xs font-medium text-secondary transition-colors hover:border-primary/50 hover:bg-primary-muted/30 hover:text-primary disabled:opacity-50"
               >
                 <ArrowUpTrayIcon aria-hidden="true" className="h-5 w-5" />
                 <span>{busy ? t('pptMyTemplatesImporting') : t('pptMyTemplatesImportCard')}</span>
@@ -718,6 +745,8 @@ const PptShowcaseShelf: React.FC<PptShowcaseShelfProps> = ({
                   aria-pressed={selected}
                   data-ppt-filter={tab.id}
                   onClick={() => setSelectedTab(tab.id)}
+                  onMouseEnter={tab.id === PptShelfTab.MyTemplates && libraryTemplates.length > 0 ? preloadTemplateSlideCover : undefined}
+                  onFocus={tab.id === PptShelfTab.MyTemplates && libraryTemplates.length > 0 ? preloadTemplateSlideCover : undefined}
                   className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
                     selected
                       ? 'bg-surface-raised text-foreground'
