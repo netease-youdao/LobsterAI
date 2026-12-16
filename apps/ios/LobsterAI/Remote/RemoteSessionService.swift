@@ -314,8 +314,13 @@ final class RemoteSessionService {
 
     private struct ReadPage: Decodable {
         struct Item: Decodable {
-            let sessionId: String
-            let runId: String
+            struct Fields: Decodable {
+                let deviceId: String?
+                let sessionId: String
+                let runId: String
+            }
+            let fields: Fields?
+            init(from decoder: Decoder) throws { fields = try? Fields(from: decoder) }
         }
         let items: [Item]
     }
@@ -326,8 +331,11 @@ final class RemoteSessionService {
              user: user, localDevice: localDevice) { (result: Result<ReadPage, Error>) in
             switch result {
             case .success(let page):
-                completion(page.items.filter { sessionIds.contains($0.sessionId) }.map {
-                    RemoteReadReceipt(deviceId: deviceId, sessionId: $0.sessionId, runId: $0.runId)
+                completion(page.items.compactMap { item in
+                    guard let fields = item.fields, fields.deviceId == nil || fields.deviceId == deviceId,
+                          sessionIds.contains(fields.sessionId) else { return nil }
+                    let receipt = RemoteReadReceipt(deviceId: deviceId, sessionId: fields.sessionId, runId: fields.runId)
+                    return receipt.isValid ? receipt : nil
                 })
             case .failure(let error):
                 if case let RemoteAPIError.server(status, code, _, _) = error,

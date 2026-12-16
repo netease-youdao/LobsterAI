@@ -237,8 +237,11 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
-    private func observeReadState(_ sessions: [RemoteSessionSummary], serverTime: String) {
-        readTracker.observe(sessions, serverTime: serverTime, locallyCreatedIDs: locallyCreatedSessionIDs)
+    private func observeReadState(_ sessions: [RemoteSessionSummary], serverTime: String, catalogVersion: UUID? = nil) {
+        // Snapshots have no read marker. A list started before reconnect can also miss later receipts.
+        let check = service.sessionReadsEnabled && catalogVersion != readTracker.reconciliationVersion
+        readTracker.observe(sessions, serverTime: serverTime, locallyCreatedIDs: locallyCreatedSessionIDs,
+                            checkNewCompletions: check)
         markDisplayedDetailRead()
         backgroundActivity.observe(sessions)
         unreadBadge.prepareForTaskCompletion(hasWork: hasBackgroundWork)
@@ -854,6 +857,13 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self?.restoreActiveSubscription()
                 self?.readTracker.flushReads()
                 self?.readTracker.reconcileReads()
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .remoteReadRecoveryRequested)
+            .sink { [weak self] notification in
+                guard let self, let scope = notification.object as? RemoteOwnerScope,
+                      self.context?.scope == scope else { return }
+                self.readTracker.reconcileReads()
             }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: .remoteSessionRead)
@@ -1553,6 +1563,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         let pageSize = RemoteRecentSessionPolicy.drawerTimelineLimit
         let limit = more ? pageSize : max(pageSize, min(100, recentSessions.count))
         let requestDeviceId = targetScope.deviceId
+        let readVersion = readTracker.reconciliationVersion
         RemoteSessionListResponse.readWindow(keeping: recentSessions, after: cursor) { [weak self] next, reply in
             guard let self, self.isActive, self.context?.scope == context.scope, self.recentGeneration == generation else { return }
             self.service.fetchSessions(deviceId: requestDeviceId, cursor: next, limit: limit, user: context.user,
@@ -1582,7 +1593,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             case .success(let page):
                 let fetched = more ? Array(page.items.dropFirst(self.recentSessions.count)) : page.items
                 self.store.saveSessionSummaries(fetched, scope: context.scope, completion: nil)
-                self.observeReadState(fetched, serverTime: page.lastPage.serverTime)
+                self.observeReadState(fetched, serverTime: page.lastPage.serverTime, catalogVersion: readVersion)
                 self.historyAgentFilters.observe(fetched)
                 self.drawerAgentFilters.observe(fetched)
                 if !more && page.nextCursor == nil {
@@ -1876,6 +1887,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         drawerAgentErrors[agentId] = nil
         let existing = drawerAgentSessions[agentId] ?? []
         let defaultID = agentCatalogs[device.deviceId]?.defaultAgentId ?? "main"
+        let readVersion = readTracker.reconciliationVersion
         RemoteSessionListResponse.readWindow(keeping: existing, after: cursor) { [weak self] next, reply in
             guard let self, self.isActive, self.context?.scope == context.scope,
                   self.drawerAgentGeneration == generation, self.drawerAgentDeviceID == device.deviceId else { return }
@@ -1896,7 +1908,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.drawerAgentRefreshNeeded.remove(agentId)
                 let fetched = replacesPage ? page.items : Array(page.items.dropFirst(existing.count))
                 self.store.saveSessionSummaries(fetched, scope: context.scope, completion: nil)
-                self.observeReadState(fetched, serverTime: page.lastPage.serverTime)
+                self.observeReadState(fetched, serverTime: page.lastPage.serverTime, catalogVersion: readVersion)
                 self.locallyCreatedSessionIDs.subtract(fetched.map(\.sessionId))
                 if replacesPage, page.items.isEmpty, page.nextCursor == nil,
                    let catalog = self.agentCatalogs[device.deviceId],
@@ -6639,6 +6651,8 @@ final class RemoteSessionsViewModel: ObservableObject {
             )
             self.capabilities = capabilities
             self.service.sessionReadsEnabled = capabilities.capabilities.contains(RemoteReadReceipt.capability)
+            readTracker.allowsRemoteReads = service.sessionReadsEnabled
+            if !service.sessionReadsEnabled { readTracker.cancelReadUpload() }
             RemoteSyncDiagnostics.record("credits_bootstrap environment=\(AppConfiguration.environment.rawValue) supported=\(capabilities.capabilities.contains("task_credits_v1")) reader6=\(capabilities.projectionVersions?.contains(6) == true)")
             RemoteSyncDiagnostics.record("settings_bootstrap environment=\(AppConfiguration.environment.rawValue) server_supported=\(capabilities.capabilities.contains("agent_settings_v1"))")
             if let projection = capabilities.negotiatedProjectionVersion {
@@ -6663,6 +6677,15 @@ final class RemoteSessionsViewModel: ObservableObject {
             persistedSearchScope = newContext.scope
             readTracker.configure(scope: newContext.scope)
             readTracker.flushReads()
+            // A reused socket may already have delivered its subscription notification.
+            if service.sessionReadsEnabled {
+                let version = readTracker.reconciliationVersion
+                realtime.inspectPhase { [weak self] phase in
+                    guard let self, phase == .connected, self.context?.scope == newContext.scope,
+                          self.readTracker.reconciliationVersion == version else { return }
+                    self.readTracker.reconcileReads()
+                }
+            }
             restoreInputRecoveries(context: newContext)
             if scopeChanged {
                 if !matchesPersistedScope { deviceListState = .pending }
@@ -6872,6 +6895,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         listRequestInFlight = true
         if !silentBackgroundRefresh && !isLoadingList { isLoadingList = true }
         if replacing && catalogErrorMessage != nil { catalogErrorMessage = nil }
+        let readVersion = readTracker.reconciliationVersion
         service.fetchSessions(
             deviceId: selectedDeviceId, agentId: selectedAgentFilterId, cursor: cursor,
             user: context.user, localDevice: context.localDevice
@@ -6901,7 +6925,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 os_log("Remote session agent summaries received; session_count=%{public}d agent_count=%{public}d",
                        log: AppLog.remote, type: .info, page.items.count,
                        page.items.filter { $0.agent != nil }.count)
-                self.observeReadState(page.items, serverTime: page.serverTime)
+                self.observeReadState(page.items, serverTime: page.serverTime, catalogVersion: readVersion)
                 self.listNetworkPublishedGeneration = generation
                 self.historyAgentFilters.observe(page.items)
                 self.drawerAgentFilters.observe(page.items)
@@ -8585,6 +8609,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         backgroundActivity = RemoteBackgroundSessionActivity()
         unreadBadge.prepareForTaskCompletion(hasWork: false)
         service.sessionReadsEnabled = false
+        readTracker.allowsRemoteReads = true
         readTracker.reset()
         displayedReadSessionID = nil
         catalogRefreshCoalescer.cancel()

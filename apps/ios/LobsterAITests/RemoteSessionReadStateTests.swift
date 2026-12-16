@@ -181,14 +181,14 @@ final class RemoteSessionReadStateTests: XCTestCase {
     private let scope = RemoteOwnerScope(userId: "user", scopeKey: "personal", mobileDeviceId: "phone")
 
     private func session(_ id: String = "s", run: String? = "r1", status: String = "running",
-                         version: String = "1", seq: String? = nil, finished: String? = nil,
+                         version: String = "1", seq: String? = nil, finished: String? = nil, control: String? = nil,
                          createdAt: String = "2026-10-26T00:00:00Z",
                          updatedAt: String = "2026-10-27T01:00:00Z") throws -> RemoteSessionSummary {
         var json: [String: Any] = [
             "sessionId": id, "deviceId": "d", "deviceName": "desktop", "devicePlatform": "mac",
             "deviceAppVersion": "1", "deviceMetadataVersion": "1", "title": "Task", "origin": "desktop",
             "preview": "result", "createdAt": createdAt, "updatedAt": updatedAt,
-            "localStatus": status == "succeeded" ? "completed" : status, "controlVersion": version,
+            "localStatus": status == "succeeded" ? "completed" : status, "controlVersion": control ?? version,
             "latestSeq": seq ?? version, "syncStatus": "ready"
         ]
         if let run {
@@ -255,12 +255,17 @@ final class RemoteSessionReadStateTests: XCTestCase {
         store.loads[0](.success(.init(baseline: baseline)))
         let done = try (0..<101).map { try session(String($0), status: "succeeded", finished: "2026-10-27T01:00:00Z") }
         tracker.observe(done, serverTime: "")
-        let newer = try session("0", run: "r2", status: "succeeded", version: "2")
+        var replaced: String?
         let finished = expectation(description: "two pages")
         var pages: [Int] = []
         tracker.queryReads = { _, device, ids, reply in
             pages.append(ids.count)
-            tracker.observe([newer], serverTime: "")
+            if replaced == nil, let id = ids.first {
+                replaced = id
+                do {
+                    tracker.observe([try self.session(id, run: "r2", status: "succeeded", version: "2")], serverTime: "")
+                } catch { XCTFail("Invalid fixture: \(error)") }
+            }
             reply(ids.map { .init(deviceId: device, sessionId: $0, runId: "r1") })
             if pages.count == 2 { finished.fulfill() }
         }
@@ -271,7 +276,108 @@ final class RemoteSessionReadStateTests: XCTestCase {
         tracker.reconcileReads()
         wait(for: [finished], timeout: 2)
         XCTAssertEqual(pages, [100, 1])
-        XCTAssertEqual(store.state.unreadIDs, ["0"])
+        XCTAssertEqual(store.state.unreadIDs, [try XCTUnwrap(replaced)])
+    }
+
+    func testLegacyServerDoesNotQueueReadsAndLaterRunMetadataPreservesLocalState() throws {
+        let store = ReadStoreStub()
+        let tracker = RemoteSessionReadTracker(store: store)
+        tracker.allowsRemoteReads = false
+        tracker.configure(scope: scope)
+        store.loads[0](.success(.init(baseline: baseline)))
+        let legacy = try session("legacy", run: nil, status: "succeeded")
+        var done = try session(status: "succeeded")
+        done.lastReadRunId = "r1"
+        tracker.observe([legacy, done], serverTime: "", locallyCreatedIDs: ["legacy", "s"])
+        XCTAssertEqual(store.state.unreadIDs, ["legacy", "s"])
+        tracker.markDisplayed(done)
+        tracker.markDisplayed(legacy)
+        tracker.observe([try session("legacy", status: "succeeded")], serverTime: "")
+        tracker.allowsRemoteReads = true
+        tracker.sendRead = { _, _, _ in XCTFail("Legacy views must not produce an upload backlog") }
+        tracker.flushReads()
+        XCTAssertEqual(store.state.entries["legacy"]?.runId, "r1")
+        XCTAssertTrue(store.state.unreadIDs.isEmpty)
+        XCTAssertTrue(store.state.entries.values.allSatisfy { !$0.pendingRead })
+    }
+
+    func testOfflineReadSurvivesControlOnlyRefreshAndRestartButNotANewerRun() throws {
+        var state = RemoteSessionReadState(baseline: baseline)
+        let done = try session(status: "succeeded", finished: "2026-10-27T01:00:00Z")
+        _ = state.observe(done, read: false)
+        _ = state.observe(done, read: true)
+        XCTAssertNil(state.observe(try session(control: "2"), read: false))
+        let entry = try XCTUnwrap(state.entries["s"])
+        let data = try JSONEncoder().encode(entry)
+        XCTAssertTrue(try JSONDecoder().decode(RemoteSessionReadState.Entry.self, from: data).pendingRead)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for invalid in [NSNull(), "true", 1] as [Any] {
+            fields["pendingRead"] = invalid
+            let old = try JSONDecoder().decode(RemoteSessionReadState.Entry.self,
+                from: JSONSerialization.data(withJSONObject: fields))
+            XCTAssertFalse(old.pendingRead)
+        }
+        fields["pendingRead"] = true
+        fields["unread"] = true
+        XCTAssertFalse(try JSONDecoder().decode(RemoteSessionReadState.Entry.self,
+            from: JSONSerialization.data(withJSONObject: fields)).pendingRead)
+        _ = state.observe(try session(run: "new", status: "succeeded", version: "3"), read: false)
+        XCTAssertEqual(state.unreadIDs, ["s"])
+        XCTAssertEqual(state.entries["s"]?.pendingRead, false)
+    }
+
+    func testLateDetailOrCatalogQueriesOnlyNewUnreadRunsAndCoalescesWhileBusy() throws {
+        let store = ReadStoreStub()
+        let tracker = RemoteSessionReadTracker(store: store)
+        tracker.configure(scope: scope)
+        store.loads[0](.success(.init(baseline: baseline)))
+        let old = try session("old", status: "succeeded")
+        let late = try session("late", status: "succeeded")
+        tracker.observe([old], serverTime: "", locallyCreatedIDs: ["old"])
+        let version = tracker.reconciliationVersion
+        let finished = expectation(description: "late run checked")
+        var requests: [[String]] = []
+        var first: (([RemoteReadReceipt]?) -> Void)?
+        tracker.queryReads = { _, device, ids, reply in
+            requests.append(ids)
+            if first == nil { first = reply; return }
+            reply([.init(deviceId: device, sessionId: "late", runId: "r1")])
+            finished.fulfill()
+        }
+        tracker.reconcileReads()
+        XCTAssertNotEqual(version, tracker.reconciliationVersion)
+        tracker.observe([old, late], serverTime: "", locallyCreatedIDs: ["late"], checkNewCompletions: true)
+        tracker.observe([late], serverTime: "", checkNewCompletions: true)
+        first?([])
+        wait(for: [finished], timeout: 2)
+        XCTAssertEqual(requests, [["old"], ["late"]])
+        XCTAssertEqual(store.state.unreadIDs, ["old"])
+        XCTAssertEqual(store.state.entries["late"]?.pendingRead, false)
+    }
+
+    func testQueryRevalidatesQueuedCompletionsAndRejectsInvalidCacheKeys() throws {
+        let store = ReadStoreStub()
+        let tracker = RemoteSessionReadTracker(store: store)
+        tracker.configure(scope: scope)
+        let done = try (0..<101).map { try session(String($0), status: "succeeded", finished: "2026-10-27T01:00:00Z") }
+        let invalid = try session("pending:local", status: "succeeded", finished: "2026-10-27T01:00:00Z")
+        var calls = 0
+        tracker.queryReads = { _, _, ids, reply in
+            calls += 1
+            XCTAssertEqual(ids.count, 100)
+            XCTAssertFalse(ids.contains(invalid.sessionId))
+            if let remaining = done.first(where: { !ids.contains($0.sessionId) }) {
+                tracker.forget(sessionID: remaining.sessionId)
+            }
+            reply([])
+        }
+        tracker.reconcileReads()
+        tracker.observe(done + [invalid], serverTime: "")
+        store.loads[0](.success(.init(baseline: baseline)))
+        let processed = expectation(description: "next batch checked")
+        DispatchQueue.main.async { processed.fulfill() }
+        wait(for: [processed], timeout: 2)
+        XCTAssertEqual(calls, 1)
     }
 
     func testNewConnectionRechecksReadsMissedDuringAnOlderQuery() throws {
@@ -534,6 +640,28 @@ final class RemoteSessionReadStateTests: XCTestCase {
         store.loads.removeFirst()(.success(RemoteSessionReadState(baseline: baseline)))
     }
 
+    func testRecoveryRequestedDuringFailedLoadIsRetriedForSameOwnerOnly() throws {
+        let store = ReadStoreStub()
+        let tracker = RemoteSessionReadTracker(store: store)
+        var loaded = RemoteSessionReadState(baseline: baseline)
+        _ = loaded.observe(try session(status: "succeeded"), read: false, locallyCreated: true)
+        var requests = 0
+        tracker.queryReads = { _, device, ids, reply in
+            requests += 1
+            reply([.init(deviceId: device, sessionId: ids[0], runId: "r1")])
+        }
+        tracker.configure(scope: scope)
+        tracker.reconcileReads()
+        store.loads.removeFirst()(.failure(.unavailable))
+        tracker.retryPersistence()
+        store.loads.removeFirst()(.success(loaded))
+        XCTAssertEqual(requests, 1)
+        tracker.reconcileReads()
+        tracker.configure(scope: RemoteOwnerScope(userId: "other", scopeKey: "personal", mobileDeviceId: "phone"))
+        store.loads.removeFirst()(.success(loaded))
+        XCTAssertEqual(requests, 1)
+    }
+
     func testOldHistoryAndDuplicateRefreshStayRead() throws {
         var state = RemoteSessionReadState(baseline: baseline)
         let old = try session(status: "succeeded", finished: "2026-10-26T23:59:59Z")
@@ -614,6 +742,10 @@ final class RemoteSessionReadStateTests: XCTestCase {
         // A rename/summary update must not create another completion.
         _ = state.observe(try session(run: nil, status: "succeeded", version: "3"), read: false)
         XCTAssertTrue(state.unreadIDs.isEmpty)
+        // A legacy rerun has no run ID or status version to distinguish it from the previous turn.
+        _ = state.observe(try session(run: nil, version: "4"), read: false)
+        _ = state.observe(try session(run: nil, status: "succeeded", version: "5"), read: false)
+        XCTAssertEqual(state.unreadIDs, ["s"])
     }
 
     func testLoadingReplayAndReadBeforeStorageFinishes() throws {
@@ -959,6 +1091,9 @@ final class RemoteSessionReadStateTests: XCTestCase {
         let url = directory.appendingPathComponent("read.sqlite")
         var store: RemoteStore? = RemoteStore(databaseURL: url)
         var state = RemoteSessionReadState(baseline: baseline)
+        let offline = try session("offline", status: "succeeded", finished: "2026-10-27T01:00:00Z")
+        _ = state.observe(offline, read: false)
+        _ = state.observe(offline, read: true)
         _ = state.observe(try session(status: "succeeded", finished: "2026-10-27T01:00:00Z"), read: false)
         let saved = expectation(description: "saved")
         store!.saveReadState(baseline: baseline, entries: Array(state.entries.values), scope: scope) {
@@ -971,6 +1106,7 @@ final class RemoteSessionReadStateTests: XCTestCase {
         let loaded = expectation(description: "reopened")
         store!.loadReadState(scope: scope) {
             XCTAssertEqual(try? $0.get().unreadIDs, ["s"])
+            XCTAssertEqual(try? $0.get().entries["offline"]?.pendingRead, true)
             loaded.fulfill()
         }
         let isolated = expectation(description: "isolated")
