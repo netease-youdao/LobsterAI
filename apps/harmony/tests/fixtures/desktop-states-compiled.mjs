@@ -35,7 +35,7 @@ function renderFixture(scale=1) {
   const widgets = Object.fromEntries(names.map(name=>[name,mock({})]));
   const program = runInNewContext(code+'\n;({ConversationTimeline, SessionHistory, ToolFileChanges})',{
     ...widgets,ViewPU:View,ObservedPropertySimplePU:Prop,SynchedPropertyObjectOneWayPU:Prop,SynchedPropertySimpleOneWayPU:Prop,
-    iconTint:x=>x,interfaceText,toolDiffHeight,Color:{Transparent:'transparent'},
+    iconTint:x=>x,interfaceText,toolDiffHeight,refreshIndicator:noop,Color:{Transparent:'transparent'},
     If:mock({canRetake:()=>false}),Text:mock({create:value=>texts.push(value)}),
     Scroll:mock({height:value=>heights.push(value)}),
     ListItem:mock({create:(render,lazy)=>{

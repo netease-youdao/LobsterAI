@@ -35,7 +35,7 @@ function fixture(accepted = false) {
     return instance;
   }
   const fields = { step: Step.Phone, phone: '10000000000', code:'', error:'', agreed:true,
-    seconds:0, active:true, busy:false, challenge:undefined, previewFlow:false, methodsOpen:false, touchGuide:false, readMotionPreference() {},
+    seconds:0, active:true, busy:false, sendingCode:false, challenge:undefined, previewFlow:false, methodsOpen:false, touchGuide:false, readMotionPreference() {},
     employeeTarget:false, employeeConfirmation:'', loginLanguage:'zh-Hans', employeeWaiting:false, employeeFailed:false,
     challengeError:'', challengeNumber:'', cooldowns:new LoginCodeCooldowns(), prefix:'86', regionMenuOpen:false, timer:-1, getUIContext: () => ({ getHostContext: () => ({}) }) };
   return { events:analytics.events, flow:component(LoginFlow, fields), page:component(LoginMethod, fields), accountService, Step, state, advance: ms => { now += ms; } };

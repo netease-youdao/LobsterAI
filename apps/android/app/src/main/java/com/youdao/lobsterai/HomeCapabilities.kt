@@ -95,17 +95,18 @@ internal fun HomeCaseSheet(category: HomeCapability, changeCategory: (HomeCapabi
     val config = LocalConfiguration.current
     val largeType = LocalDensity.current.fontScale >= 1.5f
     val largeOnly = config.screenHeightDp < config.screenWidthDp || largeType
-    // A narrow phone spends more vertical space wrapping case descriptions.
-    val narrow = config.screenWidthDp < 400 && !largeType
     var expanded by remember { mutableStateOf(false) }
-    val ratio by animateFloatAsState(if (largeOnly || expanded) 1f else .70f, label = "caseSheetHeight")
+    // Leave room for the extra line of prompt text on compact phones.
+    val initialRatio = if (config.screenWidthDp < 380 && config.screenHeightDp < 850) .78f else .70f
+    val ratio by animateFloatAsState(if (largeOnly || expanded) 1f else initialRatio, label = "caseSheetHeight")
     val threshold = with(LocalDensity.current) { 28.dp.toPx() }
     val dark = isLobsterInDarkTheme()
     LobsterBottomSheet(onDismissRequest = close, dragHandle = null,
+        containerColor = MaterialTheme.colorScheme.background,
         modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
         shape = HomePanelShape(36.dp),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(ratio).padding(horizontal = if (narrow) 12.dp else 16.dp)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(ratio).padding(horizontal = 16.dp)) {
             Column(Modifier.fillMaxWidth().pointerInput(largeOnly, expanded) {
                 var delta = 0f
                 detectVerticalDragGestures(onDragStart = { delta = 0f }, onDragEnd = {
@@ -115,19 +116,20 @@ internal fun HomeCaseSheet(category: HomeCapability, changeCategory: (HomeCapabi
                     }
                 }) { change, dy -> change.consume(); delta += dy }
             }) {
-                Box(Modifier.fillMaxWidth().height(18.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxWidth().height(16.dp), contentAlignment = Alignment.Center) {
                     Spacer(Modifier.size(36.dp, 4.dp).background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .40f),
                         RoundedCornerShape(50)))
                 }
-                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxWidth().padding(bottom = 10.dp).heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
                     LobsterSheetCloseButton(L10n.source("关闭推荐示例"), close, Modifier.align(Alignment.CenterStart))
-                    Text(L10n.source("场景案例"), Modifier.semantics { heading() }, style = LobsterTypography.NavigationTitle)
+                    Text(L10n.source("场景案例"), Modifier.padding(horizontal = 48.dp).semantics { heading() }, style = LobsterTypography.NavigationTitle,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             HomeCaseCategoryTabs(category, changeCategory)
             key(category.id) {
-                Column(Modifier.verticalScroll(rememberScrollState()).padding(top = if (narrow) 6.dp else 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (narrow) 8.dp else 10.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(L10n.source(category.subtitle), Modifier.weight(1f).alignByBaseline(),
@@ -139,9 +141,9 @@ internal fun HomeCaseSheet(category: HomeCapability, changeCategory: (HomeCapabi
                     }
                     category.cases.forEach { item ->
                         Surface(onClick = { choose(item) }, modifier = Modifier.fillMaxWidth(), shape = HomePanelShape(18.dp),
-                            color = if (dark) LobsterColors.DarkElevatedSurface else LobsterColors.ElevatedSurface, border = BorderStroke(.5.dp, MaterialTheme.colorScheme.outlineVariant)) {
-                            Column(Modifier.padding(horizontal = if (narrow) 12.dp else 16.dp, vertical = if (narrow) 11.dp else 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(if (narrow) 6.dp else 8.dp)) {
+                            color = MaterialTheme.colorScheme.surface, border = BorderStroke(.5.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 val tag: @Composable () -> Unit = {
                                     Text(L10n.source(item.tag), Modifier.background(if (dark) Color(0xFF232736) else Color(0xFFF1F2F7), CircleShape)
                                         .padding(horizontal = 8.5.dp, vertical = 3.5.dp), style = LobsterTypography.Badge,
@@ -151,7 +153,7 @@ internal fun HomeCaseSheet(category: HomeCapability, changeCategory: (HomeCapabi
                                     Text(L10n.source(item.title), style = LobsterTypography.CardTitle, fontSize = 15.sp, color = titleTextColor())
                                     tag()
                                 } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(L10n.source(item.title), Modifier.weight(1f), style = LobsterTypography.CardTitle, fontSize = 15.sp, color = titleTextColor())
                                     tag()
                                 }
@@ -176,7 +178,7 @@ private fun HomeCaseCategoryTabs(category: HomeCapability, change: (HomeCapabili
     val density = LocalDensity.current
     val labels = homeCapabilities.map { L10n.source(it.title) }
     val segmentWidth = with(density) { labels.maxOf { measurer.measure(it, style, maxLines = 1).size.width }.toDp() } + 20.dp
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 14.dp)) {
         val segmented = density.fontScale < 1.5f && (segmentWidth * labels.size + 15.dp) <= maxWidth
         val tab: @Composable (HomeCapability, Modifier) -> Unit = { item, modifier ->
             val selected = item == category

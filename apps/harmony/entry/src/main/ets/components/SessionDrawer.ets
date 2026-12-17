@@ -757,7 +757,7 @@ export struct SessionDrawer {
       .margin({right:4}).id('drawer-account').onClick(() => { playTapFeedback(); this.onAccount(); })
         if (this.accountLabel && this.giftAvailable) {
           Button({type:ButtonType.Circle,stateEffect:false}) {
-            if (this.giftClaiming) { LoadingProgress().width(20).height(20) }
+            if (this.giftClaiming) { ActivityIndicator() }
             else {
               Stack({alignContent:Alignment.Center}) {
                 Image($r('app.media.drawer_gift')).width(18).height(18).colorFilter(iconTint($r('app.color.supporting_icon')))

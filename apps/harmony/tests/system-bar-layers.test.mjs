@@ -177,7 +177,7 @@ test('Markdown reader and table sheet apply their own light and dark edges and r
   assert.match(code,/SheetIconButton\(\{label:this\.tr\('关闭'\),controlId:'table-export-close'/);
 });
 
-test('device picker, examples, agent directory and invoice use Android default sheet surfaces and masks',()=>{
+test('grouped pickers and the invoice use their respective sheet surfaces and masks',()=>{
   const sources=new URL('../entry/src/main/ets/',import.meta.url);
   for(const [file,flag,layer] of [
     ['pages/Index.ets','locationOpen','locationBars'],['pages/Index.ets','showCases','casesBars'],
@@ -187,11 +187,12 @@ test('device picker, examples, agent directory and invoice use Android default s
     const start=source.indexOf('.bindSheet($$this.'+flag+',');
     assert.notEqual(start,-1,file);
     const bound=source.slice(start,start+750);
-    assert.match(bound,/backgroundColor:\s*\$r\('app.color.session_modal_surface'\)/);
+    const surface = flag === 'sheetOpen' ? 'session_modal_surface' : 'profile_canvas';
+    assert.ok(bound.includes("backgroundColor:$r('app.color."+surface+"')"),flag);
     assert.match(bound,/maskColor:\s*\$r\('app.color.profile_sheet_scrim'\)/);
     // The inset examples sheet paints its own surface. Its exposed bottom
     // corners show the same dimmed home canvas as the status bar.
-    const edge = flag === 'showCases' ? 'home_canvas' : 'session_modal_surface';
+    const edge = flag === 'showCases' ? 'home_canvas' : surface;
     assert.match(bound,new RegExp(layer+"\\.sheet\\([^;\\n]+"+edge+"[^;\\n]+profile_sheet_scrim"));
   }
 });

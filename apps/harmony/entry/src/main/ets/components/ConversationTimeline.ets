@@ -1,3 +1,4 @@
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { messageCopyMenu } from './MessageCopyMenu';
 import { DetailPlaceholder } from '../model/DesktopDetailState';
@@ -34,7 +35,7 @@ import { RemoteChatImage } from './RemoteChatImage';
 import { MessageAttachmentLabel } from './MessageAttachmentLabel';
 import { ThinkingCard } from './ThinkingCard';
 import { thinkingBody } from '../model/Thinking';
-import { ToolCallCard } from './ToolCallCard';
+import { ActivityRowLabel, ToolCallCard } from './ToolCallCard';
 import { InputConnection } from '../model/RemoteInputFile';
 import { cacheGeneration } from '../model/ConversationCache';
 import { historyRequest } from '../model/RemoteHistoryRequest';
@@ -53,7 +54,7 @@ export struct ConversationTimeline {
   @Prop title:string = '';
   @Prop @Watch('refreshActivity') readError:string = '';
   @Prop @Watch('refreshActivity') readOffline:boolean = false;
-  @Prop @Watch('refreshActivity') desktopRun?:DesktopRun = undefined;
+  @Prop @Watch('project') desktopRun?:DesktopRun = undefined;
   @State runState:RunPresentation = {paused:false,banner:'',informational:false};
   private progressKey:string = '';
   private delayElapsed:boolean = false;
@@ -330,7 +331,7 @@ export struct ConversationTimeline {
     this.replyCredits = this.creditsEnabled ? desktopReplyCredits(this.messages) : new Map<string,string>();
     const displayed = this.fileMessages.map(m => stoppedMessage(displayMessageBlocks(m,this.values),this.stoppedRun));
     this.rows = insertModelChanges(timelineParts(displayed,this.tools,this.expandedProcesses,
-      (source:string) => interfaceText(source,this.appLanguage)),this.messages,this.modelChanges);
+      (source:string) => interfaceText(source,this.appLanguage),this.desktopRun,this.appLanguage,!!this.runState.notice),this.messages,this.modelChanges);
     this.stoppedFooter = stoppedTurnFooter(displayed,this.rows,this.stoppedRun,this.finishedAt,this.replyCredits);
     this.scheduleRead();
   }
@@ -628,12 +629,11 @@ export struct ConversationTimeline {
           .fontSize(17).lineHeight(24).fontColor($r('app.color.conversation_text'))
         CloudMessageReference({read:() => this.readReference(this.messages[this.rows[index].source])})
       }.width('100%').alignItems(HorizontalAlign.Start)
-    } else if (part.processTitle !== undefined) {
-      Row({space:7}) {
-        Text(this.rows[index].processTitle).fontSize(14).lineHeight(20).fontColor($r('app.color.process_text'))
-        Image($r('app.media.reply_chevron_right')).width(12).height(12).colorFilter(iconTint($r('app.color.process_text')))
-          .rotate({angle:this.expandedProcesses.includes(part.key) ? 90 : 0})
-      }.width('100%').constraintSize({minHeight:44}).accessibilityGroup(true)
+    } else if (part.processTitle !== undefined || part.activityTitle !== undefined) {
+      ActivityRowLabel({title:this.rows[index].processTitle ?? this.rows[index].activityTitle ?? '',
+        toolName:this.rows[index].activityTool ?? '',failed:!!this.rows[index].activityError,
+        expanded:this.expandedProcesses.includes(part.key)})
+        .accessibilityGroup(true)
         .accessibilityDescription(interfaceText(this.expandedProcesses.includes(part.key) ? '已展开' : '已收起',this.appLanguage))
         .onClick(() => {
           playTapFeedback();
@@ -660,7 +660,7 @@ export struct ConversationTimeline {
     } else if (part.attachment) {
       Row() { this.attachmentLabel(this.messages[this.rows[index].source].messageId,this.rows[index].attachment!) }.width('100%')
     } else if (part.call) {
-      ToolCallCard({ call: this.displayedCall(this.rows[index].call!) })
+      ToolCallCard({ call: this.displayedCall(this.rows[index].call!), onToggle:() => { this.preservingExpansion = true; } })
     } else if (this.messages[part.source].role === 'user') {
       Row() {
         if (this.userText(this.messages[this.rows[index].source])) {
@@ -696,7 +696,7 @@ export struct ConversationTimeline {
         }
         if (!this.runState.paused && this.rows[index].showActivity) {
           Row({ space: 8 }) {
-            LoadingProgress().width(14).height(14)
+            ActivityIndicator({diameter:14})
             Text(interfaceText('正在生成回复',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
           }
         }
@@ -762,7 +762,7 @@ export struct ConversationTimeline {
     if (this.readPlaceholder && !this.rows.length) {
       DesktopDetailPlaceholder({state:this.readPlaceholder,busy:this.refreshingDevice || this.readBusy,retry:()=>this.recheck()}).padding({top:this.navigationInset})
     } else {
-    Refresh({refreshing:$$this.pullingHistory}) {
+    Refresh({refreshing:$$this.pullingHistory,builder:refreshIndicator}) {
     Scroll(this.scroller) {
       Column() {
         if (this.runState.banner) { this.connectionBanner() }
@@ -799,7 +799,7 @@ export struct ConversationTimeline {
             detail:interfaceText('草稿已保留，请稍后重试。',this.appLanguage)})
         } else if (!this.runState.paused && !this.readOffline && this.waitingForReply()) {
           Row({space:8}) {
-            LoadingProgress().width(14).height(14)
+            ActivityIndicator({diameter:14})
             Text(interfaceText('正在思考',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
           }.width('100%').padding({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
         }

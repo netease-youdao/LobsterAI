@@ -665,7 +665,7 @@ export struct HomeComposer {
           Stack() {
             if (this.voicePhase === 'recording') {
               Image($r('app.media.device_check')).width(14).height(14).colorFilter(iconTint($r('app.color.surface')))
-            } else { LoadingProgress().width(15).height(15).color($r('app.color.surface')) }
+            } else { ActivityIndicator({diameter:15,onPrimary:true}) }
           }.width(32).height(32).borderRadius(16).backgroundColor($r('app.color.ink'))
         }.id('voice-finish').width(40).height(44).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText(this.tr(this.voicePhase === 'recording' ? '完成录音' : '正在识别…'))
@@ -1169,7 +1169,7 @@ export struct HomeComposer {
             if (!this.cloudLocation && !this.cloudDetail && this.permissionLabel && !this.inputLocked) {
               Button({type:ButtonType.Circle}) {
                 if (this.changingPermission) {
-                  ActivityIndicator().scale({x:0.8,y:0.8})
+                  ActivityIndicator({diameter:16})
                 } else {
                   Image(this.permissionPreset === 'read-only' ? $r('app.media.permission_eye') :
                     (this.permissionPreset === 'danger-full-access' ? $r('app.media.permission_shield_exclamation') :
@@ -1183,7 +1183,7 @@ export struct HomeComposer {
             }
             if (!this.generating) {
             Button({ type: ButtonType.Circle, stateEffect: false }) {
-              if (this.permissionPending) { ActivityIndicator().scale({x:0.8,y:0.8}) }
+              if (this.permissionPending) { ActivityIndicator({diameter:16}) }
               else { Row() { this.icon($r('app.media.mic'), 20) }.offset({x:this.permissionLabel ? -3 : 0}) }
             }
               .id('composer-voice').width(40).height(44).backgroundColor(Color.Transparent)
@@ -1356,7 +1356,7 @@ struct AttachmentMenu {
       }.id('composer-attachment-menu').width(this.layout.width).constraintSize({maxHeight:this.layout.maxHeight})
         .scrollBar(BarState.Off).edgeEffect(EdgeEffect.None).borderRadius(28)
         .attributeModifier(glassMenu)
-        .border({width:0.75,color:this.dark ? '#33FFFFFF' : '#240F172A',radius:28}).clip(true)
+        .border({width:0.5,color:$r('app.color.session_modal_border'),radius:28}).clip(true)
         .shadow({radius:20,offsetY:8,color:this.dark ? '#57000000' : '#14000000'})
         .margin({left:this.layout.left,bottom:this.layout.bottom})
     }.width('100%').height('100%').onAreaChange((_old:Area,area:Area) => this.measureMenu(area))

@@ -77,7 +77,7 @@ function fixture(theme) {
   globals.CompactConfirmationDialog = CompactConfirmationDialog;
   const layer = () => new bar.SystemBarLayer();
   const properties = {getUIContext:()=>ui,bars:layer(),overlayBars:layer(),visiblePage:true,step:Step.Method,
-    employeeConfirmation:'', employeeFailed:false, error:'', methodsOpen:false,challenge:undefined,busy:false};
+    employeeConfirmation:'', employeeFailed:false, error:'', methodsOpen:false,challenge:undefined,busy:false,sendingCode:false};
   const login = component(LoginMethod,properties);
   const flow = component(LoginFlow,{getUIContext:()=>ui});
   const privacy = component(InstallationPrivacy,{getUIContext:()=>ui,bars:layer(),overlayBars:layer(),saving:false});

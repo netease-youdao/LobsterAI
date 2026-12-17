@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { glassMenu } from './GlassSurface';
 import { iconTint } from './IconTint';
 import { processLabel,elapsedLabel } from '../model/CloudProcess';
@@ -88,7 +89,7 @@ export struct CloudRunNotice {
             Circle().width(8).height(8).foregroundColor($r('app.color.running_indicator'))
               .opacity(this.reduced ? 0.7 : 0.35+0.55*this.pulse())
               .scale({x:this.reduced ? 1 : 0.8+0.2*this.pulse(),y:this.reduced ? 1 : 0.8+0.2*this.pulse()})
-          } else if (this.notice.active) { LoadingProgress().width(14).height(14) }
+          } else if (this.notice.active) { ActivityIndicator({diameter:14}) }
           Text(this.label()).fontSize(14).fontColor($r('app.color.secondary')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
             .accessibilityText(this.notice.waiting && this.age<30000 ? this.tr('正在思考') : this.label())
           if (elapsedLabel(this.notice.start,this.now)) { Text(elapsedLabel(this.notice.start,this.now)).accessibilityLevel('no').fontSize(12).fontColor($r('app.color.secondary')) }

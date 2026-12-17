@@ -1383,6 +1383,7 @@ struct CloudTaskDetailView: View {
                             fallbackRunID: responseRun?.id ?? runId,
                             lastAssistantRowByRun: lastAssistantRowByRun
                         )
+                        .padding(.top, presentation.folded.isEmpty ? 0 : 6)
                         if lastVisibleAssistantRowID == nil && !turnFiles.isEmpty {
                             cloudDeliverablesSection(files: turnFiles, trailingTexts: trailingTexts)
                         }
@@ -1457,12 +1458,13 @@ struct CloudTaskDetailView: View {
                     let isLive = !isFoldedProcess && isTailSection && (isActivelyStreaming || hasRunningTool)
                     RemoteActivityWindowView(
                         blocks: steps, tools: steps.compactMap { $0.remoteToolState(run: runFor(runId: $0.runId, in: snapshot)) },
-                        isLive: isLive, blockForEntry: \.remoteBlock
+                        isLive: isLive, scrollEarlierSteps: true, blockForEntry: \.remoteBlock
                     ) { step, onExpansionChanged in
                         switch step {
                         case .thinking(_, let text, _, _, let activityOnly):
                             if activityOnly {
                                 RemoteProcessNoticeLabel(text: text, icon: .activityThinking)
+                                    .frame(minHeight: 44, alignment: .leading)
                             } else {
                                 ConversationThinkingStep(
                                     text: text,
@@ -1483,7 +1485,6 @@ struct CloudTaskDetailView: View {
                             .modifier(LobsterLiveRowEntrance(enabled: isLive))
                         }
                     }
-                    .environment(\.compactCloudActivity, true)
                 case .row(let row):
                     if row.kind == .artifact {
                         // Turn artifacts render together in the unified deliverable slot below the answer.
@@ -1908,7 +1909,7 @@ private struct CloudToolRowView: View {
             .frame(minHeight: 44)
         } else {
             RemoteProcessNoticeLabel(text: title, icon: icon)
-                .frame(minHeight: 36, alignment: .leading)
+                .frame(minHeight: 44, alignment: .leading)
         }
     }
     @ViewBuilder private func toolPart(_ part: String, preview: String?, isError: Bool) -> some View {

@@ -57,6 +57,7 @@ struct LoginFlow {
   @State @Watch('announceError') challengeError: string = '';
   @State seconds: number = 0;
   @Link busy: boolean;
+  @Link sendingCode: boolean;
   @Link challenge: UpstreamSms | undefined;
   private cooldowns:LoginCodeCooldowns = new LoginCodeCooldowns();
   private challengeNumber:string = '';
@@ -128,6 +129,7 @@ struct LoginFlow {
         const origin = this.step;
         const request = analytics.begin('auth_action',{operation:'send_code'});
         this.busy = true;
+        this.sendingCode = true;
         try {
           const challenge = await accountService.sms.sendCode(number, this.getUIContext());
           request.success();
@@ -144,7 +146,10 @@ struct LoginFlow {
           this.error = e instanceof AccountSessionError ? e.message : '验证码发送失败，请重试';
           return;
         } finally {
-          if (this.active) this.busy = false;
+          if (this.active) {
+            this.sendingCode = false;
+            this.busy = false;
+          }
         }
       }
       this.cooldowns.record(number,systemDateTime.getUptime(systemDateTime.TimeType.STARTUP));
@@ -481,6 +486,9 @@ struct LoginFlow {
           Column().width('100%').height('100%').backgroundColor($r('app.color.modal_scrim'))
             .onClick(() => this.dismissChallenge())
           this.smsDialog(this.challenge)
+        } else if (this.sendingCode) {
+          Column().width('100%').height('100%').backgroundColor($r('app.color.profile_sheet_scrim'))
+            .hitTestBehavior(HitTestMode.Block).accessibilityLevel('no')
         }
       }.width('100%').height('100%')
     } else {
@@ -545,6 +553,7 @@ struct LoginMethod {
   @State @Watch('updateLoginStatusBar') error: string = '';
   @State @Watch('stepChanged') step: Step = Step.Method;
   @State busy: boolean = false;
+  @State @Watch('updateLoginStatusBar') sendingCode: boolean = false;
   @State @Watch('updateLoginStatusBar') challenge: UpstreamSms | undefined = undefined;
   @State visiblePage: boolean = true;
   @StorageProp('employeeConfirmation') @Watch('updateLoginStatusBar') employeeConfirmation: string = '';
@@ -568,6 +577,8 @@ struct LoginMethod {
       this.overlayBars.sheet(host,$r('app.color.surface'));
     } else if (this.step === Step.Consent || this.challenge || (welcome && (this.employeeConfirmation || this.employeeFailed || this.error))) {
       this.overlayBars.dialog(host);
+    } else if (this.sendingCode) {
+      this.overlayBars.dialog(host,$r('app.color.profile_sheet_scrim'));
     } else {
       this.overlayBars.hide();
     }
@@ -607,7 +618,7 @@ struct LoginMethod {
 
   build() {
     Column() {
-      LoginFlow({ methodsOpen: $methodsOpen, regionMenuOpen: $regionMenuOpen, error: $error, busy: $busy, challenge: $challenge, step: $step, visiblePage: this.visiblePage, mandatory:this.mandatory, onSuccess:() => this.completeLogin().catch(() => console.warn('Login navigation interrupted')), onClose: () => { accountService.browser?.cancel(this.getUIContext().getHostContext() as common.UIAbilityContext); router.back(); } })
+      LoginFlow({ methodsOpen: $methodsOpen, regionMenuOpen: $regionMenuOpen, error: $error, busy: $busy, sendingCode: $sendingCode, challenge: $challenge, step: $step, visiblePage: this.visiblePage, mandatory:this.mandatory, onSuccess:() => this.completeLogin().catch(() => console.warn('Login navigation interrupted')), onClose: () => { accountService.browser?.cancel(this.getUIContext().getHostContext() as common.UIAbilityContext); router.back(); } })
     }.width('100%').height('100%')
   }
 }
@@ -621,6 +632,7 @@ struct LoginFlowPreview {
   @State error: string = '';
   @State step: Step = Step.Method;
   @State busy: boolean = false;
+  @State sendingCode: boolean = false;
   @State challenge: UpstreamSms | undefined = undefined;
   @State showing: boolean = true;
 
@@ -629,7 +641,7 @@ struct LoginFlowPreview {
       Text(interfaceText('交互预览 · 不发送短信', this.language)).fontSize(12).fontColor($r('sys.color.font_secondary'))
       if (this.showing) {
         Column() {
-          LoginFlow({ methodsOpen: $methodsOpen, regionMenuOpen: $regionMenuOpen, error: $error, busy: $busy, challenge: $challenge, step: $step, previewFlow: true, onClose: () => {
+          LoginFlow({ methodsOpen: $methodsOpen, regionMenuOpen: $regionMenuOpen, error: $error, busy: $busy, sendingCode: $sendingCode, challenge: $challenge, step: $step, previewFlow: true, onClose: () => {
             this.step = Step.Method;
             this.showing = false;
           } })

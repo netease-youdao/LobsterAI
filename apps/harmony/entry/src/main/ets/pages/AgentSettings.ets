@@ -615,7 +615,7 @@ struct AgentSettings {
               }
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             if (!this.isLargeText() && !(this.busy && this.section === index)) { this.trailing(index) }
-            if (this.busy && this.section === index) { ActivityIndicator().scale({x:0.8,y:0.8}) }
+            if (this.busy && this.section === index) { ActivityIndicator({diameter:16}) }
             else { Image($r('app.media.next')).width(12).height(12).scale({x:1.05,y:1.05})
               .colorFilter(iconTint($r('app.color.profile_tertiary'))).accessibilityLevel('no') }
           }.width('100%')
@@ -650,7 +650,7 @@ struct AgentSettings {
                 .colorFilter(iconTint($r('app.color.history_success'))).accessibilityLevel('no')
               Text(this.tr('设置已保存')).id('settings-saved').fontSize(14).lineHeight('20fp').layoutWeight(1)
             } else if (this.isSaving() || this.busy) {
-              ActivityIndicator().scale({x:0.8,y:0.8})
+              ActivityIndicator({diameter:16})
               Text(this.tr(this.isSaving() ? '正在等待电脑确认保存…' :
                 this.waitingForAccess ? '正在连接电脑上的设置…' : '正在读取设置…')).fontSize(14).lineHeight('20fp').layoutWeight(1)
             } else {

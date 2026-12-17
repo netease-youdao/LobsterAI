@@ -290,3 +290,45 @@ test('only confirmed outgoing tasks use bounded background retries for temporary
     assert.equal(other.snapshotError,'稍后重试');
   }
 });
+
+const activityPage = (id,before)=>({...snapshot,before,messages:[
+  {messageId:id,role:'assistant',runId:'r',blocks:[{type:'thinking',text:id}]}
+]});
+
+test('opening a long activity turn loads preceding pages only up to its user message',async()=>{
+  const {view,reads,tick}=desktop(activityPage('last','p2'),activityPage('middle','p1'),
+    {...snapshot,before:'previous-turn',messages:[{role:'user',messageId:'question',runId:'r'}]});
+  view.pickerOnline=true;
+  await view.restoreHistory('a');
+  await tick(1000);
+  assert.deepEqual(reads.map(r=>r.before),['','p2','p1']);
+  assert.deepEqual(Array.from(view.current().messages,m=>m.messageId),['question','middle','last']);
+  assert.equal(view.beforeMessage,'previous-turn');
+  assert.equal(view.readingMessages,false);
+});
+
+test('automatic history stops at run boundaries, references, duplicate messages and switched sessions',async()=>{
+  for(const older of [{messageId:'other',role:'assistant',runId:'old'},
+    {messageId:'ref',type:'reference',revision:'1'}, {messageId:'last',role:'assistant'}]){
+    const {view,reads,tick}=desktop(activityPage('last','p2'),{...snapshot,before:'p1',messages:[older]});
+    view.pickerOnline=true;
+    await view.restoreHistory('a');
+    await tick(1000);
+    assert.deepEqual(reads.map(r=>r.before),['','p2']);
+  }
+  const {view,reads,tick}=desktop(activityPage('last','p2'));
+  view.pickerOnline=true;
+  await view.restoreHistory('a');
+  view.currentId='b';
+  await tick(1000);
+  assert.equal(reads.length,1);
+});
+
+test('automatic cursor recovery refreshes once without a pagination loop',async()=>{
+  const page=activityPage('last','p2');
+  const {view,reads,tick}=desktop(page,activityPage('middle','p2'),page);
+  view.pickerOnline=true;
+  await view.restoreHistory('a');
+  await tick(1000);
+  assert.deepEqual(reads.map(r=>r.before),['','p2','']);
+});

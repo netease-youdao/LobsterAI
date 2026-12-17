@@ -47,7 +47,7 @@ export struct ReadStateContent {
         .fontColor($r('app.color.history_neutral')).textAlign(TextAlign.Center)
       if (this.retry && this.showRetry && this.badge) {
         Row({space:8}) {
-          if (!this.retryEnabled) { ActivityIndicator().scale({x:0.7,y:0.7}) }
+          if (!this.retryEnabled) { ActivityIndicator({diameter:14}) }
           Text(this.retryLabel).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         }.id(this.controlId).margin({top:24}).width('100%').justifyContent(FlexAlign.Center)
           .constraintSize({maxWidth:this.largeText() ? '100%' : 168,minHeight:44})

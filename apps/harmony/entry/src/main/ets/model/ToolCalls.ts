@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/no-wrapper-object-types -- ArkTS Object also accepts primitive JSON values. */
+import { type ActivityStep, editTools, stepSummary, transientStep } from './ActivitySteps.ts';
 import type { Artifact } from './Artifacts';
+import { type DesktopRun, terminalRunStatuses } from './DesktopRunPresentation.ts';
 import type { ModelChange } from './SessionModelSelection';
 import type { ContentPointer } from './ShareReplyContent';
 
@@ -86,6 +88,9 @@ export interface TimelinePart {
   thinkingLive?: boolean;
   footerSource?: number;
   processTitle?: string;
+  activityTitle?: string;
+  activityTool?: string;
+  activityError?: boolean;
   processNotice?: boolean;
 }
 
@@ -127,7 +132,6 @@ function noticeText(block: ToolBlock,translate:TimelineTranslation): string {
 
 // RemoteActivityLayout.footerMessage only considers answer text after the last execution step.
 function footerOwner(group: ToolMessage[]): number {
-  if (group.some(m => m.status === 'streaming')) { return -1; }
   const inputs = new Set<string>();
   group.forEach(m => (m.blocks ?? []).forEach(b => {
     if (b.type === 'tool_input' && b.toolCallId) { inputs.add(b.toolCallId); }
@@ -148,22 +152,120 @@ function footerOwner(group: ToolMessage[]): number {
   return owner;
 }
 
-function foldProcess(rows: TimelinePart[], offset: number, group: ToolMessage[], groupStart: number, expanded: string[],translate:TimelineTranslation): void {
-  if (group.some(m => m.status === 'streaming') || !group.length) { return; }
+function requiresAction(row:TimelinePart):boolean {
+  return ['waiting_user','waiting_approval'].includes(row.call?.state?.status ?? '');
+}
+
+function transientCall(call:ToolCall):boolean {
+  return transientStep(toolName(call),call.input?.text);
+}
+
+export function activityIconName(names:string[]):string {
+  const normalized = names.map(name => name.toLowerCase().replace(/[\s_]/g,''));
+  for (const kinds of [['cloudexec','exec','bash','shell','process'],['read','readfile'],
+    editTools]) {
+    const match = normalized.find(name => kinds.includes(name));
+    if (match) return match;
+  }
+  return names[0];
+}
+
+const runningToolStatuses = ['pending','queued','starting','running','waiting_user','waiting_approval'];
+
+export function failedTool(call:ToolCall):boolean {
+  return ['failed','cancelled'].includes(call.state?.status ?? '') ||
+    [call.input,call.output].some(block => (block?.displayKind ?? block?.display?.kind) === 'error');
+}
+
+function activityStep(call:ToolCall):ActivityStep {
+  const name = toolName(call);
+  if (!editTools.includes(name.toLowerCase().replace(/[\s_]/g,''))) return {name};
+  const block = call.input ?? call.output;
+  const incomplete = call.state?.status ? runningToolStatuses.includes(call.state.status) :
+    ['running','incomplete','interrupted'].includes(block?.displayStatus ?? block?.display?.status ?? '');
+  return {name,path:field(fields(block?.text ?? ''),pathKeys),failed:failedTool(call),incomplete};
+}
+
+// Inputs and outputs have already been paired. Only adjacent activity belongs
+// to the same disclosure, even when the blocks span multiple messages.
+function settledSteps(steps:TimelinePart[],expanded:string[],translate:TimelineTranslation,language:string):TimelinePart[] {
+  const ordinary = steps.filter(row => !requiresAction(row));
+  const calls:ToolCall[] = [];
+  ordinary.forEach(row => { if (row.call) calls.push(row.call); });
+  if (calls.length < 2) return steps;
+  const work = calls.filter(call => !transientCall(call));
+  const details = work.map(activityStep);
+  const title = work.length > 1 ? translate(stepSummary(details)) : callTitle(work[0] ?? calls[calls.length-1],language);
+  const first = ordinary[0];
+  const key = 'group:' + ordinary[ordinary.length-1].key;
+  const header:TimelinePart = {key,source:first.source,folded:first.folded,showActivity:false,
+    activityTitle:title,activityError:details.some(step => !!step.failed),
+    activityTool:activityIconName((work.length ? work : calls).map(toolName))};
+  const result = [header];
+  if (expanded.includes(key)) ordinary.forEach(row => result.push(row));
+  return result.concat(steps.filter(requiresAction));
+}
+
+function liveSteps(steps:TimelinePart[],expanded:string[],translate:TimelineTranslation):TimelinePart[] {
+  const work:number[] = [];
+  steps.forEach((row,index) => { if (row.call && !transientCall(row.call)) work.push(index); });
+  let start = work.length > 5 ? work[work.length-5] : 0;
+  while (start > 0 && steps[start-1].thought !== undefined) start--;
+  const count = work.filter(index => index < start && !requiresAction(steps[index])).length;
+  const key = 'earlier:' + steps[0].key;
+  const open = expanded.includes(key);
+  const result:TimelinePart[] = [];
+  if (count) {
+    const title = (open ? '收起更早的 ' : '显示更早的 ')+count+' 步';
+    result.push({key,source:steps[0].source,showActivity:false,activityTitle:translate(title)});
+  }
+  steps.forEach((row,index) => {
+    if (requiresAction(row) || (index < start ? open : !row.call || !transientCall(row.call) || index === steps.length-1)) {
+      result.push(row);
+    }
+  });
+  return result;
+}
+
+function groupActivity(rows:TimelinePart[],offset:number,active:boolean,expanded:string[],translate:TimelineTranslation,
+  language:string):void {
+  const turn = rows.splice(offset);
+  let index = 0;
+  while (index < turn.length) {
+    const first = turn[index];
+    if (!first.call && first.thought === undefined) {
+      rows.push(first);
+      index++;
+      continue;
+    }
+    const start = index++;
+    while (index < turn.length && turn[index].folded === first.folded &&
+      (turn[index].call || turn[index].thought !== undefined)) index++;
+    const steps = turn.slice(start,index);
+    const tail = active && index === turn.length;
+    if (tail && steps[steps.length-1].thought !== undefined) steps[steps.length-1].thinkingLive = true;
+    const displayed = tail ? liveSteps(steps,expanded,translate) : settledSteps(steps,expanded,translate,language);
+    displayed.forEach(row => rows.push(row));
+  }
+}
+
+function foldProcess(rows: TimelinePart[], offset: number, group: ToolMessage[], groupStart: number, expanded: string[],translate:TimelineTranslation,terminalNotice:boolean): void {
+  if (!group.length) { return; }
   const first = offset + (group[0].role === 'user' ? 1 : 0);
   const response = rows.slice(first);
   let last = -1;
   response.forEach((r,i) => { if (r.call || r.thought !== undefined || r.processNotice) { last = i; } });
-  if (last < 0 || (last === response.length-1 && !response.some(r => r.errorText !== undefined))) { return; }
+  if (last < 0 || (last === response.length-1 && !terminalNotice && !response.some(r => r.errorText !== undefined))) { return; }
   const folded: TimelinePart[] = [];
   const visible: TimelinePart[] = [];
   response.forEach((r,i) => {
-    const attention = r.errorText !== undefined || ['waiting_user','waiting_approval'].includes(r.call?.state?.status ?? '') ||
+    const attention = r.errorText !== undefined || requiresAction(r) ||
       r.desktopOnly || (r.plainText !== undefined && group[r.source-groupStart]?.status === 'error');
     if (i <= last && !attention) { folded.push(r); } else { visible.push(r); }
   });
   if (!folded.length) { return; }
-  const key = 'process:' + response[0].key;
+  // Earlier pages can change the first step while the disclosure is open.
+  const key = 'process:' + response[response.length-1].key;
   const dates: number[] = [];
   const add = (s?: string): void => { const date = Date.parse(s ?? ''); if (Number.isFinite(date)) { dates.push(date); } };
   group.forEach(m => add(m.createdAt));
@@ -172,13 +274,13 @@ function foldProcess(rows: TimelinePart[], offset: number, group: ToolMessage[],
   const duration = seconds >= 3600 ? Math.floor(seconds/3600) + '小时 ' + Math.floor(seconds/60)%60 + '分钟' :
     seconds >= 60 ? Math.floor(seconds/60) + '分钟 ' + seconds%60 + '秒' : seconds + '秒';
   rows.length = first;
-  rows.push({key,source:folded[0].source,showActivity:false,processTitle:translate(seconds ? '耗时 ' + duration : '执行过程')});
+  rows.push({key,source:folded[0].source,showActivity:false,processTitle:translate(seconds ? (terminalNotice ? '执行过程 · ' : '耗时 ') + duration : '执行过程')});
   if (expanded.includes(key)) { folded.forEach(r => { r.folded = true; rows.push(r); }); }
   visible.forEach(r => rows.push(r));
 }
 
 export function timelineParts(messages: ToolMessage[], states: ToolState[], expanded?: string[],
-  translate:TimelineTranslation = (source:string) => source): TimelinePart[] {
+  translate:TimelineTranslation = (source:string) => source,run?:DesktopRun,language:string = 'zh-Hans',hasTerminalNotice:boolean = false): TimelinePart[] {
   const rows: TimelinePart[] = [];
   const calls = new Map<string, ToolCall>();
   const byId = new Map<string, ToolState>();
@@ -201,19 +303,34 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
         if (messages[rows[i].source]?.role==='assistant') rows[i].displayedFileNames = names;
       }
     }
-    if (expanded) { foldProcess(rows,rowStart,messages.slice(start,end),start,expanded,translate); }
+    const group = messages.slice(start,end);
+    const matchesRun = !!run?.id && group.some(m => m.role !== 'user' && m.runId === run.id);
+    const finished = !!run && terminalRunStatuses.includes(run.status || '');
+    const current = end > lastUser && (!run?.id || !currentRun || currentRun === run.id);
+    const active = current && !finished && !run?.awaitingInput &&
+      (group.some(m => m.status === 'streaming') || matchesRun && !!run?.status);
+    calls.forEach(call => {
+      const status = call.state?.status;
+      const running = status ? runningToolStatuses.includes(status) :
+        !!call.input && !call.output && (matchesRun || call.active);
+      call.active = running && (expanded === undefined || active);
+    });
+    if (expanded) {
+      // Activity rows already show their own live state.
+      const last = rows[rows.length-1];
+      if (active && last?.showActivity && last.text === '' && !last.pending &&
+          rows.slice(rowStart).some(row => row.call || row.thought !== undefined)) rows.pop();
+      if (!active) foldProcess(rows,rowStart,group,start,expanded,translate,current && matchesRun && hasTerminalNotice);
+      groupActivity(rows,rowStart,active,expanded,translate,language);
+    }
     if (fileRow) { fileRow.text = replyText; rows.push(fileRow); }
-    const owner = footerOwner(messages.slice(start,end));
+    const owner = active ? -1 : footerOwner(group);
     if (owner >= 0 && rows.length) { rows[rows.length-1].footerSource = start + owner; }
     for (let i = rowStart; i < rows.length; i++) {
       if (messages[rows[i].source]?.role !== 'user') rows[i].responseStart = start;
     }
     rowStart = rows.length;
     start = end;
-    calls.forEach(call => {
-      const status = call.state?.status;
-      call.active = status ? ['pending','queued','starting','running','waiting_user','waiting_approval'].includes(status) : call.active && !call.output;
-    });
     calls.clear();
     fileRow = undefined; replyText = '';
   };
@@ -236,7 +353,8 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
     }
     const hasFiles = message.role !== 'user' && blocks.some((b: ToolBlock) => b.type === 'artifact');
     const hasNotices = blocks.some(b => b.type === 'notice');
-    const streaming = message.status === 'streaming';
+    const streaming = message.status === 'streaming' && source >= lastUser && !run?.awaitingInput &&
+      (!run?.id || !message.runId || message.runId === run.id) && !terminalRunStatuses.includes(run?.status || '');
     const base = 'message:' + message.messageId;
     if (message.role !== 'user' && message.contentState === 'desktop_only') {
       const body = message.text?.trim() ? message.text : blocks.map(b => b.text ?? '').filter(Boolean).join('\n');
@@ -305,7 +423,9 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       if (block.type === 'tool_input') { call.input = block; } else { call.output = block; }
       call.active = call.active || streaming;
     });
-    if (message.text && !hasNotices && blocks.every(b => ['tool_input','tool_output','thinking','artifact','attachment'].includes(b.type))) {
+    if (message.text && !hasNotices && blocks.every(b => ['artifact','attachment','thinking','tool_input','tool_output'].includes(b.type)) &&
+        (message.role === 'assistant' && !blocks.some(b => b.text === message.text) ||
+          blocks.every(b => b.type === 'artifact' || b.type === 'attachment'))) {
       rows.push({key:base + ':body',source,text:message.text,showActivity:false});
     }
     if (hasFiles) {
@@ -324,7 +444,7 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
         }
       }
     }
-    if (streaming && message.role === 'assistant') {
+    if (streaming && message.role === 'assistant' && source === messages.length-1) {
       if (rows.length && rows[rows.length - 1].source === source && rows[rows.length - 1].errorText === undefined && !rows[rows.length - 1].unsupported && !rows[rows.length - 1].notice && !rows[rows.length - 1].attachment && !rows[rows.length - 1].call && rows[rows.length - 1].thought === undefined) {
         rows[rows.length - 1].showActivity = true;
       } else {
@@ -461,7 +581,17 @@ export function callTitle(call:ToolCall,language:string = 'zh-Hans'):string {
     return (live ? '正在' + verb : verb + '了') + (path ? ' ' + path.slice(0,96) : '文件');
   }
   if (['websearch','searchweb'].includes(name) || (raw.includes('__') && raw.split('__').pop()?.toLowerCase().replace(/[\s_]/g,'').includes('search'))) {
-    const query = field(obj,['query','q','searchQuery','keyword','keywords']).replace(/\s+/g,' ').slice(0,40);
+    let query = field(obj,['query','q','searchQuery','keyword','keywords']);
+    if (!query && Array.isArray(obj['queries'])) {
+      const terms:string[] = [];
+      for (const term of obj['queries'] as Object[]) {
+        if (typeof term === 'string' && term.trim()) terms.push(term.trim());
+      }
+      query = terms.join(' / ');
+    }
+    query = query.replace(/\s+/g,' ');
+    const characters = Array.from(query);
+    if (characters.length > 40) query = characters.slice(0,37).join('') + '...';
     if (query) { return english ? (live ? 'Searching "' : 'Searched "')+query+'"' : (live ? '正在搜索「' : '搜索了「') + query + '」'; }
   }
   if (['webfetch','fetch','fetchurl','fetchpage'].includes(name)) {
