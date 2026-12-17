@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { playTapFeedback } from './CopyFeedback';
 import { interfaceText } from '../model/InterfaceText';
 import { iconTint } from './IconTint';
@@ -73,7 +74,7 @@ export struct ToolCallCard {
     Column() {
       Button({ type: ButtonType.Normal, stateEffect: false }) {
         Row({ space: 6 }) {
-          if (this.call.active) { LoadingProgress().width(14).height(14) }
+          if (this.call.active) { ActivityIndicator({diameter:14}) }
           else { Image(activityToolIcon(this.toolName(),
               this.call.output?.displayKind ?? this.call.output?.display?.kind ?? this.call.input?.displayKind ?? this.call.input?.display?.kind))
               .width('14fp').height('14fp').colorFilter(iconTint(this.failed() ? $r('app.color.notification_red') : $r('app.color.process_text'))) }

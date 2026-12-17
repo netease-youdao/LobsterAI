@@ -1,5 +1,5 @@
 import { analytics } from '../model/AppAnalytics';
-import { ActivityIndicator } from './ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { ProfileRetryAction } from './ProfileRetryAction';
 import { usageExpired,usageFailure } from './UsageFailure';
 import { SystemBarLayer } from '../model/AppTheme';
@@ -539,7 +539,7 @@ export struct ProfileUsage {
       .backgroundColor($r('app.color.surface')).borderRadius(18)
   }
   build() {
-    Refresh({refreshing:$$this.refreshing}) {
+    Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
       Scroll() {
         Column({space:16}) {
           this.summaryCard()

@@ -1,3 +1,4 @@
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { ReadStateContent,ReadRetryRow } from './ReadStateContent';
 import { CloudActivityWatch } from '../model/CloudActivityWatch';
@@ -92,7 +93,7 @@ export struct CloudHistoryList {
       router.pushUrl({url:'pages/CloudTask',params:{id:row.id,title:row.title,composerWhileLoading:row.composerWhileLoading,owner:conn.owner,origin:conn.origin,environment:this.access.environment}});
   }
   build() {
-    Refresh({refreshing:$$this.refreshing}) {
+    Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
       List({space:12}) {
         ForEach(this.rows,(row:SearchRow) => {
           ListItem() {
@@ -104,7 +105,7 @@ export struct CloudHistoryList {
             Column() {
               if (this.busy && !this.refreshing) {
                 Row({space:12}) {
-                  LoadingProgress().width(20).height(20).color($r('app.color.history_neutral'))
+                  ActivityIndicator()
                   Text(this.tr('正在同步会话…')).fontSize(16).lineHeight('24fp').fontColor($r('app.color.history_neutral'))
                 }
               } else if (this.failed) {
@@ -124,7 +125,7 @@ export struct CloudHistoryList {
         } else if (this.more && !this.refreshing) {
           ListItem() {
             Row() {
-              LoadingProgress().width(20).height(20).color($r('app.color.history_neutral'))
+              ActivityIndicator()
             }.width('100%').justifyContent(FlexAlign.Center).padding({top:10,bottom:10})
           }.onVisibleAreaChange([0,1],(visible:boolean) => {
             if (visible && this.more && !this.failed && !this.busy) this.load(true);

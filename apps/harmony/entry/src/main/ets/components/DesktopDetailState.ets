@@ -60,7 +60,7 @@ export struct DesktopOfflineStatus {
           Stack() {
             Text(interfaceText('重试',this.language)).fontSize(12).fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.ink')).opacity(this.busy ? 0 : 1)
-            if (this.busy) { ActivityIndicator().scale({x:0.6,y:0.6}) }
+            if (this.busy) { ActivityIndicator({diameter:12}) }
           }
         }.id('detail-device-retry').height('auto').constraintSize({minHeight:26}).padding({left:10,right:10})
           .border({width:0.5,color:$r('app.color.border')}).backgroundColor(this.dark ? '#141720' : $r('app.color.surface'))

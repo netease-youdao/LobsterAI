@@ -1,7 +1,7 @@
 import { navigationPadding, glassMenu } from '../components/GlassSurface';
 import { analytics } from '../model/AppAnalytics';
 import { accountService } from '../auth/provider';
-import { ActivityIndicator } from '../components/ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from '../components/ActivityIndicator';
 import { ProfileRetryAction } from '../components/ProfileRetryAction';
 import { usageExpired,usageFailure } from '../components/UsageFailure';
 import { NoticeDialog } from '../components/NoticeDialog';
@@ -360,7 +360,7 @@ struct TokenActivity {
           .fontSize(17).lineHeight('24fp').fontWeight(600).fontColor($r('app.color.ink'))
         ProfileNavigationButton({label:this.tr('返回'), action:() => router.back()})
       }.width('100%').constraintSize({minHeight:56}).padding(navigationPadding())
-      Refresh({refreshing:$$this.refreshing}) {
+      Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
         Scroll() {
           Column({space:16}) {
             Column({space:14}) {

@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { glassPanel, glassMenu } from './GlassSurface';
 import { analytics, AnalyticsOperation } from '../model/AppAnalytics';
 import { AttachmentMenuLayout, MenuViewport, attachmentMenuLayout } from '../model/AttachmentMenuLayout';
@@ -660,7 +661,7 @@ export struct HomeComposer {
           Stack() {
             if (this.voicePhase === 'recording') {
               Image($r('app.media.device_check')).width(14).height(14).colorFilter(iconTint($r('app.color.surface')))
-            } else { LoadingProgress().width(15).height(15).color($r('app.color.surface')) }
+            } else { ActivityIndicator({diameter:15,onPrimary:true}) }
           }.width(32).height(32).borderRadius(16).backgroundColor($r('app.color.ink'))
         }.id('voice-finish').width(40).height(44).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText(this.tr(this.voicePhase === 'recording' ? '完成录音' : '正在识别…'))
@@ -1163,7 +1164,7 @@ export struct HomeComposer {
             Blank()
             if (!this.generating) {
             Button({ type: ButtonType.Circle, stateEffect: false }) {
-              if (this.permissionPending) { LoadingProgress().width(16).height(16).color($r('app.color.ink')) }
+              if (this.permissionPending) { ActivityIndicator({diameter:16}) }
               else { this.icon($r('app.media.mic'), 20) }
             }
               .id('composer-voice').width(40).height(44).backgroundColor(Color.Transparent)

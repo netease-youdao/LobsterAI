@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { interfaceText } from '../model/InterfaceText';
 
 @Component
@@ -31,7 +32,7 @@ export struct CloudToolContent {
       }
       if (this.busy) {
         Row({space:6}) {
-          LoadingProgress().width(14).height(14).color($r('app.color.history_neutral'))
+          ActivityIndicator({diameter:14})
           Text(interfaceText('正在加载完整内容',this.language)).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary'))
         }
       } else if (this.failed) {

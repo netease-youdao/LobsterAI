@@ -43,7 +43,7 @@ export struct HomeDesktopStatusBanner {
           .borderRadius(16).attributeModifier(glassControl).onClick(this.choose)
       }
       Button({type:ButtonType.Capsule,stateEffect:false}) {
-        if (this.retrying && this.status.kind !== 'missing') { ActivityIndicator().scale({x:0.65,y:0.65}) }
+        if (this.retrying && this.status.kind !== 'missing') { ActivityIndicator({diameter:13}) }
         else { Text(interfaceText(this.status.kind === 'missing' ? '去连接' : '重试',this.language)).fontSize(13).fontWeight(600).fontColor($r('app.color.primary_action_text')) }
       }.height(32).padding({left:13,right:13}).backgroundColor($r('app.color.primary_action_surface')).id('home-status-action')
         .enabled(this.status.kind === 'missing' || !this.retrying).accessibilityText(interfaceText(this.status.kind === 'missing' ? '去连接' : this.retrying ? '检查中…' : '重试',this.language))

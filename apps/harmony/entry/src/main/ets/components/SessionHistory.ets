@@ -9,7 +9,7 @@ import { Desktop, readable, deviceName } from '../model/DesktopCatalog';
 import { SessionActionItem } from './SessionActions';
 import { HistorySessionCard } from './HistorySessionCard';
 import { ReadStateContent, ReadRetryRow } from './ReadStateContent';
-import { ActivityIndicator } from './ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { LocalConversation } from '../model/Conversation';
 
 import { interfaceText } from '../model/InterfaceText';
@@ -212,7 +212,7 @@ export struct SessionHistory {
         Text(this.tr('网络不可用，请检查网络连接。')).fontSize(13).width('100%')
           .padding({left:16,right:16,top:6,bottom:6}).fontColor($r('app.color.history_neutral'))
       }
-      Refresh({refreshing:$$this.refreshing}) {
+      Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
         List({space:12,scroller:this.scroller}) {
           if (!this.rows().length) {
             ListItem() {

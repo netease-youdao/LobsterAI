@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { tapOutsideEditors } from '../model/KeyboardDismiss';
 import { ModelPromotion, modelPromotion } from '../model/ModelPromotion';
@@ -124,7 +125,7 @@ export struct CloudModelSheet {
           if (this.showsSearch() && this.largeText()) { this.field() }
           if (this.busy && !this.rows.length) {
             Column({space:8}) {
-              LoadingProgress().width(20).height(20).color($r('app.color.history_neutral'))
+              ActivityIndicator()
               Text(this.tr('正在加载云端选项…')).fontSize(14).lineHeight('20fp').fontColor($r('app.color.secondary'))
             }.width('100%').padding({top:44,bottom:44})
           } else if (this.query.trim() && !this.matches().length) {

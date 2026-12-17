@@ -552,7 +552,7 @@ struct Profile {
           if (this.testUnlocked || this.testMode) {
             Row() {
               Text(this.tr('测试模式')).layoutWeight(1).fontSize(15).lineHeight('24fp').fontColor($r('app.color.ink'))
-              if (this.savingEnvironment) { LoadingProgress().width(24).height(24) }
+              if (this.savingEnvironment) { ActivityIndicator() }
               else {
                 ProfileSwitch({checked:this.testMode,controlId:'about-test-mode',label:this.tr('测试模式'),
                   onChanged:(on:boolean) => this.changeEnvironment(on)})

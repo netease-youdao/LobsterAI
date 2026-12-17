@@ -1,3 +1,4 @@
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { messageCopyMenu } from './MessageCopyMenu';
 import { DetailPlaceholder } from '../model/DesktopDetailState';
@@ -701,7 +702,7 @@ export struct ConversationTimeline {
         }
         if (!this.runState.paused && this.rows[index].showActivity) {
           Row({ space: 8 }) {
-            LoadingProgress().width(14).height(14)
+            ActivityIndicator({diameter:14})
             Text(interfaceText('正在生成回复',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
           }
         }
@@ -767,7 +768,7 @@ export struct ConversationTimeline {
     if (this.readPlaceholder && !this.rows.length) {
       DesktopDetailPlaceholder({state:this.readPlaceholder,busy:this.refreshingDevice || this.readBusy,retry:()=>this.recheck()}).padding({top:this.navigationInset})
     } else {
-    Refresh({refreshing:$$this.pullingHistory}) {
+    Refresh({refreshing:$$this.pullingHistory,builder:refreshIndicator}) {
     Scroll(this.scroller) {
       Column() {
         if (this.runState.banner) { this.connectionBanner() }
@@ -804,7 +805,7 @@ export struct ConversationTimeline {
             detail:interfaceText('草稿已保留，请稍后重试。',this.appLanguage)})
         } else if (!this.runState.paused && !this.readOffline && this.waitingForReply()) {
           Row({space:8}) {
-            LoadingProgress().width(14).height(14)
+            ActivityIndicator({diameter:14})
             Text(interfaceText('正在思考',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
           }.width('100%').padding({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
         }

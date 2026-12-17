@@ -1,3 +1,4 @@
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { SheetIconButton } from './SheetIconButton';
 import { glassControl, glassBackFace, navigationBackdrop, navigationHeight } from './GlassSurface';
 import { analytics } from '../model/AppAnalytics';
@@ -1169,7 +1170,7 @@ export struct CloudDetailContent {
         },(f:CloudShareFile) => JSON.stringify(f))
         if (!this.sheetFiles.length && this.busy) {
           ListItem() { Column({space:8}) {
-            LoadingProgress().width(24).height(24)
+            ActivityIndicator()
             Text(this.tr('正在加载…')).fontSize(14).fontColor($r('app.color.secondary'))
           }.width('100%').padding({top:40}) }
         } else if (!this.sheetFiles.length && !this.moreFiles && !this.filePageError) {
@@ -1178,7 +1179,7 @@ export struct CloudDetailContent {
         if (this.moreFiles || this.filePageError) {
           ListItem() { Row() {
             Button({type:ButtonType.Normal,stateEffect:false}) {
-              if (this.filePageLoading) { LoadingProgress().width(20).height(20).color($r('app.color.history_neutral')) }
+              if (this.filePageLoading) { ActivityIndicator() }
               else { Text(this.tr('加载更多')).fontSize(16).lineHeight('24fp').fontColor($r('app.color.history_active')) }
             }.id('cloud-artifact-more').backgroundColor(Color.Transparent).constraintSize({minHeight:44})
               .accessibilityText(this.tr(this.filePageLoading ? '正在加载…' : '加载更多')).enabled(!this.busy)
@@ -1224,7 +1225,7 @@ export struct CloudDetailContent {
         this.inlineRetry(this.tr(this.attachmentFailures.get(this.attachmentKey(m)) || '原始附件读取失败'),
           'cloud-attachments-retry-'+m.messageId,!this.attachmentLoading.includes(this.attachmentKey(m)),() => this.revealOriginals(m))
       } else if (this.hostVisible && this.activeWindow) {
-        LoadingProgress().width(24).height(24).accessibilityText(this.tr('正在加载…')).onAppear(() => this.revealOriginals(m))
+        ActivityIndicator().accessibilityText(this.tr('正在加载…')).onAppear(() => this.revealOriginals(m))
       }
     }
   }
@@ -1400,7 +1401,7 @@ export struct CloudDetailContent {
     Column() {
       Stack({alignContent:Alignment.Top}) {
       Stack({alignContent:Alignment.Bottom}) {
-      Refresh({refreshing:$$this.pullingHistory}) {
+      Refresh({refreshing:$$this.pullingHistory,builder:refreshIndicator}) {
       List({scroller:this.scroller}) {
         ForEach(this.rows,(row:ActivityRow) => {
           ListItem() {
@@ -1492,7 +1493,7 @@ export struct CloudDetailContent {
             if (this.failed) {
               ReadStateContent({title:this.tr('暂时无法加载消息'),message:this.readFailureMessage(),controlId:'cloud-detail-retry',
                 retryLabel:this.tr('重新加载'),retryEnabled:!this.busy,retry:() => this.load(false)})
-            } else { LoadingProgress().width(20).height(20).color($r('app.color.history_neutral')) }
+            } else { ActivityIndicator() }
           }.width('100%').constraintSize({minHeight:'100%'}).justifyContent(FlexAlign.Center)
         }.width('100%').height('100%').scrollBar(BarState.Off)
       }

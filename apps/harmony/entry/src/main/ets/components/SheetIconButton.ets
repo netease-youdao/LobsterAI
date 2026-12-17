@@ -26,8 +26,8 @@ export struct SheetIconButton {
   build() {
     Button({type:ButtonType.Circle}) {
       Stack() {
-        if (this.busy && this.pickerStyle) { ActivityIndicator().scale({x:0.75,y:0.75}) }
-        else if (this.busy) { LoadingProgress().width(15).height(15) }
+        if (this.busy && this.pickerStyle) { ActivityIndicator({diameter:15}) }
+        else if (this.busy) { ActivityIndicator({diameter:15}) }
         else { Image(this.icon).width(this.pickerStyle ? 15 : 15.5).height(this.pickerStyle ? 15 : 15.5).colorFilter(iconTint($r('app.color.ink'))) }
       }.width(this.pickerStyle ? 34 : 38).height(this.pickerStyle ? 34 : 38).borderRadius(19)
         .backgroundColor(this.pickerStyle ? $r('app.color.surface') : Color.Transparent)
