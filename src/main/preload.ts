@@ -1,8 +1,15 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 import type { GenerateSessionTitleRequest } from '../common/sessionTitle';
-import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
-import type { ScheduledRunSessionRequest } from '../scheduledTask/types';
+import {
+  IpcChannel as ScheduledTaskIpc,
+  type ScheduledTaskRetentionPolicy,
+} from '../scheduledTask/constants';
+import type {
+  DeleteScheduledTaskOptions,
+  RunFollowUpRequest,
+  ScheduledRunSessionRequest,
+} from '../scheduledTask/types';
 import { AccountMenuMoreIpc } from '../shared/accountMenuMore/constants';
 import {
   type ActivityHostExecuteActionInput,
@@ -1871,7 +1878,8 @@ contextBridge.exposeInMainWorld('electron', {
     get: (id: string) => ipcRenderer.invoke(ScheduledTaskIpc.Get, id),
     create: (input: any) => ipcRenderer.invoke(ScheduledTaskIpc.Create, input),
     update: (id: string, input: any) => ipcRenderer.invoke(ScheduledTaskIpc.Update, id, input),
-    delete: (id: string) => ipcRenderer.invoke(ScheduledTaskIpc.Delete, id),
+    delete: (id: string, options?: DeleteScheduledTaskOptions) =>
+      ipcRenderer.invoke(ScheduledTaskIpc.Delete, id, options),
     toggle: (id: string, enabled: boolean) =>
       ipcRenderer.invoke(ScheduledTaskIpc.Toggle, id, enabled),
 
@@ -1885,6 +1893,13 @@ contextBridge.exposeInMainWorld('electron', {
     listRuns: (taskId: string, limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListRuns, taskId, limit, offset, filter),
     countRuns: (taskId: string) => ipcRenderer.invoke(ScheduledTaskIpc.CountRuns, taskId),
+    runFollowUp: (input: RunFollowUpRequest) => ipcRenderer.invoke(ScheduledTaskIpc.RunFollowUp, input),
+    runNotices: (readIds?: string[]) => ipcRenderer.invoke(ScheduledTaskIpc.RunNotices, readIds),
+    getStorageSummary: () => ipcRenderer.invoke(ScheduledTaskIpc.GetStorageSummary),
+    cleanStorage: () => ipcRenderer.invoke(ScheduledTaskIpc.CleanStorage),
+    getRetentionPolicy: () => ipcRenderer.invoke(ScheduledTaskIpc.GetRetentionPolicy),
+    setRetentionPolicy: (policy: ScheduledTaskRetentionPolicy) =>
+      ipcRenderer.invoke(ScheduledTaskIpc.SetRetentionPolicy, policy),
     listAllRuns: (limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListAllRuns, limit, offset, filter),
     resolveSession: (input: string | ScheduledRunSessionRequest) =>

@@ -9,6 +9,7 @@ import type { ApprovalDecisionOutcome, RemoteInteractionConfiguration } from '..
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/types';
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
+import { HistoryWire } from '../../shared/remote/automationHistory';
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, REMOTE_DEVICE_CONNECTIONS_PATH, RemoteConnectionReasonCode, type RemoteConnectionRemoveRequest, type RemoteConnectionResumeRequest, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
 import { CloudSyncDefaultPolicy, REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, RemoteAdmissionStatus, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteRead, type RemoteReadEvent, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
@@ -29,6 +30,7 @@ import { untilAborted } from '../libs/dsh/dshTurnRecovery';
 import { type CloudSyncStartupPreference, normalizeCloudSyncPreference } from '../libs/mobileRemoteStartup';
 import { OwnershipAssociationStore, type OwnershipClaimBlocks } from '../ownershipAssociationStore';
 import type { PublicationTarget } from '../ownershipPublication';
+import { AutomationHistory } from './automationHistory';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import { isTransientWorkspaceProbeError, remoteWorkspaceProbe } from './defaultWorkspace';
 import { type InputPreparationService,RemoteAttachmentError } from './inputPreparationService';
@@ -77,7 +79,7 @@ import { RemoteOwnershipContentCache } from './remoteOwnershipContentCache';
 import { type OwnershipContentSyncSnapshot, unknownOwnershipContentSync } from './remoteOwnershipContentSync';
 import { remotePerformance, RemotePerformanceEvent, RemotePerformanceOutcome, RemotePerformanceReason, RemotePerformanceStage } from './remotePerformanceLog';
 import { isTransientProjectionFailure } from './remoteProjectionCoordinator';
-import { remotePublicationAllowed, remotePublicationForeign, RemotePublicationKind, remotePublicationTargetSpace } from './remotePublicationOrigins';
+import { normalizePublicationRoute, remotePublicationAllowed, remotePublicationForeign, RemotePublicationKind, remotePublicationTargetSpace } from './remotePublicationOrigins';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { isRecoveryDependencyFailure, RemoteRecoveryDependency } from './remoteRecoveryDependency';
 import type { RegistrationIdentities, RemoteRegistrationIdentity } from './remoteRegistrationIdentity';
@@ -214,6 +216,7 @@ export class RemoteBridge {
   private controlDeletionSupported = false;
   private deletionAvailable = false;
   private owner: RemoteOwner | null = null;
+  readonly automationHistory: AutomationHistory;
   private accountGeneration = 0;
   private accountRouteEpoch = 0;
   private accountRoute: string;
@@ -388,6 +391,23 @@ export class RemoteBridge {
     };
     deps.store.publicationOrigins.setCurrentTargetProvider(publicationTarget);
     deps.agentOwnership?.publicationOrigins?.setCurrentTargetProvider(publicationTarget);
+    this.automationHistory = new AutomationHistory(deps.store, () => {
+      const target = publicationTarget(), caps = this.capabilitySnapshot?.capabilities;
+      if (!target || !caps?.includes(HistoryWire.Read) || !this.targetId || !this.registration?.syncTarget
+        || !this.isCloudSyncEnabled() || this.stopped || this.admissionDeferred || deps.store.needsSecurityRecovery()) return null;
+      const owner = target.owner;
+      let blocked: OwnershipClaimBlocks | undefined;
+      return { owner, deviceId: this.registration.deviceId, targetId: this.targetId, route: normalizePublicationRoute(target.route),
+        epoch: this.accountGeneration, connection: !this.syncPaused() && Date.now() >= this.transportRetryAt ? this.generation ?? '' : '',
+        followUp: caps.includes(HistoryWire.FollowUp),
+        writable: caps.includes(HistoryWire.Capability) && !caps.includes(HistoryProtocol.RepairPaused),
+        allowed: (agent, session) => {
+          blocked ??= this.ownershipClaimBlocks(false);
+          return !blocked.blockedAgentIds.has(agent) && (!session || !blocked.blockedSessionIds.has(session))
+            && deps.agentOwnership?.canPublish(agent, owner) !== false;
+        } };
+    }, body => this.api(HistoryWire.Path, 'POST', body, true, 1, undefined, 10000),
+    body => this.api(HistoryWire.FollowUpPath, 'POST', body, true, 1, undefined, 10000));
     this.accountRoute = deps.getApiBaseUrl();
     this.accountRouteEpoch = deps.getRouteEpoch?.() ?? 0;
     let agentSettingsProtocol: RemoteAgentSettingsProtocol | null = null;
@@ -961,6 +981,7 @@ export class RemoteBridge {
     if (explicitCloudSync === false) {
       if (this.deviceCheck) this.retryGeneration++;
       this.deviceCheck = null;
+      this.automationHistory.disable(this.owner);
       this.disablingLocally = true;
       this.disconnect();
       this.deps.store.setEnabledOwner(null);
@@ -1489,6 +1510,8 @@ export class RemoteBridge {
       if (this.isRemoteControlActive()) this.agentSettings?.tick();
       this.startDeletionSync();
       remotePerformance.sync(RemotePerformanceStage.BridgeDispatch, () => { this.startHistorySync(); this.syncFiles(); });
+      if (!this.syncPaused() && this.generation && Date.now() >= this.transportRetryAt
+        && this.capabilitySnapshot?.capabilities?.includes(HistoryWire.Read)) this.automationHistory.wake();
       if (this.isRemoteControlActive() && this.generation && this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input) {
         if (!this.inputWork && Date.now() >= Math.max(this.inputPollAt, this.inputRetryAt)) {
           this.inputPollAt = Date.now() + IDLE_POLL_MS;
@@ -1781,6 +1804,7 @@ export class RemoteBridge {
     const routeEpoch = this.deps.getRouteEpoch?.() ?? 0;
     if (route !== this.accountRoute || routeEpoch !== this.accountRouteEpoch) { this.ensureAccount(); throw new Error('Remote route changed before request'); }
     const dependencyContext = this.taskContext(), dependencyTarget = this.targetId, dependencyDevice = this.registration?.deviceId;
+    const historyRequest = pathname === HistoryWire.Path || pathname === HistoryWire.FollowUpPath;
     const dependencyCurrent = (): boolean => !!dependencyContext && !!dependencyTarget && dependencyTarget === this.targetId
       && dependencyDevice === this.registration?.deviceId && accountGeneration === this.accountGeneration
       && routeEpoch === (this.deps.getRouteEpoch?.() ?? 0) && route === this.deps.getApiBaseUrl() && environment === this.remoteEnvironment()
@@ -1809,7 +1833,10 @@ export class RemoteBridge {
         && this.capabilitySnapshot?.capabilities?.includes(RemoteRead.Capability))) headers[RemoteRead.Header] = '1';
       if (this.capabilitySnapshot?.capabilities?.includes('sync_diagnostics_v1')) headers['X-Remote-Sync-Diagnostics'] = '1';
       // Capability discovery always uses v1 so an older server can negotiate safely.
-      if (pathname === '/capabilities') headers[HistoryProtocol.Header] = HistoryProtocol.Capability;
+      if (pathname === '/capabilities') {
+        headers[HistoryProtocol.Header] = HistoryProtocol.Capability;
+        headers[HistoryWire.Header] = HistoryWire.Capability;
+      }
       if (pathname !== '/capabilities' && this.projectionVersion > 1) headers['X-Remote-Projection-Version'] = String(this.projectionVersion);
       if ((version === 2 && /\/devices\/[^/]+\/input-preparations(?:\?|$)/u.test(pathname)
         || version === 4 && /\/devices\/[^/]+\/commands\/unresolved(?:\?|$)/u.test(pathname)) && this.generation)
@@ -1854,7 +1881,7 @@ export class RemoteBridge {
       }
       telemetry.finish('api_ok', { requestId, httpStatus, businessCode: 0, responseBytes: Buffer.byteLength(text), failureStage: 'none' });
       remoteDiagnosticLog('remote.request.completed', { ...diagnostic, requestId, httpStatus, durationMs: performance.now() - startedAt, result: 'success' });
-      if (pathname !== '/capabilities' && dependencyCurrent()) this.observeRecoveryDependency(dependencyContext!, true);
+      if (pathname !== '/capabilities' && !historyRequest && dependencyCurrent()) this.observeRecoveryDependency(dependencyContext!, true);
       if (result.data && typeof result.data === 'object') this.telemetryRequestIds.set(result.data, requestId);
       return result.data;
     } catch (error) {
@@ -1866,7 +1893,7 @@ export class RemoteBridge {
         this.accountRoute = '';
         this.ensureAccount();
       }
-      if (dependencyCurrent() && stage !== 'prepare' && isRecoveryDependencyFailure(error)) this.observeRecoveryDependency(dependencyContext!, false);
+      if (!historyRequest && dependencyCurrent() && stage !== 'prepare' && isRecoveryDependencyFailure(error)) this.observeRecoveryDependency(dependencyContext!, false);
       const addressedDevice = /^\/devices\/([^/]+)\//u.exec(pathname)?.[1];
       if ((!addressedDevice || addressedDevice === encodeURIComponent(this.registration?.deviceId ?? ''))
         && current()

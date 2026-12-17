@@ -61,6 +61,11 @@ const extractScheduledTaskIdFromMessageMetadata = (metadata: unknown): string | 
 const SQLITE_QUARANTINE_DIR_RELATIVE_PATH = path.join('backups', 'sqlite', 'quarantine');
 
 const applyRecommendedPragmas = (db: Database.Database): void => {
+  // Enable incremental auto-vacuum on brand-new databases before creating page 1 so
+  // future space reclamation can run in small non-blocking chunks without full VACUUM.
+  if (Number(db.pragma('page_count', { simple: true }) ?? 0) === 0) {
+    db.pragma('auto_vacuum = INCREMENTAL');
+  }
   // A server receipt can acknowledge an operation as soon as the local commit returns.
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = FULL');

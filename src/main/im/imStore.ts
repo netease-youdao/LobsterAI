@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
+import { preserveImOrigins } from '../remote/remoteCloudSyncPolicy';
 import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { type FeishuGroupSessionRoute, findLegacyFeishuGroupSession } from './feishuGroupSessionMapping';
 import { ImCommandReceiptStore, initializeImCommandReceiptsTable } from './imCommandReceiptStore';
@@ -134,6 +135,7 @@ export class IMStore {
   constructor(db: Database.Database) {
     this.db = db;
     this.initializeTables();
+    preserveImOrigins(this.db);
     this.migrateDefaults();
   }
 

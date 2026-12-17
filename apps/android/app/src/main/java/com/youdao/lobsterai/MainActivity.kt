@@ -6801,6 +6801,19 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 }
                             }
                         }
+                        val desktops = remoteSnapshot?.items.orEmpty().filter {
+                            it.hasReadAccess && it.remoteEnabled && it.blockReason == null
+                        }
+                        val historyDevice = if (remoteSessionDeviceFilterId == null) desktops.singleOrNull()
+                            else desktops.firstOrNull { it.id == remoteSessionDeviceFilterId }
+                        val historyClient = remoteClient
+                        if (historyDevice != null && historyClient?.historyReadable == true) {
+                            androidx.compose.runtime.key(user?.userId, historyClient, historyClient.activityTimingNamespace, historyDevice.id) {
+                                AutomationHistoryButtons(historyDevice, historyClient, networkAvailable) { session ->
+                                    openRemoteSession(session, Screen.SESSIONS)
+                                }
+                            }
+                        }
                         if (remoteSessionAgentFilterAvailable) {
                             RemoteSessionFilterRow(LobsterIconName.Brain, "Agent") {
                                 RemoteSessionFilterChip("全部", remoteSessionAgentFilterId == null) {

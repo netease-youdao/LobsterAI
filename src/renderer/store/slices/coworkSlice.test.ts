@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { TaskStatus } from '../../../scheduledTask/constants';
 import {
   COWORK_BTW_EPHEMERAL_THREAD_LIMIT,
   COWORK_BTW_THREAD_CONTENT_MAX_CHARS,
@@ -50,6 +51,7 @@ import coworkReducer, {
   updateSessionTitle,
   updateToolUseMediaStatus,
 } from './coworkSlice';
+import { addOrUpdateRun } from './scheduledTaskSlice';
 
 const makeSession = (overrides: Partial<Parameters<typeof addSession>[0]> = {}) => ({
   id: 'session-1',
@@ -967,6 +969,17 @@ test('setCurrentSession preserves the agent id when inserting a summary', () => 
   })));
 
   expect(state.sessions[0].agentId).toBe('agent-3');
+});
+
+test('completed scheduled session keeps its sidebar unread dot when a run succeeds', () => {
+  const session = makeSession({ status: CoworkSessionStatusValue.Running, scheduledTaskId: 'daily', pinned: true });
+  let state = coworkReducer(undefined, setSessions([session]));
+  const completed = updateSessionStatus({ sessionId: session.id, status: CoworkSessionStatusValue.Completed });
+  state = coworkReducer(state, completed);
+  const run = { id: 'r', taskId: 'daily', sessionId: session.id, sessionKey: null, status: TaskStatus.Success,
+    startedAt: new Date(0).toISOString(), finishedAt: new Date(1).toISOString(), durationMs: 1, error: null };
+  state = coworkReducer(state, addOrUpdateRun(run));
+  expect(state.completedUnreadSessionIds).toEqual([session.id]);
 });
 
 test('updateSessionStatus marks completed inactive sessions unread', () => {

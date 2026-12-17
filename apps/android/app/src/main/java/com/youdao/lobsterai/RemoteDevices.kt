@@ -1152,6 +1152,32 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         registeredName = item.nullableString("registeredName"),
     )
 
+    val historyReadable: Boolean get() = isReady && "automation_history_read_v1" in controlCapabilities?.capabilities.orEmpty()
+
+    val supportsRunQuestions: Boolean get() = historyReadable && controlCapabilities?.canSendText == true &&
+        "automation_follow_up_v1" in controlCapabilities?.capabilities.orEmpty()
+
+    fun askAboutRun(device: RemoteDesktop, item: AutomationHistoryEntry, draft: RunQuestionDraft): RunConversation {
+        val epoch = connectionEpoch
+        val expectedScope = cacheScope
+        check(supportsRunQuestions && device.availableForHomeTask && syncTarget != null && expectedScope != null)
+        val data = post("/api/remote/v1/automation-history/follow-up", item.request(device.id, draft),
+            checkNotNull(accessToken), checkNotNull(deviceCredential))
+        check(connectionEpoch == epoch && expectedScope == cacheScope && historyReadable)
+        return RunConversation(data.getString("sessionId"), data.getBoolean("submitted"))
+    }
+
+    fun automationHistory(device: String, kind: AutomationKind, cursor: String?): AutomationHistoryPage {
+        val epoch = connectionEpoch
+        val expectedScope = cacheScope
+        check(historyReadable && syncTarget != null)
+        val path = "/api/remote/v1/automation-history?actions=1&deviceId=${encode(device)}&kind=${kind.wire}" +
+            (cursor?.let { "&cursor=${encode(it)}" } ?: "")
+        val page = get(path, checkNotNull(accessToken), checkNotNull(deviceCredential))
+        check(connectionEpoch == epoch && expectedScope == cacheScope && historyReadable)
+        return AutomationHistoryPage.decode(page, kind)
+    }
+
     fun sessions(deviceId: String? = null, agentId: String? = null, cursor: String? = null): RemoteSessionPage =
         fetchSessionCatalog(deviceId, agentId, cursor, limit = 50, recent = false)
 
@@ -2969,6 +2995,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             headers.forEach(connection::setRequestProperty)
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (credential != null) connection.setRequestProperty("X-Remote-Device-Credential", credential)
+            if (path == "/api/remote/v1/capabilities") {
+                connection.setRequestProperty("X-Remote-Automation-History", "automation_history_v1")
+            }
             if (cookie != null) connection.setRequestProperty("Cookie", cookie)
             if (projectionVersion > 1 && credential != null) {
                 connection.setRequestProperty("X-Remote-Projection-Version", projectionVersion.toString())

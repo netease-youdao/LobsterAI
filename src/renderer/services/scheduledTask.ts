@@ -1,12 +1,19 @@
-import { ScheduledTaskDataStatus } from '../../scheduledTask/constants';
+import {
+  ScheduledTaskDataStatus,
+  type ScheduledTaskRetentionPolicy,
+} from '../../scheduledTask/constants';
 import type {
+  DeleteScheduledTaskOptions,
   RunFilter,
   ScheduledTask,
   ScheduledTaskChannelOption,
   ScheduledTaskConversationOption,
   ScheduledTaskInput,
+  ScheduledTaskRetentionSettings,
   ScheduledTaskRunEvent,
   ScheduledTaskStatusEvent,
+  ScheduledTaskStorageCleanResult,
+  ScheduledTaskStorageSummary,
 } from '../../scheduledTask/types';
 import { store } from '../store';
 import { captureAccountContext } from '../store/accountSessionBoundary';
@@ -21,6 +28,7 @@ import {
   setAllRunsError,
   setAllRunsStatus,
   setError,
+  setRunNotices,
   setRuns,
   setTaskListError,
   setTaskListStatus,
@@ -77,7 +85,21 @@ export class ScheduledTaskService {
   private runRequestIds = new Map<string, number>();
   private lastAllRunsRequest: { limit?: number; filter?: RunFilter } | null = null;
 
+  private noticeRequest = 0;
+
+  async refreshNotices(readIds?: string[]): Promise<void> {
+    const current = captureAccountContext(() => store.getState().auth);
+    const request = ++this.noticeRequest;
+    try {
+      const items = await window.electron?.scheduledTasks?.runNotices?.(readIds);
+      if (items && current() && request === this.noticeRequest) store.dispatch(setRunNotices(items));
+    } catch {
+      // The scheduler emits a refresh after initialization.
+    }
+  }
+
   async init(): Promise<void> {
+    void this.refreshNotices();
     if (this.initialized) return;
     this.initialized = true;
 
@@ -108,11 +130,13 @@ export class ScheduledTaskService {
 
     const cleanupRun = api.onRunUpdate((event: ScheduledTaskRunEvent) => {
       store.dispatch(addOrUpdateRun(event.run));
+      void this.refreshNotices();
     });
     this.cleanupFns.push(cleanupRun);
 
     // Listen for full refresh events (e.g., after first poll or migration)
     const cleanupRefresh = api.onRefresh(() => {
+      void this.refreshNotices();
       void this.loadTasks();
       if (this.lastAllRunsRequest) {
         void this.loadAllRuns(
@@ -204,18 +228,22 @@ export class ScheduledTaskService {
     }
   }
 
-  async deleteTask(id: string): Promise<void> {
+  async deleteTask(id: string, options?: DeleteScheduledTaskOptions): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
     const current = captureAccountContext(() => store.getState().auth);
 
     try {
-      const result = await api.delete(id);
+      const result = await api.delete(id, options);
       if (!current()) return;
       if (!result?.success) {
         throw new Error(result?.error || 'Failed to delete task');
       }
       store.dispatch(removeTask(id));
+      void this.refreshNotices();
+      if (options?.deleteSessions && (result.deletedSessionsCount ?? 0) > 0) {
+        void import('./cowork').then(mod => mod.coworkService.loadSessions()).catch(() => undefined);
+      }
     } catch (err: unknown) {
       if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -223,6 +251,39 @@ export class ScheduledTaskService {
       store.dispatch(setError(message));
       throw err;
     }
+  }
+
+  async deleteTasks(ids: string[], options?: DeleteScheduledTaskOptions): Promise<number> {
+    const api = window.electron?.scheduledTasks;
+    const uniqueIds = [...new Set(ids.filter(Boolean))];
+    if (!api || uniqueIds.length === 0) return 0;
+    const current = captureAccountContext(() => store.getState().auth);
+    let deleted = 0;
+    let deletedSessions = 0;
+    for (const id of uniqueIds) {
+      if (!current()) break;
+      try {
+        const result = await api.delete(id, options);
+        if (result?.success) {
+          deleted += 1;
+          deletedSessions += result.deletedSessionsCount ?? 0;
+          if (current()) store.dispatch(removeTask(id));
+        }
+      } catch {
+        // Continue deleting remaining tasks; refresh below reconciles state.
+      }
+    }
+    if (current()) {
+      void this.refreshNotices();
+      if (deleted < uniqueIds.length) {
+        showToast(i18nService.t('scheduledTasksClearFinishedPartial'));
+        await this.loadTasks();
+      }
+      if (deletedSessions > 0) {
+        void import('./cowork').then(mod => mod.coworkService.loadSessions()).catch(() => undefined);
+      }
+    }
+    return deleted;
   }
 
   async toggleTask(id: string, enabled: boolean): Promise<string | null> {
@@ -396,6 +457,44 @@ export class ScheduledTaskService {
       }
       store.dispatch(setError(message));
     }
+  }
+
+  async getStorageSummary(): Promise<ScheduledTaskStorageSummary | null> {
+    const result = await window.electron?.scheduledTasks?.getStorageSummary?.();
+    return result?.success && result.summary ? result.summary : null;
+  }
+
+  async cleanStorage(): Promise<ScheduledTaskStorageCleanResult | null> {
+    const result = await window.electron?.scheduledTasks?.cleanStorage?.();
+    if (!result?.success || !result.summary) return null;
+    if ((result.deletedArchiveSessions ?? 0) > 0 || (result.deletedOrphanSessions ?? 0) > 0) {
+      void import('./cowork').then(mod => mod.coworkService.loadSessions()).catch(() => undefined);
+    }
+    if ((result.prunedRuns ?? 0) > 0 || (result.prunedNotices ?? 0) > 0 || (result.deletedExpiredOneShotTasks ?? 0) > 0) {
+      void this.refreshNotices();
+    }
+    return {
+      deletedArchiveSessions: result.deletedArchiveSessions ?? 0,
+      deletedOrphanSessions: result.deletedOrphanSessions ?? 0,
+      prunedRuns: result.prunedRuns ?? 0,
+      prunedNotices: result.prunedNotices ?? 0,
+      deletedExpiredOneShotTasks: result.deletedExpiredOneShotTasks ?? 0,
+      evictedSessionIds: result.evictedSessionIds ?? [],
+      bytesReclaimed: result.bytesReclaimed ?? 0,
+      vacuumed: Boolean(result.vacuumed),
+      deferredVacuum: Boolean(result.deferredVacuum),
+      summary: result.summary,
+    };
+  }
+
+  async getRetentionPolicy(): Promise<ScheduledTaskRetentionSettings | null> {
+    const result = await window.electron?.scheduledTasks?.getRetentionPolicy?.();
+    return result?.success && result.settings ? result.settings : null;
+  }
+
+  async setRetentionPolicy(policy: ScheduledTaskRetentionPolicy): Promise<ScheduledTaskRetentionSettings | null> {
+    const result = await window.electron?.scheduledTasks?.setRetentionPolicy?.(policy);
+    return result?.success && result.settings ? result.settings : null;
   }
 
   async listChannels(): Promise<ScheduledTaskChannelOption[]> {

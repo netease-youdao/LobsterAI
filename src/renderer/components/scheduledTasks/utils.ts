@@ -1,5 +1,6 @@
 import cronstrue from 'cronstrue/i18n';
 
+import { DeliveryMode } from '../../../scheduledTask/constants';
 import type {
   Schedule,
   ScheduleCron,
@@ -705,6 +706,7 @@ export const TaskDisplayStatus = {
   Running: 'running',
   Paused: 'paused',
   Success: 'success',
+  DeliveryFailed: 'deliveryFailed',
   Error: 'error',
   Skipped: 'skipped',
   Stopped: 'stopped',
@@ -716,7 +718,11 @@ export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   const { state } = task;
   if (state.runningAtMs || state.lastStatus === 'running') return TaskDisplayStatus.Running;
   if (!task.enabled) return TaskDisplayStatus.Paused;
-  if (state.lastStatus === 'success') return TaskDisplayStatus.Success;
+  if (state.lastStatus === 'success') {
+    return task.delivery.mode !== DeliveryMode.None && state.lastDeliveryFailed
+      ? TaskDisplayStatus.DeliveryFailed
+      : TaskDisplayStatus.Success;
+  }
   if (state.lastStatus === 'error') return TaskDisplayStatus.Error;
   if (state.lastStatus === 'skipped') return TaskDisplayStatus.Skipped;
   if (state.lastStatus === TaskDisplayStatus.Stopped) return TaskDisplayStatus.Stopped;
@@ -727,8 +733,19 @@ export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]: 'scheduledTasksStatusRunning',
   [TaskDisplayStatus.Paused]: 'scheduledTasksStatusPaused',
   [TaskDisplayStatus.Success]: 'scheduledTasksStatusSuccess',
+  [TaskDisplayStatus.DeliveryFailed]: 'scheduledTasksDeliveryFailed',
   [TaskDisplayStatus.Error]: 'scheduledTasksStatusError',
   [TaskDisplayStatus.Skipped]: 'scheduledTasksStatusSkipped',
   [TaskDisplayStatus.Stopped]: 'scheduledTasksStatusStopped',
   [TaskDisplayStatus.Never]: 'scheduledTasksStatusNever',
 };
+
+/** Formats a user follow-up prompt with the scheduled run report rendered as a Markdown blockquote. */
+export function formatRunFollowUpPrompt(question: string, quoteHeader: string, report: string): string {
+  const quoted = report
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => (line ? `> ${line}` : '>'))
+    .join('\n');
+  return `${question}\n\n${quoteHeader}\n${quoted}`;
+}

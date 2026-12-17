@@ -17,8 +17,10 @@ import {
   TaskStatus,
   WakeMode,
 } from '../../scheduledTask/constants';
+import { hasRunDeliveryFailure } from '../../scheduledTask/runDelivery';
 import type {
   RunFilter,
+  RunNotice,
   Schedule,
   ScheduleCron,
   ScheduledTask,
@@ -618,6 +620,10 @@ export class LobsterScheduler extends EventEmitter {
         FOREIGN KEY (task_id) REFERENCES lobster_scheduled_tasks(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS scheduled_run_notices (
+        run_id TEXT PRIMARY KEY REFERENCES lobster_scheduled_task_runs(id) ON DELETE CASCADE,
+        scope TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS idx_lobster_scheduled_runs_task_started
         ON lobster_scheduled_task_runs(task_id, started_at DESC);
     `);
@@ -922,6 +928,34 @@ export class LobsterScheduler extends EventEmitter {
     return rows.map((row) => this.rowToRun(row));
   }
 
+  private noticeScope(owner: RemoteOwner | null): string {
+    return JSON.stringify([owner?.userId, owner?.scopeKey]);
+  }
+
+  // Only live executions create receipts. Upgrades and imports cannot produce old alerts.
+  runNotices(readIds: string[] = []): RunNotice[] {
+    const scope = this.noticeScope(this.actor);
+    if (readIds.length) {
+      this.db.prepare(`DELETE FROM scheduled_run_notices WHERE scope=? AND run_id IN
+        (SELECT id FROM lobster_scheduled_task_runs WHERE status<>? AND id IN (SELECT value FROM json_each(?)))`)
+        .run(scope, TaskStatus.Running, JSON.stringify(readIds));
+    }
+    const rows = this.db.prepare(`SELECT r.id,r.task_id AS taskId,r.status,t.agent_id AS agentId,
+      (r.delivery_status=? OR COALESCE(r.delivery_error,'')<>'') AS failed
+      FROM scheduled_run_notices n JOIN lobster_scheduled_task_runs r ON r.id=n.run_id
+      JOIN lobster_scheduled_tasks t ON t.id=r.task_id WHERE n.scope=? AND r.status IN (?,?,?)
+      ORDER BY r.started_at DESC,r.id`).all(RunDeliveryStatus.NotDelivered, scope,
+      TaskStatus.Running, TaskStatus.Error, TaskStatus.Success) as (RunNotice & { failed: number; agentId: string })[];
+    const access = new Map<string, boolean>();
+    return rows.filter(row => {
+      if (!access.has(row.taskId)) {
+        access.set(row.taskId, this.canAccess(row.taskId)
+          && this.ownership?.agentOwnership?.canView(row.agentId || AgentId.Main, this.actor) !== false);
+      }
+      return access.get(row.taskId);
+    }).map(({ id, taskId, status, failed }) => ({ id, taskId, status, deliveryFailed: Boolean(failed) }));
+  }
+
   listAllRuns(limit = 50, offset = 0, filter?: RunFilter): ScheduledTaskRunWithName[] {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -936,6 +970,10 @@ export class LobsterScheduler extends EventEmitter {
     if (filter?.endDate) {
       clauses.push('r.started_at <= ?');
       params.push(filter.endDate);
+    }
+    if (Array.isArray(filter?.runIds)) {
+      clauses.push('r.id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(filter.runIds));
     }
     if (this.ownership?.remote) {
       clauses.push(`NOT EXISTS (SELECT 1 FROM remote_source_owner source WHERE source.source_id = 'cron:' || r.task_id
@@ -1217,6 +1255,9 @@ export class LobsterScheduler extends EventEmitter {
           startedIso,
           task.delivery.channel ?? null,
         );
+      const owner = this.ownership?.remote?.sourceOwner(scheduledAutomationSourceId(task.id)) ?? this.actor;
+      this.db.prepare('INSERT INTO scheduled_run_notices(run_id, scope) VALUES (?,?)')
+        .run(runId, this.noticeScope(owner));
     })();
     this.runningControllers.set(task.id, controller);
     this.emit('statusUpdate', { taskId: task.id, state: nextState, enabled: task.enabled });
@@ -1319,6 +1360,8 @@ export class LobsterScheduler extends EventEmitter {
       }
     }
 
+    const deliveryFailed =
+      status === TaskStatus.Success && hasRunDeliveryFailure(runRecord, latestTask.delivery);
     const updatedState: TaskState = {
       nextRunAtMs,
       lastRunAtMs: startedMs,
@@ -1327,7 +1370,17 @@ export class LobsterScheduler extends EventEmitter {
       lastDurationMs: durationMs,
       runningAtMs: null,
       consecutiveErrors: status === TaskStatus.Error ? latestTask.state.consecutiveErrors + 1 : 0,
+      ...(deliveryFailed ? { lastDeliveryFailed: true } : {}),
     };
+    const shouldDeleteAfterRun = Boolean(
+      latestTask.schedule.kind === ScheduleKind.At
+      && !isManual
+      && latestTask.schedule.deleteAfterRun === true
+      && status === TaskStatus.Success
+      && runRecord.deliveryStatus !== RunDeliveryStatus.NotDelivered
+      && !runRecord.deliveryError,
+    );
+    const accessible = this.canAccess(task.id);
     this.db.transaction(() => {
       this.db.prepare(`
         UPDATE lobster_scheduled_task_runs
@@ -1336,12 +1389,20 @@ export class LobsterScheduler extends EventEmitter {
             delivery_error = @deliveryError, delivery_status = @deliveryStatus
         WHERE id = @id
       `).run(runRecord);
-      this.db.prepare('UPDATE lobster_scheduled_tasks SET enabled = ?, state_json = ?, updated_at = ? WHERE id = ?')
-        .run(keepEnabled ? 1 : 0, JSON.stringify(updatedState), finishedIso, task.id);
+      if (shouldDeleteAfterRun) {
+        this.db.prepare('DELETE FROM lobster_scheduled_tasks WHERE id = ?').run(task.id);
+      } else {
+        this.db.prepare('UPDATE lobster_scheduled_tasks SET enabled = ?, state_json = ?, updated_at = ? WHERE id = ?')
+          .run(keepEnabled ? 1 : 0, JSON.stringify(updatedState), finishedIso, task.id);
+      }
     })();
-    if (this.canAccess(task.id)) {
-      this.emit('statusUpdate', { taskId: task.id, state: updatedState, enabled: keepEnabled });
-      this.emit('runUpdate', { run: { ...runRecord, taskName: latestTask.name } });
+    if (accessible) {
+      if (shouldDeleteAfterRun) {
+        this.emit('refresh');
+      } else {
+        this.emit('statusUpdate', { taskId: task.id, state: updatedState, enabled: keepEnabled });
+        this.emit('runUpdate', { run: { ...runRecord, taskName: latestTask.name } });
+      }
     }
     return runRecord;
   }

@@ -20,6 +20,8 @@ struct RemoteSessionsView: View {
     @State private var visibleSessionIDs: Set<String> = []
     @State private var isLoadingRowVisible = false
     @State private var isRefreshingCatalog = false
+    @State private var historyKind: DesktopHistoryKind?
+    @State private var runDrafts: [String: RunQuestionDraft] = [:]
 
     var body: some View {
         catalog
@@ -39,6 +41,17 @@ struct RemoteSessionsView: View {
             }
             logCatalogLifecycle("screen_appeared")
         }
+        .sheet(item: $historyKind) { kind in
+            if let device = viewModel.desktopHistoryDevice {
+                DesktopHistorySheet(model: viewModel, device: device, kind: kind, drafts: $runDrafts) { session in
+                    historyKind = nil
+                    openSession(session)
+                }
+            }
+        }
+        .onChange(of: viewModel.desktopHistoryScope) { _ in historyKind = nil; runDrafts.removeAll() }
+        .onChange(of: viewModel.desktopHistoryTarget) { _ in historyKind = nil; runDrafts.removeAll() }
+        .onChange(of: viewModel.desktopHistoryDevice?.deviceId) { _ in historyKind = nil }
         .onChange(of: isActive) { active in
             guard active, viewModel.isNetworkAvailable, viewModel.canLoadMore,
                   !viewModel.isLoadingList, viewModel.catalogErrorMessage == nil else { return }
@@ -75,6 +88,13 @@ struct RemoteSessionsView: View {
     private var filterPanel: some View {
         VStack(alignment: .leading, spacing: 4) {
             deviceFilter
+            if viewModel.desktopHistoryDevice != nil {
+                HStack(spacing: 8) {
+                    ForEach(DesktopHistoryKind.allCases) { kind in
+                        catalogFilterButton(title: kind.title, selected: false) { historyKind = kind }
+                    }
+                }.padding(.leading, 16)
+            }
             agentFilter
         }
         .padding(.top, 4)
@@ -9202,5 +9222,165 @@ private struct ConversationMenuIcon: View {
             .lobsterGlassControl(in: Circle())
             .frame(width: LobsterTheme.Metrics.iconButton, height: LobsterTheme.Metrics.iconButton)
             .contentShape(Circle())
+    }
+}
+
+private struct DesktopHistorySheet: View {
+    @ObservedObject var model: RemoteSessionsViewModel
+    let device: RemoteDesktopDevice
+    let kind: DesktopHistoryKind
+    @Binding var drafts: [String: RunQuestionDraft]
+    let openSession: (RemoteSessionSummary) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [DesktopHistoryPage.Item] = []
+    @State private var cursor: String?
+    @State private var busy = false
+    @State private var failed = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Text(verbatim: device.displayName)
+                    if kind == .im {
+                        Text(L10n.text("automationHistory.read")).foregroundColor(.secondary)
+                    }
+                }
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: item.title).font(.headline)
+                        Text(verbatim: RemoteSessionLabels.messageTime(item.occurredAt) + " · " + item.status.title)
+                            .font(.caption).foregroundColor(.secondary)
+                        if item.deliveryFailed { Text(L10n.text("automationHistory.missed")).foregroundColor(.orange) }
+                        if !item.question.isEmpty { Text(verbatim: item.question).fontWeight(.medium) }
+                        if item.answer.isEmpty {
+                            Text(L10n.text("automationHistory.none")).foregroundColor(.secondary)
+                        } else {
+                            Text(verbatim: item.answer)
+                            if item.partial { Text(L10n.text("automationHistory.partial")).font(.caption) }
+                        }
+                        if kind == .scheduled || item.allowsIndependentTask || item.linkedSession != nil {
+                            RunQuestionEditor(model: model, device: device, item: item,
+                                              draft: $drafts[device.deviceId + "/" + item.id], openSession: openSession)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .textSelection(.enabled)
+                }
+                if busy {
+                    ProgressView()
+                } else if failed {
+                    Text(L10n.text("automationHistory.error"))
+                    Button(L10n.text("automationHistory.retry"), action: load)
+                } else if cursor != nil {
+                    Button(L10n.text("automationHistory.more"), action: load)
+                } else if items.isEmpty {
+                    Text(L10n.text("automationHistory.empty"))
+                }
+            }
+            .navigationTitle(kind.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("automationHistory.close")) { dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .onAppear { if items.isEmpty { load() } }
+    }
+
+    private func load() {
+        guard !busy else { return }
+        busy = true
+        failed = false
+        model.loadDesktopHistory(device: device.deviceId, kind: kind, cursor: cursor) { result in
+            busy = false
+            switch result {
+            case .success(let page):
+                items = page.merged(with: items, kind: kind)
+                cursor = page.nextCursor
+            case .failure:
+                failed = true
+            }
+        }
+    }
+}
+
+private struct RunQuestionEditor: View {
+    @ObservedObject var model: RemoteSessionsViewModel
+    let device: RemoteDesktopDevice
+    let item: DesktopHistoryPage.Item
+    @Binding var draft: RunQuestionDraft?
+    let openSession: (RemoteSessionSummary) -> Void
+    @State private var busy = false
+    @State private var visible = false
+    @State private var linked: String?
+    @State private var creatingTask = false
+    @State private var unavailable = false
+
+    private var session: String? { linked ?? item.linkedSession }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let id = session {
+                if let unsent = draft, unsent.valid, unsent.acceptedSessionId != id {
+                    Text(L10n.text("automationHistory.unsent")).font(.caption).foregroundColor(.secondary)
+                    Text(verbatim: unsent.text).textSelection(.enabled)
+                }
+                Button(L10n.text("automationHistory.open")) { open(id) }.disabled(busy)
+            } else if item.allowsIndependentTask && !creatingTask && draft == nil && model.supportsRunQuestions {
+                Button(L10n.text("automationHistory.imCreate")) { creatingTask = true }
+            } else if (item.acceptsQuestion || item.allowsIndependentTask) && model.supportsRunQuestions {
+                if device.hasControlAccess && device.supportsSessionCreation {
+                    Text(item.allowsIndependentTask ? L10n.text("automationHistory.imHint") : L10n.text("automationHistory.hint"))
+                        .font(.caption).foregroundColor(.secondary)
+                    TextField(item.allowsIndependentTask ? L10n.text("automationHistory.imAsk") : L10n.text("automationHistory.ask"), text: Binding(
+                        get: { draft?.text ?? "" },
+                        set: { if $0.utf16.count <= 4000 { draft = RunQuestionDraft($0) } }
+                    )).textFieldStyle(.roundedBorder).disabled(busy)
+                    if !model.isNetworkAvailable || !device.isOnline {
+                        Text(L10n.text("automationHistory.offline")).font(.caption).foregroundColor(.secondary)
+                    }
+                    Button(item.allowsIndependentTask ? L10n.text("automationHistory.imSend") : L10n.text("automationHistory.send"), action: submit)
+                        .disabled(busy || draft?.valid != true || !model.canAskAboutRun(on: device))
+                } else {
+                    Text(L10n.text("automationHistory.control")).font(.caption).foregroundColor(.secondary)
+                }
+            }
+            if busy { ProgressView() }
+            if unavailable {
+                Text(L10n.text("automationHistory.pending")).font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .buttonStyle(.borderless)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+    }
+
+    private func submit() {
+        guard !busy, let value = draft, value.valid else { return }
+        busy = true
+        unavailable = false
+        model.askAboutRun(device: device, item: item, draft: value) { result in
+            busy = false
+            guard let result = result else { unavailable = true; return }
+            linked = result.sessionId
+            if result.submitted && value == draft {
+                draft?.acceptedSessionId = result.sessionId
+                if visible { open(result.sessionId) }
+            }
+        }
+    }
+
+    private func open(_ id: String) {
+        busy = true
+        unavailable = false
+        model.openRunConversation(id, device: device.deviceId) { summary in
+            busy = false
+            guard let summary = summary else { unavailable = true; return }
+            if draft?.acceptedSessionId == id { draft = nil }
+            if visible { openSession(summary) }
+        }
     }
 }

@@ -1,4 +1,5 @@
 import {
+  ChevronRightIcon,
   ClockIcon,
   EllipsisVerticalIcon,
   PlayIcon,
@@ -9,6 +10,7 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus } from '../../../scheduledTask/constants';
+import { isFinishedOneShotTask } from '../../../scheduledTask/retention';
 import type { ScheduledTask } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
 import { scheduledTaskService } from '../../services/scheduledTask';
@@ -18,6 +20,7 @@ import { MANAGEMENT_BODY_TEXT, MANAGEMENT_TITLE_TEXT } from '../common/managemen
 import EditIcon from '../icons/EditIcon';
 import TrashIcon from '../icons/TrashIcon';
 import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
+import DeleteConfirmModal from './DeleteConfirmModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
 import TaskStatusChip from './TaskStatusChip';
 import {
@@ -459,8 +462,25 @@ const TaskList: React.FC<TaskListProps> = ({
         .includes(normalizedSearch),
     );
   }, [normalizedSearch, sortedTasks]);
-  const legacyTasks = visibleTasks.filter(task => task.requiresOriginReview);
-  const currentTasks = visibleTasks.filter(task => !task.requiresOriginReview);
+  const finishedOneShotTasks = visibleTasks.filter(task => isFinishedOneShotTask(task));
+  const currentTasks = visibleTasks.filter(task => !isFinishedOneShotTask(task));
+  const [finishedExpanded, setFinishedExpanded] = React.useState(false);
+  const [showClearFinishedConfirm, setShowClearFinishedConfirm] = React.useState(false);
+  const [clearingFinished, setClearingFinished] = React.useState(false);
+  const isFinishedSectionOpen = finishedExpanded || Boolean(normalizedSearch);
+  const handleClearFinished = React.useCallback(async (deleteSessions: boolean) => {
+    if (clearingFinished || finishedOneShotTasks.length === 0) return;
+    setShowClearFinishedConfirm(false);
+    setClearingFinished(true);
+    try {
+      await scheduledTaskService.deleteTasks(
+        finishedOneShotTasks.map(task => task.id),
+        { deleteSessions },
+      );
+    } finally {
+      setClearingFinished(false);
+    }
+  }, [clearingFinished, finishedOneShotTasks]);
 
   if (status === ScheduledTaskDataStatus.Loading) {
     return (
@@ -547,15 +567,55 @@ const TaskList: React.FC<TaskListProps> = ({
               {currentTasks.map(task => <TaskCard key={task.id} task={task} onRequestDelete={onRequestDelete} />)}
             </div>
           )}
-          {legacyTasks.length > 0 && (
+          {finishedOneShotTasks.length > 0 && (
             <section>
-              <h2 className={`mb-3 ${MANAGEMENT_TITLE_TEXT}`}>{i18nService.t('scheduledTasksLegacyOrigin')}</h2>
-              <div className={cardGridClass}>
-                {legacyTasks.map(task => <TaskCard key={task.id} task={task} onRequestDelete={onRequestDelete} />)}
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  aria-expanded={isFinishedSectionOpen}
+                  onClick={() => setFinishedExpanded(open => !open)}
+                  className={`inline-flex items-center gap-1.5 ${MANAGEMENT_TITLE_TEXT} text-secondary transition-colors hover:text-foreground`}
+                >
+                  <ChevronRightIcon
+                    className={`h-4 w-4 transition-transform duration-150 ${isFinishedSectionOpen ? 'rotate-90' : ''}`}
+                  />
+                  <span>{i18nService.t('scheduledTasksFinishedOneShot')}</span>
+                  <span className="rounded-full bg-surface-raised px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary">
+                    {finishedOneShotTasks.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingFinished}
+                  onClick={() => setShowClearFinishedConfirm(true)}
+                  className="shrink-0 rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground disabled:opacity-50"
+                >
+                  {i18nService.t('scheduledTasksClearFinished')}
+                </button>
               </div>
+              {isFinishedSectionOpen && (
+                <div className={cardGridClass}>
+                  {finishedOneShotTasks.map(task => (
+                    <TaskCard key={task.id} task={task} onRequestDelete={onRequestDelete} />
+                  ))}
+                </div>
+              )}
             </section>
           )}
         </>
+      )}
+
+      {showClearFinishedConfirm && (
+        <DeleteConfirmModal
+          title={i18nService.t('scheduledTasksClearFinished')}
+          description={i18nService.t('scheduledTasksClearFinishedConfirm').replace(
+            '{count}',
+            String(finishedOneShotTasks.length),
+          )}
+          confirmLabel={i18nService.t('scheduledTasksClearFinishedAction')}
+          onConfirm={(deleteSessions) => void handleClearFinished(deleteSessions)}
+          onCancel={() => setShowClearFinishedConfirm(false)}
+        />
       )}
 
       <TemplateGallery onCreateFromTemplate={onCreateFromTemplate} />

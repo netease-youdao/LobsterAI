@@ -1735,6 +1735,39 @@ final class RemoteSessionService {
         if let task = task { tasks.append(task) }
     }
 
+    private struct HistoryQuestionBody: Encodable {
+        let deviceId: String
+        let id: String
+        let revision: String
+        let requestId: String
+        let text: String
+        let createFromIm: Bool?
+    }
+
+    func askAboutRun(device: String, item: DesktopHistoryPage.Item, draft: RunQuestionDraft,
+                     user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                     completion: @escaping (Result<RunConversation, Error>) -> Void) {
+        guard item.acceptsQuestion || item.allowsIndependentTask, draft.valid, localDevice.registration?.syncTarget != nil else {
+            completion(.failure(RemoteSessionServiceError.invalidIdentifier))
+            return
+        }
+        let body = HistoryQuestionBody(deviceId: device, id: item.id, revision: item.revision,
+                                       requestId: draft.requestId, text: draft.text,
+                                       createFromIm: item.allowsIndependentTask ? true : nil)
+        post(path: "/api/remote/v1/automation-history/follow-up", body: body,
+             user: user, localDevice: localDevice, completion: completion)
+    }
+
+    func automationHistory(device: String, kind: DesktopHistoryKind, cursor: String?,
+                           user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                           completion: @escaping (Result<DesktopHistoryPage, Error>) -> Void) {
+        var query = [URLQueryItem(name: "deviceId", value: device), URLQueryItem(name: "kind", value: kind.rawValue),
+                     URLQueryItem(name: "actions", value: "1")]
+        if let cursor = cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
+        get(path: "/api/remote/v1/automation-history", query: query, user: user, localDevice: localDevice,
+            completion: completion)
+    }
+
     private func get<Response: Decodable>(
         path: String, query: [URLQueryItem], user: LoginUser,
         localDevice: RemoteLocalDeviceIdentity,

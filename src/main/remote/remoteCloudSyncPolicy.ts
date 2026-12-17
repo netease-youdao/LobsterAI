@@ -11,7 +11,40 @@ export function isCloudSyncExcludedOwnershipSource(source: string | null | undef
   return source === AUTOMATION_OWNERSHIP_SOURCE || source === RESTORED_IM_CLAIM_SOURCE;
 }
 
+// Route deletion or reassignment must never make a previously mapped chat eligible
+// for ordinary session upload. The marker is deliberately independent of grants.
+export function preserveImOrigins(db: Database.Database): void {
+  if (!tableHasColumn(db, 'im_session_mappings', 'cowork_session_id')) return;
+  const routing = ['platform', 'agent_id', 'im_conversation_id'].filter(name => tableHasColumn(db, 'im_session_mappings', name));
+  db.transaction(() => {
+    const installed = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='im_origin_insert'").get();
+    db.exec(`CREATE TABLE IF NOT EXISTS im_session_origins (
+        session_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1
+      );
+      ${installed ? '' : `INSERT OR IGNORE INTO im_session_origins(session_id)
+        SELECT DISTINCT cowork_session_id FROM im_session_mappings WHERE cowork_session_id IS NOT NULL;`}
+      CREATE TRIGGER IF NOT EXISTS im_origin_insert AFTER INSERT ON im_session_mappings BEGIN
+        INSERT INTO im_session_origins(session_id) VALUES(NEW.cowork_session_id)
+          ON CONFLICT(session_id) DO UPDATE SET generation=generation+1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS im_origin_move BEFORE UPDATE OF cowork_session_id ON im_session_mappings
+        WHEN OLD.cowork_session_id<>NEW.cowork_session_id BEGIN
+        UPDATE im_session_origins SET generation=generation+1 WHERE session_id=OLD.cowork_session_id;
+        INSERT INTO im_session_origins(session_id) VALUES(NEW.cowork_session_id)
+          ON CONFLICT(session_id) DO UPDATE SET generation=generation+1;
+      END;
+      ${routing.length ? `CREATE TRIGGER IF NOT EXISTS im_origin_rekey BEFORE UPDATE OF ${routing.join(',')} ON im_session_mappings
+        WHEN OLD.cowork_session_id=NEW.cowork_session_id AND (${routing.map(key => 'OLD.' + key + ' IS NOT NEW.' + key).join(' OR ')}) BEGIN
+        UPDATE im_session_origins SET generation=generation+1 WHERE session_id=OLD.cowork_session_id;
+      END;` : ''}
+      CREATE TRIGGER IF NOT EXISTS im_origin_delete BEFORE DELETE ON im_session_mappings BEGIN
+        UPDATE im_session_origins SET generation=generation+1 WHERE session_id=OLD.cowork_session_id;
+      END;`);
+  })();
+}
+
 interface PolicySchemaCache {
+  originStmt: Database.Statement | null;
   schemaVersionStmt: Database.Statement;
   version: number;
   hasScheduledTaskColumn: boolean;
@@ -48,6 +81,7 @@ function buildPolicySchemaCache(db: Database.Database, schemaVersionStmt: Databa
   return {
     schemaVersionStmt,
     version,
+    originStmt: tableExists(db, 'im_session_origins') ? db.prepare('SELECT 1 FROM im_session_origins WHERE session_id=?') : null,
     hasScheduledTaskColumn,
     hasImMappingsTable,
     hasOwnershipSourceColumn,
@@ -90,6 +124,9 @@ export function cloudSyncExcludedSessionSql(db: Database.Database, sessionIdExpr
   if (cache.hasScheduledTaskColumn) {
     clauses.push(`EXISTS(SELECT 1 FROM cowork_sessions cs_excl WHERE cs_excl.id=${sessionIdExpr} AND cs_excl.scheduled_task_id IS NOT NULL AND TRIM(cs_excl.scheduled_task_id)<>'')`);
   }
+  if (cache.originStmt) {
+    clauses.push(`EXISTS(SELECT 1 FROM im_session_origins io WHERE io.session_id=${sessionIdExpr})`);
+  }
   if (cache.hasImMappingsTable) {
     clauses.push(`EXISTS(SELECT 1 FROM im_session_mappings im_excl WHERE im_excl.cowork_session_id=${sessionIdExpr})`);
   }
@@ -128,6 +165,7 @@ export function isCloudSyncExcludedSession(db: Database.Database, sessionId: str
     const row = cache.scheduledTaskStmt.get(sessionId) as { scheduled_task_id: string | null } | undefined;
     if (row?.scheduled_task_id && row.scheduled_task_id.trim().length > 0) return true;
   }
+  if (cache.originStmt?.get(sessionId)) return true;
   if (cache.imMappingStmt) {
     if (cache.imMappingStmt.get(sessionId)) return true;
   }
@@ -194,6 +232,11 @@ export function prunePristineExcludedRemoteSyncRows(db: Database.Database): numb
   if (hasState) {
     guards.push("NOT EXISTS(SELECT 1 FROM remote_state rs WHERE rs.key IN ('import:'||s.local_id,'localGcDeleted:'||s.local_id,'deletionClosed:'||s.local_id))");
     guards.push(`NOT EXISTS(SELECT 1 FROM remote_state ib WHERE ib.key>='inbox:' AND ib.key<'inbox;' AND ${stateIdentitySql('localSessionId')}=s.local_id)`);
+  }
+  for (const table of ['remote_object_state', 'remote_projection_publications']) {
+    if (tableExists(db, table)) {
+      guards.push(`NOT EXISTS(SELECT 1 FROM ${table} evidence WHERE evidence.session_id=s.local_id)`);
+    }
   }
   if (hasEvidence) {
     guards.push("NOT EXISTS(SELECT 1 FROM remote_sync_admission_evidence ev WHERE ev.table_name='remote_sync' AND ev.row_key=s.local_id)");

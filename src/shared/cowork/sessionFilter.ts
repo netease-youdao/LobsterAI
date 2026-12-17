@@ -18,6 +18,8 @@ export interface CoworkSessionFilterQuery {
   updatedSince?: number;
   /** Keep only pinned sessions, ordered newest-pinned first. */
   pinnedOnly?: boolean;
+  /** Include unpinned scheduled task sessions (defaults to true). */
+  showScheduled?: boolean;
   limit?: number;
 }
 

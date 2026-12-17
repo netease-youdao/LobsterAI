@@ -9,6 +9,7 @@ import {
   formatDateTimeMinute,
   formatDeliveryLabel,
   formatElapsedDuration,
+  formatRunFollowUpPrompt,
   formatScheduleLabel,
   getTaskDisplayStatus,
   stripCronMetadataPrefix,
@@ -27,6 +28,8 @@ function makeTask(overrides: {
   enabled?: boolean;
   runningAtMs?: number | null;
   lastStatus?: ScheduledTask['state']['lastStatus'];
+  lastDeliveryFailed?: boolean;
+  deliveryMode?: ScheduledTask['delivery']['mode'];
 }): ScheduledTask {
   return {
     id: 'task-1',
@@ -37,7 +40,7 @@ function makeTask(overrides: {
     sessionTarget: 'isolated',
     wakeMode: 'now',
     payload: { kind: 'agentTurn', message: 'hello' },
-    delivery: { mode: 'none' },
+    delivery: { mode: overrides.deliveryMode ?? 'none' },
     agentId: null,
     sessionKey: null,
     state: {
@@ -48,6 +51,7 @@ function makeTask(overrides: {
       lastDurationMs: null,
       runningAtMs: overrides.runningAtMs ?? null,
       consecutiveErrors: 0,
+      ...(overrides.lastDeliveryFailed ? { lastDeliveryFailed: true } : {}),
     },
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
@@ -73,6 +77,15 @@ describe('getTaskDisplayStatus', () => {
   test('enabled task reflects the last run result', () => {
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success' }))).toBe(
       TaskDisplayStatus.Success,
+    );
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success', lastDeliveryFailed: true, deliveryMode: 'announce' }))).toBe(
+      TaskDisplayStatus.DeliveryFailed,
+    );
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success', lastDeliveryFailed: true, deliveryMode: 'none' }))).toBe(
+      TaskDisplayStatus.Success,
+    );
+    expect(getTaskDisplayStatus(makeTask({ enabled: false, lastStatus: 'success', lastDeliveryFailed: true, deliveryMode: 'announce' }))).toBe(
+      TaskDisplayStatus.Paused,
     );
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'error' }))).toBe(TaskDisplayStatus.Error);
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'skipped' }))).toBe(
@@ -256,5 +269,16 @@ describe('formatScheduleLabel', () => {
 
     expect(blankTz).toBe(withoutTz);
     expect(blankTz).not.toContain('()');
+  });
+});
+
+describe('formatRunFollowUpPrompt', () => {
+  test('renders multiline markdown report as a blockquote without JSON escaping', () => {
+    const prompt = formatRunFollowUpPrompt(
+      '总结一下重点',
+      '以下结果仅供参考：',
+      '第一行 "引号"\r\n\r\n- [链接](https://example.com)',
+    );
+    expect(prompt).toBe('总结一下重点\n\n以下结果仅供参考：\n> 第一行 "引号"\n>\n> - [链接](https://example.com)');
   });
 });

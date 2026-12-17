@@ -51,23 +51,30 @@ const statusConfig: Record<TaskStatus, { label: string; color: string }> = {
 const EMPTY_FILTER: RunFilter = {};
 
 interface AllRunsHistoryProps {
+  runIds?: string[];
   /** Search text owned by the page toolbar, shared with the tasks tab. */
   searchText?: string;
 }
 
-const AllRunsHistory: React.FC<AllRunsHistoryProps> = ({ searchText = '' }) => {
+const AllRunsHistory: React.FC<AllRunsHistoryProps> = ({ searchText = '', runIds }) => {
   const allRuns = useSelector((state: RootState) => state.scheduledTask.allRuns);
   const allRunsHasMore = useSelector((state: RootState) => state.scheduledTask.allRunsHasMore);
   const allRunsStatus = useSelector((state: RootState) => state.scheduledTask.allRunsStatus);
   const allRunsError = useSelector((state: RootState) => state.scheduledTask.allRunsError);
-  const [viewingRun, setViewingRun] = useState<ScheduledTaskRunWithName | null>(null);
-  const [filter, setFilter] = useState<RunFilter>(EMPTY_FILTER);
+  const [opened, setOpened] = useState<ScheduledTaskRunWithName | null>(null);
+  const [focusId, setFocusId] = useState(runIds?.length === 1 ? runIds[0] : undefined);
+  const viewingRun = allRuns.find(item => item.id === (opened?.id ?? focusId)) ?? opened;
+  const [filter, setFilter] = useState<RunFilter>(runIds ? { runIds } : EMPTY_FILTER);
 
-  const hasActiveFilter = Boolean(filter.startDate || filter.endDate || filter.status);
+  const hasActiveFilter = Boolean(filter.runIds || filter.startDate || filter.endDate || filter.status);
   const normalizedSearch = searchText.trim().toLowerCase();
 
   const displayedRuns = useMemo(() => {
     let runs = hasActiveFilter ? allRuns.filter(createRunFilter(filter)) : allRuns;
+    if (filter.runIds) {
+      const ids = new Set(filter.runIds);
+      runs = runs.filter(item => ids.has(item.id));
+    }
     if (normalizedSearch) {
       runs = runs.filter(run =>
         [run.taskName, run.summary ?? '', run.error ?? '']
@@ -127,13 +134,11 @@ const AllRunsHistory: React.FC<AllRunsHistoryProps> = ({ searchText = '' }) => {
   };
 
   const handleViewSession = (run: ScheduledTaskRunWithName) => {
-    if (run.sessionId || run.sessionKey || run.summary || run.error || hasRunDeliveryFailure(run)) {
-      reportScheduledTaskAction('history_view_session', {
-        source: 'scheduled_tasks_history',
-        ...getRunAnalyticsParams(run),
-      });
-      setViewingRun(run);
-    }
+    reportScheduledTaskAction('history_view_session', {
+      source: 'scheduled_tasks_history',
+      ...getRunAnalyticsParams(run),
+    });
+    setOpened(run);
   };
 
   const handleDateFilterChange = (newFilter: RunFilter) => {
@@ -167,6 +172,10 @@ const AllRunsHistory: React.FC<AllRunsHistoryProps> = ({ searchText = '' }) => {
     <div>
       {/* Filter area */}
       <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+        {filter.runIds && <button type="button" className="text-xs text-accent" onClick={() => {
+          void scheduledTaskService.refreshNotices(filter.runIds);
+          handleClearFilter();
+        }}>{i18nService.t('scheduledMarkRead')}</button>}
         {/* Status pills */}
         <div className="flex items-center gap-1.5">
           {STATUS_OPTIONS.map(s => {
@@ -248,13 +257,10 @@ const AllRunsHistory: React.FC<AllRunsHistoryProps> = ({ searchText = '' }) => {
           <div className="p-2">
             {displayedRuns.map(run => {
               const cfg = statusConfig[run.status];
-              const canViewRun = run.sessionId || run.sessionKey || run.summary || run.error || hasRunDeliveryFailure(run);
               return (
                 <div
                   key={run.id}
-                  className={`${historyGridClass} rounded-md px-3 py-3 transition-colors ${
-                    canViewRun ? 'hover:bg-surface-raised/60 cursor-pointer' : ''
-                  }`}
+                  className={`${historyGridClass} cursor-pointer rounded-md px-3 py-3 transition-colors hover:bg-surface-raised/60`}
                   onClick={() => handleViewSession(run)}
                 >
                   {/* Task title */}
@@ -326,7 +332,7 @@ const AllRunsHistory: React.FC<AllRunsHistoryProps> = ({ searchText = '' }) => {
           runSummary={viewingRun.summary}
           runError={viewingRun.error}
           run={viewingRun}
-          onClose={() => setViewingRun(null)}
+          onClose={() => { setOpened(null); setFocusId(undefined); }}
         />
       )}
     </div>
