@@ -2,6 +2,25 @@ import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testPermissionPresetRoundTripAndCommand() throws {
+        var session = try Self.snapshot().session
+        XCTAssertNil(session.permissionPreset)
+        for preset in RemotePermissionPreset.allCases {
+            session.permissionPreset = preset
+            let data = try JSONEncoder().encode(session)
+            let decoded = try JSONDecoder().decode(RemoteSessionSummary.self, from: data)
+            XCTAssertEqual(session.merged(with: decoded).permissionPreset, preset)
+            let request = RemoteCommandRequest.setPermissionPreset(
+                deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+                preset: preset, expiresAt: RemoteCommandDate.string(Date()))
+            let wire = try JSONEncoder().encode(request)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: wire), request)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            XCTAssertEqual(json["payload"] as? [String: String], ["permissionPreset": preset.rawValue])
+            XCTAssertEqual(json["type"] as? String, "set_permission_preset")
+        }
+    }
+
     func testDesktopQuoteRequiresAnExplicitTextBlock() throws {
         for heading in ["引用原文", "Quoted text"] {
             for (id, type, expected) in [("text0", "text", false), ("quote_example", "text", true),

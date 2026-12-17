@@ -19,6 +19,26 @@ export class DshSessionPermissionUpdate {
     return store ? store.get<Change>(key(id)) : this.pending.get(id) ?? null;
   }
 
+  // A mobile permit expires. Never persist an unconfirmed request for replay on the next turn.
+  async applyRemote(id: string, nativeId: string, preset: DshPermissionPreset,
+    send: () => Promise<Record<string, unknown>>, check: () => void, commit: () => void): Promise<void> {
+    check();
+    if (this.writers.has(id) || this.get(id)) throw new Error(t('dshPermissionPending'));
+    const run = async () => {
+      const receipt = await send();
+      check();
+      if (this.get(id) || receipt.preset !== preset
+        || !(Array.isArray(receipt.appliedSessions) && receipt.appliedSessions.includes(nativeId)
+          || receipt.configuredForNextActivation === nativeId)) throw new Error(t('dshPermissionPending'));
+      commit();
+    };
+    const work = run().finally(() => {
+      if (this.writers.get(id) === work) this.writers.delete(id);
+    });
+    this.writers.set(id, work);
+    return work;
+  }
+
   apply(id: string, nativeId: string, preset: DshPermissionPreset,
     send: () => Promise<Record<string, unknown>>, check: () => void, commit: () => void): Promise<void> {
     check();

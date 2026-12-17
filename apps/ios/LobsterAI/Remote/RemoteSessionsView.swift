@@ -1263,6 +1263,7 @@ private struct RemoteConversationDetail: View {
     @State private var commandToastToken = UUID()
     @State private var detailVoiceInput = VoiceInputController()
     @State private var isModelPickerPresented = false
+    @State private var permissionTarget: RemoteSessionSummary?
     @State private var localModelChanges = RemoteLocalModelChanges()
     @State private var modelChangeTipID: UUID?
     @State private var isAttachmentMenuPresented = false
@@ -1406,6 +1407,14 @@ private struct RemoteConversationDetail: View {
                         dismiss: { self.isModelPickerPresented = false },
                         didSelect: self.recordModelChange
                     )
+                }
+            }
+            .sheet(item: self.$permissionTarget) { target in
+                RemotePermissionPresetPicker(selected: target.permissionPreset) { preset in
+                    self.permissionTarget = nil
+                    if let preset, self.isActive {
+                        self.viewModel.setPermissionPreset(preset, in: target)
+                    }
                 }
             }
             .fullScreenCover(item: self.$conversationShare) { request in
@@ -1553,7 +1562,7 @@ private struct RemoteConversationDetail: View {
     private var isReadContentVisible: Bool {
         isActive && isContentPresentationReady && isTranscriptRevealed && !isArtifactListPresented
             && artifactPresentation == nil && !isRenamePresented && !isDeleteConfirmationPresented
-            && !isModelPickerPresented && previewExport == nil && conversationShare == nil
+            && permissionTarget == nil && !isModelPickerPresented && previewExport == nil && conversationShare == nil
             && previewImage == nil && activeAttachmentPicker == nil && !isSessionMenuPresented
             && !isAttachmentMenuPresented && attachmentErrorMessage == nil
     }
@@ -3557,10 +3566,36 @@ private struct RemoteConversationDetail: View {
                 }
             )
             .padding(.top, 6)
+            if let preset = currentSession.permissionPreset, viewModel.canSetPermissionPreset(in: currentSession) {
+                permissionPresetChip(preset)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 2)
+            }
             ComposerGenerationNotice(showsNotice: showsGenerationNotice)
         }
         .padding(.top, 4)
         .background(LobsterTheme.Colors.surface)
+    }
+
+    private func permissionPresetChip(_ preset: RemotePermissionPreset) -> some View {
+        Button {
+            LobsterHaptics.play(.selectionChanged)
+            permissionTarget = currentSession
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 12, weight: .semibold))
+                Text(preset.displayName)
+                    .lobsterFont(.caption)
+            }
+            .foregroundColor(LobsterTheme.Colors.secondaryText)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
+            .background(Capsule().fill(LobsterTheme.Colors.secondarySurface))
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .accessibilityIdentifier("conversation.permission")
+        .accessibilityLabel(Text(L10n.source("会话权限，当前为%@", preset.displayName)))
     }
 
     private var detailInlineModelChip: AnyView? {
@@ -8803,6 +8838,8 @@ private extension RemoteCommandPayload {
             return action == .answer
                 ? L10n.source("正在提交回答")
                 : L10n.source("正在取消问题")
+        case .setPermissionPreset(let preset):
+            return L10n.source("正在切换权限 · %@", preset.displayName)
         }
     }
 }
@@ -9188,5 +9225,69 @@ private struct ConversationMenuIcon: View {
             .lobsterGlassControl(in: Circle())
             .frame(width: LobsterTheme.Metrics.iconButton, height: LobsterTheme.Metrics.iconButton)
             .contentShape(Circle())
+    }
+}
+
+private struct RemotePermissionPresetPicker: View {
+    let selected: RemotePermissionPreset?
+    let finish: (RemotePermissionPreset?) -> Void
+    @State private var confirm = false
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            panel.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+        } else {
+            panel
+        }
+    }
+
+    private var panel: some View {
+        NavigationView {
+            List(RemotePermissionPreset.allCases) { preset in
+                Button {
+                    if preset == selected { finish(nil) }
+                    else if preset == .fullAccess { confirm = true }
+                    else { finish(preset) }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: preset == .fullAccess ? "exclamationmark.shield" : "checkmark.shield")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(preset.displayName).lobsterFont(size: 16, weight: .medium)
+                            Text(description(preset)).lobsterFont(.caption)
+                                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                        }
+                        Spacer()
+                        if selected == preset { Image(systemName: "checkmark") }
+                    }
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(selected == preset ? .isSelected : [])
+                .accessibilityIdentifier("permission." + preset.rawValue)
+            }
+            .navigationTitle(L10n.source("会话权限"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.source("取消")) { finish(nil) }
+                }
+            }
+            .alert(L10n.source("确认开启完全权限？"), isPresented: $confirm) {
+                Button(L10n.source("取消"), role: .cancel) {}
+                Button(L10n.source("确认开启"), role: .destructive) { finish(.fullAccess) }
+            } message: {
+                Text(L10n.source("此会话可在电脑上修改工作区外的文件并执行命令，无需逐次确认。仅在信任此任务时开启。"))
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func description(_ preset: RemotePermissionPreset) -> String {
+        switch preset {
+        case .readOnly: return L10n.source("仅允许读取，修改前需确认")
+        case .workspaceWrite: return L10n.source("允许在工作区内创建和修改文件")
+        case .fullAccess: return L10n.source("允许修改工作区外的文件并执行命令")
+        }
     }
 }

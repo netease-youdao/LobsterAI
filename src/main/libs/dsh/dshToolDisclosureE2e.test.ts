@@ -584,6 +584,30 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
   } finally { await manager.stop(); }
 }, 120_000);
 
+test.skipIf(!HAS_DSH_RUNTIME)('real owner host scopes mobile permission changes to the authorized session', async () => {
+  const temp = createTempDir('lobsterai-dsh-mobile-permission-');
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir: path.join(temp, 'skills'), runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    const initial = await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite);
+    const revoke = () => { throw new Error('permit expired'); };
+    await expect(manager.setPermissionPreset(DshPermissionPreset.FullAccess, sessionId, revoke, true))
+      .rejects.toThrow('permit expired');
+    for (const preset of Object.values(DshPermissionPreset)) {
+      const receipt = await manager.setPermissionPreset(preset, sessionId, () => {}, true);
+      expect(receipt).toMatchObject({ preset, defaultPermissionPreset: initial.defaultPermissionPreset });
+      if (receipt.configuredForNextActivation) {
+        expect(receipt.configuredForNextActivation).toBe(sessionId);
+      } else {
+        expect(receipt.appliedSessions).toEqual([sessionId]);
+      }
+    }
+  } finally { await manager.stop(); }
+}, 90_000);
+
 test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and rejected operations across restart', async () => {
   const temp = createTempDir('lobsterai-dsh-model-receipt-');
   const budgets: number[] = [];

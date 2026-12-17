@@ -7,6 +7,23 @@ enum RemoteCommandType: String, Codable, CaseIterable {
     case cancelRun = "cancel_run"
     case approvalResponse = "approval_response"
     case questionResponse = "question_response"
+    case setPermissionPreset = "set_permission_preset"
+}
+
+enum RemotePermissionPreset: String, Codable, CaseIterable, Identifiable {
+    case readOnly = "read-only"
+    case workspaceWrite = "workspace-write"
+    case fullAccess = "danger-full-access"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .readOnly: return L10n.source("仅可查看")
+        case .workspaceWrite: return L10n.source("工作区内修改")
+        case .fullAccess: return L10n.source("完全权限")
+        }
+    }
 }
 
 enum RemoteApprovalDecision: String, Codable {
@@ -34,11 +51,12 @@ enum RemoteCommandPayload: Codable, Equatable {
         action: RemoteQuestionAction,
         answers: [String: [String]]
     )
+    case setPermissionPreset(preset: RemotePermissionPreset)
 
     private enum CodingKeys: String, CodingKey {
         case text, workspaceId, agentId, expectedAgentVersion, inputPreparationId, inputDigest
         case runId, approvalId, approvalVersion, operationDigest, decision
-        case questionId, questionVersion, action, answers
+        case questionId, questionVersion, action, answers, permissionPreset
     }
 
     init(from decoder: Decoder) throws {
@@ -67,6 +85,8 @@ enum RemoteCommandPayload: Codable, Equatable {
             )
         } else if let runId = try values.decodeIfPresent(String.self, forKey: .runId) {
             self = .cancelRun(runId: runId)
+        } else if let preset = try values.decodeIfPresent(RemotePermissionPreset.self, forKey: .permissionPreset) {
+            self = .setPermissionPreset(preset: preset)
         } else if let text = try values.decodeIfPresent(String.self, forKey: .text) {
             if values.contains(.workspaceId) || values.contains(.agentId) || values.contains(.expectedAgentVersion) {
                 self = .createSession(
@@ -115,6 +135,8 @@ enum RemoteCommandPayload: Codable, Equatable {
             try values.encode(digest, forKey: .operationDigest)
             try values.encode(action, forKey: .action)
             try values.encode(answers, forKey: .answers)
+        case .setPermissionPreset(let preset):
+            try values.encode(preset, forKey: .permissionPreset)
         }
     }
 }
@@ -265,6 +287,17 @@ struct RemoteCommandRequest: Codable, Equatable {
             )
         )
     }
+
+    static func setPermissionPreset(
+        commandId: UUID = UUID(), deviceId: String, sessionId: String,
+        controlVersion: String, preset: RemotePermissionPreset, expiresAt: String
+    ) -> RemoteCommandRequest {
+        RemoteCommandRequest(
+            commandId: commandId.uuidString.lowercased(), type: .setPermissionPreset,
+            deviceId: deviceId, sessionId: sessionId, expectedControlVersion: controlVersion,
+            expiresAt: expiresAt, payload: .setPermissionPreset(preset: preset)
+        )
+    }
 }
 
 struct RemoteCommandResult: Codable, Equatable {
@@ -395,7 +428,7 @@ private extension RemoteCommandPayload {
         switch self {
         case .cancelRun(let value), .approvalResponse(let value, _, _, _, _),
              .questionResponse(let value, _, _, _, _, _): return value
-        case .createSession, .sendMessage, .preparedInput: return nil
+        case .createSession, .sendMessage, .preparedInput, .setPermissionPreset: return nil
         }
     }
 }
@@ -479,7 +512,7 @@ struct RemoteServerClock {
     }
 
     func expiration(for type: RemoteCommandType, now localNow: Date = Date()) -> String {
-        let lifetime: TimeInterval = (type == .cancelRun || type == .approvalResponse || type == .questionResponse) ? 30 : 60
+        let lifetime: TimeInterval = (type == .cancelRun || type == .approvalResponse || type == .questionResponse || type == .setPermissionPreset) ? 30 : 60
         return RemoteCommandDate.string(now(localNow: localNow).addingTimeInterval(lifetime))
     }
 }

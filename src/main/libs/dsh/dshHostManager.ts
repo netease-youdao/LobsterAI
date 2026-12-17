@@ -1190,8 +1190,20 @@ export class DshHostManager extends EventEmitter {
     preset: DshPermissionPreset,
     sessionId?: string,
     checkAccess?: () => void,
+    remoteOnly = false,
   ): Promise<Record<string, unknown>> {
     checkAccess?.();
+    if (remoteOnly) {
+      if (!sessionId || !checkAccess || !this.isReady()) throw new Error('Remote permission update unavailable');
+      const receipt = await this.getClient().callOps(DshOpsAction.SetPermissionPreset,
+        { preset, sessionId }, AbortSignal.timeout(5000), checkAccess);
+      checkAccess();
+      if (receipt.preset === preset && (receipt.configuredForNextActivation === sessionId
+        || Array.isArray(receipt.appliedSessions) && receipt.appliedSessions.includes(sessionId))) {
+        this.lastSessionPermissionPresets.set(sessionId, preset);
+      }
+      return receipt;
+    }
     if (sessionId) {
       this.lastSessionPermissionPresets.set(sessionId, preset);
     } else {

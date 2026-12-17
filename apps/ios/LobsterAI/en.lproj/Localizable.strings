@@ -690,6 +690,10 @@
 "提交" = "Submit";
 "暂未确认问题处理结果，请稍后重试" = "The question result could not be confirmed yet. Please try again shortly.";
 "正在提交回答" = "Submitting answer";
+"正在切换权限 · %@" = "Switching permissions · %@";
+"仅可查看" = "Read Only";
+"工作区内修改" = "Workspace Write";
+"完全权限" = "Full Access";
 "正在取消问题" = "Cancelling question";
 "加载更多待回答问题" = "Load more questions";
 "移除连接" = "Disconnect Computer";
@@ -2615,3 +2619,12 @@
 "cloud.sharing.provider.kimi" = "Moonshot AI (Kimi)";
 "cloud.sharing.provider.minimax" = "MiniMax";
 "cloud.sharing.provider.doubao" = "Volcengine (Doubao)";
+"会话权限，当前为%@" = "Session permissions, currently %@";
+"会话权限" = "Session permissions";
+"确认开启完全权限？" = "Enable full access?";
+"确认开启" = "Enable";
+"此会话可在电脑上修改工作区外的文件并执行命令，无需逐次确认。仅在信任此任务时开启。" = "This session can modify files outside the workspace and run commands on your computer without asking each time. Only enable this for tasks you trust.";
+"仅允许读取，修改前需确认" = "Read files and ask before making changes";
+"允许在工作区内创建和修改文件" = "Create and edit files in the workspace";
+"允许修改工作区外的文件并执行命令" = "Modify files outside the workspace and run commands";
+"权限切换未确认，请刷新会话" = "Permission change unconfirmed. Refresh the session.";

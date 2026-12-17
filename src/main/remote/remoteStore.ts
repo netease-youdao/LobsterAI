@@ -232,6 +232,44 @@ export class RemoteStore {
   private approvalProjectionSupported = false;
   private questionProjectionSupported = false;
   private inputProjectionSupported = false;
+  private permissionSupported = false;
+  private permissionDefault?: string;
+
+  get projectedPermissionDefault(): string | undefined {
+    return this.permissionSupported ? this.permissionDefault : undefined;
+  }
+
+  setPermissionProjectionSupported(enabled: boolean): void {
+    const key = `permissionProjectionMode:${this.projectionIdentity?.key || 'default'}`;
+    const previous = this.get<string>(key) || null;
+    const next = enabled ? this.permissionDefault ?? null : null;
+    this.permissionSupported = enabled;
+    if (previous !== next) {
+      this.transaction(() => {
+        const inherited = previous && next
+          ? this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=? AND permission_preset IS NULL') : null;
+        for (const { session_id } of this.projectionSessions()) {
+          if (inherited) {
+            if (inherited.get(session_id)) this.permissionChanged(session_id);
+          } else {
+            this.markProjectionDirty(session_id);
+            touchAvailabilityControl(this.db, session_id);
+          }
+        }
+        this.put(key, next);
+      });
+    }
+  }
+
+  setPermissionDefault(preset: string): void {
+    if (this.permissionDefault === preset) return;
+    this.permissionDefault = preset;
+    if (this.permissionSupported) this.setPermissionProjectionSupported(true);
+  }
+
+  permissionChanged(sessionId: string): void {
+    this.bumpControl(sessionId);
+  }
   private replyModelLabelSupported = false;
   private modelPresetNames?: ReplyModelPresetNames;
   private fileProjectionSupported = false;
@@ -523,6 +561,8 @@ export class RemoteStore {
     await this.projector?.settled();
   }
   configureDetachedProjection(work: ProjectionWork): void {
+    this.permissionSupported = !!work.permissionDefault;
+    this.permissionDefault = work.permissionDefault;
     this.modelPresetNames = work.modelPresetNames;
     this.replyModelLabelSupported = work.replyModelLabelSupported === true;
     this.taskCreditsProjectionSupported = work.taskCredits === true;
@@ -616,7 +656,7 @@ export class RemoteStore {
         const work: ProjectionWork = { annotationLanguage: getLanguage(), modelPresetNames: replyModelPresetNames(), questionEvidenceDigest: remoteQuestionEvidenceDigest(this.db), database: this.db.name, target: '', sessionId: id, owner: { ...this.enabledOwner },
           deviceId: this.projectionIdentity?.deviceId || sync.device_id, environment: this.fileEnvironment || this.projectionIdentity?.environment || null,
           agent: this.agentSummary?.(id, this.enabledOwner) || null, approval: this.approvalProjectionSupported, questions: this.questionProjectionSupported,
-          replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
+          permissionDefault: this.projectedPermissionDefault, replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
         this.projectionTargetContexts.set(work, stableJson(activeRemoteSyncTargetContext(this, work.owner)));
         this.projectionFaultEpochs.set(work, projectionFault(this.db, id)?.epoch ?? null);
         // Rotate after service: a continuously dirty old task must not monopolize
@@ -642,7 +682,7 @@ export class RemoteStore {
       && this.canProjectTask(work.sessionId) && !this.isSyncClosed(work.sessionId) && sameOwner(work.owner, this.enabledOwner) && sameOwner(this.owner(work.sessionId), work.owner)
       && (!work.annotationLanguage || work.annotationLanguage === getLanguage())
       && (!work.modelPresetNames || stableJson(work.modelPresetNames) === stableJson(replyModelPresetNames()))
-      && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
+      && work.permissionDefault === this.projectedPermissionDefault && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
       && (work.replyModelLabelSupported === true) === this.replyModelLabelSupported
       && (work.taskCredits === true) === this.taskCreditsProjectionSupported
       && work.files === this.fileProjectionSupported && work.reply === this.replyProjectionSupported && (work.deletions === true) === this.deletionProjectionSupported
@@ -1980,6 +2020,7 @@ export class RemoteStore {
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,
       ...(taskUsage ? { taskUsage } : {}),
       ...(this.inputProjectionSupported ? { inputVersion: this.inputVersion(sessionId), inputModel: this.get(`inputModel:${sessionId}`) } : {}),
+      ...(this.projectedPermissionDefault ? { permissionPreset: s.permission_preset || this.projectedPermissionDefault } : {}),
       ...(this.agentSummary && this.owner(sessionId) ? { agent: this.agentSummary(sessionId, this.owner(sessionId)!) } : {}),
     });
     // A streaming write also bumps the session clock. Do not duplicate every

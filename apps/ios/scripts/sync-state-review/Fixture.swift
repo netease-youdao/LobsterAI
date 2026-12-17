@@ -3,8 +3,9 @@
 extension RemoteSessionsViewModel {
     func seedSyncReview(failed: Bool) {
         let args = ProcessInfo.processInfo.arguments
-        let agentCapabilities = args.contains("--agent-management")
+        var agentCapabilities = args.contains("--agent-management")
             ? ["agent_catalog_v1", "session_agent_v1", "agent_selection_v1"] : []
+        if args.contains("--permissions") { agentCapabilities.append("session.permission_preset") }
         let agentCapabilityJSON = agentCapabilities.map { ",\"\($0)\"" }.joined()
         // Match the supported protocol and control capabilities so the review
         // does not accidentally show unrelated compatibility/offline warnings.
@@ -67,6 +68,7 @@ extension RemoteSessionsViewModel {
             agentCatalogs[session.deviceId] = RemoteAgentCatalog(deviceId: session.deviceId, catalogVersion: "1",
                 defaultAgentId: "main", syncStatus: "ready", syncedAt: nil, items: agents)
         }
+        if args.contains("--permissions") { activeSessionId = session.sessionId }
         sessions = [session]
         detail = RemoteSessionCache(session: session, messages: [], tools: [], approvals: [],
             messageTombstones: [:], messagesBeforeCursor: nil, toolsNextCursor: nil,
@@ -167,6 +169,7 @@ extension RemoteSessionsViewModel {
         var json = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(cache.session)) as! [String: Any]
         json["run"] = ["runId": "review-run", "status": status, "statusVersion": "1"]
         json["controlVersion"] = "1"
+        if ProcessInfo.processInfo.arguments.contains("--permissions") { json["permissionPreset"] = "workspace-write" }
         json["syncStatus"] = "synced"
         cache.session = try! JSONDecoder().decode(RemoteSessionSummary.self,
             from: JSONSerialization.data(withJSONObject: json))
