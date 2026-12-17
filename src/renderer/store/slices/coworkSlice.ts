@@ -39,6 +39,7 @@ import {
   type CoworkContextUsage,
   type CoworkMessage,
   type CoworkPermissionRequest,
+  type CoworkPlanState,
   type CoworkSession,
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
@@ -109,6 +110,7 @@ interface CoworkState {
   draftInheritedSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
   draftCollaborationModes: Record<string, CoworkCollaborationModeType>;
+  sessionPlanStates: Record<string, CoworkPlanState>;
   /** Keyed by sessionId, stores the latest proposed plan confirmation UI state. */
   planConfirmations: Record<string, PlanConfirmationStatus>;
   /** Keyed by sessionId, stores ephemeral BTW side-chat windows and messages. */
@@ -190,6 +192,7 @@ const initialState: CoworkState = {
   draftExampleConnectorIds: {},
   draftInheritedSkillIds: {},
   draftCollaborationModes: {},
+  sessionPlanStates: {},
   planConfirmations: {},
   btwThreadsBySessionId: {},
   steerDrafts: {},
@@ -1756,6 +1759,15 @@ const coworkSlice = createSlice({
       }
     },
 
+    updateSessionPlanState(state, action: PayloadAction<{ sessionId: string; plan: CoworkPlanState | null }>) {
+      const { sessionId, plan } = action.payload;
+      if (!plan) {
+        delete state.sessionPlanStates[sessionId];
+      } else {
+        state.sessionPlanStates[sessionId] = plan;
+      }
+    },
+
     setMediaModels(state, action: PayloadAction<{
       image: MediaModel[];
       video: MediaModel[];
@@ -1872,6 +1884,7 @@ export const {
   setDraftKitIds,
   setDraftSkillIds,
   setDraftCollaborationMode,
+  updateSessionPlanState,
   clearMediaAccountState,
   setMediaModels,
   setMediaSelection,

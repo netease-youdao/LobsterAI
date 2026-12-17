@@ -9,9 +9,18 @@ import type {
   CoworkBtwAbortResponse,
   CoworkBtwSubmitResponse,
 } from '../../../shared/cowork/btw';
-import type { CoworkGoal } from '../../../shared/cowork/goal';
+import type {
+  CoworkGoalActionRequest,
+  CoworkGoalActionResult,
+  CoworkGoalCommandResult,
+} from '../../../shared/cowork/goal';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import { OpenClawQuestion } from '../../../shared/cowork/openclawQuestion';
+import type {
+  CoworkPlanState,
+  CoworkSessionModesSnapshot,
+  CoworkSetPlanModeResult,
+} from '../../../shared/cowork/planMode';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
 import type { LocalQuestionState, QuestionAnswers, QuestionDecisionOptions, QuestionDecisionOutcome, QuestionStatus } from '../../../shared/remote/questions';
 import { type QuestionRegistration, RemoteQuestionError } from '../../remote/remoteQuestionService';
@@ -179,7 +188,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.abortBtw(sessionId, runId);
   }
 
-  async runGoalCommand(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null> {
+  async runGoalCommand(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoalCommandResult> {
     const engine = this.safeResolveEngine();
     this.sessionEngine.set(sessionId, engine);
     if (!this.runtime.runGoalCommand) {
@@ -188,6 +197,41 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     const assertAccess = () => { checkAccess?.(); this.assertSessionAccess(sessionId); };
     assertAccess();
     return this.runtime.runGoalCommand(sessionId, command, assertAccess);
+  }
+
+  async runGoalAction(request: CoworkGoalActionRequest, checkAccess?: () => void): Promise<CoworkGoalActionResult> {
+    const engine = this.safeResolveEngine();
+    this.sessionEngine.set(request.sessionId, engine);
+    if (!this.runtime.runGoalAction) {
+      throw new Error(`Goal actions are not supported by engine: ${engine}`);
+    }
+    const assertAccess = () => { checkAccess?.(); this.assertSessionAccess(request.sessionId); };
+    assertAccess();
+    return this.runtime.runGoalAction(request, assertAccess);
+  }
+
+  async setPlanMode(sessionId: string, active: boolean, checkAccess?: () => void): Promise<CoworkSetPlanModeResult> {
+    const engine = this.safeResolveEngine();
+    this.sessionEngine.set(sessionId, engine);
+    if (!this.runtime.setPlanMode) {
+      throw new Error(`Plan mode is not supported by engine: ${engine}`);
+    }
+    const assertAccess = () => { checkAccess?.(); this.assertSessionAccess(sessionId); };
+    assertAccess();
+    return this.runtime.setPlanMode(sessionId, active, assertAccess);
+  }
+
+  async hydrateSessionModes(sessionId: string, checkAccess?: () => void): Promise<CoworkSessionModesSnapshot> {
+    const assertAccess = () => { checkAccess?.(); this.assertSessionAccess(sessionId); };
+    assertAccess();
+    if (!this.runtime.hydrateSessionModes) {
+      return { goal: null, plan: { active: false, pending: false }, live: false };
+    }
+    return this.runtime.hydrateSessionModes(sessionId, assertAccess);
+  }
+
+  getKnownPlanState(sessionId: string): CoworkPlanState | null {
+    return this.runtime.getKnownPlanState?.(sessionId) ?? null;
   }
 
   async patchRemoteSession(...[sessionId, patch, beforeDispatch, operationId, check, localWhenUnbound]: Parameters<NonNullable<CoworkRuntime['patchRemoteSession']>>) {
@@ -461,6 +505,16 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     runtime.on('btwResult', (sessionId, result) => {
       this.sessionEngine.set(sessionId, engine);
       this.emit('btwResult', sessionId, result);
+    });
+
+    runtime.on('goalUpdate', (sessionId, goal) => {
+      this.sessionEngine.set(sessionId, engine);
+      this.emit('goalUpdate', sessionId, goal);
+    });
+
+    runtime.on('planUpdate', (sessionId, plan) => {
+      this.sessionEngine.set(sessionId, engine);
+      this.emit('planUpdate', sessionId, plan);
     });
 
     runtime.on('contextUsageUpdate', (sessionId, usage) => {

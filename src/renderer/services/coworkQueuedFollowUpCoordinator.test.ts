@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import { CoworkCollaborationMode } from '../../shared/cowork/planMode';
 import {
   type CoworkPendingSteer,
   CoworkSteerDelivery,
@@ -112,6 +113,15 @@ const createHarness = (
 };
 
 describe('CoworkQueuedFollowUpCoordinator', () => {
+  test('keeps the mode of a queued plan request without restoring the slash prefix', async () => {
+    const harness = createHarness();
+    harness.enqueue({ ...makeSteer('plan-1'), text: 'review deployment', collaborationMode: CoworkCollaborationMode.Plan });
+    harness.coordinator.handleSessionCompleted('session-a');
+    await vi.waitFor(() => expect(harness.continueSession).toHaveBeenCalledWith(expect.objectContaining({
+      prompt: 'review deployment', collaborationMode: CoworkCollaborationMode.Plan,
+    })));
+  });
+
   test('submits a non-current session queue when that session completes', async () => {
     const harness = createHarness();
     harness.openSession('session-b');

@@ -14,6 +14,7 @@
  */
 
 import { evaluateOfficeGuiGuard } from './office-gui-guard-helpers.mjs';
+import { planToolDenial } from './plan-execution.mjs';
 import { pluginApprovalProof, requiresPluginApproval } from './plugin-tool-groups.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
@@ -79,6 +80,8 @@ export function apply(ctx) {
     if (exec.host !== undefined) {
       return { kind: 'deny', reason: 'LobsterAI desktop approvals only cover tools running on this machine.' };
     }
+    const planDenial = planToolDenial(ctx, exec);
+    if (planDenial) return { kind: 'deny', reason: planDenial };
     preflightPolicy.set(exec, policyOwner(exec));
     return next();
   }, { prepend: true });
@@ -98,6 +101,8 @@ export function apply(ctx) {
   // Other approval providers may answer first. Reapply the machine-wide restrictions at
   // the final invocation boundary, including tools invoked from another tool.
   const disposeRemoteGuard = ctx.tools.guard(exec => {
+    const planDenial = planToolDenial(ctx, exec);
+    if (planDenial) return planDenial;
     const sessionId = resolveSessionId(exec);
     const bound = resolveSessionContext(ctx, state, sessionId);
     const proof = pluginProofs.get(exec);

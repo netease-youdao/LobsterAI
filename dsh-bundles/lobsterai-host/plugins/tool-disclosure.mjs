@@ -52,6 +52,7 @@ export const inject = ['tools', 'agents'];
 const ENABLE_TOOLS_NAME = 'lobster_enable_tools';
 const TODO_WRITE = 'todo_write';
 const ASK_USER_QUESTION = 'ask_user_question';
+const EXIT_PLAN_MODE = 'exit_plan_mode';
 const GOAL_TOOL_NAME_SET = new Set(GOAL_TOOL_NAMES);
 
 const CAPABILITY_SUMMARY = PROGRESSIVE_TOOL_GROUPS
@@ -180,8 +181,13 @@ export function apply(ctx) {
       denyList.push(WEB_SEARCH_TOOL_NAME);
     }
     if (bound?.skipTodoUpdates && restrictableNames.has(TODO_WRITE)) denyList.push(TODO_WRITE);
-    if (bound?.userQuestionsDisabled && restrictableNames.has(ASK_USER_QUESTION)) {
-      denyList.push(ASK_USER_QUESTION);
+    if (bound?.userQuestionsDisabled) {
+      if (restrictableNames.has(ASK_USER_QUESTION) && !denyList.includes(ASK_USER_QUESTION)) {
+        denyList.push(ASK_USER_QUESTION);
+      }
+      if (restrictableNames.has(EXIT_PLAN_MODE) && !denyList.includes(EXIT_PLAN_MODE)) {
+        denyList.push(EXIT_PLAN_MODE);
+      }
     }
     const goalToolsAdmitted = bound?.goalToolsEnabled === true || hasAdmittedGoalTools(headerTools);
     if (!goalToolsAdmitted) {
@@ -338,7 +344,7 @@ export function apply(ctx) {
     if (toolName === TODO_WRITE && bound?.skipTodoUpdates) {
       return { reason: 'Todo updates were explicitly skipped for this turn.' };
     }
-    if (toolName === ASK_USER_QUESTION && bound?.userQuestionsDisabled) {
+    if ((toolName === ASK_USER_QUESTION || toolName === EXIT_PLAN_MODE) && bound?.userQuestionsDisabled) {
       return { reason: 'This session cannot receive interactive questions.' };
     }
     if (typeof toolName === 'string' && GOAL_TOOL_NAME_SET.has(toolName)) {

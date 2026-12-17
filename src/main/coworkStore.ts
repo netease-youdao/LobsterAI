@@ -33,7 +33,9 @@ import {
 import type { CoworkErrorDetail } from '../shared/cowork/errorDetail';
 import {
   type CoworkGoal,
+  CoworkGoalActivation,
   normalizeCoworkGoal,
+  stripCoworkGoalActivation,
 } from '../shared/cowork/goal';
 import {
   type CoworkLlmTrace,
@@ -1138,7 +1140,8 @@ export class CoworkStore {
   private parseGoalJson(value: string | null | undefined): CoworkGoal | null {
     if (!value) return null;
     try {
-      return normalizeCoworkGoal(JSON.parse(value));
+      const normalized = normalizeCoworkGoal(JSON.parse(value));
+      return normalized ? { ...normalized, activation: CoworkGoalActivation.Disarmed } : null;
     } catch (error) {
       console.warn('[CoworkStore] Failed to parse goal_json:', error);
       return null;
@@ -1146,7 +1149,7 @@ export class CoworkStore {
   }
 
   private serializeGoal(goal: CoworkGoal | null | undefined): string | null {
-    return goal ? JSON.stringify(goal) : null;
+    return goal ? JSON.stringify(stripCoworkGoalActivation(goal)) : null;
   }
 
   private mapSessionSummaryRow(row: CoworkSessionSummaryRow): CoworkSessionSummary {

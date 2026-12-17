@@ -287,6 +287,29 @@ function checkDumpConfig(env) {
     fail('Expected edit progress protection in the active LobsterAI agent preset');
   }
 
+  for (const [id, pkg] of [
+    ['command-goal', '@deepseek-ai/dsh-command-goal'],
+    ['tool-goal', '@deepseek-ai/dsh-tool-goal'],
+  ]) {
+    const row = lobsterPreset.config?.plugins?.find(plugin => plugin.id === id);
+    if (row?.name !== pkg || row.disabled === true) {
+      fail(`Expected ${id} (${pkg}) to be enabled in the active LobsterAI agent preset`);
+    }
+  }
+  const planningGroup = lobsterPreset.config?.plugins?.find(plugin => plugin.id === 'planning');
+  const planModeRow = Array.isArray(planningGroup?.config)
+    ? planningGroup.config.find(plugin => plugin.id === 'plan-mode')
+    : undefined;
+  if (
+    !planningGroup
+    || planningGroup.disabled === true
+    || planningGroup.isolate?.planMode !== true
+    || planModeRow?.name !== '@deepseek-ai/dsh-plan-mode'
+    || planModeRow.disabled === true
+  ) {
+    fail('Expected isolated planning/plan-mode (@deepseek-ai/dsh-plan-mode) in the active LobsterAI agent preset');
+  }
+
   log(`--dump-config gate passed (${REQUIRED_DISABLED_IDS.length} disabled rows verified, ${REQUIRED_LOBSTER_PLUGIN_IDS.length} LobsterAI plugins verified, default preset=lobsterai).`);
 }
 

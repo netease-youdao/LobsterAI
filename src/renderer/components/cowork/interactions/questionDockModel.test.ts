@@ -4,6 +4,7 @@ import { DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../../shared/dshEngine/hos
 import type { CoworkPermissionRequest } from '../../../types/cowork';
 import {
   emptyQuestionDraft,
+  findPlanReviewQuestion,
   isQuestionDockRequest,
   permissionDockAnswer,
   permissionDockRequest,
@@ -158,5 +159,39 @@ describe('permissionDockAnswer', () => {
       requestId: 'dsh-question-snake',
     });
     expect(request?.questions[0]?.multiSelect).toBe(true);
+  });
+
+  test('preserves detail, header, and plan-review intent on DSH exit_plan_mode questions', () => {
+    const request = permissionDockRequest({
+      ...pluginPermission([{
+        id: 'plan-review',
+        header: 'Plan review',
+        question: 'Approve this plan and leave plan mode?',
+        detail: '# Auth refactor\n\n- Step 1',
+        options: [
+          { label: 'Approve', description: 'Carry out plan' },
+          { label: 'Keep planning', description: 'Revise plan' },
+        ],
+        intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+      }]),
+      requestId: `${DSH_QUESTION_REQUEST_ID_PREFIX}plan-1`,
+    });
+    expect(request).not.toBeNull();
+    const review = findPlanReviewQuestion(request!);
+    expect(review).toMatchObject({
+      id: 'plan-review',
+      heading: 'Plan review',
+      detail: '# Auth refactor\n\n- Step 1',
+      intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+    });
+    expect(permissionDockAnswer(request!, {
+      step: 0,
+      answers: { 'plan-review': ['Approve'] },
+      freeText: {},
+      skipped: [],
+    })).toEqual({
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'plan-review', selected: ['Approve'] }] },
+    });
   });
 });

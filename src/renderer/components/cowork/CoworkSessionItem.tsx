@@ -2,9 +2,9 @@ import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
-import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { i18nService } from '../../services/i18n';
 import type { CoworkSessionStatus, CoworkSessionSummary } from '../../types/cowork';
+import { getGoalStatusLabel } from '../../utils/goalSummary';
 import Modal from '../common/Modal';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -39,23 +39,6 @@ const statusLabels: Record<CoworkSessionStatus, string> = {
   running: 'coworkStatusRunning',
   completed: 'coworkStatusCompleted',
   error: 'coworkStatusError',
-};
-
-const getGoalStatusLabel = (goal: CoworkGoal): string => {
-  switch (goal.status) {
-    case CoworkGoalStatus.Active:
-      return i18nService.t('coworkGoalStatusActive');
-    case CoworkGoalStatus.Paused:
-      return i18nService.t('coworkGoalStatusPaused');
-    case CoworkGoalStatus.Blocked:
-      return i18nService.t('coworkGoalStatusBlocked');
-    case CoworkGoalStatus.UsageLimited:
-      return i18nService.t('coworkGoalStatusUsageLimited');
-    case CoworkGoalStatus.BudgetLimited:
-      return i18nService.t('coworkGoalStatusBudgetLimited');
-    case CoworkGoalStatus.Complete:
-      return i18nService.t('coworkGoalStatusComplete');
-  }
 };
 
 const formatRelativeTime = (timestamp: number): { compact: string; full: string } => {

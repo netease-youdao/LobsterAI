@@ -329,6 +329,7 @@ export class CoworkQueuedFollowUpCoordinator {
       const sent = await this.dependencies.continueSession({
         sessionId,
         prompt: finalPrompt,
+        ...(queuedSteer.collaborationMode ? { collaborationMode: queuedSteer.collaborationMode } : {}),
         systemPrompt: buildCoworkContinuationSystemPrompt(
           queuedSteer.skillPrompt,
           this.dependencies.getState().cowork.config.systemPrompt,

@@ -319,6 +319,51 @@ test('an absent cold native history yields unknown while I/O errors remain visib
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).rejects.toThrow('read failed');
 });
 
+const PlanEvent = { Mode: 'plan/mode', Notice: 'plan-mode', Step: 'step/start' } as const;
+const planNotice = (active: boolean) => {
+  const text = active ? 'The user switched this session to plan mode.'
+    : 'The user switched this session back to the default mode.';
+  return { id: 'mode-' + active, role: 'user', source: { kind: PlanEvent.Notice, form: 'notice', summary: text },
+    content: [{ type: 'text', text }] };
+};
+
+test.each([true, false])('a verified idle plan switch (%s) preserves cancellation, replay and completion', active => {
+  const notice = planNotice(active);
+  const prefix = [row(0, PlanEvent.Mode, { active }),
+    row(1, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [notice] }),
+    inbox(2, [input('a')]), start(3, 1),
+    row(4, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [], removedCount: 1 }),
+    inbox(5, [], 1), row(6, PlanEvent.Step, { turn: 1, step: 1 })];
+  const running = [...prefix, row(7, 'user/message', notice), row(8, 'user/message', input('a'))];
+  expect(inspectRemoteTurn(running, 0, 'a')).toMatchObject({ status: 'running', canCancel: true });
+  expect(inspectRemoteTurn([...running, end(9, 1)], 0, 'a').status).toBe('succeeded');
+  for (const events of [
+    running.slice(1),
+    [row(0, PlanEvent.Mode, { active: !active }), ...running.slice(1)],
+    [...prefix, row(7, 'user/message', { ...notice, content: [] }), running[8]],
+    [...running, row(9, 'user/message', notice)],
+    [...running, row(9, 'user/message', input('b'))],
+  ]) {
+    expect(inspectRemoteTurn(events, 0, 'a').canCancel).toBe(false);
+    expect(inspectRemoteTurn([...events, end(10, 1)], 0, 'a').unknownReason).toBe(DshRemoteTurnUnknownReason.ForeignInput);
+  }
+  expect(inspectRemoteTurn(running, 2, 'a').canCancel).toBe(false);
+});
+
+test('a queued plan switch can narrate once at its accepted step, never authorize another input', () => {
+  const prefix = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('a')),
+    row(4, PlanEvent.Mode, { active: true }), row(5, PlanEvent.Step, { turn: 1, step: 2 }),
+    row(6, 'system/message', {})];
+  const notice = planNotice(true);
+  const message = row(7, 'user/message', notice);
+  expect(inspectRemoteTurn([...prefix, message], 0, 'a').canCancel).toBe(true);
+  for (const bad of [planNotice(false), { ...notice, source: { ...notice.source, rpcId: 'b' } },
+    { ...notice, source: { ...notice.source, form: 'instructions' } }]) {
+    expect(inspectRemoteTurn([...prefix, row(7, 'user/message', bad)], 0, 'a').canCancel).toBe(false);
+  }
+  expect(inspectRemoteTurn([...prefix, message, row(8, 'user/message', notice)], 0, 'a').canCancel).toBe(false);
+});
+
 test('native step context preserves call ownership while other admitted messages invalidate it', () => {
   const call = { toolName: 'ask_user_question', callId: 'ask-first' };
   const evidence = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1),
