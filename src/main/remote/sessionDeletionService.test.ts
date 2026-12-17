@@ -128,6 +128,31 @@ test.each([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.In
   expect(f.deletedRuns.get('first')?.status).toBe(status);
 });
 
+test('allows deleting an inactive task that finished while the stop request returned unconfirmed', async () => {
+  const f = fixture();
+  const confirm = deferStop(f);
+  const operation = f.service.deleteLocal('first');
+  f.remote.updateRun('first', RemoteRunStatus.Succeeded);
+  f.updateRun.mockClear();
+  confirm(false);
+  await operation;
+  expect(f.exists()).toBe(false);
+  expect(f.updateRun).not.toHaveBeenCalled();
+  expect(f.deletedRuns.get('first')?.status).toBe(RemoteRunStatus.Succeeded);
+});
+
+test('preserves a terminal task when the runtime is still active and stopping is unconfirmed', async () => {
+  const f = fixture();
+  const confirm = deferStop(f);
+  const operation = f.service.deleteLocal('first');
+  f.remote.updateRun('first', RemoteRunStatus.Succeeded);
+  f.runtime.isSessionActive.mockReturnValue(true);
+  confirm(false);
+  await expect(operation).rejects.toThrow();
+  expect(f.exists()).toBe(true);
+  expect(f.cleanup).not.toHaveBeenCalled();
+});
+
 test('checks every batch target after awaiting the first stop', async () => {
   const f = fixture(['first', 'second']);
   const confirm = deferStop(f);
