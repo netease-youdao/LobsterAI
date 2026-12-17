@@ -135,13 +135,17 @@ export function decodePlainOrBase64McpOAuthToken(encoded: string): string {
   return Buffer.from(encoded, 'base64').toString('utf8');
 }
 
-function isHttpOrHttpsUrl(raw: string): boolean {
+function resolveHttpUrl(raw: string, baseUrl?: string): string | undefined {
   try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const parsed = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function isHttpOrHttpsUrl(raw: string): boolean {
+  return resolveHttpUrl(raw) !== undefined;
 }
 
 function canonicalResourceUrl(mcpServerUrl: string): string {
@@ -155,6 +159,7 @@ function canonicalResourceUrl(mcpServerUrl: string): string {
  */
 export function parseWwwAuthenticateBearerChallenge(
   headerValue: string | null | undefined,
+  baseUrl?: string,
 ): WwwAuthenticateBearerChallenge {
   if (!headerValue) return {};
   const bearerMatch = headerValue.match(/(?:^|,)\s*Bearer\s+(.+)$/i);
@@ -172,8 +177,8 @@ export function parseWwwAuthenticateBearerChallenge(
   };
 
   const rawMetadataUrl = extractParam('resource_metadata');
-  const resourceMetadataUrl = rawMetadataUrl && isHttpOrHttpsUrl(rawMetadataUrl)
-    ? rawMetadataUrl
+  const resourceMetadataUrl = rawMetadataUrl
+    ? resolveHttpUrl(rawMetadataUrl, baseUrl)
     : undefined;
   const scope = extractParam('scope');
   const error = extractParam('error');
@@ -317,11 +322,15 @@ export class McpOAuthManager {
    */
   private async probeWwwAuthenticateChallenge(
     mcpServerUrl: string,
+    signal?: AbortSignal,
   ): Promise<WwwAuthenticateBearerChallenge> {
     const parseIf401 = (res: McpOAuthFetchResponse): WwwAuthenticateBearerChallenge | null => {
       cancelResponseBodyQuietly(res);
       if (res.status !== 401) return null;
-      return parseWwwAuthenticateBearerChallenge(getHeaderCaseInsensitive(res, 'www-authenticate'));
+      return parseWwwAuthenticateBearerChallenge(
+        getHeaderCaseInsensitive(res, 'www-authenticate'),
+        mcpServerUrl,
+      );
     };
 
     try {
@@ -341,6 +350,7 @@ export class McpOAuthManager {
             clientInfo: { name: 'LobsterAI', version: '1.0.0' },
           },
         }),
+        ...(signal ? { signal } : {}),
       });
       const postChallenge = parseIf401(postRes);
       if (postChallenge) return postChallenge;
@@ -349,11 +359,13 @@ export class McpOAuthManager {
         const getRes = await this.fetcher(mcpServerUrl, {
           method: 'GET',
           headers: { accept: 'text/event-stream, application/json' },
+          ...(signal ? { signal } : {}),
         });
         const getChallenge = parseIf401(getRes);
         if (getChallenge) return getChallenge;
       }
     } catch {
+      if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
       // Probe failure is non-fatal; proceed directly to well-known PRM discovery.
     }
     return {};
@@ -365,9 +377,10 @@ export class McpOAuthManager {
    * `/.well-known/oauth-protected-resource`) and RFC 8414 / OIDC Discovery
    * (preserving Authorization Server issuer paths).
    */
-  async discoverMetadata(mcpServerUrl: string): Promise<McpOAuthMetadata> {
+  async discoverMetadata(mcpServerUrl: string, signal?: AbortSignal): Promise<McpOAuthMetadata> {
     const parsedServer = new URL(mcpServerUrl);
-    const challenge = await this.probeWwwAuthenticateChallenge(mcpServerUrl);
+    const challenge = await this.probeWwwAuthenticateChallenge(mcpServerUrl, signal);
+    signal?.throwIfAborted();
 
     let authServerIssuer: string = parsedServer.origin;
     let prmResource: string | undefined;
@@ -375,10 +388,12 @@ export class McpOAuthManager {
 
     const prmUrls = buildProtectedResourceMetadataUrls(mcpServerUrl, challenge.resourceMetadataUrl);
     for (const prmUrl of prmUrls) {
+      signal?.throwIfAborted();
       try {
         const prm = await this.fetcher(prmUrl, {
           method: 'GET',
           headers: { accept: 'application/json' },
+          ...(signal ? { signal } : {}),
         });
         if (!prm.ok) {
           cancelResponseBodyQuietly(prm);
@@ -407,7 +422,8 @@ export class McpOAuthManager {
           }
         }
         break;
-      } catch {
+      } catch (error) {
+        if (signal?.aborted) throw error;
         // Try next PRM candidate URL.
       }
     }
@@ -417,10 +433,12 @@ export class McpOAuthManager {
     let lastError: string | null = null;
 
     for (const asUrl of asUrls) {
+      signal?.throwIfAborted();
       try {
         const asRes = await this.fetcher(asUrl, {
           method: 'GET',
           headers: { accept: 'application/json' },
+          ...(signal ? { signal } : {}),
         });
         lastStatus = asRes.status;
         if (!asRes.ok) {
@@ -428,16 +446,20 @@ export class McpOAuthManager {
           continue;
         }
         const meta = (await asRes.json()) as Record<string, unknown>;
-        if (
-          !meta
-          || typeof meta !== 'object'
-          || typeof meta.authorization_endpoint !== 'string'
-          || typeof meta.token_endpoint !== 'string'
-        ) {
+        const authorizationEndpoint = typeof meta?.authorization_endpoint === 'string'
+          ? resolveHttpUrl(meta.authorization_endpoint.trim(), authServerIssuer)
+          : undefined;
+        const tokenEndpoint = typeof meta?.token_endpoint === 'string'
+          ? resolveHttpUrl(meta.token_endpoint.trim(), authServerIssuer)
+          : undefined;
+        if (!meta || typeof meta !== 'object' || !authorizationEndpoint || !tokenEndpoint) {
           lastError = `OAuth metadata for ${mcpServerUrl} missing authorization_endpoint or token_endpoint`;
           continue;
         }
 
+        const registrationEndpoint = typeof meta.registration_endpoint === 'string' && meta.registration_endpoint.trim()
+          ? resolveHttpUrl(meta.registration_endpoint.trim(), authServerIssuer)
+          : undefined;
         const asScopes = Array.isArray(meta.scopes_supported)
           ? meta.scopes_supported.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
           : undefined;
@@ -445,11 +467,9 @@ export class McpOAuthManager {
           ?? (prmScopesSupported && prmScopesSupported.length > 0 ? prmScopesSupported.join(' ') : undefined);
 
         return {
-          authorizationEndpoint: meta.authorization_endpoint,
-          tokenEndpoint: meta.token_endpoint,
-          ...(typeof meta.registration_endpoint === 'string' && meta.registration_endpoint.trim()
-            ? { registrationEndpoint: meta.registration_endpoint.trim() }
-            : {}),
+          authorizationEndpoint,
+          tokenEndpoint,
+          ...(registrationEndpoint ? { registrationEndpoint } : {}),
           ...(asScopes && asScopes.length > 0 ? { scopesSupported: asScopes } : {}),
           issuer: typeof meta.issuer === 'string' && meta.issuer.trim()
             ? meta.issuer.trim()
@@ -458,6 +478,7 @@ export class McpOAuthManager {
           ...(defaultScope ? { defaultScope } : {}),
         };
       } catch (error) {
+        if (signal?.aborted) throw error;
         lastError = error instanceof Error ? error.message : String(error);
       }
     }

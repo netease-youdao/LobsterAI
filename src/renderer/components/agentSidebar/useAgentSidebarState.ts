@@ -24,6 +24,7 @@ import {
 } from './constants';
 import {
   hasLegacyScheduledTaskTitle,
+  isAgentSidebarSessionVisible,
   isScheduledTaskSession,
 } from './scheduledTaskSession';
 import {
@@ -118,10 +119,25 @@ export const deriveAgentSidebarIndicator = (
   return AgentSidebarIndicator.None;
 };
 
+export const hasRunningAgentSidebarTask = (
+  sessions: readonly CoworkSessionSummary[],
+  completedUnreadSessionIds: Set<string>,
+  pendingPermissionSessionIds: Set<string>,
+): boolean => {
+  return sessions.some((session) => (
+    deriveAgentSidebarIndicator(
+      session,
+      completedUnreadSessionIds,
+      pendingPermissionSessionIds,
+    ) === AgentSidebarIndicator.Running
+  ));
+};
+
 export const sortAgentSidebarTasks = (
   tasks: CoworkSessionSummary[],
+  showScheduled = true,
 ): CoworkSessionSummary[] => {
-  return [...tasks].sort((a, b) => {
+  return tasks.filter(session => isAgentSidebarSessionVisible(session, showScheduled)).sort((a, b) => {
     const aUpdatedAt = a.updatedAt || a.createdAt;
     const bUpdatedAt = b.updatedAt || b.createdAt;
     if (bUpdatedAt !== aUpdatedAt) return bUpdatedAt - aUpdatedAt;
@@ -317,7 +333,7 @@ export const removeAgentSidebarAgentTaskPreviews = (
   return next;
 };
 
-export const useAgentSidebarState = () => {
+export const useAgentSidebarState = (showScheduled = true) => {
   const dispatch = useDispatch();
   const agents = useSelector((state: RootState) => state.agent.agents);
   const revisions = useSelector((state: RootState) => state.agent.expertRevisions);
@@ -348,6 +364,8 @@ export const useAgentSidebarState = () => {
   const loadedAgentIdsRef = useRef(new Set<string>());
   const loadingKeysRef = useRef(new Set<string>());
   const activeAgentIdsRef = useRef(new Set<string>());
+  const previewScopeVersionRef = useRef(0);
+  const previousShowScheduledRef = useRef(showScheduled);
   const taskPreviewsByAgentIdRef = useRef(taskPreviewsByAgentId);
   taskPreviewsByAgentIdRef.current = taskPreviewsByAgentId;
   const pinnedRequestIdRef = useRef(0);
@@ -523,7 +541,8 @@ export const useAgentSidebarState = () => {
     const offset = options.offset ?? 0;
     const limit = options.limit ?? AgentSidebarPageSize.Preview;
     const replace = options.replace ?? offset === 0;
-    const loadingKey = `${agentId}:${offset}:${limit}`;
+    const scopeVersion = previewScopeVersionRef.current;
+    const loadingKey = `${scopeVersion}:${agentId}:${offset}:${limit}`;
     if (loadingKeysRef.current.has(loadingKey)) return;
 
     loadingKeysRef.current.add(loadingKey);
@@ -531,8 +550,8 @@ export const useAgentSidebarState = () => {
     setAgentFailed(agentId, false);
 
     try {
-      const result = await coworkService.listSessionsForAgentPreview(agentId, limit, offset);
-      if (!activeAgentIdsRef.current.has(agentId)) return;
+      const result = await coworkService.listSessionsForAgentPreview(agentId, limit, offset, showScheduled);
+      if (!activeAgentIdsRef.current.has(agentId) || scopeVersion !== previewScopeVersionRef.current) return;
       if (!result.success) {
         logAgentSidebarLoadIssue(
           'warn',
@@ -578,16 +597,28 @@ export const useAgentSidebarState = () => {
         `task preview request rejected for agent ${agentId}.`,
         error,
       );
-      if (activeAgentIdsRef.current.has(agentId)) {
+      if (activeAgentIdsRef.current.has(agentId) && scopeVersion === previewScopeVersionRef.current) {
         setAgentFailed(agentId, true);
       }
     } finally {
       loadingKeysRef.current.delete(loadingKey);
-      if (activeAgentIdsRef.current.has(agentId)) {
+      if (activeAgentIdsRef.current.has(agentId) && scopeVersion === previewScopeVersionRef.current) {
         setAgentLoading(agentId, false);
       }
     }
-  }, [setAgentFailed, setAgentLoading]);
+  }, [showScheduled, setAgentFailed, setAgentLoading]);
+
+  useEffect(() => {
+    if (previousShowScheduledRef.current === showScheduled) return;
+    previousShowScheduledRef.current = showScheduled;
+    previewScopeVersionRef.current += 1;
+    loadedAgentIdsRef.current.clear();
+    loadingKeysRef.current.clear();
+    loggedScheduledMarkerSignatureByAgentIdRef.current.clear();
+    setVisibleTaskLimitByAgentId({});
+    setLoadingAgentIds([]);
+    setFailedAgentIds([]);
+  }, [showScheduled]);
 
   useEffect(() => {
     sortedEnabledAgents.forEach((agent) => {
@@ -606,8 +637,8 @@ export const useAgentSidebarState = () => {
       }
     }
     for (const key of Array.from(loadingKeysRef.current)) {
-      const separatorIndex = key.indexOf(':');
-      const agentId = separatorIndex >= 0 ? key.slice(0, separatorIndex) : key;
+      const parts = key.split(':');
+      const agentId = parts.length >= 4 ? parts[1] : parts[0];
       if (!activeAgentIds.has(agentId)) {
         loadingKeysRef.current.delete(key);
       }
@@ -726,7 +757,7 @@ export const useAgentSidebarState = () => {
   }, []);
 
   const loadMoreTasks = useCallback((agentId: string) => {
-    const loadedTasks = taskPreviewsByAgentId[agentId] ?? [];
+    const loadedTasks = (taskPreviewsByAgentId[agentId] ?? []).filter(session => isAgentSidebarSessionVisible(session, showScheduled));
     const currentVisibleLimit =
       visibleTaskLimitByAgentId[agentId]
       ?? (expandedTaskListAgentIdSet.has(agentId)
@@ -750,7 +781,8 @@ export const useAgentSidebarState = () => {
       AgentSidebarPageSize.ExpandBatch,
       nextVisibleLimit - loadedTasks.length,
     );
-    const loadingKey = `${agentId}:${offset}:${limit}`;
+    const scopeVersion = previewScopeVersionRef.current;
+    const loadingKey = `${scopeVersion}:${agentId}:${offset}:${limit}`;
     if (loadingKeysRef.current.has(loadingKey)) return Promise.resolve();
 
     loadingKeysRef.current.add(loadingKey);
@@ -759,8 +791,8 @@ export const useAgentSidebarState = () => {
 
     const loadNextPage = async () => {
       try {
-        const result = await coworkService.listSessionsForAgentPreview(agentId, limit, offset);
-        if (!activeAgentIdsRef.current.has(agentId)) return;
+        const result = await coworkService.listSessionsForAgentPreview(agentId, limit, offset, showScheduled);
+        if (!activeAgentIdsRef.current.has(agentId) || scopeVersion !== previewScopeVersionRef.current) return;
         if (!result.success) {
           logAgentSidebarLoadIssue(
             'warn',
@@ -784,7 +816,7 @@ export const useAgentSidebarState = () => {
           `load-more request rejected for agent ${agentId}.`,
           error,
         );
-        if (activeAgentIdsRef.current.has(agentId)) {
+        if (activeAgentIdsRef.current.has(agentId) && scopeVersion === previewScopeVersionRef.current) {
           setAgentFailed(agentId, true);
         }
       }
@@ -792,7 +824,7 @@ export const useAgentSidebarState = () => {
 
     return loadNextPage().finally(() => {
       loadingKeysRef.current.delete(loadingKey);
-      if (activeAgentIdsRef.current.has(agentId)) {
+      if (activeAgentIdsRef.current.has(agentId) && scopeVersion === previewScopeVersionRef.current) {
         setAgentLoading(agentId, false);
       }
     });
@@ -803,6 +835,7 @@ export const useAgentSidebarState = () => {
     setAgentLoading,
     taskPreviewsByAgentId,
     visibleTaskLimitByAgentId,
+    showScheduled,
   ]);
 
   const expandAgent = useCallback((agentId: string) => {
@@ -1075,8 +1108,13 @@ export const useAgentSidebarState = () => {
 
     sortedEnabledAgents.forEach((agent) => {
       const taskPreviews = taskPreviewsByAgentId[agent.id] ?? [];
-      const sortedTaskPreviews = sortAgentSidebarTasks(taskPreviews);
+      const sortedTaskPreviews = sortAgentSidebarTasks(taskPreviews, showScheduled);
       previewsByEnabledAgent.push(sortedTaskPreviews);
+      const hasRunningTask = hasRunningAgentSidebarTask(
+        sortedTaskPreviews,
+        completedUnreadSessionIdSet,
+        pendingPermissionSessionIdSet,
+      );
       const isTaskListExpanded = expandedTaskListAgentIdSet.has(agent.id);
       const visibleTaskLimit =
         visibleTaskLimitByAgentId[agent.id]
@@ -1104,6 +1142,7 @@ export const useAgentSidebarState = () => {
         canCollapseTasks,
         isLoadingTasks: loadingAgentIdSet.has(agent.id),
         hasLoadError: failedAgentIdSet.has(agent.id),
+        hasRunningTask,
         tasks,
       };
       visibleNodes.push(node);
@@ -1156,6 +1195,7 @@ export const useAgentSidebarState = () => {
     sortedEnabledAgents,
     taskPreviewsByAgentId,
     visibleTaskLimitByAgentId,
+    showScheduled,
   ]);
 
   return {

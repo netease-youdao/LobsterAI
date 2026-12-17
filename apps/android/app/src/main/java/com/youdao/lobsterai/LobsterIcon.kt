@@ -16,6 +16,14 @@ import androidx.compose.ui.unit.dp
 
 /** Semantic names generated from the same Tabler 3.46 manifest used by iOS. */
 internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsInRtl: Boolean = false) {
+    // Desktop permission picker, Heroicons 24.
+    PermissionEye(R.drawable.permission_eye),
+    PermissionShieldCheck(R.drawable.permission_shield_check),
+    PermissionShieldExclamation(R.drawable.permission_shield_exclamation),
+    PermissionFolder(R.drawable.permission_folder),
+    PermissionCommandLine(R.drawable.permission_command_line),
+    PermissionGlobeAlt(R.drawable.permission_globe_alt),
+    PermissionCheck(R.drawable.permission_check),
     // Same vector paths as iOS and desktop execution steps.
     ForkBranch(R.drawable.fork_branch),
     ActivityCommand(R.drawable.activity_command),

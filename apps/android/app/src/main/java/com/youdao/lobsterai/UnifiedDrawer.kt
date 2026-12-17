@@ -34,7 +34,7 @@ internal data class DrawerSourceFilter(val source: TaskSource = TaskSource.ALL, 
 
 @Composable
 internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<RemoteDesktop>, hasCloud: Boolean,
-    agent: String?, agentDevice: RemoteDesktop?, directory: (() -> Unit)?, selectAgentDevice: (String) -> Unit, change: (DrawerSourceFilter) -> Unit) {
+    agent: String?, directory: (() -> Unit)?, change: (DrawerSourceFilter) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val standaloneAgent = agent.takeIf { directory == null }
     val filtered = filter.source != TaskSource.ALL || standaloneAgent != null
@@ -62,22 +62,6 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
             Text(L10n.source("已筛选："), fontSize = 12.5.sp, color = colors.secondary)
             Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         } else Text(L10n.source("最近任务"), Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.secondary)
-        if (directory != null && filter.deviceId == null && devices.size > 1 && agentDevice != null) {
-            var deviceMenu by remember { mutableStateOf(false) }
-            Box {
-                Row(Modifier.widthIn(max = 112.dp).heightIn(min = 28.dp).homeClickable { deviceMenu = true },
-                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-                    Text(agentDevice.displayName.compactDrawerDeviceName(), Modifier.weight(1f, fill = false), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, color = colors.tertiary, style = LobsterTypography.Badge)
-                    LobsterIcon(LobsterIconName.ChevronsUpDown, 8.5.dp, tint = colors.tertiary)
-                }
-                DropdownMenu(deviceMenu, { deviceMenu = false }) {
-                    devices.forEach { device -> DropdownMenuItem(text = { Text(device.displayName.compactDrawerDeviceName()) },
-                        trailingIcon = { if (device.id == agentDevice.id) LobsterIcon(LobsterIconName.Check, 12.dp) },
-                        onClick = { deviceMenu = false; selectAgentDevice(device.id) }) }
-                }
-            }
-        }
         if (filtered && directory == null) Text(L10n.source("清除"), Modifier.homeClickable { change(DrawerSourceFilter()) }.padding(horizontal = 6.dp, vertical = 5.dp),
             style = LobsterTypography.Caption, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.secondary)
         if (showsFilter) Box {

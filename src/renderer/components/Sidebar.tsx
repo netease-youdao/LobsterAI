@@ -1037,7 +1037,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         <div
           ref={agentScrollContainerRef}
           className={`scrollbar-hidden h-full overflow-y-auto px-2.5 ${
-            isSidebarBannerVisible && !isBatchMode ? 'pb-[128px]' : 'pb-10'
+            isSidebarBannerVisible && !isBatchMode ? 'pb-[152px]' : 'pb-10'
           }`}
           onScroll={handleAgentScroll}
         >
@@ -1048,7 +1048,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             selectedKeys={selectedKeys}
             taskFilter={taskFilter}
             onTaskFilterChange={onTaskFilterChange}
-            onClearTaskFilter={() => onTaskFilterChange(DEFAULT_SIDEBAR_TASK_FILTER)}
+            onClearTaskFilter={() => onTaskFilterChange({ ...DEFAULT_SIDEBAR_TASK_FILTER, showScheduled: taskFilter.showScheduled })}
             onShowCowork={onShowCowork}
             onTaskSelected={(params) => {
               console.debug('[Sidebar] reporting agent sidebar task selection analytics');
@@ -1078,7 +1078,11 @@ const Sidebar: React.FC<SidebarProps> = ({
           />
         )}
         <div
-          className={`pointer-events-none absolute inset-x-0 bottom-0 z-[25] h-10 bg-gradient-to-t from-[var(--lobster-sidebar-bg)] via-[var(--lobster-sidebar-bg)]/80 to-transparent transition-opacity duration-150 ${
+          className={`pointer-events-none absolute inset-x-0 bottom-0 z-[25] bg-gradient-to-t to-transparent transition-opacity duration-150 ${
+            isSidebarBannerVisible && !isBatchMode
+              ? 'h-16 from-[var(--lobster-sidebar-bg)] from-40% via-[var(--lobster-sidebar-bg)]/85'
+              : 'h-10 from-[var(--lobster-sidebar-bg)] via-[var(--lobster-sidebar-bg)]/80'
+          } ${
             hasAgentBottomScrollEdge ? 'opacity-100' : 'opacity-0'
           }`}
         />

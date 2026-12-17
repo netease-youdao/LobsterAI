@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 
 import { pptCatalogFixture } from '../../../tests/fixtures/pptCreation';
 import { containsPlanModePrompt } from '../../shared/cowork/planMode';
+import { NATIVE_SLIDE_LIMIT, PptDelivery } from '../../shared/pptCreation/authoring';
 import { PptCreation, PptWorkflow } from '../../shared/pptCreation/constants';
 import { buildPptOutlineSystemPrompt, shouldUsePptOutlinePrompt } from '../../shared/pptCreation/outline';
 import { buildCoverContinuationPrompt, buildPptCreationPrompt, buildPptDirectPrompt } from './pptCreationPrompt';
@@ -30,6 +31,26 @@ test('strict editing preserves scope without requesting another outline', () => 
     topic: 'Only revise slide 3', audience: '', slideCount: 10, workflow: PptWorkflow.Strict });
   expect(prompt).toContain('Only revise slide 3'); expect(prompt).toContain('modifying only requested');
   expect(prompt).not.toContain('<proposed_plan>');
+});
+
+test('template geometry, explicit scenarios and source edits take precedence over example suggestions', () => {
+  const example = { ...pptCatalogFixture().examples[0], id: 'product-launch' };
+  const opts = { language: 'zh' as const, useDemo: false, topic: '介绍产品', audience: '', slideCount: 6, workflow: PptWorkflow.Generate };
+  for (const [id, clue] of [['business', '表头注明单位'], ['learning', '图注紧邻对象'], ['academic', '保留出处与局限']]) {
+    const locked = buildPptCreationPrompt(example, { ...opts, templateName: 'template.pptx', templateId: id });
+    expect(locked).toContain(clue);
+    expect(locked).toContain('只在允许替换的图位');
+  }
+  const override = buildPptCreationPrompt(example, { ...opts, explicitScenario: true });
+  expect(override).not.toContain('对应型号');
+  expect(override).not.toContain(example.customPrompt.zh);
+  const edit = buildPptCreationPrompt(example, { ...opts, sourceDeck: true });
+  expect(edit).not.toContain('对应型号');
+  expect(edit).not.toContain(example.customPrompt.zh);
+  expect(edit).toContain('未经要求不换图');
+  expect(edit).not.toContain('目标页数：6');
+  expect(buildPptDirectPrompt('Demo', 'en', undefined, undefined, example)).toContain('official images');
+  expect(buildPptDirectPrompt('Demo', 'zh', undefined, undefined, { ...example, id: 'deck-refresh' })).toContain('未经要求不换图');
 });
 
 test('continuing from an approved cover preserves editable slide 1 without another image charge', () => {
@@ -66,4 +87,21 @@ test('PPT expert outline adjustments remain presentations after transient skill 
   expect(shouldUsePptOutlinePrompt([PptCreation.ActionId], [], '')).toBe(true);
   expect(shouldUsePptOutlinePrompt([], [], buildPptOutlineSystemPrompt())).toBe(true);
   expect(shouldUsePptOutlinePrompt([], [], 'Base agent instructions')).toBe(false);
+});
+
+test('native creation is opt-in and retains outline approval, originals, templates and the supported page limit', () => {
+  const example = pptCatalogFixture().examples[0];
+  const base = { language: 'zh' as const, useDemo: false, topic: '订单复盘', audience: '门店', slideCount: 8,
+    workflow: PptWorkflow.Outline, delivery: PptDelivery.Talk };
+  const prompt = buildPptCreationPrompt(example, base);
+  expect(prompt).toContain('现场讲解');
+  expect(prompt).toContain('原生创作试用');
+  expect(prompt).toContain('等待我确认');
+  expect(buildPptCreationPrompt(example, { ...base, delivery: PptDelivery.Read, language: 'en' })).toContain('reading after the meeting');
+  for (const change of [{ delivery: PptDelivery.Auto }, { sourceDeck: true }, { templateName: 'template.pptx' },
+    { workflow: PptWorkflow.Strict }, { slideCount: NATIVE_SLIDE_LIMIT + 1 }]) {
+    expect(buildPptCreationPrompt(example, { ...base, ...change })).not.toContain('原生创作试用');
+  }
+  expect(buildPptDirectPrompt('新建', 'zh', undefined, PptDelivery.Read)).toContain('会后阅读');
+  expect(buildPptDirectPrompt('新建', 'zh', 'theme.pptx', PptDelivery.Read)).not.toContain('原生创作试用');
 });

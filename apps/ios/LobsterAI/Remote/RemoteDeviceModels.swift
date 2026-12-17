@@ -162,6 +162,37 @@ struct RemoteDesktopList: Codable {
     let serverTime: String
 }
 
+struct RemoteHistorySummary: Codable, Equatable {
+    let syncing: Int
+    let partial: Int
+    let blocked: Int
+
+    var isValid: Bool {
+        [syncing, partial, blocked].allSatisfy { (0...Int(Int32.max)).contains($0) }
+    }
+
+    var label: String? {
+        guard isValid else { return nil }
+        let attention = partial + blocked
+        if syncing > 0 && attention > 0 { return L10n.text("history.progress.both", syncing, attention) }
+        if syncing == 1 { return L10n.text("history.progress.syncingOne") }
+        if syncing > 0 { return L10n.text("history.progress.syncing", syncing) }
+        if attention == 1 { return L10n.text("history.progress.attentionOne") }
+        if attention > 0 { return L10n.text("history.progress.attention", attention) }
+        return nil
+    }
+}
+
+// A malformed optional aggregate must not hide all devices or change the legacy readiness fallback.
+extension RemoteHistorySummary {
+    init(from decoder: Decoder) throws {
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        syncing = (try? values?.decode(Int.self, forKey: .syncing)) ?? -1
+        partial = (try? values?.decode(Int.self, forKey: .partial)) ?? -1
+        blocked = (try? values?.decode(Int.self, forKey: .blocked)) ?? -1
+    }
+}
+
 struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
     let deviceId: String
     let name: String
@@ -178,6 +209,7 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
     let syncStatus: String
     let capabilities: [String]
     let grant: RemoteDeviceGrant?
+    var historySummary: RemoteHistorySummary? = nil
 
     var id: String { deviceId }
 
@@ -236,12 +268,23 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
         grant?.status == "active" && grant?.permissions.contains("sessions:control") == true
     }
 
+    var isOnline: Bool { connectionStatus == "online" }
+
     var isReadyForControl: Bool {
-        protocolVersion == 1 && connectionStatus == "online" && remoteEnabled && hasControlAccess
+        protocolVersion == 1 && isOnline && remoteEnabled && hasControlAccess
     }
 
     var supportsSessionCreation: Bool {
         capabilities.contains("session.create")
+    }
+
+    var hasHistoryStatus: Bool {
+        hasReadAccess && remoteEnabled && connectionBlockReason == nil && historySummary?.isValid == true
+    }
+
+    var historyStatusLabel: String? {
+        guard hasHistoryStatus else { return nil }
+        return historySummary?.label
     }
 
     var isAvailableForHomeTask: Bool {
@@ -257,6 +300,7 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
         "session.continue",
         "run.cancel",
         "approval.respond",
+        "session.permission_preset",
         "question_response_v1"
     ]
 
@@ -502,6 +546,29 @@ enum RemoteDesktopPresentationState: Equatable {
         case .blocked(let reason): return reason
         case .unavailable: return L10n.source("状态未知")
         }
+    }
+}
+
+struct RemoteDeviceListItem: Identifiable {
+    let device: RemoteDesktopDevice
+    let state: RemoteDesktopPresentationState
+
+    var id: String { device.id }
+
+    private var sortRank: Int {
+        switch state {
+        case .available, .syncing, .stale, .syncError:
+            return device.isAvailableForHomeTask ? 0 : 1
+        case .needsAccess, .waitingForApproval:
+            return device.isOnline ? 2 : 4
+        case .offline, .remoteDisabled, .blocked, .unavailable:
+            return device.hasReadAccess ? 3 : 4
+        }
+    }
+
+    static func ordered(_ items: [Self]) -> [Self] {
+        // Swift's stable sort preserves the server order within each group.
+        items.sorted { $0.sortRank < $1.sortRank }
     }
 }
 

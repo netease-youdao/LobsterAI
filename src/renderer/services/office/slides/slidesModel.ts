@@ -2,6 +2,7 @@ import { readSlideChart, type SlideChartView } from './slidesCharts';
 import { layoutOf, masterOf, presentationPart, slideSize, themeOf } from './slidesDeck';
 import { isLineGeometry } from './slidesGeometry';
 import type { SlidesPackage } from './slidesPackage';
+import { displayedShape, shapeHandles } from './slidesShapeIdentity';
 import {
   colorChild, type ColorContext, type ColorMap, cssColor, readColorMap, readTheme, resolveColor, resolveTypeface, type Rgba, type ThemeView,
 } from './slidesTheme';
@@ -66,7 +67,7 @@ export interface ParagraphView {
   marginLeft: number;
   indent: number;
   /** Line height as a multiple of the font size, or in pixels. */
-  lineHeight: { factor: number } | { px: number };
+  lineHeight: { factor: number; useFontMetrics?: boolean } | { px: number };
   spaceBefore: number;
   spaceAfter: number;
   bullet?: { text: string; color?: string; fontFamily?: string; sizeFactor: number };
@@ -149,6 +150,7 @@ const FALLBACK_FONTS = '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-s
 const ALIGN: Record<string, ParagraphView['align']> = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist: 'justify', thaiDist: 'justify', justLow: 'justify' };
 
 interface Context {
+  handles?: Map<Element, string>;
   pkg: SlidesPackage;
   /** The part whose relationships resolve pictures (the slide, layout or master holding the shape). */
   part: string;
@@ -500,6 +502,7 @@ function readText(body: Element, chain: Element[], context: Context, table = fal
     }
     const endStyle = runStyle(endProps ? [...styles.defRPr, endProps] : styles.defRPr, context, defaults, styles.baseDefRPr);
     const lineSpacing = lastChild(styles.pPr, 'a:lnSpc');
+    const linePercent = num(el(lineSpacing, 'a:spcPct'), 'val') ?? 100000;
     const spacing = (name: string): number => {
       const value = lastChild(styles.pPr, name);
       const points = num(el(value, 'a:spcPts'), 'val');
@@ -536,7 +539,12 @@ function readText(body: Element, chain: Element[], context: Context, table = fal
       align: ALIGN[last(styles.pPr, 'algn') ?? 'l'] ?? 'left',
       marginLeft: pxFromEmu(Number(last(styles.pPr, 'marL') ?? 0)),
       indent: pxFromEmu(Number(last(styles.pPr, 'indent') ?? 0)),
-      lineHeight: pointsLine !== undefined ? { px: (pointsLine / 100) * PX_PER_PT } : { factor: 1.2 * ((num(el(lineSpacing, 'a:spcPct'), 'val') ?? 100000) / 100000) },
+      lineHeight: pointsLine !== undefined ? { px: (pointsLine / 100) * PX_PER_PT } : {
+        factor: 1.2 * (linePercent / 100000),
+        // An auto-sized frame hugs its font's ascent and descent. A fixed multiplier
+        // displaces large top- or bottom-aligned glyphs outside those bounds.
+        ...(linePercent === 100000 && el(own, 'a:spAutoFit') ? { useFontMetrics: true } : {}),
+      },
       spaceBefore: spacing('a:spcBef'),
       spaceAfter: spacing('a:spcAft'),
       ...(bullet ? { bullet } : {}),
@@ -672,9 +680,7 @@ function customPromptOf(chain: Element[]): string | undefined {
 function readShapes(tree: Element | undefined, context: Context, own: boolean, skipPlaceholders: boolean, groups: Element[] = []): ShapeView[] {
   const out: ShapeView[] = [];
   for (const raw of elements(tree)) {
-    const item = raw.localName === 'AlternateContent'
-      ? elements(named(raw, 'Fallback') ?? named(raw, 'Choice'))[0]
-      : raw;
+    const item = displayedShape(raw);
     if (!item) continue;
     const view = readShape(item, context, own, skipPlaceholders, groups);
     if (view) out.push(view);
@@ -687,7 +693,8 @@ function mapBox(box: Box, groups: Element[]): Box {
 }
 
 function readShape(shape: Element, context: Context, own: boolean, skipPlaceholders: boolean, groups: Element[]): ShapeView | undefined {
-  const { id, name } = nameOf(shape);
+  const { id: stored, name } = nameOf(shape);
+  const id = context.handles?.get(shape) ?? stored;
   const ph = placeholderOf(shape);
   if (skipPlaceholders && ph) return undefined;
   const base = { id, name, own, geometry: { preset: 'rect', adjust: {} }, fill: { kind: 'none' } as Fill };
@@ -810,7 +817,8 @@ export function buildSlideView(pkg: SlidesPackage, slidePart: string): SlideView
   const shapes: ShapeView[] = [];
   if (showsMasterShapes(slide) && showsMasterShapes(layout)) shapes.push(...readShapes(spTree(master), masterContext, false, true));
   if (showsMasterShapes(slide)) shapes.push(...readShapes(spTree(layout), { ...layoutContext, layout: undefined }, false, true));
-  shapes.push(...readShapes(spTree(slide), slideContext, true, false));
+  const tree = spTree(slide);
+  if (tree) shapes.push(...readShapes(tree, { ...slideContext, handles: shapeHandles(tree) }, true, false));
   const size = slideSize(pkg);
   return {
     width: pxFromEmu(size.cx),

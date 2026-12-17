@@ -27,10 +27,15 @@ import type {
   CoworkTurnUsageAnchor,
 } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkModelChange } from '../../shared/cowork/modelChange';
+import {
+  CoworkCollaborationMode,
+  type CoworkPlanState,
+} from '../../shared/cowork/planMode';
 import type { CoworkSessionContentMatch } from '../../shared/cowork/search';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import type { CoworkTurnOutcome } from '../../shared/cowork/turnOutcome';
 import type { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import type { DshProfileRecoveryState } from '../../shared/dshEngine/pluginRecovery';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -65,13 +70,7 @@ export type CoworkMessageType = 'user' | 'assistant' | 'tool_use' | 'tool_result
 export type CoworkExecutionMode = 'auto' | 'local' | 'sandbox';
 export type CoworkAgentEngine = 'dsh';
 
-export const CoworkCollaborationMode = {
-  Default: 'default',
-  Plan: 'plan',
-} as const;
-
-export type CoworkCollaborationMode =
-  typeof CoworkCollaborationMode[keyof typeof CoworkCollaborationMode];
+export { CoworkCollaborationMode, type CoworkPlanState };
 
 export const OpenClawSessionKeepAlive = {
   OneDay: '1d',
@@ -339,6 +338,7 @@ export type CoworkConfigUpdate = Partial<Pick<
 export type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 export interface OpenClawEngineStatus {
+  profileRecovery?: DshProfileRecoveryState;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -481,6 +481,7 @@ export interface CoworkStartOptions {
   prompt: string;
   cwd?: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   title?: string;
   activeSkillIds?: string[];
   exampleConnectorId?: string;
@@ -511,6 +512,7 @@ export interface CoworkContinueOptions {
   sessionId: string;
   prompt: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   activeSkillIds?: string[];
   inheritedSkillIds?: string[];
   runtimeSkillIds?: string[];

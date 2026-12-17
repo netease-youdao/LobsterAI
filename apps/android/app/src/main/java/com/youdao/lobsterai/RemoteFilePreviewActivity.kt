@@ -11,12 +11,11 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.widthIn
@@ -52,6 +51,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
@@ -61,9 +61,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -80,31 +80,39 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** The same local file preview route is used by message cards and artifact list items. */
 internal enum class RemoteFilePreviewKind {
-    PDF, IMAGE, MARKDOWN, TEXT, HTML, MEDIA, EXTERNAL;
+    PDF, IMAGE, MARKDOWN, TEXT, HTML, MEDIA, OFFICE, CSV, EXTERNAL;
 
     companion object {
+        private val officeMimeTypes = setOf(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        )
+
         fun resolve(name: String, mimeType: String, previewKind: String? = null): RemoteFilePreviewKind {
             val extension = name.substringAfterLast('.', "").lowercase()
             val mime = mimeType.substringBefore(';').trim().lowercase()
+            val csv = extension == "csv" || mime == "text/csv" || mime == "application/csv"
             if (previewKind in setOf("text", "code") && (mime.startsWith("text/") ||
-                mime in setOf("application/json", "application/yaml", "application/xml", "application/javascript"))) return TEXT
+                mime in setOf("application/json", "application/yaml", "application/xml", "application/javascript"))) {
+                return if (csv) CSV else TEXT
+            }
             return when {
                 extension == "pdf" || mime == "application/pdf" -> PDF
                 extension in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif") ||
                     mime.startsWith("image/") -> IMAGE
                 extension in setOf("html", "htm") || mime == "text/html" -> HTML
                 name.lowercase() in setOf("readme", "changelog", "contributing") || extension in setOf("md", "mdx", "markdown") || mime == "text/markdown" -> MARKDOWN
-                deliverableKind(name) in setOf("文本", "代码") || extension in setOf("txt", "csv", "json", "xml", "log", "yaml", "yml", "ini") ||
-                    mime == "text/plain" || mime in setOf("application/json", "text/csv", "application/xml") -> TEXT
+                csv -> CSV
+                deliverableKind(name) in setOf("文本", "代码") || extension in setOf("txt", "json", "xml", "log", "yaml", "yml", "ini") ||
+                    mime == "text/plain" || mime in setOf("application/json", "application/xml") -> TEXT
                 extension in setOf("mp3", "m4a", "aac", "wav", "ogg", "opus", "mp4", "m4v", "mov", "webm", "3gp") ||
                     mime.startsWith("audio/") || mime.startsWith("video/") -> MEDIA
+                extension in setOf("docx", "xlsx", "pptx") || mime in officeMimeTypes -> OFFICE
                 else -> EXTERNAL
             }
         }
@@ -301,6 +309,10 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
         val isVideo = kind == RemoteFilePreviewKind.MEDIA && !isAudio
         var canRenderMarkdown by remember(uri, kind) { mutableStateOf(false) }
         var source by androidx.compose.runtime.saveable.rememberSaveable(uri) { mutableStateOf(false) }
+        var officeFailed by remember(uri) { mutableStateOf(false) }
+        var officeWarning by remember(uri) { mutableStateOf(false) }
+        val isCsv = kind == RemoteFilePreviewKind.CSV
+        val canSwitchSource = canRenderMarkdown || (isCsv && !officeFailed)
         val isHtml = website != null || kind == RemoteFilePreviewKind.HTML
         val loaded by produceState<Result<WebsitePreview>?>(null, uri, website) {
             if (website == null) return@produceState
@@ -324,7 +336,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                 topBar = {
                     Column {
                         Box(Modifier.fillMaxWidth().statusBarsPadding().height(54.dp).padding(horizontal = 8.dp)) {
-                            val secondary = canRenderMarkdown || kind == RemoteFilePreviewKind.IMAGE
+                            val secondary = canSwitchSource || kind == RemoteFilePreviewKind.IMAGE
                             ArtifactTitle(website?.name ?: name, Modifier.align(Alignment.Center).fillMaxWidth()
                                 .padding(horizontal = if (secondary) 96.dp else 64.dp), 15.5f, centered = true)
                             IconButton(onClick = requestBack, modifier = Modifier.align(Alignment.CenterStart).size(44.dp)) {
@@ -332,13 +344,19 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                             }
                             Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (canRenderMarkdown) {
+                                if (canSwitchSource) {
                                     Box(Modifier.height(44.dp).clickable(role = androidx.compose.ui.semantics.Role.Button) { source = !source },
                                         contentAlignment = Alignment.Center) {
                                         Box(Modifier.height(30.dp).background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
                                             .border(.5.dp, drawerPalette().separator, CircleShape).padding(horizontal = 10.dp),
                                             contentAlignment = Alignment.Center) {
-                                            Text(if (source) wording("排版", "Rendered") else wording("源码", "Source"),
+                                            val label = when {
+                                                isCsv && source -> wording("表格", "Table")
+                                                isCsv -> wording("原文", "Text")
+                                                source -> wording("排版", "Rendered")
+                                                else -> wording("源码", "Source")
+                                            }
+                                            Text(label,
                                                 style = LobsterTypography.Caption.copy(fontWeight = FontWeight.Medium), color = titleTextColor())
                                         }
                                     }
@@ -348,9 +366,8 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                                 }, modifier = Modifier.size(40.dp)) {
                                     LobsterIcon(LobsterIconName.Download, 17.dp, contentDescription = wording("保存到相册", "Save to photos"))
                                 }
-                                IconButton(enabled = !preparingOriginal && (website == null || loaded?.isSuccess == true), onClick = { withExportUri(uri, "prepare_share") { share(it, exportMime) } }, modifier = Modifier.size(44.dp)) {
-                                    LobsterIcon(LobsterIconName.Share, 18.dp, contentDescription = wording("分享", "Share"))
-                                }
+                                FileActions(uri, warning = officeWarning && !officeFailed && !source,
+                                    website = website != null, ready = website == null || loaded?.isSuccess == true)
                             }
                         }
                         if (copyOnly) Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
@@ -378,6 +395,11 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                     } else when (kind) {
                         null -> LoadingPreview()
                         RemoteFilePreviewKind.PDF -> PdfPreview(uri, mime)
+                        RemoteFilePreviewKind.OFFICE, RemoteFilePreviewKind.CSV -> when {
+                            isCsv && (source || officeFailed) -> TextPreview(uri, name, mime, RemoteFilePreviewKind.TEXT, true) {}
+                            officeFailed -> PreviewError(uri, mime)
+                            else -> OfficeFilePreview(officeViewerUri(uri, isCsv), onWarning = { officeWarning = true }) { officeFailed = true }
+                        }
                         RemoteFilePreviewKind.IMAGE -> ImagePreview(uri, mime)
                         RemoteFilePreviewKind.MARKDOWN, RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.HTML -> TextPreview(uri, name, mime, kind, source) { canRenderMarkdown = it }
                         RemoteFilePreviewKind.MEDIA -> MediaPreview(uri, mime, isAudio)
@@ -464,40 +486,30 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun TextPreview(uri: Uri, name: String, mime: String, kind: RemoteFilePreviewKind, showSource: Boolean,
                             onRenderAvailability: (Boolean) -> Unit) {
-        var contents by remember(uri, kind) { mutableStateOf<String?>(null) }
-        var renderMarkdown by remember(uri, kind) { mutableStateOf(false) }
+        var index by androidx.compose.runtime.saveable.rememberSaveable(uri, kind) { mutableStateOf(0) }
+        var page by remember(uri, kind) { mutableStateOf<TextPreviewPage?>(null) }
         var failed by remember(uri, kind) { mutableStateOf(false) }
-        LaunchedEffect(uri, kind) {
+        LaunchedEffect(uri, kind, index) {
             val result = withContext(Dispatchers.IO) { runCatching {
-                val data = ByteArrayOutputStream()
-                checkNotNull(contentResolver.openInputStream(uri)).use { input ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        if (data.size() + count > 2_000_000) error("File too large")
-                        data.write(buffer, 0, count)
-                    }
+                val descriptor = checkNotNull(contentResolver.openFileDescriptor(uri, "r"))
+                ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                    TextPreviewPage.read(it.channel, index, kind)
                 }
-                val text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
-                    .decode(java.nio.ByteBuffer.wrap(data.toByteArray())).toString()
-                text to (kind == RemoteFilePreviewKind.MARKDOWN && data.size() <= 1_048_576)
             } }
-            result.getOrNull()?.let { (text, formatted) ->
-                renderMarkdown = formatted
-                onRenderAvailability(formatted)
-                contents = text
-            }
+            page = result.getOrNull()
+            onRenderAvailability(page?.renderMarkdown == true)
             failed = result.isFailure
         }
+        val current = page
         when {
             failed -> PreviewError(uri, mime)
-            contents == null -> LoadingPreview()
-            renderMarkdown && !showSource -> RemoteMarkdownText(
-                contents.orEmpty(), Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationContentInset().padding(horizontal = 20.dp, vertical = 16.dp))
+            current == null -> LoadingPreview()
+            current.count > 1 -> PagedText(current) { index = it }
+            current.renderMarkdown && !showSource -> RemoteMarkdownText(
+                current.text, Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationContentInset().padding(horizontal = 20.dp, vertical = 16.dp))
             kind == RemoteFilePreviewKind.HTML -> AndroidView(factory = { context ->
                 val entry = Uri.parse("https://preview.invalid/index.html")
-                val html = contents.orEmpty()
+                val html = current.text
                 WebView(context).apply {
                     settings.javaScriptEnabled = true
                     settings.allowFileAccess = false
@@ -527,46 +539,50 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                     kind == RemoteFilePreviewKind.MARKDOWN -> "markdown"
                     previewKind == "text" && deliverableKind(name) !in setOf("代码", "文本") -> "text"
                     else -> name.substringAfterLast('.', "")
-                }, contents.orEmpty()),
+                }, current.text),
                     Modifier.fillMaxSize().navigationContentInset())
-            else -> Text(contents.orEmpty(), Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationContentInset()
+            else -> Text(current.text, Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationContentInset()
                 .padding(16.dp), fontFamily = FontFamily.Monospace, fontSize = 13.sp, style = LobsterContentTypography.bodyLarge)
         }
     }
 
     @Composable
-    private fun MediaPreview(uri: Uri, mime: String, isAudio: Boolean) {
-        var player by remember(uri) { mutableStateOf<VideoView?>(null) }
-        var failed by remember(uri) { mutableStateOf(false) }
-        if (failed) {
-            if (isAudio) PreviewError(uri, mime) else CompatibleVideoPreview(uri, mime)
-            return
+    private fun PagedText(page: TextPreviewPage, onPage: (Int) -> Unit) {
+        Column(Modifier.fillMaxSize()) {
+            key(page.index) {
+                Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).navigationContentInset().padding(16.dp)) {
+                    SelectionContainer {
+                        Text(page.text, fontFamily = FontFamily.Monospace, fontSize = 13.sp, style = LobsterContentTypography.bodyLarge)
+                    }
+                }
+            }
+            HorizontalDivider(color = drawerPalette().separator)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(enabled = page.index > 0, onClick = { onPage(page.index - 1) }) {
+                    LobsterIcon(LobsterIconName.ChevronLeft, 18.dp, contentDescription = wording("上一段", "Previous section"))
+                }
+                val position = "${page.index + 1} / ${page.count}"
+                Text(wording("纯文本 · $position", "Plain text · $position"), modifier = Modifier.weight(1f),
+                    textAlign = TextAlign.Center, style = LobsterTypography.Caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                IconButton(enabled = page.index + 1 < page.count, onClick = { onPage(page.index + 1) }) {
+                    LobsterIcon(LobsterIconName.ChevronRight, 18.dp, contentDescription = wording("下一段", "Next section"))
+                }
+            }
         }
-        if (!isAudio) {
-            AndroidView(
+    }
+
+    @Composable
+    private fun MediaPreview(uri: Uri, mime: String, isAudio: Boolean) {
+        var failed by remember(uri) { mutableStateOf(false) }
+        when {
+            failed && isAudio -> PreviewError(uri, mime)
+            failed -> CompatibleVideoPreview(uri, mime)
+            isAudio -> AudioAttachmentPreview(uri) { failed = true }
+            else -> AndroidView(
                 factory = { VideoAttachmentPlayer(it, uri) { failed = true } },
                 modifier = Modifier.fillMaxSize(),
                 onRelease = { it.release() },
             )
-            return
-        }
-        DisposableEffect(uri) { onDispose { player?.stopPlayback(); player = null } }
-        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center) {
-            LobsterIcon(LobsterIconName.Waveform, 48.dp)
-            Spacer(Modifier.height(24.dp))
-            AndroidView(factory = { context ->
-                VideoView(context).apply {
-                    setVideoURI(uri)
-                    setOnErrorListener { _, _, _ -> failed = true; true }
-                    setMediaController(MediaController(context).also { it.setAnchorView(this) })
-                    player = this
-                }
-            }, modifier = Modifier.fillMaxWidth().height(80.dp))
-            Text(wording("点击播放", "Play"),
-                Modifier.clickable { player?.start() }.padding(16.dp),
-                color = MaterialTheme.colorScheme.primary,
-                style = LobsterTypography.Body)
         }
     }
 
@@ -601,6 +617,38 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun LoadingPreview(modifier: Modifier = Modifier.fillMaxSize()) {
         Box(modifier, contentAlignment = Alignment.Center) { LobsterActivityIndicator() }
+    }
+
+    @Composable
+    private fun FileActions(uri: Uri, warning: Boolean, website: Boolean, ready: Boolean) {
+        fun shareFile() = withExportUri(uri, "prepare_share") { share(it, exportMime) }
+        var expanded by remember(uri) { mutableStateOf(false) }
+        Box {
+            IconButton(onClick = { if (website) shareFile() else expanded = true },
+                enabled = ready && !preparingOriginal, modifier = Modifier.size(44.dp)) {
+                LobsterIcon(LobsterIconName.Share, 18.dp, contentDescription = wording("分享", "Share"))
+            }
+            LobsterActionMenu(expanded, { expanded = false }) {
+                LobsterActionMenuItem(wording("分享文件", "Share file"), LobsterIconName.Share) {
+                    expanded = false
+                    shareFile()
+                }
+                LobsterActionMenuItem(wording("保存到“文件”", "Save to Files"), LobsterIconName.FolderFilled) {
+                    expanded = false
+                    saveToFiles(uri)
+                }
+                LobsterActionMenuItem(wording("用其他 App 打开", "Open in another app"), LobsterIconName.ShareForward) {
+                    expanded = false
+                    withExportUri(uri) { openExternally(it, exportMime) }
+                }
+                if (warning) {
+                    LobsterActionMenuDivider()
+                    Text(L10n.source("部分内容或格式可能与原文件不同。"),
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                        style = LobsterTypography.SecondaryBody, color = drawerPalette().secondary)
+                }
+            }
+        }
     }
 
     @Composable

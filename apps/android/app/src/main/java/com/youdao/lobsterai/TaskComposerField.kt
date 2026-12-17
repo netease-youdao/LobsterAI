@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -35,7 +36,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -106,6 +106,7 @@ internal fun TaskComposerField(
     onVoiceInvalidated: () -> Unit = {},
     textFocusRequest: Int = 0,
     onTextFocusRequestConsumed: (Int) -> Unit = {},
+    onEditingChanged: ((Boolean) -> Unit)? = null,
     onSend: () -> Unit,
     attachmentPreview: (@Composable () -> Unit)? = null,
     stopControl: TaskComposerStopControl? = null,
@@ -116,6 +117,7 @@ internal fun TaskComposerField(
     contextHeader: (@Composable () -> Unit)? = null,
     openSkills: (() -> Unit)? = null,
     inlineModel: (@Composable () -> Unit)? = null,
+    permissionControl: (@Composable () -> Unit)? = null,
 ) {
     val hasContent = text.isNotBlank() || hasAttachments
     val actions = TaskComposerActionPolicy.resolve(hasContent, canSend, stopControl != null, canStartVoiceInput)
@@ -149,6 +151,9 @@ internal fun TaskComposerField(
     var editorLayoutExpanded by remember(showsVoiceInput) { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var restoreFocusRequest by remember { mutableStateOf(0) }
+    if (onEditingChanged != null) LaunchedEffect(textFocused, expanded, restoreFocusRequest) {
+        onEditingChanged(textFocused || expanded || restoreFocusRequest > 0)
+    }
     var contentHeightPx by remember { mutableStateOf(0) }
     val localDensity = LocalDensity.current
     val imeBottom = WindowInsets.ime.getBottom(localDensity)
@@ -272,8 +277,9 @@ internal fun TaskComposerField(
     }
     @Composable fun composerActions() {
         val home = contextHeader != null
-        val actionSize = Modifier.size(width = if (home) 40.dp else 44.dp, height = 44.dp)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (home) 4.dp else 8.dp)) {
+        val actionSize = Modifier.size(width = 40.dp, height = 44.dp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            permissionControl?.invoke()
             if (actions.showVoice) {
                 IconButton(
                     onClick = {
@@ -285,7 +291,7 @@ internal fun TaskComposerField(
                     modifier = actionSize.alpha(if (actions.voiceEnabled) 1f else if (home) .38f else .42f).semantics {
                         contentDescription = L10n.source("语音输入")
                     },
-                ) { LobsterIcon(LobsterIconName.Microphone, 20.dp) }
+                ) { LobsterIcon(LobsterIconName.Microphone, 20.dp, Modifier.offset(x = if (permissionControl != null) (-3).dp else 0.dp)) }
             }
 
             if (stopControl != null) {
@@ -340,8 +346,6 @@ internal fun TaskComposerField(
     }
     @Composable fun editor(requester: FocusRequester, fullscreen: Boolean = false) {
         val editorToolbar = if (fullscreen) LocalTextToolbar.current else toolbar
-        val editorFocusManager = LocalFocusManager.current
-        val editorKeyboardController = LocalSoftwareKeyboardController.current
         CompositionLocalProvider(LocalTextToolbar provides editorToolbar) {
             if (inputLocked) {
                 Box(Modifier.fillMaxWidth().heightIn(min = minimumEditorHeight)
@@ -378,19 +382,7 @@ internal fun TaskComposerField(
                 readOnly = expanded && !fullscreen,
                 singleLine = false,
                 textStyle = inputTextStyle, cursorBrush = SolidColor(LobsterColors.Accent),
-                keyboardOptions = KeyboardOptions(imeAction = if (canSend) ImeAction.Send else ImeAction.Done),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (hasContent && canSend) {
-                            Log.d("LobsterRenderer", "Composer keyboard send requested expanded=$fullscreen")
-                            submit {
-                                editorFocusManager.clearFocus()
-                                editorKeyboardController?.hide()
-                            }
-                        }
-                    },
-                    onDone = { editorFocusManager.clearFocus(); editorKeyboardController?.hide() },
-                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                 onTextLayout = { layout ->
                     if (!fullscreen) {
                         val height = layout.size.height + with(localDensity) { editorVerticalPadding.roundToPx() }

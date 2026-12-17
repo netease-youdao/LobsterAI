@@ -44,9 +44,15 @@ enum HomeAttachment: Identifiable {
         }
     }
 
-    static func verifiedVideo(from url: URL) async -> HomeAttachment? {
-        guard let file = await WrappedVideoFile.resolve(url, name: url.lastPathComponent) else { return nil }
-        return .file(id: UUID(), url: file.url, name: file.url.lastPathComponent, mimeType: file.mimeType, ownedFile: file)
+    static func importedDocument(from url: URL, keepCopy: Bool) async throws -> HomeAttachment {
+        if let file = await WrappedVideoFile.resolve(url, name: url.lastPathComponent) {
+            return .file(id: UUID(), url: file.url, name: file.url.lastPathComponent, mimeType: file.mimeType, ownedFile: file)
+        }
+        guard keepCopy else { return .file(id: UUID(), url: url) }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let file = try ComposerFileCopy(copying: url)
+        return .file(id: UUID(), url: file.url, ownedFile: file)
     }
 
     func cloudFileMetadata() throws -> (name: String, bytes: Int64) {
@@ -211,6 +217,7 @@ private struct HomeMainContent: View {
 
     private var isPreparingAttachments: Bool {
         preparingDesktopAttachments || preparingCloudIdentity == cloud.identityGeneration
+            || (!cloud.isCloud && activeAttachmentPicker == .file)
     }
 
     private var awaitingCloudInitialTarget: Bool {
@@ -255,6 +262,8 @@ private struct HomeMainContent: View {
         hasCloudSwitchOption || remoteSessionsViewModel.hasOtherAvailableDesktop
     }
 
+    @State private var initialPermission: RemotePermissionPreset?
+    @State private var choosingPermission = false
     @State private var composerGeneration = 0
     @State private var composerFocusRequest = 0
     @State private var pendingHomeSubmission: (commandId: String, text: String)?
@@ -349,6 +358,7 @@ private struct HomeMainContent: View {
                     HomeWorkspace(
                         content: self.viewModel.content,
                         showsRecommendations: self.dockedKeyboardFrame.isNull,
+                        dailyCheckInBanner: self.dailyCheckInBanner,
                         customAgent: customAgent,
                         isRefreshingAgent: isRefreshingAgent,
                         onRefreshAgent: selectedDevice.map { device in
@@ -384,10 +394,12 @@ private struct HomeMainContent: View {
                         toggleAttachmentMenu: self.toggleAttachmentMenu,
                         submitRemoteTask: self.submitHomeTask,
                         stopControl: nil,
+                        authorizeSend: cloud.isCloud ? cloud.authorizeSharing : nil,
                         analyticsPage: cloud.isCloud ? "cloud_new" : "new_task",
                         progressLabel: cloud.isCloud && (isPreparingAttachments || cloud.hasPendingTurn) ? L10n.text("cloud.turn.sending") : nil,
                         contextHeader: AnyView(self.composerContextHeader(desktopAgent: desktopAgent)),
                         inlineModelChip: AnyView(self.homeInlineModelChip),
+                        permissionControl: self.homePermissionControl,
                         focusRequestToken: self.composerFocusRequest,
                         inputLockedPlaceholder: lockedPlaceholder,
                         onLockedTap: self.handleLockedComposerTap
@@ -424,8 +436,8 @@ private struct HomeMainContent: View {
                     picker: self.$activeAttachmentPicker,
                     photoSelectionLimit: self.remainingImageSlots,
                     addImages: self.addImages,
+                    keepsDocumentCopy: !cloud.isCloud,
                     addFile: self.addFile,
-                    addVideo: { self.appendPicked([$0]) },
                     reportError: self.reportAttachmentError
                 )
                 .frame(width: 0, height: 0)
@@ -463,6 +475,9 @@ private struct HomeMainContent: View {
                 self.keyboardOverlap(in: geometry) > 0 ? 0 : geometry.safeAreaInsets.bottom
             )
         }
+        .background(Color.clear.preference(key: HomeInteractionActiveKey.self, value:
+            isRecommendationSheetPresented || pendingRecommendationFocus || activeConfigurationPicker != nil ||
+            isAttachmentMenuPresented || activeAttachmentPicker != nil || attachmentErrorMessage != nil))
         .sheet(isPresented: self.$isRecommendationSheetPresented, onDismiss: self.handleRecommendationSheetDismiss) {
             self.recommendationExamplesSheet
         }
@@ -495,6 +510,7 @@ private struct HomeMainContent: View {
             DispatchQueue.main.async { cloud.clearAcceptedText() }
         }
         .onChange(of: newTaskGeneration) { _ in
+            resetInitialPermission()
             cloud.rejectedTurn = nil
             if let catalog = cloud.catalog { cloud.selectCreationMode(catalog.defaultMode) }
             cloud.abandonUploads(cloudDraftID)
@@ -503,6 +519,7 @@ private struct HomeMainContent: View {
             cloud.skills.removeAll()
             dismissAttachmentMenu()
             dismissRecommendationExamples()
+            if activeAttachmentPicker == .file { activeAttachmentPicker = nil }
             composerGeneration += 1
             viewModel.draft = ""
             attachments = []
@@ -514,12 +531,15 @@ private struct HomeMainContent: View {
         }
         .onChange(of: isLoggedIn) { loggedIn in
             if !loggedIn {
+                resetInitialPermission()
                 activeConfigurationPicker = nil
                 retryBannerAvailability = nil
             }
         }
         .onAppear { refreshHomeFallbackMetadata() }
+        .onChange(of: cloud.isCloud) { _ in resetInitialPermission() }
         .onChange(of: remoteSessionsViewModel.selectedCreateDevice?.deviceId) { _ in
+            resetInitialPermission()
             refreshHomeFallbackMetadata()
             if activeConfigurationPicker == .agent || activeConfigurationPicker == .model {
                 activeConfigurationPicker = nil
@@ -593,6 +613,39 @@ private struct HomeMainContent: View {
         guard isAttachmentMenuPresented else { return }
         os_log("Home attachment menu dismissed", log: AppLog.renderer, type: .debug)
         isAttachmentMenuPresented = false
+    }
+
+    private func resetInitialPermission() {
+        initialPermission = nil
+        choosingPermission = false
+    }
+
+    private var homePermissionControl: AnyView? {
+        guard !cloud.isCloud, let device = remoteSessionsViewModel.selectedCreateDevice,
+              remoteSessionsViewModel.canChooseInitialPermission(on: device),
+              let desktopDefault = RemotePermissionPreset.desktopDefault(device.capabilities) else { return nil }
+        // Only the explicit choice belongs in the create request.
+        let displayed = initialPermission ?? desktopDefault
+        return AnyView(Button {
+            LobsterHaptics.play(.selectionChanged)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            choosingPermission = true
+        } label: {
+            LobsterIcon(displayed.permissionIcon, size: 22)
+                .foregroundColor(displayed == .fullAccess ? LobsterTheme.Colors.catalogWarning : LobsterTheme.Colors.primaryText)
+                .frame(width: 40, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .disabled(isPreparingAttachments || remoteSessionsViewModel.isSubmittingCommand)
+        .accessibilityIdentifier("home.permission")
+        .accessibilityLabel(Text(L10n.source("权限模式")))
+        .accessibilityValue(Text(displayed.displayName))
+        .sheet(isPresented: $choosingPermission) {
+            RemotePermissionPresetPicker(selected: displayed) { choice in
+                if let choice { initialPermission = choice }
+                choosingPermission = false
+            }
+        })
     }
 
     @ViewBuilder private var homeInlineModelChip: some View {
@@ -671,8 +724,8 @@ private struct HomeMainContent: View {
         )
     }
 
-    private func addFile(_ url: URL) {
-        appendPicked([.file(id: UUID(), url: url)])
+    private func addFile(_ attachment: HomeAttachment) {
+        appendPicked([attachment])
         os_log("Home attachment added; kind=file", log: AppLog.renderer, type: .info)
     }
 
@@ -971,8 +1024,11 @@ private struct HomeMainContent: View {
                                  uploads: [RemoteUploadAttachment], attachmentIds: Set<UUID>,
                                  generation: Int) -> Bool {
         let started = remoteSessionsViewModel.createSession(
-            on: device, text: text, attachments: uploads, analytics: analytics, onAccepted: { command in
+            on: device, text: text, initialPermissionPreset: initialPermission, attachments: uploads, analytics: analytics, onAccepted: { command in
             guard self.composerGeneration == generation else { return }
+            if self.remoteSessionsViewModel.selectedCreateDevice?.deviceId == device.deviceId {
+                self.initialPermission = nil
+            }
             self.pendingHomeSubmission = command.status.isTerminal ? nil : (command.commandId, text)
             if self.viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                 self.viewModel.draft = ""
@@ -2471,6 +2527,7 @@ private struct HomeWorkspace: View {
     @ScaledMetric(relativeTo: .body) private var headlineFontSize: CGFloat = 27
     let content: HomeContent
     let showsRecommendations: Bool
+    let dailyCheckInBanner: HomeDailyCheckInBanner?
     let customAgent: HomeActiveAgentInfo?
     var isRefreshingAgent: Bool = false
     var onRefreshAgent: (() -> Void)? = nil
@@ -2524,6 +2581,11 @@ private struct HomeWorkspace: View {
                             .padding(.top, isCompactHeight ? 20 : 28)
                             .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
                             .frame(maxWidth: .infinity)
+
+                            dailyCheckInBanner
+                                .padding(.horizontal, HomeVisualMetrics.horizontalPadding)
+                                .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
+                                .frame(maxWidth: .infinity)
                         }
                     }
 
@@ -3614,6 +3676,15 @@ private struct VoiceDictationTimer: View {
     }
 }
 
+/// Defer optional launch prompts while a sheet, picker or editor owns the user's attention.
+struct HomeInteractionActiveKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct TaskComposer: View {
     @Binding var draft: String
     let placeholder: String
@@ -3626,6 +3697,7 @@ struct TaskComposer: View {
     let toggleAttachmentMenu: () -> Void
     let submitRemoteTask: (String, Bool, AnalyticsOperation) -> Bool
     let stopControl: TaskComposerStopControl?
+    var authorizeSend: ((@escaping () -> Void) -> Void)?
     var analyticsPage: String = "new_task"
     var showsAttachmentButton = true
     var skillSelection: ComposerSkillSelection? = nil
@@ -3635,6 +3707,7 @@ struct TaskComposer: View {
     var progressLabel: String? = nil
     var contextHeader: AnyView? = nil
     var inlineModelChip: AnyView? = nil
+    var permissionControl: AnyView? = nil
     var openSkillsPicker: (() -> Void)? = nil
     var focusRequestToken: Int = 0
     var inputLockedPlaceholder: String? = nil
@@ -3915,6 +3988,8 @@ struct TaskComposer: View {
         .onDisappear {
             cancelVoiceDictation(reason: "composer_disappeared")
         }
+        .preference(key: HomeInteractionActiveKey.self, value:
+            isTextFocused || isExpanded || isVoiceDictating || isPreparingVoiceInput || voiceInput.userMessage != nil)
         .lobsterAlert(isPresented: voiceErrorPresented) {
             LobsterAlert(
                 title: Text(L10n.source("语音输入不可用")),
@@ -4085,6 +4160,7 @@ struct TaskComposer: View {
             }
             Spacer(minLength: 4)
             composerTrailingControls
+                .layoutPriority(permissionControl == nil ? 0 : 3)
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
@@ -4093,6 +4169,7 @@ struct TaskComposer: View {
 
     private var composerTrailingControls: some View {
         HStack(spacing: 4) {
+            permissionControl
             if stopControl == nil { voiceInputButton }
             primaryActionButton
         }
@@ -4176,6 +4253,7 @@ struct TaskComposer: View {
                     VoiceDictationSpinner(color: LobsterTheme.Colors.primaryText, size: 16)
                 } else {
                     LobsterIcon(.microphone, size: 20)
+                        .offset(x: permissionControl == nil ? 0 : -3)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                 }
             }
@@ -4462,6 +4540,12 @@ struct TaskComposer: View {
             }
             return
         }
+        if let authorizeSend { authorizeSend(submitAuthorized) }
+        else { submitAuthorized() }
+    }
+
+    private func submitAuthorized() {
+        guard canSend else { return }
         let attachmentCount = attachments.count
         os_log(
             "Home composer submission requested; has_content=%{public}@ attachment_count=%{public}ld",
@@ -5012,17 +5096,18 @@ private struct AttachmentPreviewStrip: View {
     }
 }
 
-/// Owns the copy made before NSItemProvider removes its temporary representation.
-/// Attachment snapshots retain this owner until staging finishes, even after removal from the UI.
-final class PhotoVideoFile: OwnedAttachmentFile {
+/// Owns the copy of a picker file for the lifetime of the draft and any in-flight snapshots.
+/// Each upload stages a separate file, so cleaning up a failed attempt leaves this copy intact.
+final class ComposerFileCopy: OwnedAttachmentFile {
     let url: URL
     private let directory: URL
 
     init(copying source: URL) throws {
-        let values = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
+        let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? 0) > 0 else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        // Keep the existing temporary directory prefix recognized by StorageMaintenance.
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("photo-video-\(UUID().uuidString)", isDirectory: true)
         StorageMaintenance.shared.protect(directory)
@@ -5112,7 +5197,7 @@ final class PhotoLibraryImport {
         if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
             progress = provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { url, _ in
                 // Must copy synchronously within this callback: the provider owns the original URL.
-                guard let url = url, let file = try? PhotoVideoFile(copying: url) else {
+                guard let url = url, let file = try? ComposerFileCopy(copying: url) else {
                     receive(nil)
                     return
                 }
@@ -5150,8 +5235,8 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
     @Binding var picker: HomeAttachmentPicker?
     let photoSelectionLimit: Int
     let addImages: ([UIImage]) -> Void
-    let addFile: (URL) -> Void
-    let addVideo: (HomeAttachment) -> Void
+    var keepsDocumentCopy = true
+    let addFile: (HomeAttachment) -> Void
     let reportError: (String, String) -> Void
     var modalPresentationStyle: UIModalPresentationStyle = .fullScreen
     var analyticsPage: String = "new_task"
@@ -5183,7 +5268,14 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
         UIImagePickerControllerDelegate,
         UINavigationControllerDelegate,
         UIDocumentPickerDelegate {
-        var parent: AttachmentPickerPresenter
+        var parent: AttachmentPickerPresenter {
+            didSet {
+                if presentedPicker == .file, oldValue.keepsDocumentCopy != parent.keepsDocumentCopy {
+                    documentDestinationChanged = true
+                }
+            }
+        }
+        private var documentDestinationChanged = false
         private var presentedPicker: HomeAttachmentPicker?
         private var isRequestingCameraPermission = false
         private var analyticsImport: AnalyticsUserAction?
@@ -5271,6 +5363,7 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             // the controls on the home screen underneath.
             pickerController.modalPresentationStyle = parent.modalPresentationStyle
             presentedPicker = picker
+            documentDestinationChanged = false
             presentedController = pickerController
             presentationHost = presenter
             presentationID = UUID()
@@ -5370,27 +5463,44 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             _ controller: UIDocumentPickerViewController,
             didPickDocumentsAt urls: [URL]
         ) {
-            guard isCurrent(controller) else { return }
-            if let url = urls.first {
-                let analytics = beginImport()
-                if WrappedVideoFile.candidate(url.lastPathComponent) != nil {
-                    Task { @MainActor in
-                        let verified = await HomeAttachment.verifiedVideo(from: url)
-                        guard self.isCurrent(controller) else { return }
-                        if let verified {
-                            self.parent.addVideo(verified)
-                        } else {
-                            self.parent.addFile(url)
-                        }
-                        analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
-                        self.finish(controller, outcome: "selected")
-                    }
+            guard isCurrent(controller), analyticsImport == nil else { return }
+            guard !documentDestinationChanged else {
+                finish(controller, outcome: "cancelled")
+                return
+            }
+            guard let url = urls.first else {
+                finish(controller, outcome: "empty_selection")
+                return
+            }
+            let analytics = beginImport()
+            let keepCopy = parent.keepsDocumentCopy
+            if !keepCopy, WrappedVideoFile.candidate(url.lastPathComponent) == nil {
+                parent.addFile(.file(id: UUID(), url: url))
+                analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                finish(controller, outcome: "selected")
+                return
+            }
+            Task { @MainActor in
+                guard self.isCurrent(controller) else { return }
+                let attachment = try? await HomeAttachment.importedDocument(from: url, keepCopy: keepCopy)
+                guard self.isCurrent(controller) else { return }
+                guard !self.documentDestinationChanged else {
+                    analytics.finish(outcome: "cancelled")
+                    self.finish(controller, outcome: "cancelled")
                     return
                 }
-                parent.addFile(url)
-                analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                if let attachment {
+                    self.parent.addFile(attachment)
+                    analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                    self.finish(controller, outcome: "selected")
+                } else {
+                    analytics.finish(outcome: "failed", reason: "read")
+                    self.finish(controller, outcome: "failed") {
+                        guard !self.documentDestinationChanged else { return }
+                        self.parent.reportError(L10n.source("无法添加附件"), HomeAttachmentConversionError.unreadable.localizedDescription)
+                    }
+                }
             }
-            finish(controller, outcome: urls.isEmpty ? "empty_selection" : "selected")
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -5437,7 +5547,7 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
                                 self.parent.addImages([image])
                             case .video(let file):
                                 accepted += 1
-                                self.parent.addVideo(.file(id: UUID(), url: file.url, ownedFile: file))
+                                self.parent.addFile(.file(id: UUID(), url: file.url, ownedFile: file))
                             }
                         }
                         analytics.finish(outcome: accepted == 0 ? "failed" : (failed > 0 || accepted < items.count ? "partial" : "success"),
@@ -5519,8 +5629,7 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             let token = presentationID
             isFinishing = true
             cancelMediaImport()
-            // Dismiss from the owning host so a loading alert and its picker close together.
-            host.dismiss(animated: true) {
+            let complete = {
                 guard self.presentationID == token, self.presentedController === controller else { return }
                 os_log(
                     "Home attachment picker dismissed; kind=%{public}@ outcome=%{public}@",
@@ -5535,6 +5644,14 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
                 self.isFinishing = false
                 self.parent.picker = nil
                 completion?()
+            }
+            // UIKit can finish dismissing a document picker while its file is being copied.
+            if controller is UIDocumentPickerViewController,
+               controller.isBeingDismissed || host.presentedViewController !== controller {
+                complete()
+            } else {
+                // Dismiss from the owning host so a loading alert and its picker close together.
+                host.dismiss(animated: true, completion: complete)
             }
         }
     }
@@ -5723,7 +5840,7 @@ private struct ComposerTextEditor: UIViewRepresentable {
         view.textColor = ComposerTextStyle.color
         view.typingAttributes = ComposerTextStyle.attributes
         view.tintColor = LobsterTheme.Colors.accentUI
-        view.returnKeyType = .send
+        view.returnKeyType = .default
         view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
         view.textContainer.lineFragmentPadding = 0
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -5971,14 +6088,8 @@ private struct ComposerTextEditor: UIViewRepresentable {
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange,
                       replacementText text: String) -> Bool {
-            // A menu-inserted newline edits the draft; the keyboard retains Send.
-            if text == "\n", textView.markedTextRange == nil,
-               (textView as? ComposerUIKitTextView)?.isInsertingNewline != true {
-                os_log("Composer keyboard send requested", log: AppLog.renderer, type: .debug)
-                parent.onSubmit()
-                return false
-            }
-            return true
+            // Keyboard Return inserts a newline; sending uses the explicit send button.
+            true
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -6384,7 +6495,7 @@ struct AgentSpaceView: View {
                         placeholder: L10n.text("agentSpace.composer.placeholder", agentName),
                         voiceInput: voiceInput,
                         attachments: $attachments,
-                        canSend: canCreateTasks && !preparingAttachments && !viewModel.isSubmittingCommand,
+                        canSend: canCreateTasks && activeAttachmentPicker != .file && !preparingAttachments && !viewModel.isSubmittingCommand,
                         canStartVoiceInput: canCreateTasks && !preparingAttachments && !viewModel.isSubmittingCommand,
                         onEditingEnded: {},
                         toggleAttachmentMenu: toggleAttachmentMenu,
@@ -6429,8 +6540,7 @@ struct AgentSpaceView: View {
                     picker: $activeAttachmentPicker,
                     photoSelectionLimit: remainingImageSlots,
                     addImages: addImages,
-                    addFile: addFile,
-                    addVideo: { attachments.append($0) },
+                    addFile: { attachments.append($0) },
                     reportError: reportAttachmentError
                 )
                 .frame(width: 0, height: 0)
@@ -6468,6 +6578,7 @@ struct AgentSpaceView: View {
             pendingSubmission = nil
             preparingAttachments = false
             isAttachmentMenuPresented = false
+            if activeAttachmentPicker == .file { activeAttachmentPicker = nil }
             composerGeneration += 1
             if let device {
                 viewModel.selectAgent(nextAgentID, on: device, entry: "agent_space")
@@ -6972,10 +7083,6 @@ struct AgentSpaceView: View {
 
     private func addImages(_ images: [UIImage]) {
         attachments.append(contentsOf: images.prefix(remainingImageSlots).map { .image(id: UUID(), image: $0) })
-    }
-
-    private func addFile(_ url: URL) {
-        attachments.append(.file(id: UUID(), url: url))
     }
 
     private func reportAttachmentError(title: String = L10n.source("无法添加附件"), message: String) {

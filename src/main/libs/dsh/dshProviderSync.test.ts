@@ -14,6 +14,7 @@ import {
   OpenClawApi,
   OpenClawProviderId,
   OpenClawThinkingLevel,
+  ProviderName,
 } from '../../../shared/providers';
 import {
   buildDshMcpServerSpecs,
@@ -34,6 +35,78 @@ afterEach(() => {
 });
 
 describe('buildDshProvidersPayload', () => {
+  test('matches the DSH output budget only for verified Chat Completions models on the plan proxy', () => {
+    const verified = ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'];
+    const untouched = ['qwen4-max', 'deepseek-flash-YoudaoInner', 'deepseek-v4-pro-thinking', 'deepseek-v4.1-flash'];
+    const provider = OpenClawProviderId.LobsteraiServer;
+    const { providers } = buildDshProvidersPayload({
+      modelAuthProxyUrl: 'http://127.0.0.1:42004',
+      providers: {
+        [provider]: {
+          authType: 'lobster_plan', apiFormat: 'openai',
+          models: [...verified, ...untouched].map(id => ({ id, contextWindow: 400_000 })),
+        },
+        custom: {
+          baseUrl: 'https://example.invalid/v1', apiKey: 'fixture', apiFormat: 'openai',
+          models: [{ id: verified[0], contextWindow: 400_000, maxTokens: 256_000 }],
+        },
+      },
+    });
+    const byId = Object.fromEntries(providers.find(p => p.id === provider)!.models.map(m => [m.id, m]));
+    for (const id of verified) {
+      expect(byId[id]).toMatchObject({
+        maxTokens: 256_000, defaultMaxTokens: 256_000, nativeOutputLimit: true, compat: { maxTokensField: 'max_tokens' },
+      });
+    }
+    for (const id of untouched) {
+      expect(byId[id].maxTokens).toBe(32_768);
+      expect(byId[id].defaultMaxTokens).toBeUndefined();
+      expect(byId[id].nativeOutputLimit).toBeUndefined();
+    }
+    const custom = providers.find(p => p.id === 'custom')!.models[0];
+    expect(custom.maxTokens).toBe(256_000);
+    expect(custom.defaultMaxTokens).toBeUndefined();
+    expect(custom.nativeOutputLimit).toBeUndefined();
+    expect(custom.compat?.maxTokensField).toBeUndefined();
+  });
+
+  test('keeps lower plan limits and excludes other protocols and direct connections', () => {
+    const model = (apiFormat: string, maxTokens?: number, proxy = true) => buildDshProvidersPayload({
+      modelAuthProxyUrl: proxy ? 'http://127.0.0.1:42004' : undefined,
+      providers: {
+        [OpenClawProviderId.LobsteraiServer]: {
+          baseUrl: 'https://example.invalid/v1', apiKey: 'fixture', apiFormat: 'openai',
+          models: [{ id: 'deepseek-flash', contextWindow: 400_000, maxTokens, apiFormat }],
+        },
+      },
+    }).providers[0].models[0];
+    expect(model('openai', 16_384)).toMatchObject({ maxTokens: 16_384, defaultMaxTokens: 16_384 });
+    expect(model('openai', 393_216)).toMatchObject({ maxTokens: 393_216, defaultMaxTokens: 256_000 });
+    for (const other of [model('anthropic'), model('openai-responses'), model('openai', undefined, false)]) {
+      expect(other.maxTokens).toBe(32_768);
+      expect(other.nativeOutputLimit).toBeUndefined();
+      expect(other.compat?.maxTokensField).toBeUndefined();
+    }
+  });
+
+  test('pins plan and OAuth destinations regardless of per-model overrides', () => {
+    const origin = 'http://127.0.0.1:42004';
+    const model = { id: 'one', name: 'One', baseURL: 'https://other.invalid/v1' };
+    const { providers } = buildDshProvidersPayload({
+      modelAuthProxyUrl: origin, modelAuthProxySecret: 'fixture',
+      providers: {
+        lobster: { enabled: true, authType: 'lobster_plan', models: [model] },
+        'openai-codex': { enabled: true, authType: 'oauth', models: [model] },
+      },
+    });
+    expect(providers).toHaveLength(2);
+    expect(providers.filter(item => item.planProxyOrigin === origin)).toHaveLength(1);
+    for (const item of providers) {
+      expect(item.baseURL.startsWith(origin + '/v1/')).toBe(true);
+      expect(item.models[0].baseURL).toBeUndefined();
+    }
+  });
+
   test('translates standard API-key providers and routes OAuth/Plan providers through local modelAuthProxy', () => {
     const payload = buildDshProvidersPayload({
       modelAuthProxyUrl: 'http://127.0.0.1:45555',
@@ -608,6 +681,58 @@ describe('buildDshProvidersPayload', () => {
     const anthropicModel = server.models.find((m) => m.id === 'claude-opus-4-7')!;
     expect(anthropicModel.api).toBe(OpenClawApi.AnthropicMessages);
     expect(anthropicModel.baseURL).toBe('http://127.0.0.1:45555');
+  });
+
+  test('emits catalog-routed specs for opencode/opencode-go and catalogProvider metadata for nvidia', () => {
+    const payload = buildDshProvidersPayload({
+      providers: {
+        [ProviderName.OpenCode]: {
+          enabled: true,
+          apiKey: 'oc-zen-key',
+          baseUrl: '',
+          apiFormat: 'openai',
+          models: [
+            { id: 'kimi-k3', name: 'Kimi K3' },
+            { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', supportsImage: true, supportsThinking: true },
+          ],
+        },
+        [ProviderName.OpenCodeGo]: {
+          enabled: true,
+          apiKey: 'oc-go-key',
+          models: [{ id: 'deepseek-v4-pro' }],
+        },
+        [ProviderName.Nvidia]: {
+          enabled: true,
+          apiKey: 'nvapi-key',
+          apiFormat: 'openai',
+          models: [{ id: 'nvidia/nemotron-3-ultra-550b-a55b', supportsThinking: true }],
+        },
+      },
+    });
+
+    const opencode = payload.providers.find((p) => p.id === ProviderName.OpenCode)!;
+    expect(opencode).toBeDefined();
+    expect(opencode.catalogProvider).toBe('opencode');
+    expect(opencode.api).toBeUndefined();
+    expect(opencode.baseURL).toBeUndefined();
+    expect(opencode.compat).toBeUndefined();
+    const kimi = opencode.models.find((m) => m.id === 'kimi-k3')!;
+    expect(kimi.runtimeProfile).toBeUndefined();
+    expect(kimi.input).toBeUndefined();
+    expect(kimi.reasoning).toBeUndefined();
+    const claude = opencode.models.find((m) => m.id === 'claude-sonnet-4-6')!;
+    expect(claude.input).toEqual(['text', 'image']);
+    expect(claude.reasoning).toBe(true);
+
+    const opencodeGo = payload.providers.find((p) => p.id === ProviderName.OpenCodeGo)!;
+    expect(opencodeGo.catalogProvider).toBe('opencode-go');
+    expect(opencodeGo.api).toBeUndefined();
+    expect(opencodeGo.baseURL).toBeUndefined();
+
+    const nvidia = payload.providers.find((p) => p.id === ProviderName.Nvidia)!;
+    expect(nvidia.catalogProvider).toBe('nvidia');
+    expect(nvidia.api).toBe(OpenClawApi.OpenAICompletions);
+    expect(nvidia.baseURL).toBe('https://integrate.api.nvidia.com/v1');
   });
 });
 

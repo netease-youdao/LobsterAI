@@ -21,6 +21,7 @@ vi.mock('electron', () => ({
 import BetterSqlite3 from 'better-sqlite3';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
+import { TaskStatus } from '../scheduledTask/constants';
 import { AgentAvatarSvg, DefaultAgentAvatarIcon, encodeAgentAvatarIcon } from '../shared/agent/avatar';
 import {
   AgentId,
@@ -33,6 +34,7 @@ import {
   COWORK_SEARCH_HISTORY_MAX_MESSAGE_CONTENT_CODE_UNITS,
   COWORK_SEARCH_MESSAGE_PAGE_MAX_CONTENT_BYTES,
   CoworkForkMode,
+  CoworkSessionStatusValue,
 } from '../shared/cowork/constants';
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../shared/cowork/llmTurnUsage';
 import { getMessageModelLabel } from '../shared/cowork/messageModelLabel';
@@ -48,6 +50,8 @@ import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import type { SessionProjectionChanges } from './libs/sessionProjectionNotifications';
 import { ownershipOperationGate } from './ownershipOperationGate';
+import { publishedFollowUp, resolveRunFollowUp } from './remote/automationFollowUp';
+import { AutomationHistory } from './remote/automationHistory';
 import { replyInputModel } from './remote/remoteReplyModel';
 import { configureRemoteTelemetry, shutdownRemoteTelemetry } from './remote/remoteTelemetry';
 
@@ -910,6 +914,43 @@ test('scheduled task session lookup uses a stable newest-created top-level sessi
     .toBe('newer-session');
 });
 
+test('agent sidebar excludes unpinned scheduled conversations before counting and paging', () => {
+  insertSession('chat', AgentId.Main, '[Cron] My notes', 1);
+  for (const [id, status, time] of [
+    ['pinned', CoworkSessionStatusValue.Completed, 2],
+    ['fork', CoworkSessionStatusValue.Completed, 3],
+    ['active', CoworkSessionStatusValue.Running, 4],
+    ['failed', CoworkSessionStatusValue.Error, 5],
+    ['finished', CoworkSessionStatusValue.Completed, 6],
+  ] as const) {
+    insertSession(id, AgentId.Main, id, time, id === 'pinned' ? 1 : 0);
+    db.prepare('UPDATE cowork_sessions SET scheduled_task_id = ?, status = ?, parent_session_id = ? WHERE id = ?')
+      .run('job-' + id, status, id === 'fork' ? 'finished' : null, id);
+  }
+  const options = { query: '', agentId: AgentId.Main, agentSidebar: true, limit: 2 };
+  const first = store.listVisibleSessionPage(options, null, false);
+  expect(first.total).toBe(3);
+  expect(first.sessions.map(session => session.id)).toEqual(['fork', 'pinned']);
+  expect(store.listVisibleSessionPage({ ...options, offset: 2 }, null, false).sessions.map(session => session.id))
+    .toEqual(['chat']);
+  expect(store.listFilteredSessions({ sessionIds: ['finished', 'active'], showScheduled: false })).toEqual([]);
+  expect(store.listFilteredSessions({ sessionIds: ['finished', 'active'] })
+    .map(session => session.id)).toEqual(['finished', 'active']);
+  expect(store.listDeletableScheduledTaskSessionIds('job-finished', null)).toEqual([]);
+  expect(store.listDeletableScheduledTaskSessionIds('job-pinned', null)).toEqual([]);
+  expect(store.listDeletableScheduledTaskSessionIds('job-active', null)).toEqual([]);
+  expect(store.listDeletableScheduledTaskSessionIds('job-failed', null)).toEqual(['failed']);
+  expect(store.countSessions()).toBe(6);
+  expect(store.searchSessions({ query: 'finished' })[0]?.id).toBe('finished');
+  expect(store.getSessionIdByScheduledTaskId('job-finished', AgentId.Main)).toBe('finished');
+  db.prepare('INSERT OR IGNORE INTO cowork_scheduled_session_archives VALUES (?, ?)').run('failed', 'finished');
+  store.evictLocalSessions(['failed']);
+  expect(store.getSession('failed')).toBeNull();
+  expect(db.prepare("SELECT 1 FROM cowork_scheduled_session_archives WHERE session_id='failed'").get()).toBeUndefined();
+  expect(store.remote.get('localGcDeleted:failed')).toBeNull();
+  expect(store.countSessions()).toBe(5);
+});
+
 test('folds prior runs once by task and agent, retaining original transcripts and pinning', () => {
   const traceId = 'c'.repeat(32);
   for (const [id, agent, time] of [
@@ -965,6 +1006,106 @@ test('folds and reuses scheduled runs only within their owner and publication sc
   expect(reopened.remote.owner('second')).toEqual(alice);
   reopened.remoteCreationOwner = () => bob;
   expect(() => reopened.prepareScheduledTaskSession(options)).toThrow();
+});
+
+function followUpFixture() {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
+  const owner = { userId: '7', scopeKey: 'personal' };
+  store.remoteCreationOwner = () => owner;
+  store.remote.publicationOrigins.setRouteProvider(() => 'https://test.example');
+  store.remote.bindSource('cron:job', owner);
+  const options = { taskId: 'job', agentId: AgentId.Main, title: 'Daily', cwd: '/schedule', modelOverride: 'schedule-only' };
+  const id = store.prepareScheduledTaskSession(options);
+  db.exec(`CREATE TABLE lobster_scheduled_tasks(id TEXT PRIMARY KEY,agent_id TEXT);
+    CREATE TABLE lobster_scheduled_task_runs(id TEXT PRIMARY KEY,task_id TEXT,session_id TEXT,started_at TEXT,finished_at TEXT,status TEXT,summary TEXT);
+    INSERT INTO lobster_scheduled_tasks VALUES('job','main')`);
+  const row = db.prepare("INSERT INTO lobster_scheduled_task_runs VALUES(?,'job',?,'2026-12-01','2026-12-02',?,?)");
+  row.run('run1', id, TaskStatus.Success, 'fallback');
+  row.run('run2', id, TaskStatus.Success, 'second fallback');
+  row.run('run3', null, TaskStatus.Success, 'legacy summary');
+  row.run('ongoing', id, TaskStatus.Running, 'incomplete');
+  store.runSessionTransaction(() => {
+    insertMessage('m1', id, 'user', 'private instructions', '{"requestId":"run1"}', 1);
+    insertMessage('m2', id, 'assistant', '<think>hidden</think>first result', null, 2);
+    insertMessage('m3', id, 'user', 'another prompt', '{"requestId":"run2"}', 3);
+    insertMessage('m4', id, 'assistant', 'another result', null, 4);
+  });
+  const deps = { store: () => store, history: (): AutomationHistory | undefined => undefined, owner: () => owner,
+    epoch: () => 'account', cwd: (agentId: string) => (agentId === 'analyst' ? '/analyst' : '/ordinary'), canView: () => true };
+  return { deps, options, id, owner };
+}
+
+test('first question creates one ordinary task for just this result and cannot redirect the next scheduled execution', async () => {
+  const { deps, options, id, owner } = followUpFixture();
+  expect(store.prepareScheduledTaskSession(options)).toBe(id);
+  const input = { runId: 'run1', question: 'why?' };
+  expect(await resolveRunFollowUp(deps, { runId: input.runId })).toEqual({});
+  expect(await resolveRunFollowUp(deps, { runId: 'ongoing', question: 'why?' })).toBeNull();
+  expect(store.remote.sessions(owner)).toHaveLength(0);
+  const first = (await resolveRunFollowUp(deps, input))!;
+  expect(first.report).toBe('first result');
+  expect(first.submissionId).toBeTruthy();
+  expect(first.sessionId).not.toBe(id);
+  expect(store.getSession(first.sessionId!)).toMatchObject({ scheduledTaskId: null, cwd: '/ordinary', modelOverride: '', messages: [] });
+  expect(store.remote.sync(first.sessionId!)?.session_id).toBeTruthy();
+  expect(publishedFollowUp(store.remote, owner, 'run1', 'other-target')).toBeUndefined();
+  expect(await resolveRunFollowUp(deps, input)).toEqual(first);
+  store.addMessage(first.sessionId!, { type: 'user', content: 'why?' });
+  expect(await resolveRunFollowUp(deps, input)).toEqual({ sessionId: first.sessionId });
+  expect(store.remote.sessions(owner)).toHaveLength(1);
+  const other = await resolveRunFollowUp(deps, { ...input, runId: 'run2' });
+  expect(other?.sessionId).not.toBe(first.sessionId);
+  expect(other?.report).toBe('another result');
+  expect((await resolveRunFollowUp(deps, { ...input, runId: 'run3' }))?.report).toBe('legacy summary');
+  expect(store.prepareScheduledTaskSession(options)).toBe(id);
+  expect(store.remote.sync(id)).toBeNull();
+  expect(store.getSession(id)?.messages).toHaveLength(4);
+  expect(await resolveRunFollowUp({ ...deps, owner: () => ({ ...owner, userId: 'another' }) }, input)).toBeNull();
+  expect(await resolveRunFollowUp({ ...deps, canView: () => false }, input)).toBeNull();
+});
+
+test('follow-up keeps the custom agent and cwd, and refuses runs after the agent is deleted', async () => {
+  const { deps, owner } = followUpFixture();
+  store.createAgent({ id: 'analyst', name: 'Analyst' }, owner);
+  store.remote.bindSource('cron:custom-job', owner);
+  const customSessionId = store.prepareScheduledTaskSession({
+    taskId: 'custom-job', agentId: 'analyst', title: 'Report', cwd: '/schedule',
+  });
+  db.prepare("INSERT INTO lobster_scheduled_tasks VALUES('custom-job','analyst')").run();
+  const insertRun = db.prepare("INSERT INTO lobster_scheduled_task_runs VALUES(?,'custom-job',?,'2026-12-01','2026-12-02',?,?)");
+  insertRun.run('c-run1', customSessionId, TaskStatus.Success, 'analyst summary');
+  insertRun.run('c-run2', null, TaskStatus.Success, 'after delete');
+
+  const kept = (await resolveRunFollowUp(deps, { runId: 'c-run1', question: 'details?' }))!;
+  expect(kept).not.toBeNull();
+  expect(store.getSession(kept.sessionId!)).toMatchObject({ agentId: 'analyst', cwd: '/analyst', scheduledTaskId: null });
+
+  store.deleteAgent('analyst', owner);
+  expect(await resolveRunFollowUp(deps, { runId: 'c-run2', question: 'still here?' })).toBeNull();
+});
+
+test('desktop resolves a mobile winner, handles in-flight sync and aborts on account transition or run deletion', async () => {
+  const { deps, owner } = followUpFixture();
+  const history = new AutomationHistory(store.remote, () => null, async () => ({ receipts: [] }));
+  deps.history = () => history;
+  const input = { runId: 'run1', question: 'why?' };
+  const answer = { mine: false, sessionId: 'cc38c920-c88d-4172-8ff0-58c7bc6e9e06' };
+  const resolve = vi.spyOn(history, 'followUp').mockResolvedValue(answer);
+  expect(await resolveRunFollowUp(deps, input)).toEqual({ pending: true });
+  const mobile = store.createSession('phone', '/mobile', '', 'local', [], AgentId.Main, '', { owner });
+  store.remote.bindRemote(mobile.id, answer.sessionId, '');
+  expect(await resolveRunFollowUp(deps, { runId: 'run1' })).toEqual({ sessionId: mobile.id });
+  expect(await resolveRunFollowUp(deps, input)).toEqual({ sessionId: mobile.id, pending: true });
+  resolve.mockResolvedValue({ ...answer, mine: true, sessionId: 'f6ccb51e-370f-448c-9a25-086edfa269fa' });
+  const desktop = await resolveRunFollowUp(deps, { ...input, runId: 'run2' });
+  expect(store.remote.sync(desktop!.sessionId!)?.session_id).toBe('f6ccb51e-370f-448c-9a25-086edfa269fa');
+  const pending = resolveRunFollowUp(deps, input);
+  deps.epoch = () => 'other';
+  expect(await pending).toBeNull();
+  const removal = resolveRunFollowUp(deps, input);
+  db.exec("DELETE FROM lobster_scheduled_task_runs WHERE id='run1'");
+  expect(await removal).toBeNull();
+  expect(store.remote.sessions(owner)).toHaveLength(2);
 });
 
 test('reuses the conversation after task edits and reads the selected run beyond the chat page', () => {

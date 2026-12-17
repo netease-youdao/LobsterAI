@@ -284,9 +284,10 @@ struct RemoteSessionReadState {
         var unread: Bool
         var failed: Bool = false
         var failedUnread: Bool = false
+        var pendingRead = false
 
         private enum CodingKeys: String, CodingKey {
-            case sessionId, deviceId, runId, statusVersion, controlVersion, latestSeq, completed, unread, failed, failedUnread
+            case sessionId, deviceId, runId, statusVersion, controlVersion, latestSeq, completed, unread, failed, failedUnread, pendingRead
         }
 
         init(sessionId: String, deviceId: String, runId: String?, statusVersion: String,
@@ -315,7 +316,14 @@ struct RemoteSessionReadState {
             completed = try values.decode(Bool.self, forKey: .completed)
             unread = try values.decode(Bool.self, forKey: .unread)
             failed = try values.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+            pendingRead = (try? values.decode(Bool.self, forKey: .pendingRead)) == true
+                && completed && !unread && runId != nil
             failedUnread = try values.decodeIfPresent(Bool.self, forKey: .failedUnread) ?? false
+        }
+
+        var receipt: RemoteReadReceipt? {
+            guard completed, let runId else { return nil }
+            return RemoteReadReceipt(deviceId: deviceId, sessionId: sessionId, runId: runId)
         }
 
         var isValid: Bool {
@@ -424,7 +432,8 @@ struct RemoteSessionReadState {
 
     /// Only authoritative network summaries establish the baseline/observe changes.
     /// A displayed cache can acknowledge an already observed version, never create one.
-    mutating func observe(_ session: RemoteSessionSummary, read: Bool, locallyCreated: Bool = false) -> Entry? {
+    mutating func observe(_ session: RemoteSessionSummary, read: Bool, locallyCreated: Bool = false,
+                          queueRead: Bool = true) -> Entry? {
         guard let baseline,
               RemoteDecimalString.normalized(session.controlVersion) != nil,
               RemoteDecimalString.normalized(session.latestSeq) != nil,
@@ -436,16 +445,21 @@ struct RemoteSessionReadState {
                               runId: session.run?.runId, statusVersion: session.run?.statusVersion ?? "0",
                               controlVersion: session.controlVersion, latestSeq: session.latestSeq,
                               completed: completed, unread: false, failed: failed, failedUnread: false)
+        // Legacy summaries can acquire a run ID without advancing either watermark.
+        let fillsLegacyRun = old?.runId == nil && candidate.runId != nil &&
+            old?.controlVersion == candidate.controlVersion && old?.latestSeq == candidate.latestSeq &&
+            ((old?.completed == true && completed) || (old?.failed == true && failed))
         if let old {
             guard old.isValid, old.deviceId == candidate.deviceId,
                   RemoteDecimalString.compare(candidate.controlVersion, old.controlVersion) != .orderedAscending,
                   RemoteDecimalString.compare(candidate.latestSeq, old.latestSeq) != .orderedAscending else { return nil }
             if old.runId == candidate.runId {
                 guard RemoteDecimalString.compare(candidate.statusVersion, old.statusVersion) != .orderedAscending else { return nil }
-                // A delayed catalog must not regress a terminal run at the same version.
+                // A known completed run cannot regress on a control-only refresh.
+                // Without run IDs, an advanced control version can start a new turn.
                 if (old.completed || old.failed) && !(completed || failed) && candidate.statusVersion == old.statusVersion
-                    && candidate.controlVersion == old.controlVersion { return nil }
-            } else if candidate.controlVersion == old.controlVersion && candidate.latestSeq == old.latestSeq {
+                    && ((old.completed && old.runId != nil) || candidate.controlVersion == old.controlVersion) { return nil }
+            } else if !fillsLegacyRun && candidate.controlVersion == old.controlVersion && candidate.latestSeq == old.latestSeq {
                 return nil
             }
         }
@@ -462,7 +476,7 @@ struct RemoteSessionReadState {
             next.latestSeq = old.latestSeq
         }
         if completed {
-            if let old, old.completed, old.runId == next.runId {
+            if let old, old.completed, old.runId == next.runId || fillsLegacyRun {
                 next.unread = old.unread
             } else if old != nil {
                 next.unread = true
@@ -474,7 +488,7 @@ struct RemoteSessionReadState {
                 next.unread = locallyCreated || evidenceDate.map { $0 > baseline } == true
             }
         } else if failed {
-            if let old, old.failed, old.runId == next.runId {
+            if let old, old.failed, old.runId == next.runId || fillsLegacyRun {
                 next.failedUnread = old.failedUnread
             } else if let old {
                 // An entry persisted before failure tracking existed at the exact same version
@@ -487,6 +501,15 @@ struct RemoteSessionReadState {
                 // Previously unseen history stays quiet; abnormal endings after baseline
                 // are discoverable even when their running state was never downloaded.
                 next.failedUnread = session.run?.finishedAt.flatMap(RemoteResponseActivityDateParser.date(from:)).map { $0 > baseline } ?? false
+            }
+        }
+        if completed, let runId = next.runId {
+            next.pendingRead = old?.runId == runId && old?.pendingRead == true
+            if session.lastReadRunId == runId {
+                next.unread = false
+                next.pendingRead = false
+            } else if queueRead && read && next.unread {
+                next.pendingRead = true
             }
         }
         if read {
@@ -518,13 +541,30 @@ final class RemoteSessionReadTracker {
     private var dirty: [String: RemoteSessionReadState.Entry] = [:]
     private var baselineDirty = false
     var onChange: (Set<String>) -> Void = { _ in }
+    private var earlyReads = Set<RemoteReadReceipt>()
+    private var deferred = Set<RemoteReadReceipt>()
+    private var failures: [RemoteReadReceipt: Int] = [:]
+    private var retryGeneration = UUID()
+    private var reconciliation: UUID?
+    private(set) var reconciliationVersion = UUID()
+    private var reconcileAll = false
+    private var checks = Set<RemoteReadReceipt>()
+    // Before bootstrap, keep offline acknowledgements. Only an explicit legacy capability result opts out.
+    var allowsRemoteReads = true
+    var canSync: (RemoteOwnerScope) -> Bool = { _ in true }
+    var queryReads: ((RemoteOwnerScope, String, [String], @escaping ([RemoteReadReceipt]?) -> Void) -> Void)?
+    private var upload: UUID?
+    var sendRead: ((RemoteOwnerScope, RemoteReadReceipt, @escaping (Bool) -> Void) -> Void)?
     var onFailedUnreadChange: (Set<String>) -> Void = { _ in }
 
     init(store: RemoteSessionReadStoring = RemoteStore.shared) { self.store = store }
 
     func configure(scope: RemoteOwnerScope) {
         guard self.scope != scope || (!loading && state == nil) else { return }
+        // A temporary storage failure can outlast socket recovery. Keep the request for this owner only.
+        let retryReconciliation = self.scope == scope && reconcileAll
         reset()
+        reconcileAll = retryReconciliation
         self.scope = scope
         loading = true
         let token = generation
@@ -542,6 +582,8 @@ final class RemoteSessionReadTracker {
                 self.replayingPending = false
                 self.publish()
                 self.persist()
+                self.flushReads()
+                self.drainQueries()
                 RemoteSyncDiagnostics.record("session_read_state loaded entries=\(state.entries.count) replayed=\(queued.count) elapsed_ms=\(RemoteSyncDiagnostics.elapsed(since: started))")
             } else {
                 self.pending = []
@@ -552,6 +594,8 @@ final class RemoteSessionReadTracker {
 
     func reset() {
         generation = UUID()
+        earlyReads.removeAll()
+        cancelReadUpload()
         scope = nil
         state = nil
         loading = false
@@ -563,9 +607,13 @@ final class RemoteSessionReadTracker {
         onFailedUnreadChange([])
     }
 
-    func observe(_ sessions: [RemoteSessionSummary], serverTime: String, locallyCreatedIDs: Set<String> = []) {
+    func observe(_ sessions: [RemoteSessionSummary], serverTime: String, locallyCreatedIDs: Set<String> = [],
+                 checkNewCompletions: Bool = false) {
         if loading {
-            pending.append { [weak self] in self?.observe(sessions, serverTime: serverTime, locallyCreatedIDs: locallyCreatedIDs) }
+            pending.append { [weak self] in
+                self?.observe(sessions, serverTime: serverTime, locallyCreatedIDs: locallyCreatedIDs,
+                              checkNewCompletions: checkNewCompletions)
+            }
             return
         }
         guard state != nil else { return }
@@ -575,7 +623,7 @@ final class RemoteSessionReadTracker {
             baselineDirty = true
             RemoteSyncDiagnostics.record("session_read_state baseline_created")
         }
-        update(sessions, read: false, locallyCreatedIDs: locallyCreatedIDs)
+        update(sessions, read: false, locallyCreatedIDs: locallyCreatedIDs, checkNewCompletions: checkNewCompletions)
     }
 
     func forget(sessionID: String) {
@@ -583,6 +631,7 @@ final class RemoteSessionReadTracker {
             pending.append { [weak self] in self?.forget(sessionID: sessionID) }
             return
         }
+        earlyReads = earlyReads.filter { $0.sessionId != sessionID }
         dirty.removeValue(forKey: sessionID)
         if state?.entries.removeValue(forKey: sessionID) != nil {
             publish()
@@ -595,6 +644,7 @@ final class RemoteSessionReadTracker {
             pending.append { [weak self] in self?.forget(deviceID: deviceID) }
             return
         }
+        earlyReads = earlyReads.filter { $0.deviceId != deviceID }
         let ids = state?.entries.values.filter { $0.deviceId == deviceID }.map(\.sessionId) ?? []
         for id in ids { dirty.removeValue(forKey: id); state?.entries.removeValue(forKey: id) }
         if !ids.isEmpty {
@@ -609,14 +659,188 @@ final class RemoteSessionReadTracker {
             return
         }
         update([session], read: true)
+        drainReads()
     }
 
-    private func update(_ sessions: [RemoteSessionSummary], read: Bool, locallyCreatedIDs: Set<String> = []) {
+    // An event can precede the catalog response for the same completion.
+    func receive(_ receipt: RemoteReadReceipt, scope: RemoteOwnerScope) {
+        guard allowsRemoteReads, self.scope == scope, receipt.isValid else { return }
+        if loading {
+            pending.append { [weak self] in self?.receive(receipt, scope: scope) }
+            return
+        }
+        let id = receipt.sessionId
+        guard let entry = state?.entries[id], entry.completed,
+              entry.deviceId == receipt.deviceId, entry.runId == receipt.runId else {
+            if earlyReads.count >= 256, !earlyReads.contains(receipt) { earlyReads.removeFirst() }
+            earlyReads.insert(receipt)
+            return
+        }
+        guard applyRead(to: entry) else { return }
+        publish()
+        persist()
+    }
+
+    private func applyRead(to current: RemoteSessionReadState.Entry) -> Bool {
+        guard current.unread || current.pendingRead else { return false }
+        var entry = current
+        entry.unread = false
+        entry.pendingRead = false
+        state?.entries[entry.sessionId] = entry
+        dirty[entry.sessionId] = entry
+        return true
+    }
+
+    // Invalidating the HTTP service cancels requests without delivering their callbacks.
+    func cancelReadUpload() {
+        upload = nil
+        reconciliation = nil
+        reconcileAll = false
+        checks.removeAll()
+        resetRetries()
+    }
+
+    private func resetRetries() {
+        retryGeneration = UUID()
+        deferred.removeAll()
+        failures.removeAll()
+    }
+
+    func flushReads() {
+        resetRetries()
+        drainReads()
+    }
+
+    private func drainReads() {
+        guard allowsRemoteReads, !loading, !replayingPending, upload == nil, let scope, canSync(scope), let sendRead,
+              let entries = state?.entries else { return }
+        for entry in entries.values where entry.completed && entry.pendingRead {
+            guard let receipt = entry.receipt, receipt.isValid, !deferred.contains(receipt) else { continue }
+            let token = UUID()
+            upload = token
+            sendRead(scope, receipt) { [weak self] delivered in
+                guard let self, self.upload == token else { return }
+                self.upload = nil
+                if let current = self.state?.entries[receipt.sessionId], current.deviceId == receipt.deviceId,
+                   current.runId == receipt.runId, current.pendingRead {
+                    if delivered {
+                        self.failures[receipt] = nil
+                        self.receive(receipt, scope: scope)
+                    } else {
+                        self.retryLater(receipt)
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in self?.drainReads() }
+            }
+            return
+        }
+    }
+
+    // One unavailable session must not prevent unrelated acknowledgements.
+    private func retryLater(_ receipt: RemoteReadReceipt) {
+        deferred.insert(receipt)
+        let attempt = failures[receipt, default: 0]
+        let delays = [2, 8, 30]
+        guard attempt < delays.count else { return }
+        failures[receipt] = attempt + 1
+        let generation = retryGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delays[attempt])) { [weak self] in
+            guard let self, self.retryGeneration == generation else { return }
+            self.deferred.remove(receipt)
+            self.drainReads()
+        }
+    }
+
+    // A catalog refresh only covers the visible pages. Query other unread runs
+    // by desktop, checking the scope and exact run again after each response.
+    func reconcileReads() {
+        guard allowsRemoteReads, let scope, canSync(scope), queryReads != nil else { return }
+        reconciliationVersion = UUID()
+        reconcileAll = true
+        drainQueries()
+    }
+
+    private func drainQueries() {
+        guard allowsRemoteReads, reconciliation == nil, !loading, !replayingPending, let state,
+              let scope, canSync(scope), queryReads != nil, reconcileAll || !checks.isEmpty else { return }
+        let unread = reconcileAll ? state.entries.values.compactMap { $0.unread ? $0.receipt : nil } : Array(checks)
+        reconcileAll = false
+        checks.removeAll()
+        var batches: [[RemoteReadReceipt]] = []
+        for group in Dictionary(grouping: unread.filter(\.isValid), by: \.deviceId).values {
+            for offset in stride(from: 0, to: group.count, by: 100) {
+                batches.append(Array(group[offset..<min(group.count, offset + 100)]))
+            }
+        }
+        let token = UUID()
+        reconciliation = token
+        queryNext(scope, batches[...], token, retry: true)
+    }
+
+    private func queryNext(_ scope: RemoteOwnerScope, _ batches: ArraySlice<[RemoteReadReceipt]>,
+                           _ token: UUID, retry: Bool) {
+        guard reconciliation == token else { return }
+        guard self.scope == scope, canSync(scope), let queryReads, let batch = batches.first else {
+            reconciliation = nil
+            drainQueries()
+            return
+        }
+        // Revalidate before each page and retry. A read, deletion or rerun can race an earlier page.
+        let requested = batch.filter { receipt in
+            guard let entry = state?.entries[receipt.sessionId] else { return false }
+            return entry.unread && entry.receipt == receipt
+        }
+        guard let first = requested.first else {
+            DispatchQueue.main.async { [weak self] in
+                self?.queryNext(scope, batches.dropFirst(), token, retry: true)
+            }
+            return
+        }
+        queryReads(scope, first.deviceId, requested.map(\.sessionId)) { [weak self] result in
+            guard let self, self.reconciliation == token, self.scope == scope else { return }
+            var changed = false
+            for receipt in result ?? [] where requested.contains(receipt) {
+                guard let entry = self.state?.entries[receipt.sessionId], entry.receipt == receipt else { continue }
+                if self.applyRead(to: entry) { changed = true }
+            }
+            if changed {
+                self.publish()
+                self.persist()
+            }
+            let repeatBatch = result == nil && retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + (repeatBatch ? 2 : 0)) { [weak self] in
+                self?.queryNext(scope, repeatBatch ? batches : batches.dropFirst(), token, retry: !repeatBatch)
+            }
+        }
+    }
+
+    private func update(_ sessions: [RemoteSessionSummary], read: Bool, locallyCreatedIDs: Set<String> = [],
+                        checkNewCompletions: Bool = false) {
         var changed = 0
-        for session in sessions {
-            if let entry = state?.observe(session, read: read, locallyCreated: locallyCreatedIDs.contains(session.sessionId)) {
+        for var session in sessions {
+            let receipt = session.run.map {
+                RemoteReadReceipt(deviceId: session.deviceId, sessionId: session.sessionId, runId: $0.runId)
+            }
+            if !allowsRemoteReads {
+                session.lastReadRunId = nil
+            } else if let receipt, session.run?.status == "succeeded", earlyReads.contains(receipt) {
+                session.lastReadRunId = receipt.runId
+            }
+            let previous = checkNewCompletions ? state?.entries[session.sessionId]?.receipt : nil
+            if let entry = state?.observe(session, read: read, locallyCreated: locallyCreatedIDs.contains(session.sessionId),
+                                          queueRead: allowsRemoteReads) {
+                if checkNewCompletions, entry.unread, let receipt = entry.receipt, previous != receipt {
+                    checks.insert(receipt)
+                }
                 dirty[entry.sessionId] = entry
                 changed += 1
+            }
+            if let receipt, session.lastReadRunId == receipt.runId,
+               let current = state?.entries[session.sessionId], current.completed,
+               current.deviceId == receipt.deviceId, current.runId == receipt.runId {
+                earlyReads.remove(receipt)
+                // A stale catalog version can still carry a valid acknowledgement for this exact run.
+                if applyRead(to: current) { changed += 1 }
             }
         }
         if changed > 0 {
@@ -624,6 +848,7 @@ final class RemoteSessionReadTracker {
             RemoteSyncDiagnostics.record("session_read_state changed source=\(read ? "displayed" : "summary") count=\(changed)")
         }
         persist()
+        if checkNewCompletions { drainQueries() }
     }
 
     private func publish() {

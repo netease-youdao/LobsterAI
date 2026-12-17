@@ -5,7 +5,7 @@ import { formatCoworkErrorDetailText, parseCoworkErrorDetail } from '../../share
 import { RemoteReply, type RemoteReplyBlock,RemoteReplyBlockType } from '../../shared/remote/reply';
 import { stableJson } from './canonical';
 import { buildRemoteAnnotationParts, buildRemoteAnnotationText } from './remoteAnnotationText';
-import { redactReplyText, redactReplyValue, truncateRedactedChars } from './remoteTextRedaction';
+import { redactReplyText, redactReplyValue, truncateRedactedBytes, truncateRedactedChars } from './remoteTextRedaction';
 
 export { redactReplyText, redactReplyValue, trimTrailingUnsafeReplyText, truncateRedactedBytes, truncateRedactedChars } from './remoteTextRedaction';
 
@@ -101,6 +101,14 @@ export function replyToolState(type: string, metadata: Record<string, any>): str
   if (type !== 'tool_result' || metadata.isStreaming === true || metadata.isFinal === false) return 'running';
   return metadata.isError === true || Boolean(metadata.error) ? 'failed' : 'succeeded';
 }
+// A contentRef is immutable and cannot receive append deltas. Keep a bounded, UTF-8
+// aligned inline prefix while streaming. Only the final projection seals the full bytes.
+export function streamingReplyPrefix(text: string, type: string): string {
+  const step = RemoteReply.InlineBytes / 2;
+  const limit = type === RemoteReplyBlockType.Thinking ? RemoteReply.InlineBytes : 4 * RemoteReply.ChunkBytes;
+  return truncateRedactedBytes(text, Math.min(limit, Math.floor(Buffer.byteLength(text) / step) * step));
+}
+
 /** Chunk on Unicode scalar boundaries; byte offsets always use UTF-8, never JS string length. */
 export function replyChunks(text: string): Array<{ sha256: string; sizeBytes: string; text: string }> {
   const result: Array<{ sha256: string; sizeBytes: string; text: string }> = [];

@@ -2,6 +2,7 @@ import Lottie from 'lottie-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { EXIT_PLAN_MODE_TOOL_NAME } from '../../../shared/cowork/constants';
 import mediaGeneratingAnimation from '../../assets/lottie/media-generating.json';
 import { i18nService } from '../../services/i18n';
 import { selectIsStreaming } from '../../store/selectors/coworkSelectors';
@@ -46,6 +47,7 @@ import {
   type ToolGroupItem,
   truncatePreview,
 } from './messageDisplayUtils';
+import ProposedPlanBlock from './ProposedPlanBlock';
 
 // ── ToolCallGroup ────────────────────────────────────────────────────────────
 
@@ -361,6 +363,31 @@ const ToolCallGroup: React.FC<{
   if (mediaTaskPresentation?.showCard) {
     return <MediaTaskCard details={mediaTaskPresentation.details} startedAt={mediaTaskPresentation.startedAt}
       input={toolInput && typeof toolInput === 'object' ? toolInput as Record<string, unknown> : undefined} />;
+  }
+
+  if (rawToolName === EXIT_PLAN_MODE_TOOL_NAME) {
+    const planMarkdown = toolInput && typeof toolInput === 'object' && typeof (toolInput as Record<string, unknown>).plan === 'string'
+      ? ((toolInput as Record<string, unknown>).plan as string).trim()
+      : '';
+    if (planMarkdown) {
+      const resultText = typeof displayToolResult === 'string' ? displayToolResult.toLowerCase() : '';
+      const statusLabel = !toolResult
+        ? i18nService.t('coworkPlanStatusPending')
+        : isToolError
+          ? i18nService.t('coworkPlanStatusRevision')
+          : resultText.includes('dismissed')
+            ? i18nService.t('coworkPlanStatusDismissed')
+            : i18nService.t('coworkPlanStatusApproved');
+      return (
+        <div className="my-2">
+          <ProposedPlanBlock
+            content={planMarkdown}
+            onImageClick={() => undefined}
+            statusLabel={statusLabel}
+          />
+        </div>
+      );
+    }
   }
 
   if (variant === ActivityEntryVariant.Row) {

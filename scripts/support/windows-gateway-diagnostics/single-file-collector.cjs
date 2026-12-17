@@ -9,16 +9,17 @@ const path = require('node:path');
 // cmd.exe runs these lines and exits before the PowerShell part; PowerShell
 // reads the whole file as UTF-8 and sees these lines as one block comment.
 // Bypass matches collect.cmd: the Defender and Storage modules load format files.
-function batchHeader(title) {
+function batchHeader(title, useSystemPolicy = false) {
   if (!/^[\x20-\x7e]+$/.test(title)) throw new Error('The window title must be printable ASCII for cmd.exe.');
+  const flags = useSystemPolicy ? '-NonInteractive' : '-ExecutionPolicy Bypass';
   return [
     // A batch label (ignored by cmd.exe) that opens a PowerShell block comment.
     '<# : LobsterAI diagnostics launcher',
     '@echo off',
-    'setlocal',
+    useSystemPolicy ? 'setlocal DisableDelayedExpansion' : 'setlocal',
     `title ${title}`,
     'set "LOBSTERAI_DIAG_SELF=%~f0"',
-    '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$source = [IO.File]::ReadAllText($env:LOBSTERAI_DIAG_SELF, [Text.Encoding]::UTF8); & ([ScriptBlock]::Create($source))"',
+    `"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile ${flags} -Command "$source = [IO.File]::ReadAllText($env:LOBSTERAI_DIAG_SELF, [Text.Encoding]::UTF8); & ([ScriptBlock]::Create($source))"`,
     'set "DIAG_EXIT=%ERRORLEVEL%"',
     'if not "%DIAG_EXIT%"=="0" echo Diagnostic collection ended with code %DIAG_EXIT%. Please send a screenshot of this window to support.',
     'echo.',
@@ -40,9 +41,9 @@ function splitParamBlock(source, fileName = 'The collector') {
 }
 
 /**
- * @param {{ sourceDir: string, collectorFile: string, probeFile: string, probeVariable: string, title: string }} options
+ * @param {{ sourceDir: string, collectorFile: string, probeFile: string, probeVariable: string, title: string, useSystemPolicy?: boolean }} options
  */
-function buildSingleFileCollector({ sourceDir, collectorFile, probeFile, probeVariable, title }) {
+function buildSingleFileCollector({ sourceDir, collectorFile, probeFile, probeVariable, title, useSystemPolicy }) {
   const collector = readText(path.join(sourceDir, collectorFile));
   const common = readText(path.join(sourceDir, 'diagnostic-common.ps1'));
   const probe = readText(path.join(sourceDir, probeFile));
@@ -50,7 +51,7 @@ function buildSingleFileCollector({ sourceDir, collectorFile, probeFile, probeVa
   if (/^'@/m.test(probe)) throw new Error('The probe cannot be embedded in a PowerShell here-string.');
   const [params, body] = splitParamBlock(collector, collectorFile);
   const text = [
-    ...batchHeader(title),
+    ...batchHeader(title, useSystemPolicy),
     params.trimEnd(),
     `${probeVariable} = @'`,
     probe.trimEnd(),

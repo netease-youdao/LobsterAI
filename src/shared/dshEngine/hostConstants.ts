@@ -51,9 +51,12 @@ export const HTML_RENDER_LIMITS = {
   DefaultTimeoutMs: 60_000,
 } as const;
 export const DSH_DELEGATE_AGENT_TOOL = 'delegate_agent';
+export const DSH_DELIVER_FILE_TOOL = 'lobster_deliver_file' as const;
+export const DSH_ARTIFACTS_DIR_ENV = 'DSH_ARTIFACTS_DIR' as const;
 export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
+export const DSH_BRIDGE_DELIVERY_WITNESS_PATH = '/dsh-bridge/delivery-witness';
 
 export const RetainedImPlatform = {
   Feishu: 'feishu',
@@ -128,6 +131,8 @@ export type DshMcpTransport = typeof DshMcpTransport[keyof typeof DshMcpTranspor
 export const DshOpsAction = {
   Health: 'health',
   SyncProviders: 'syncProviders',
+  ListCatalogModels: 'listCatalogModels',
+  TestProviderConnection: 'testProviderConnection',
   SyncMcpServers: 'syncMcpServers',
   SyncSkillsPolicy: 'syncSkillsPolicy',
   SyncMemoryPolicy: 'syncMemoryPolicy',
@@ -137,6 +142,7 @@ export const DshOpsAction = {
   ApplyModelOperation: 'applyModelOperation',
   InspectModelOperation: 'inspectModelOperation',
   InspectRemoteTurn: 'inspectRemoteTurn',
+  InspectUserTerminal: 'inspectUserTerminal',
   InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
   CancelRemoteTurn: 'cancelRemoteTurn',
@@ -144,6 +150,9 @@ export const DshOpsAction = {
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',
+  PluginToolChoices: 'pluginToolChoices',
+  WorkbenchModelSource: 'workbenchModelSource',
+  PluginRecoveryIdle: 'pluginRecoveryIdle',
   BindSessionContext: 'bindSessionContext',
   DeleteSessionFiles: 'deleteSessionFiles',
   SyncHostTools: 'syncHostTools',
@@ -174,6 +183,12 @@ export const DshSessionIdleReason = {
   JournalIdle: 'journal_idle',
 } as const;
 export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshSessionIdleReason];
+
+export const DshStepContextSource = {
+  CuaActivity: 'cua-activity',
+  PtcMode: 'ptc-mode',
+} as const;
+export type DshStepContextSource = typeof DshStepContextSource[keyof typeof DshStepContextSource];
 
 export const DshRemoteTurnUnknownReason = {
   InvalidPayload: 'invalid_payload',
@@ -223,6 +238,7 @@ export const DEFAULT_DSH_PERMISSION_PRESET: DshPermissionPreset = DshPermissionP
 export const DEFAULT_DSH_AGENT_PRESET_ID = 'lobsterai';
 export const DSH_BUILTIN_DEVELOPER_AGENT_PRESET_IDS = [
   'standard',
+  'chat',
   'ptc',
   'minimal',
   'cordis',
@@ -327,6 +343,16 @@ export const DshPluginUpdateKind = {
 export type DshPluginUpdateKind =
   typeof DshPluginUpdateKind[keyof typeof DshPluginUpdateKind];
 
+export const DshPluginHealth = {
+  Running: 'running',
+  Starting: 'starting',
+  Partial: 'partial',
+  Failed: 'failed',
+  Unverified: 'unverified',
+  Disabled: 'disabled',
+} as const;
+export type DshPluginHealth = typeof DshPluginHealth[keyof typeof DshPluginHealth];
+
 export const DshPluginAvailability = {
   Installation: 'installation',
   Profile: 'profile',
@@ -365,7 +391,9 @@ export const DshHostIpc = {
   GetWebUrl: 'dshHost:getWebUrl',
   OpenEcosystemView: 'dshHost:openEcosystemView',
   CloseEcosystemView: 'dshHost:closeEcosystemView',
+  PluginRecovery: 'dshHost:pluginRecovery',
   ListPlugins: 'dshHost:listPlugins',
+  ListDesktopPlugins: 'dshHost:listDesktopPlugins',
   ListPluginModels: 'dshHost:listPluginModels',
   ListAgentPresets: 'dshHost:listAgentPresets',
   ListPluginSkills: 'dshHost:listPluginSkills',

@@ -32,12 +32,17 @@ export const RemoteSocketStage = {
   Online: 'online',
 } as const;
 export type RemoteSocketStage = typeof RemoteSocketStage[keyof typeof RemoteSocketStage];
+export const RemoteSocketCloseCode = {
+  ServiceRestart: 1012, TryAgainLater: 1013, AuthorizationChanged: 4403, Replaced: 4409, PolicyViolation: 4410,
+} as const;
 export const RemoteSocketCloseReason = {
   Closed: 'SOCKET_CLOSED',
+  AuthorizationDenied: 'SOCKET_AUTHORIZATION_DENIED',
   UpgradeRejected: 'SOCKET_UPGRADE_REJECTED',
   TransportError: 'SOCKET_TRANSPORT_ERROR',
   HandshakeTimeout: 'SOCKET_HANDSHAKE_TIMEOUT',
   HeartbeatTimeout: 'SOCKET_HEARTBEAT_TIMEOUT',
+  HeartbeatUnanswered: 'SOCKET_HEARTBEAT_UNANSWERED',
   HeartbeatFailed: 'SOCKET_HEARTBEAT_FAILED',
   ProtocolError: 'SOCKET_PROTOCOL_ERROR',
   PayloadTooLarge: 'SOCKET_PAYLOAD_TOO_LARGE',
@@ -50,13 +55,28 @@ export const RemoteSocketCloseReason = {
   AccessChanged: 'SOCKET_ACCESS_CHANGED',
 } as const;
 export type RemoteSocketCloseReason = typeof RemoteSocketCloseReason[keyof typeof RemoteSocketCloseReason];
+/** Only a fixed denial can make a legacy ambiguous close more restrictive. Never forward peer text. */
+export function remoteSocketPeerCloseReason(code: number, reason: unknown): RemoteSocketCloseReason {
+  if (code === RemoteSocketCloseCode.AuthorizationChanged && (reason === 'Device revoked' || reason === 'Authorization denied')) {
+    return RemoteSocketCloseReason.AuthorizationDenied;
+  }
+  return RemoteSocketCloseReason.Closed;
+}
 export interface RemoteSocketCloseDiagnostic {
   opened?: boolean;
   wasClean?: boolean;
   reason?: RemoteSocketCloseReason;
   httpStatus?: number;
+  retryAfterMs?: number;
   requestId?: string;
   systemCode?: string;
+}
+export function remoteRetryAfterMs(header: string | null): number | undefined {
+  if (header === null) return undefined;
+  const value = header.trim();
+  const delay = /^\d+$/u.test(value) ? Number(value) * 1000
+    : /GMT$/iu.test(value) ? Math.max(0, Date.parse(value) - Date.now()) : Number.NaN;
+  return Number.isSafeInteger(delay) && delay <= Number.MAX_SAFE_INTEGER - Date.now() ? delay : undefined;
 }
 const transportSystemCodes = new Set([
   'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
@@ -79,6 +99,10 @@ export function sanitizeRemoteSocketCloseDiagnostic(raw: unknown): RemoteSocketC
   if (typeof value.wasClean === 'boolean') clean.wasClean = value.wasClean;
   if (typeof value.reason === 'string' && socketCloseReasons.has(value.reason)) clean.reason = value.reason as RemoteSocketCloseReason;
   if (typeof value.httpStatus === 'number' && Number.isInteger(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599) clean.httpStatus = value.httpStatus;
+  if ((clean.httpStatus === 429 || (clean.httpStatus ?? 0) >= 500) && typeof value.retryAfterMs === 'number'
+    && Number.isSafeInteger(value.retryAfterMs) && value.retryAfterMs >= 0 && value.retryAfterMs <= Number.MAX_SAFE_INTEGER - Date.now()) {
+    clean.retryAfterMs = value.retryAfterMs;
+  }
   if (typeof value.requestId === 'string' && uuidPattern.test(value.requestId)) clean.requestId = value.requestId;
   const systemCode = remoteTransportSystemCode(value.systemCode);
   if (systemCode) clean.systemCode = systemCode;
@@ -103,7 +127,8 @@ export const RemoteNetworkFailure = {
   RestartBudget: 'REMOTE_NETWORK_RESTART_BUDGET', SocketNotReady: 'REMOTE_NETWORK_SOCKET_NOT_READY',
 } as const;
 export type RemoteNetworkFailure = typeof RemoteNetworkFailure[keyof typeof RemoteNetworkFailure];
-export type RemoteNetworkLane = 'control' | 'live' | 'background';
+export const RemoteNetworkLane = { Control: 'control', Live: 'live', Background: 'background' } as const;
+export type RemoteNetworkLane = typeof RemoteNetworkLane[keyof typeof RemoteNetworkLane];
 export const remoteNetworkCapacities = { control: 3, live: 2, background: 1 } as const;
 /** Only immutable input asset downloads use binary IPC; errors keep the JSON response contract. */
 export function remoteNetworkBinaryDownload(url: string, method = 'GET'): boolean {
@@ -114,16 +139,20 @@ export function remoteNetworkBinaryDownload(url: string, method = 'GET'): boolea
 /** Keep the supervisor and worker on the same physical admission policy. */
 export function remoteNetworkRequestLane(url: string, method = 'GET'): RemoteNetworkLane {
   const path = new URL(url).pathname;
-  if (remoteNetworkBinaryDownload(url, method) || remoteNetworkUploadBytes(url, method)) return 'background';
+  if (path === '/api/remote/v1/automation-history/follow-up') return RemoteNetworkLane.Control;
+  if (path === '/api/remote/v1/automation-history') return RemoteNetworkLane.Background;
+  if (remoteNetworkBinaryDownload(url, method) || remoteNetworkUploadBytes(url, method)) return RemoteNetworkLane.Background;
   // A download must never occupy the permit needed to renew its preparation lease or report its result.
-  if (method.toUpperCase() === 'POST' && /^\/api\/remote\/v1\/input-preparations\/[^/]+\/(?:renew|result)$/u.test(path)) return 'control';
-  if (method.toUpperCase() === 'GET' && /^\/api\/remote\/v[12]\/devices\/[^/]+\/input-preparations$/u.test(path)) return 'background';
+  if (method.toUpperCase() === 'POST' && /^\/api\/remote\/v1\/input-preparations\/[^/]+\/(?:renew|result)$/u.test(path)) return RemoteNetworkLane.Control;
+  if (method.toUpperCase() === 'GET' && /^\/api\/remote\/v[12]\/devices\/[^/]+\/input-preparations$/u.test(path)) return RemoteNetworkLane.Background;
   const receipt = method.toUpperCase() === 'GET' && (/^\/api\/remote\/v3\/sync\/(?:state|(?:recoveries|live-projections|mode-activations)\/[^/]+)$/u.test(path)
     || /^\/api\/remote\/v1\/sync\/imports\/[^/]+$/u.test(path));
   const abort = /^\/api\/remote\/(?:v3\/sync\/recoveries|v1\/sync\/imports)\/[^/]+\/abort$/u.test(path);
   const control = receipt || abort || /\/(?:control|commands|connection-tickets|capabilities|mode-activations|device-connections|device-connection-operations)(?:\/|$)/u.test(path)
     || /\/devices\/(?:register|connections|[^/]+\/connection\/(?:remove|resume))(?:\/|$)/u.test(path);
-  return control ? 'control' : /\/(?:live-projections|sessions|devices)(?:\/|$)/u.test(path) && !/\/(?:files|contents)\//u.test(path) ? 'live' : 'background';
+  if (control) return RemoteNetworkLane.Control;
+  return /\/(?:live-projections|sessions|devices)(?:\/|$)/u.test(path) && !/\/(?:files|contents)\//u.test(path)
+    ? RemoteNetworkLane.Live : RemoteNetworkLane.Background;
 }
 export function remoteNetworkFailureValue(value: unknown): RemoteNetworkFailure | null {
   return typeof value === 'string' && Object.values(RemoteNetworkFailure).some(code => code === value) ? value as RemoteNetworkFailure : null;

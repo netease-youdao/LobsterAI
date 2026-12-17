@@ -18,11 +18,13 @@ import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGat
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
-import { isCloudSyncExcludedSession, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
+import { isCloudSyncExcludedOwnershipSource, isCloudSyncExcludedSession, preserveImOrigins, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, initializeRemoteDeletionSync, isRemoteDeletionSettled, reconcileRemoteDeletionSync, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
+import { initializeDeliveryReceipts } from './remoteDeliveryLedger';
+import { matchesProjectedArtifact } from './remoteDeliveryOutcome';
 import { ensureRecentDesktopInputJobs } from './remoteDesktopInputJobs';
 import { samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { RemoteHistoryStore } from './remoteHistoryStore';
@@ -36,7 +38,7 @@ import { hasNoRemotePublicationAuthority } from './remotePublicationEvidence';
 import { RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
 import { type QuestionEvidenceAuthenticator,questionIdSql,questionSessionSql, RemoteQuestionEvidence, remoteQuestionEvidenceDigest } from './remoteQuestionEvidence';
 import { replyInputModel, replyMessageModelLabel, type ReplyModelPresetNames,replyModelPresetNames } from './remoteReplyModel';
-import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
+import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, streamingReplyPrefix, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
 import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSequence } from './remoteRetention';
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
 import { fitExpertSessionPreview, SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
@@ -232,6 +234,48 @@ export class RemoteStore {
   private approvalProjectionSupported = false;
   private questionProjectionSupported = false;
   private inputProjectionSupported = false;
+  private permissionSupported = false;
+  private permissionDefault?: string;
+
+  get projectedPermissionDefault(): string | undefined {
+    return this.permissionSupported ? this.permissionDefault : undefined;
+  }
+
+  setPermissionProjectionSupported(enabled: boolean): void {
+    const key = `permissionProjectionMode:${this.projectionIdentity?.key || 'default'}`;
+    const previous = this.get<string>(key) || null;
+    const next = enabled ? this.permissionDefault ?? null : null;
+    this.permissionSupported = enabled;
+    if (previous !== next) {
+      this.transaction(() => {
+        const inherited = previous && next
+          ? this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=? AND permission_preset IS NULL') : null;
+        for (const { session_id } of this.projectionSessions()) {
+          if (inherited) {
+            if (inherited.get(session_id)) this.permissionChanged(session_id);
+          } else {
+            this.markProjectionDirty(session_id);
+            touchAvailabilityControl(this.db, session_id);
+          }
+        }
+        this.put(key, next);
+      });
+    }
+  }
+
+  setPermissionDefault(preset: string): void {
+    if (this.permissionDefault === preset) return;
+    this.permissionDefault = preset;
+    if (this.permissionSupported) {
+      this.setPermissionProjectionSupported(true);
+      // There may be no inherited sessions to dirty on a new desktop.
+      this.afterCommit(() => this.wake(true));
+    }
+  }
+
+  permissionChanged(sessionId: string): void {
+    this.bumpControl(sessionId);
+  }
   private replyModelLabelSupported = false;
   private modelPresetNames?: ReplyModelPresetNames;
   private fileProjectionSupported = false;
@@ -307,6 +351,7 @@ export class RemoteStore {
     }
     initializeAvailabilitySource(db);
     initializeRemoteDeletionSync(db);
+    initializeDeliveryReceipts(db);
     // Upgrade old triggers before any local mutation; optional projections must never own core writes.
     db.transaction(() => {
       for (const table of ['cowork_sessions', 'cowork_messages']) {
@@ -368,6 +413,7 @@ export class RemoteStore {
     this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
     this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
     this.questionEvidence = new RemoteQuestionEvidence(this);
+    preserveImOrigins(db);
     try { prunePristineExcludedRemoteSyncRows(db); }
     catch (error) { console.warn('[RemoteSync] Pristine automation sync pruning deferred', error); }
     if (!options.deferSynchronization) {
@@ -523,6 +569,8 @@ export class RemoteStore {
     await this.projector?.settled();
   }
   configureDetachedProjection(work: ProjectionWork): void {
+    this.permissionSupported = !!work.permissionDefault;
+    this.permissionDefault = work.permissionDefault;
     this.modelPresetNames = work.modelPresetNames;
     this.replyModelLabelSupported = work.replyModelLabelSupported === true;
     this.taskCreditsProjectionSupported = work.taskCredits === true;
@@ -616,7 +664,7 @@ export class RemoteStore {
         const work: ProjectionWork = { annotationLanguage: getLanguage(), modelPresetNames: replyModelPresetNames(), questionEvidenceDigest: remoteQuestionEvidenceDigest(this.db), database: this.db.name, target: '', sessionId: id, owner: { ...this.enabledOwner },
           deviceId: this.projectionIdentity?.deviceId || sync.device_id, environment: this.fileEnvironment || this.projectionIdentity?.environment || null,
           agent: this.agentSummary?.(id, this.enabledOwner) || null, approval: this.approvalProjectionSupported, questions: this.questionProjectionSupported,
-          replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
+          permissionDefault: this.projectedPermissionDefault, replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
         this.projectionTargetContexts.set(work, stableJson(activeRemoteSyncTargetContext(this, work.owner)));
         this.projectionFaultEpochs.set(work, projectionFault(this.db, id)?.epoch ?? null);
         // Rotate after service: a continuously dirty old task must not monopolize
@@ -642,7 +690,7 @@ export class RemoteStore {
       && this.canProjectTask(work.sessionId) && !this.isSyncClosed(work.sessionId) && sameOwner(work.owner, this.enabledOwner) && sameOwner(this.owner(work.sessionId), work.owner)
       && (!work.annotationLanguage || work.annotationLanguage === getLanguage())
       && (!work.modelPresetNames || stableJson(work.modelPresetNames) === stableJson(replyModelPresetNames()))
-      && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
+      && work.permissionDefault === this.projectedPermissionDefault && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
       && (work.replyModelLabelSupported === true) === this.replyModelLabelSupported
       && (work.taskCredits === true) === this.taskCreditsProjectionSupported
       && work.files === this.fileProjectionSupported && work.reply === this.replyProjectionSupported && (work.deletions === true) === this.deletionProjectionSupported
@@ -1025,16 +1073,20 @@ export class RemoteStore {
     };
   }
 
+  pendingDecisionStatus(sessionId: string, runId: string): RemoteRunStatusValue | null {
+    const pending = [...this.currentDecisionValues<any>(`approval:${sessionId}:`, sessionId, runId), ...this.currentDecisionValues<any>(`localApprovalBlocker:${sessionId}:`, sessionId, runId)]
+      .filter(approval => approval.runId === runId && approval.status === 'pending');
+    const questions = this.questionStates(sessionId, runId).filter(question => question.status === 'pending');
+    return pending.some(approval => approval.resolution?.phase === 'unknown') || questions.some(question => question.resolution.phase === 'unknown') ? RemoteRunStatus.Reconciling
+      : pending.some(approval => approval.requiresLocalAction && (!approval.resolution || approval.resolution.phase === 'idle')) ? RemoteRunStatus.WaitingLocal
+      : questions.length ? RemoteRunStatus.WaitingLocal : pending.length ? RemoteRunStatus.WaitingApproval : null;
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
-    const pending = [...this.currentDecisionValues<any>(`approval:${sessionId}:`, sessionId, run.runId), ...this.currentDecisionValues<any>(`localApprovalBlocker:${sessionId}:`, sessionId, run.runId)]
-      .filter(approval => approval.runId === run.runId && approval.status === 'pending');
-    const questions = this.questionStates(sessionId, run.runId).filter(question => question.status === 'pending');
     const canMarkRunning = engineRunning && run.status !== RemoteRunStatus.Reconciling;
-    const status = pending.some(approval => approval.resolution?.phase === 'unknown') || questions.some(question => question.resolution.phase === 'unknown') ? RemoteRunStatus.Reconciling
-      : pending.some(approval => approval.requiresLocalAction && (!approval.resolution || approval.resolution.phase === 'idle')) ? RemoteRunStatus.WaitingLocal
-      : questions.length ? RemoteRunStatus.WaitingLocal : pending.length ? RemoteRunStatus.WaitingApproval : canMarkRunning ? RemoteRunStatus.Running : null;
+    const status = this.pendingDecisionStatus(sessionId, run.runId) ?? (canMarkRunning ? RemoteRunStatus.Running : null);
     if (status) this.updateRun(sessionId, status);
   }
   setAgentSummaryResolver(resolver: ((sessionId: string, owner: RemoteOwner) => RemoteAgentSummary | null) | null): void {
@@ -1307,7 +1359,7 @@ export class RemoteStore {
   }
   assignNew(sessionId: string, owner: RemoteOwner | null, source: string, parentId?: string, publicationSourceId?: string, syncEnabled = true): void {
     if (owner && (!this.db.inTransaction || this.depth === 0)) throw new Error('Ownership must be recorded in the creation transaction');
-    if (source === 'bound_automation') this.publicationOrigins.inheritAutomationSession(sessionId, publicationSourceId, owner);
+    if (isCloudSyncExcludedOwnershipSource(source)) this.publicationOrigins.inheritAutomationSession(sessionId, publicationSourceId, owner);
     else if (!owner || syncEnabled || isCloudSyncExcludedSession(this.db, sessionId)) {
       this.publicationOrigins.capture(RemotePublicationKind.Session, sessionId, owner, parentId);
     }
@@ -1856,6 +1908,15 @@ export class RemoteStore {
         record.payload.message.ordinal = previous.ordinal;
         record.payload.message.runId = previous.runId;
         record.payload.message.commandId = previous.commandId;
+        const next = record.payload.message;
+        // Backpressure only for growing body checkpoints. Final, rewritten, tool
+        // and control records must always be projected, even without an ACK.
+        if (this.replyProjectionSupported && next.role === 'assistant' && next.status === 'streaming'
+          && previous.status === next.status && previous.blocks.length === 1 && next.blocks.length === 1
+          && next.blocks[0].type === RemoteReplyBlockType.Markdown && typeof previous.blocks[0].text === 'string'
+          && typeof next.blocks[0].text === 'string' && Buffer.byteLength(next.blocks[0].text) > RemoteReply.InlineBytes
+          && next.blocks[0].text.length > previous.blocks[0].text.length && next.blocks[0].text.startsWith(previous.blocks[0].text)
+          && this.db.prepare('SELECT 1 FROM remote_outbox WHERE session_id=? LIMIT 1').get(sessionId)) return;
       }
     }
     if (old && record.payload.tool) {
@@ -1925,7 +1986,8 @@ export class RemoteStore {
     const foreignRuns = new Set(targetHistory?.runIds || []);
     const storedRun = this.run(sessionId);
     const run = storedRun && !foreignRuns.has(storedRun.runId) && this.get<boolean>(`runPublished:${storedRun.runId}`) !== false ? storedRun : null;
-    const previous = summaryOnly ? this.db.prepare("SELECT record_json FROM remote_projection WHERE session_id=? AND object_key='session'").get(sessionId) as { record_json: string } | undefined : undefined;
+    const previous = summaryOnly || this.replyProjectionSupported && run && !terminal.has(run.status)
+      ? this.db.prepare("SELECT record_json FROM remote_projection WHERE session_id=? AND object_key='session'").get(sessionId) as { record_json: string } | undefined : undefined;
     summaryOnly = summaryOnly && Boolean(previous);
     const messages = summaryOnly ? [] : this.db.prepare('SELECT * FROM cowork_messages WHERE session_id=? ORDER BY sequence,created_at,id').all(sessionId) as any[];
     const visible = messages.filter(row => this.replyProjectionSupported ? isPublicReplyMessage(row) : publicMessage(row));
@@ -1958,15 +2020,32 @@ export class RemoteStore {
     const deferTerminal = this.replyProjectionSupported && !summaryOnly && run && terminal.has(run.status) && publishedRunIds.has(run.runId);
     const deferred: Array<{ key: string; record: ProjectionRecord }> = [];
     const recordState = (key: string, record: ProjectionRecord): void => { if (deferTerminal) deferred.push({ key, record }); else this.record(sessionId, key, record); };
+    const taskUsage = this.currentTaskUsage(sessionId);
     const summary = fitExpertSessionPreview({
       sessionId: this.sync(sessionId)?.session_id, title: syncedSessionTitle(publicText(s.title), Boolean(s.parent_session_id?.trim())), origin: this.get(`origin:${sessionId}`) || 'desktop',
       workspaceId: this.get(`workspace:${sessionId}`), preview: summaryOnly ? redactReplyText(JSON.parse(previous!.record_json).payload.session.preview || '') : preview(publicText(latestText)), createdAt: iso(s.created_at), updatedAt: iso(s.updated_at),
       ...(this.deletionProjectionSupported ? { deletionGuard: this.deletionGuard(sessionId) } : {}),
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,
-      ...(this.currentTaskUsage(sessionId) ? { taskUsage: this.currentTaskUsage(sessionId) } : {}),
+      ...(taskUsage ? { taskUsage } : {}),
       ...(this.inputProjectionSupported ? { inputVersion: this.inputVersion(sessionId), inputModel: this.get(`inputModel:${sessionId}`) } : {}),
+      ...(this.projectedPermissionDefault ? { permissionPreset: s.permission_preset || this.projectedPermissionDefault } : {}),
       ...(this.agentSummary && this.owner(sessionId) ? { agent: this.agentSummary(sessionId, this.owner(sessionId)!) } : {}),
     });
+    // A streaming write also bumps the session clock. Do not duplicate every
+    // append with a timestamp-only summary. Terminal and semantic updates always flow.
+    if (this.replyProjectionSupported && run && !terminal.has(run.status) && !summaryOnly) {
+      const previousSummary = previous && JSON.parse(previous.record_json).payload.session;
+      if (previousSummary) {
+        const priorUsage = previousSummary.taskUsage;
+        // The ledger source revision also advances on assistant deltas. Reuse
+        // the whole previous snapshot only when every business field matches.
+        if (taskUsage && priorUsage && stableJson({ ...taskUsage, updatedAt: priorUsage.updatedAt,
+          sourceVersion: priorUsage.sourceVersion }) === stableJson(priorUsage)) summary.taskUsage = priorUsage;
+        if (stableJson({ ...summary, updatedAt: previousSummary.updatedAt }) === stableJson(previousSummary)) {
+          summary.updatedAt = previousSummary.updatedAt;
+        }
+      }
+    }
     recordState('session', { eventType: 'session.upsert', payload: { session: summary } });
     for (const { value: historicalRun } of this.entries<RemoteRun>(`runHistory:${sessionId}:`)) {
       if (foreignRuns.has(historicalRun.runId)) continue;
@@ -2044,7 +2123,7 @@ export class RemoteStore {
       }
       const remoteArtifacts = this.fileProjectionSupported ? this.artifactProjection?.(sessionId, m.id) || [] : [];
       for (const artifact of artifacts.filter(a => a.last_message_id === m.id && isConversationArtifactFileName(a.file_name)
-        && !remoteArtifacts.some(value => value.localArtifactId === a.id))) blocks.push({ type: 'artifact', artifactId: artifact.id,
+        && !matchesProjectedArtifact(remoteArtifacts, a))) blocks.push({ type: 'artifact', artifactId: artifact.id,
         name: String(artifact.file_name).split(/[\\/]/).pop()!.slice(0, 128),
         mimeType: ({ pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', csv: 'text/csv', html: 'text/html' } as Record<string, string>)[String(artifact.extension).replace(/^\./, '').toLowerCase()] || 'application/octet-stream',
         sizeBytes: Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0 ? String(artifact.size_bytes) : null,
@@ -2061,15 +2140,19 @@ export class RemoteStore {
       }
       const modelLabel = this.replyModelLabelSupported && !foreignHistory && (!desktopInput || sameOwner(desktopInput.owner, this.owner(sessionId)))
         ? replyMessageModelLabel(this.db, sessionId, m, metadata, this.modelPresetNames, inputRun?.modelPresetId, foreignRuns) : null;
+      const activeRun = run && run.runId === metadata.remoteRunId;
+      const streaming = metadata.isStreaming && !(activeRun && terminal.has(run.status));
       const message: any = { ...(modelLabel ? { modelLabel } : {}), ...(turnUsage ? { turnUsage } : {}), messageId: m.id, ordinal: String(Math.max(1, m.sequence || 1)), revision: '0',
         runId: foreignHistory ? null : metadata.remoteRunId || null, commandId: foreignHistory ? null : metadata.remoteCommandId || null,
-        role: isTool ? 'tool' : this.replyProjectionSupported && m.type === 'system' ? 'notice' : m.type, status: metadata.isStreaming ? 'streaming' : 'complete', createdAt: iso(m.created_at),
+        role: isTool ? 'tool' : this.replyProjectionSupported && m.type === 'system' ? 'notice' : m.type, status: streaming ? 'streaming' : 'complete', createdAt: iso(m.created_at),
         ...(this.replyProjectionSupported ? { projectionVersion: RemoteReply.ProjectionVersion, displayOrdinal: String(displayIndex + 1) } : {}),
         contentState: 'complete', preview: isTool ? '' : preview(content), originalContentBytes: String(Buffer.byteLength(stableJson(blocks))), blocks,
         ...(this.inputProjectionSupported && !foreignHistory && (inputRun || ownDesktopInput?.inputModel) ? { inputModel: replyInputModel(m.type, metadata, inputRun?.inputModel ?? ownDesktopInput?.inputModel ?? null, this.modelPresetNames, inputRun?.modelPresetId) } : {}) };
       if (this.replyProjectionSupported) {
         for (const block of blocks) if (typeof block.text === 'string' && Buffer.byteLength(block.text) > RemoteReply.InlineBytes) {
-          if (Buffer.byteLength(block.text) > RemoteReply.MaximumContentBytes) {
+          if (streaming && activeRun && m.type === 'assistant') {
+            block.text = streamingReplyPrefix(block.text, block.type);
+          } else if (Buffer.byteLength(block.text) > RemoteReply.MaximumContentBytes) {
             // Keep the full source locally. The App receives an explicit overflow notice, never a silent truncation.
             message.contentState = 'desktop_only';
             message.contentUnavailableReason = 'CONTENT_LIMIT_EXCEEDED';

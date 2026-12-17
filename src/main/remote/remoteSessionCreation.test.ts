@@ -9,10 +9,11 @@ vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
+import { buildExternalDshMessageId, DshExternalMessagePartKind } from '../libs/agentEngine/dshExternalEventTranslator';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { reserveCoworkInput } from '../libs/cowork/coworkSubmissionService';
 import { createSessionFromHistory, historyRecoveryToken } from '../libs/cowork/historyRecovery';
@@ -33,10 +34,20 @@ const owner = { userId: '10001', scopeKey: 'personal' };
 const databases: Database.Database[] = [];
 const bridges: RemoteBridge[] = [];
 
-afterEach(() => {
-  for (const bridge of bridges.splice(0)) bridge.stop();
-  vi.restoreAllMocks();
+async function closeFixtures(): Promise<void> {
+  for (const bridge of bridges.splice(0)) await bridge.dispose();
   for (const db of databases.splice(0)) if (db.open) db.close();
+}
+
+async function removeFixtureDirectory(dir: string): Promise<void> {
+  // Windows cannot remove the SQLite files while either database is still open.
+  await closeFixtures();
+  rmSync(dir, { recursive: true, force: true });
+}
+
+afterEach(async () => {
+  try { await closeFixtures(); }
+  finally { vi.restoreAllMocks(); }
 });
 
 function fixture(file = ':memory:') {
@@ -329,7 +340,7 @@ it('rolls back a failed transcript page and recovers it once after reopening the
     expect(next.start).not.toHaveBeenCalled();
     next.bridge.stop();
     next.db.close();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it('isolates local goal messages and lifecycle from the previous run and preserves the next real prompt after reopening', async () => {
@@ -364,7 +375,7 @@ it('isolates local goal messages and lifecycle from the previous run and preserv
     expect(real.localReservation?.runId).toBeTruthy();
     expect(real.localReservation?.runId).not.toBe(old?.runId);
     expect(() => next.service.assertLocalGoalAvailable(id)).toThrow();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it('keeps a local steer attached to its original request across SQLite reopen and excludes it from control RPCs', async () => {
@@ -423,7 +434,7 @@ it('keeps a local steer attached to its original request across SQLite reopen an
     expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
     await recovered.cancel(id);
     expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it.each([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Interrupted])('admits a desktop follow-up after the completed stream has a matching %s outcome', async status => {
@@ -460,6 +471,229 @@ it.each([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Interrupted])('admit
   expect(query).toHaveBeenCalledWith(id, requestId, undefined);
 });
 
+function detachedDesktopTurn() {
+  const f = fixture();
+  const { store, remote, runtime } = f;
+  const { id } = store.createSession('Lost browser stream', tmpdir(), '', 'local', [], AgentId.Main, '', { owner });
+  const native = 'session-browser';
+  const requestId = 'desktop-original';
+  const run = remote.beginRun(id);
+  remote.prepareLocalDispatch(id);
+  remote.markExecutionDispatch(id, run.runId);
+  const binding = { gatewayBootId: DSH_REMOTE_BINDING_VERSION, sessionKey: native, runId: requestId,
+    remoteRunId: run.runId, transportStarted: true };
+  remote.put(`gatewayRun:${id}`, binding);
+  store.addMessage(id, { type: 'user', content: 'original', metadata: { requestId } });
+  store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + native, status: CoworkSessionStatusValue.Error });
+  remote.updateRun(id, RemoteRunStatus.Running);
+  remote.updateLocalApprovalBlocker(id, 'question', run.runId, true);
+  remote.updateLocalApprovalBlocker(id, 'question', null, false);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.WaitingLocal);
+  runtime.isSessionActive = vi.fn(() => false);
+  const terminal = { ...binding, status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+  return { ...f, id, native, requestId, run, binding, terminal };
+}
+
+function closingDesktopFixture() {
+  const f = detachedDesktopTurn();
+  f.store.updateSession(f.id, { status: CoworkSessionStatusValue.Completed });
+  f.remote.updateRun(f.id, RemoteRunStatus.Running);
+  const send = vi.fn(async () => ({ success: true }));
+  const submit = () => f.service.submit({ sessionId: f.id, submissionId: 'queued', prompt: 'continue' }, false, send);
+  return { ...f, submit, send };
+}
+
+it('holds one desktop follow-up across a late native completion and never retries the dispatch', async () => {
+  const { service, runtime, terminal, submit, send, id, remote } = closingDesktopFixture();
+  const query = vi.fn().mockResolvedValueOnce({ ...terminal, status: DshRemoteTurnStatus.Running, hasActiveRun: true })
+    .mockResolvedValue(terminal);
+  runtime.querySessionRecovery = query;
+  const result = submit();
+  expect(service.isSubmitting(id)).toBe(true);
+  expect((await submit()).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(await result).toEqual({ success: true });
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Succeeded);
+  expect(send).toHaveBeenCalledOnce();
+  expect(service.isSubmitting(id)).toBe(false);
+});
+
+it('a closing local stream releases a follow-up only after the exact terminal and adapter cleanup', async () => {
+  const { runtime, submit, send, id, requestId } = closingDesktopFixture();
+  runtime.isSessionActive = () => true;
+  const result = submit();
+  runtime.emit('runTermination', id, requestId, RemoteRunStatus.Succeeded);
+  expect(send).not.toHaveBeenCalled();
+  runtime.isSessionActive = () => false;
+  expect(await result).toEqual({ success: true });
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('stop cancels a waiting follow-up even when the original completion arrives afterwards', async () => {
+  const { runtime, service, submit, send, id, requestId } = closingDesktopFixture();
+  runtime.isSessionActive = () => true;
+  const result = submit();
+  service.cancelPendingFollowUp(id);
+  runtime.isSessionActive = () => false;
+  runtime.emit('runTermination', id, requestId, RemoteRunStatus.Succeeded);
+  expect(await result).toMatchObject({ success: false, cancelled: true });
+  expect(send).not.toHaveBeenCalled();
+  expect(service.isSubmitting(id)).toBe(false);
+});
+
+it('never transfers waiting input to another run, even if the successor also finished', async () => {
+  const { remote, runtime, id, submit, send } = closingDesktopFixture();
+  runtime.isSessionActive = () => true;
+  const result = submit();
+  remote.updateRun(id, RemoteRunStatus.Succeeded);
+  remote.beginRun(id);
+  remote.updateRun(id, RemoteRunStatus.Succeeded);
+  runtime.isSessionActive = () => false;
+  expect((await result).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('keeps an unproven follow-up unsent and never surfaces the remote protocol busy code', async () => {
+  const { runtime, submit, send, terminal, remote, id } = closingDesktopFixture();
+  const query = vi.fn().mockResolvedValueOnce({ ...terminal, sessionKey: 'other' })
+    .mockResolvedValue({ ...terminal, hasActiveRun: true });
+  runtime.querySessionRecovery = query;
+  expect(await submit()).toMatchObject({ success: false, error: expect.not.stringContaining('REMOTE_SESSION_BUSY') });
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Running);
+  expect(send).not.toHaveBeenCalled();
+  expect(query).toHaveBeenCalledTimes(2);
+});
+
+it('a stop issued while the observation opens cannot be overwritten by its late receipt', async () => {
+  const { id, runtime, remote, service, binding, run } = closingDesktopFixture();
+  remote.updateRun(id, RemoteRunStatus.Reconciling);
+  const opening = Promise.withResolvers<boolean>();
+  runtime.querySessionRecovery = vi.fn().mockResolvedValue({ ...binding, status: DshRemoteTurnStatus.Running, hasActiveRun: true });
+  runtime.restoreSessionObservation = vi.fn(() => opening.promise);
+  const result = service.reconcileSession(id);
+  await vi.waitFor(() => expect(runtime.restoreSessionObservation).toHaveBeenCalledOnce());
+  remote.put(`desktopStop:${id}`, { runId: run.runId, requestId: binding.runId });
+  opening.resolve(true);
+  expect(await result).toBe(false);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+});
+
+it('recovers a detached desktop question only after the original native turn ends and replays its missing reply once', async () => {
+  const { id, native, requestId, store, remote, runtime, service } = detachedDesktopTurn();
+  const toolName = 'mcp__lobster-browser__list_pages';
+  store.addMessage(id, { type: 'tool_use', content: toolName, metadata: { seq: 128, toolUseId: 'call', dshSessionId: native } });
+  const changed = vi.fn();
+  const callOps = vi.fn().mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running, hasActiveRun: true, records: [] })
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false, records: [
+      { type: 'tool/call', seq: 128, data: { name: toolName, callId: 'call' } },
+      { type: 'tool/result', seq: 129, data: { message: { callId: 'call', content: 'page closed' } } },
+      { type: 'tool/call', seq: 133, data: { name: toolName, callId: 'second-call' } },
+      { type: 'assistant/message', seq: 548, data: { message: { content: 'recovered reply' } } },
+    ] });
+  const evidence = new DshRemoteTurnEvidence(() => store, () => ({ callOps }) as unknown as DshTypertClient,
+    (session, nativeId, request, events) => applyDshTranscriptPage({
+      remote, getSession: store.getSession.bind(store), getTranscriptPageRows: store.getTranscriptPageRows.bind(store),
+      addMessage: store.addMessage.bind(store), updateSession: store.updateSession.bind(store),
+      runSessionTransaction: store.runSessionTransaction.bind(store), updateMessageContent: vi.fn(),
+    }, session, DSH_SESSION_ID_PREFIX + nativeId, request, events, changed));
+  runtime.querySessionRecovery = (session, request, _pid, check) => evidence.query(session, request, check);
+  const send = vi.fn(async () => ({ success: true }));
+  expect((await service.submit({ sessionId: id }, false, send)).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.WaitingLocal);
+  expect(await service.reconcileSession(id)).toBe(true);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Succeeded);
+  expect(store.getSession(id)?.status).toBe(CoworkSessionStatusValue.Completed);
+  expect(remote.get(`dshReplayCursor:${id}:${requestId}`)).toBe(548);
+  const messages = store.getSession(id)?.messages;
+  expect(messages?.map(message => message.content)).toEqual(['original', toolName, 'page closed', toolName, 'recovered reply']);
+  expect(messages?.[3].metadata?.isDshReplay).toBeUndefined();
+  expect(changed.mock.calls[1][0].metadata).toMatchObject({ seq: 133, isDshReplay: true });
+  expect(store.hasStoredMessage(buildExternalDshMessageId(native, 133, DshExternalMessagePartKind.ToolUse))).toBe(true);
+  expect(store.hasStoredMessage(buildExternalDshMessageId(native, 548, DshExternalMessagePartKind.Assistant))).toBe(true);
+  expect(changed).toHaveBeenCalledTimes(3);
+  expect(await service.submit({ sessionId: id }, false, send)).toEqual({ success: true });
+  expect(send).toHaveBeenCalledOnce();
+  expect(callOps).toHaveBeenCalledTimes(2);
+});
+
+it('treats an external end as a hint and verifies the bound desktop request before releasing a stale wait', async () => {
+  const { id, terminal, store, runtime, remote } = detachedDesktopTurn();
+  store.updateSession(id, { status: CoworkSessionStatusValue.Completed });
+  const query = vi.fn().mockResolvedValue(terminal);
+  runtime.querySessionRecovery = query;
+  runtime.emit('runTermination', id, '', RemoteRunStatus.Failed);
+  await vi.waitFor(() => expect(remote.run(id)?.status).toBe(RemoteRunStatus.Succeeded));
+  expect(query).toHaveBeenCalledExactlyOnceWith(id, terminal.runId, undefined, expect.any(Function));
+});
+
+it('does not recover a mobile command, a pending stop, a native decision or a different native session', async () => {
+  const { id, terminal, runtime, remote, service, store } = detachedDesktopTurn();
+  const query = vi.fn().mockResolvedValue(terminal);
+  runtime.querySessionRecovery = query;
+  for (const key of ['runCommand', 'pendingRunStop', 'desktopStop']) {
+    remote.put(`${key}:${id}`, 'pending');
+    runtime.emit('runTermination', id, '', RemoteRunStatus.Succeeded);
+    expect(await service.reconcileSession(id)).toBe(false);
+    remote.remove(`${key}:${id}`);
+  }
+  runtime.getPendingQuestions = vi.fn().mockReturnValueOnce([{ sessionId: id }]).mockReturnValue([]);
+  expect(await service.reconcileSession(id)).toBe(false);
+  runtime.listPendingPermissions = vi.fn().mockReturnValueOnce([{ sessionId: id }]).mockReturnValue([]);
+  expect(await service.reconcileSession(id)).toBe(false);
+  store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'different' });
+  expect(await service.reconcileSession(id)).toBe(false);
+  expect(query).not.toHaveBeenCalled();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.WaitingLocal);
+});
+
+it('ignores late proof after an account transition or replacement run, and coalesces concurrent probes', async () => {
+  const { id, terminal, runtime, remote, store } = detachedDesktopTurn();
+  let generation = 1;
+  const service = new SessionCommandService(store, runtime, () => owner, { getGeneration: () => generation });
+  const query = vi.fn().mockResolvedValue(terminal);
+  runtime.querySessionRecovery = query;
+  const first = service.reconcileSession(id);
+  expect(service.reconcileSession(id)).toBe(first);
+  generation++;
+  expect(await first).toBe(false);
+  expect(query).toHaveBeenCalledOnce();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.WaitingLocal);
+  const second = service.reconcileSession(id);
+  remote.updateRun(id, RemoteRunStatus.Interrupted);
+  const replacement = remote.beginRun(id);
+  expect(await second).toBe(false);
+  expect(remote.run(id)).toEqual(replacement);
+  expect(store.getSession(id)?.status).toBe(CoworkSessionStatusValue.Error);
+});
+
+it('preserves live turns, pending decisions, mismatched proofs and concurrent changes during detached recovery', async () => {
+  const { id, terminal, runtime, remote, service, run, store } = detachedDesktopTurn();
+  const query = vi.fn().mockResolvedValue(terminal);
+  runtime.querySessionRecovery = query;
+  runtime.isSessionActive = () => true;
+  expect(await service.reconcileSession(id)).toBe(false);
+  runtime.isSessionActive = () => false;
+  remote.updateLocalApprovalBlocker(id, 'pending', run.runId, true);
+  expect(await service.reconcileSession(id)).toBe(false);
+  expect(query).not.toHaveBeenCalled();
+  remote.updateLocalApprovalBlocker(id, 'pending', null, false);
+  for (const patch of [{ runId: 'different' }, { sessionKey: 'different' }, { gatewayBootId: 'legacy' },
+    { hasActiveRun: true }, { hasActiveRun: undefined }, { status: DshRemoteTurnStatus.Unknown }]) {
+    query.mockResolvedValueOnce({ ...terminal, ...patch });
+    expect(await service.reconcileSession(id)).toBe(false);
+  }
+  const pending = service.reconcileSession(id);
+  remote.updateLocalApprovalBlocker(id, 'new', run.runId, true);
+  expect(await pending).toBe(false);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.WaitingLocal);
+  remote.updateLocalApprovalBlocker(id, 'new', null, false);
+  remote.updateRun(id, RemoteRunStatus.Running);
+  expect(await service.reconcileSession(id)).toBe(true);
+  expect(store.getSession(id)?.status).toBe(CoworkSessionStatusValue.Completed);
+});
+
 it('acknowledges an engine-confirmed stop after committing the idle session and clearing the stop intent', async () => {
   const { bridge, store, remote, db } = fixture();
   await bridge.claim();
@@ -484,6 +718,27 @@ it('acknowledges an engine-confirmed stop after committing the idle session and 
   expect(await stop.request(id, requestId)).toBe(true);
   expect(onCommit).toHaveBeenCalledExactlyOnceWith(false, null, CoworkSessionStatusValue.Idle);
   expect(remote.run(id)?.status).toBe(DshRemoteTurnStatus.Cancelled);
+});
+
+it('finalizes a verified late child notice once even if the parent turn number did not advance', async () => {
+  const { remote, store, requestId, id } = closingDesktopFixture();
+  const callOps = vi.fn()
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running, turn: 2 })
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running, turn: 2, canFinalizeStop: true })
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false });
+  const client = { callOps } as unknown as DshTypertClient;
+  const stop = new DshDesktopStop({
+    store: () => remote, runSessionTransaction: operation => store.runSessionTransaction(operation),
+    owner: () => owner, route: () => RemoteEnvironment.Test, client: () => client,
+    evidence: new DshRemoteTurnEvidence(() => store, () => client),
+    settle: (sessionId, _, status) => remote.updateRun(sessionId, status),
+  });
+  expect(await stop.request(id, requestId)).toBe(true);
+  expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn, DshOpsAction.CancelDesktopTurn,
+  ]);
+  expect(remote.get(`desktopStop:${id}`)).toBeNull();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
 });
 
 it('persists a desktop stop while the Host is offline and rechecks the original owner and route before recovery', async () => {
@@ -528,7 +783,7 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
   } finally {
     open?.bridge.stop();
     if (open?.db.open) open.db.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeFixtureDirectory(dir);
   }
 });
 
@@ -579,7 +834,7 @@ it('isolates search, totals, detail and history recovery across accounts in a fi
     expect(remote.run(copy.id)).toBeNull();
     expect(remote.get(`inputFence:${a.id}`)).toMatchObject({ operationId: 'old-change' });
     expect(fixtureOwner.start).not.toHaveBeenCalled();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it.each([true, false])('recovers Turn 3 after failed follow-ups only when its own transcript is complete (complete=%s)', async complete => {
@@ -671,7 +926,7 @@ it.each([true, false])('recovers Turn 3 after failed follow-ups only when its ow
 
     f.bridge.stop();
     f.db.close();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it('continues an old desktop run in place only after the native boundary is revalidated', async () => {
@@ -722,5 +977,5 @@ it('continues an old desktop run in place only after the native boundary is reva
     await expect(continueLegacySession(f.store, id, token, deps)).rejects.toThrow();
     expect(deps.fork).toHaveBeenCalledTimes(3);
     f.bridge.stop(); f.db.close();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });

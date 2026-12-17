@@ -2,8 +2,12 @@ import { expect, test } from 'vitest';
 
 import {
   containsPlanModePrompt,
+  effectivePlanModeActive,
+  isPlanCommandPrompt,
   isPlanImplementationApproval,
+  parsePlanSlashCommand,
   PLAN_MODE_PROMPT_MARKER,
+  PlanSlashCommandKind,
 } from './planMode';
 
 test('detects explicit approval to implement a plan', () => {
@@ -25,4 +29,31 @@ test('detects the plan mode prompt marker', () => {
   expect(containsPlanModePrompt(`${PLAN_MODE_PROMPT_MARKER}\nRules`)).toBe(true);
   expect(containsPlanModePrompt('# Plan Mode Execution Override')).toBe(false);
   expect(containsPlanModePrompt('# Default Mode')).toBe(false);
+});
+
+test('parses /plan slash commands matching DSH dsh-plan-mode grammar', () => {
+  expect(parsePlanSlashCommand('/plan')).toEqual({ kind: PlanSlashCommandKind.Enter, message: '' });
+  expect(parsePlanSlashCommand('  /PLAN   ')).toEqual({ kind: PlanSlashCommandKind.Enter, message: '' });
+  expect(parsePlanSlashCommand('/plan off')).toEqual({ kind: PlanSlashCommandKind.Exit });
+  expect(parsePlanSlashCommand('/plan   OFF  ')).toEqual({ kind: PlanSlashCommandKind.Exit });
+  expect(parsePlanSlashCommand('/plan offline mode')).toEqual({
+    kind: PlanSlashCommandKind.Enter,
+    message: 'offline mode',
+  });
+  expect(parsePlanSlashCommand('/plan line 1\nline 2')).toEqual({
+    kind: PlanSlashCommandKind.Enter,
+    message: 'line 1\nline 2',
+  });
+  expect(parsePlanSlashCommand('/planning')).toBeNull();
+  expect(parsePlanSlashCommand('hello')).toBeNull();
+  expect(isPlanCommandPrompt('/plan off')).toBe(true);
+  expect(isPlanCommandPrompt('/planning')).toBe(false);
+});
+
+test('computes effective target plan state across queued transitions', () => {
+  expect(effectivePlanModeActive(null)).toBe(false);
+  expect(effectivePlanModeActive({ active: false, pending: false })).toBe(false);
+  expect(effectivePlanModeActive({ active: false, pending: true })).toBe(true);
+  expect(effectivePlanModeActive({ active: true, pending: false })).toBe(true);
+  expect(effectivePlanModeActive({ active: true, pending: true })).toBe(false);
 });

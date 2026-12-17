@@ -8,7 +8,7 @@ Thanks for helping improve LobsterAI. This guide covers setting up a development
 - [Tests and lint](#tests-and-lint)
 - [DeepSeek Harness runtime](#deepseek-harness-runtime)
 - [Packaging](#packaging)
-- [Mobile clients (iOS & Android)](#mobile-clients-ios--android)
+- [Mobile clients (iOS, Android, HarmonyOS)](#mobile-clients-ios-android-harmonyos)
 - [Project map](#project-map)
 - [Submitting changes](#submitting-changes)
 
@@ -16,7 +16,7 @@ Thanks for helping improve LobsterAI. This guide covers setting up a development
 
 Requirements:
 
-- Node.js `>=24.15.0 <25`
+- Node.js `>=24.22.3 <25`
 - npm `>=11.17.0 <12` (older versions: `npm install -g npm@11.17.0`)
 - Git and `tar`
 
@@ -32,19 +32,16 @@ cd LobsterAI
 npm install
 ```
 
-Build the pinned DSH runtime for your host and start Electron.
-
-```bash
-npm run electron:dev:dsh
-```
-
-Use the prepared runtime for daily development.
+Start Electron with the same command on the first run and after switching branches.
 
 ```bash
 npm run electron:dev
 ```
 
-The renderer dev server runs at `http://localhost:5175`.
+Each launch checks the host's DSH runtime and rebuilds it if missing, incomplete,
+or out of sync with the pinned versions or patches. If the build fails, startup
+stops before compiling Electron. `npm run electron:dev:dsh` is an alias for this
+command. The renderer dev server runs at `http://localhost:5175`.
 
 ## Tests and lint
 
@@ -118,9 +115,8 @@ npm run dsh:e2e
 1. Bump `dsh.version` in `package.json`. Keep `dsh.pnpm` on the major version
    specified by upstream's `packageManager` field.
 2. Carry forward the patches still needed into `scripts/dsh-patches/<new-version>/`.
-   The build looks up patches by version and treats a missing directory as
-   an empty patch set. Update the patch targets and `PATCH_SENTINELS` in
-   `scripts/build-dsh-runtime.cjs` as needed.
+   Update the patch targets and `PATCH_SENTINELS` in `scripts/build-dsh-runtime.cjs`.
+   The build requires one or more checks per patch and a script for every checked patch.
 3. Build the runtime on a host matching each installer target and run the
    runtime checks above. Build the installer to pick up the new runtime.
 
@@ -214,9 +210,9 @@ Offline or private-source packaging can use:
 - `LOBSTERAI_PORTABLE_GIT_ARCHIVE`
 - `LOBSTERAI_PORTABLE_GIT_URL`
 
-## Mobile clients (iOS & Android)
+## Mobile clients (iOS, Android, HarmonyOS)
 
-LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI) and `apps/android/` (Kotlin / Jetpack Compose). Both default to public open-source builds with telemetry disabled and private auth cleanly decoupled.
+LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI), `apps/android/` (Kotlin / Jetpack Compose), and `apps/harmony/` (ArkTS / ArkUI). All three default to public open-source builds with telemetry disabled and private auth cleanly decoupled.
 
 ### iOS (`apps/ios`)
 
@@ -241,6 +237,10 @@ LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI
   ```
 - Before submitting changes, run the relevant tests and `./scripts/audit_open_source.sh` (the repository Husky pre-commit hook also runs `./scripts/audit_staged_open_source.sh` on staged Android files).
 - Full details: [`apps/android/README.md`](apps/android/README.md).
+
+### HarmonyOS (`apps/harmony`)
+
+Build `entry` in DevEco Studio. From `apps/harmony`, run `node --test tests/*.test.mjs` and `node scripts/audit-open-source.mjs`. See the [HarmonyOS guide](apps/harmony/README.md).
 
 ## Project map
 
@@ -272,6 +272,7 @@ LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI
 | `src/main/scheduledTask/` | SQLite scheduler, DSH turn execution, and result delivery |
 | `apps/ios/` | Native iOS companion app (Swift / SwiftUI / SQLite `RemoteStore` / `LoginProviding` boundary) |
 | `apps/android/` | Native Android companion app (Kotlin / Jetpack Compose / Material 3 / `auth-api` & `auth-public`) |
+| `apps/harmony/` | Native HarmonyOS companion app (ArkTS / ArkUI / C++ / `AccountService`) |
 | `SKILLs/` | Bundled LobsterAI skills |
 | `dsh-bundles/` | Bundled LobsterAI host tools and IM channel drivers for DSH |
 | `scripts/` | Runtime build, patch, and packaging scripts |

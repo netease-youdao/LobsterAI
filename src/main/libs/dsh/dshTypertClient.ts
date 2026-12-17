@@ -397,7 +397,7 @@ export type DshSessionControlFrame =
 export interface DshSessionFollowParams {
   address: DshSessionAddress;
   maxMessages?: number;
-  assistantStream?: boolean;
+  assistantStream?: true;
   activate?: boolean;
 }
 
@@ -444,6 +444,44 @@ export interface DshCommandExecution {
   result: DshCommandResult;
 }
 
+export interface DshGoalRef {
+  id: string;
+  revision: number;
+}
+
+export interface DshGoalBlockReason {
+  code: string;
+  message: string;
+}
+
+export type DshGoalPhase = 'active' | 'paused' | 'blocked' | 'complete';
+export type DshGoalActivation = 'armed' | 'disarmed';
+
+export interface DshGoalView extends DshGoalRef {
+  objective: string;
+  phase: DshGoalPhase;
+  blockedReason?: DshGoalBlockReason;
+  maxGoalRounds: number;
+  roundsStarted: number;
+  createdAt: number;
+  updatedAt: number;
+  activation: DshGoalActivation;
+}
+
+export interface DshCreateGoalRequest {
+  objective: string;
+  maxGoalRounds?: number;
+}
+
+export interface DshEditGoalRequest {
+  objective?: string;
+  maxGoalRounds?: number;
+}
+
+export interface DshGoalCreateResult {
+  ref: DshGoalRef;
+}
+
 export type DshLocalizedText = string | { readonly en: string; readonly [locale: string]: string };
 
 export interface DshPluginLocalizedMeta {
@@ -471,6 +509,18 @@ export interface DshPluginBundleRowInfo {
   moduleName: string;
   meta?: DshPluginLocalizedMeta;
   entryId?: string;
+}
+
+export interface DshPluginRuntimeRow {
+  entryId: string | null;
+  moduleName: string;
+  enabled?: boolean;
+  fiberPhase: string | null;
+}
+
+export interface DshPluginInventory {
+  entries: DshPluginRuntimeRow[];
+  agentPresets?: Array<{ rows: DshPluginRuntimeRow[] }>;
 }
 
 export interface DshPluginBundleInfo {
@@ -942,6 +992,7 @@ export class DshTypertClient extends EventEmitter {
     endpoint: string,
     args: Record<string, unknown> = {},
     signal?: AbortSignal,
+    onOpen?: (send: (value: unknown) => void) => void,
   ): AsyncGenerator<TItem, void, void> {
     if (signal?.aborted) {
       throw signal.reason ?? new Error(`Stream "${endpoint}" aborted before open`);
@@ -968,6 +1019,15 @@ export class DshTypertClient extends EventEmitter {
         endpoint,
         payload: { args },
       }));
+      // A duplex uplink belongs to exactly one physical stream. Never replay
+      // input on a new socket or after a consumer has detached.
+      onOpen?.(value => {
+        if (signal?.aborted || socket !== this.socket || socket.readyState !== 1
+          || this.activeStreams.get(streamId) !== queue || terminal) {
+          throw new DshRemoteError('gateway/disconnected', 'Stream no longer active');
+        }
+        socket.send(JSON.stringify({ type: 'item', streamId, value }));
+      });
 
       while (true) {
         const next = await queue.next();
@@ -1033,6 +1093,10 @@ export class DshTypertClient extends EventEmitter {
     return this.call('session/updateQueue', { request: params });
   }
 
+  listCommands(agentId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.call('commands/list', { agentId }, signal);
+  }
+
   executeCommand(
     params: DshExecuteCommandParams,
     signal?: AbortSignal,
@@ -1046,6 +1110,34 @@ export class DshTypertClient extends EventEmitter {
       },
       signal,
     );
+  }
+
+  getGoal(agentId: string, signal?: AbortSignal): Promise<DshGoalView | undefined> {
+    return this.call<DshGoalView | undefined>('goals/get', { agentId }, signal);
+  }
+
+  createGoal(agentId: string, request: DshCreateGoalRequest, signal?: AbortSignal): Promise<DshGoalCreateResult> {
+    return this.call<DshGoalCreateResult>('goals/create', { agentId, request }, signal);
+  }
+
+  editGoal(agentId: string, ref: DshGoalRef, request: DshEditGoalRequest, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/edit', { agentId, ref, request }, signal);
+  }
+
+  pauseGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/pause', { agentId, ref }, signal);
+  }
+
+  resumeGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/resume', { agentId, ref }, signal);
+  }
+
+  completeGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/complete', { agentId, ref }, signal);
+  }
+
+  clearGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalRef> {
+    return this.call<DshGoalRef>('goals/clear', { agentId, ref }, signal);
   }
 
   getSessionState(sessionId: string): Promise<Record<string, unknown>> {
@@ -1093,7 +1185,7 @@ export class DshTypertClient extends EventEmitter {
     failures?: Array<{ id: string; name?: string; message?: string }>;
     routableProviders?: string[];
   }> {
-    return this.call('session/modelCatalog', {});
+    return this.call('models/catalog', {});
   }
 
   listAgentPresets(): Promise<{
@@ -1168,6 +1260,10 @@ export class DshTypertClient extends EventEmitter {
   }
 
   // ── Plugin Manager RPCs (HMR-backed live profile management) ───────────────
+
+  listPluginInventory(): Promise<DshPluginInventory> {
+    return this.call<DshPluginInventory>('pluginInventory/list', {});
+  }
 
   listPluginBundles(): Promise<DshPluginBundleInfo[]> {
     return this.call<DshPluginBundleInfo[]>('pluginManager/listBundles', {});

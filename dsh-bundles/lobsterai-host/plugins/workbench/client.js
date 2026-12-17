@@ -1,0 +1,237 @@
+window.__ModuleLoader__.load({
+  id: '@lobsterai/dsh-workbench',
+  factory: () => {
+    // Mirrored by src/shared/dshEngine/workbench.ts and sessionExtensions.ts.
+    // This bundle runs uncompiled in DSH.
+    const channel = {
+      ready: 'dshHost:workbench:ready',
+      navigate: 'dshHost:workbench:navigate',
+      reply: 'dshHost:workbench:reply',
+      runtimeCatalog: 'dshHost:sessionExtensions:runtimeCatalog',
+    };
+    const VIEW_ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
+    const BUILTIN_HEADER_ACTION_IDS = new Set([
+      'agent-preset',
+      'agent-terminals',
+      'schedule-catalog',
+      'session-panel',
+    ]);
+
+    // Only expose active page types that advertise a guide action. Resource tabs
+    // need the plugin's own address and authorization, and stay in the native DSH UI.
+    function pages(ctx) {
+      const active = new Set(ctx.slots.entriesOfSlot('sidebar.right.pane.tab').map(entry => entry.options.key));
+      const candidates = ctx.sidebarRightTabs.entries().filter(d =>
+        !d.patterns && !d.multiple && active.has(d.id) && !d.id.startsWith('@deepseek-ai/'));
+      const tabs = [];
+      for (const entry of ctx.sidebarRightTabs.guide()) {
+        const page = candidates.find(d => d.id === entry.providerId && d.kind === entry.kind);
+        if (!page || tabs.some(tab => tab.id === page.id)) continue;
+        try {
+          const title = entry.title();
+          if (typeof title === 'string' && title.trim()) tabs.push({ id: page.id, title, kind: page.kind });
+        } catch { /* A single plugin's localization failure must not block navigation. */ }
+      }
+      return tabs;
+    }
+
+    function readSlotEntries(ctx, slotName) {
+      if (!ctx?.slots) return [];
+      const entries = typeof ctx.slots.entriesOfSlot === 'function'
+        ? ctx.slots.entriesOfSlot(slotName)
+        : (typeof ctx.slots.entries === 'function' ? ctx.slots.entries(slotName) : []);
+      return Array.isArray(entries) ? entries : [];
+    }
+
+    function resolveLabel(raw, fallback) {
+      try {
+        const value = typeof raw === 'function' ? raw() : raw;
+        if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 80);
+      } catch { /* Isolate failing third-party label getters. */ }
+      return fallback;
+    }
+
+    function collectCatalog(ctx, activeLocale) {
+      const views = [];
+      const seen = new Set();
+      if (typeof ctx.slots?.entries === 'function') {
+        const rawViews = ctx.slots.entries('conversation.view');
+        if (Array.isArray(rawViews)) {
+          for (const entry of rawViews) {
+            const id = typeof entry?.options?.id === 'string' ? entry.options.id.trim() : '';
+            if (!id || id === 'chat' || seen.has(id) || !VIEW_ID_PATTERN.test(id)) continue;
+            seen.add(id);
+            const order = typeof entry.options.order === 'number' && Number.isFinite(entry.options.order)
+              ? entry.options.order
+              : 100;
+            views.push({ id, label: resolveLabel(entry.options.label, id), order });
+          }
+        }
+      }
+      let tabs = [];
+      try { tabs = pages(ctx).map(({ id, kind, title }) => ({ id, kind, title })); } catch { /* Optional UI. */ }
+      let headerActionCount = 0;
+      for (const slotName of ['conversation.session.header.actions', 'conversation.session.header.utilities']) {
+        for (const entry of readSlotEntries(ctx, slotName)) {
+          const id = typeof entry?.options?.id === 'string' ? entry.options.id.trim() : '';
+          if (!id || BUILTIN_HEADER_ACTION_IDS.has(id) || id.startsWith('@lobsterai/')) continue;
+          const pkg = typeof entry?.plugin === 'string' ? entry.plugin : '';
+          if (pkg.startsWith('@lobsterai/')) continue;
+          headerActionCount += 1;
+        }
+      }
+      return {
+        type: channel.runtimeCatalog,
+        locale: activeLocale || undefined,
+        views,
+        tabs,
+        headerActionCount,
+        hasTabsInfo: true,
+      };
+    }
+
+    function apply(ctx) {
+      const post = data => window.postMessage(data, window.location.origin);
+      const mounted = () => ctx.sidebarRight.mounted.getSnapshot();
+      let generation = 0;
+      let localeService = null;
+      let lastCatalogSignature = '';
+      let catalogTimer = null;
+
+      function readLocale() {
+        try {
+          const snap = localeService && typeof localeService.getLocale === 'function'
+            ? localeService.getLocale()
+            : null;
+          return snap && typeof snap.active === 'string' ? snap.active.trim().toLowerCase() : '';
+        } catch {
+          return '';
+        }
+      }
+
+      function publishCatalog() {
+        if (typeof ctx.slots?.entries !== 'function') return;
+        try {
+          const payload = collectCatalog(ctx, readLocale());
+          const signature = JSON.stringify(payload);
+          if (signature === lastCatalogSignature) return;
+          lastCatalogSignature = signature;
+          post(payload);
+        } catch { /* Optional UI catalog reporting. */ }
+      }
+
+      function scheduleCatalog() {
+        if (typeof ctx.slots?.subscribe !== 'function') return;
+        if (catalogTimer !== null && typeof window.clearTimeout === 'function') {
+          window.clearTimeout(catalogTimer);
+          catalogTimer = null;
+        }
+        catalogTimer = window.setTimeout(() => {
+          catalogTimer = null;
+          publishCatalog();
+        }, 50);
+      }
+
+      async function navigate(request, current) {
+        const { id, sessionId, tabId } = request;
+        const listed = () => {
+          const sessions = ctx.sessions.list.getSnapshot();
+          const workspaces = ctx.workspaces.list.getSnapshot();
+          return sessions.phase === 'ready' && workspaces.phase === 'ready'
+            && sessions.byId[sessionId]?.id === sessionId && !workspaces.archivedSessionIds.includes(sessionId);
+        };
+        const matched = () => current === generation && mounted() === sessionId && listed();
+        const wait = () => new Promise(resolve => window.setTimeout(resolve, 40));
+        let tabMatched = false;
+        try {
+          // Initial workspace restoration can replace an early selection. Wait for
+          // the actual host catalog before touching the active session.
+          for (let i = 0; i < 120 && current === generation && !listed(); i++) await wait();
+          if (current !== generation || !listed()) return;
+          if (!matched()) ctx.uiWorkspace.openSession(sessionId);
+          for (let i = 0; i < 100 && current === generation && !matched(); i++) await wait();
+          if (!matched()) return;
+          // Selection precedes React committing the session's right pane on cold open.
+          await wait();
+          if (!matched() || !tabId) return;
+          const tab = pages(ctx).find(item => item.id === tabId);
+          if (!tab) return;
+          const selected = () => ctx.sidebarRight.active()?.kind === tab.kind && ctx.sidebarRight.isExpanded();
+          for (let i = 0; i < 20 && matched() && !selected(); i++) {
+            if (!pages(ctx).some(item => item.id === tab.id && item.kind === tab.kind)) return;
+            try {
+              ctx.sidebarRight.openTab(tab.kind);
+              break;
+            } catch (error) {
+              // Retry only this pre-commit condition. Never replay a plugin's own action.
+              if (error?.message !== 'sidebarRight: no session surface is mounted') return;
+              await wait();
+            }
+          }
+          for (let i = 0; i < 20 && matched() && !selected(); i++) await wait();
+          tabMatched = matched() && selected();
+        } catch { /* Report only confirmed UI state. */ }
+        finally {
+          if (current === generation) {
+            let tabs = [];
+            try { tabs = pages(ctx).map(({ id, title }) => ({ id, title })); } catch { /* Optional UI. */ }
+            let confirmed = false;
+            try { confirmed = matched(); } catch { /* Session services may be restarting. */ }
+            post({ type: channel.reply, id, matched: confirmed, tabMatched: confirmed && tabMatched, tabs });
+            publishCatalog();
+          }
+        }
+      }
+
+      ctx.effect(() => {
+        const receive = event => {
+          if (event.origin !== window.location.origin || event.source !== window || event.data?.type !== channel.navigate) return;
+          const request = event.data.request;
+          generation++;
+          if (request && typeof request.id === 'string' && typeof request.sessionId === 'string') {
+            void navigate(request, generation);
+          }
+        };
+        const unsubs = [];
+        if (typeof ctx.slots?.subscribe === 'function') {
+          for (const slotName of [
+            'conversation.view',
+            'sidebar.right.pane.tab',
+            'conversation.session.header.actions',
+            'conversation.session.header.utilities',
+          ]) {
+            const off = ctx.slots.subscribe(slotName, scheduleCatalog);
+            if (typeof off === 'function') unsubs.push(off);
+          }
+        }
+        if (typeof ctx.inject === 'function') {
+          const offInject = ctx.inject(['locale'], localeCtx => {
+            localeService = localeCtx.locale;
+            const offLocale = typeof localeService?.subscribe === 'function'
+              ? localeService.subscribe(scheduleCatalog)
+              : null;
+            publishCatalog();
+            return () => {
+              if (typeof offLocale === 'function') offLocale();
+              localeService = null;
+            };
+          });
+          if (typeof offInject === 'function') unsubs.push(offInject);
+        }
+        window.addEventListener('message', receive);
+        post({ type: channel.ready });
+        publishCatalog();
+        return () => {
+          generation++;
+          if (catalogTimer !== null && typeof window.clearTimeout === 'function') {
+            window.clearTimeout(catalogTimer);
+            catalogTimer = null;
+          }
+          for (const off of unsubs) off();
+          window.removeEventListener('message', receive);
+        };
+      });
+    }
+    return { isPlugin: true, inject: ['uiWorkspace', 'sidebarRight', 'sidebarRightTabs', 'slots', 'sessions', 'workspaces'], apply };
+  },
+});

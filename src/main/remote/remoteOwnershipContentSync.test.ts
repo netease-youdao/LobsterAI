@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { build } from 'esbuild';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -15,12 +15,14 @@ import { recordAvailabilityObjectHealth } from './remoteAvailabilityHealth';
 import { RemoteAvailabilityStore } from './remoteAvailabilityStore';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { readRemoteDisplayTaskHealth } from './remoteDisplayHealthTask';
+import { RemoteDisplayJob } from './remoteDisplayJob';
 import { RemoteHistoryJob } from './remoteHistoryJob';
 import { collectOwnershipContentSync, type OwnershipContentSyncInput, type OwnershipContentSyncSnapshot } from './remoteOwnershipContentSync';
 import { RemoteStore } from './remoteStore';
 import { finishRecoveryRequest, readRecoveryLedger, RecoveryOutcome, RemoteRecoveryLimiter, reserveRecoveryRequest, reserveRecoveryRound } from './remoteSyncRecoveryLedger';
 import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { RemoteTaskSyncState } from './remoteTaskSyncState';
+import { RemoteWorkerFile } from './remoteWorkerPath';
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { cleanup.splice(0).reverse().forEach(dispose => dispose()); });
@@ -225,15 +227,25 @@ describe('readonly ownership task content status', () => {
     const f = fixture(); f.activate(); const revision = f.message();
     recordAvailabilityObjectHealth(f.store, f.input.availabilityScope!, 'task-99', 'message:message', String(revision), 'desktop_only');
     const directory = path.dirname(f.input.database);
-    symlinkSync(path.join(process.cwd(), 'node_modules'), path.join(directory, 'node_modules'), 'dir');
-    await build({ entryPoints: [path.join(__dirname, 'remoteDisplayHealthWorker.ts')],
-      outdir: directory, outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs', external: ['better-sqlite3'], logLevel: 'silent' });
-    const job = new RemoteHistoryJob(path.join(__dirname, 'remoteHistoryGuardWorker.cjs'));
+    symlinkSync(path.join(process.cwd(), 'node_modules'), path.join(directory, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    await build({ entryPoints: ['remoteDisplayHealthWorker.ts', 'remoteDisplaySupervisorWorker.ts'].map(name => path.join(__dirname, name)),
+      outdir: directory, bundle: true, platform: 'node', format: 'cjs', external: ['better-sqlite3'], logLevel: 'silent' });
+    copyFileSync(path.join(__dirname, RemoteWorkerFile.HistoryGuard), path.join(directory, RemoteWorkerFile.HistoryGuard));
+    const job = new RemoteHistoryJob(path.join(directory, RemoteWorkerFile.HistoryGuard));
     const before = [f.input.database, f.ledger.db.name].map(file => readFileSync(file));
-    const result = await job.run<OwnershipContentSyncSnapshot>(path.join(directory, 'remoteDisplayHealthWorker.cjs'), f.input,
+    const result = await job.run<OwnershipContentSyncSnapshot>(path.join(directory, RemoteWorkerFile.DisplayHealth), f.input,
       { timeoutMs: 5000, memoryMb: 96, resultLimitBytes: 4096, prefix: 'REMOTE_DISPLAY_HEALTH', current: () => true });
     expect(result.contentSync).toEqual({ state: State.Partial, retryable: false });
-    expect((job as any).child).toBeNull();
+    expect(job).toHaveProperty('session', null);
+    const supervised = new RemoteDisplayJob(path.join(directory, RemoteWorkerFile.DisplaySupervisor));
+    try {
+      const { signal } = new AbortController();
+      expect(await supervised.run(f.input, signal, () => true)).toEqual({ ...result, observedAt: expect.any(Number) });
+      const other = { ...f.input, contentTaskId: 'other-task' };
+      expect(await supervised.run(other, signal, () => true)).toEqual({
+        ...collectOwnershipContentSync(other), observedAt: expect.any(Number),
+      });
+    } finally { await supervised.dispose(); }
     expect([f.input.database, f.ledger.db.name].map(file => readFileSync(file))).toEqual(before);
     expect(JSON.stringify(result)).not.toContain('private');
   });

@@ -17,6 +17,16 @@ const identity = (file: string): string => {
   const stat = fs.statSync(file);
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 };
+// Windows can record sub-millisecond file times ahead of Date.now(). Wait for the actual
+// test writes to finish on both clocks before sampling the delivery boundary.
+async function waitForFileClock(...files: string[]): Promise<void> {
+  const writtenAt = Math.max(...files.map(file => {
+    const stat = fs.statSync(file);
+    return Math.max(stat.mtimeMs, stat.ctimeMs);
+  }));
+  await vi.waitFor(() => expect(Date.now()).toBeGreaterThanOrEqual(writtenAt), { interval: 5 });
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -33,6 +43,7 @@ describe('remote delivered file evidence', () => {
     expect(valid.mock.calls.length).toBeLessThan(48);
     const output = path.join(root, 'instant.md');
     fs.writeFileSync(output, 'new');
+    await waitForFileClock(output);
     expect(await changedDeliveredFile(baseline, output, Date.now() + 1, current)).toMatchObject({ filePath: output });
   });
 
@@ -51,6 +62,7 @@ describe('remote delivered file evidence', () => {
     expect(baseline.directories).toHaveLength(1);
     const created = path.join(root, '口算题100道.md');
     fs.writeFileSync(created, '100 problems'); fs.writeFileSync(changed, 'new output');
+    await waitForFileClock(created, changed);
     const finishedAt = Date.now() + 1;
     expect(await changedDeliveredFile(baseline, old, finishedAt, current)).toBeNull();
     expect(await changedDeliveredFile(baseline, created, finishedAt, current)).toEqual({
@@ -130,6 +142,7 @@ describe('remote delivered file evidence', () => {
     const baseline = await captureDeliveryBaseline([root], current);
     expect(baseline.directories.map(item => item.path)).toEqual([root]);
     const output = path.join(root, 'deck.pptx'); fs.writeFileSync(output, 'new output');
+    await waitForFileClock(output);
     expect(await changedDeliveredFile(baseline, output, Date.now() + 1, current)).not.toBeNull();
   });
 
@@ -143,6 +156,7 @@ describe('remote delivered file evidence', () => {
     release(fs.statSync(cwd)); await new Promise(resolve => setTimeout(resolve, 10));
     expect(baseline.directories.map(item => item.path)).toEqual([desktop]);
     const output = path.join(desktop, 'new.md'); fs.writeFileSync(output, 'output');
+    await waitForFileClock(output);
     expect(await changedDeliveredFile(baseline, output, Date.now() + 1, current)).not.toBeNull();
   });
 
@@ -218,6 +232,7 @@ describe('remote delivered file evidence', () => {
     const root = directory(); let originalEpoch = true;
     const baseline = await captureDeliveryBaseline([root], () => originalEpoch);
     const output = path.join(root, 'out.md'); fs.writeFileSync(output, 'output');
+    await waitForFileClock(output);
     const receipt = await changedDeliveredFile(baseline, output, Date.now() + 1, current);
     expect(receipt).not.toBeNull();
     expect(await changedDeliveredFile(baseline, output, Date.now() + 1, () => false)).toBeNull();
@@ -247,17 +262,20 @@ describe('remote delivered file evidence', () => {
   });
 });
 
+const nativePaths = (...files: string[]): string[] => files.map(file => path.resolve(file));
+
 describe('explicit delivered file links', () => {
   it('accepts and deduplicates decoded absolute Markdown and local file links', () => {
     const root = directory(), file = path.join(root, '口算题100道.md'), spaced = path.join(root, 'with spaces.md');
     expect(deliveredFileLinks(`[file](${pathToFileURL(file)})\n[again](${file})\n[spaces](<${spaced}>)`)).toEqual([file, spaced]);
-    expect(deliveredFileLinks(`[local](file://localhost${file})`)).toEqual([file]);
+    expect(deliveredFileLinks(`[local](file://localhost${pathToFileURL(file).pathname})`)).toEqual([file]);
   });
   it('accepts unescaped spaces in local file URL Markdown links without admitting remote hosts or malformed titles', () => {
-    const deck = '/Users/demo/Obsidian Vault/iPhone 18 系列解析.pptx';
-    const quoted = '/Users/demo/Alice\'s Vault/Q4 Deck.pptx';
-    expect(deliveredFileLinks(`[slides](file://${deck})`)).toEqual([deck]);
-    expect(deliveredFileLinks(`[slides](file://${deck} "Deck Title") and [second](file://${quoted})`)).toEqual([deck, quoted]);
+    const deck = path.resolve('/Users/demo/Obsidian Vault/iPhone 18 系列解析.pptx');
+    const quoted = path.resolve('/Users/demo/Alice\'s Vault/Q4 Deck.pptx');
+    const deckUrl = decodeURI(pathToFileURL(deck).href), quotedUrl = decodeURI(pathToFileURL(quoted).href);
+    expect(deliveredFileLinks(`[slides](${deckUrl})`)).toEqual([deck]);
+    expect(deliveredFileLinks(`[slides](${deckUrl} "Deck Title") and [second](${quotedUrl})`)).toEqual([deck, quoted]);
     expect(deliveredFileLinks('[remote](file://example.com/Obsidian Vault/deck.pptx) [junk](file:///tmp/a.pptx "title" extra) '
       + '[slash](file:///tmp/Obsidian Vault/a%2fb.pptx) [null](file:///tmp/Obsidian Vault/a%00.pptx)')).toEqual([]);
   });
@@ -280,30 +298,30 @@ describe('explicit delivered file links', () => {
       '    [indented](/tmp/indented.md)',
       '[last](/tmp/last.md)',
     ].join('\n');
-    expect(deliveredFileLinks(content)).toEqual(['/tmp/real.md', '/tmp/image.png', '/tmp/last.md']);
+    expect(deliveredFileLinks(content)).toEqual(nativePaths('/tmp/real.md', '/tmp/image.png', '/tmp/last.md'));
   });
   it('fails closed for unclosed fences and code spans', () => {
-    expect(deliveredFileLinks('[real](/tmp/real.md)\n```md\n[fake](/tmp/fake.md)')).toEqual(['/tmp/real.md']);
-    expect(deliveredFileLinks('[real](/tmp/real.md) `[fake](/tmp/fake.md)')).toEqual(['/tmp/real.md']);
+    expect(deliveredFileLinks('[real](/tmp/real.md)\n```md\n[fake](/tmp/fake.md)')).toEqual(nativePaths('/tmp/real.md'));
+    expect(deliveredFileLinks('[real](/tmp/real.md) `[fake](/tmp/fake.md)')).toEqual(nativePaths('/tmp/real.md'));
   });
   it('keeps masking until a valid matching fence closes', () => {
     const content = ['````md', '[a](/tmp/a.md)', '```', '[b](/tmp/b.md)',
       '    ````', '[c](/tmp/c.md)', '~~~~', '[d](/tmp/d.md)', '````', '[real](/tmp/real.md)'].join('\n');
-    expect(deliveredFileLinks(content)).toEqual(['/tmp/real.md']);
-    expect(deliveredFileLinks('> ```\n> [fake](/tmp/fake.md)\n> ```\n[real](/tmp/real.md)')).toEqual(['/tmp/real.md']);
-    expect(deliveredFileLinks('- ```\n  [fake](/tmp/fake.md)\n  ```\n[real](/tmp/real.md)')).toEqual(['/tmp/real.md']);
+    expect(deliveredFileLinks(content)).toEqual(nativePaths('/tmp/real.md'));
+    expect(deliveredFileLinks('> ```\n> [fake](/tmp/fake.md)\n> ```\n[real](/tmp/real.md)')).toEqual(nativePaths('/tmp/real.md'));
+    expect(deliveredFileLinks('- ```\n  [fake](/tmp/fake.md)\n  ```\n[real](/tmp/real.md)')).toEqual(nativePaths('/tmp/real.md'));
   });
   it('recognizes allowed local image deliveries and deduplicates their download links', () => {
     const root = directory(), file = path.join(root, '生成的图片.PNG');
     expect(deliveredFileLinks(`![image](${pathToFileURL(file)}) [download](${file})`)).toEqual([file]);
     for (const extension of ['png', 'jpg', 'jpeg', 'webp', 'gif']) {
-      expect(deliveredFileLinks(`![result](</tmp/image with spaces.${extension}>)`)).toEqual([`/tmp/image with spaces.${extension}`]);
+      expect(deliveredFileLinks(`![result](</tmp/image with spaces.${extension}>)`)).toEqual(nativePaths(`/tmp/image with spaces.${extension}`));
     }
   });
   it('does not treat remote images, non-image targets, or image examples as local deliveries', () => {
     expect(deliveredFileLinks('![web](https://example.com/image.png) ![data](data:image/png;base64,AAAA) '
       + '![server](file://example.com/image.png) ![svg](/tmp/image.svg) ![active](/tmp/index.html) '
-      + '![not-an-image](/tmp/private.md) ![avif](/tmp/image.avif) ![video](/tmp/movie.mp4)')).toEqual(['/tmp/image.svg', '/tmp/image.avif']);
+      + '![not-an-image](/tmp/private.md) ![avif](/tmp/image.avif) ![video](/tmp/movie.mp4)')).toEqual(nativePaths('/tmp/image.svg', '/tmp/image.avif'));
     expect(deliveredFileLinks('`![example](/tmp/image.png)`\n```markdown\n![example](/tmp/fenced.jpg)\n```\n'
       + '\\![escaped](/tmp/escaped.png)')).toEqual([]);
   });
@@ -325,9 +343,11 @@ describe('explicit MEDIA declarations', () => {
 
   it('recognizes a trailing Windows MEDIA path without treating backslashes or Chinese text as escapes', () => {
     const file = String.raw`D:\agent\主\工作简报.docx`;
-    const isAbsolute = path.isAbsolute, resolve = path.resolve;
-    vi.spyOn(path, 'isAbsolute').mockImplementation(value => /^[A-Za-z]:\\/u.test(value) ? path.win32.isAbsolute(value) : isAbsolute(value));
-    vi.spyOn(path, 'resolve').mockImplementation((...parts) => /^[A-Za-z]:\\/u.test(parts[0] || '') ? path.win32.resolve(...parts) : resolve(...parts));
+    if (process.platform !== 'win32') {
+      const isAbsolute = path.isAbsolute, resolve = path.resolve;
+      vi.spyOn(path, 'isAbsolute').mockImplementation(value => /^[A-Za-z]:\\/u.test(value) ? path.win32.isAbsolute(value) : isAbsolute(value));
+      vi.spyOn(path, 'resolve').mockImplementation((...parts) => /^[A-Za-z]:\\/u.test(parts[0] || '') ? path.win32.resolve(...parts) : resolve(...parts));
+    }
     expect(deliveredFileDeclarations(`文件在下面，点开就能下载。 MEDIA:${file}`)).toEqual([
       { filePath: file, kind: RemoteFileDeliveryKind.Media },
     ]);
@@ -351,26 +371,26 @@ describe('explicit MEDIA declarations', () => {
 
   it('resumes inline delivery after a quoted paragraph or HTML blockquote ends', () => {
     expect(deliveredFileLinks('> Quoted delivery\n已发送。 MEDIA: /tmp/hidden.pdf\n\n已发送。 MEDIA: /tmp/real.pdf'))
-      .toEqual(['/tmp/real.pdf']);
+      .toEqual(nativePaths('/tmp/real.pdf'));
     expect(deliveredFileLinks('<blockquote>\n已发送。 MEDIA: /tmp/hidden.pdf\n</blockquote>\n已发送。 MEDIA: /tmp/real.pdf'))
-      .toEqual(['/tmp/real.pdf']);
+      .toEqual(nativePaths('/tmp/real.pdf'));
   });
 
   it('accepts standalone Chinese, space-containing, quoted and local file URL declarations', () => {
-    const first = '/tmp/桌面题目 一.pdf', second = '/tmp/答案 二.pdf';
+    const [first, second] = nativePaths('/tmp/桌面题目 一.pdf', '/tmp/答案 二.pdf');
     expect(deliveredFileDeclarations(`已经发送。\nMEDIA: ${first}\nMEDIA: \`${second}\`\nMEDIA: ${pathToFileURL(first)}\n后续正文。`)).toEqual([
       { filePath: first, kind: RemoteFileDeliveryKind.Media }, { filePath: second, kind: RemoteFileDeliveryKind.Media },
     ]);
-    expect(deliveredFileLinks('MEDIA: "/tmp/quoted.pdf"\nMEDIA: </tmp/angle.pdf>\nMEDIA: file://localhost/tmp/local.pdf'))
-      .toEqual(['/tmp/quoted.pdf', '/tmp/angle.pdf', '/tmp/local.pdf']);
+    expect(deliveredFileLinks(`MEDIA: "/tmp/quoted.pdf"\nMEDIA: </tmp/angle.pdf>\nMEDIA: file://localhost${pathToFileURL('/tmp/local.pdf').pathname}`))
+      .toEqual(nativePaths('/tmp/quoted.pdf', '/tmp/angle.pdf', '/tmp/local.pdf'));
   });
 
   it('keeps literal percent sequences in paths and prioritizes MEDIA over a duplicate Markdown reference', () => {
     expect(deliveredFileDeclarations('[ref](/tmp/a%20b.pdf)\nMEDIA: /tmp/a b.pdf\nMEDIA: /tmp/a%20b.pdf')).toEqual([
-      { filePath: '/tmp/a b.pdf', kind: RemoteFileDeliveryKind.Media },
-      { filePath: '/tmp/a%20b.pdf', kind: RemoteFileDeliveryKind.Media },
+      { filePath: path.resolve('/tmp/a b.pdf'), kind: RemoteFileDeliveryKind.Media },
+      { filePath: path.resolve('/tmp/a%20b.pdf'), kind: RemoteFileDeliveryKind.Media },
     ]);
-    expect(deliveredFileLinks('MEDIA: file:///tmp/a%20b.pdf\nMEDIA: /tmp/a%GG.pdf')).toEqual(['/tmp/a b.pdf', '/tmp/a%GG.pdf']);
+    expect(deliveredFileLinks(`MEDIA: ${pathToFileURL('/tmp/a b.pdf')}\nMEDIA: /tmp/a%GG.pdf`)).toEqual(nativePaths('/tmp/a b.pdf', '/tmp/a%GG.pdf'));
   });
 
   it.each([
@@ -390,7 +410,7 @@ describe('explicit MEDIA declarations', () => {
 
   it('resumes only after the hidden region has ended and bounds unique MEDIA declarations', () => {
     expect(deliveredFileLinks('<think>\nMEDIA: /tmp/hidden.pdf\n</think>\nMEDIA: /tmp/real.pdf\n'
-      + '<!--\nMEDIA: /tmp/comment.pdf\n-->\nMEDIA: /tmp/last.pdf')).toEqual(['/tmp/real.pdf', '/tmp/last.pdf']);
+      + '<!--\nMEDIA: /tmp/comment.pdf\n-->\nMEDIA: /tmp/last.pdf')).toEqual(nativePaths('/tmp/real.pdf', '/tmp/last.pdf'));
     expect(deliveredFileLinks(Array.from({ length: 30 }, (_, index) => `MEDIA: /tmp/${index}.pdf`).join('\n'))).toHaveLength(20);
   });
 
@@ -398,6 +418,7 @@ describe('explicit MEDIA declarations', () => {
     const root = directory(), external = directory(), file = path.join(root, 'existing.pdf');
     fs.writeFileSync(file, 'existing bytes');
     const baseline = await captureDeliveryBaseline([root], current);
+    await waitForFileClock(file);
     const boundary = Date.now() + 1;
     expect(await changedDeliveredFile(baseline, file, boundary, current)).toBeNull();
     expect(await changedDeliveredFile(baseline, file, boundary, current, true)).toMatchObject({ filePath: file, identity: identity(file) });

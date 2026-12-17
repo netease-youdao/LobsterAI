@@ -127,6 +127,9 @@ function resolveChannelBadge(
   visiblePendingSessions: number,
   pendingFiles: number,
 ): Pick<CloudSyncCardStatus, 'badgeTone' | 'badgeLabel'> {
+  if (state?.connectionReason === RemoteConnectionReason.VerifyingDevice) {
+    return { badgeTone: SettingsStatusTone.Progress, badgeLabel: t('remoteVerifyingDevice') };
+  }
   if (syncDescKey === 'remoteSyncRecovering') {
     return {
       badgeTone: SettingsStatusTone.Progress,
@@ -343,7 +346,8 @@ export function stabilizeTransientSyncStatus(
 ): { identity: string; status: CloudSyncCardStatus } | null {
   const identity = state?.accountEpoch ? `${state.accountEpoch}:${remoteOwnerKey(state)}` : '';
   if (!identity || !state || error || !isCloudSyncEnabled(state) || !isRemoteOnline(state) || isBlockingCloudSyncFailure(remoteConnectionFailure(state))) {
-    return identity ? { identity, status: next } : null;
+    // Only cache progress from an online connection. A fresh hello supersedes any offline check.
+    return null;
   }
   const transientRefresh = Boolean(state.syncHealth?.statisticsUnavailable) && next.syncNotice === null;
   if (

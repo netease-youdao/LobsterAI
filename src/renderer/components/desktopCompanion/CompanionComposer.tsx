@@ -19,6 +19,7 @@ import {
   resolveCompanionContextActions,
 } from '../../../shared/desktopCompanion/contextActions';
 import { buildSelectionTaskPrompt } from '../../../shared/desktopCompanion/selectionTaskContext';
+import { agentService } from '../../services/agent';
 import { authService } from '../../services/auth';
 import { coworkService } from '../../services/cowork';
 import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
@@ -82,6 +83,8 @@ export default function CompanionComposer() {
   const runningContextActionRef = useRef(false);
   const passThroughRef = useRef<boolean | null>(null);
   const start = useHomeStartContext();
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const loadedAccountGenerationRef = useRef<number | null>(null);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -107,6 +110,11 @@ export default function CompanionComposer() {
   useEffect(() => {
     let active = true;
     void bootstrapCompanionComposer()
+      .then(generation => {
+        if (active && (loadedAccountGenerationRef.current === null || generation > loadedAccountGenerationRef.current)) {
+          loadedAccountGenerationRef.current = generation;
+        }
+      })
       .catch(error => console.error('[CompanionComposer] failed to load the composer state', error))
       .finally(() => { if (active) setReady(true); });
     const onToast = (event: Event) => showToast((event as CustomEvent<string | ToastEventDetail>).detail);
@@ -128,12 +136,27 @@ export default function CompanionComposer() {
     if (visible && !wasVisible.current) {
       passThroughRef.current = null;
       if (ready) {
-        void refreshCompanionComposer().catch(error => console.error('[CompanionComposer] failed to refresh settings', error));
+        void refreshCompanionComposer()
+          .then(generation => {
+            if (loadedAccountGenerationRef.current === null || generation > loadedAccountGenerationRef.current) {
+              loadedAccountGenerationRef.current = generation;
+            }
+          })
+          .catch(error => console.error('[CompanionComposer] failed to refresh settings', error));
         inputRef.current?.focus();
       }
     }
     wasVisible.current = visible;
   }, [ready, visible]);
+
+  // `accountSessionBoundary` resets `state.agent.agents` whenever the account
+  // generation advances (e.g. cold auth restore without a cached snapshot or a
+  // session switch). Reload agents once ready, matching the main window.
+  useEffect(() => {
+    if (!ready || loadedAccountGenerationRef.current === accountGeneration) return;
+    loadedAccountGenerationRef.current = accountGeneration;
+    void agentService.loadAgents().catch(error => console.error('[CompanionComposer] failed to reload agents after account change', error));
+  }, [accountGeneration, ready]);
   useEffect(() => { if (ready && visible) inputRef.current?.focus(); }, [ready, visible]);
 
   // A hint or a drop on the orb hands over a prompt or files; take them, then clear the hand-off.

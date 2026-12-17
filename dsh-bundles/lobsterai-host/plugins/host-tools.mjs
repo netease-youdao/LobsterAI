@@ -13,6 +13,8 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
+
+import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
 import {
   callLobsterBridge,
   getHostState,
@@ -205,6 +207,9 @@ function createBridgeTool(ctx, state, spec) {
     ...(spec.deferLoading === true ? { deferLoading: true } : {}),
     ...(spec.isConcurrencySafe === true ? { isConcurrencySafe: () => true } : {}),
     async execute(args, exec) {
+      if (exec.host !== undefined && toolName === DELIVER_FILE_TOOL) {
+        throw new Error('lobster_deliver_file only operates on files on this desktop machine.');
+      }
       const sessionId = resolveSessionId(exec);
       const bound = resolveSessionContext(ctx, state, sessionId);
       const workspaceDir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);

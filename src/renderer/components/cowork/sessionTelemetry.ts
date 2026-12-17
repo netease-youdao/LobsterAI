@@ -1,6 +1,7 @@
 import type { CoworkContextUsage } from '../../types/cowork';
 
 export const SessionTelemetryDensity = {
+  Detailed: 'detailed',
   Full: 'full',
   Compact: 'compact',
 } as const;
@@ -16,9 +17,22 @@ export const ReadOnlyFooterLayoutMode = {
 export type ReadOnlyFooterLayoutMode =
   typeof ReadOnlyFooterLayoutMode[keyof typeof ReadOnlyFooterLayoutMode];
 
+export const CenteredFooterLayoutMode = {
+  Detailed: 'detailed',
+  Full: 'full',
+  Compact: 'compact',
+  DisclaimerOnly: 'disclaimer-only',
+} as const;
+export type CenteredFooterLayoutMode =
+  typeof CenteredFooterLayoutMode[keyof typeof CenteredFooterLayoutMode];
+
 export const READ_ONLY_FOOTER_WIDE_MIN_WIDTH = 660;
 export const READ_ONLY_FOOTER_MEDIUM_MIN_WIDTH = 520;
 export const READ_ONLY_FOOTER_COMPACT_MIN_WIDTH = 400;
+
+export const CENTERED_FOOTER_DETAILED_MIN_WIDTH = 580;
+export const CENTERED_FOOTER_FULL_MIN_WIDTH = 420;
+export const CENTERED_FOOTER_COMPACT_MIN_WIDTH = 340;
 
 export interface ReadOnlyFooterLayout {
   mode: ReadOnlyFooterLayoutMode;
@@ -26,6 +40,51 @@ export interface ReadOnlyFooterLayout {
   compactLeftContext: boolean;
   showDisclaimer: boolean;
   telemetryDensity: SessionTelemetryDensity;
+}
+
+export interface CenteredFooterLayout {
+  mode: CenteredFooterLayoutMode;
+  showTelemetry: boolean;
+  telemetryDensity: SessionTelemetryDensity;
+}
+
+export function resolveCenteredFooterLayout(
+  rowWidth: number,
+  hasTelemetry: boolean,
+): CenteredFooterLayout {
+  if (!hasTelemetry) {
+    return {
+      mode: CenteredFooterLayoutMode.DisclaimerOnly,
+      showTelemetry: false,
+      telemetryDensity: SessionTelemetryDensity.Detailed,
+    };
+  }
+  if (rowWidth <= 0 || rowWidth >= CENTERED_FOOTER_DETAILED_MIN_WIDTH) {
+    return {
+      mode: CenteredFooterLayoutMode.Detailed,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Detailed,
+    };
+  }
+  if (rowWidth >= CENTERED_FOOTER_FULL_MIN_WIDTH) {
+    return {
+      mode: CenteredFooterLayoutMode.Full,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Full,
+    };
+  }
+  if (rowWidth >= CENTERED_FOOTER_COMPACT_MIN_WIDTH) {
+    return {
+      mode: CenteredFooterLayoutMode.Compact,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Compact,
+    };
+  }
+  return {
+    mode: CenteredFooterLayoutMode.DisclaimerOnly,
+    showTelemetry: false,
+    telemetryDensity: SessionTelemetryDensity.Compact,
+  };
 }
 
 export function resolveReadOnlyFooterLayout(
@@ -279,6 +338,17 @@ export function buildSessionTelemetryViewModel(
     hasContextUsage,
     hasAnyMetric: Boolean(speed || cacheHit || hasContextUsage),
   };
+}
+
+export function hasSessionPerformanceTelemetry(
+  usage: CoworkContextUsage | undefined,
+): boolean {
+  const viewModel = buildSessionTelemetryViewModel(usage);
+  return Boolean(
+    viewModel.speed
+    || (viewModel.activity && viewModel.activity.steps > 0)
+    || viewModel.cacheHit,
+  );
 }
 
 export function hasSessionTelemetryContent(

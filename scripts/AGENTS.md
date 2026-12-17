@@ -26,9 +26,9 @@ to use a different npm registry or `DSH_FORCE_BUILD=1` to rebuild.
 ## Patch Mechanisms
 
 - `scripts/dsh-patches/<dsh.version>/`: patches to the published DSH runtime.
-  The build treats a missing version directory as an empty patch set.
-  Review the patch set and the `PATCH_SENTINELS` in `build-dsh-runtime.cjs`
-  when bumping `dsh.version`.
+  The build requires the version directory and `PATCH_SENTINELS` in
+  `build-dsh-runtime.cjs` to cover the same files. Review both when
+  bumping `dsh.version`.
 - `patches/*.patch` at the repository root: `patch-package` patches to app
   npm dependencies, applied by `postinstall`.
 

@@ -160,6 +160,31 @@ final class RemoteDeviceModelsTests: XCTestCase {
         XCTAssertEqual(ordered.map(\.deviceId), ["ready-b", "ready-a", "sync-only", "offline-a", "offline-b", "unreadable"])
     }
 
+    func testDeviceListShowsOnlineBeforeOfflineAndPreservesOrderWithinGroups() {
+        let items: [RemoteDeviceListItem] = [
+            .init(device: Self.device(id: "locked", readable: false, connectionStatus: "offline"), state: .offline),
+            .init(device: Self.device(id: "offline", readable: true, connectionStatus: "offline"), state: .offline),
+            .init(device: Self.device(id: "waiting", readable: false), state: .waitingForApproval),
+            .init(device: Self.device(id: "ready-b", readable: true, control: true, capabilities: ["session.create"]), state: .syncing),
+            .init(device: Self.device(id: "viewer", readable: true, capabilities: ["session.read"]), state: .available),
+            .init(device: Self.device(id: "new", readable: false), state: .needsAccess),
+            .init(device: Self.device(id: "ready-a", readable: true, control: true, capabilities: ["session.create"]), state: .available)
+        ]
+
+        XCTAssertEqual(RemoteDeviceListItem.ordered(items).map(\.id),
+                       ["ready-b", "ready-a", "viewer", "waiting", "new", "offline", "locked"])
+    }
+
+    func testDeviceListUsesDisplayedPresenceUntilOfflineIsConfirmed() {
+        let pending = Self.device(id: "pending", readable: true, connectionStatus: "offline")
+        let newDevice = RemoteDeviceListItem(device: Self.device(id: "new", readable: false), state: .needsAccess)
+        let held = RemoteDeviceListItem(device: pending, state: .available)
+        let confirmed = RemoteDeviceListItem(device: pending, state: .offline)
+
+        XCTAssertEqual(RemoteDeviceListItem.ordered([newDevice, held]).map(\.id), ["pending", "new"])
+        XCTAssertEqual(RemoteDeviceListItem.ordered([confirmed, newDevice]).map(\.id), ["new", "pending"])
+    }
+
     func testHomeDesktopAvailabilityResolvesPriorityAndReadinessStates() {
         let ready = Self.device(id: "ready", readable: true, control: true, capabilities: ["session.create"])
         let offline = Self.device(id: "offline", readable: true, connectionStatus: "offline", control: true, capabilities: ["session.create"])
@@ -441,6 +466,34 @@ final class RemoteDeviceModelsTests: XCTestCase {
             XCTAssertEqual(display.status(for: device), "stale")
             XCTAssertFalse(display.needsConfirmation)
         }
+    }
+
+    func testDeviceHistoryCountsNeverGrantAccessOrBlockAnOtherwiseReadyTask() throws {
+        let summary = RemoteHistorySummary(syncing: 3, partial: 1, blocked: 1)
+        var device = Self.device(id: "ready", readable: true, control: true, syncStatus: "error",
+                                 capabilities: ["session.create"])
+        XCTAssertNil(device.historyStatusLabel)
+        device.historySummary = summary
+        let roundTrip = try JSONDecoder().decode(RemoteDesktopDevice.self, from: JSONEncoder().encode(device))
+        XCTAssertEqual(roundTrip.historyStatusLabel, L10n.text("history.progress.both", 3, 2))
+        XCTAssertTrue(roundTrip.isAvailableForHomeTask)
+        var revoked = Self.device(id: "revoked", readable: false)
+        revoked.historySummary = summary
+        XCTAssertNil(revoked.historyStatusLabel)
+        XCTAssertFalse(revoked.isAvailableForHomeTask)
+        XCTAssertFalse(revoked.hasHistoryStatus)
+        var dto = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(device)) as? [String: Any])
+        for invalid: Any in [["partial": 1], "future", ["partial": -1, "blocked": 0, "syncing": 0]] {
+            dto["historySummary"] = invalid
+            let fallback = try JSONDecoder().decode(RemoteDesktopDevice.self, from: JSONSerialization.data(withJSONObject: dto))
+            XCTAssertFalse(fallback.hasHistoryStatus)
+            XCTAssertNil(fallback.historyStatusLabel)
+            XCTAssertTrue(fallback.isAvailableForHomeTask)
+            XCTAssertEqual(fallback.syncStatus, "error")
+        }
+        XCTAssertEqual(RemoteHistorySummary(syncing: 1, partial: 0, blocked: 0).label, L10n.text("history.progress.syncingOne"))
+        XCTAssertNil(RemoteHistorySummary(syncing: -1, partial: 1, blocked: 0).label)
+        XCTAssertNil(RemoteHistorySummary(syncing: 0, partial: 0, blocked: 0).label)
     }
 
     private static func device(id: String, readable: Bool,

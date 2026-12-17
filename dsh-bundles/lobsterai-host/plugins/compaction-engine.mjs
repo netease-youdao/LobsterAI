@@ -34,7 +34,8 @@ import {
   isAgentLoopRequest,
   markAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
+import { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 
 import {
   COMPACTION_INSTRUCTION,
@@ -315,6 +316,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     /** @type {Map<string, string>} */
     this._activeTriggers = new Map();
     this._truncatedPreSteps = new WeakSet();
+    this._summaryEfforts = new WeakMap();
     ctx.on('llm/stream', (options, next) => {
       const messages = expandLegacyCheckpoints(options.messages);
       if (messages === options.messages) return next();
@@ -372,9 +374,32 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       );
     };
 
+    // DSH 0.3 appends replacements and retirements after the original system
+    // head. Count the current assembly once, as it would be rebuilt after a
+    // compaction. The actual wire request still has its own full budget check.
+    const stepPrompts = new WeakMap();
+    ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+      const presentation = await next();
+      if (context?.signal && context.agent) stepPrompts.set(context.signal, presentation);
+      return presentation;
+    }, { prepend: true });
+
+    // 0.3 puts unadmitted claims back at the head of the queue before agent/error.
+    // Only remove the exact inputs our budget check rejected. Keep later prompts,
+    // background notices and claims restored after unrelated/transient failures.
+    const rejectedInputs = new WeakMap();
+    ctx.on('agent/error', ({ agent, error }) => {
+      const inputs = rejectedInputs.get(error);
+      if (!inputs) return;
+      rejectedInputs.delete(error);
+      for (const id of inputs) agent.inbox.remove(id);
+    });
+
     ctx.on('agent/pre-step', async ({ agent, messages, modelSelection, signal }, next) => {
       this._truncatedPreSteps.delete(agent);
       const header = agent.session.requestHeader();
+      const presentation = stepPrompts.get(signal);
+      stepPrompts.delete(signal);
       // Reject an oversized new input BEFORE compacting prior history or
       // appending the rejected message to model history. This avoids paying for
       // a futile prior-history summary when the incoming turn alone cannot fit
@@ -384,7 +409,10 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         const win = this._resolveWindow(provider, model, agent.session.id);
         if (win) {
           const systemMessages = [];
-          if (agent.session.surface.nodes.length > 0) {
+          if (presentation) {
+            const text = renderPrompt(presentation);
+            if (text) systemMessages.push({ role: 'system', content: [{ type: 'text', text }] });
+          } else if (agent.session.surface.nodes.length > 0) {
             const head = agent.session.eventAt(agent.session.surface.nodes[0]);
             if (head?.type === 'system/message' && head.data?.message) {
               systemMessages.push(head.data.message);
@@ -401,7 +429,11 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
             contextWindow: win.sessionWindow,
             defaultMaxTokens: win.defaultMaxTokens,
           });
-          if (!budget.allowed) throw new LlmError(budget.message, CONTEXT_WINDOW_EXCEEDED_CODE);
+          if (!budget.allowed) {
+            const error = new LlmError(budget.message, CONTEXT_WINDOW_EXCEEDED_CODE);
+            rejectedInputs.set(error, messages.filter((message) => message.source?.kind === 'user').map((message) => message.id));
+            throw error;
+          }
         }
       }
       if (!signal.aborted) {
@@ -1136,6 +1168,15 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       Math.max(512, Math.floor(contextWindow * 0.25)),
     );
     let reasoningEffort = resolveSummaryReasoningEffort(modelInfo);
+    // Pressure checks can summarize more than one region of the same turn.
+    // Reuse only a successful negotiation for this precise session and route.
+    const { openTurnStartSeq } = this.ctx.agents.turnBoundaryOf(agent.session);
+    const prior = this._summaryEfforts.get(agent.session);
+    if (reasoningEffort === 'off' && prior && prior.start === openTurnStartSeq
+      && prior.provider === target.provider && prior.model === target.model
+      && modelInfo?.reasoning?.efforts?.some(effort => effort.id === prior.level)) {
+      reasoningEffort = prior.level;
+    }
     const runSummaryCall = async (messages, toolOptions) => {
       const call = () => this._runSummaryCall({
         target, messages, ...toolOptions, maxTokens: summaryMaxTokens, reasoningEffort, sessionId, signal,
@@ -1151,7 +1192,13 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
           : undefined;
         if (!fallbackEffort) throw error;
         reasoningEffort = fallbackEffort;
-        return call();
+        const summary = await call();
+        if (Number.isInteger(openTurnStartSeq)) {
+          this._summaryEfforts.set(agent.session, {
+            start: openTurnStartSeq, provider: target.provider, model: target.model, level: fallbackEffort,
+          });
+        }
+        return summary;
       }
     };
 

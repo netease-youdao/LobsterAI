@@ -7,14 +7,14 @@
 **开源的全端 AI Agent，在你的电脑上把活真正干完，随时在手机上远程指挥。**
 
 用一句话描述任务，LobsterAI 会读取文件、调用工具、操作浏览器、实时编辑 Office 文档，<br/>
-最后把做好的成果交给你——覆盖 **macOS、Windows、原生 iOS / Android App** 与主流 IM。
+最后把做好的成果交给你——覆盖 **macOS、Windows、原生 iOS / Android / HarmonyOS App** 与主流 IM。
 
 <p>
   <a href="https://github.com/netease-youdao/LobsterAI/releases/latest"><img src="https://img.shields.io/github/v/release/netease-youdao/LobsterAI?style=flat-square&label=release&color=FF5A36" alt="最新版本" /></a>
   <a href="https://github.com/netease-youdao/LobsterAI/stargazers"><img src="https://img.shields.io/github/stars/netease-youdao/LobsterAI?style=flat-square&color=FFB000" alt="GitHub stars" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/netease-youdao/LobsterAI?style=flat-square" alt="MIT 许可证" /></a>
   <img src="https://img.shields.io/badge/desktop-macOS%20%7C%20Windows-4493F8?style=flat-square" alt="桌面端支持：macOS 和 Windows" />
-  <img src="https://img.shields.io/badge/mobile-iOS%20%7C%20Android-10B981?style=flat-square" alt="移动端支持：iOS 和 Android" />
+  <img src="https://img.shields.io/badge/mobile-iOS%20%7C%20Android%20%7C%20HarmonyOS-10B981?style=flat-square" alt="移动端支持：iOS、Android 和 HarmonyOS" />
   <a href="https://x.com/LobsterAIYoudao"><img src="https://img.shields.io/badge/follow-%40LobsterAIYoudao-000000?style=flat-square&logo=x" alt="在 X 上关注 LobsterAI" /></a>
   <a href="#社区"><img src="https://img.shields.io/badge/微信-交流群-07C160?style=flat-square&logo=wechat&logoColor=white" alt="加入微信交流群" /></a>
 </p>
@@ -47,8 +47,8 @@
 
 - **直接在你的工作环境里干活。** 指定一个本地文件夹，它就能按你设置的权限预设（`read-only`、`workspace-write`、完全访问）和审批规则读表格、写文档、跑脚本、查网页、操控桌面应用。
 - **给你看得见、改得了的成果，而不只是一段回复。** 网页、图表、图片、视频、PDF 以及 Word、Excel、PPT 文件都会在侧边栏实时打开，支持与 Agent 同步协作编辑或一键生成分享链接。
-- **桌面端本地执行，原生移动端与 IM 随时指挥。** 通过同仓库开源的 **原生 iOS（SwiftUI）** 与 **Android（Jetpack Compose）** 客户端，出门在外也能语音/文字派活、实时看工具执行进度、手机一键审批与下载产物；同时支持内置 SQLite 定时调度与 7+ 主流 IM 渠道。
-- **全端 MIT 开源，本地优先且数据归你所有。** 桌面端、iOS、Android 均以 MIT 协议在本仓库开放源码，内置 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 运行时，本地隔离存储且默认禁用上游与客户端遥测。登录可用内置模型，也可接入自有 API Key 或本地 Ollama / LM Studio，并通过套件、技能、MCP 连接器与 DSH 插件持续扩展。
+- **桌面端本地执行，原生移动端与 IM 随时指挥。** 通过同仓库开源的 **原生 iOS（SwiftUI）**、**Android（Jetpack Compose）** 与 **HarmonyOS（ArkUI）** 客户端，出门在外也能语音/文字派活、实时看工具执行进度、手机一键审批与下载产物；同时支持内置 SQLite 定时调度与 7+ 主流 IM 渠道。
+- **全端 MIT 开源，本地优先且数据归你所有。** 桌面端、iOS、Android、HarmonyOS 均以 MIT 协议在本仓库开放源码，内置 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 运行时，本地隔离存储且默认禁用上游与客户端遥测。登录可用内置模型，也可接入自有 API Key 或本地 Ollama / LM Studio，并通过套件、技能、MCP 连接器与 DSH 插件持续扩展。
 
 LobsterAI 由[网易有道](https://www.youdao.com/)出品，是国内大厂首个开源的桌面级 Agent，现已开放涵盖桌面端与原生移动端的全端开源代码。
 
@@ -56,7 +56,7 @@ LobsterAI 由[网易有道](https://www.youdao.com/)出品，是国内大厂首�
 
 **电脑负责本地执行，手机负责随时随地指挥与验收。**
 
-LobsterAI 已在本仓库完整开源原生移动端客户端——基于 **SwiftUI** 的 [`apps/ios`](apps/ios) 与基于 **Jetpack Compose** 的 [`apps/android`](apps/android)，把你的 Mac 或 Windows 电脑变成随身 AI 工作站。
+本仓库包含三个原生移动端工程。你可以使用 [iOS（SwiftUI）](apps/ios)、[Android（Jetpack Compose）](apps/android) 或 [HarmonyOS（ArkUI）](apps/harmony) 客户端连接 Mac 或 Windows 电脑。
 
 <div align="center">
   <img src="docs/res/screenshots/mobile-showcase-zh.png" alt="LobsterAI 移动端 App：首页快捷派活、远程控制电脑执行并实时查看交互式数据表、多 Agent 切换与跨端任务同步" width="100%" />
@@ -86,7 +86,7 @@ LobsterAI 已在本仓库完整开源原生移动端客户端——基于 **Swif
 - **可校验的产物交付与长图分享：** 原生预览 Markdown、代码、KaTeX 数学公式与 HTML 预览包；产物与历史附件支持 Range 断点续传、ETag 与 SHA-256 校验；支持将完整对话导出为高清长图分享。
 
 > [!NOTE]
-> **公开开源构建说明：** `apps/ios`（`LOBSTER_BUILD=public`）与 `apps/android`（`-Plobster.build=public`）均可仅凭公开依赖直接编译，且默认关闭客户端行为统计。公开版支持以访客模式启动并体验完整界面、会话渲染、远控协议实现与单元测试/设备测试；账号登录已通过 `LoginProviding`（iOS）与 `auth-api` / `auth-public`（Android）解耦抽象，设备发现与在线远程控制需要接入已鉴权的后端服务（Android 同时支持通过 `LOBSTER_TEST_API_ORIGIN` 指向你自己的 HTTPS 测试服务）。
+> **公开开源构建说明：** `apps/ios`（`LOBSTER_BUILD=public`）、`apps/android`（`-Plobster.build=public`）和 `apps/harmony`（默认配置）均可仅凭公开依赖直接编译，且默认关闭客户端行为统计。账号登录已通过 `LoginProviding`（iOS）、`auth-api` / `auth-public`（Android）和 `AccountService`（HarmonyOS）解耦抽象，设备发现与在线远程控制需要接入已鉴权的后端服务（Android 同时支持通过 `LOBSTER_TEST_API_ORIGIN` 指向你自己的 HTTPS 测试服务）。
 
 ### 全平台一览
 
@@ -96,6 +96,7 @@ LobsterAI 已在本仓库完整开源原生移动端客户端——基于 **Swif
 | **Windows** | Electron · React · 内置 DSH | Windows 10/11（x64） | [`src/`](src) | [Windows x64（.exe）](https://github.com/netease-youdao/LobsterAI/releases/latest/download/LobsterAI--win-x64.exe) |
 | **iOS** | Swift · SwiftUI · SQLite | iOS 15.0+（iPhone · iPad · Duo） | [`apps/ios/`](apps/ios) | [App 下载页](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [构建指南](apps/ios/README_zh.md) |
 | **Android** | Kotlin · Jetpack Compose · Material 3 | Android 7.0+（API 24） | [`apps/android/`](apps/android) | [App 下载页](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [构建指南](apps/android/README_zh.md) |
+| **HarmonyOS** | ArkTS · ArkUI · C++ | HarmonyOS 6.0+（API 20，手机和平板） | [`apps/harmony/`](apps/harmony) | [构建与测试指南](apps/harmony/README_zh.md) |
 
 ## 核心功能
 
@@ -130,7 +131,7 @@ LobsterAI 已在本仓库完整开源原生移动端客户端——基于 **Swif
 | 能力 | 说明 |
 | --- | --- |
 | **Cowork 会话** | 围绕本地项目执行长任务，实时展示进度、工具时间线与输入框上方内联审批坞，支持会话分叉、上下文自动压缩，以及可配置的权限预设（`read-only`、`workspace-write`、完全访问）。 |
-| **原生移动端 App（iOS & Android）** | 基于 SwiftUI 与 Jetpack Compose 的原生移动客户端，通过 HTTPS / WebSocket 实现多设备切换、实时进度同步、远程审批、语音输入、SHA-256 校验产物下载与长图分享。 |
+| **原生移动端 App（iOS、Android 和 HarmonyOS）** | 基于 SwiftUI、Jetpack Compose 与 ArkUI 的原生移动客户端，通过 HTTPS / WebSocket 实现多设备切换、实时进度同步、远程审批、语音输入、SHA-256 校验产物下载与长图分享。 |
 | **Office 与内容创作** | 原生实时编辑 `.docx`、`.xlsx`、`.pptx` 并支持 Agent 同步修改；同时提供向导式 PPT 创作、图片生成与原地编辑、Remotion 视频创作流程。 |
 | **产物预览与分享** | 侧边栏实时预览 HTML、SVG、Mermaid、图片、视频、Markdown、代码、PDF、Office 文档与本地 Web 服务，支持一键生成分享链接。 |
 | **内置浏览器与联网搜索** | Agent 可直接操控的应用内浏览器，支持多标签页、保存登录状态、通行密钥（Passkey / WebAuthn）、页面批注，并内置联网搜索能力。 |
@@ -175,9 +176,10 @@ LobsterAI 已在本仓库完整开源原生移动端客户端——基于 **Swif
 
 ```mermaid
 flowchart LR
-  subgraph Mobile["移动端 App（iOS · Android）"]
+  subgraph Mobile["移动端 App（iOS · Android · HarmonyOS）"]
     iOS["iOS 客户端<br/>SwiftUI · SQLite · Quick Look"]
     Android["Android 客户端<br/>Jetpack Compose · Material 3"]
+    HarmonyOS["HarmonyOS<br/>ArkTS · ArkUI"]
   end
 
   subgraph Desktop["LobsterAI 桌面端（macOS · Windows · Electron）"]
@@ -204,7 +206,7 @@ flowchart LR
 - **[DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness)：** 以离线完整的内置运行时运行 Agent（`@deepseek-ai/dsh`，版本锁定在 [`package.json`](package.json)）。LobsterAI 在 [`dsh-bundles/`](dsh-bundles) 下叠加了两个自研 Cordis Bundle：
   - `lobsterai-host`（`@lobsterai/dsh-bundle`）：模型 / 联网搜索 / MCP 桥接、人设与记忆作用域隔离、渐进式工具披露、权限审批守卫、多 Agent 委派、运维 RPC 以及遥测禁用保护。
   - `lobsterai-channels`（`@lobsterai/dsh-channels`）：微信、企业微信、钉钉、飞书/Lark、QQ、Telegram、Discord 渠道驱动及统一斜杠命令。
-- **移动端远控协议：** `apps/ios` 与 `apps/android` 通过 HTTPS 与 WebSocket 协商支持的数据投影版本与设备能力（详见 [`apps/ios/docs/remote-control.md`](apps/ios/docs/remote-control.md)），实现分会话实时订阅、远程审批与带 SHA-256 校验的产物传输，同时确保所有工具调用仍在你的电脑本地受控执行。
+- **移动端远控协议：** `apps/ios`、`apps/android` 与 `apps/harmony` 通过 HTTPS 与 WebSocket 协商支持的数据投影版本与设备能力（详见 [`apps/ios/docs/remote-control.md`](apps/ios/docs/remote-control.md)），实现分会话实时订阅、远程审批与带 SHA-256 校验的产物传输，同时确保所有工具调用仍在你的电脑本地受控执行。
 - **进程沙箱隔离：** Electron 渲染进程启用了上下文隔离和沙箱，只能通过 preload IPC 桥与主进程通信。
 
 ### 仓库结构
@@ -214,7 +216,8 @@ LobsterAI/
 ├── src/                # 桌面端源码（Electron 主进程、Preload、React/Redux 渲染进程、跨进程共享类型）
 ├── apps/
 │   ├── ios/            # 原生 iOS 客户端（Swift / SwiftUI / SQLite）
-│   └── android/        # 原生 Android 客户端（Kotlin / Jetpack Compose / Material 3）
+│   ├── android/        # 原生 Android 客户端（Kotlin / Jetpack Compose / Material 3）
+│   └── harmony/        # 原生鸿蒙客户端（ArkTS / ArkUI / C++）
 ├── dsh-bundles/        # 自研 DSH Cordis Bundle（@lobsterai/dsh-bundle 与 @lobsterai/dsh-channels）
 ├── SKILLs/             # 内置技能集合（Office、PDF、Remotion 视频、邮件、调研等）
 ├── scripts/            # 锁定版本 DSH 运行时构建脚本、版本化补丁与安装包打包链路
@@ -226,20 +229,19 @@ LobsterAI/
 
 ### 桌面端（macOS & Windows）
 
-**环境要求：** Node.js `>=24.15.0 <25`、npm `>=11.17.0 <12`、Git 和 `tar`。（`better-sqlite3@13.0.3` 已自带预编译 N-API 二进制文件，Windows 下不需要 Visual Studio C++ Build Tools。）
+**环境要求：** Node.js `>=24.22.3 <25`、npm `>=11.17.0 <12`、Git 和 `tar`。（`.npmrc` 启用了 `engine-strict=true`，其他版本的 Node.js 或 npm 会在安装时报错；旧版 npm 可运行 `npm install -g npm@11.17.0` 升级。）
 
 ```bash
 git clone https://github.com/netease-youdao/LobsterAI.git
 cd LobsterAI
 npm install
 
-# 首次运行：为当前平台构建锁定版本的 DSH 运行时并启动 Electron
-npm run electron:dev:dsh
-
-# vendor/dsh-runtime/current 准备好后，日常开发直接使用
+# 自动校验 DSH 运行时，缺失或不匹配时先重建，再启动 Electron
 npm run electron:dev
 ```
 
+- 无需全局安装 `pnpm`（DSH 运行时构建会自动打包 `package.json` 锁定的 `pnpm`）；`better-sqlite3` 自带预编译 N-API 二进制文件，Windows 下执行 `npm install` 或 `electron:dev` 不需要 Visual Studio C++ Build Tools。
+- 在已有本地仓库拉取 DSH 升级后，请先确认 Node.js 满足 `>=24.22.3 <25`，再重新执行 `npm install`（或 `npm ci`）使 `electron` 与 `package.json` 锁定版本一致（该版本提供 DSH 实际运行的内置 Node.js）；随后 `npm run electron:dev` 会自动重建 `vendor/dsh-runtime/current`。
 - 可用 `DSH_NPM_REGISTRY=<地址>` 覆盖拉取 `@deepseek-ai/dsh` 的 npm registry，用 `DSH_FORCE_BUILD=1` 强制重建运行时。
 - 调整运行时或补丁后，可依次执行验证：`npm run dsh:runtime:verify` · `npm run dsh:upgrade-check` · `npm run dsh:e2e`。
 
@@ -267,9 +269,13 @@ cd apps/android
 
 生成的调试包位于 `app/build/outputs/apk/debug/app-debug.apk`，也可在 Android Studio 中直接打开 `apps/android` 运行 `app` 配置。配置自定义测试接口（`LOBSTER_TEST_API_ORIGIN`）、设备测试与开源文件审计详见 [`apps/android/README_zh.md`](apps/android/README_zh.md)。
 
+### HarmonyOS 客户端（`apps/harmony`）
+
+使用 DevEco Studio 打开 [`apps/harmony`](apps/harmony)，同步后构建 `entry` 模块。环境配置与测试命令见[鸿蒙构建指南](apps/harmony/README_zh.md)。
+
 ### 打包桌面端安装程序
 
-请在与目标操作系统和架构一致的机器上打包，确保原生依赖匹配；构建产物输出到 `release/`。
+请在与目标操作系统和架构一致的机器上打包，确保原生依赖匹配；构建产物输出到 `release/`。在 Windows 上，`dist:win` 还会编译打过补丁的 `selection-hook` 原生模块（`build:selection-hook`），需要安装 Visual Studio C++ Build Tools（“使用 C++ 的桌面开发”）。
 
 ```bash
 npm ci
@@ -320,7 +326,7 @@ Bug 反馈和功能建议请通过 [GitHub Issues](https://github.com/netease-yo
 
 ## 参与贡献
 
-欢迎参与桌面端、iOS、Android、技能与 DSH Bundle 各个方向的贡献。请先阅读 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)、[`apps/ios/README_zh.md`](apps/ios/README_zh.md) 或 [`apps/android/README_zh.md`](apps/android/README_zh.md) 搭建开发环境，也可以从 [good first issue](https://github.com/netease-youdao/LobsterAI/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22) 开始上手。
+欢迎参与桌面端、iOS、Android、HarmonyOS、技能与 DSH Bundle 各个方向的贡献。请先阅读 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)、[`apps/ios/README_zh.md`](apps/ios/README_zh.md) 或 [`apps/android/README_zh.md`](apps/android/README_zh.md) 搭建开发环境，也可以从 [good first issue](https://github.com/netease-youdao/LobsterAI/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22) 开始上手。
 
 ## Star 趋势
 

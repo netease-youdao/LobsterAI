@@ -42,6 +42,7 @@ export interface RemoteTaskRetryResult { scheduled: number; failed: number }
 export class RemoteSettingsService {
   private snapshot: RemoteSettingsSnapshot = { state: null, busy: false, error: null };
   private readonly listeners = new Set<() => void>();
+  private detailSubscribers = 0;
   private readonly retiredEpochs = new Set<string>();
   private identity: SettingsIdentity | null = null;
   private revision = -1;
@@ -68,8 +69,14 @@ export class RemoteSettingsService {
   }
 
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
+  // The settings tab badge only needs the in-memory connection and account state.
+  subscribeSummary = (listener: () => void): (() => void) => this.listen(listener, false);
+  subscribe = (listener: () => void): (() => void) => this.listen(listener, true);
+
+  private listen(listener: () => void, details: boolean): () => void {
+    const notify = (): void => listener();
+    this.listeners.add(notify);
+    if (details) this.detailSubscribers++;
     if (this.listeners.size === 1) {
       const subscription = ++this.subscriptionSequence;
       this.unsubscribeRemote = this.getApi().onChanged(state => {
@@ -83,9 +90,13 @@ export class RemoteSettingsService {
       });
       void this.refresh();
       this.timer = setInterval(() => { void this.refresh(); }, 5000);
+    } else if (details && this.detailSubscribers === 1) {
+      // Opening the detail view must not wait for the badge's next poll.
+      void this.refresh();
     }
     return () => {
-      this.listeners.delete(listener);
+      if (!this.listeners.delete(notify)) return;
+      if (details) this.detailSubscribers--;
       if (this.listeners.size !== 0) return;
       this.subscriptionSequence++;
       this.readSequence++;
@@ -94,7 +105,7 @@ export class RemoteSettingsService {
       clearInterval(this.timer);
       this.timer = undefined;
     };
-  };
+  }
 
   invalidate = (): void => {
     this.generation++;
@@ -109,7 +120,7 @@ export class RemoteSettingsService {
     const generation = this.generation;
     const sequence = ++this.readSequence;
     try {
-      const state = await this.getApi().state(this.listeners.size > 0);
+      const state = await this.getApi().state(this.detailSubscribers > 0);
       if (generation !== this.generation || sequence !== this.readSequence) return;
       this.finishRefresh(state);
     } catch {

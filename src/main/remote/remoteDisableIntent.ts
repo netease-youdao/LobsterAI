@@ -41,6 +41,16 @@ export function readRemoteDisableIntent(store: RemoteStore, owner: RemoteOwner |
 /** Persist a local disable when credentials are unavailable. Only a known installation needs a cloud revocation. */
 export function disableRemoteBeforeInitialization(store: RemoteStore, owner: RemoteOwner, route: string): void {
   store.transaction(() => {
+    if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_grants'").get()) {
+      store.db.prepare(`UPDATE automation_grants SET generation=generation+1,since=NULL
+        WHERE json_extract(scope,'$[0]')=? AND json_extract(scope,'$[1]')=? AND since IS NOT NULL`)
+        .run(owner.userId, owner.scopeKey);
+    }
+    if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_auto_sync'").get()) {
+      store.db.prepare(`DELETE FROM automation_auto_sync
+        WHERE json_extract(scope,'$[0]')=? AND json_extract(scope,'$[1]')=?`)
+        .run(owner.userId, owner.scopeKey);
+    }
     const { target } = remoteStartupTarget(store, owner, route);
     const suffix = (target ? target + ':' : '') + owner.userId + ':' + owner.scopeKey;
     const settingsKey = 'settings:' + suffix;

@@ -8,6 +8,7 @@ const HELPERS_URL = pathToFileURL(
 ).href;
 
 type ModelBridgeHelpers = {
+  prepareLobsterRouteHeaders: (profile: unknown, request: unknown, headers: Headers) => boolean;
   canonicalizeProviderId: (rawId: unknown) => string;
   normalizeProtocol: (rawApi: unknown) => string;
   normalizeProviderBaseUrl: (
@@ -29,7 +30,14 @@ type ModelBridgeHelpers = {
     providerApi?: string,
     catalogCompat?: unknown,
     route?: { provider: string; model: string },
+    preserveCatalogCompat?: boolean,
   ) => Record<string, unknown>;
+  extractCatalogModelExtras: (
+    catalogModel: unknown,
+  ) => { headers?: Record<string, string>; inputLimits?: Record<string, unknown> };
+  formatCatalogModelSummary: (rawModel: unknown) => Record<string, unknown> | null;
+  isProbeSuccessChunk: (chunk: unknown) => boolean;
+  formatProviderProbeError: (error: unknown, apiKey?: string) => { status?: number; message: string };
   resolveCatalogProviderCandidates: (
     providerId: string,
     catalogProviderHint?: unknown,
@@ -39,7 +47,7 @@ type ModelBridgeHelpers = {
     getBuiltinModel: ((provider: string, modelId: string) => unknown) | undefined,
     providerCandidates: readonly string[],
     modelId: string,
-    modelApi: string,
+    modelApi: string | undefined,
   ) => Record<string, unknown> | undefined;
   hasVerifiedModelThinkingLevels: (
     rawModel: Record<string, unknown>,
@@ -53,11 +61,20 @@ type ModelBridgeHelpers = {
     catalogModel?: Record<string, unknown>,
   ) => Record<string, string | null> | undefined;
   omitSyntheticDisabledThinking: (payload: Record<string, unknown>, modelApi: unknown) => void;
+  normalizeDeepSeekDisabledThinkingPayload: (
+    payload: Record<string, unknown>,
+    model?: Record<string, unknown>,
+  ) => boolean;
   resolveDefaultRequestMaxTokens: (
     rawDefaultMaxTokens: unknown,
     rawMaxTokens: unknown,
     contextWindow: number,
   ) => number | undefined;
+  fitRequestMaxTokens: (
+    preflight: { contextWindow: number; estimatedInputTokens: number; reservedOutputTokens: number },
+    defaultMaxTokens: number,
+    requestedMaxTokens?: number,
+  ) => number;
   resolveEffectiveContextWindow: (
     model: { contextWindow: number; contextWindows?: Array<{ id: string; contextWindow: number }> },
     selectionId?: unknown,
@@ -500,6 +517,19 @@ describe('model-bridge-helpers', () => {
     expect(resolveDefaultRequestMaxTokens(undefined, undefined, 1_000_000)).toBeUndefined();
   });
 
+  test('fits a native output budget to admitted input without increasing smaller requests', async () => {
+    const { fitRequestMaxTokens, resolveDefaultRequestMaxTokens } = await loadHelpers();
+    expect(resolveDefaultRequestMaxTokens(256_000, 256_000, 400_000)).toBe(256_000);
+    const fit = (estimatedInputTokens: number, requested?: number) => fitRequestMaxTokens(
+      { contextWindow: 400_000, estimatedInputTokens, reservedOutputTokens: 8_192 }, 256_000, requested,
+    );
+    expect(fit(10_000)).toBe(256_000);
+    expect(fit(10_000, 390_000)).toBe(256_000);
+    expect(fit(300_000)).toBe(91_808);
+    expect(fit(300_000, 4_096)).toBe(4_096);
+    expect(fit(391_808)).toBe(8_192);
+  });
+
   test('dispatches mixed-protocol models under one provider by model.api', async () => {
     const { dispatchProviderStream } = await loadHelpers();
 
@@ -754,7 +784,7 @@ describe('model-bridge-helpers', () => {
       (await runPayload(geminiModel, { model: geminiModel.id, config: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } } })).config,
     ).toEqual({ thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } });
 
-    // OpenAI Completions: omits synthetic `reasoning_effort: 'none'` and `reasoning: { effort: 'none' }`.
+    // OpenAI Completions: omits synthetic `reasoning_effort: 'none'` / `'off'` and `reasoning: { effort: 'none' | 'off' }`.
     const completionsModel = { id: 'custom-reasoner', provider: 'custom_0', api: 'openai-completions' };
     const completionsResult = await runPayload(completionsModel, {
       model: completionsModel.id,
@@ -764,6 +794,180 @@ describe('model-bridge-helpers', () => {
     });
     expect(completionsResult.reasoning_effort).toBeUndefined();
     expect(completionsResult.reasoning).toBeUndefined();
+
+    const completionsOffResult = await runPayload(completionsModel, {
+      model: completionsModel.id,
+      reasoning_effort: 'off',
+      reasoning: { effort: 'off' },
+      messages: [],
+    });
+    expect(completionsOffResult.reasoning_effort).toBeUndefined();
+    expect(completionsOffResult.reasoning).toBeUndefined();
+  });
+
+  test('normalizes DeepSeek disabled reasoning_effort across plan, BYOK official/Zhiyun, and custom models without affecting non-DeepSeek routes', async () => {
+    const { invokeModelApiStream, resolveModelCompat } = await loadHelpers();
+
+    // 1. Youdao Zhiyun BYOK / custom DeepSeek models automatically inherit DeepSeek compat defaults.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://openapi.youdao.com/llmgateway/api/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        undefined,
+        { provider: 'youdaozhiyun', model: 'deepseek-flash' },
+      ),
+    ).toEqual({
+      maxTokensField: 'max_tokens',
+      requiresReasoningContentOnAssistantMessages: true,
+      thinkingFormat: 'deepseek',
+      supportsDeveloperRole: false,
+      supportsStore: false,
+    });
+
+    // Non-DeepSeek models on Zhiyun do not receive DeepSeek thinkingFormat.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://openapi.youdao.com/llmgateway/api/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        undefined,
+        { provider: 'youdaozhiyun', model: 'gpt-6.1-sol-hc' },
+      ),
+    ).toEqual({
+      supportsDeveloperRole: false,
+      supportsStore: false,
+    });
+
+    // Explicit modelCompat overrides Zhiyun DeepSeek defaults cleanly.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://openapi-idc.youdao.com/llmgateway/api/v1',
+        undefined,
+        { maxTokensField: 'max_completion_tokens', thinkingFormat: 'openai' },
+        'openai-completions',
+        undefined,
+        { provider: 'custom_0', model: 'deepseek-v4-flash' },
+      ),
+    ).toEqual({
+      maxTokensField: 'max_completion_tokens',
+      requiresReasoningContentOnAssistantMessages: true,
+      thinkingFormat: 'openai',
+      supportsDeveloperRole: false,
+      supportsStore: false,
+    });
+
+    const runPostHooks = async (
+      model: Record<string, unknown>,
+      payload: Record<string, unknown>,
+      extra: {
+        options?: Record<string, unknown>;
+        modelMeta?: Record<string, unknown>;
+        requestContext?: Record<string, unknown>;
+      } = {},
+    ) => {
+      let capturedOptions: Record<string, unknown> | undefined;
+      const apiImpl = {
+        stream: vi.fn(),
+        streamSimple: vi.fn((_m: unknown, _c: unknown, opts: Record<string, unknown>) => {
+          capturedOptions = opts;
+          return 'ok';
+        }),
+      };
+      invokeModelApiStream({
+        method: 'streamSimple',
+        apiImpl,
+        model,
+        context: {},
+        options: extra.options ?? {},
+        modelMeta: extra.modelMeta,
+        requestContext: extra.requestContext,
+      });
+      const onPayload = capturedOptions?.onPayload as ((p: Record<string, unknown>, m: unknown) => unknown) | undefined;
+      if (onPayload) {
+        await onPayload(payload, model);
+      }
+      return payload;
+    };
+
+    // 2. Plan model with lobsterai_options v1 strips stale/custom reasoning_effort when thinking is off.
+    const planThinkingConfig = {
+      options: [
+        { level: 'off', openclawLevel: 'off' },
+        { level: 'high', openclawLevel: 'high' },
+      ],
+      defaultLevel: 'high',
+    };
+    const planOff = await runPostHooks(
+      { id: 'deepseek-flash', provider: 'lobsterai-server', api: 'openai-completions', baseUrl: 'http://127.0.0.1:43019/v1/lobsterai-server' },
+      { model: 'deepseek-flash', messages: [] },
+      {
+        modelMeta: {
+          requestOptionsVersion: 1,
+          thinkingConfig: planThinkingConfig,
+          customParams: { reasoning_effort: 'off' },
+        },
+        requestContext: { reasoningEffort: 'off' },
+      },
+    );
+    expect(planOff.lobsterai_options).toEqual({ version: 1, thinking: { level: 'off' } });
+    expect(planOff.reasoning_effort).toBeUndefined();
+
+    // 3. BYOK Zhiyun & Official DeepSeek convert customParams reasoning_effort: 'off' | 'none' -> thinking: { type: 'disabled' }.
+    for (const baseUrl of ['https://openapi.youdao.com/llmgateway/api/v1', 'https://api.deepseek.com/v1']) {
+      for (const effort of ['off', 'none', 'OFF']) {
+        const result = await runPostHooks(
+          { id: 'deepseek-flash', provider: 'youdaozhiyun', api: 'openai-completions', baseUrl },
+          {
+            model: 'deepseek-flash',
+            messages: [
+              { role: 'assistant', content: 'prev', reasoning_content: 'stale thought' },
+              { role: 'user', content: 'Reply exactly: OK' },
+            ],
+          },
+          {
+            modelMeta: { customParams: { reasoning_effort: effort } },
+            requestContext: { reasoningEffort: 'off' },
+          },
+        );
+        expect(result.thinking).toEqual({ type: 'disabled' });
+        expect(result.reasoning_effort).toBeUndefined();
+        expect((result.messages as Array<Record<string, unknown>>)[0].reasoning_content).toBeUndefined();
+      }
+    }
+
+    // 4. Custom third-party DeepSeek model converts 'off' to DeepSeek disabled thinking,
+    //    and DashScope custom DeepSeek converts 'off' to enable_thinking: false.
+    const customDeepSeek = await runPostHooks(
+      { id: 'deepseek/deepseek-v4-flash', provider: 'custom_0', api: 'openai-completions', baseUrl: 'https://my-gateway.example.com/v1' },
+      { model: 'deepseek/deepseek-v4-flash', messages: [] },
+      { modelMeta: { customParams: { reasoning_effort: 'off' } } },
+    );
+    expect(customDeepSeek.thinking).toEqual({ type: 'disabled' });
+    expect(customDeepSeek.reasoning_effort).toBeUndefined();
+
+    const bailianDeepSeek = await runPostHooks(
+      { id: 'deepseek-v4.1-flash', provider: 'custom_0', api: 'openai-completions', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+      { model: 'deepseek-v4.1-flash', messages: [] },
+      { modelMeta: { customParams: { reasoning_effort: 'off' } } },
+    );
+    expect(bailianDeepSeek.enable_thinking).toBe(false);
+    expect(bailianDeepSeek.reasoning_effort).toBeUndefined();
+    expect(bailianDeepSeek.thinking).toBeUndefined();
+
+    // 5. Non-DeepSeek model on Zhiyun preserves explicit customParams reasoning_effort: 'none'.
+    const zhiyunGpt = await runPostHooks(
+      { id: 'gpt-6.1-sol-hc', provider: 'youdaozhiyun', api: 'openai-completions', baseUrl: 'https://openapi.youdao.com/llmgateway/api/v1' },
+      { model: 'gpt-6.1-sol-hc', messages: [] },
+      { modelMeta: { customParams: { reasoning_effort: 'none' } } },
+    );
+    expect(zhiyunGpt.reasoning_effort).toBe('none');
+    expect(zhiyunGpt.thinking).toBeUndefined();
   });
 
   test('injects customParams and flattens text-only content arrays when requiresStringContent is enabled', async () => {
@@ -845,6 +1049,31 @@ describe('model-bridge-helpers', () => {
     expect(resolveEffectiveContextWindow(model, 'user-context:yd-fast:800000', undefined)).toBe(800_000);
     expect(resolveEffectiveContextWindow(model, 'yd-fast', 600_000)).toBe(600_000);
     expect(resolveEffectiveContextWindow(model, null, null)).toBe(200_000);
+  });
+
+  test('only the configured desktop plan endpoint may receive attribution', async () => {
+    const { prepareLobsterRouteHeaders } = await loadHelpers();
+    const origin = 'http://127.0.0.1:43019';
+    const request = { provider: 'test', baseURL: origin + '/v1/test' };
+    const headers = new Headers({
+      'X-LobsterAI-External-User-Message': 'sensitive',
+      'x-lobster-session-id': 'sensitive',
+      'x-lobsterai-instance': 'sensitive',
+      traceparent: 'override',
+      'X-Api-Version': 'keep',
+    });
+    expect(prepareLobsterRouteHeaders(request, request, headers)).toBe(false);
+    expect([...headers.keys()]).toEqual(['x-api-version']);
+    const profile = { ...request, planProxyOrigin: origin };
+    expect(prepareLobsterRouteHeaders(profile, request, headers)).toBe(true);
+    expect(prepareLobsterRouteHeaders(profile, { ...request, baseURL: origin }, headers)).toBe(true);
+    for (const baseURL of [origin + '/v10', origin + '/v1/test?next=other', origin + '/v1/test/other']) {
+      expect(() => prepareLobsterRouteHeaders({ ...profile, baseURL }, { ...request, baseURL }, headers))
+        .toThrow(/route changed/);
+    }
+    for (const baseURL of ['https://external.invalid/', origin + '/other', 'http://127.0.0.1:43018/v1/test']) {
+      expect(() => prepareLobsterRouteHeaders(profile, { ...request, baseURL }, headers)).toThrow(/route changed/);
+    }
   });
 
   test('isolates unbilled session-title requests from inheriting the active turn traceparent', async () => {
@@ -1281,5 +1510,127 @@ describe('model-bridge-helpers', () => {
       },
     );
     expect(lengthWithOutput[2].reason).toEqual({ kind: 'max-tokens' });
+  });
+
+  test('supports catalog-provider lookup, compat preservation, extras, summaries, and probe error redaction', async () => {
+    const {
+      extractCatalogModelExtras,
+      formatCatalogModelSummary,
+      formatProviderProbeError,
+      isProbeSuccessChunk,
+      lookupBuiltinCatalogModel,
+      resolveModelCompat,
+    } = await loadHelpers();
+
+    const claudeEntry = { id: 'claude-sonnet-4-6', type: 'chat', api: 'anthropic-messages' };
+    const classifierEntry = { id: 'safety-guard', type: 'classifier', api: 'openai-completions' };
+    const getBuiltinModel = (provider: string, id: string) => {
+      if (provider !== 'opencode') return undefined;
+      if (id === 'claude-sonnet-4-6') return claudeEntry;
+      if (id === 'safety-guard') return classifierEntry;
+      return undefined;
+    };
+
+    // Undefined modelApi skips wire-protocol compatibility filtering so multi-protocol catalogs resolve.
+    expect(lookupBuiltinCatalogModel(getBuiltinModel, ['opencode'], 'claude-sonnet-4-6', undefined)).toEqual(claudeEntry);
+    expect(lookupBuiltinCatalogModel(getBuiltinModel, ['opencode'], 'safety-guard', undefined)).toBeUndefined();
+
+    // preserveCatalogCompat skips injecting supportsDeveloperRole/supportsStore=false on non-native openai-completions.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://opencode.ai/zen/v1',
+        undefined,
+        undefined,
+        undefined,
+        { supportsReasoningEffort: true },
+        undefined,
+        true,
+      ),
+    ).toEqual({ supportsReasoningEffort: true });
+
+    // extractCatalogModelExtras keeps string headers and inputLimits only.
+    expect(extractCatalogModelExtras({
+      headers: { 'NVCF-POLL-SECONDS': '3600', ignored: 123, '': 'empty' },
+      inputLimits: { maxImageBytes: 1024 },
+    })).toEqual({
+      headers: { 'NVCF-POLL-SECONDS': '3600' },
+      inputLimits: { maxImageBytes: 1024 },
+    });
+    expect(extractCatalogModelExtras(null)).toEqual({});
+
+    // formatCatalogModelSummary projects chat models and skips non-chat/empty entries.
+    expect(formatCatalogModelSummary({
+      id: 'gpt-5.4',
+      name: 'GPT-5.4',
+      api: 'openai-responses',
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+      input: ['text', 'image', 'audio'],
+      reasoning: true,
+    })).toEqual({
+      id: 'gpt-5.4',
+      name: 'GPT-5.4',
+      api: 'openai-responses',
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+      inputModalities: ['text', 'image'],
+      reasoning: true,
+    });
+    expect(formatCatalogModelSummary(classifierEntry)).toBeNull();
+    expect(formatCatalogModelSummary({ id: '   ' })).toBeNull();
+
+    // formatProviderProbeError extracts HTTP status and redacts API keys of length >= 6.
+    expect(
+      formatProviderProbeError({ status: 401, message: 'Invalid key sk-secret-123456 for request' }, 'sk-secret-123456'),
+    ).toEqual({
+      status: 401,
+      message: 'Invalid key [redacted] for request',
+    });
+    expect(formatProviderProbeError(new Error('short key abc failed'), 'abc')).toEqual({
+      message: 'short key abc failed',
+    });
+    expect(formatProviderProbeError(null)).toEqual({ message: 'Connection test failed' });
+
+    // isProbeSuccessChunk ignores `usage` (emitted right before error `finish`) and `finish`.
+    expect(isProbeSuccessChunk({ type: 'usage', usage: {} })).toBe(false);
+    expect(isProbeSuccessChunk({ type: 'finish', reason: { kind: 'error' } })).toBe(false);
+    expect(isProbeSuccessChunk({ type: 'block-start', blockType: 'text' })).toBe(true);
+    expect(isProbeSuccessChunk({ type: 'text-delta', text: 'Hi' })).toBe(true);
+    expect(isProbeSuccessChunk({ type: 'reasoning-delta', text: '...' })).toBe(true);
+    expect(isProbeSuccessChunk(null)).toBe(false);
+  });
+
+  test('delegates dispatchProviderStream directly to catalogProvider when spec.api is omitted', async () => {
+    const { dispatchProviderStream } = await loadHelpers();
+    const seen: Array<{ receiver: unknown; model: unknown; sessionId?: unknown }> = [];
+    const catalogProvider = {
+      tag: 'opencode-builtin',
+      stream: vi.fn(),
+      streamSimple(this: unknown, model: unknown, _context: unknown, options: { sessionId?: unknown }) {
+        seen.push({ receiver: this, model, sessionId: options?.sessionId });
+        return 'catalog-stream';
+      },
+    };
+    const protocols = {
+      'anthropic-messages': vi.fn(() => ({ stream: vi.fn(), streamSimple: vi.fn() })),
+    };
+
+    const result = dispatchProviderStream({
+      method: 'streamSimple',
+      spec: { provider: 'opencode' },
+      protocols,
+      apiImplCache: new Map(),
+      catalogProvider,
+      model: { id: 'claude-sonnet-4-6', provider: 'opencode', api: 'anthropic-messages' },
+      context: {},
+      options: { sessionId: 'sess-42' },
+    });
+
+    expect(result).toBe('catalog-stream');
+    expect(protocols['anthropic-messages']).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].receiver).toBe(catalogProvider);
+    expect(seen[0].sessionId).toBe('sess-42');
   });
 });

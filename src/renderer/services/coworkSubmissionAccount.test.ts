@@ -81,6 +81,19 @@ describe('account-bound task submissions', () => {
     expect(store.getState().cowork.currentSession?.status).toBe(CoworkSessionStatusValue.Running);
   });
 
+  test('stopping a queued continuation preserves the confirmed outcome without a send error', async () => {
+    const response = deferred<{ success: boolean; cancelled: boolean }>();
+    vi.stubGlobal('window', { electron: { cowork: { continueSession: () => response.promise } } });
+    store.dispatch(setCurrentSession(session()));
+    const pending = coworkService.continueSession({ sessionId: 'session-1', prompt: 'Continue' });
+    store.dispatch(setCurrentSession({ ...session(), status: CoworkSessionStatusValue.Idle }));
+    response.resolve({ success: false, cancelled: true });
+    expect(await pending).toBe(false);
+    expect(store.getState().cowork.currentSession?.status).toBe(CoworkSessionStatusValue.Idle);
+    expect(store.getState().cowork.currentSession?.messages).toEqual([]);
+    expect(store.getState().cowork.isStreaming).toBe(false);
+  });
+
   test('a same-account start IPC failure clears its optimistic streaming state', async () => {
     vi.stubGlobal('window', { electron: { cowork: {
       startSession: vi.fn().mockRejectedValue(new Error('Disconnected')),

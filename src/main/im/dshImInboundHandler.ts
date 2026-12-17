@@ -21,6 +21,7 @@ import { lookupTranslation, t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime, CoworkStartOptions } from '../libs/agentEngine/types';
 import { isGoalCommandPrompt } from '../libs/dsh/dshGoalPrompt';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
+import { recordImHistoryTurn } from '../remote/automationHistoryLedger';
 import { canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
 import { sameOwner } from '../remote/canonical';
 import { isRetainedImPlatform } from './dshChannelsBridge';
@@ -442,7 +443,11 @@ export class DshImInboundHandler {
     const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
 
-    if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return Promise.resolve();
+    const sourceId = imAutomationSourceId(platform, instanceId);
+    if (!canUseAutomationSource(this.deps.coworkStore, sourceId)) {
+      console.warn(`[DshImInbound] Source access denied platform=${platform} agent=${agentId}`);
+      return Promise.resolve();
+    }
     if (event.messageId) {
       const dedupeKey = `${platform}:${instanceId}:${event.messageId}`;
       if (this.seenMessageIds.has(dedupeKey)) {
@@ -463,7 +468,8 @@ export class DshImInboundHandler {
     const parsedCommand = parseInboundSlashCommand(event);
     if (parsedCommand) {
       const store = this.deps.coworkStore;
-      if (store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(imAutomationSourceId(platform, instanceId)) ?? null) === false) {
+      if (store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(sourceId) ?? null) === false) {
+        console.warn(`[DshImInbound] Command agent access denied platform=${platform} agent=${agentId}`);
         return Promise.resolve();
       }
       if (parsedCommand.command === ImSlashCommand.New) {
@@ -617,7 +623,7 @@ export class DshImInboundHandler {
         }
         if (state.activeRun.sessionId) {
           console.log(
-            `[DshImInbound] Interrupting active turn for ${queueKey} session=${state.activeRun.sessionId} due to new inbound message`,
+            `[DshImInbound] Interrupting active turn platform=${event.platform} session=${state.activeRun.sessionId} due to new inbound message`,
           );
           void this.requestStopSession(state.activeRun.sessionId);
         }
@@ -704,7 +710,7 @@ export class DshImInboundHandler {
     try {
       await this.processBatch(batch, run, queueKey);
     } catch (error: unknown) {
-      console.error(`[DshImInbound] Unhandled error processing ${queueKey}:`, error);
+      console.error(`[DshImInbound] Unhandled error processing platform=${first.platform}`, error);
     } finally {
       if (state.activeRun === run) {
         state.activeRun = null;
@@ -821,9 +827,14 @@ export class DshImInboundHandler {
     const hasAttachments = batch.some(event => event.attachments?.length);
     const initialRoute = hasAttachments ? resolveRoute() : undefined;
     if (initialRoute === null) return;
-    const canProcessAttachments = () => isCurrentAccount() && canUseAutomationSource(store, sourceId)
-      && initialRoute?.canResumeClaim?.() !== false;
+    const canProcessAttachments = () => {
+      if (!isCurrentAccount() || !canUseAutomationSource(store, sourceId)) return false;
+      if (initialRoute?.restored) return initialRoute.restored.canReplace();
+      if (!initialRoute?.canResumeClaim) return true;
+      return !!initialRoute.existingSession && initialRoute.canResumeClaim(initialRoute.existingSession.id);
+    };
     const textParts: string[] = [];
+    const historyTextLengths: number[] = [];
     const imageAttachments: CoworkImageAttachmentPayload[] = [];
     const files: CoworkLocalMediaAttachment[] = [];
     const fileErrors: string[] = [];
@@ -841,12 +852,12 @@ export class DshImInboundHandler {
       if (!eventText && voiceAttachment) {
         if (voiceAttachment.error || !voiceAttachment.dataBase64) {
           console.warn(
-            `[DshImInbound] Voice attachment unavailable for ${platform}:${instanceId} chat=${chatId}: ${voiceAttachment.error || 'missing audio data'}`,
+            `[DshImInbound] Voice attachment unavailable platform=${platform} hasError=${!!voiceAttachment.error}`,
           );
           lastVoiceErrorKind = 'download';
         } else if (!this.deps.transcribeVoice) {
           console.warn(
-            `[DshImInbound] Voice transcription is not configured for ${platform}:${instanceId} chat=${chatId}`,
+            `[DshImInbound] Voice transcription is not configured platform=${platform}`,
           );
           lastVoiceErrorKind = 'transcribe';
         } else {
@@ -863,12 +874,12 @@ export class DshImInboundHandler {
               throw new Error('ASR returned empty transcript');
             }
             eventText = transcript;
-            console.log(
-              `[DshImInbound] Transcribed voice message for ${platform}:${instanceId} chat=${chatId} chars=${eventText.length}`,
+            console.debug(
+              `[DshImInbound] Transcribed voice message platform=${platform} chars=${eventText.length}`,
             );
           } catch (err) {
             console.warn(
-              `[DshImInbound] Voice transcription failed for ${platform}:${instanceId} chat=${chatId}:`,
+              `[DshImInbound] Voice transcription failed platform=${platform}`,
               err instanceof Error ? err.message : String(err),
             );
             lastVoiceErrorKind = 'transcribe';
@@ -879,6 +890,7 @@ export class DshImInboundHandler {
 
       if (eventText) {
         const speaker = event.chatType === ImPeerKind.Group ? event.senderName || event.senderId : undefined;
+        historyTextLengths.push(eventText.length);
         textParts.push(speaker ? `[${speaker}] ${eventText}` : eventText);
       }
 
@@ -941,18 +953,25 @@ export class DshImInboundHandler {
 
     const route = resolveRoute();
     if (!route) return;
-    const { canResumeClaim } = route;
 
     let session = route.existingSession;
     const isExistingSession = Boolean(session);
 
     if (!session) {
-      if (canResumeClaim && store.agentOwnership?.canView(agentId, route.sourceOwner) === false) return;
-      session = createAndBindImSession(route, {
-        coworkStore: store,
-        imStore: this.deps.imStore,
-        notifySessionsChanged: this.deps.notifySessionsChanged,
-      });
+      try {
+        session = createAndBindImSession(route, {
+          coworkStore: store,
+          imStore: this.deps.imStore,
+          notifySessionsChanged: this.deps.notifySessionsChanged,
+        });
+      } catch (error) {
+        if (!route.restored) throw error;
+        console.error(`[DshImInbound] Restored session replacement failed platform=${platform} sourceBound=${!!route.sourceOwner}`);
+        if (isCurrentAccount() && route.restored.canReplace()) {
+          await this.sendReplySafe(platform, instanceId, chatId, t('imRestoredSessionCreateFailed'), latestReplyContext);
+        }
+        return;
+      }
     } else {
       if (!route.ordinaryGroup) {
         this.deps.imStore.updateSessionLastActive(route.storedChatId, route.storedPlatform, route.agentId);
@@ -978,6 +997,7 @@ export class DshImInboundHandler {
     const imSessionTitle = syncFeishuTopicMappingsAndTitle(route, session, this.deps.imStore);
 
     const sessionId = session.id;
+    const canResumeClaim = route.canResumeClaim?.bind(null, sessionId);
     run.sessionId = sessionId;
     if (run.interrupted) return;
 
@@ -1021,12 +1041,12 @@ export class DshImInboundHandler {
       ? (userDisplayText || (hasDisplayableImages ? '' : modelPrompt))
       : quotes.length ? userDisplayText : undefined;
 
-    console.log(
-      `[DshImInbound] Dispatching ${platform}:${instanceId} chat=${chatId} session=${sessionId} existing=${isExistingSession} events=${batch.length} images=${resolvedImageAttachments.length} persistedLocalMedia=${localMediaAttachments.length}`,
+    console.debug(
+      `[DshImInbound] Dispatching platform=${platform} session=${sessionId} existing=${isExistingSession} events=${batch.length} images=${resolvedImageAttachments.length} persistedLocalMedia=${localMediaAttachments.length}`,
     );
 
     if (!canUseAutomationSource(store, sourceId)) return;
-    const checkClaim = canResumeClaim && isExistingSession ? () => {
+    const checkClaim = canResumeClaim ? () => {
       if (!canResumeClaim()) throw new Error('IM session ownership changed');
       remote.assertNoDeletionEffect(sessionId);
     } : undefined;
@@ -1050,6 +1070,7 @@ export class DshImInboundHandler {
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
+    const historyStartedAt = Date.now();
     const turnStartedAt = performance.now();
     const feedback = this.deps.replyFeedback;
     const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext
@@ -1095,7 +1116,7 @@ export class DshImInboundHandler {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
-    if (canResumeClaim?.() === false || !canUseAutomationSource(store, sourceId)) return;
+    if (!isCurrentAccount() || canResumeClaim?.() === false || !canUseAutomationSource(store, sourceId)) return;
     this.deps.notifySessionsChanged?.(sessionId);
 
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
@@ -1103,14 +1124,14 @@ export class DshImInboundHandler {
     if (run.interrupted || outcome.kind === 'stopped') {
       await progress?.finish('');
       console.log(
-        `[DshImInbound] Suppressed reply for interrupted turn ${platform}:${instanceId} chat=${chatId} session=${sessionId}`,
+        `[DshImInbound] Suppressed reply for interrupted turn platform=${platform} session=${sessionId}`,
       );
       return;
     }
 
     if (outcome.kind === 'error') {
       console.warn(
-        `[DshImInbound] Turn failed for ${platform}:${instanceId} chat=${chatId} session=${sessionId}: ${outcome.error}`,
+        `[DshImInbound] Turn failed platform=${platform} session=${sessionId}: ${outcome.error}`,
       );
       const latestSession = this.deps.coworkStore.getSession(sessionId);
       const modelOverride = latestSession?.modelOverride?.trim() ?? '';
@@ -1123,6 +1144,19 @@ export class DshImInboundHandler {
 
     const updatedSession = this.deps.coworkStore.getSession(sessionId);
     const assistantReply = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds);
+    if (updatedSession && remote?.db && !route.restored && isCurrentAccount()) {
+      try {
+        // A shared group can resume a session first opened by another bot. Attribute
+        // this turn to the instance that actually received it, never to that alias.
+        const historyRoute = route.ordinaryGroup ? {
+          storedPlatform: route.mappingPlatform, storedChatId: route.ordinaryGroup, agentId: route.agentId,
+        } : route;
+        recordImHistoryTurn(remote.db, historyRoute, sessionId, latestEvent.chatType === ImPeerKind.Group,
+          historyStartedAt, textParts, updatedSession.messages.filter(message => !beforeMessageIds.has(message.id)), historyTextLengths);
+      } catch {
+        console.warn('[DshImInbound] Unable to index local history turn');
+      }
+    }
     // Native goal queries and edits can complete by updating the projection alone.
     if (!assistantReply && isGoalCommandPrompt(modelPrompt)) {
       const goal = updatedSession?.goal;
@@ -1155,8 +1189,8 @@ export class DshImInboundHandler {
 
     const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined, canResumeClaim, replyFooter);
     if (sent) {
-      console.log(
-        `[DshImInbound] Replied to ${platform}:${instanceId} chat=${chatId} session=${sessionId} chars=${replyText.length}`,
+      console.debug(
+        `[DshImInbound] Replied platform=${platform} session=${sessionId} chars=${replyText.length}`,
       );
     }
   }

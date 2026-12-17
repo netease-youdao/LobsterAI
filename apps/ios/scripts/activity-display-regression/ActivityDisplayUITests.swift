@@ -275,12 +275,15 @@ final class ActivityDisplayUITests: XCTestCase {
         }
     }
 
-    func testCloudActivityUsesCompactRowsAndFitsThinkingPreviewToText() {
+    func testCloudActivityUsesDesktopRowsAndFitsThinkingPreviewToText() {
         app.launchArguments = ["--window-test", "--cloud-activity", "--stream-thinking"]
         app.launch()
         let earlier = app.buttons["remote.activity.earlier"]
         XCTAssertTrue(earlier.waitForExistence(timeout: 8))
-        XCTAssertEqual(earlier.frame.height, 32, accuracy: 1)
+        XCTAssertEqual(earlier.frame.height, 44, accuracy: 1)
+        XCTAssertEqual(app.buttons["步骤 7"].frame.height, earlier.frame.height, accuracy: 1)
+        XCTAssertEqual(app.buttons["深度思考"].frame.height, earlier.frame.height, accuracy: 1)
+        capture("cloud-activity-steps")
         let preview = app.staticTexts["remote.activity.thinkingPreview"]
         XCTAssertTrue(preview.exists)
         let shortHeight = preview.frame.height

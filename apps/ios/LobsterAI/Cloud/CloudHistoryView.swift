@@ -1054,7 +1054,7 @@ struct CloudTaskDetailView: View {
                 submitRemoteTask: { text, _, attempt in sendFollowup(task, text: text, analytics: attempt) },
                 stopControl: running ? TaskComposerStopControl(isEnabled: available && !cloud.detailLoading && snapshot.run?.status != "cancelling",
                     isStopping: snapshot.run?.status == "cancelling", action: { cloud.control(.cancel) }) : nil,
-                analyticsPage: "cloud_followup", showsAttachmentButton: limit > 0,
+                authorizeSend: cloud.authorizeSharing, analyticsPage: "cloud_followup", showsAttachmentButton: limit > 0,
                 progressLabel: uploadStatus ?? (cloud.sending && cloud.hasPendingTurn ? L10n.text("cloud.turn.sending") : nil),
                 inlineModelChip: modelChip
             )
@@ -1079,8 +1079,8 @@ struct CloudTaskDetailView: View {
         .background(LobsterTheme.Colors.surface)
         .background(AttachmentPickerPresenter(picker: $picker, photoSelectionLimit: remaining,
             addImages: { images in addFiles(images.map { .image(id: UUID(), image: $0) }, draft: draft, task: task) },
-            addFile: { addFiles([.file(id: UUID(), url: $0)], draft: draft, task: task) },
-            addVideo: { addFiles([$0], draft: draft, task: task) },
+            keepsDocumentCopy: false,
+            addFile: { addFiles([$0], draft: draft, task: task) },
             reportError: { _, message in if draft == draftID { attachmentError = message } },
             modalPresentationStyle: .overFullScreen, analyticsPage: "cloud_followup").frame(width: 0, height: 0).id(draft))
     }
@@ -1383,6 +1383,7 @@ struct CloudTaskDetailView: View {
                             fallbackRunID: responseRun?.id ?? runId,
                             lastAssistantRowByRun: lastAssistantRowByRun
                         )
+                        .padding(.top, presentation.folded.isEmpty ? 0 : 6)
                         if lastVisibleAssistantRowID == nil && !turnFiles.isEmpty {
                             cloudDeliverablesSection(files: turnFiles, trailingTexts: trailingTexts)
                         }
@@ -1457,12 +1458,13 @@ struct CloudTaskDetailView: View {
                     let isLive = !isFoldedProcess && isTailSection && (isActivelyStreaming || hasRunningTool)
                     RemoteActivityWindowView(
                         blocks: steps, tools: steps.compactMap { $0.remoteToolState(run: runFor(runId: $0.runId, in: snapshot)) },
-                        isLive: isLive, blockForEntry: \.remoteBlock
+                        isLive: isLive, scrollEarlierSteps: true, blockForEntry: \.remoteBlock
                     ) { step, onExpansionChanged in
                         switch step {
                         case .thinking(_, let text, _, _, let activityOnly):
                             if activityOnly {
                                 RemoteProcessNoticeLabel(text: text, icon: .activityThinking)
+                                    .frame(minHeight: 44, alignment: .leading)
                             } else {
                                 ConversationThinkingStep(
                                     text: text,
@@ -1483,7 +1485,6 @@ struct CloudTaskDetailView: View {
                             .modifier(LobsterLiveRowEntrance(enabled: isLive))
                         }
                     }
-                    .environment(\.compactCloudActivity, true)
                 case .row(let row):
                     if row.kind == .artifact {
                         // Turn artifacts render together in the unified deliverable slot below the answer.
@@ -1908,7 +1909,7 @@ private struct CloudToolRowView: View {
             .frame(minHeight: 44)
         } else {
             RemoteProcessNoticeLabel(text: title, icon: icon)
-                .frame(minHeight: 36, alignment: .leading)
+                .frame(minHeight: 44, alignment: .leading)
         }
     }
     @ViewBuilder private func toolPart(_ part: String, preview: String?, isError: Bool) -> some View {
@@ -2235,7 +2236,7 @@ private struct CloudAnswerView: View {
                     isInputFocused = false
                     if let answer {
                         LobsterHaptics.play(.primaryAction)
-                        cloud.control(.answer, question: question, answer: answer)
+                        cloud.authorizeSharing { cloud.control(.answer, question: question, answer: answer) }
                     }
                 }
                 let laterAction = {
@@ -2506,28 +2507,33 @@ private struct CloudImageOperationPanel: View {
         return conversationQuestionAction(title: L10n.text(key), primary: primary,
                                           enabled: active && !submission.isSending && !needsRefresh,
                                           fullWidth: action == "approve" || action == "decline") {
-            guard !needsRefresh, active, let command = submission.begin(item, action: action) else { return }
-            LobsterHaptics.play(primary ? .primaryAction : .selectionChanged)
-            readID = nil
-            error = nil
-            cloud.submitImageCommand(run: run, operation: item, command: command) { result in
-                submission.finish()
-                needsRefresh = true
-                if case .failure(let failure) = result {
-                    switch failure {
-                    case .server(_, _, _, let details) where details?.reason == "IMAGE_CREDITS_INSUFFICIENT":
-                        error = L10n.text("cloud.image.insufficient")
-                    case .server(_, _, _, let details) where details?.reason == "BILLING_CONTEXT_CHANGED":
-                        error = L10n.text("cloud.image.accountChanged")
-                    case .server(409, 48014, _, _): error = L10n.text("cloud.image.changed")
-                    default: error = cloudUserMessage(failure)
-                    }
-                }
-                refresh()
-                cloud.refreshRunningTask()
-            }
+            let perform = { performImageAction(action, item, primary: primary) }
+            if action == "approve" { cloud.authorizeSharing(perform) } else { perform() }
         }
         .padding(.top, 4)
         .accessibilityIdentifier("cloud.image." + action)
+    }
+
+    private func performImageAction(_ action: String, _ item: CloudImageOperation, primary: Bool) {
+        guard !needsRefresh, active, let command = submission.begin(item, action: action) else { return }
+        LobsterHaptics.play(primary ? .primaryAction : .selectionChanged)
+        readID = nil
+        error = nil
+        cloud.submitImageCommand(run: run, operation: item, command: command) { result in
+            submission.finish()
+            needsRefresh = true
+            if case .failure(let failure) = result {
+                switch failure {
+                case .server(_, _, _, let details) where details?.reason == "IMAGE_CREDITS_INSUFFICIENT":
+                    error = L10n.text("cloud.image.insufficient")
+                case .server(_, _, _, let details) where details?.reason == "BILLING_CONTEXT_CHANGED":
+                    error = L10n.text("cloud.image.accountChanged")
+                case .server(409, 48014, _, _): error = L10n.text("cloud.image.changed")
+                default: error = cloudUserMessage(failure)
+                }
+            }
+            refresh()
+            cloud.refreshRunningTask()
+        }
     }
 }

@@ -1,9 +1,12 @@
 import type { RemoteConnectionOperation, RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest, RemoteConnectionsSnapshot } from './connections';
+import type { DesktopDeliveryRequest, DesktopDeliveryResult } from './desktopDelivery';
 import type { RemoteSyncRecoveryDisplay } from './recovery';
 import type { RemoteTelemetryUiInput } from './telemetryUi';
 
 /** Remote transport values are shared by main, preload and settings. */
 export const RemoteIpc = {
+  DesktopDelivery: 'remote:desktop-delivery',
+  Reads: 'remote:reads', ReadRequest: 'remote:reads:request',
   Changed: 'remote:changed', State: 'remote:state', Configure: 'remote:configure', Decide: 'remote:decide',
   Connections: 'remote:connections', RemoveConnection: 'remote:connection:remove', ResumeConnection: 'remote:connection:resume', ConnectionOperation: 'remote:connection:operation',
 } as const;
@@ -41,15 +44,17 @@ export const RemoteCommandKind = {
   CancelRun: 'cancel_run',
   ApprovalResponse: 'approval_response',
   QuestionResponse: 'question_response',
+  SetPermissionPreset: 'set_permission_preset',
 } as const;
 export type RemoteCommandKind = typeof RemoteCommandKind[keyof typeof RemoteCommandKind];
-export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
+export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SessionPermissionPreset: 'session.permission_preset', CreatePermissionPreset: 'session.create_permission_preset', PermissionDefault: 'device.permission_default', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
 export const RemoteConnectionStatus = { Online: 'online', Offline: 'offline' } as const;
 export const RemoteConnectionReason = {
   QuotaBlocked: 'quota_blocked', Removed: 'removed',
   Connecting: 'connecting', Reconnecting: 'reconnecting', Disabled: 'disabled', SignedOut: 'signed_out',
   ServerUpgradeRequired: 'server_upgrade_required', ServerUnavailable: 'server_unavailable',
   DeviceUnavailable: 'device_unavailable', WorkspaceUnavailable: 'workspace_unavailable',
+  VerifyingDevice: 'verifying_device', ConnectionReplaced: 'connection_replaced', DeviceDisabled: 'device_disabled',
   LocalRecovery: 'local_recovery',
 } as const;
 export type RemoteConnectionReasonValue = typeof RemoteConnectionReason[keyof typeof RemoteConnectionReason];
@@ -179,7 +184,22 @@ export interface RemoteConfigureRequest {
   enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
   name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
 }
+export const RemoteRead = {
+  Capability: 'session_reads_v1', Header: 'X-Remote-Session-Reads', Changed: 'session.read.changed', Access: 'session.read.access',
+  Ready: 'ready', Displayed: 'displayed', Query: 'query', Applied: 'applied', QueryPath: '/session-reads/query',
+} as const;
+export type RemoteReadRequest =
+  | { kind: 'ready' }
+  | { kind: 'displayed'; token: string; sessionId: string; runId: string }
+  | { kind: 'query'; token: string; sessionIds: string[] };
+export type RemoteReadEvent =
+  | { kind: 'ready'; token: string | null }
+  | { kind: 'applied'; token: string; sessionId: string; runId: string };
+
 export interface RemoteSettingsApi {
+  desktopDelivery?(input: DesktopDeliveryRequest): Promise<DesktopDeliveryResult>;
+  readRequest?(request: RemoteReadRequest): void;
+  onReadEvent?(listener: (event: RemoteReadEvent) => void): () => void;
   telemetry?(input: RemoteTelemetryUiInput): void;
   onChanged(listener: (state: RemoteSettingsState) => void): () => void;
   state(details?: boolean): Promise<RemoteSettingsState>;

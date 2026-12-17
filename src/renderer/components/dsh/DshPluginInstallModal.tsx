@@ -12,9 +12,11 @@ import {
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import type { DesktopPlugin } from '../../../shared/dshEngine/desktopPlugins';
 import {
   DshPluginApplicationStatus,
   DshPluginInstallPhase,
+  DshPluginSurface,
 } from '../../../shared/dshEngine/hostConstants';
 import {
   dispatchOpenEmbeddedPlugin,
@@ -32,6 +34,7 @@ import {
   SETTINGS_DESCRIPTION_TEXT,
   SETTINGS_META_TEXT,
 } from '../settings/settingsTypography';
+import { DesktopPluginPicker } from './DesktopPluginPicker';
 import { DshInstallTerminalBlock } from './DshInstallTerminalBlock';
 import {
   appendInstallLogChunk,
@@ -44,6 +47,7 @@ import {
   type InstallRegistryChoice,
   isInstallPendingPhase,
   isValidCustomRegistryUrl,
+  matchesDesktopInspection,
   type PluginInstallRun,
   resolveGithubMirrorRecovery,
   resolveInitialRegistryChoice,
@@ -138,6 +142,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
   const registryErrorId = useId();
 
   const [spec, setSpec] = useState('');
+  const [desktopPlugin, setDesktopPlugin] = useState<DesktopPlugin>();
   const [mirrorRecovery, setMirrorRecovery] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
 
@@ -287,6 +292,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
     userTouchedRegistryRef.current = false;
 
     setSpec('');
+    setDesktopPlugin(undefined);
     setMirrorRecovery(false);
     setGuideOpen(false);
     setRegistryOpen(false);
@@ -425,7 +431,8 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
     try {
       res = await dshHostService.installPlugin({
         spec: trimmed,
-        enabled: true,
+        enabled: !desktopPlugin,
+        ...(desktopPlugin && { desktopPluginName: desktopPlugin.name }),
         requestId,
         registry: registryForInstall,
         ...(approvedBuilds && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
@@ -560,9 +567,14 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
       return;
     }
 
+    if (desktopPlugin && !matchesDesktopInspection(desktopPlugin, inspected)) {
+      setPhase(InstallModalPhase.Idle);
+      setInputError(t('dshDesktopChanged'));
+      return;
+    }
     setInspection(inspected);
 
-    if (isWebOnlyOrThemeInspection(inspected)) {
+    if (desktopPlugin || isWebOnlyOrThemeInspection(inspected)) {
       setPhase(InstallModalPhase.Preview);
       return;
     }
@@ -648,6 +660,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
       setGuideOpen(true);
     }
     setSpec('');
+    setDesktopPlugin(undefined);
     setMirrorRecovery(true);
     setInputError(null);
     setInspection(null);
@@ -848,6 +861,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
                 ref={inputRef}
                 type="text"
                 value={spec}
+                readOnly={!!desktopPlugin}
                 disabled={checking}
                 placeholder={t('dshPluginsInstallSpecPlaceholder')}
                 aria-label={t('dshPluginsInstallSpecLabel')}
@@ -876,7 +890,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
               />
               <button
                 type="button"
-                disabled={checking}
+                disabled={checking || !!desktopPlugin}
                 onClick={() => void handlePickLocalDir()}
                 title={t('dshPluginsBrowseDirTooltip')}
                 aria-label={t('dshPluginsBrowseDirTooltip')}
@@ -898,10 +912,28 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
               </p>
             )}
 
+            {empty && !checking && <DesktopPluginPicker select={(plugin, value) => {
+              setDesktopPlugin(plugin);
+              setSpec(value);
+              setGuideOpen(false);
+              setInputError(null);
+            }} />}
+            {desktopPlugin && (
+              <div className="flex items-center justify-between gap-2 text-xs text-secondary">
+                <span className="break-all">{desktopPlugin.name} · {t('dshDesktopReview')}</span>
+                <button type="button" disabled={checking} className="shrink-0 text-action" onClick={() => {
+                  setSpec('');
+                  setDesktopPlugin(undefined);
+                  setInputError(null);
+                }}>{t('dshDesktopClear')}</button>
+              </div>
+            )}
+
             {/* Options Row: Guide toggle on left, Registry pill on right */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <button
                 type="button"
+                disabled={!!desktopPlugin}
                 aria-expanded={guideOpen}
                 aria-controls={guideId}
                 onClick={() => setGuideOpen((prev) => !prev)}
@@ -1018,7 +1050,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
               className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-action text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:cursor-not-allowed disabled:opacity-45"
             >
               {checking && <ArrowPathIcon className="h-4 w-4 animate-spin" />}
-              <span>{checking ? t('dshPluginsChecking') : t('dshPluginsInstallSubmitBtn')}</span>
+              <span>{t(checking ? 'dshPluginsChecking' : desktopPlugin ? 'dshDesktopInspect' : 'dshPluginsInstallSubmitBtn')}</span>
             </button>
           </div>
         </Modal>
@@ -1189,6 +1221,12 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
         <div className="mt-4 space-y-4">
           {renderSubjectCard()}
 
+          {desktopPlugin && (
+            <div className="space-y-2 break-all text-xs leading-relaxed text-secondary">
+              <p className="font-mono">{desktopPlugin.name} · {spec}</p>
+              <p>{t('dshDesktopWarning')}</p>
+            </div>
+          )}
           {isWebOnlyWarning && (
             <div className="flex items-start gap-2.5 rounded-xl border border-amber-400/50 bg-amber-50/80 px-3.5 py-3 text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
               <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -1220,7 +1258,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
               onClick={() => void runInstall()}
               className="rounded-xl bg-action px-4 py-2 text-xs font-medium text-action-foreground transition-colors hover:bg-action-hover"
             >
-              {isWebOnlyWarning ? t('dshPluginsInstallAnyway') : t('dshPluginsInstallNow')}
+              {t(desktopPlugin ? 'dshDesktopConfirm' : isWebOnlyWarning ? 'dshPluginsInstallAnyway' : 'dshPluginsInstallNow')}
             </button>
           </div>
         </div>
@@ -1355,8 +1393,11 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
           </h3>
           {isDone && !installResult?.restartRequired && (
             <p className="text-xs leading-relaxed text-secondary">
-              {t('dshPluginsInstalledHot')}
+              {t(installResult?.enabled === false ? 'dshDesktopDisabled' : 'dshPluginsInstalledHot')}
             </p>
+          )}
+          {canOpenFullDshView && installedPluginEntry?.surface === DshPluginSurface.Hybrid && (
+            <p className="max-w-md text-xs leading-relaxed text-secondary">{t('dshWorkbenchHint')}</p>
           )}
           {attemptFallbackLine && (
             <p className="max-w-md text-xs leading-relaxed text-secondary">

@@ -6,7 +6,10 @@ import type { ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/typ
 import { isWeixinContextRejected, sanitizeWeixinDeliveryError, WeixinDeliveryError } from '../../../shared/im/weixin';
 import { i18nService } from '../../services/i18n';
 
-export function getWeixinDeliveryHint(error: string): string {
+const CHANNEL_NOT_RUNNING_RE = /\bis not running\b/i;
+
+export function getWeixinDeliveryHint(error: string, rawError = ''): string {
+  if (CHANNEL_NOT_RUNNING_RE.test(rawError)) return 'scheduledTasksWeixinNotRunning';
   if (error.startsWith(WeixinDeliveryError.ContextExpired)) return 'scheduledTasksWeixinContextExpired';
   if (error.startsWith(WeixinDeliveryError.AccountExpired)) return 'scheduledTasksWeixinAccountExpired';
   if (error.startsWith(WeixinDeliveryError.ReportUnavailable)) return 'scheduledTasksWeixinReportUnavailable';
@@ -38,7 +41,9 @@ const RunDeliveryNotice: React.FC<{ run: ScheduledTaskRun; task?: ScheduledTask 
   const failed = hasRunDeliveryFailure(run, resolvedTask?.delivery);
   const canResend = weixin && hasResendableReport(run);
   if (!failed && !canResend) return null;
-  const safeError = sanitizeWeixinDeliveryError(sendError ?? run.deliveryError ?? '');
+  const rawError = sendError ?? run.deliveryError ?? '';
+  const isChannelNotRunning = CHANNEL_NOT_RUNNING_RE.test(rawError);
+  const safeError = sanitizeWeixinDeliveryError(rawError);
 
   const resend = async () => {
     if (inFlight.current || accepted) return;
@@ -66,8 +71,10 @@ const RunDeliveryNotice: React.FC<{ run: ScheduledTaskRun; task?: ScheduledTask 
       </p>
       {!accepted && weixin && (failed || sendError) && (
         <>
-          <p className="mt-1 text-xs text-secondary">{i18nService.t(getWeixinDeliveryHint(safeError))}</p>
-          <p className="mt-1 break-words font-mono text-xs text-secondary">{safeError}</p>
+          <p className="mt-1 text-xs text-secondary">{i18nService.t(getWeixinDeliveryHint(safeError, rawError))}</p>
+          {!isChannelNotRunning && (
+            <p className="mt-1 break-words font-mono text-xs text-secondary">{safeError}</p>
+          )}
         </>
       )}
       {canResend && !accepted && (

@@ -1,8 +1,10 @@
+import type { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { DESKTOP_PLUGIN_CHANGED, DesktopPluginSource } from '../../../shared/dshEngine/desktopPlugins';
 import {
   DSH_BASE_BUNDLE_NAME,
   DSH_CHANNELS_BUNDLE_NAME,
@@ -10,6 +12,7 @@ import {
   DSH_PROFILE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
   DshHostIpc,
+  DshHostPhase,
   DshPermissionPreset,
   DshPluginApplicationStatus,
   DshPluginAvailability,
@@ -18,6 +21,7 @@ import {
   DshPluginUpdateKind,
   DshPluginUpdateOutcomeKind,
 } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState, RecoveryAction, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type {
   DshPluginBundleInfo,
@@ -256,6 +260,19 @@ describe('readInstalledProfilePlugins', () => {
 });
 
 describe('setProfilePluginEnabled', () => {
+  test('does not overwrite a plugin manifest locked by the runtime', () => {
+    const profileDir = createTempDir();
+    writeProfileManifest(profileDir, {
+      dependencies: { 'demo-plugin': '1' }, dsh: { profile: { bundles: ['demo-plugin'] } },
+    });
+    const file = path.join(profileDir, 'package.json');
+    const before = fs.readFileSync(file);
+    fs.writeFileSync(file + '.lock', process.pid + '\n');
+    expect(setProfilePluginEnabled(profileDir, 'demo-plugin', false).ok).toBe(false);
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(fs.readFileSync(file + '.lock', 'utf8')).toBe(process.pid + '\n');
+  });
+
   test('toggles a user plugin off and back on without dropping its dependency entry', () => {
     const profileDir = createTempDir();
     writeProfileManifest(profileDir, {
@@ -330,6 +347,52 @@ describe('setProfilePluginEnabled', () => {
 
 describe('registerDshHostHandlers plugin IPC', () => {
 
+  test('desktop selection is top-frame only, rechecks source and never uses the CLI or enables a plugin', async () => {
+    const home = createTempDir();
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    try {
+      const profileDir = path.join(home, 'profile');
+      const source = path.join(home, '.dsh', 'profiles', 'desktop');
+      const spec = path.join(home, 'example');
+      const name = 'desktop-plugin';
+      writeProfileManifest(source, { dependencies: { [name]: 'link:../../../example' } });
+      writeProfileManifest(spec, { name, dsh: { bundle: {} } });
+      writeProfileManifest(profileDir, { dependencies: {} });
+      const win = { isDestroyed: () => false, webContents: { mainFrame: {} } };
+      const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+      const installPluginBundle = vi.fn(async () => ({
+        changed: true, application: 'applied', stage: 'install', enabled: false, bundle: name,
+      }));
+      const client = { listPluginBundles: async () => [], installPluginBundle };
+      let ready = false;
+      const manager = {
+        isReady: () => ready, getClient: () => client, getStatus: () => ({ profileDir }),
+      } as unknown as DshHostManager;
+      const getExecutablePath = vi.fn(() => process.execPath);
+      registerDshHostHandlers({
+        getMainWindow: () => win as unknown as BrowserWindow, getHostManager: () => manager,
+        getRuntimeDir: () => home, getExecutablePath,
+      });
+      const list = registeredHandlers.get(DshHostIpc.ListDesktopPlugins)!;
+      const install = registeredHandlers.get(DshHostIpc.InstallPlugin)!;
+      const request = { spec, desktopPluginName: name, enabled: false };
+      expect(await list({ ...event, senderFrame: {} })).toEqual({ ok: false, plugins: [] });
+      expect(await list(event)).toEqual({ ok: true, plugins: [{ name, source: DesktopPluginSource.Directory, installed: false }] });
+      expect(await install(event, request)).toEqual({ ok: false, errorCode: DESKTOP_PLUGIN_CHANGED });
+      ready = true;
+      expect(await install(event, { ...request, enabled: true })).toMatchObject({ ok: false });
+      expect(await install(event, request)).toMatchObject({ ok: true, enabled: false });
+      expect(installPluginBundle).toHaveBeenCalledWith(spec, { enabled: false });
+      writeProfileManifest(profileDir, { dependencies: { [name]: '1.0.0' } });
+      expect(await install(event, request)).toMatchObject({ ok: false });
+      expect(installPluginBundle).toHaveBeenCalledOnce();
+      expect(getExecutablePath).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('returns a scoped denial and never treats an invalid session as a device setting', async () => {
     const fail = () => { throw new Error('Session unavailable'); };
     const getPermissionPreset = vi.fn(fail);
@@ -345,6 +408,62 @@ describe('registerDshHostHandlers plugin IPC', () => {
     expect(getPermissionPreset).toHaveBeenCalledTimes(1);
     expect(setPermissionPreset).toHaveBeenCalledTimes(1);
   });
+  test('only exposes active recovery once ready and keeps real backups accessible on subsequent starts', async () => {
+    const temp = createTempDir();
+    const profileDir = path.join(temp, 'profiles', 'lobsterai');
+    const dir = path.join(profileDir, '.lobsterai-recovery');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'last-good.json'), '{}');
+    const status: { phase: DshHostPhase; profileRecovery?: DshProfileRecoveryState } = {
+      phase: DshHostPhase.Failed, profileRecovery: DshProfileRecoveryState.BaseConfig,
+    };
+    const manager = {
+      pluginRecovery: { status: async () => ({ safe: !!status.profileRecovery }) },
+      getStatus: () => ({ ...status, profileDir }),
+    };
+    registerDshHostHandlers({ getHostManager: () => manager as unknown as DshHostManager,
+      getRuntimeDir: () => '', getExecutablePath: () => process.execPath });
+    const recover = registeredHandlers.get(DshHostIpc.PluginRecovery)!;
+    expect(await recover({}, RecoveryAction.Status)).toEqual({ safe: true });
+    status.phase = DshHostPhase.Ready;
+    expect(await recover({}, RecoveryAction.Status)).toEqual({ safe: true, profileRecovery: DshProfileRecoveryState.BaseConfig });
+    fs.writeFileSync(path.join(dir, 'profile-1234-dc1a.bak'), Buffer.alloc(3));
+    status.profileRecovery = undefined;
+    expect(await recover({}, RecoveryAction.Status)).toEqual({ safe: false, backupPath: dir });
+  });
+
+  test('refuses a plugin restart while tasks run and rejects stale restore points before stopping', async () => {
+    const callOps = vi.fn().mockResolvedValue({ idle: false });
+    const restart = vi.fn();
+    let currentStatus: { id?: string; phase: RecoveryPhase; safe: boolean } = {
+      id: 'rev-1',
+      phase: RecoveryPhase.Pending,
+      safe: false,
+    };
+    const canRestore = vi.fn().mockResolvedValue(false);
+    const pluginRecovery = {
+      status: async () => currentStatus,
+      exclusive: (run: () => Promise<unknown>) => run(),
+      canRestore,
+    };
+    const manager = { pluginRecovery, restart, isReady: () => true, getClient: () => ({ callOps }), getStatus: () => ({}) };
+    registerDshHostHandlers({ getHostManager: () => manager as unknown as DshHostManager,
+      getRuntimeDir: () => '', getExecutablePath: () => process.execPath });
+    const recover = registeredHandlers.get(DshHostIpc.PluginRecovery)!;
+    const reboot = registeredHandlers.get(DshHostIpc.Restart)!;
+    expect(await reboot({})).toMatchObject({ ok: false });
+    expect(await recover({}, RecoveryAction.Safe)).toMatchObject({ error: RecoveryError.Busy });
+    callOps.mockResolvedValue({ idle: true });
+    expect(await recover({}, RecoveryAction.Restore)).toMatchObject({ error: RecoveryError.Failed });
+    expect(restart).not.toHaveBeenCalled();
+    currentStatus = { id: 'rev-1', phase: RecoveryPhase.Applied, safe: false };
+    expect(await recover({}, RecoveryAction.VerifyRestore)).toMatchObject({ id: 'rev-1', canRestore: false });
+    canRestore.mockResolvedValue(true);
+    expect(await recover({}, RecoveryAction.VerifyRestore)).toMatchObject({ id: 'rev-1', canRestore: true });
+    expect(await reboot({})).toMatchObject({ ok: true });
+    expect(restart).toHaveBeenCalledOnce();
+  });
+
   test('handles SetPluginEnabled with integrity restoration and host restart', async () => {
     const temp = createTempDir();
     const dshHomeDir = path.join(temp, 'dsh-profile');
@@ -721,6 +840,7 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
 
     const entries = buildEnrichedPluginEntries({
       liveBundles,
+      inventory: { entries: [{ entryId: 'e1', moduleName: '@acme/my-plugin', fiberPhase: 'active' }] },
       fallbackPlugins: [
         { name: DSH_BASE_BUNDLE_NAME, specifier: 'bundled', managed: true, enabled: true },
         { name: '@acme/my-plugin', specifier: '^1.2.3', managed: false, enabled: true },
@@ -1407,7 +1527,7 @@ describe('registerDshHostHandlers live HMR Typert RPC path', () => {
     });
 
     const result = await registeredHandlers.get(DshHostIpc.OpenEcosystemView)!({});
-    expect(result).toEqual({ ok: true, url: 'http://127.0.0.1:4321/#token=abc' });
+    expect(result).toEqual({ ok: true });
     expect(order).toEqual(['sync', 'open']);
   });
 
@@ -1873,7 +1993,8 @@ describe('registerDshHostHandlers live HMR Typert RPC path', () => {
     listAgentPresets.mockResolvedValueOnce([
       { id: 'lobsterai', name: 'LobsterAI', order: 0, isDefault: true },
       { id: 'standard', name: 'standard', order: 1, isDefault: false },
-      { id: 'ptc', name: 'ptc', order: 2, isDefault: false },
+      { id: 'chat', order: 2, isDefault: false },
+      { id: 'ptc', name: 'ptc', order: 3, isDefault: false },
     ]);
     expect(await registeredHandlers.get(DshHostIpc.ListAgentPresets)!({})).toMatchObject({
       ok: true,

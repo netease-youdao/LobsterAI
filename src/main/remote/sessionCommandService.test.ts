@@ -6,7 +6,8 @@ import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { desktopRequestId } from '../../shared/cowork/constants';
-import { RemoteRunStatus } from '../../shared/remote/constants';
+import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import { RemoteCommandKind, RemoteRunStatus, type RemoteRunStatusValue } from '../../shared/remote/constants';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
@@ -16,24 +17,64 @@ import { type CoworkRuntime,CoworkRuntimeDiagnosticEvent } from '../libs/agentEn
 import { OwnershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash } from './canonical';
 import type { InboxEntry } from './remoteBridge';
-import { RemoteStore } from './remoteStore';
+import { LocalDispatchOrigin, LocalDispatchPhase, RemoteStore } from './remoteStore';
 import * as telemetry from './remoteTelemetry';
 import { assertRemoteExecutionPermit, currentRemoteExecution, DSH_REMOTE_BINDING_VERSION, markRemoteExecutionDispatched, SessionCommandService } from './sessionCommandService';
 
 it('recognizes the stored desktop request before admitting a replay, including while the original is active', async () => {
   const id = '710503fe-80a0-416f-9e64-fa03a932a831';
   const runtime = Object.assign(new EventEmitter(), { isSessionActive: () => true });
-  const store = { remote: { setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(), assertActor: vi.fn() },
+  const store = { remote: { setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(), assertActor: vi.fn(), run: vi.fn(() => null) },
     getMessage: (_session: string, key: string) => key === id ? { type: 'user', metadata: { requestId: desktopRequestId(id) } } : null };
   const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
   const send = vi.fn();
   await expect(service.submit({ sessionId: 's', submissionId: id }, false, send)).resolves.toEqual({ success: true });
-  await expect(service.submit({ sessionId: 's', submissionId: 'new' }, false, send)).resolves.toMatchObject({ success: false });
+  expect(store.remote.run).not.toHaveBeenCalled();
+  await expect(service.submit({ sessionId: 's', submissionId: 'new' }, false, send)).resolves.toMatchObject({
+    success: false, error: t('coworkSessionCommandBusy'),
+  });
   expect(store.remote.assertActor).toHaveBeenCalledWith('s', owner);
   expect(send).not.toHaveBeenCalled();
 });
 
 const owner = { userId: '10001', scopeKey: 'personal' };
+
+it('only allows mode controls on the live local request, keeping all other run locks', () => {
+  const runtime = Object.assign(new EventEmitter(), { isSessionActive: vi.fn(() => true) });
+  const state = new Map<string, unknown>([['gatewayRun:s', {
+    runId: 'desktop-1', remoteRunId: 'run', gatewayBootId: DSH_REMOTE_BINDING_VERSION, sessionKey: 'session-1',
+  }]]);
+  const dispatch: NonNullable<ReturnType<RemoteStore['getDispatchSummary']>> = {
+    origin: LocalDispatchOrigin.Local, phase: LocalDispatchPhase.Dispatching, isPriorBoot: false,
+  };
+  const run: { status: RemoteRunStatusValue; runId: string } = { status: RemoteRunStatus.Running, runId: 'run' };
+  const remote = {
+    get: (key: string) => state.get(key) ?? null, setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(),
+    activeDecisionRun: vi.fn(() => run), getDispatchSummary: vi.fn(() => dispatch),
+  };
+  const store = { remote, getSession: () => ({ claudeSessionId: 'dsh:session-1' }) };
+  const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
+  const check = () => service.assertLocalGoalAvailable('s', true);
+  expect(check).not.toThrow();
+  expect(() => service.assertLocalGoalAvailable('s')).toThrow();
+  for (const key of ['runCommand:s', 'desktopStop:s', 'pendingRunStop:s', 'inputFence:s']) {
+    state.set(key, 'busy');
+    expect(check).toThrow();
+    state.delete(key);
+  }
+  for (const origin of [LocalDispatchOrigin.Mobile, LocalDispatchOrigin.Unknown, LocalDispatchOrigin.Im, LocalDispatchOrigin.Cron]) {
+    remote.getDispatchSummary.mockReturnValueOnce({ ...dispatch, origin });
+    expect(check).toThrow();
+  }
+  remote.getDispatchSummary.mockReturnValueOnce({ ...dispatch, isPriorBoot: true });
+  expect(check).toThrow();
+  remote.activeDecisionRun.mockReturnValueOnce({ ...run, status: RemoteRunStatus.Reconciling });
+  expect(check).toThrow();
+  runtime.isSessionActive.mockReturnValueOnce(false);
+  expect(check).toThrow();
+  state.delete('gatewayRun:s');
+  expect(check).toThrow();
+});
 const testWorkspaceDir = realpathSync(tmpdir());
 const databases: Database.Database[] = [];
 const approvalDirectories: string[] = [];
@@ -83,7 +124,8 @@ afterEach(() => {
   for (const db of databases.splice(0)) if (db.open) db.close();
   for (const directory of approvalDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
-function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
+function fixture(agentId = 'main', explicit = false, workingPath = tmpdir(), initialPermissionPreset?: string) {
+  let createdPreset: string | undefined;
   let version = '1';
   let enabled = true;
   let persistedAgent = agentId;
@@ -94,6 +136,7 @@ function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
   const store = { remote, getConfig: () => ({ systemPrompt: '' }), getSession: () => ({ cwd: workingPath, agentId: persistedAgent }),
     assertAgentAccess: vi.fn(), getAgent: () => ({ enabled }), agentOwnership: { get: () => ({ version, ownerKind: agentId === 'main' ? 'default' : 'owned', deletedAt: null }) },
     createSession: (_title: string, _cwd: string, _prompt: string, _mode: string, _skills: string[], _agent: string, _model: string, options: any) => {
+      createdPreset = options.permissionPreset;
       persistedAgent = _agent; db.prepare("INSERT INTO cowork_sessions VALUES ('local','new',1,1,'idle')").run(); remote.assignNew('local', options.owner, options.ownershipSource); return { id: 'local' };
     },
   };
@@ -104,12 +147,17 @@ function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
     reconcileApprovalSubmission: vi.fn(async (..._args: any[]): Promise<any> => null), getApprovalSubmission: vi.fn((): any => null) });
   const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
   service.configure(async () => ({ success: true }), async () => ({ success: true }));
-  const request = { commandId: 'cmd', type: 'create_session', payload: { text: 'hello', ...(explicit ? { agentId, expectedAgentVersion: version, workspaceId: 'fixed-workspace' } : {}) } };
+  const request = { commandId: 'cmd', type: 'create_session', ...(initialPermissionPreset ? { initialPermissionPreset } : {}), payload: { text: 'hello', ...(explicit ? { agentId, expectedAgentVersion: version, workspaceId: 'fixed-workspace' } : {}) } };
   const command = { commandId: 'cmd', type: 'create_session', sessionId: 'server-session', runId: 'server-run', status: 'claimed', statusVersion: '2', expiresAt: new Date(Date.now() + 60000).toISOString(), request, requestHash: 'hash' };
   const prepared = remote.transaction(() => service.prepare(command, owner, workingPath));
   const entry = { command, owner, ...prepared, state: 'executing' as const, result: null };
-  return { service, runtime, remote, prepared, entry, changeAgent: () => { version = String(Number(version) + 1); }, disableAgent: () => { enabled = false; } };
+  return { service, runtime, remote, prepared, entry, createdPreset, changeAgent: () => { version = String(Number(version) + 1); }, disableAgent: () => { enabled = false; } };
 }
+it('applies only the explicit permission override at creation', () => {
+  expect(fixture().createdPreset).toBeUndefined();
+  expect(fixture('main', false, tmpdir(), DshPermissionPreset.ReadOnly).createdPreset).toBe(DshPermissionPreset.ReadOnly);
+  expect(() => fixture('main', false, tmpdir(), 'unsupported')).toThrow();
+});
 it('uses immutable server session/run mappings and the exact started outcome contract', async () => {
   const { service, remote, prepared, entry } = fixture();
   expect(prepared.remoteSessionId).toBe('server-session'); expect(prepared.runId).toBe('server-run');
@@ -723,4 +771,26 @@ it('refreshes local execution agent version snapshot after in-turn cloud-sync op
     assertRemoteExecutionPermit();
     return { success: true };
   })).resolves.toEqual({ success: true });
+});
+
+it('changes only the bound session without consuming a run or answering an approval', async () => {
+  const { remote, runtime, service, entry } = fixture();
+  const setSessionPermissionPreset = vi.fn(async (_preset, _id, check) => check());
+  Object.assign(runtime, { setSessionPermissionPreset });
+  const type = RemoteCommandKind.SetPermissionPreset;
+  const sessionId = entry.remoteSessionId;
+  const request = { type, sessionId, expectedControlVersion: remote.controlVersion('local'),
+    payload: { permissionPreset: DshPermissionPreset.ReadOnly } };
+  const command = { ...entry.command, commandId: 'permissions', type, runId: undefined, request };
+  const prepared = service.prepare(command, owner, null);
+  expect(prepared.runId).toBeNull();
+  const change = { ...entry, command, ...prepared };
+  await expect(service.execute(change, () => true)).resolves.toEqual({ outcome: 'permission_applied' });
+  expect(setSessionPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.ReadOnly, 'local', expect.any(Function));
+  expect(runtime.respondToPermissionConfirmed).not.toHaveBeenCalled();
+  expect(remote.run('local')?.runId).toBe('server-run');
+  remote.permissionChanged('local');
+  expect(() => service.prepare(command, owner, null)).toThrow('REMOTE_CONTROL_CONFLICT');
+  await expect(service.execute(change, () => true)).rejects.toThrow();
+  expect(setSessionPermissionPreset).toHaveBeenCalledTimes(1);
 });

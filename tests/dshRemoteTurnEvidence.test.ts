@@ -5,7 +5,8 @@ import { pathToFileURL } from 'node:url';
 
 import { expect, test, vi } from 'vitest';
 
-import { DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
+import { dsh } from '../package.json';
+import { DshRemoteTurnUnknownReason, DshSessionIdleReason, DshStepContextSource } from '../src/shared/dshEngine/hostConstants';
 
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
 const { inspectRemoteTurn, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
@@ -154,6 +155,146 @@ test('a settlement from a child spawned during a mixed turn cannot restore exclu
   expect(inspectRemoteTurn([...events, end(10, 2)], 0, 'a', -1, undefined, ['b'])).toMatchObject({ status: 'unknown', records: [] });
 });
 
+const stepInput = (seq: number, message: object) => [
+  row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }),
+  row(seq + 1, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }),
+  row(seq + 2, 'user/message', message),
+];
+const originalTurn = [inbox(0, [input('root')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('root'))];
+const childNotice = (id: string) => ({
+  id: 'result-' + id, source: { kind: 'subagent-settled', senderSessionId: id, form: 'notice', stopReason: 'completed' },
+});
+
+test('a consumed native next-step steer preserves the outcome and replay of its own delegated turn', () => {
+  const events = [...originalTurn, row(4, 'subagent/catalog', { childId: 'A' }),
+    ...stepInput(5, input('adjust')), row(8, 'subagent/catalog', { childId: 'B' }),
+    ...stepInput(9, childNotice('A')), ...stepInput(12, input('more'))];
+  const inspect = (tail: object[], linked = ['adjust', 'more']) =>
+    inspectRemoteTurn([...events, ...tail], 0, 'root', -1, undefined, linked);
+  expect(inspect([end(15, 1)])).toMatchObject({ status: 'running', hasActiveRun: true });
+  const done = [...stepInput(15, childNotice('B')), end(18, 1)];
+  expect(inspect(done)).toMatchObject({ status: 'succeeded', hasActiveRun: false, records: [events[7], events[14]] });
+  expect(inspect(done, ['adjust'])).toMatchObject({ status: 'unknown', records: [] });
+  expect(inspect([...stepInput(15, input('foreign')), end(18, 1)])).toMatchObject({ status: 'unknown', records: [] });
+  expect(inspect([row(15, 'subagent/catalog', { childId: 'external', mode: 'external' }), end(16, 1)]))
+    .toMatchObject({ status: 'unknown', records: [] });
+  expect(inspect([inbox(15, [childNotice('B')]), end(16, 1), start(17, 2), inbox(18, [], 1),
+    row(19, 'user/message', childNotice('B')), end(20, 2)])).toMatchObject({ status: 'succeeded', hasActiveRun: false });
+});
+
+test('local steer evidence never authorizes remote cancellation or approval of a delegated turn', async () => {
+  const events = [...originalTurn, row(4, 'subagent/catalog', { childId: 'child' }), ...stepInput(5, input('adjust')),
+    row(8, 'tool/call', { name: 'ask_user_question', callId: 'question' })];
+  const cancel = vi.fn(), interrupt = vi.fn();
+  const agent = { session: { inheritedEventCount: 0, snapshotEvents: () => events }, cancel };
+  const ctx = { get: (key: string) => key === 'agents' ? new Map([['parent', agent]]) : { interrupt } };
+  const params = { sessionId: 'parent', requestId: 'root', localSteerIds: ['adjust'] };
+  expect(await remoteTurnOperation(ctx, params, true)).toMatchObject({ canCancel: false });
+  expect(await remoteTurnOperation(ctx, { ...params, interaction: { toolName: 'ask_user_question', callId: 'question' } }, false))
+    .toMatchObject({ interactionOwned: false });
+  expect(cancel).not.toHaveBeenCalled();
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+function stoppedWithLateNotice() {
+  const abort = (seq: number, turn: number) => row(seq, 'turn/end', { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  const events = [...originalTurn, row(4, 'subagent/catalog', { childId: 'A' }), row(5, 'subagent/catalog', { childId: 'B' }),
+    abort(6, 1), inbox(7, [childNotice('A')]), start(8, 2), inbox(9, [], 1), row(10, 'user/message', childNotice('A')),
+    ...stepInput(11, childNotice('B')).slice(0, 1), abort(12, 2)];
+  const activation = { id: 'task', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } };
+  const childEvents = [row(0, 'subagent/descriptor', { version: 3, provider: 'spawn', mode: 'continuable' }),
+    inbox(1, [activation]), start(2, 1), inbox(3, [], 1), row(4, 'user/message', activation), end(5, 1)];
+  const child = { status: 'idle', session: { inheritedEventCount: 0, header: { origin: 'subagent', parentSession: 'parent' },
+    snapshotEvents: () => childEvents } };
+  const nextStep = [childNotice('B')];
+  const splice = vi.fn((target: string, start: number, removedCount: number, inserted: object[]) => {
+    events.push(row(events.length, 'agent/inbox/spliced', { target, start, removedCount, inserted, outcome: 'canceled' }));
+    nextStep.splice(start, removedCount);
+  });
+  const parent = { status: 'idle', session: { inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: () => events },
+    inbox: { nextStep, nextTurn: [], get hasPending() { return nextStep.length > 0; }, splice } };
+  const agents = new Map<string, unknown>([['parent', parent], ['B', child]]);
+  const ctx = { get: (key: string) => key === 'agents' ? agents : undefined };
+  const params = { sessionId: 'parent', requestId: 'root' };
+  const stop = () => remoteTurnOperation(ctx, params, true, true);
+  return { events, childEvents, agents, child, parent, ctx, params, stop, splice };
+}
+
+test('only the pending desktop stop can discard a verified child notice left after the second user abort', async () => {
+  const { ctx, params, stop, splice, events } = stoppedWithLateNotice();
+  expect(await remoteTurnOperation(ctx, params, true)).toMatchObject({ status: 'running', hasActiveRun: true });
+  expect(await remoteTurnOperation(ctx, params, false, true)).toMatchObject({ canFinalizeStop: true });
+  expect(splice).not.toHaveBeenCalled();
+  expect(await stop()).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(await stop()).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(splice).toHaveBeenCalledExactlyOnceWith('next-step', 0, 1, []);
+  expect(inspectRemoteTurn(events, 0, 'root')).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  events.push(inbox(14, [input('successor')]), start(15, 3), inbox(16, [], 1), end(17, 3));
+  expect(inspectRemoteTurn(events, 0, 'root')).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+});
+
+test('a stop preserves foreign, active, reused, mixed or changed queues and unsettled jobs', async () => {
+  for (const change of [
+    ({ child }) => { child.status = 'running'; },
+    ({ child }) => { child.session.header.parentSession = 'different'; },
+    ({ childEvents }) => { childEvents.push(inbox(6, [input('second')]), start(7, 2)); },
+    ({ childEvents }) => { childEvents[0] = row(0, 'subagent/descriptor', { provider: 'other', mode: 'continuable' }); },
+    ({ childEvents }) => { childEvents[1] = inbox(1, [{ id: 'task', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'other' } }]); },
+    ({ agents }) => { agents.delete('B'); },
+    ({ events }) => { events.push(inbox(13, [input('another')])); },
+    ({ events }) => { events[5] = row(5, 'subagent/catalog', { childId: 'B', mode: 'external' }); },
+    ({ events }) => { events.push(row(13, 'job/registered', { jobId: 'job' })); },
+    ({ events }) => { events.push(start(13, 3), end(14, 3)); },
+    ({ events }) => { events[12] = end(12, 2); },
+    ({ events }) => { queueMicrotask(() => events.push(inbox(13, [input('race')]))); },
+  ] as Array<(fixture: ReturnType<typeof stoppedWithLateNotice>) => void>) {
+    const fixture = stoppedWithLateNotice();
+    change(fixture);
+    await fixture.stop();
+    expect(fixture.splice).not.toHaveBeenCalled();
+  }
+});
+
+test('a spawned child initialized by its parent relay is stoppable only from the original desktop turn', async () => {
+  const { agents, child, childEvents, params } = stoppedWithLateNotice();
+  const interrupt = vi.fn();
+  const cancel = vi.fn();
+  const session = { inheritedEventCount: 0, snapshotEvents: () => [...originalTurn, row(4, 'subagent/catalog', { childId: 'B' })] };
+  agents.set('parent', { session, cancel });
+  child.status = 'running';
+  childEvents[5] = row(5, 'tool/call', { name: 'ask_user_question', callId: 'question' });
+  const ctx = { get: (key: string) => key === 'agents' ? agents : { interrupt } };
+  expect(await remoteTurnOperation(ctx, { ...params, interaction: {
+    childId: 'B', toolName: 'ask_user_question', callId: 'question',
+  } }, false)).toMatchObject({ interactionOwned: false });
+  await remoteTurnOperation(ctx, params, true);
+  expect(interrupt).not.toHaveBeenCalled();
+  expect(cancel).not.toHaveBeenCalled();
+  await remoteTurnOperation(ctx, params, true, true);
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith('B', { kind: 'ancestor', agent: agents.get('parent') });
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+test('after restart only the exclusive stop writer can persist a discard, without activating or replaying a prompt', async () => {
+  const { events, params, agents } = stoppedWithLateNotice();
+  agents.delete('parent');
+  const rows = events.map(event => ({ ...event, time: event.seq + 1000 }));
+  const append = vi.fn((added: typeof rows) => rows.push(...added));
+  const flush = vi.fn();
+  const open = vi.fn(async (id: string, access: string) => ({
+    id, access, inheritedEventCount: 0, read: async () => ({ events: rows }), append, flush, close: vi.fn(),
+  }));
+  const ctx = { get: (key: string) => key === 'agents' ? agents : { open } };
+  await remoteTurnOperation(ctx, params, false, true);
+  expect(append).not.toHaveBeenCalled();
+  expect(await remoteTurnOperation(ctx, params, true, true)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(open).toHaveBeenCalledWith('parent', 'write');
+  expect(await remoteTurnOperation(ctx, params, false)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(append).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ seq: 13, type: 'agent/inbox/spliced',
+    data: { target: 'next-step', start: 0, inserted: [], removedCount: 1, outcome: 'canceled' } })]);
+  expect(flush).toHaveBeenCalledOnce();
+});
+
 test('interrupts only the original active child through the native ancestor authority', async () => {
   const parentEvents = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'subagent/catalog', { childId: 'child' }), end(4, 1)];
   const childEvents = [inbox(0, [{ id: 'activation', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1)];
@@ -176,6 +317,51 @@ test('an absent cold native history yields unknown while I/O errors remain visib
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false))
     .resolves.toEqual({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.SessionMissing });
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).rejects.toThrow('read failed');
+});
+
+const PlanEvent = { Mode: 'plan/mode', Notice: 'plan-mode', Step: 'step/start' } as const;
+const planNotice = (active: boolean) => {
+  const text = active ? 'The user switched this session to plan mode.'
+    : 'The user switched this session back to the default mode.';
+  return { id: 'mode-' + active, role: 'user', source: { kind: PlanEvent.Notice, form: 'notice', summary: text },
+    content: [{ type: 'text', text }] };
+};
+
+test.each([true, false])('a verified idle plan switch (%s) preserves cancellation, replay and completion', active => {
+  const notice = planNotice(active);
+  const prefix = [row(0, PlanEvent.Mode, { active }),
+    row(1, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [notice] }),
+    inbox(2, [input('a')]), start(3, 1),
+    row(4, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [], removedCount: 1 }),
+    inbox(5, [], 1), row(6, PlanEvent.Step, { turn: 1, step: 1 })];
+  const running = [...prefix, row(7, 'user/message', notice), row(8, 'user/message', input('a'))];
+  expect(inspectRemoteTurn(running, 0, 'a')).toMatchObject({ status: 'running', canCancel: true });
+  expect(inspectRemoteTurn([...running, end(9, 1)], 0, 'a').status).toBe('succeeded');
+  for (const events of [
+    running.slice(1),
+    [row(0, PlanEvent.Mode, { active: !active }), ...running.slice(1)],
+    [...prefix, row(7, 'user/message', { ...notice, content: [] }), running[8]],
+    [...running, row(9, 'user/message', notice)],
+    [...running, row(9, 'user/message', input('b'))],
+  ]) {
+    expect(inspectRemoteTurn(events, 0, 'a').canCancel).toBe(false);
+    expect(inspectRemoteTurn([...events, end(10, 1)], 0, 'a').unknownReason).toBe(DshRemoteTurnUnknownReason.ForeignInput);
+  }
+  expect(inspectRemoteTurn(running, 2, 'a').canCancel).toBe(false);
+});
+
+test('a queued plan switch can narrate once at its accepted step, never authorize another input', () => {
+  const prefix = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('a')),
+    row(4, PlanEvent.Mode, { active: true }), row(5, PlanEvent.Step, { turn: 1, step: 2 }),
+    row(6, 'system/message', {})];
+  const notice = planNotice(true);
+  const message = row(7, 'user/message', notice);
+  expect(inspectRemoteTurn([...prefix, message], 0, 'a').canCancel).toBe(true);
+  for (const bad of [planNotice(false), { ...notice, source: { ...notice.source, rpcId: 'b' } },
+    { ...notice, source: { ...notice.source, form: 'instructions' } }]) {
+    expect(inspectRemoteTurn([...prefix, row(7, 'user/message', bad)], 0, 'a').canCancel).toBe(false);
+  }
+  expect(inspectRemoteTurn([...prefix, message, row(8, 'user/message', notice)], 0, 'a').canCancel).toBe(false);
 });
 
 test('native step context preserves call ownership while other admitted messages invalidate it', () => {
@@ -250,6 +436,123 @@ test.each([
   expect(inspectRemoteTurn(prefix.filter(e => e !== proof), 0, 'a').canCancel).toBe(false);
   const spoof = { ...notice, id: 'foreign', source: { ...source, rpcId: 'b' } };
   expect(inspectRemoteTurn([...prefix, row(8, 'user/message', spoof)], 0, 'a').canCancel).toBe(false);
+});
+
+test('a macOS activity projection with a producer receipt preserves desktop stop and completion', async () => {
+  const notice = { id: 'window-notice', role: 'user', content: [{ type: 'text', text: 'Window activity' }],
+    source: { kind: DshStepContextSource.CuaActivity, form: 'notice', summary: 'Computer use activity update' } };
+  const proof = { ...row(4, 'plugin:lobsterai/passive-context', { id: notice.id, kind: notice.source.kind }), ignorable: true };
+  const prefix = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('a'))];
+  const projection = row(5, 'user/message', notice);
+  expect(inspectRemoteTurn([...prefix, projection], 0, 'a', undefined, undefined, undefined, true))
+    .toMatchObject({ status: 'running', canCancel: false, foreignSourceKinds: [notice.source.kind] });
+  const events = [...prefix, proof, projection];
+  const cancel = vi.fn(() => events.push(row(6, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })));
+  const agent = { session: { inheritedEventCount: 0, snapshotEvents: () => events }, cancel };
+  const ctx = { get: () => ({ get: () => agent }) };
+  const stop = (requestId: string) => remoteTurnOperation(ctx, { sessionId: 's', requestId }, true, true);
+  expect(inspectRemoteTurn([...events, end(6, 1)], 0, 'a').status).toBe('succeeded');
+  for (const extra of [
+    [projection],
+    [{ ...proof, ignorable: false }, projection],
+    [proof, row(5, 'user/message', { ...notice, id: 'other' })],
+    [proof, row(5, 'user/message', { ...notice, source: { ...notice.source, rpcId: 'other' } })],
+    [proof, row(5, 'user/message', { ...notice, source: { ...notice.source, form: 'instructions' } })],
+    [proof, inbox(5, [notice]), inbox(6, [], 1), row(7, 'user/message', notice)],
+    [proof, projection, row(6, 'user/message', input('unrelated'))],
+  ]) {
+    expect(inspectRemoteTurn([...prefix, ...extra], 0, 'a', undefined, undefined, undefined, true).canCancel).toBe(false);
+  }
+  await stop('previous');
+  expect(cancel).not.toHaveBeenCalled();
+  expect(await stop('a')).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  await stop('a');
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ kind: 'user' }, { keepInbox: true });
+});
+
+test('legacy window activity can only settle the last completed desktop stop without replay or cancellation', async () => {
+  const requestId = 'desktop-original';
+  const payload = { sessionId: 's', requestId, recoverCompletedCua: true };
+  const notice = { id: 'activity', role: 'user',
+    source: { kind: DshStepContextSource.CuaActivity, form: 'notice', summary: 'Computer use activity update' },
+    content: [{ type: 'text', text: '<system-reminder>\nA user or an automated program interacted with window 12. '
+      + 'Check its current state before acting on an earlier observation.\n</system-reminder>' }] };
+  const append = (seq: number, data: object) => ({ ...row(seq, 'user/message', data), surfaceOp: 'append' });
+  const prefix = [
+    inbox(0, [input(requestId)]), start(1, 1), inbox(2, [], 1),
+    row(3, 'step/start', { turn: 1, step: 1 }), append(4, { ...input(requestId), role: 'user' }),
+    row(5, 'tool/call', { turn: 1, step: 1, name: 'cua_run_code', callId: 'tool' }),
+    row(6, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'tool' } }),
+    row(7, 'step/end', { turn: 1, step: 1 }), row(8, 'step/start', { turn: 1, step: 2 }),
+  ];
+  const open = [...prefix, append(9, notice)];
+  const events = [...open, row(10, 'step/end', { turn: 1, step: 2 }), end(11, 1)];
+  const writer = { id: 's', access: 'write', inheritedEventCount: 0, read: async () => ({ events }), close: vi.fn(), append: vi.fn() };
+  const cold = { get: (key: string) => key === 'sessionPersistence' ? { open: async () => writer } : undefined };
+  const cancel = vi.fn();
+  const live = (rows = events, status = 'idle', hasPending = false) => ({ get: () => ({ get: () => ({
+    session: { inheritedEventCount: 0, snapshotEvents: () => rows }, inbox: { hasPending }, status, cancel,
+  }) }) });
+  const stop = (ctx: object) => remoteTurnOperation(ctx, payload, true, true);
+  for (const ctx of [live(), cold]) {
+    expect(await stop(ctx)).toEqual({ status: 'succeeded', turn: 1, accepted: true, hasActiveRun: false, canCancel: false, recoveredCompletedCua: true });
+    expect(await remoteTurnOperation(ctx, { ...payload, recoverCompletedCua: false }, true, true)).toMatchObject({ status: 'unknown' });
+    expect(await remoteTurnOperation(ctx, payload, false, true)).toMatchObject({ status: 'unknown' });
+    expect(await remoteTurnOperation(ctx, payload, true, false)).toMatchObject({ status: 'unknown' });
+  }
+  writer.access = 'read';
+  const replace = (seq: number, entry: typeof events[number]) => events.map(e => e.seq === seq ? entry : e);
+  for (const ctx of [
+    cold, live(open, 'running'), live(events, 'running'), live(events, 'idle', true),
+    live([...events, start(12, 2)]), live([...events, inbox(12, [input('successor')])]),
+    live(replace(10, row(10, 'job/registered', { jobId: 'job' }))),
+    live(replace(10, row(10, 'subagent/catalog', { childId: 'child', mode: 'external' }))),
+    live(replace(9, append(9, { ...notice, source: { ...notice.source, rpcId: 'other' } }))),
+    live(replace(9, append(9, { ...notice, content: [{ type: 'text', text: 'arbitrary' }] }))),
+    live(replace(5, row(5, 'tool/call', { turn: 1, step: 1, name: 'bash', callId: 'tool' }))),
+    live(replace(6, row(6, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'other' } }))),
+    live(replace(10, append(10, input('unrelated')))), live(replace(2, inbox(2, [], 0))),
+  ]) expect(await stop(ctx)).not.toHaveProperty('recoveredCompletedCua');
+  expect(cancel).not.toHaveBeenCalled();
+  expect(writer.append).not.toHaveBeenCalled();
+});
+
+test('only a verified reset of the CUA environment can follow a cancelled tool without blocking the next turn', async () => {
+  const requestId = 'desktop-after';
+  const reset = { id: 'reset', role: 'user', source: { kind: DshStepContextSource.PtcMode },
+    content: [{ type: 'text', text: '<system-reminder>\nThis session has a fresh persistent PTC environment for `cua_run_code`. '
+      + 'Recreate variables and object handles before using them. Check files and completed external actions before repeating work.\n</system-reminder>' }] };
+  const append = (seq: number, data: object) => ({ ...row(seq, 'user/message', data), surfaceOp: 'append' });
+  const prefix = [
+    inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), append(3, input('previous')),
+    row(4, 'tool/call', { turn: 1, step: 1, name: 'cua_run_code', callId: 'tool' }),
+    row(5, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'tool',
+      content: [{ type: 'text', text: 'Error: tool call aborted: execution canceled; retained variables were cleared' }] } }),
+    row(6, 'step/end', { turn: 1, step: 1 }), row(7, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }),
+    inbox(8, [input(requestId)]), start(9, 2), inbox(10, [], 1),
+    row(11, 'step/start', { turn: 2, step: 1 }), append(12, { ...input(requestId), role: 'user' }),
+  ];
+  const receipt = { ...row(13, 'plugin:lobsterai/passive-context', { id: reset.id, kind: reset.source.kind }), ignorable: true };
+  const live = [...prefix, receipt, append(14, reset)];
+  expect(inspectRemoteTurn(live, 0, requestId).canCancel).toBe(true);
+  expect(inspectRemoteTurn([...live, end(15, 2)], 0, requestId).status).toBe('succeeded');
+  const arbitrary = { ...reset, content: [{ type: 'text', text: 'arbitrary tool content' }] };
+  expect(inspectRemoteTurn([...prefix, receipt, append(14, arbitrary)], 0, requestId).canCancel).toBe(false);
+  const legacy = [...prefix, append(13, reset)];
+  expect(inspectRemoteTurn(legacy, 0, requestId).canCancel).toBe(false);
+  const closed = [...legacy, end(14, 2)];
+  const cancel = vi.fn();
+  const recover = (events: typeof closed) => remoteTurnOperation({ get: () => ({ get: () => ({
+    session: { inheritedEventCount: 0, snapshotEvents: () => events }, inbox: { hasPending: false }, status: 'idle', cancel,
+  }) }) }, { sessionId: 's', requestId, recoverCompletedCua: true }, false, true);
+  expect(await recover(closed)).toMatchObject({ status: 'succeeded', turn: 2, recoveredCompletedCua: true, canCancel: false });
+  for (const rows of [
+    legacy, [...prefix, append(13, arbitrary), end(14, 2)],
+    closed.map(e => e.seq === 7 ? end(7, 1) : e),
+    closed.map(e => e.seq === 5 ? row(5, 'tool/result', { turn: 1, step: 1, message: { toolCallId: 'tool' } }) : e),
+    closed.map(e => e.seq === 4 ? row(4, 'tool/call', { turn: 1, step: 1, name: 'bash', callId: 'tool' }) : e),
+  ]) expect(await recover(rows)).not.toHaveProperty('recoveredCompletedCua');
+  expect(cancel).not.toHaveBeenCalled();
 });
 
 test('only the local stop operation may cancel a durably associated steer in the same running turn', async () => {
@@ -372,7 +675,7 @@ test('an authenticated status-only idle job receipt can precede a new mobile app
 });
 
 test('keep normal job output unless this job belonged to the last user-aborted turn', () => {
-  const { isAbandonedShellJob } = require('../scripts/dsh-patches/0.2.2-rc.5/09-attest-quiet-job-receipt.cjs');
+  const { isAbandonedShellJob } = require(`../scripts/dsh-patches/${dsh.version}/09-attest-quiet-job-receipt.cjs`);
   const registered = row(1, 'job/registered', { jobId: 'our-job' });
   const aborted = row(2, 'turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } });
   const normal = row(2, 'turn/end', { reason: { kind: 'completed' } });
@@ -1274,7 +1577,7 @@ test('legacy unattested max-tokens continuation recovers stuck turns while rejec
 });
 
 test('17-continue-truncated-step patch attests passive-context before injecting continuation notice and is idempotent', () => {
-  const patch = require('../scripts/dsh-patches/0.2.2-rc.5/17-continue-truncated-step.cjs');
+  const patch = require(`../scripts/dsh-patches/${dsh.version}/17-continue-truncated-step.cjs`);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-patch17-'));
   try {
     const targetFile = path.join(tmpRoot, 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js');
@@ -1288,7 +1591,7 @@ test('17-continue-truncated-step patch attests passive-context before injecting 
 
     patch.apply(tmpRoot);
     const once = fs.readFileSync(targetFile, 'utf8');
-    expect(once).toContain('import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session";');
+    expect(once).toContain('import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session-store";');
     expect(once).toContain('if (finish.kind === "max-tokens") return continueTruncatedStep(this, decision, message, signal);');
     const attestIdx = once.indexOf("appendLobsterContinuationContext(agent.session, 'plugin:lobsterai/passive-context', { id: notice.id, kind: sourceKind });");
     const injectIdx = once.indexOf('agent.inject(notice);');

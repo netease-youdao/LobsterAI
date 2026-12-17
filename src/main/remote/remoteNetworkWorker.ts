@@ -11,8 +11,10 @@ import {
   remoteNetworkRequestAllowed,
   remoteNetworkRequestLane,
   remoteNetworkUploadBytes,
+  remoteRetryAfterMs,
   type RemoteSocketCloseDiagnostic,
   RemoteSocketCloseReason,
+  remoteSocketPeerCloseReason,
   remoteTransportSystemCode,
 } from './remoteNetworkProtocol';
 
@@ -60,7 +62,8 @@ function isWebSocketUpgradeRequest(request: unknown): boolean {
 try {
   diagnosticsChannel.subscribe('undici:request:create', (raw: unknown) => {
     const request = (raw as { request?: { path?: unknown } } | null)?.request;
-    if (!socket || !socketId || socketOpened || !socketPathname || !request || !isWebSocketUpgradeRequest(request)) return;
+    // Undici creates the upgrade request inside new WebSocket(), before socket is assigned.
+    if (!socketId || socketOpened || !socketPathname || !request || !isWebSocketUpgradeRequest(request)) return;
     const pathOnly = typeof request.path === 'string' ? request.path.split('?')[0] : null;
     if (pathOnly === socketPathname) wsRequestSocketIds.set(request, socketId);
   });
@@ -71,6 +74,9 @@ try {
     if (typeof statusCode === 'number' && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599 && statusCode !== 101) {
       socketDiagnostic.httpStatus = statusCode;
       socketDiagnostic.reason = RemoteSocketCloseReason.UpgradeRejected;
+      if (statusCode === 429 || statusCode >= 500) {
+        socketDiagnostic.retryAfterMs = remoteRetryAfterMs(extractHeaderValue(message.response?.headers, 'retry-after'));
+      }
       const requestId = extractHeaderValue(message.response?.headers, 'x-remote-request-id');
       if (validRequestId(requestId)) socketDiagnostic.requestId = requestId;
     }
@@ -134,6 +140,7 @@ function closeSocket(code = 1000, reason?: RemoteSocketCloseReason, wasClean?: b
     ...(typeof wasClean === 'boolean' ? { wasClean } : code === 1006 ? { wasClean: false } : {}),
     reason: resolvedReason,
     ...(captured.httpStatus !== undefined ? { httpStatus: captured.httpStatus } : {}),
+    ...(captured.retryAfterMs !== undefined ? { retryAfterMs: captured.retryAfterMs } : {}),
     ...(captured.requestId ? { requestId: captured.requestId } : {}),
     ...(captured.systemCode ? { systemCode: captured.systemCode } : {}),
   };
@@ -274,7 +281,7 @@ process.on('message', (message: any) => {
           emit({ type: Message.Frame, id: message.id, seq, frame });
         } catch { closeSocket(1002, RemoteSocketCloseReason.ProtocolError, false); }
       });
-      current.addEventListener('close', event => { if (socket === current) closeSocket(event.code, RemoteSocketCloseReason.Closed, Boolean(event.wasClean)); });
+      current.addEventListener('close', event => { if (socket === current) closeSocket(event.code, remoteSocketPeerCloseReason(event.code, event.reason), Boolean(event.wasClean)); });
       current.addEventListener('error', () => { if (socket === current) closeSocket(1006, RemoteSocketCloseReason.TransportError, false); });
     } catch { socketId = message.id; closeSocket(1002, RemoteSocketCloseReason.InvalidUrl, false); }
     return;
@@ -290,5 +297,7 @@ process.on('message', (message: any) => {
     } catch { closeSocket(1006, RemoteSocketCloseReason.SendFailed, false); }
   }
 });
-const alive = setInterval(() => { emit({ type: Message.Alive, rss: process.memoryUsage().rss }); }, 1000);
+const heartbeat = (): void => { emit({ type: Message.Alive, rss: process.memoryUsage().rss }); };
+const alive = setInterval(heartbeat, 1000);
+heartbeat();
 process.on('disconnect', () => { clearInterval(alive); for (const request of requests.values()) request.controller.abort(); closeSocket(); process.exit(0); });

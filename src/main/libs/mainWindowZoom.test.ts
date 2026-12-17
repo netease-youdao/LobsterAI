@@ -2,14 +2,13 @@ import type { BrowserWindow } from 'electron';
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
-import { WindowIpcChannel } from '../../shared/app/constants';
+import { MainWindowZoomAction, WindowIpcChannel, WindowZoomSource } from '../../shared/app/constants';
 import {
   getMacTrafficLightPosition,
   getNextZoomFactor,
   installMainWindowZoom,
   MAC_TRAFFIC_LIGHT_POSITION,
   MAIN_WINDOW_ZOOM_FACTORS,
-  MainWindowZoomAction,
   resolveZoomShortcut,
   scaleRendererCoordinates,
   type ZoomShortcutInput,
@@ -116,6 +115,44 @@ class MockZoomWindow extends EventEmitter {
 }
 
 describe('installMainWindowZoom', () => {
+  test.each([
+    { isMac: true, meta: true, control: false, code: 'Equal', shift: true },
+    { isMac: false, meta: false, control: true, code: 'Equal', shift: true },
+    { isMac: false, meta: false, control: true, code: 'NumpadAdd', shift: false },
+  ])('consumes reserved + and reports a shortcut for $code on isMac=$isMac', ({ isMac, ...keys }) => {
+    const win = new MockZoomWindow();
+    installMainWindowZoom(win as unknown as BrowserWindow, { isMac });
+    const preventDefault = vi.fn();
+    win.webContents.emit('before-input-event', { preventDefault }, keyDown({ ...keys, key: '+' }));
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(win.webContents.send).toHaveBeenLastCalledWith(WindowIpcChannel.ZoomChanged, {
+      zoomFactor: 1.1, source: WindowZoomSource.Shortcut,
+    });
+  });
+
+  test('leaves other plus bindings for the recorder and distinguishes wheel zoom from shortcuts', () => {
+    const win = new MockZoomWindow();
+    installMainWindowZoom(win as unknown as BrowserWindow, { isMac: true });
+    const preventDefault = vi.fn();
+    win.webContents.emit('before-input-event', { preventDefault }, keyDown({ key: '+', control: true }));
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(win.webContents.send).not.toHaveBeenCalled();
+
+    win.webContents.emit('zoom-changed', {}, MainWindowZoomAction.In);
+    expect(win.webContents.send).toHaveBeenLastCalledWith(WindowIpcChannel.ZoomChanged, {
+      zoomFactor: 1.1, source: WindowZoomSource.Wheel,
+    });
+  });
+
+  test('reports a reserved reset shortcut even at 100% zoom', () => {
+    const win = new MockZoomWindow();
+    installMainWindowZoom(win as unknown as BrowserWindow, { isMac: false });
+    win.webContents.emit('before-input-event', { preventDefault: vi.fn() }, keyDown({ key: '0', control: true }));
+    expect(win.webContents.send).toHaveBeenCalledExactlyOnceWith(WindowIpcChannel.ZoomChanged, {
+      zoomFactor: 1, source: WindowZoomSource.Shortcut,
+    });
+  });
+
   test('waits until ready-to-show before sending initial per-window zoom on a hidden window', () => {
     const win = new MockZoomWindow();
     installMainWindowZoom(win as unknown as BrowserWindow, { isMac: false });
@@ -161,13 +198,17 @@ describe('installMainWindowZoom', () => {
     win.webContents.emit('before-input-event', { preventDefault }, keyDown({ key: '=', meta: true }));
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(win.webContents.send).toHaveBeenNthCalledWith(1, WindowIpcChannel.ApplyZoom, 1.1);
-    expect(win.webContents.send).toHaveBeenNthCalledWith(2, WindowIpcChannel.ZoomChanged, { zoomFactor: 1.1 });
+    expect(win.webContents.send).toHaveBeenNthCalledWith(2, WindowIpcChannel.ZoomChanged, {
+      zoomFactor: 1.1, source: WindowZoomSource.Shortcut,
+    });
     expect(win.setWindowButtonPosition).toHaveBeenCalledWith(getMacTrafficLightPosition(1.1));
 
     // Rapid second zoom steps from 1.1 to 1.25 without waiting for an IPC round-trip.
     win.webContents.emit('before-input-event', { preventDefault }, keyDown({ key: '=', meta: true }));
     expect(win.webContents.send).toHaveBeenNthCalledWith(3, WindowIpcChannel.ApplyZoom, 1.25);
-    expect(win.webContents.send).toHaveBeenNthCalledWith(4, WindowIpcChannel.ZoomChanged, { zoomFactor: 1.25 });
+    expect(win.webContents.send).toHaveBeenNthCalledWith(4, WindowIpcChannel.ZoomChanged, {
+      zoomFactor: 1.25, source: WindowZoomSource.Shortcut,
+    });
 
     // Reloading resets zoom to 100% and restores traffic light position.
     win.webContents.send.mockClear();

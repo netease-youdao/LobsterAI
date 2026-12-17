@@ -1,10 +1,11 @@
 
 // Appended to a temporary copy only, for access to production ViewModel state.
 extension RemoteSessionsViewModel {
-    func seedSyncReview(failed: Bool) {
+    func seedSyncReview(failed: Bool, defaultArrived: Bool = false) {
         let args = ProcessInfo.processInfo.arguments
-        let agentCapabilities = args.contains("--agent-management")
+        var agentCapabilities = args.contains("--agent-management")
             ? ["agent_catalog_v1", "session_agent_v1", "agent_selection_v1"] : []
+        if args.contains("--permissions") { agentCapabilities += ["session.permission_preset", "session.create_permission_preset"] }
         let agentCapabilityJSON = agentCapabilities.map { ",\"\($0)\"" }.joined()
         // Match the supported protocol and control capabilities so the review
         // does not accidentally show unrelated compatibility/offline warnings.
@@ -41,7 +42,8 @@ extension RemoteSessionsViewModel {
             hostName: "MacBook Pro", instanceLabel: "默认配置", platform: "macos", appVersion: "2026.10.28",
             metadataVersion: "1", protocolVersion: 1, connectionStatus: "online", connectionBlockReason: nil,
             lastSeenAt: nil, remoteEnabled: true, syncStatus: "synced",
-            capabilities: ["session.create", "session.continue", "input_schema_v2", "model_selection_v1"] + agentCapabilities,
+            capabilities: ["session.create", "session.continue", "input_schema_v2", "model_selection_v1"] + agentCapabilities
+                + (defaultArrived || args.contains("--desktop-read-only") ? ["permission.default.read-only"] : []),
             grant: RemoteDeviceGrant(grantId: "review-grant", status: "active", permissions: ["sessions:read", "sessions:control"]))]
         if args.contains("--agent-management") {
             var agents = [RemoteAgentCatalogItem(agentId: "main", name: "主 Agent", icon: nil, kind: "default",
@@ -67,6 +69,7 @@ extension RemoteSessionsViewModel {
             agentCatalogs[session.deviceId] = RemoteAgentCatalog(deviceId: session.deviceId, catalogVersion: "1",
                 defaultAgentId: "main", syncStatus: "ready", syncedAt: nil, items: agents)
         }
+        if args.contains("--permissions") { activeSessionId = session.sessionId }
         sessions = [session]
         detail = RemoteSessionCache(session: session, messages: [], tools: [], approvals: [],
             messageTombstones: [:], messagesBeforeCursor: nil, toolsNextCursor: nil,
@@ -113,6 +116,13 @@ extension RemoteSessionsViewModel {
         if args.contains("--reply-footer") {
             setReplyFooterReview(completed: args.contains("--footer-completed"))
         }
+        if args.contains("--refresh-limited") || args.contains("--refresh-failed") {
+            setReplyFooterReview(completed: true)
+            let error: RemoteAPIError = args.contains("--refresh-limited")
+                ? .server(status: 429, code: 47011, message: "busy", details: nil)
+                : .server(status: 503, code: 47003, message: "读取失败，请重试", details: nil)
+            handleDetailFailure(error, sessionId: session.sessionId, preservingHistory: true, resubscribe: false)
+        }
         // No user/context/bootstrap is set. Network requests and task execution remain unavailable.
     }
 }
@@ -155,11 +165,34 @@ extension RemoteSessionsViewModel {
 
 // Local state transitions for the production conversation status slot.
 extension RemoteSessionsViewModel {
+    func applyPermissionReceiptForReview() {
+        guard var command = pendingCommands.values.first else { return }
+        command.status = .applied
+        pendingCommands[command.commandId] = command
+        reconcilePermissionChange(command)
+        // Simulate a successful read returning the old projection.
+        if let cache = detail { detail = cache }
+    }
+
+    func applyNewPermissionSnapshotForReview() {
+        guard var cache = detail else { return }
+        var json = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(cache.session)) as! [String: Any]
+        json["controlVersion"] = "2"
+        json["permissionPreset"] = "read-only"
+        cache.session = try! JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: json))
+        detail = cache
+    }
+
     func setBodyStatusReview(_ status: String, withApproval: Bool = false) {
         guard var cache = detail else { return }
         var json = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(cache.session)) as! [String: Any]
         json["run"] = ["runId": "review-run", "status": status, "statusVersion": "1"]
         json["controlVersion"] = "1"
+        if ProcessInfo.processInfo.arguments.contains("--permissions") {
+            json["permissionPreset"] = "workspace-write"
+            json["inputModel"] = ["modelRef": "review-model", "version": "1", "source": "session",
+                                  "displayName": "DeepSeek V3.2 Speciale · Thinking"]
+        }
         json["syncStatus"] = "synced"
         cache.session = try! JSONDecoder().decode(RemoteSessionSummary.self,
             from: JSONSerialization.data(withJSONObject: json))
@@ -183,6 +216,15 @@ extension RemoteSessionsViewModel {
         detailSynchronizationState = .ready
         isCurrentControlReady = true
         if ProcessInfo.processInfo.arguments.contains("--status-control-unavailable") { capabilities = nil }
+        if ProcessInfo.processInfo.arguments.contains("--permission-loading") {
+            let request = RemoteCommandRequest.setPermissionPreset(deviceId: cache.session.deviceId,
+                sessionId: cache.session.sessionId, controlVersion: cache.session.controlVersion,
+                preset: .readOnly, expiresAt: "2099-01-01T00:00:00Z")
+            let body = try! RemoteCommandCodec.encode(request)
+            pendingCommands[request.commandId] = RemotePendingCommand(request: request,
+                requestBody: body, bodyHash: RemoteCommandCodec.hash(body), status: .accepted,
+                response: nil, firstSubmittedAt: Date(), nextReconcileAt: nil, updatedAt: Date())
+        }
         if ProcessInfo.processInfo.arguments.contains("--status-pending-receipt") {
             let request = RemoteCommandRequest.sendMessage(deviceId: cache.session.deviceId,
                 sessionId: cache.session.sessionId, controlVersion: "1", text: "继续任务",

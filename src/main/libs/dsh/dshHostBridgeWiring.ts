@@ -19,6 +19,7 @@ import {
 import type { Schedule, ScheduledTask, ScheduledTaskInput } from '../../../scheduledTask/types';
 import {
   DSH_AGENT_RULES_TOOL,
+  DSH_DELIVER_FILE_TOOL,
   DSH_SKILL_INSTALL_TOOL,
   DshAgentRulesAction,
   DshPermissionPreset,
@@ -38,6 +39,7 @@ import {
   getCommandDangerLevel,
   isDangerousCommand,
 } from '../commandSafety';
+import { isDeliverDestinationInsideWorkspace } from './dshDeliverFileTool';
 import type {
   DshBridgeApprovalDecision,
   DshBridgeApprovalEvaluateRequest,
@@ -129,6 +131,14 @@ export function evaluateDshToolApproval(
   const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
   const scopeKey = buildApprovalScopeKey(toolName, request.args, danger.reason);
 
+  if (request.requiresPluginApproval) {
+    if (request.remoteRequestId || !request.coworkSessionId || !request.sessionId || !request.callId
+      || request.permissionPreset !== DshPermissionPreset.WorkspaceWrite) {
+      return { kind: 'deny', reason: t('dshPluginLocalApprovalRequired') };
+    }
+    return { kind: 'ask', reason: t('dshPluginConfirmOperation') };
+  }
+
   if (request.remoteRequestId && toolName === BUILTIN_SCHEDULE_TOOL_NAME
     && (!request.args || typeof request.args !== 'object' || !('action' in request.args) || request.args.action !== LobsterScheduleAction.List)) {
     return { kind: 'deny', reason: t('remoteScheduleReadOnly') };
@@ -195,6 +205,31 @@ export function evaluateDshToolApproval(
       return { kind: 'allow' };
     }
     return { kind: 'ask', reason: t('agentRulesChatSavePermission') };
+  }
+
+  if (toolName === DSH_DELIVER_FILE_TOOL) {
+    if (request.permissionPreset === DshPermissionPreset.ReadOnly) {
+      return { kind: 'deny', reason: t('deliverFileReadOnly') };
+    }
+    if (request.permissionPreset === DshPermissionPreset.FullAccess) {
+      return { kind: 'allow' };
+    }
+    if (isDeliverDestinationInsideWorkspace(request.args, request.effectiveWorkdir)) {
+      return { kind: 'allow' };
+    }
+    if (
+      allowRules?.isToolAllowedAlways({
+        toolName,
+        args: request.args,
+        sessionId: request.sessionId,
+        coworkSessionId: request.coworkSessionId,
+        agentId: request.agentId,
+        scopeKey,
+      })
+    ) {
+      return { kind: 'allow' };
+    }
+    return { kind: 'ask', reason: t('deliverFileOutsideWorkspace') };
   }
 
   // Explicit DSH `danger-full-access` preset sets DSH approvalPolicy='never' and

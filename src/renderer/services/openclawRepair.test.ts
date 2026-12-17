@@ -1,15 +1,53 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import { DshProfileRecoveryState } from '../../shared/dshEngine/pluginRecovery';
+import { OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
 import { OpenClawRepairStage } from '../../shared/openclawEngine/repair';
 import { i18nService } from './i18n';
 import {
+  credentialStartupHintKey,
   resolveOpenClawLoopbackRepairMessage,
   resolveOpenClawRepairError,
   resolveOpenClawRepairHistoryWarning,
 } from './openclawRepair';
 
 afterEach(() => vi.restoreAllMocks());
+
+test('a failed repair distinguishes base mode from a stopped engine and prioritizes the idle and credential checks', () => {
+  vi.spyOn(i18nService, 't').mockImplementation(key => key);
+  const result = { success: false, status: {
+    version: '1', profileRecovery: DshProfileRecoveryState.BasePlugin, phase: OpenClawEnginePhase.Running, canRetry: true,
+  } };
+  expect(resolveOpenClawRepairError(result)).toBe('dshProfileStillLimited');
+  expect(resolveOpenClawRepairError({ ...result, errorCode: OpenClawGatewayRepairErrorCode.Busy })).toBe('openClawRepairBusyError');
+  const failed = { ...result, status: { ...result.status, phase: OpenClawEnginePhase.Error } };
+  expect(resolveOpenClawRepairError(failed)).toBe('dshProfileBootFailed');
+  expect(resolveOpenClawRepairError({ ...failed, error: 'EPERM: cannot open C:\\private\\.credentials.yaml' })).toBe('dshCredentialAccessHint');
+});
+
+test.each([
+  ['atomic-write: timed out waiting for the writer lock at /test/.credentials.yaml.lock', 'dshCredentialLockHint'],
+  ['credentials-local: /test/.credentials.yaml is readable beyond its owner (mode 644)', 'dshCredentialAccessHint'],
+  ['EPERM: operation not permitted, open C:\\test\\.credentials.yaml.lock', 'dshCredentialAccessHint'],
+  ['DSH credential lock publication failed: EPERM (Win32 5)', 'dshCredentialAccessHint'],
+  ['credentials-local: invalid document at /test/.credentials.yaml: BAD_INDENT', 'dshCredentialInvalidHint'],
+  ['client-connection: browser-session credential record has an invalid secret', 'dshCredentialInvalidHint'],
+  ['host-authentication-token: browser-session credential record has an invalid secret', 'dshCredentialInvalidHint'],
+  ['Token device credential record host-authentication-token/device-credentials-abc has an unsupported format.', 'dshCredentialInvalidHint'],
+])('identifies the same credential failure during startup and repair (%s)', (error, hint) => {
+  vi.spyOn(i18nService, 't').mockImplementation(key => key);
+  expect(credentialStartupHintKey(error)).toBe(hint);
+  expect(resolveOpenClawRepairError({ success: false, error })).toBe(hint);
+});
+
+test('does not attribute unrelated writer locks or a slow launch to credentials', () => {
+  expect(credentialStartupHintKey('atomic-write: timed out waiting for the writer lock at /test/package.json.lock')).toBeUndefined();
+  expect(credentialStartupHintKey('DSH host boot timed out after 90000ms.')).toBeUndefined();
+  expect(credentialStartupHintKey('stage=tree-pending packages=@deepseek-ai/dsh-client-connection')).toBeUndefined();
+  expect(credentialStartupHintKey('credentials-local: migrated /tmp/.credentials.yaml to the version 1 layout')).toBeUndefined();
+  expect(credentialStartupHintKey('credentials-local: ignoring unknown top-level keys in /tmp/.credentials.yaml')).toBeUndefined();
+  expect(credentialStartupHintKey('atomic-write: timed out waiting for the writer lock at /test/.credentials.yaml.lock.other')).toBeUndefined();
+});
 
 test('shows the failure stage, source and diagnostic location without implying a complete backup', () => {
   vi.spyOn(i18nService, 't').mockImplementation(key => `${key}${key.endsWith('Path') ? ' {path}' : ''}`);

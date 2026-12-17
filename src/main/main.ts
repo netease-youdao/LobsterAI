@@ -146,15 +146,22 @@ import {
 import type { CoworkLocalInput } from '../shared/cowork/inputAttachments';
 import type { CoworkMessageEditRequest } from '../shared/cowork/messageEdit';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
-import { containsPlanModePrompt } from '../shared/cowork/planMode';
+import {
+  containsPlanModePrompt,
+  CoworkCollaborationMode,
+  effectivePlanModeActive,
+  parsePlanSlashCommand,
+  PlanSlashCommandKind,
+} from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   CoworkSteerRejectReason,
+  type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../shared/cowork/steer';
 import { stripNullChars } from '../shared/cowork/text';
@@ -173,6 +180,7 @@ import {
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
+import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   EnterpriseAccountIpcChannel,
   EnterpriseAccountMode,
@@ -249,6 +257,7 @@ import { OwnershipIpc } from '../shared/ownership/constants';
 import type { PptCoverRequest } from '../shared/pptCreation/cover';
 import {
   canonicalizeDshProviderId,
+  ModelDiscoveryErrorCode,
   ModelRuntimeProfile,
   OpenClawProviderId,
   parseModelThinkingLevel,
@@ -291,6 +300,7 @@ import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQ
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
+import { XLoginSession } from './browserXLogin/xLoginSession';
 import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
 import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
@@ -368,9 +378,11 @@ import {
 import { registerAttachmentHandlers } from './ipcHandlers/attachments';
 import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerXLoginHandlers } from './ipcHandlers/browserXLogin/handlers';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
+import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
 import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
@@ -386,18 +398,21 @@ import {
   isAllowedDshEmbedWebviewUrl,
   registerDshHostHandlers,
 } from './ipcHandlers/dshHost/handlers';
+import { registerWorkbenchHandlers } from './ipcHandlers/dshHost/workbenchHandlers';
 import { registerEnterpriseAccountHandlers } from './ipcHandlers/enterpriseAccount';
 import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { hasUnsafeMarkdownEdits, registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
-import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment } from './ipcHandlers/mcp';
+import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment, syncTdxEnvironment } from './ipcHandlers/mcp';
 import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
+import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
 import { registerOwnershipHandlers } from './ipcHandlers/ownership';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPptCreationHandlers } from './ipcHandlers/pptCreation';
 import { registerProviderModelDiscoveryHandlers } from './ipcHandlers/providerModelDiscovery';
 import { registerRemoteHandlers } from './ipcHandlers/remote/handlers';
+import { registerRemoteReadHandlers, sendRemoteReadEvent } from './ipcHandlers/remoteReads/handlers';
 import {
   getCronJobService,
   initCronJobServiceManager,
@@ -409,12 +424,13 @@ import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnos
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
 import { registerSubscriptionTrialIpcHandlers } from './ipcHandlers/subscriptionTrial';
+import { registerTerminalHandlers } from './ipcHandlers/terminal/handlers';
 import { registerWordPanelHandlers } from './ipcHandlers/wordPanel';
 import { LibraryFileAccessError, LibraryFileAccessPolicy } from './library/libraryFileAccess';
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
-import { AgentBrowserHost, getDshBrowserToolStart } from './libs/agentBrowserHost';
+import { AgentBrowserHost, forwardDshBrowserToolStart } from './libs/agentBrowserHost';
 import { showAgentBrowserHostMenu } from './libs/agentBrowserHostMenu';
 import { generateAgentDraft } from './libs/agentDraftGenerator';
 import {
@@ -554,6 +570,10 @@ import {
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
+import {
+  createDshDeliverFileProvider,
+  createDshDeliveryWitnessHandler,
+} from './libs/dsh/dshDeliverFileTool';
 import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
 import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
 import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
@@ -565,6 +585,7 @@ import {
 import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
 import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
 import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
+import { workbenchOriginMatches } from './libs/dsh/workbenchPolicy';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
 import {
   getExpertStoreUrl,
@@ -640,6 +661,7 @@ import { getLogExportEntries } from './libs/logExportEntries';
 import { MainLogReporter } from './libs/mainLogReporter';
 import {
   createDevelopmentMainWindowLoadRecovery,
+  createPackagedMainWindowLoadRecovery,
   type DevelopmentMainWindowLoadRecovery,
   MainWindowLoadErrorCode,
 } from './libs/mainWindowLoadRecovery';
@@ -813,7 +835,7 @@ import {
   imAutomationSourceId,
 } from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
-import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
+import { captureDesktopInput, desktopInputCaptureEnabled, resolveStagedDesktopImages } from './remote/desktopInputMetadata';
 import { RemoteIdentityError } from './remote/installationIdentity';
 import { RemoteAccountTransition } from './remote/remoteAccountTransition';
 import { RemoteBridge } from './remote/remoteBridge';
@@ -830,12 +852,22 @@ import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
 import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
 import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
 import { logSettingsOpenFromRenderer } from './remote/remoteSettingsOpenLog';
+import { deferStartupHistory, releaseStartupHistory } from './remote/remoteStartup';
 import { recoverStartupHistory } from './remote/remoteStartupHistoryRecovery';
 import { readCloudSyncStartupPreference } from './remote/remoteStartupPreference';
 import { remoteLogMessage } from './remote/remoteSyncLog';
 import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
 import { assertRemoteExecutionPermit,currentRemoteExecution, SessionCommandService } from './remote/sessionCommandService';
 import { SessionDeletionService } from './remote/sessionDeletionService';
+import {
+  cleanupScheduledTaskStorageAsync,
+  loadScheduledTaskRetentionSettings,
+  measureScheduledTaskStorage,
+  resolveAndPersistScheduledTaskRetentionPolicy,
+  runPendingSqliteVacuum,
+  saveScheduledTaskRetentionSettings,
+  ScheduledTaskCleanupMode,
+} from './scheduledTask/scheduledTaskStorage';
 import { SkillManager } from './skills/skillManager';
 import {
   notifySkinChanged,
@@ -2412,6 +2444,7 @@ let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
 let mainLogReporter: MainLogReporter | null = null;
 let libraryIndexService: LibraryIndexService | null = null;
 let prepareRemoteFileRun: ((sessionId: string, cwd: string) => Promise<void>) | null = null;
+let captureRemoteDeliveryFileAccess: ((filePath: string) => { assertAllowed(): void }) | null = null;
 let unsubscribeLibrarySessionChanges: (() => void) | null = null;
 let resolvedAuthAccessPolicy: AuthAccessPolicy = AuthAccessPolicy.LoginRequired;
 let resolvedCloudSyncDefaultPolicy: CloudSyncDefaultPolicy = CloudSyncDefaultPolicy.LegacyDefaultOff;
@@ -2565,7 +2598,28 @@ const getDshBootstrap = (): DshBootstrap => {
           },
           render: (jobs, signal) => renderHtmlFilesOffscreen(jobs, signal),
         }),
+        createDshDeliverFileProvider({
+          remote: storeInstance.remote,
+          getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+          getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+          getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
+          isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          access: filePath => {
+            if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+            return captureRemoteDeliveryFileAccess(filePath);
+          },
+        }),
       ],
+      deliveryWitnessHandler: createDshDeliveryWitnessHandler({
+        remote: storeInstance.remote,
+        getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+        getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+        isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+        access: filePath => {
+          if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+          return captureRemoteDeliveryFileAccess(filePath);
+        },
+      }),
       webSearchHandler: ({ query, maxResults, signal }) => (
         getWebSearchHost().search({ query, maxResults }, signal)
       ),
@@ -2631,6 +2685,7 @@ const getDshBootstrap = (): DshBootstrap => {
         forkSession: options => storeInstance.forkSession(options),
         prepareScheduledTaskSession: options => storeInstance.prepareScheduledTaskSession(options),
         getScheduledRunSummary: (sessionId, runId) => storeInstance.getScheduledRunSummary(sessionId, runId),
+        evictLocalSessions: ids => storeInstance.evictLocalSessions(ids),
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
@@ -2843,6 +2898,7 @@ const getDshBootstrap = (): DshBootstrap => {
       },
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
+    syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
     // A legacy OAuth App token has broader repository access than a GitHub App installation.
     for (const server of getMcpRuntime().getStore().listServers()) {
       if (server.registryId !== 'connector-github') continue;
@@ -2928,6 +2984,9 @@ const getAgentBrowserHost = (): AgentBrowserHost => {
   if (!agentBrowserHost) {
     agentBrowserHost = new AgentBrowserHost({
       partition: `${AgentBrowserPartition.Default}-${getBrowserAccountScope()}`,
+      createXLogin: process.platform === 'darwin'
+        ? deps => new XLoginSession(path.join(app.getPath('userData'), 'browser-x', getBrowserAccountScope()), deps)
+        : undefined,
       getMainWindow: () => mainWindow,
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
@@ -3644,10 +3703,7 @@ const bindCoworkRuntimeForwarder = (): void => {
       console.error('[WecomRecovery] Failed to record task authorization state', error);
     }
     if (message.type === 'tool_use') {
-      const event = getDshBrowserToolStart(sessionId, message.metadata?.toolName, message.metadata?.toolInput);
-      if (event && normalizeBrowserWebAccessConfig(getStore().get<AppConfigSettings>('app_config')?.browserWebAccess).displayMode === BrowserDisplayMode.InApp) {
-        getAgentBrowserHost().handleToolEvent(event);
-      }
+      forwardDshBrowserToolStart(sessionId, message.metadata, getBrowserWebAccessConfig, getAgentBrowserHost);
     }
     const safeMessage = sanitizeCoworkMessageForIpc(message);
     const windows = BrowserWindow.getAllWindows();
@@ -3765,6 +3821,19 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
+  runtime.on('planUpdate', (sessionId, plan) => {
+    if (!canViewCoworkSession(sessionId)) return;
+    const windows = BrowserWindow.getAllWindows();
+    windows.forEach(win => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamPlan, { sessionId, plan });
+      } catch (error) {
+        console.error('[CoworkRuntime] failed to forward plan update:', error);
+      }
+    });
+  });
+
   runtime.on('contextMaintenance', (sessionId, active, manualRequest) => {
     if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
@@ -3870,10 +3939,11 @@ const bindCoworkRuntimeForwarder = (): void => {
     if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleComplete(sessionId);
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    const remoteRunId = remoteBridge?.sessionReads.completionRun(sessionId);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
-      win.webContents.send(CoworkIpcChannel.StreamComplete, { sessionId, claudeSessionId });
+      win.webContents.send(CoworkIpcChannel.StreamComplete, { sessionId, claudeSessionId, remoteRunId });
     });
     // If this session used a server model, notify renderer to refresh quota.
     try {
@@ -4551,6 +4621,10 @@ const BROWSER_ANNOTATION_PRELOAD_PATH = app.isPackaged
   ? path.join(__dirname, 'browserAnnotationPreload.js')
   : path.join(__dirname, '../dist-electron/browserAnnotationPreload.js');
 
+const DSH_EMBED_CATALOG_PRELOAD_PATH = app.isPackaged
+  ? path.join(__dirname, 'dshEmbedCatalogPreload.js')
+  : path.join(__dirname, '../dist-electron/dshEmbedCatalogPreload.js');
+
 // 获取应用图标路径（Windows 使用 .ico，其他平台使用 .png）
 const getAppIconPath = (): string | undefined => {
   if (process.platform !== 'win32' && process.platform !== 'linux') return undefined;
@@ -5031,8 +5105,9 @@ type MediaStatusPollUpdate = {
   toolCallId: string;
   details: Record<string, unknown>;
 };
-let lastReloadAt = 0;
+let lastReloadAt = Number.NEGATIVE_INFINITY;
 const MIN_RELOAD_INTERVAL_MS = 5000;
+const windowReloadDelayMs = () => MIN_RELOAD_INTERVAL_MS - (performance.now() - lastReloadAt);
 type AppConfigSettings = {
   api?: unknown;
   app?: Record<string, unknown>;
@@ -5299,12 +5374,11 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
   if (!target || target.isDestroyed()) {
     return;
   }
-  const now = Date.now();
-  if (now - lastReloadAt < MIN_RELOAD_INTERVAL_MS) {
-    console.warn(`Skipping reload (${reason}); last reload was ${now - lastReloadAt}ms ago.`);
+  if (windowReloadDelayMs() > 0) {
+    console.warn(`Skipping reload (${reason}); last reload was ${Math.round(performance.now() - lastReloadAt)}ms ago.`);
     return;
   }
-  lastReloadAt = now;
+  lastReloadAt = performance.now();
   console.warn(`Reloading window due to ${reason}`);
   target.reloadIgnoringCache();
 };
@@ -5583,6 +5657,7 @@ if (!gotTheLock) {
       refreshEndpointsTestMode(getStore());
       if (dshBootstrap && previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) {
         syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
+        syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
       }
       if (isAuthGateBlocked()) {
         return;
@@ -5617,16 +5692,11 @@ if (!gotTheLock) {
     }
   });
 
-  // Network status change handler
-  // Remove any existing listener first to avoid duplicate registrations
-  ipcMain.removeAllListeners('network:status-change');
-  ipcMain.on('network:status-change', (_event, status: 'online' | 'offline') => {
-    console.log(`[Main] Network status changed: ${status}`);
-
-    if (status === 'online' && imGatewayManager && !isAuthGateBlocked()) {
-      console.log('[Main] Network restored, reconnecting IM gateways...');
-      imGatewayManager.reconnectAllDisconnected();
-    }
+  registerNetworkStatusHandler({
+    sender: () => mainWindow?.webContents,
+    blocked: () => isQuitting || isAuthGateBlocked(),
+    reconnectRemote: () => remoteBridge?.networkRestored(),
+    reconnectIm: () => imGatewayManager?.reconnectAllDisconnected(),
   });
 
   // Log IPC handlers
@@ -5883,6 +5953,7 @@ if (!gotTheLock) {
     if (!libraryFileAccess) throw new Error(t('libraryFileUnavailable'));
     return libraryFileAccess.capture(filePath, access);
   };
+  captureRemoteDeliveryFileAccess = filePath => captureLibraryFileAccess(filePath);
   const revalidateArtifactPreviews = (): void => {
     revalidatePreviewSessions();
     revalidateLocalFileProtocolStreams();
@@ -6290,6 +6361,7 @@ if (!gotTheLock) {
     sessionDeletionService ??= new SessionDeletionService(getCoworkStore(), getCoworkEngineRouter(), sessionId => {
       let cleanupFailed = false;
       try {
+        releaseTerminals(sessionId);
         dshBootstrap?.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
         mediaSelectionBySession.delete(sessionId);
         mediaTurnAccountScopeBySession.delete(sessionId);
@@ -6345,6 +6417,7 @@ if (!gotTheLock) {
     switch (type) {
       case RemoteCommandKind.CreateSession:
       case RemoteCommandKind.SendMessage:
+      case RemoteCommandKind.SetPermissionPreset:
       case RemoteCommandKind.CancelRun: return runtime.supportsRemoteTurns();
       case RemoteCommandKind.ApprovalResponse: return runtime.supportsDualApproval();
       case RemoteCommandKind.QuestionResponse: return runtime.supportsRemoteQuestions();
@@ -6404,6 +6477,7 @@ if (!gotTheLock) {
     refreshRemoteIntent();
     if (!accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
     return remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => remoteBridge = buildMobileRemoteBridge({
+      onReadEvent: event => sendRemoteReadEvent(mainWindow, event),
       store: getCoworkStore, commands: () => remoteSessionCommands!, runtime: getCoworkEngineRouter, deletion: getSessionDeletionService,
       owner: () => accountRuntimeReady ? getCurrentRemoteOwner() : null, displayOwner: () => remoteDisplayOwner, endpoint: getServerApiBaseUrl, token: () => getAuthTokens()?.accessToken ?? null,
       routeEpoch: getRemoteRouteEpoch, headers: getEnterpriseAccountHeaders, fetchWithAuth, defaultModel: resolveDefaultAgentModelRef,
@@ -6456,6 +6530,13 @@ if (!gotTheLock) {
     try { initializeRemoteBridge(); } catch { /* The settings snapshot exposes the recovery reason. */ }
   };
   const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
+  const releaseTerminals = registerTerminalHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: getDshBootstrap,
+    epoch: getRemoteAccountEpoch,
+    canUse: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id)
+      && !getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(id),
+  });
   captureCoworkPermissionAccount = () => {
     const epoch = getRemoteAccountEpoch();
     const owner = JSON.stringify(getCurrentRemoteOwner());
@@ -6707,6 +6788,8 @@ if (!gotTheLock) {
       }
       remoteCredentialsAllowed = false;
       accountRuntimeReady = false;
+      dshBootstrap?.closeEcosystemWindow();
+      releaseTerminals();
       dshBootstrap?.sideChatManager.stopAll();
       const identity = payloadHash([actor, route]);
       resumeHost ||= Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || dshBootstrap?.isReadyForTurns());
@@ -10846,6 +10929,7 @@ if (!gotTheLock) {
   // DSH-aligned attachment intake & staging IPC handlers
   registerAttachmentHandlers(ipcMain, {
     stageService: getAttachmentStageService(),
+    dshHomeDir: path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME),
     clipboard,
     resolvePreUploadTarget: (sessionId) => (
       getDshBootstrap().runtimeAdapter.resolveAttachmentPreUploadTarget(sessionId)
@@ -10949,8 +11033,7 @@ if (!gotTheLock) {
   ipcMain.handle(OpenClawEngineIpc.RepairGatewayState, async () => {
     if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
-      const status = await getDshBootstrap().restart();
-      return { success: status.phase === 'running', status };
+      return await getDshBootstrap().repair(hasActiveGatewayWorkloads);
     } catch (error) {
       return {
         success: false,
@@ -11010,6 +11093,7 @@ if (!gotTheLock) {
     getDshNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
   });
 
+  registerXLoginHandlers({ ipcMain, getMainWindow: () => mainWindow, getHost: getAgentBrowserHost });
   registerBrowserCredentialHandlers({
     ipcMain,
     getService: getBrowserCredentialService,
@@ -11227,17 +11311,61 @@ if (!gotTheLock) {
     getService: getContextCleanupService,
   });
 
-  registerProviderModelDiscoveryHandlers();
+  registerProviderModelDiscoveryHandlers({
+    listCatalogModels: async (catalogProviderId) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: 'Agent runtime is not ready yet',
+        };
+      }
+      try {
+        const { models } = await manager.listCatalogModels(catalogProviderId);
+        return { ok: true, models };
+      } catch (error) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    testCatalogConnection: async (request) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return { ok: false, message: 'Agent runtime is not ready yet' };
+      }
+      try {
+        return await manager.testProviderConnection(request);
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  });
+
+  registerWorkbenchHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: () => dshBootstrap,
+    captureAccount: () => captureCoworkPermissionAccount(),
+    canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
+  });
 
   registerDshHostHandlers({
+    getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
+    getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
     getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
     getNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
     isAuthGateBlocked,
-    openEcosystemWindow: (authenticatedUrl, routeHash) => {
-      getDshBootstrap().openEcosystemWindow(authenticatedUrl, routeHash);
+    openEcosystemWindow: authenticatedUrl => {
+      getDshBootstrap().openEcosystemWindow(authenticatedUrl);
     },
     syncAgentWorkspaces: async () => {
       const workspaceDirectories = [...new Set(
@@ -11297,7 +11425,7 @@ if (!gotTheLock) {
     },
   });
 
-  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[] }, selectedFileCaptureDeadline: number): Promise<void> => {
+  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[]; stagedAttachments?: CoworkStagedAttachmentInput[] }, selectedFileCaptureDeadline: number): Promise<void> => {
     if (currentRemoteExecution()?.commandId) return;
     const owner = getCurrentRemoteOwner();
     const runId = getCoworkStore().remote.run(sessionId)?.runId;
@@ -11311,7 +11439,14 @@ if (!gotTheLock) {
           && getCoworkStore().remote.run(sessionId)?.runId === runId;
       } catch { return false; }
     };
-    const captured = await captureDesktopInput(options.localInput, options.imageAttachments, {
+    const effectiveImages = await resolveStagedDesktopImages(
+      options.stagedAttachments,
+      options.localInput,
+      options.imageAttachments,
+      stageId => getAttachmentStageService().readStaged(stageId),
+      current,
+    );
+    const captured = await captureDesktopInput(options.localInput, effectiveImages, {
       owner, fallbackText: options.prompt, cacheRoot: path.join(app.getPath('userData'), 'remote-file-uploads'), current,
       captureSnapshot: desktopInputCaptureEnabled(() => remoteBridge?.canCaptureRemoteFiles() === true), selectedFileCaptureDeadline,
       access: filePath => captureLibraryFileAccess(filePath),
@@ -11333,6 +11468,7 @@ if (!gotTheLock) {
         prompt: string;
         cwd?: string;
         systemPrompt?: string;
+        collaborationMode?: CoworkCollaborationMode;
         title?: string;
         activeSkillIds?: string[];
         exampleConnectorId?: string;
@@ -11461,7 +11597,10 @@ if (!gotTheLock) {
           );
         }
 
-        const turnIsPlan = containsPlanModePrompt(systemPrompt);
+        const parsedStartPlan = parsePlanSlashCommand(prompt);
+        const turnIsPlan = options.collaborationMode === CoworkCollaborationMode.Plan
+          || parsedStartPlan?.kind === PlanSlashCommandKind.Enter
+          || containsPlanModePrompt(systemPrompt);
         let turnMediaSelection = await mediaDefaults.turn({
           selection: normalizeMediaSelectionState(options.mediaSelection),
           isPlan: turnIsPlan,
@@ -11626,6 +11765,9 @@ if (!gotTheLock) {
             analytics: options.analytics,
             skipInitialUserMessage: true,
             systemPrompt,
+            ...(options.collaborationMode === CoworkCollaborationMode.Plan || options.collaborationMode === CoworkCollaborationMode.Default
+              ? { collaborationMode: options.collaborationMode }
+              : {}),
             skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: runtimeSkillIds,
             messageSkillIds: options.activeSkillIds,
@@ -11717,6 +11859,7 @@ if (!gotTheLock) {
         sessionId: string;
         prompt: string;
         systemPrompt?: string;
+        collaborationMode?: CoworkCollaborationMode;
         activeSkillIds?: string[];
         inheritedSkillIds?: string[];
         runtimeSkillIds?: string[];
@@ -11881,7 +12024,16 @@ if (!gotTheLock) {
             error: imageAttachmentValidation.error,
           };
         }
-        const turnIsPlan = containsPlanModePrompt(continuationSystemPrompt);
+        const parsedContinuePlan = parsePlanSlashCommand(options.prompt);
+        const knownContinuePlan = getCoworkEngineRouter().getKnownPlanState(options.sessionId);
+        const turnIsPlan = parsedContinuePlan?.kind === PlanSlashCommandKind.Exit
+          ? false
+          : (
+            options.collaborationMode === CoworkCollaborationMode.Plan
+            || parsedContinuePlan?.kind === PlanSlashCommandKind.Enter
+            || effectivePlanModeActive(knownContinuePlan)
+            || containsPlanModePrompt(continuationSystemPrompt)
+          );
         const fileBaseline = reservation.tracksPrompt && existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()
           ? prepareRemoteFileRun?.(options.sessionId, existingSession.cwd) : undefined;
         const deferBaseline = !options.editRequest && !execution?.commandId;
@@ -11984,6 +12136,9 @@ if (!gotTheLock) {
             localMediaAttachments: options.localMediaAttachments,
             analytics: options.analytics,
             systemPrompt: continuationSystemPrompt,
+            ...(options.collaborationMode === CoworkCollaborationMode.Plan || options.collaborationMode === CoworkCollaborationMode.Default
+              ? { collaborationMode: options.collaborationMode }
+              : {}),
             skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
@@ -12236,7 +12391,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.SubmitSteer, async (
     _event,
-    options: { sessionId: string; text: string; clientSteerId: string },
+    options: CoworkSteerRequest,
   ) => {
     const clientSteerId = typeof options?.clientSteerId === 'string' && options.clientSteerId.trim()
       ? options.clientSteerId.trim()
@@ -12245,7 +12400,12 @@ if (!gotTheLock) {
       const requestAccountScope = getCurrentMediaAccountScope();
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const text = typeof options?.text === 'string' ? options.text.trim() : '';
-      if (!sessionId || !text) {
+      const selectedTextSnippets = normalizeSelectedTextSnippetsForIpc(options?.selectedTextSnippets);
+      const browserAnnotations = normalizeBrowserAnnotationBatches(options?.browserAnnotations);
+      const images = validateCoworkImageAttachmentsForRuntime(options?.imageAttachments);
+      if (images.ok === false) throw new Error(images.error);
+      if (!sessionId || !(text || options.imageAttachments?.length || options.stagedAttachments?.length
+        || selectedTextSnippets.length || browserAnnotations.length)) {
         return {
           success: false,
           status: CoworkSteerStatus.Rejected,
@@ -12320,10 +12480,18 @@ if (!gotTheLock) {
       }
 
       checkAccess();
+      const content = {
+        imageAttachments: getCoworkImageOriginals().retain(sessionId, options.imageAttachments),
+        stagedAttachments: options.stagedAttachments,
+        selectedTextSnippets,
+        browserAnnotations,
+      };
       const result = await runtime.submitSteer(sessionId, text, clientSteerId, {
+        content,
+        activeOnly: options.activeOnly,
         checkAccess,
         submitContinuation: async () => {
-          const submission = await submitContinue({ sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
+          const submission = await submitContinue({ ...content, sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
           if (!submission.success) throw new Error(submission.error || t('remoteExecutionFailed'));
         },
       });
@@ -12360,63 +12528,29 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(CoworkIpcChannel.GoalCommand, async (
-    _event,
-    options: { sessionId: string; command: string },
-  ) => {
-    try {
-      const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
-      const command = typeof options?.command === 'string' ? options.command.trim() : '';
-      if (!sessionId || !command) {
-        return {
-          success: false,
-          error: 'Session id and goal command are required.',
-        };
-      }
-      const epoch = getRemoteAccountEpoch();
-      const checkAccess = () => {
-        if (epoch !== getRemoteAccountEpoch()) throw new Error(t('authAccountChanged'));
-        const store = getCoworkStore().remote;
-        store.assertActor(sessionId, getCurrentRemoteOwner());
-        if (remoteSessionCommands) remoteSessionCommands.assertLocalGoalAvailable(sessionId);
-        else {
-          store.assertNoDeletionEffect(sessionId);
-          if (store.activeDecisionRun(sessionId) || store.get(`inputFence:${sessionId}`)) throw new Error(t('coworkSessionCommandBusy'));
+  registerCoworkModeHandlers({
+    ipcMain,
+    getRemoteAccountEpoch,
+    canViewCoworkSession,
+    reconcileLocalMode: sessionId => remoteSessionCommands?.reconcileLocalMode(sessionId),
+    assertLocalModeAccess: (sessionId, allowRunning) => {
+      const store = getCoworkStore().remote;
+      store.assertActor(sessionId, getCurrentRemoteOwner());
+      if (remoteSessionCommands) {
+        remoteSessionCommands.assertLocalGoalAvailable(sessionId, allowRunning);
+      } else {
+        store.assertNoDeletionEffect(sessionId);
+        if (store.activeDecisionRun(sessionId) || store.get(`inputFence:${sessionId}`)) {
+          throw new Error(t('coworkSessionCommandBusy'));
         }
-      };
-      checkAccess();
-      // Starting or resuming a goal continues the session on its model.
-      const engineStatus = await ensureOpenClawRunningForCowork({
-        taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
-      });
-      if (engineStatus.phase !== 'running') {
-        return getEngineNotReadyResponse(engineStatus);
       }
-      const runtime = getCoworkEngineRouter();
-      if (!runtime.runGoalCommand) {
-        return {
-          success: false,
-          error: 'Goal commands are not supported by the current runtime.',
-        };
-      }
-      const action = command.split(/\s+/, 2)[1] ?? 'status';
-      console.debug(
-        '[CoworkGoal] goal command IPC received.',
-        `Session ${sessionId}.`,
-        `Action ${action}.`,
-      );
-      checkAccess();
-      const goal = await runtime.runGoalCommand(sessionId, command, checkAccess);
-      checkAccess();
-      const isRunning = runtime.isSessionActive(sessionId);
-      return { success: true, goal, isRunning };
-    } catch (error) {
-      console.error('[CoworkGoal] goal command IPC failed:', error);
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to run goal command',
-      };
-    }
+    },
+    getStoredGoal: (sessionId: string) => getCoworkStore().getSession(sessionId, 0)?.goal ?? null,
+    ensureEngineRunning: (sessionId: string) => ensureOpenClawRunningForCowork({
+      taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
+    }),
+    getEngineNotReadyResponse: (status) => getEngineNotReadyResponse(status as Parameters<typeof getEngineNotReadyResponse>[0]),
+    getRuntime: () => getCoworkEngineRouter(),
   });
 
   const reviewSources = new WorkspaceReviewSourceStore(sessionId => canViewCoworkSession(sessionId)
@@ -12471,6 +12605,7 @@ if (!gotTheLock) {
         if (getRemoteAccountEpoch() !== epoch) throw new Error(t('authAccountChanged'));
       });
       preparingContinuations.get(sessionId)?.abort();
+      remoteSessionCommands?.cancelPendingFollowUp(sessionId);
       return { success: true, pending: (await stopping) === false };
     } catch (error) {
       return {
@@ -12859,7 +12994,7 @@ if (!gotTheLock) {
     CoworkIpcChannel.ListSessions,
     async (
       _event,
-      options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string; pinnedFirst?: boolean },
+      options?: CoworkSessionListOptions,
     ) => {
       try {
         const limit = options?.limit ?? COWORK_SESSION_PAGE_SIZE;
@@ -12870,7 +13005,8 @@ if (!gotTheLock) {
         const store = getCoworkStore();
         const startedAt = searchQuery ? Date.now() : 0;
         const { sessions, total } = store.listVisibleSessionPage(
-          { query: searchQuery, limit, offset, agentId }, getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
+          { query: searchQuery, limit, offset, agentId, agentSidebar: options?.agentSidebar === true },
+          getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
         );
         if (searchQuery) {
           console.debug(
@@ -12933,6 +13069,7 @@ if (!gotTheLock) {
           statuses: Array.isArray(query?.statuses) ? query.statuses : undefined,
           sessionIds: Array.isArray(query?.sessionIds) ? query.sessionIds : undefined,
           updatedSince: typeof query?.updatedSince === 'number' ? query.updatedSince : undefined,
+          showScheduled: query?.showScheduled !== false,
           pinnedOnly: query?.pinnedOnly === true ? true : undefined,
           limit: typeof query?.limit === 'number' ? query.limit : undefined,
         }, getCurrentRemoteOwner());
@@ -13097,7 +13234,11 @@ if (!gotTheLock) {
     getEndpoint: getPptCreationExamplesUrl,
     cacheDirectory: path.join(app.getPath('userData'), 'ppt-creation'),
   });
-  registerPptCreationHandlers(pptCreationStore);
+  registerPptCreationHandlers(pptCreationStore, {
+    directory: path.join(app.getPath('userData'), 'ppt-templates'), teamRoot: process.env.LOBSTERAI_PPT_TEAM_ROOT,
+    account: getCurrentMediaAccountScope, enterprise: () => getPersistedEnterpriseAccountContext(getStore()), realm: getServerApiBaseUrl,
+  });
+  registerRemoteReadHandlers(() => mainWindow, () => remoteBridge);
   registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
     clearLegacyModelPreference: modelPresetSelection.clearLegacyPreference,
@@ -13688,7 +13829,64 @@ if (!gotTheLock) {
     }),
   });
   const scheduledTaskHandlerDeps = {
+    followUp: { sender: () => mainWindow?.webContents, store: getCoworkStore, history: () => remoteBridge?.automationHistory,
+      owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, canView: canViewCoworkSession,
+      cwd: (agentId: string) => resolveSessionWorkingDirectory({ agentId }) },
     canViewSession: canViewCoworkSession,
+    findScheduledTaskSessionId: (taskId: string) => {
+      const task = getDshBootstrap().scheduler?.getTask(taskId);
+      if (!task) return null;
+      return getCoworkStore().getSessionIdByScheduledTaskId(taskId, task.agentId, getCurrentRemoteOwner());
+    },
+    findDeletableScheduledTaskSessionIds: (taskId: string) =>
+      getCoworkStore().listDeletableScheduledTaskSessionIds(taskId, getCurrentRemoteOwner()),
+    deleteScheduledTaskSessions: async (sessionIds: string[]) => {
+      const unique = [...new Set(sessionIds.filter(Boolean))];
+      if (!unique.length) return 0;
+      const owner = getCurrentRemoteOwner();
+      const storeInstance = getCoworkStore();
+      const owned = unique.filter((sessionId) => {
+        try {
+          storeInstance.remote.assertActor(sessionId, owner);
+          return canViewCoworkSession(sessionId);
+        } catch {
+          return false;
+        }
+      });
+      if (!owned.length) return 0;
+      const release = ownershipOperationGate.tryAcquire({ agentIds: [], sessionIds: owned });
+      if (!release) return 0;
+      try {
+        await getSessionDeletionService().deleteLocalBatch(owned);
+        return owned.length;
+      } finally {
+        release();
+      }
+    },
+    storage: {
+      getSummary: () => {
+        const storeInstance = getCoworkStore();
+        return measureScheduledTaskStorage(storeInstance.remote.db, {
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+        });
+      },
+      clean: () => {
+        const storeInstance = getCoworkStore();
+        return cleanupScheduledTaskStorageAsync(storeInstance.remote.db, {
+          mode: ScheduledTaskCleanupMode.Manual,
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+          evictSessions: ids => storeInstance.evictLocalSessions(ids),
+          hasRunningTasks: () => getDshBootstrap().scheduler?.hasRunningTasks() ?? false,
+        });
+      },
+      getRetentionPolicy: () => loadScheduledTaskRetentionSettings(getCoworkStore().remote.db),
+      setRetentionPolicy: (policy: Parameters<typeof saveScheduledTaskRetentionSettings>[1]) =>
+        saveScheduledTaskRetentionSettings(getCoworkStore().remote.db, policy),
+    },
     canUseImInstance: (platform: string, instanceId?: string) => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(platform, instanceId)),
     getCronJobService,
     getIMGatewayManager: () => ({
@@ -16414,6 +16612,7 @@ if (!gotTheLock) {
 
       if (isDshEmbedWebview) {
         webPreferences.partition = DSH_ECOSYSTEM_PARTITION;
+        webPreferences.preload = DSH_EMBED_CATALOG_PRELOAD_PATH;
         params.partition = DSH_ECOSYSTEM_PARTITION;
         params.allowpopups = 'true';
       } else {
@@ -16434,6 +16633,18 @@ if (!gotTheLock) {
 
     mainWindow.webContents.on('did-attach-webview', (_event, guestWebContents) => {
       if (guestWebContents.session === session.fromPartition(DSH_ECOSYSTEM_PARTITION)) {
+        guestWebContents.ipc.on(SessionExtensionIpc.RuntimeCatalog, (ipcEvent, payload) => {
+          const dshOrigin = dshBootstrap?.hostManager?.getStatus().origin ?? null;
+          if (
+            !dshOrigin
+            || ipcEvent.sender !== guestWebContents
+            || ipcEvent.senderFrame !== guestWebContents.mainFrame
+            || !workbenchOriginMatches(guestWebContents.getURL(), dshOrigin)
+          ) {
+            return;
+          }
+          dshBootstrap?.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+        });
         guestWebContents.setWindowOpenHandler(({ url }) => {
           if (/^https?:\/\//i.test(url)) {
             void shell.openExternal(url);
@@ -16472,53 +16683,19 @@ if (!gotTheLock) {
 
     const markFirstFrameRendered = (source: string) => {
       hasRenderedFirstFrame = true;
+      releaseStartupHistory();
       if (pendingShowOnFirstFrame && mainWindow && !mainWindow.isDestroyed()) {
         pendingShowOnFirstFrame = false;
         focusMainWindow(`deferred activation (${source})`);
       }
     };
 
-    // Packaged builds keep the bounded watchdog for first launches delayed by
-    // antivirus scanning. Development uses an explicit-failure retry controller
-    // below so an actively loading Vite page is never cancelled by the watchdog.
-    const LOAD_WATCHDOG_DELAYS_MS = [30_000, 45_000, 60_000, 90_000];
-    let loadRecoveryAttempts = 0;
-    let loadWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const clearLoadWatchdog = () => {
-      if (loadWatchdogTimer) {
-        clearTimeout(loadWatchdogTimer);
-        loadWatchdogTimer = null;
-      }
-    };
-
-    const scheduleLoadWatchdog = () => {
-      clearLoadWatchdog();
-      const delay = LOAD_WATCHDOG_DELAYS_MS[
-        Math.min(loadRecoveryAttempts, LOAD_WATCHDOG_DELAYS_MS.length - 1)
-      ];
-      loadWatchdogTimer = setTimeout(() => {
-        loadWatchdogTimer = null;
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        if (hasRenderedFirstFrame) return;
-        if (!mainWindow.webContents.isLoadingMainFrame()) return;
-        if (loadRecoveryAttempts >= LOAD_WATCHDOG_DELAYS_MS.length) {
-          console.error(
-            `[Main] window still not loaded after ${loadRecoveryAttempts} reload attempts, giving up`,
-          );
-          return;
-        }
-        loadRecoveryAttempts++;
-        console.warn(
-          `[Main] window load watchdog: still loading after ${delay}ms, reload attempt ${loadRecoveryAttempts}/${LOAD_WATCHDOG_DELAYS_MS.length}`,
-        );
-        scheduleReload('load-watchdog');
-        scheduleLoadWatchdog();
-      }, delay);
-    };
-    if (!isDev) {
-      scheduleLoadWatchdog();
-    }
+    const packagedLoadRecovery = isDev ? null : createPackagedMainWindowLoadRecovery({
+      isTargetAvailable: () => !isQuitting && createdMainWindow === mainWindow && !createdMainWindow.isDestroyed(),
+      isLoadingMainFrame: () => createdMainWindow.webContents.isLoadingMainFrame(),
+      reloadDelayMs: windowReloadDelayMs,
+      reload: reason => scheduleReload(reason, createdMainWindow.webContents),
+    });
 
     // 兜底显示:首帧迟迟不来时,宁可让用户看到纯背景色的窗口,也不能看起来
     // "应用没打开"。开机自启保持仅托盘,不弹窗。
@@ -16600,8 +16777,7 @@ if (!gotTheLock) {
 
     mainWindow.webContents.on('did-finish-load', () => {
       developmentLoadRecovery?.handleDidFinishLoad();
-      clearLoadWatchdog();
-      loadRecoveryAttempts = 0;
+      if (packagedLoadRecovery?.finished() === false) return;
       markFirstFrameRendered('did-finish-load');
       if (!hasCompletedInitialReady && !readyFallbackTimer) {
         readyFallbackTimer = setTimeout(() => {
@@ -16679,24 +16855,15 @@ if (!gotTheLock) {
           });
         } else {
           console.error('Page failed to load:', errorCode, errorDescription);
-          if (loadRecoveryAttempts >= LOAD_WATCHDOG_DELAYS_MS.length) return;
-          loadRecoveryAttempts++;
-          console.warn(
-            `[Main] retrying window load after failure (attempt ${loadRecoveryAttempts}/${LOAD_WATCHDOG_DELAYS_MS.length})`,
-          );
-          setTimeout(() => {
-            scheduleReload('did-fail-load');
-            scheduleLoadWatchdog();
-          }, 3_000);
+          packagedLoadRecovery?.failed();
         }
       },
     );
-    mainWindow.once('ready-to-show', () => {
-      developmentLoadRecovery?.handleFirstPaint();
-      clearLoadWatchdog();
-    });
+    mainWindow.webContents.on('did-navigate', () => packagedLoadRecovery?.progress('did-navigate'));
+    mainWindow.webContents.on('dom-ready', () => packagedLoadRecovery?.progress('dom-ready'));
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
+        packagedLoadRecovery?.start('did-start-navigation');
         isOpenSessionFromNotificationReady = false;
       }
       authCallbackRouter.handleNavigationStarted({ isMainFrame, isInPlace });
@@ -16705,6 +16872,7 @@ if (!gotTheLock) {
     if (isDev) {
       developmentLoadRecovery?.start();
     } else {
+      packagedLoadRecovery?.start('load-file');
       void createdMainWindow.loadFile(path.join(__dirname, '../dist/index.html')).catch(error => {
         console.error('[Main] failed to start loading the packaged renderer:', error);
       });
@@ -16713,7 +16881,7 @@ if (!gotTheLock) {
     // 当窗口关闭时，清除引用
     mainWindow.on('closed', () => {
       developmentLoadRecovery?.dispose();
-      clearLoadWatchdog();
+      packagedLoadRecovery?.dispose();
       clearTimeout(showFallbackTimer);
       clearReadyFallback();
       windowStatePersist.cleanup();
@@ -16727,7 +16895,8 @@ if (!gotTheLock) {
 
     // 等待内容加载完成后再显示窗口
     mainWindow.once('ready-to-show', () => {
-      completeInitialReady(MainWindowReadySource.ReadyToShow);
+      developmentLoadRecovery?.handleFirstPaint();
+      if (packagedLoadRecovery?.finished() !== false) completeInitialReady(MainWindowReadySource.ReadyToShow);
     });
   };
 
@@ -16868,6 +17037,9 @@ if (!gotTheLock) {
     await coworkStore?.remote.closeSynchronization();
     // Close the SQLite database to flush the WAL and release the file lock.
     try {
+      if (reason === 'quit' && coworkStore) {
+        runPendingSqliteVacuum(coworkStore.remote.db);
+      }
       getStore().close();
     } catch {
       // Store may not have been initialized — safe to ignore.
@@ -17072,11 +17244,17 @@ if (!gotTheLock) {
       { userDataDir: app.getPath('userData') },
     );
     resolvedAuthAccessPolicy = authAccessPolicyResult.policy;
-    resolvedCloudSyncDefaultPolicy = resolveAndPersistCloudSyncDefaultPolicy(
+    const cloudSyncDefaultPolicyResult = resolveAndPersistCloudSyncDefaultPolicy(
       store.getDatabase(),
       store,
       { userDataDir: app.getPath('userData'), authAccessPolicyResult },
-    ).policy;
+    );
+    resolvedCloudSyncDefaultPolicy = cloudSyncDefaultPolicyResult.policy;
+    resolveAndPersistScheduledTaskRetentionPolicy(store.getDatabase(), {
+      userDataDir: app.getPath('userData'),
+      authAccessPolicyResult,
+      cloudSyncDefaultPolicyResult,
+    });
     if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) {
       await recoverStartupHistory(store.getDatabase(), {
         appData: app.getPath('appData'), userData: app.getPath('userData'), cipher: safeStorage,
@@ -17545,16 +17723,6 @@ if (!gotTheLock) {
       },
     });
 
-    if (!isAuthGateBlocked()) {
-      authGateLifecycle.markServicesActive(true);
-      void startDshAndScheduler('startup').catch(error => {
-        authGateLifecycle?.markServicesActive(false);
-        console.error('[DSH] Failed to auto-start DSH host on app startup:', error);
-      });
-    } else {
-      console.log('[AuthGate] Deferring DSH host, scheduler, and IM startup until authentication completes');
-    }
-
     // ── Step 1: Show window ASAP (zero remote network gating) ─────────
     setContentSecurityPolicy();
     asrRealtimeWsOriginStripper.attachToSession(session.defaultSession);
@@ -17576,6 +17744,16 @@ if (!gotTheLock) {
     console.log('[Main] initApp: creating window');
     createWindow();
     profiler.measure('createWindow');
+    if (isWindows && !isAutoLaunched() && !hasRenderedFirstFrame) deferStartupHistory();
+    if (!isAuthGateBlocked()) {
+      authGateLifecycle.markServicesActive(true);
+      void startDshAndScheduler('startup').catch(error => {
+        authGateLifecycle?.markServicesActive(false);
+        console.error('[DSH] Failed to auto-start DSH host on app startup:', error);
+      });
+    } else {
+      console.log('[AuthGate] Deferring DSH host, scheduler, and IM startup until authentication completes');
+    }
     desktopCompanionManager = new DesktopCompanionManager({
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),

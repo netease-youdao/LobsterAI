@@ -6,11 +6,11 @@
  * legacy HTTP+SSE MCP servers (`transport: 'sse'`) into DSH's live `ctx.tools`
  * registry with zero DSH runtime patches, reusing `@modelcontextprotocol/client`
  * (`Client`, `SSEClientTransport`, `SseError`) and `@deepseek-ai/dsh-mcp-client`
- * (`createMcpToolDefinition`, `SERVER_NAME_PATTERN`) resolved as peer deps.
+ * (`createMcpToolDefinition`) resolved as peer deps.
  */
 
 import { Client, SSEClientTransport, SseError } from '@modelcontextprotocol/client';
-import { createMcpToolDefinition, SERVER_NAME_PATTERN } from '@deepseek-ai/dsh-mcp-client';
+import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client';
 import {
   createMcpSseBridgeController,
   normalizeSseServerEntry,
@@ -26,7 +26,6 @@ export { normalizeSseServerEntry, publicSseToolName };
  */
 export function createMcpSseBridge(ctx) {
   return createMcpSseBridgeController(ctx, {
-    serverNamePattern: SERVER_NAME_PATTERN,
     isSseError: (error) => error instanceof SseError,
     createClient: ({ onToolsListChanged }) => new Client(
       {

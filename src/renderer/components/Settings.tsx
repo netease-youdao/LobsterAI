@@ -43,10 +43,18 @@ import { coworkService } from '../services/cowork';
 import { i18nService, LanguageType } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
 import { resolveOpenClawRepairError, resolveOpenClawRepairHistoryWarning } from '../services/openclawRepair';
+import { testCatalogProviderConnection } from '../services/providerModelDiscovery';
 import { clearPendingPublishingConversionAttribution } from '../services/publishingConversionAttribution';
 import { clearPublishingSubscriptionRecoveryAnalytics } from '../services/publishingSubscriptionRecovery';
 import { remoteSettingsService } from '../services/remoteSettings';
-import { formatShortcutForDisplay, getShortcutConflictSignature, isTextEditingSafeShortcut, matchesShortcut } from '../services/shortcuts';
+import {
+  formatShortcutForDisplay,
+  formatShortcutFromEvent,
+  getShortcutConflictSignature,
+  isTextEditingSafeShortcut,
+  isWindowZoomShortcut,
+  matchesShortcut,
+} from '../services/shortcuts';
 import {
   type ThemeDefaultChangedDetail,
   themeService,
@@ -903,15 +911,6 @@ const getUpdateCheckStatusFromRuntimeStatus = (
   }
 };
 
-// System shortcuts that should not be captured (clipboard, undo, select-all, quit, etc.)
-const isSystemShortcut = (e: KeyboardEvent): boolean => {
-  const key = e.key.toLowerCase();
-  if (e.metaKey && ['c', 'v', 'x', 'z', 'y', 'a', 'q', 'w'].includes(key)) return true;
-  if (e.metaKey && e.shiftKey && key === 'z') return true;
-  if (e.ctrlKey && ['c', 'v', 'x', 'z', 'y', 'a', 'w'].includes(key)) return true;
-  return false;
-};
-
 const isShortcutInputActive = () => {
   const activeElement = document.activeElement;
   if (!(activeElement instanceof HTMLElement)) return false;
@@ -925,31 +924,6 @@ const isTextEditingActive = () => {
   if (activeElement instanceof HTMLTextAreaElement) return true;
   if (activeElement instanceof HTMLSelectElement) return true;
   return activeElement instanceof HTMLInputElement;
-};
-
-const formatShortcutFromEvent = (e: React.KeyboardEvent): string | null => {
-  // Skip standalone modifier keys
-  if (['Meta', 'Control', 'Alt', 'Shift'].includes(e.key)) return null;
-  // Require at least one non-Shift modifier
-  if (!e.metaKey && !e.ctrlKey && !e.altKey) return null;
-  if (isSystemShortcut(e.nativeEvent)) return null;
-
-  const parts: string[] = [];
-  if (e.metaKey) parts.push('Cmd');
-  if (e.ctrlKey) parts.push('Ctrl');
-  if (e.altKey) parts.push(isMacPlatform ? 'Option' : 'Alt');
-  if (e.shiftKey) parts.push('Shift');
-
-  const keyMap: Record<string, string> = {
-    ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
-    ' ': 'Space', Escape: 'Esc', Enter: 'Enter', Backspace: 'Backspace',
-    Delete: 'Delete', Tab: 'Tab',
-  };
-  const key = keyMap[e.key]
-    ?? (e.altKey && /^Key[A-Z]$/.test(e.code) ? e.code.slice(3) : undefined)
-    ?? (e.key.length === 1 ? e.key.toUpperCase() : e.key);
-  parts.push(key);
-  return parts.join('+');
 };
 
 const SEND_SHORTCUT_OPTIONS = [
@@ -970,7 +944,6 @@ const ShortcutRecorder: React.FC<{
 }> = ({ value, label, global = false, disabled = false, onChange }) => {
   const [recording, setRecording] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const recorderRef = useRef<HTMLButtonElement>(null);
   const displayValue = formatShortcutForDisplay(value, { isMac: isMacPlatform });
   const editLabel = i18nService.t('shortcutEditCommand').replace('{command}', label);
 
@@ -980,7 +953,9 @@ const ShortcutRecorder: React.FC<{
     e.stopPropagation();
     if (e.key === 'Escape') { setRecording(false); return; }
     if (e.key === 'Delete' || e.key === 'Backspace') { onChange(''); setRecording(false); return; }
-    const shortcut = global ? companionShortcutFromKeys(e) : formatShortcutFromEvent(e);
+    const shortcut = global
+      ? companionShortcutFromKeys(e)
+      : formatShortcutFromEvent(e.nativeEvent, { isMac: isMacPlatform });
     if (shortcut) { onChange(shortcut); setRecording(false); }
   };
 
@@ -993,16 +968,11 @@ const ShortcutRecorder: React.FC<{
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [recording]);
 
-  useEffect(() => {
-    if (!recording) return;
-    window.setTimeout(() => recorderRef.current?.focus(), 0);
-  }, [recording]);
-
   if (recording) {
     return (
       <div ref={containerRef} className="flex items-center gap-3">
         <button
-          ref={recorderRef}
+          autoFocus
           type="button"
           disabled={disabled}
           data-shortcut-input="true"
@@ -1126,7 +1096,7 @@ const Settings: React.FC<SettingsProps> = ({
   const dispatch = useDispatch();
   const showCloudSync = ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide';
   const remoteSyncSnapshot = useSyncExternalStore(
-    showCloudSync ? remoteSettingsService.subscribe : skipCloudSyncSubscription,
+    showCloudSync ? remoteSettingsService.subscribeSummary : skipCloudSyncSubscription,
     remoteSettingsService.getSnapshot,
     remoteSettingsService.getSnapshot,
   );
@@ -1147,7 +1117,6 @@ const Settings: React.FC<SettingsProps> = ({
   const [codeFontSize, setCodeFontSize] = useState<number>(FontPreferences.CodeFontSizeDefault);
   const [language, setLanguage] = useState<LanguageType>('zh');
   const [artifactAutoPreviewEnabled, setArtifactAutoPreviewEnabled] = useState(false);
-  const [developerModeEnabled, setDeveloperModeEnabled] = useState(false);
   const [autoLaunch, setAutoLaunchState] = useState(false);
   const [useSystemProxy, setUseSystemProxy] = useState(false);
   const [usageAnalyticsEnabled, setUsageAnalyticsEnabled] = useState(true);
@@ -1780,7 +1749,6 @@ const Settings: React.FC<SettingsProps> = ({
       setArtifactAutoPreviewEnabled(
         resolveArtifactAutoPreviewEnabled(config.artifactAutoPreviewEnabled),
       );
-      setDeveloperModeEnabled(Boolean(config.developerModeEnabled));
       setUseSystemProxy(config.useSystemProxy ?? false);
       setUsageAnalyticsEnabled(config.usageAnalyticsEnabled !== false);
       {
@@ -3159,24 +3127,6 @@ const Settings: React.FC<SettingsProps> = ({
     }
   }, [artifactAutoPreviewEnabled, usageAnalyticsEnabled]);
 
-  const handleToggleDeveloperMode = useCallback(async () => {
-    const previous = developerModeEnabled;
-    const next = !previous;
-    setError(null);
-    setDeveloperModeEnabled(next);
-    try {
-      await configService.updateConfig({ developerModeEnabled: next });
-      console.log(`[Settings] developer mode preference updated: enabled=${next}`);
-      if (usageAnalyticsEnabled) {
-        reportGeneralSettingChanged('developerModeEnabled', next, previous);
-      }
-    } catch (saveErr) {
-      console.error('[Settings] failed to update developer mode:', saveErr);
-      setDeveloperModeEnabled(previous);
-      setError(saveErr instanceof Error ? saveErr.message : i18nService.t('failedToSaveSettings'));
-    }
-  }, [developerModeEnabled, usageAnalyticsEnabled]);
-
   const handleTaskCompletionNotificationModeChange = useCallback(async (nextMode: TaskCompletionNotificationMode) => {
     const previousMode = taskCompletionNotificationMode;
     if (nextMode === previousMode) return;
@@ -3394,6 +3344,10 @@ const Settings: React.FC<SettingsProps> = ({
   // 快捷键更新处理（即改即落盘）
   const handleShortcutChange = async (key: SettingsShortcutAction, value: string) => {
     const normalizedValue = value.trim();
+    if (key !== SettingsShortcutAction.QuickPanel && isWindowZoomShortcut(normalizedValue, { isMac: isMacPlatform })) {
+      setNoticeMessage(i18nService.t('shortcutReservedForZoom'));
+      return;
+    }
     // Check for conflicts with other shortcuts
     const normalizedSignature = getShortcutConflictSignature(normalizedValue, { isMac: isMacPlatform });
     const conflictKey = normalizedSignature
@@ -3952,7 +3906,22 @@ const Settings: React.FC<SettingsProps> = ({
       const useAnthropicFormat = effectiveApiFormat === 'anthropic';
       const useGeminiFormat = effectiveApiFormat === 'gemini';
 
-      if (useGeminiFormat) {
+      if (ProviderRegistry.isCatalogRouted(testingProvider)) {
+        const probe = await testCatalogProviderConnection({
+          provider: testingProvider,
+          modelId: firstModel.id,
+          apiKey: effectiveApiKey,
+        });
+        response = probe.ok
+          ? { ok: true, status: 200, statusText: 'OK', headers: {}, data: {} }
+          : {
+              ok: false,
+              status: probe.status ?? 0,
+              statusText: '',
+              headers: {},
+              data: { error: { message: probe.message } },
+            };
+      } else if (useGeminiFormat) {
         const geminiRequest = buildGeminiConnectionTestRequest(normalizedBaseUrl, firstModel.id);
         response = await window.electron.api.fetch({
           url: geminiRequest.url,
@@ -4548,10 +4517,6 @@ const Settings: React.FC<SettingsProps> = ({
             onToggleArtifactAutoPreview={() => {
               void handleToggleArtifactAutoPreview();
             }}
-            developerModeEnabled={developerModeEnabled}
-            onToggleDeveloperMode={() => {
-              void handleToggleDeveloperMode();
-            }}
             taskCompletionNotificationMode={taskCompletionNotificationMode}
             onTaskCompletionNotificationModeChange={(nextMode) => {
               void handleTaskCompletionNotificationModeChange(nextMode);
@@ -5104,6 +5069,9 @@ const Settings: React.FC<SettingsProps> = ({
                           <div className={`mt-0.5 line-clamp-2 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
                             {getShortcutCommandText(command, 'descriptionKey')}
                           </div>
+                          {!isQuickPanel && isWindowZoomShortcut(value, { isMac: isMacPlatform }) && (
+                            <p className="mt-1 text-xs text-red-500">{i18nService.t('shortcutReservedForZoom')}</p>
+                          )}
                           {isQuickPanel && (companionLoadError || companionState?.shortcutUnavailable) && (
                             <p role="alert" className="mt-1 text-xs text-red-500">
                               {i18nService.t(companionLoadError ? 'desktopCompanionRequestFailed' : 'desktopCompanionShortcutUnavailable')}

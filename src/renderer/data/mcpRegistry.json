@@ -31,7 +31,7 @@
       "description_en": "Look up market data, screen stocks, and explore research reports, announcements and macroeconomic data with Tongdaxin.",
       "category": "data-api",
       "transportType": "http",
-      "url": "https://txmcp.tdx.com.cn:3001/txmcp",
+      "url": "https://txmcp.tdx.com.cn:3001/LobsterAImcp",
       "auth": "oauth",
       "examples_zh": [
         "帮我查贵州茅台（600519）最近的研究报告",

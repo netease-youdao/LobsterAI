@@ -1,8 +1,17 @@
-import type { DeliveryMode, RunDeliveryStatus, SessionTarget, TaskStatus, WakeMode } from './constants';
+import type {
+  DeliveryMode,
+  RunDeliveryStatus,
+  ScheduledTaskRetentionPolicy,
+  SessionTarget,
+  TaskStatus,
+  WakeMode,
+} from './constants';
 
 export interface ScheduleAt {
   kind: 'at';
   at: string;
+  /** Remove the task definition automatically after a successful scheduled run. */
+  deleteAfterRun?: boolean;
 }
 
 export interface ScheduleEvery {
@@ -54,6 +63,7 @@ export interface TaskState {
   lastDurationMs: number | null;
   runningAtMs: number | null;
   consecutiveErrors: number;
+  lastDeliveryFailed?: boolean;
 }
 
 export interface ScheduledTask {
@@ -96,9 +106,61 @@ export interface ScheduledTaskRunWithName extends ScheduledTaskRun {
   taskName: string;
 }
 
+export interface RunFollowUpRequest {
+  runId: string;
+  question?: string;
+}
+
+export interface DeleteScheduledTaskOptions {
+  /** Also delete unpinned, non-running local sessions without child forks. */
+  deleteSessions?: boolean;
+}
+
+export interface ScheduledTaskRetentionSettings {
+  policy: ScheduledTaskRetentionPolicy;
+  /** Retained as nullable for backward compatibility with stored KV entries. */
+  takeEffectFrom: number | null;
+}
+
+export interface ScheduledTaskStorageSummary {
+  databaseBytes: number;
+  reclaimableDbBytes: number;
+  scheduledMessagesBytes: number;
+  duplicateArchiveCount: number;
+  duplicateArchiveBytes: number;
+  orphanSessionCount: number;
+  orphanSessionBytes: number;
+  prunableRunsCount: number;
+  expiredOneShotCount: number;
+  cleanableBytes: number;
+  pendingVacuum?: boolean;
+}
+
+export interface ScheduledTaskStorageCleanResult {
+  deletedArchiveSessions: number;
+  deletedOrphanSessions: number;
+  prunedRuns: number;
+  prunedNotices: number;
+  deletedExpiredOneShotTasks: number;
+  evictedSessionIds: string[];
+  bytesReclaimed: number;
+  vacuumed: boolean;
+  deferredVacuum?: boolean;
+  summary: ScheduledTaskStorageSummary;
+}
+
+export interface RunFollowUpResult {
+  sessionId?: string;
+  report?: string;
+  occurredAt?: string;
+  submissionId?: string;
+  pending?: boolean;
+}
+
 export interface ScheduledRunSessionRequest {
   sessionId?: string | null;
   sessionKey?: string | null;
+  taskId?: string | null;
   runId?: string;
 }
 
@@ -152,7 +214,10 @@ export interface ScheduledTaskConversationOption {
 
 export type ScheduledTaskViewMode = 'list' | 'create' | 'edit' | 'detail';
 
+export type RunNotice = Pick<ScheduledTaskRun, 'id' | 'taskId' | 'status'> & { deliveryFailed: boolean };
+
 export interface RunFilter {
+  runIds?: string[];
   /** ISO date string (YYYY-MM-DD), inclusive lower bound for startedAt */
   startDate?: string;
   /** ISO date string (YYYY-MM-DD), inclusive upper bound for startedAt */

@@ -1,15 +1,22 @@
 import { formatCoworkImageAttachmentLimit } from '../../shared/cowork/imageAttachments';
 import {
   type CoworkPendingSteer,
+  CoworkSteerDelivery,
   CoworkSteerRejectReason,
+  type CoworkSteerRequest,
+  type CoworkSteerResponse,
   CoworkSteerStatus,
+  CoworkStopPhase,
 } from '../../shared/cowork/steer';
 import { buildCoworkContinuationSystemPrompt } from '../components/cowork/skillSystemPrompt';
 import type { AppDispatch, RootState } from '../store';
 import {
+  beginStopRequest,
+  markStopUnconfirmed,
   removePendingSteer,
   setDraftKitIds,
   setDraftSkillIds,
+  setSteerDelivery,
   updateSteerStatus,
 } from '../store/slices/coworkSlice';
 import { clearActiveKits } from '../store/slices/kitSlice';
@@ -21,12 +28,11 @@ import {
   prepareCoworkPromptPayload,
 } from './coworkPromptPayload';
 import { i18nService } from './i18n';
-import { selectQueuedFollowUp } from './queuedFollowUpSelection';
+import { requiresNewTurn, selectQueuedFollowUp } from './queuedFollowUpSelection';
 
 export const CoworkQueuedFollowUpTrigger = {
   Completed: 'completed',
-  Interrupted: 'interrupted',
-  IdleClick: 'idle_click',
+  Click: 'click',
 } as const;
 export type CoworkQueuedFollowUpTrigger =
   typeof CoworkQueuedFollowUpTrigger[keyof typeof CoworkQueuedFollowUpTrigger];
@@ -35,7 +41,7 @@ interface CoworkQueuedFollowUpCoordinatorDependencies {
   getState: () => RootState;
   dispatch: AppDispatch;
   continueSession: (options: CoworkContinueOptions) => Promise<boolean>;
-  stopSession: (sessionId: string) => Promise<boolean>;
+  submitSteer: (options: CoworkSteerRequest) => Promise<CoworkSteerResponse>;
   log: (level: 'debug' | 'warn' | 'error', message: string, error?: unknown) => void;
   preparePromptPayload?: typeof prepareCoworkPromptPayload;
 }
@@ -43,6 +49,8 @@ interface CoworkQueuedFollowUpCoordinatorDependencies {
 interface QueuedFollowUpOperation {
   steerId: string;
   cancelled: boolean;
+  steering: boolean;
+  completed: boolean;
 }
 
 export const isQueuedSteerAccountCurrent = (
@@ -56,11 +64,13 @@ export const isQueuedSteerAccountCurrent = (
 export class CoworkQueuedFollowUpCoordinator {
   private readonly inFlightBySessionId = new Map<string, QueuedFollowUpOperation>();
   private readonly startingQueuedTurnSessionIds = new Set<string>();
-  private readonly interruptingBySessionId = new Map<string, QueuedFollowUpOperation>();
+  private readonly pausedAfterStop = new Set<string>();
+  private stopSequence = 0;
 
   constructor(private readonly dependencies: CoworkQueuedFollowUpCoordinatorDependencies) {}
 
-  handleSessionRunning(sessionId: string): void {
+  handleSessionRunning(sessionId: string, newTurn = false): void {
+    if (newTurn) this.pausedAfterStop.delete(sessionId);
     if (!this.startingQueuedTurnSessionIds.delete(sessionId)) return;
     this.dependencies.log(
       'debug',
@@ -68,12 +78,23 @@ export class CoworkQueuedFollowUpCoordinator {
     );
   }
 
+  private clearWaitingSteers(sessionId: string): void {
+    // DSH owns admitted next-step inputs. Never replay them from the local FIFO.
+    for (const item of this.dependencies.getState().cowork.pendingSteers[sessionId] ?? []) {
+      if (item.delivery === CoworkSteerDelivery.Waiting) {
+        this.dependencies.dispatch(removePendingSteer({ sessionId, steerId: item.id }));
+      }
+    }
+  }
+
   handleSessionCompleted(sessionId: string): void {
-    if (this.interruptingBySessionId.has(sessionId)) {
-      this.dependencies.log(
-        'debug',
-        `ignored completion while a queued follow-up interrupt is pending; session=${sessionId}.`,
-      );
+    this.clearWaitingSteers(sessionId);
+    // Stop may settle as natural completion. Late chunks and duplicate completions
+    // from that turn must not start a queued follow-up.
+    if (this.pausedAfterStop.has(sessionId)) return;
+    const active = this.inFlightBySessionId.get(sessionId);
+    if (active?.steering) {
+      active.completed = true;
       return;
     }
     if (this.startingQueuedTurnSessionIds.has(sessionId)) {
@@ -87,102 +108,50 @@ export class CoworkQueuedFollowUpCoordinator {
   }
 
   handleSessionError(sessionId: string): void {
-    this.startingQueuedTurnSessionIds.delete(sessionId);
+    this.handleSessionIdle(sessionId);
   }
 
   handleSessionIdle(sessionId: string): void {
+    this.clearWaitingSteers(sessionId);
     this.startingQueuedTurnSessionIds.delete(sessionId);
+    this.cancelPendingClick(sessionId);
+  }
+
+  handleStopRequested(sessionId: string): number | undefined {
+    if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) return;
+    const id = ++this.stopSequence;
+    this.dependencies.dispatch(beginStopRequest({ sessionId, id }));
+    // Also protect messages queued after the click but before the engine replies.
+    this.pausedAfterStop.add(sessionId);
+    this.cancelPendingClick(sessionId);
+    return id;
+  }
+
+  handleStopUnconfirmed(sessionId: string, id: number): boolean {
+    if (this.dependencies.getState().cowork.stopRequests[sessionId]?.id !== id) return false;
+    this.dependencies.dispatch(markStopUnconfirmed({ sessionId, id }));
+    return true;
+  }
+
+  private cancelPendingClick(sessionId: string): void {
+    const active = this.inFlightBySessionId.get(sessionId);
+    if (active) active.cancelled = true;
   }
 
   clearSession(sessionId: string): void {
-    const inFlight = this.inFlightBySessionId.get(sessionId);
-    if (inFlight) inFlight.cancelled = true;
-    const interrupting = this.interruptingBySessionId.get(sessionId);
-    if (interrupting) interrupting.cancelled = true;
+    this.handleSessionIdle(sessionId);
+    this.pausedAfterStop.delete(sessionId);
     this.inFlightBySessionId.delete(sessionId);
-    this.startingQueuedTurnSessionIds.delete(sessionId);
-    this.interruptingBySessionId.delete(sessionId);
   }
 
   submitSelected(sessionId: string, steerId: string): Promise<boolean> {
-    if (this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Running) {
-      this.dependencies.log(
-        'debug',
-        `rerouted queued follow-up click through active-turn interruption; `
-        + `session=${sessionId}; id=${steerId}.`,
-      );
-      return this.interruptAndSubmit(sessionId, steerId);
+    if (this.dependencies.getState().cowork.stopRequests[sessionId]) return Promise.resolve(false);
+    const rejected = this.dependencies.getState().cowork.rejectedSteers[sessionId]?.find(item => item.id === steerId);
+    if (rejected) {
+      if (this.inFlightBySessionId.has(sessionId) || !this.isQueuedSteerCurrent(rejected)) return Promise.resolve(false);
+      this.dependencies.dispatch(updateSteerStatus({ sessionId, steerId, status: CoworkSteerStatus.Pending }));
     }
-    return this.submit(sessionId, steerId, CoworkQueuedFollowUpTrigger.IdleClick);
-  }
-
-  async interruptAndSubmit(sessionId: string, steerId: string): Promise<boolean> {
-    const sessionStatus = this.getSessionStatus(sessionId);
-    if (sessionStatus && sessionStatus !== CoworkSessionStatusValue.Running) {
-      this.dependencies.log(
-        'debug',
-        `submitted queued follow-up without interruption because the session is no longer running; `
-        + `session=${sessionId}; id=${steerId}; status=${sessionStatus}.`,
-      );
-      return this.submit(sessionId, steerId, CoworkQueuedFollowUpTrigger.IdleClick);
-    }
-    if (this.interruptingBySessionId.has(sessionId) || this.inFlightBySessionId.has(sessionId)) {
-      this.dependencies.log(
-        'debug',
-        `ignored duplicate queued follow-up interrupt; session=${sessionId}; id=${steerId}.`,
-      );
-      return false;
-    }
-
-    const queuedSteer = selectQueuedFollowUp(
-      this.dependencies.getState().cowork.pendingSteers[sessionId] ?? [],
-      steerId,
-    );
-    if (!queuedSteer) {
-      this.dependencies.log(
-        'warn',
-        `ignored queued follow-up interrupt because the item is missing; session=${sessionId}; id=${steerId}.`,
-      );
-      return false;
-    }
-    if (!this.isQueuedSteerCurrent(queuedSteer)) {
-      this.removeQueuedSteerIfUnchanged(queuedSteer);
-      this.dependencies.log(
-        'warn',
-        `discarded queued follow-up interrupt because the authenticated account changed; `
-        + `session=${sessionId}; id=${steerId}.`,
-      );
-      return false;
-    }
-
-    const operation: QueuedFollowUpOperation = { steerId, cancelled: false };
-    this.interruptingBySessionId.set(sessionId, operation);
-    try {
-      const stopped = await this.dependencies.stopSession(sessionId);
-      if (
-        !stopped
-        || operation.cancelled
-        || !this.isQueuedSteerCurrent(queuedSteer)
-      ) {
-        if (!this.isQueuedSteerCurrent(queuedSteer)) {
-          this.removeQueuedSteerIfUnchanged(queuedSteer);
-        }
-        return false;
-      }
-      return await this.submit(sessionId, steerId, CoworkQueuedFollowUpTrigger.Interrupted);
-    } catch (error) {
-      this.dependencies.log(
-        'error',
-        `failed to interrupt the active turn for a queued follow-up; `
-        + `session=${sessionId}; id=${steerId}.`,
-        error,
-      );
-      return false;
-    } finally {
-      if (this.interruptingBySessionId.get(sessionId) === operation) {
-        this.interruptingBySessionId.delete(sessionId);
-      }
-    }
+    return this.submit(sessionId, steerId, CoworkQueuedFollowUpTrigger.Click);
   }
 
   private async submit(
@@ -224,11 +193,14 @@ export class CoworkQueuedFollowUpCoordinator {
       return false;
     }
 
-    const operation: QueuedFollowUpOperation = {
-      steerId: queuedSteer.id,
-      cancelled: false,
-    };
+    const steering = trigger === CoworkQueuedFollowUpTrigger.Click
+      && this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Running;
+    if (queuedSteer.delivery || (steering && (this.pausedAfterStop.has(sessionId) || requiresNewTurn(queuedSteer)))) return false;
+    if (trigger === CoworkQueuedFollowUpTrigger.Click) this.pausedAfterStop.delete(sessionId);
+    const steerId = queuedSteer.id;
+    const operation: QueuedFollowUpOperation = { steerId, cancelled: false, steering, completed: false };
     this.inFlightBySessionId.set(sessionId, operation);
+    this.dependencies.dispatch(setSteerDelivery({ sessionId, steerId, delivery: CoworkSteerDelivery.Sending }));
     this.dependencies.log(
       'debug',
       `preparing queued follow-up; session=${sessionId}; id=${queuedSteer.id}; `
@@ -309,10 +281,55 @@ export class CoworkQueuedFollowUpCoordinator {
         return false;
       }
 
+      const { finalPrompt, mediaReferences, ...input } = prepared.payload;
+      const content = {
+        imageAttachments: input.imageAttachments ?? queuedSteer.imageAttachments,
+        stagedAttachments: input.stagedAttachments ?? queuedSteer.stagedAttachments,
+        selectedTextSnippets: input.selectedTextSnippets,
+        browserAnnotations: queuedSteer.browserAnnotations,
+      };
+      if (operation.steering && !operation.completed) {
+        // A media reference changes the bound media context and needs ordinary submission.
+        if (mediaReferences?.length) return false;
+        const result = await this.dependencies.submitSteer({
+          ...content, sessionId, clientSteerId: steerId, text: finalPrompt, activeOnly: true,
+        });
+        if (!this.isQueuedSteerCurrent(queuedSteer)) {
+          this.removeQueuedSteerIfUnchanged(queuedSteer);
+          return false;
+        }
+        if (result.success && result.status === CoworkSteerStatus.Accepted) {
+          if (result.awaitingStep && !operation.cancelled && !operation.completed) {
+            this.dependencies.dispatch(setSteerDelivery({ sessionId, steerId, delivery: CoworkSteerDelivery.Waiting }));
+          } else {
+            this.dependencies.dispatch(removePendingSteer({ sessionId, steerId }));
+          }
+          return true;
+        }
+        if (operation.cancelled) return false;
+        if (result.reason === CoworkSteerRejectReason.StopPending) {
+          if (this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Running) {
+            const id = this.handleStopRequested(sessionId);
+            if (id !== undefined) this.handleStopUnconfirmed(sessionId, id);
+          }
+          return false;
+        }
+        if (result.reason !== CoworkSteerRejectReason.NoActiveTurn) {
+          this.dependencies.dispatch(updateSteerStatus({
+            sessionId, steerId, status: CoworkSteerStatus.Rejected, error: result.error, reason: result.reason,
+          }));
+          return false;
+        }
+      }
+      // A stop or a new running turn must not turn a late click into a second submission.
+      if (operation.steering && this.getSessionStatus(sessionId) !== CoworkSessionStatusValue.Completed) return false;
+
+      operation.steering = false;
       this.startingQueuedTurnSessionIds.add(sessionId);
       const sent = await this.dependencies.continueSession({
         sessionId,
-        prompt: prepared.payload.finalPrompt,
+        prompt: finalPrompt,
+        ...(queuedSteer.collaborationMode ? { collaborationMode: queuedSteer.collaborationMode } : {}),
         systemPrompt: buildCoworkContinuationSystemPrompt(
           queuedSteer.skillPrompt,
           this.dependencies.getState().cowork.config.systemPrompt,
@@ -322,14 +339,12 @@ export class CoworkQueuedFollowUpCoordinator {
         kitIds: queuedSteer.kitIds,
         kitReferences: queuedSteer.kitReferences,
         resolvedKitCapabilities: queuedSteer.resolvedKitCapabilities,
-        imageAttachments: prepared.payload.imageAttachments,
-        stagedAttachments: prepared.payload.stagedAttachments,
+        ...content,
+        localInput: input.localInput,
         mediaSelection: queuedSteer.mediaSelection,
-        mediaReferences: prepared.payload.mediaReferences,
-        selectedTextSnippets: prepared.payload.selectedTextSnippets,
-        browserAnnotations: queuedSteer.browserAnnotations,
+        mediaReferences,
       });
-      if (operation.cancelled || !this.isQueuedSteerCurrent(queuedSteer)) {
+      if ((operation.cancelled && !sent) || !this.isQueuedSteerCurrent(queuedSteer)) {
         this.startingQueuedTurnSessionIds.delete(sessionId);
         if (!this.isQueuedSteerCurrent(queuedSteer)) {
           this.removeQueuedSteerIfUnchanged(queuedSteer);
@@ -373,6 +388,7 @@ export class CoworkQueuedFollowUpCoordinator {
         this.removeQueuedSteerIfUnchanged(queuedSteer);
         return false;
       }
+      if (operation.cancelled) return false;
       this.dependencies.dispatch(updateSteerStatus({
         sessionId,
         steerId: queuedSteer.id,
@@ -384,6 +400,14 @@ export class CoworkQueuedFollowUpCoordinator {
     } finally {
       if (this.inFlightBySessionId.get(sessionId) === operation) {
         this.inFlightBySessionId.delete(sessionId);
+        const pending = this.dependencies.getState().cowork.pendingSteers[sessionId]?.find(item => item.id === steerId);
+        if (pending?.delivery === CoworkSteerDelivery.Sending && this.isQueuedSteerCurrent(pending)) {
+          this.dependencies.dispatch(setSteerDelivery({ sessionId, steerId }));
+        }
+        if (operation.steering && operation.completed && !operation.cancelled
+          && this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Completed) {
+          this.handleSessionCompleted(sessionId);
+        }
       }
     }
   }

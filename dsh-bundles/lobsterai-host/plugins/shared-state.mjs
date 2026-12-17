@@ -6,6 +6,9 @@ import { ownsLocalChildRelay } from './remote-turn.mjs';
  * Cordis roots (e.g. parallel tests) stay completely isolated.
  */
 
+// Cordis 4.2 exports Context.root under this global symbol. Keep the shared
+// helpers importable by the desktop tests without a second Cordis install.
+const CORDIS_ROOT = Symbol.for('cordis.root');
 const rootStates = new WeakMap();
 
 export const ENV_KEYS = Object.freeze({
@@ -19,7 +22,7 @@ export const ENV_KEYS = Object.freeze({
 });
 
 export function getHostState(ctx) {
-  const root = ctx.root ?? ctx;
+  const root = ctx[CORDIS_ROOT] ?? ctx;
   let state = rootStates.get(root);
   if (!state) {
     state = {
@@ -89,6 +92,10 @@ export function getHostState(ctx) {
       },
       /** @type {((payload: unknown) => Promise<unknown>) | null} */
       syncProviders: null,
+      /** @type {((payload: unknown) => Promise<unknown>) | null} */
+      listCatalogModels: null,
+      /** @type {((payload: unknown, signal?: AbortSignal) => Promise<unknown>) | null} */
+      testProviderConnection: null,
       /** @type {((providerId: unknown) => { apiKey: string, baseURL: string, api: string } | null) | null} */
       getProviderAuth: null,
       /**

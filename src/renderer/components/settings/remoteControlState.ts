@@ -19,6 +19,8 @@ export function isRemoteControlEnabled(state: RemoteSettingsState | null): boole
 export function isRemoteOnline(state: RemoteSettingsState | null): boolean {
   return Boolean(state?.owner && isCloudSyncEnabled(state) && state.connected && !state.initializationFailure
     && state.connectionReason !== RemoteConnectionReason.QuotaBlocked && state.connectionReason !== RemoteConnectionReason.Removed
+    && state.connectionReason !== RemoteConnectionReason.VerifyingDevice && state.connectionReason !== RemoteConnectionReason.ConnectionReplaced
+    && state.connectionReason !== RemoteConnectionReason.DeviceDisabled
     && state.errorCode !== 47022 && state.errorCode !== 47121
     && state.connectionStatus !== RemoteConnectionStatus.Offline);
 }
@@ -48,6 +50,7 @@ export function remoteConnectionDescription(state: RemoteSettingsState | null): 
   const reasons: Record<string, string> = {
     [RemoteConnectionReason.Connecting]: 'remoteConnecting',
     [RemoteConnectionReason.Reconnecting]: 'remoteReconnecting',
+    [RemoteConnectionReason.VerifyingDevice]: 'remoteVerifyingDevice',
     [RemoteConnectionReason.Disabled]: 'remoteDisabled',
     [RemoteConnectionReason.SignedOut]: 'remoteSignedOut',
     [RemoteConnectionReason.ServerUpgradeRequired]: 'remoteServerUpgradeRequired',
@@ -85,6 +88,9 @@ export function remoteConnectionFailure(state: RemoteSettingsState | null): stri
   if (state.errorCode === 47022 || state.errorCode === 47121
     || state.connectionReason === RemoteConnectionReason.QuotaBlocked || state.connectionReason === RemoteConnectionReason.Removed) return null;
   if (state.errorCode === 47021) return 'remoteRegistrationLimit';
+  if (state.connectionReason === RemoteConnectionReason.VerifyingDevice) return null;
+  if (state.connectionReason === RemoteConnectionReason.ConnectionReplaced) return 'remoteConnectionReplaced';
+  if (state.connectionReason === RemoteConnectionReason.DeviceDisabled) return 'remoteDeviceDisabled';
   if (state.connectionReason === RemoteConnectionReason.ServerUpgradeRequired) return 'remoteServerUpgradeRequired';
   if (state.connectionReason === RemoteConnectionReason.DeviceUnavailable) return 'remoteDeviceUnavailable';
   if (state.connectionReason === RemoteConnectionReason.LocalRecovery) return 'remoteLocalRecoveryPending';

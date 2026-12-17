@@ -204,7 +204,7 @@ export class ExternalBrowserHost {
     this.requireAllowedUrl(page.url());
   }
 
-  private async fill(page: Page, uid: string, value: string): Promise<void> {
+  private static async fill(page: Page, uid: string, value: string): Promise<void> {
     const element = page.getByRef(uid);
     const kind = await element.evaluate(node => node instanceof HTMLSelectElement
       ? 'select'
@@ -236,12 +236,23 @@ export class ExternalBrowserHost {
       return this.pages(context);
     }
     this.requireAllowedUrl(page.url());
+    if (tool === BrowserMcpTool.SelectPage) {
+      this.selected = page;
+      if (args.bringToFront !== false) await page.bringToFront();
+      return this.pages(context);
+    }
+    return ExternalBrowserHost.operatePage(page, { tool, args, signal }, this.dialogs);
+  }
+
+  // Also used for a single, already authorized Chrome tab. Context creation,
+  // navigation policy and tab selection stay with the owning browser.
+  static async operatePage(
+    page: Page,
+    { tool, args, signal }: BrowserToolRequest,
+    dialogs: WeakMap<Page, Dialog>,
+  ): Promise<BrowserToolResponse> {
     const uid = text(args.uid);
     switch (tool) {
-      case BrowserMcpTool.SelectPage:
-        this.selected = page;
-        if (args.bringToFront !== false) await page.bringToFront();
-        return this.pages(context);
       case BrowserMcpTool.TakeSnapshot:
         return result((await page.ariaSnapshot({ mode: 'ai', timeout: ACTION_TIMEOUT_MS, signal })).slice(0, MAX_SNAPSHOT_LENGTH));
       case BrowserMcpTool.TakeScreenshot: {
@@ -255,11 +266,11 @@ export class ExternalBrowserHost {
         else await page.getByRef(uid).click();
         break;
       case BrowserMcpTool.Fill:
-        await this.fill(page, uid, text(args.value));
+        await ExternalBrowserHost.fill(page, uid, text(args.value));
         break;
       case BrowserMcpTool.FillForm:
         for (const element of Array.isArray(args.elements) ? args.elements : []) {
-          await this.fill(page, text(element?.uid), String(element?.value ?? ''));
+          await ExternalBrowserHost.fill(page, text(element?.uid), String(element?.value ?? ''));
         }
         break;
       case BrowserMcpTool.Hover:
@@ -281,11 +292,11 @@ export class ExternalBrowserHost {
         await page.setViewportSize({ width: Number(args.width), height: Number(args.height) });
         break;
       case BrowserMcpTool.HandleDialog: {
-        const dialog = this.dialogs.get(page);
+        const dialog = dialogs.get(page);
         if (!dialog) throw new Error('There is no browser dialog to resolve.');
         if (args.action === 'accept') await dialog.accept(text(args.promptText));
         else await dialog.dismiss();
-        this.dialogs.delete(page);
+        dialogs.delete(page);
         break;
       }
       case BrowserMcpTool.EvaluateScript: {

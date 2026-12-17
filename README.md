@@ -7,14 +7,14 @@
 **The open-source AI agent that does real work on your computer — and stays in your pocket.**
 
 Describe a task in plain language. LobsterAI reads your files, runs tools, drives a browser,<br/>
-edits Office documents live, and hands back finished work — across **macOS, Windows, iOS, Android**, and IM.
+edits Office documents live, and hands back finished work — across **macOS, Windows, iOS, Android, HarmonyOS**, and IM.
 
 <p>
   <a href="https://github.com/netease-youdao/LobsterAI/releases/latest"><img src="https://img.shields.io/github/v/release/netease-youdao/LobsterAI?style=flat-square&label=release&color=FF5A36" alt="Latest release" /></a>
   <a href="https://github.com/netease-youdao/LobsterAI/stargazers"><img src="https://img.shields.io/github/stars/netease-youdao/LobsterAI?style=flat-square&color=FFB000" alt="GitHub stars" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/netease-youdao/LobsterAI?style=flat-square" alt="MIT license" /></a>
   <img src="https://img.shields.io/badge/desktop-macOS%20%7C%20Windows-4493F8?style=flat-square" alt="Desktop platforms: macOS and Windows" />
-  <img src="https://img.shields.io/badge/mobile-iOS%20%7C%20Android-10B981?style=flat-square" alt="Mobile platforms: iOS and Android" />
+  <img src="https://img.shields.io/badge/mobile-iOS%20%7C%20Android%20%7C%20HarmonyOS-10B981?style=flat-square" alt="Mobile platforms: iOS, Android and HarmonyOS" />
   <a href="https://x.com/LobsterAIYoudao"><img src="https://img.shields.io/badge/follow-%40LobsterAIYoudao-000000?style=flat-square&logo=x" alt="Follow LobsterAI on X" /></a>
   <a href="#community"><img src="https://img.shields.io/badge/WeChat-community-07C160?style=flat-square&logo=wechat&logoColor=white" alt="Join the WeChat community" /></a>
 </p>
@@ -47,8 +47,8 @@ Most AI assistants stop at an answer. LobsterAI is built to finish the job — a
 
 - **It works where your work lives.** Point it at a local folder and it reads spreadsheets, writes documents, runs scripts, browses the web, and operates desktop apps under explicit permission presets (`read-only`, `workspace-write`, full access) and interactive approvals.
 - **You see and edit the result, not just a reply.** Web pages, charts, images, videos, PDFs, and Word, Excel, and PowerPoint files open in a live side panel — ready to co-edit alongside the agent or share as a link.
-- **Desktop power, native mobile & IM control.** Pair your computer with the open-source **native iOS (SwiftUI)** and **Android (Jetpack Compose)** companion apps to dispatch tasks by voice or text, stream live tool runs, approve sensitive steps, and download verified artifacts — or automate recurring work with the SQLite scheduler and 7+ IM channels.
-- **Full-stack MIT open source & local-first privacy.** Desktop, iOS, and Android all ship in this repository under MIT, powered by a bundled [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) runtime with local storage and disabled upstream/client telemetry. Use built-in models, bring your own API keys or local Ollama/LM Studio models, and extend with Kits, Skills, MCP connectors, and DSH plugins.
+- **Desktop power, native mobile & IM control.** Pair your computer with the open-source **native iOS (SwiftUI)**, **Android (Jetpack Compose)**, and **HarmonyOS (ArkUI)** companion apps to dispatch tasks by voice or text, stream live tool runs, approve sensitive steps, and download verified artifacts — or automate recurring work with the SQLite scheduler and 7+ IM channels.
+- **Full-stack MIT open source & local-first privacy.** Desktop, iOS, Android, and HarmonyOS all ship in this repository under MIT, powered by a bundled [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) runtime with local storage and disabled upstream/client telemetry. Use built-in models, bring your own API keys or local Ollama/LM Studio models, and extend with Kits, Skills, MCP connectors, and DSH plugins.
 
 Built by [NetEase Youdao](https://www.youdao.com/), LobsterAI is the first open-source desktop-grade agent from a major Chinese tech company — now open-sourcing its full desktop and native mobile stack.
 
@@ -56,7 +56,7 @@ Built by [NetEase Youdao](https://www.youdao.com/), LobsterAI is the first open-
 
 **Your computer executes the work. Your phone stays in command.**
 
-LobsterAI includes production-grade native mobile clients right in this repository — [`apps/ios`](apps/ios) in **SwiftUI** and [`apps/android`](apps/android) in **Jetpack Compose** — turning your Mac or Windows machine into a mobile AI workstation.
+Connect to a Mac or Windows computer using one of the three native clients in this repository. Choose [iOS (SwiftUI)](apps/ios), [Android (Jetpack Compose)](apps/android), or [HarmonyOS (ArkUI)](apps/harmony).
 
 <div align="center">
   <img src="docs/res/screenshots/mobile-showcase-en.png" alt="LobsterAI mobile app: Home screen, live remote desktop session with interactive tables, and multi-agent session drawer" width="100%" />
@@ -86,7 +86,7 @@ What you can do from your phone:
 - **Verifiable artifact delivery & sharing:** Preview rendered Markdown, code, KaTeX math, and HTML packages; download delivered files with Range-based resume plus ETag & SHA-256 verification; export and share full conversations as images.
 
 > [!NOTE]
-> **Open-source public build scope:** Both `apps/ios` (`LOBSTER_BUILD=public`) and `apps/android` (`-Plobster.build=public`) build cleanly from public dependencies with client telemetry disabled by default. Out of the box, public builds run in guest mode so you can explore the full UI, conversation rendering, remote protocol implementation, and unit/device test suites. Account sign-in is cleanly abstracted behind `LoginProviding` (iOS) and `auth-api` / `auth-public` (Android); live device discovery and remote desktop sessions require an authenticated backend integration (Android also supports pointing `LOBSTER_TEST_API_ORIGIN` to your own HTTPS service).
+> **Open-source public build scope:** `apps/ios` (`LOBSTER_BUILD=public`), `apps/android` (`-Plobster.build=public`), and `apps/harmony` (default configuration) build cleanly from public dependencies with client telemetry disabled by default. Account sign-in is cleanly abstracted behind `LoginProviding` (iOS), `auth-api` / `auth-public` (Android), and `AccountService` (HarmonyOS). Live device discovery and remote desktop sessions require an authenticated backend integration (Android also supports pointing `LOBSTER_TEST_API_ORIGIN` to your own HTTPS service).
 
 ### Platform matrix
 
@@ -96,6 +96,7 @@ What you can do from your phone:
 | **Windows** | Electron · React · Bundled DSH | Windows 10/11 (x64) | [`src/`](src) | [Windows x64 (.exe)](https://github.com/netease-youdao/LobsterAI/releases/latest/download/LobsterAI--win-x64.exe) |
 | **iOS** | Swift · SwiftUI · SQLite | iOS 15.0+ (iPhone · iPad · Duo) | [`apps/ios/`](apps/ios) | [App download](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [Build guide](apps/ios/README.md) |
 | **Android** | Kotlin · Jetpack Compose · Material 3 | Android 7.0+ (API 24) | [`apps/android/`](apps/android) | [App download](https://c.youdao.com/dict/hardware/lobsterai/m-download.html) · [Build guide](apps/android/README.md) |
+| **HarmonyOS** | ArkTS · ArkUI · C++ | HarmonyOS 6.0+ (API 20, phone and tablet) | [`apps/harmony/`](apps/harmony) | [Build and test guide](apps/harmony/README.md) |
 
 ## Features
 
@@ -130,7 +131,7 @@ What you can do from your phone:
 | Capability | What you get |
 | --- | --- |
 | **Cowork sessions** | Long-running tasks on local projects with streaming progress, tool timelines, inline approval dock, session forks, automatic context compaction, and configurable permission presets (`read-only`, `workspace-write`, full access). |
-| **Native mobile apps (iOS & Android)** | SwiftUI and Jetpack Compose companion clients over HTTPS/WebSocket for multi-device switching, live session streaming, remote approvals, hold-to-talk voice input, verified artifact downloads, and image sharing. |
+| **Native mobile apps (iOS, Android, HarmonyOS)** | SwiftUI, Jetpack Compose, and ArkUI companion clients over HTTPS/WebSocket for multi-device switching, live session streaming, remote approvals, hold-to-talk voice input, verified artifact downloads, and image sharing. |
 | **Office & creative workflows** | Native in-app editing for `.docx`, `.xlsx`, and `.pptx` via live agent bridges, plus guided PPT creation, image generation and in-place editing, and Remotion video workflows. |
 | **Artifacts & sharing** | Live side-panel previews for HTML, SVG, Mermaid, images, video, Markdown, code, PDF, Office files, and local web services, with one-click link sharing. |
 | **Built-in browser & search** | An in-app browser the agent can drive, with tabs, saved logins, passkey (WebAuthn) support, visual annotations, and built-in web search. |
@@ -175,9 +176,10 @@ What you can do from your phone:
 
 ```mermaid
 flowchart LR
-  subgraph Mobile["Mobile companion apps (iOS · Android)"]
+  subgraph Mobile["Mobile companion apps (iOS · Android · HarmonyOS)"]
     iOS["iOS App<br/>SwiftUI · SQLite · Quick Look"]
     Android["Android App<br/>Jetpack Compose · Material 3"]
+    HarmonyOS["HarmonyOS<br/>ArkTS · ArkUI"]
   end
 
   subgraph Desktop["LobsterAI Desktop (macOS · Windows · Electron)"]
@@ -204,7 +206,7 @@ flowchart LR
 - **[DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness):** Runs the agent as an offline-complete bundled runtime (`@deepseek-ai/dsh`, pinned in [`package.json`](package.json)). LobsterAI layers two first-party Cordis bundles under [`dsh-bundles/`](dsh-bundles):
   - `lobsterai-host` (`@lobsterai/dsh-bundle`): model/web-search/MCP bridges, persona and workspace scoping, progressive tool disclosure, approval guards, multi-agent delegation, ops RPC, and privacy/telemetry disabling.
   - `lobsterai-channels` (`@lobsterai/dsh-channels`): native drivers and unified slash commands for WeChat, WeCom, DingTalk, Feishu/Lark, QQ, Telegram, and Discord.
-- **Mobile Remote-Control Protocol:** `apps/ios` and `apps/android` negotiate capability-gated data projections over HTTPS and WebSocket (see [`apps/ios/docs/remote-control.md`](apps/ios/docs/remote-control.md)), streaming real-time runs, per-session subscriptions, remote approvals, and SHA-256 verified artifact downloads while keeping execution on your desktop.
+- **Mobile Remote-Control Protocol:** `apps/ios`, `apps/android`, and `apps/harmony` negotiate capability-gated data projections over HTTPS and WebSocket (see [`apps/ios/docs/remote-control.md`](apps/ios/docs/remote-control.md)), streaming real-time runs, per-session subscriptions, remote approvals, and SHA-256 verified artifact downloads while keeping execution on your desktop.
 - **Process isolation:** The Electron renderer is sandboxed with context isolation and communicates with the main process exclusively through the preload IPC bridge.
 
 ### Repository structure
@@ -214,7 +216,8 @@ LobsterAI/
 ├── src/                # Desktop app (Electron main process, preload, React/Redux renderer, shared types)
 ├── apps/
 │   ├── ios/            # Native iOS companion app (Swift / SwiftUI / SQLite)
-│   └── android/        # Native Android companion app (Kotlin / Jetpack Compose / Material 3)
+│   ├── android/        # Native Android companion app (Kotlin / Jetpack Compose / Material 3)
+│   └── harmony/        # Native HarmonyOS companion app (ArkTS / ArkUI / C++)
 ├── dsh-bundles/        # First-party Cordis bundles (@lobsterai/dsh-bundle & @lobsterai/dsh-channels)
 ├── SKILLs/             # Bundled LobsterAI skills (Office, PDF, Remotion, email, research, etc.)
 ├── scripts/            # Pinned DSH runtime builder, version-scoped patches, and installer packaging
@@ -226,20 +229,19 @@ LobsterAI/
 
 ### Desktop (macOS & Windows)
 
-**Prerequisites:** Node.js `>=24.15.0 <25`, npm `>=11.17.0 <12`, Git, and `tar`. (`better-sqlite3@13.0.3` ships prebuilt N-API binaries, so Windows does not require Visual Studio C++ Build Tools.)
+**Prerequisites:** Node.js `>=24.22.3 <25`, npm `>=11.17.0 <12`, Git, and `tar`. (`.npmrc` sets `engine-strict=true`, so other Node.js or npm versions fail at install; upgrade older npm with `npm install -g npm@11.17.0`.)
 
 ```bash
 git clone https://github.com/netease-youdao/LobsterAI.git
 cd LobsterAI
 npm install
 
-# First run: build the pinned DSH runtime for the current platform and start Electron
-npm run electron:dev:dsh
-
-# Daily development once vendor/dsh-runtime/current is prepared
+# Check the pinned DSH runtime, rebuild if needed, then start Electron
 npm run electron:dev
 ```
 
+- No global `pnpm` install is needed (the DSH runtime build bundles the pinned `pnpm` from `package.json`). `better-sqlite3` ships prebuilt N-API binaries, so Windows does not require Visual Studio C++ Build Tools for `npm install` or `electron:dev`.
+- When updating an existing checkout after a DSH upgrade, ensure Node.js is `>=24.22.3 <25` and re-run `npm install` (or `npm ci`) so `electron` matches the pinned version in `package.json` (which provides the embedded Node.js runtime DSH runs on); `npm run electron:dev` then rebuilds `vendor/dsh-runtime/current` automatically.
 - Set `DSH_NPM_REGISTRY=<url>` to override the npm registry when fetching `@deepseek-ai/dsh`, or `DSH_FORCE_BUILD=1` to force a runtime rebuild.
 - Verify the runtime and privacy guard after runtime or patch changes: `npm run dsh:runtime:verify` · `npm run dsh:upgrade-check` · `npm run dsh:e2e`.
 
@@ -267,9 +269,13 @@ cd apps/android
 
 The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. You can also open `apps/android` directly in Android Studio and run the `app` configuration. See [`apps/android/README.md`](apps/android/README.md) for configuring `LOBSTER_TEST_API_ORIGIN`, device tests, and open-source audit scripts.
 
+### HarmonyOS (`apps/harmony`)
+
+Open [`apps/harmony`](apps/harmony) in DevEco Studio, sync the project and build the `entry` module. See the [HarmonyOS guide](apps/harmony/README.md) for setup and tests.
+
 ### Package desktop installers
 
-Build on a host matching the target OS and architecture so native dependencies match. Outputs go to `release/`.
+Build on a host matching the target OS and architecture so native dependencies match. Outputs go to `release/`. On Windows, `dist:win` also compiles the patched `selection-hook` addon (`build:selection-hook`), which requires Visual Studio C++ Build Tools ("Desktop development with C++").
 
 ```bash
 npm ci
@@ -320,7 +326,7 @@ Report bugs and request features through [GitHub Issues](https://github.com/nete
 
 ## Contributing
 
-Contributions across Desktop, iOS, Android, Skills, and DSH bundles are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), [`apps/ios/README.md`](apps/ios/README.md), or [`apps/android/README.md`](apps/android/README.md), and browse [good first issues](https://github.com/netease-youdao/LobsterAI/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22).
+Contributions across Desktop, iOS, Android, HarmonyOS, Skills, and DSH bundles are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), [`apps/ios/README.md`](apps/ios/README.md), or [`apps/android/README.md`](apps/android/README.md), and browse [good first issues](https://github.com/netease-youdao/LobsterAI/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22).
 
 ## Star history
 

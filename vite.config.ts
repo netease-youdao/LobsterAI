@@ -1,4 +1,5 @@
 import react from '@vitejs/plugin-react';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { defineConfig, type Plugin } from 'vite';
@@ -6,6 +7,15 @@ import electron from 'vite-plugin-electron';
 import renderer from 'vite-plugin-electron-renderer';
 
 import { remoteWorkerBuilds } from './remote-workers.config';
+
+function buildRevision(): string {
+  try {
+    const revision = process.env.GITHUB_SHA || process.env.CI_COMMIT_SHA
+      || execFileSync('git', ['rev-parse', 'HEAD'], { cwd: __dirname, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    if (/^[a-f0-9]{7,64}$/iu.test(revision)) return revision.slice(0, 12);
+  } catch { /* Source archives can omit git metadata. */ }
+  return 'unknown';
+}
 
 // https://vitejs.dev/config/
 // PORT lets tooling (e.g. browser preview) assign a free port; electron:dev
@@ -106,6 +116,7 @@ export default defineConfig(({ command }) => {
         // 主进程入口文件
         entry: 'src/main/main.ts',
         vite: {
+          define: { __LOBSTERAI_BUILD_REVISION__: JSON.stringify(buildRevision()) },
           plugins: [silkWasmAssetPlugin()],
           resolve: {
             // Force Node/CJS entries for audio WASM decoders:
@@ -162,6 +173,17 @@ export default defineConfig(({ command }) => {
       },
       {
         entry: 'src/main/office/word/wordPanelPreload.ts',
+        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        onstart() {},
+      },
+      {
+        entry: 'src/main/dshWorkbenchPreload.ts',
+        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        onstart() {},
+      },
+      {
+        // Minimal read-only sandboxed preload used by the embedded DSH `<webview>` to report live slot catalogs.
+        entry: 'src/main/dshEmbedCatalogPreload.ts',
         vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
         onstart() {},
       },
@@ -278,6 +300,8 @@ export default defineConfig(({ command }) => {
     },
   },
   optimizeDeps: {
+    // Lazy style validation must not restart the dev renderer mid-draft on first upload.
+    include: ['zod'],
     exclude: ['electron'],
     esbuildOptions: {
       target: rendererTarget,

@@ -25,8 +25,10 @@ import {
 } from '../../../shared/cowork/selectedText';
 import {
   type CoworkPendingSteer,
+  type CoworkSteerDelivery,
   CoworkSteerStatus,
   type CoworkSteerStatus as CoworkSteerStatusType,
+  CoworkStopPhase,
 } from '../../../shared/cowork/steer';
 import { stripNullChars } from '../../../shared/cowork/text';
 import { readMediaConfirmationState } from '../../../shared/media/confirmation';
@@ -37,6 +39,7 @@ import {
   type CoworkContextUsage,
   type CoworkMessage,
   type CoworkPermissionRequest,
+  type CoworkPlanState,
   type CoworkSession,
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
@@ -44,7 +47,10 @@ import {
 } from '../../types/cowork';
 import type { MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import { resetAccountSessionData } from '../accountSessionBoundary';
+import { setCurrentAgentId } from './agentSlice';
 import { removeSessionFromState, removeSessionsFromState } from './coworkDeleteState';
+
+const HOME_DRAFT_KEY = '__home__';
 
 export interface DraftAttachment {
   imageEdit?: import('../../../shared/imageEditing/types').ImageEditRequest;
@@ -86,6 +92,8 @@ interface CoworkState {
   /** Target session selected during cross-agent navigation, used only to stabilize presentation. */
   sessionNavigationTargetId: string | null;
   draftPrompts: Record<string, string>;
+  /** One composer handoff, never persisted as an agent preference. */
+  homeDraftDirectory?: { agentId: string; cwd: string };
   /** Keyed by draftKey (sessionId or '__home__'), stores pending attachments */
   draftAttachments: Record<string, DraftAttachment[]>;
   /** Keyed by draftKey, stores selected assistant text excerpts for the next user turn. */
@@ -102,6 +110,7 @@ interface CoworkState {
   draftInheritedSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
   draftCollaborationModes: Record<string, CoworkCollaborationModeType>;
+  sessionPlanStates: Record<string, CoworkPlanState>;
   /** Keyed by sessionId, stores the latest proposed plan confirmation UI state. */
   planConfirmations: Record<string, PlanConfirmationStatus>;
   /** Keyed by sessionId, stores ephemeral BTW side-chat windows and messages. */
@@ -110,6 +119,7 @@ interface CoworkState {
   steerDrafts: Record<string, string>;
   /** Keyed by sessionId, stores follow-up inputs queued while a turn is active. */
   pendingSteers: Record<string, CoworkPendingSteer[]>;
+  stopRequests: Record<string, { id: number; phase: CoworkStopPhase }>;
   /** Keyed by sessionId, stores steer requests rejected by the runtime. */
   rejectedSteers: Record<string, CoworkPendingSteer[]>;
   /** Sessions with any unread background activity. */
@@ -182,10 +192,12 @@ const initialState: CoworkState = {
   draftExampleConnectorIds: {},
   draftInheritedSkillIds: {},
   draftCollaborationModes: {},
+  sessionPlanStates: {},
   planConfirmations: {},
   btwThreadsBySessionId: {},
   steerDrafts: {},
   pendingSteers: {},
+  stopRequests: {},
   rejectedSteers: {},
   unreadSessionIds: [],
   completedUnreadSessionIds: [],
@@ -592,6 +604,11 @@ const coworkSlice = createSlice({
       state.hasMoreSessions = hasMore;
     },
 
+    applyRemoteCompletionRead(state, action: PayloadAction<string>) {
+      // Preserve unrelated background activity if the session has already started another turn.
+      if (state.completedUnreadSessionIds.includes(action.payload)) markSessionRead(state, action.payload);
+    },
+
     setCurrentSessionId(state, action: PayloadAction<string | null>) {
       state.currentSessionId = action.payload;
       markSessionRead(state, action.payload);
@@ -607,6 +624,7 @@ const coworkSlice = createSlice({
       if (action.payload) {
         const session = action.payload;
         // Ensure pagination fields are always present (guard against stale IPC data).
+        if (session.status !== CoworkSessionStatusValue.Running) delete state.stopRequests[session.id];
         state.currentSession = {
           ...session,
           messagesOffset: session.messagesOffset ?? 0,
@@ -643,12 +661,16 @@ const coworkSlice = createSlice({
       }
     },
 
+    setHomeDraftDirectory(state, action: PayloadAction<CoworkState['homeDraftDirectory']>) {
+      state.homeDraftDirectory = action.payload;
+    },
     setDraftPrompt(state, action: PayloadAction<{ sessionId: string; draft: string }>) {
       const { sessionId, draft } = action.payload;
       if (draft) {
         state.draftPrompts[sessionId] = draft;
       } else {
         delete state.draftPrompts[sessionId];
+        if (sessionId === HOME_DRAFT_KEY && !state.draftAttachments[sessionId]?.length) delete state.homeDraftDirectory;
       }
     },
 
@@ -676,6 +698,16 @@ const coworkSlice = createSlice({
       state.pendingSteers[steer.sessionId] = pending;
     },
 
+    setSteerDelivery(state, action: PayloadAction<{
+      sessionId: string;
+      steerId: string;
+      delivery?: CoworkSteerDelivery;
+    }>) {
+      const { sessionId, steerId, delivery } = action.payload;
+      const item = state.pendingSteers[sessionId]?.find(candidate => candidate.id === steerId);
+      if (item) item.delivery = delivery;
+    },
+
     updateSteerStatus(
       state,
       action: PayloadAction<{
@@ -697,9 +729,10 @@ const coworkSlice = createSlice({
       const next: CoworkPendingSteer = {
         ...existing,
         status,
+        delivery: undefined,
         updatedAt: Date.now(),
-        ...(error ? { error } : {}),
-        ...(reason ? { reason } : {}),
+        error,
+        reason,
       };
 
       if (pendingIndex >= 0) {
@@ -723,12 +756,15 @@ const coworkSlice = createSlice({
         return;
       }
 
-      if (status !== CoworkSteerStatus.Pending) {
-        const rejected = state.rejectedSteers[sessionId] ?? [];
-        state.rejectedSteers[sessionId] = rejected.filter(item => item.id !== steerId);
-        if (state.rejectedSteers[sessionId].length === 0) {
-          delete state.rejectedSteers[sessionId];
-        }
+      if (status === CoworkSteerStatus.Pending) {
+        if (pending.length >= COWORK_STEER_QUEUE_LIMIT) return;
+        pending.push(next);
+        state.pendingSteers[sessionId] = pending;
+      }
+      const rejected = state.rejectedSteers[sessionId] ?? [];
+      state.rejectedSteers[sessionId] = rejected.filter(item => item.id !== steerId);
+      if (state.rejectedSteers[sessionId].length === 0) {
+        delete state.rejectedSteers[sessionId];
       }
     },
 
@@ -760,6 +796,17 @@ const coworkSlice = createSlice({
       }
     },
 
+    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+      const { sessionId, id } = action.payload;
+      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting };
+    },
+
+    markStopUnconfirmed(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+      const { sessionId, id } = action.payload;
+      const current = state.stopRequests[sessionId];
+      if (current?.id === id) current.phase = CoworkStopPhase.Unconfirmed;
+    },
+
     clearSteerQueue(state, action: PayloadAction<string>) {
       delete state.pendingSteers[action.payload];
       delete state.rejectedSteers[action.payload];
@@ -784,6 +831,7 @@ const coworkSlice = createSlice({
 
     updateSessionStatus(state, action: PayloadAction<{ sessionId: string; status: CoworkSessionStatus }>) {
       const { sessionId, status } = action.payload;
+      if (status !== CoworkSessionStatusValue.Running) delete state.stopRequests[sessionId];
 
       // updatedAt drives session list ordering and only moves on a real
       // transition: stream handlers re-dispatch 'running' on every event, and
@@ -1055,6 +1103,7 @@ const coworkSlice = createSlice({
       delete state.planConfirmations[deletedId];
       delete state.steerDrafts[deletedId];
       delete state.pendingSteers[deletedId];
+      delete state.stopRequests[deletedId];
       delete state.rejectedSteers[deletedId];
       delete state.messageRailIndexBySessionId[deletedId];
       delete state.messageRailIndexLoadingBySessionId[deletedId];
@@ -1078,6 +1127,7 @@ const coworkSlice = createSlice({
         delete state.planConfirmations[sessionId];
         delete state.steerDrafts[sessionId];
         delete state.pendingSteers[sessionId];
+        delete state.stopRequests[sessionId];
         delete state.rejectedSteers[sessionId];
         delete state.messageRailIndexBySessionId[sessionId];
         delete state.messageRailIndexLoadingBySessionId[sessionId];
@@ -1153,6 +1203,13 @@ const coworkSlice = createSlice({
 
     addMessage(state, action: PayloadAction<{ sessionId: string; message: CoworkMessage; beforeMessageId?: string }>) {
       const { sessionId, message, beforeMessageId } = action.payload;
+      const steerId = message.type === 'user' && message.metadata?.steer === true
+        ? message.metadata.clientSteerId : undefined;
+      if (typeof steerId === 'string' && state.pendingSteers[sessionId]) {
+        const pending = state.pendingSteers[sessionId].filter(item => item.id !== steerId);
+        if (pending.length) state.pendingSteers[sessionId] = pending;
+        else delete state.pendingSteers[sessionId];
+      }
 
       if (state.currentSession?.id === sessionId) {
         const existsInWindow = state.currentSession.messages.some((item) => item.id === message.id);
@@ -1589,6 +1646,7 @@ const coworkSlice = createSlice({
 
     clearDraftAttachments(state, action: PayloadAction<string>) {
       delete state.draftAttachments[action.payload];
+      if (action.payload === HOME_DRAFT_KEY) delete state.homeDraftDirectory;
     },
 
     setDraftSelectedTextSnippets(state, action: PayloadAction<{ draftKey: string; snippets: CoworkSelectedTextSnippet[] }>) {
@@ -1701,6 +1759,15 @@ const coworkSlice = createSlice({
       }
     },
 
+    updateSessionPlanState(state, action: PayloadAction<{ sessionId: string; plan: CoworkPlanState | null }>) {
+      const { sessionId, plan } = action.payload;
+      if (!plan) {
+        delete state.sessionPlanStates[sessionId];
+      } else {
+        state.sessionPlanStates[sessionId] = plan;
+      }
+    },
+
     setMediaModels(state, action: PayloadAction<{
       image: MediaModel[];
       video: MediaModel[];
@@ -1724,10 +1791,14 @@ const coworkSlice = createSlice({
       state.mediaSelection = {};
       state.pendingMediaStatusUpdates = {};
       state.pendingSteers = {};
+      state.stopRequests = {};
       state.rejectedSteers = {};
     },
   },
   extraReducers: builder => {
+    builder.addCase(setCurrentAgentId, (state, action) => {
+      if (state.homeDraftDirectory?.agentId !== action.payload) delete state.homeDraftDirectory;
+    });
     builder.addCase(resetAccountSessionData, state => ({ ...initialState, config: state.config, isCoworkActive: state.isCoworkActive }));
   },
 });
@@ -1743,7 +1814,11 @@ export const {
   setCurrentSession,
   finishSessionNavigation,
   setDraftPrompt,
+  setHomeDraftDirectory,
   setSteerDraft,
+  setSteerDelivery,
+  beginStopRequest,
+  markStopUnconfirmed,
   addPendingSteer,
   updateSteerStatus,
   removePendingSteer,
@@ -1761,6 +1836,7 @@ export const {
   removeDraftBrowserAnnotationBatch,
   clearDraftBrowserAnnotationBatches,
   addSession,
+  applyRemoteCompletionRead,
   updateSessionStatus,
   setMessageTurnUsage,
   updateSessionGoal,
@@ -1808,6 +1884,7 @@ export const {
   setDraftKitIds,
   setDraftSkillIds,
   setDraftCollaborationMode,
+  updateSessionPlanState,
   clearMediaAccountState,
   setMediaModels,
   setMediaSelection,

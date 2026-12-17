@@ -95,6 +95,11 @@ const SURROGATE_PREFLIGHT_TOKENS_PER_CHAR = 0.75;
 const SURROGATE_CHUNK_TOKENS_PER_CHAR = 1.0;
 const SINGLE_DIGIT_BPE_MODEL_RE = /qwen|qwq/i;
 const PLAN_PROVIDER_ID = 'lobsterai-server';
+const ZHIYUN_GATEWAY_HOSTS = new Set([
+  'openapi.youdao.com',
+  'openapi-idc.youdao.com',
+]);
+const DEEPSEEK_DISABLED_REASONING_EFFORTS = new Set(['off', 'none']);
 const PLAN_DEEPSEEK_FLASH_MODELS = new Set([
   'deepseek-flash',
   'deepseek-flash-youdaoinner',
@@ -107,6 +112,62 @@ function isPlanDeepSeekFlash(provider, model) {
   return provider === PLAN_PROVIDER_ID
     && typeof model === 'string'
     && PLAN_DEEPSEEK_FLASH_MODELS.has(model.toLowerCase());
+}
+
+function isZhiyunGatewayUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!ZHIYUN_GATEWAY_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    return parsed.pathname === '/llmgateway' || parsed.pathname.startsWith('/llmgateway/');
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekOfficialUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase() === 'api.deepseek.com';
+  } catch {
+    return false;
+  }
+}
+
+function isAliyunDashScopeUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase().endsWith('.aliyuncs.com');
+  } catch {
+    return false;
+  }
+}
+
+function isOpenRouterUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekModelId(rawModel) {
+  if (typeof rawModel !== 'string') return false;
+  const trimmed = rawModel.trim().toLowerCase();
+  if (!trimmed) return false;
+  const base = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+  return base.startsWith('deepseek');
+}
+
+function isDisabledReasoningEffortValue(value) {
+  return typeof value === 'string'
+    && DEEPSEEK_DISABLED_REASONING_EFFORTS.has(value.trim().toLowerCase());
+}
+
+function isOffReasoningEffortValue(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'off';
 }
 const W3C_TRACE_ID_RE = /^[0-9a-f]{32}$/i;
 const INVALID_W3C_TRACE_ID = '0'.repeat(32);
@@ -250,11 +311,25 @@ export function resolveModelCompat(
   providerApi,
   catalogCompat,
   route,
+  preserveCatalogCompat = false,
 ) {
   const inheritProviderCompat = !providerApi
     || normalizeProtocol(providerApi) === normalizeProtocol(modelApi);
+  const isZhiyunDeepSeek = modelApi === OPENAI_COMPLETIONS_API
+    && isZhiyunGatewayUrl(modelBaseUrl)
+    && isDeepSeekModelId(route?.model);
   const compat = {
     ...(isRecord(catalogCompat) ? catalogCompat : {}),
+    // Youdao Zhiyun LLM Gateway serves DeepSeek models under DeepSeek's native
+    // thinking/max_tokens/reasoning_content contract, but pi-ai auto-detection
+    // only matches `api.deepseek.com` and provider `deepseek`.
+    ...(isZhiyunDeepSeek
+      ? {
+          maxTokensField: 'max_tokens',
+          requiresReasoningContentOnAssistantMessages: true,
+          thinkingFormat: 'deepseek',
+        }
+      : {}),
     // pi-ai sees the desktop loopback URL and otherwise uses the OpenAI
     // max_completion_tokens field. The Flash plan route honors max_tokens.
     ...(modelApi === OPENAI_COMPLETIONS_API && isPlanDeepSeekFlash(route?.provider, route?.model)
@@ -263,7 +338,11 @@ export function resolveModelCompat(
     ...(isRecord(modelCompat) ? modelCompat : {}),
   };
 
-  if (modelApi === OPENAI_COMPLETIONS_API && !isNativeOpenAIEndpoint(modelBaseUrl)) {
+  if (
+    !preserveCatalogCompat
+    && modelApi === OPENAI_COMPLETIONS_API
+    && !isNativeOpenAIEndpoint(modelBaseUrl)
+  ) {
     if (compat.supportsDeveloperRole === undefined) {
       compat.supportsDeveloperRole = false;
     }
@@ -273,6 +352,126 @@ export function resolveModelCompat(
   }
 
   return compat;
+}
+
+/**
+ * Extract optional `pi-ai` per-model transport metadata (`headers` such as
+ * NVIDIA's `NVCF-POLL-SECONDS`, and `inputLimits` such as image resize caps)
+ * from a matched built-in catalog model entry.
+ *
+ * @param {unknown} catalogModel
+ * @returns {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }}
+ */
+export function extractCatalogModelExtras(catalogModel) {
+  if (!isRecord(catalogModel)) return {};
+  /** @type {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }} */
+  const extras = {};
+  if (isRecord(catalogModel.headers)) {
+    const entries = Object.entries(catalogModel.headers).filter(
+      ([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string',
+    );
+    if (entries.length > 0) {
+      extras.headers = Object.fromEntries(entries);
+    }
+  }
+  if (isRecord(catalogModel.inputLimits)) {
+    extras.inputLimits = catalogModel.inputLimits;
+  }
+  return extras;
+}
+
+/**
+ * Project a built-in `pi-ai` chat model entry into the lightweight discovery
+ * record returned by `listCatalogModels`.
+ *
+ * @param {unknown} rawModel
+ * @returns {{
+ *   id: string;
+ *   name: string;
+ *   api?: string;
+ *   contextWindow?: number;
+ *   maxTokens?: number;
+ *   inputModalities?: Array<'text' | 'image'>;
+ *   reasoning?: boolean;
+ * } | null}
+ */
+export function formatCatalogModelSummary(rawModel) {
+  if (!isRecord(rawModel)) return null;
+  if (rawModel.type !== undefined && rawModel.type !== 'chat') return null;
+  const id = typeof rawModel.id === 'string' ? rawModel.id.trim() : '';
+  if (!id) return null;
+  const name = typeof rawModel.name === 'string' && rawModel.name.trim().length > 0
+    ? rawModel.name.trim()
+    : id;
+  const api = typeof rawModel.api === 'string' && rawModel.api.trim().length > 0
+    ? rawModel.api.trim()
+    : undefined;
+  const contextWindow = Number.isInteger(rawModel.contextWindow) && rawModel.contextWindow > 0
+    ? rawModel.contextWindow
+    : undefined;
+  const maxTokens = Number.isInteger(rawModel.maxTokens) && rawModel.maxTokens > 0
+    ? rawModel.maxTokens
+    : undefined;
+  const inputModalities = Array.isArray(rawModel.input)
+    ? rawModel.input.filter((m) => m === 'text' || m === 'image')
+    : undefined;
+  return {
+    id,
+    name,
+    ...(api ? { api } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
+    ...(rawModel.reasoning === true ? { reasoning: true } : {}),
+  };
+}
+
+const PROBE_SUCCESS_CHUNK_TYPES = new Set([
+  'block-start',
+  'text-delta',
+  'reasoning-delta',
+  'tool-call-delta',
+  'block-end',
+]);
+
+/**
+ * Whether a `StreamChunk` from `PiAiAdapter.stream` proves the upstream provider
+ * accepted the probe request and started emitting response content.
+ *
+ * `toStreamChunks` emits a `usage` chunk immediately before an error `finish`
+ * chunk, so metadata chunks like `usage` must return `false`.
+ *
+ * @param {unknown} chunk
+ * @returns {boolean}
+ */
+export function isProbeSuccessChunk(chunk) {
+  return isRecord(chunk) && typeof chunk.type === 'string' && PROBE_SUCCESS_CHUNK_TYPES.has(chunk.type);
+}
+
+/**
+ * Format a provider connection-probe error safely without echoing `apiKey`.
+ *
+ * @param {unknown} error
+ * @param {string} [apiKey]
+ * @returns {{ status?: number; message: string }}
+ */
+export function formatProviderProbeError(error, apiKey) {
+  const status = isRecord(error) && typeof error.status === 'number' && Number.isInteger(error.status)
+    ? error.status
+    : undefined;
+  let message = isRecord(error) && typeof error.message === 'string' && error.message.trim().length > 0
+    ? error.message.trim()
+    : (error instanceof Error && error.message.trim().length > 0
+        ? error.message.trim()
+        : 'Connection test failed');
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (trimmedKey.length >= 6 && message.includes(trimmedKey)) {
+    message = message.split(trimmedKey).join('[redacted]');
+  }
+  return {
+    ...(status !== undefined ? { status } : {}),
+    message,
+  };
 }
 
 /**
@@ -356,7 +555,7 @@ export function lookupBuiltinCatalogModel(getBuiltinModel, providerCandidates, m
     }
     if (!isRecord(entry)) continue;
     if (entry.type !== undefined && entry.type !== 'chat') continue;
-    if (!isCatalogThinkingMapCompatible(modelApi, entry.api)) continue;
+    if (modelApi !== undefined && !isCatalogThinkingMapCompatible(modelApi, entry.api)) continue;
     return entry;
   }
   return undefined;
@@ -1018,6 +1217,16 @@ export function resolvePreflightOutputReserve({
   return Math.min(desired, maxReserveCap);
 }
 
+// The model's output ceiling is not an input reservation. Leave one preflight
+// reserve for estimation error when possible, but keep the admitted minimum
+// usable near the window boundary. A smaller explicit request always wins.
+export function fitRequestMaxTokens(preflight, defaultMaxTokens, requestedMaxTokens) {
+  const { contextWindow, estimatedInputTokens, reservedOutputTokens } = preflight;
+  const remaining = contextWindow - estimatedInputTokens;
+  const available = Math.max(reservedOutputTokens, remaining - reservedOutputTokens);
+  return Math.min(defaultMaxTokens, requestedMaxTokens ?? defaultMaxTokens, available);
+}
+
 /**
  * Evaluate whether an assembled LLM request fits within the session's active
  * context window before dispatching an upstream HTTP request.
@@ -1346,6 +1555,94 @@ export function applyLobsterAIRequestOptions(payload, thinkingLevel) {
       level: thinkingLevel,
     },
   };
+  if (thinkingLevel === 'off') {
+    delete payload.reasoning_effort;
+    delete payload.reasoning;
+  } else if (isDisabledReasoningEffortValue(payload.reasoning_effort)) {
+    delete payload.reasoning_effort;
+  }
+}
+
+function applyDeepSeekDisabledThinking(payload) {
+  payload.thinking = { type: 'disabled' };
+  delete payload.reasoning_effort;
+  delete payload.reasoning;
+  delete payload.reasoning_content;
+
+  if (Array.isArray(payload.messages)) {
+    let changed = false;
+    const nextMessages = payload.messages.map((message) => {
+      if (!isRecord(message) || (!('reasoning' in message) && !('reasoning_content' in message))) {
+        return message;
+      }
+      changed = true;
+      const copy = { ...message };
+      delete copy.reasoning;
+      delete copy.reasoning_content;
+      return copy;
+    });
+    if (changed) {
+      payload.messages = nextMessages;
+    }
+  }
+}
+
+/**
+ * Normalize invalid disabled `reasoning_effort` values (`"off"` / `"none"`)
+ * for DeepSeek-compatible OpenAI Chat Completions endpoints (DeepSeek official,
+ * Youdao Zhiyun LLM Gateway, models declaring `compat.thinkingFormat: "deepseek"`,
+ * and custom DeepSeek models sending `"off"`).
+ *
+ * @param {Record<string, unknown>} payload
+ * @param {Record<string, unknown> | undefined} model
+ * @returns {boolean}
+ */
+export function normalizeDeepSeekDisabledThinkingPayload(payload, model) {
+  if (!isRecord(payload)) return false;
+  const api = typeof model?.api === 'string' ? model.api.trim().toLowerCase() : '';
+  if (api !== OPENAI_COMPLETIONS_API) return false;
+
+  const baseUrl = typeof model?.baseUrl === 'string' ? model.baseUrl : '';
+  const effectiveModel = typeof payload.model === 'string' && payload.model.trim().length > 0
+    ? payload.model
+    : (typeof model?.id === 'string' ? model.id : '');
+  const isDeepSeek = isDeepSeekModelId(effectiveModel);
+  const isOfficialOrZhiyunDeepSeek = isDeepSeek
+    && (isDeepSeekOfficialUrl(baseUrl) || isZhiyunGatewayUrl(baseUrl));
+  const usesDeepSeekFormat = model?.compat?.thinkingFormat === 'deepseek';
+
+  if (isOfficialOrZhiyunDeepSeek || usesDeepSeekFormat) {
+    const disabledEffort = isDisabledReasoningEffortValue(payload.reasoning_effort);
+    const disabledThinkingWithEffort = isRecord(payload.thinking)
+      && payload.thinking.type === 'disabled'
+      && 'reasoning_effort' in payload;
+    if (!disabledEffort && !disabledThinkingWithEffort) {
+      return false;
+    }
+    applyDeepSeekDisabledThinking(payload);
+    return true;
+  }
+
+  // Custom/third-party DeepSeek models: `"off"` is never valid OpenAI Chat Completions
+  // `reasoning_effort` syntax. Translate to Bailian's `enable_thinking: false` on
+  // DashScope, leave OpenRouter untouched, and use DeepSeek's `thinking: { type: "disabled" }`
+  // on generic OpenAI-compatible DeepSeek gateways.
+  if (isDeepSeek && isOffReasoningEffortValue(payload.reasoning_effort)) {
+    if (isOpenRouterUrl(baseUrl)) {
+      return false;
+    }
+    if (isAliyunDashScopeUrl(baseUrl)) {
+      delete payload.reasoning_effort;
+      if (!('enable_thinking' in payload)) {
+        payload.enable_thinking = false;
+      }
+      return true;
+    }
+    applyDeepSeekDisabledThinking(payload);
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -1380,10 +1677,10 @@ export function omitSyntheticDisabledThinking(payload, modelApi) {
   }
 
   if (api === OPENAI_COMPLETIONS_API) {
-    if (payload.reasoning_effort === 'none') {
+    if (isDisabledReasoningEffortValue(payload.reasoning_effort)) {
       delete payload.reasoning_effort;
     }
-    if (isRecord(payload.reasoning) && payload.reasoning.effort === 'none') {
+    if (isRecord(payload.reasoning) && isDisabledReasoningEffortValue(payload.reasoning.effort)) {
       delete payload.reasoning;
     }
     return;
@@ -1491,12 +1788,21 @@ export function invokeModelApiStream({
   const needsPayloadTransform = Boolean(
     customParams || model?.compat?.requiresStringContent === true,
   );
+  const needsDeepSeekDisabledThinkingGuard =
+    model?.api === OPENAI_COMPLETIONS_API
+    && (
+      model?.compat?.thinkingFormat === 'deepseek'
+      || isDeepSeekOfficialUrl(model?.baseUrl)
+      || isZhiyunGatewayUrl(model?.baseUrl)
+      || isDeepSeekModelId(model?.id)
+    );
 
   if (
     !isKimiK3
     && !resolvedThinkingLevel
     && !shouldOmitSyntheticDisabledThinking
     && !needsPayloadTransform
+    && !needsDeepSeekDisabledThinkingGuard
   ) {
     return apiImpl[method](model, context, options);
   }
@@ -1535,6 +1841,8 @@ export function invokeModelApiStream({
     }
     if (resolvedThinkingLevel) {
       applyLobsterAIRequestOptions(candidate, resolvedThinkingLevel);
+    } else if (needsDeepSeekDisabledThinkingGuard) {
+      normalizeDeepSeekDisabledThinkingPayload(candidate, payloadModel ?? effectiveModel);
     }
   };
 
@@ -1581,26 +1889,38 @@ export function dispatchProviderStream({
   spec,
   protocols,
   apiImplCache,
+  catalogProvider,
   model,
   context,
   options,
   modelRuntimeMeta,
   requestContext,
 }) {
-  const rawTargetApi = typeof model?.api === 'string' && model.api.trim().length > 0
-    ? model.api.trim()
-    : spec.api;
-  const targetApi = protocols[rawTargetApi] ? rawTargetApi : normalizeProtocol(rawTargetApi);
-  let apiImpl = apiImplCache.get(targetApi);
-  if (!apiImpl) {
-    const factory = protocols[targetApi];
-    if (!factory) {
-      throw new Error(
-        `lobster-model-bridge: unsupported protocol "${targetApi}" for model "${spec.provider}/${String(model?.id ?? 'unknown')}"`,
-      );
+  /** @type {{ stream: Function; streamSimple: Function } | undefined} */
+  let apiImpl;
+  if (catalogProvider && !spec.api && typeof catalogProvider[method] === 'function') {
+    // Delegate directly to the built-in pi-ai provider so provider-owned API
+    // wrappers (e.g. OpenCode's `x-opencode-session` header) stay intact.
+    apiImpl = {
+      stream: (m, c, o) => catalogProvider.stream(m, c, o),
+      streamSimple: (m, c, o) => catalogProvider.streamSimple(m, c, o),
+    };
+  } else {
+    const rawTargetApi = typeof model?.api === 'string' && model.api.trim().length > 0
+      ? model.api.trim()
+      : spec.api;
+    const targetApi = protocols[rawTargetApi] ? rawTargetApi : normalizeProtocol(rawTargetApi);
+    apiImpl = apiImplCache.get(targetApi);
+    if (!apiImpl) {
+      const factory = protocols[targetApi];
+      if (!factory) {
+        throw new Error(
+          `lobster-model-bridge: unsupported protocol "${targetApi}" for model "${spec.provider}/${String(model?.id ?? 'unknown')}"`,
+        );
+      }
+      apiImpl = factory();
+      apiImplCache.set(targetApi, apiImpl);
     }
-    apiImpl = factory();
-    apiImplCache.set(targetApi, apiImpl);
   }
   const modelMeta = typeof model?.id === 'string' ? modelRuntimeMeta?.get(model.id) : undefined;
   return invokeModelApiStream({
@@ -1612,6 +1932,28 @@ export function dispatchProviderStream({
     modelMeta,
     requestContext,
   });
+}
+
+/**
+ * Remove untrusted correlation metadata before deriving any of our own.
+ * Match the resolved model endpoint, including the Anthropic origin-only route.
+ */
+export function prepareLobsterRouteHeaders(profile, request, headers) {
+  for (const name of [...headers.keys()]) {
+    if (/^x-lobster(?:ai)?-|^traceparent$|^tracestate$/i.test(name)) headers.delete(name);
+  }
+  const origin = profile?.planProxyOrigin;
+  if (!origin) return false;
+  const target = request?.baseURL;
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+    || profile.provider !== request.provider
+    || !profile.baseURL?.startsWith(origin + '/')
+    || !/^\/v1(?:\/[^/?#]+)?$/.test(profile.baseURL.slice(origin.length))
+    || (target !== profile.baseURL && target !== origin)
+    || new URL(target).origin !== origin) {
+    throw new Error('LobsterAI plan proxy route changed before dispatch');
+  }
+  return true;
 }
 
 /**

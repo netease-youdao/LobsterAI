@@ -111,6 +111,64 @@ internal fun ProfileDisclosure(tint: Color, size: Dp = 12.dp) {
 }
 
 @Composable
+internal fun ProfileAboutRow(title: String, detail: String? = null, subtitle: String? = null, onClick: () -> Unit) {
+    val colors = drawerPalette()
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+        .heightIn(min = 54.dp).padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, color = colors.primary, style = LobsterTypography.Body.copy(fontSize = 15.sp))
+            if (subtitle != null) Text(subtitle, color = colors.secondary, style = LobsterTypography.Caption)
+        }
+        if (detail != null) {
+            Text(detail, Modifier.weight(1f), textAlign = TextAlign.End,
+                color = colors.secondary, style = LobsterTypography.SecondaryBody)
+        }
+        ProfileDisclosure(colors.tertiary)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ProfileOpenSourceCard(language: AppLanguage, openLink: (String) -> Unit) {
+    val colors = drawerPalette()
+    Column(Modifier.fillMaxWidth().profileCard().padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ProfileSymbol(R.drawable.profile_github_mark, 24.dp, colors.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(L10n.text("profile.about.open_source.title", language),
+                    color = colors.primary, style = LobsterTypography.CardTitle)
+                Text(L10n.text("profile.about.open_source.prompt", language),
+                    color = colors.secondary, style = LobsterTypography.SecondaryBody)
+            }
+        }
+        FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.4f) 1 else 2,
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            OpenSourceButton(L10n.text("profile.about.open_source.star", language),
+                R.drawable.profile_star, Color(0xFFFBBF24), Modifier.weight(1f)) {
+                openLink(AppConfiguration.REPOSITORY_URL)
+            }
+            OpenSourceButton(L10n.text("profile.about.open_source.fork", language),
+                R.drawable.profile_repo_forked, colors.primary, Modifier.weight(1f)) {
+                openLink(AppConfiguration.FORK_URL)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenSourceButton(title: String, @DrawableRes icon: Int, tint: Color, modifier: Modifier, onClick: () -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(12.dp)).background(profileCanvas())
+        .clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically) {
+        ProfileSymbol(icon, 16.dp, tint)
+        Text(title, style = LobsterTypography.Emphasis, color = drawerPalette().primary)
+    }
+}
+
+@Composable
 internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, language: String,
     balanceLabel: String, planName: String, languageLabel: String, privacyLabel: String,
     logoutLabel: String, onLanguage: () -> Unit,
@@ -118,7 +176,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
-    beforeClearCache: (() -> Unit)? = null,
+    beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null,
     balance: @Composable () -> Unit) {
     val colors = drawerPalette()
     val secondaryText = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
@@ -202,7 +260,8 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                 ProfileMenuRow(L10n.text("profile.about.title", languageCode), LobsterIconName.InfoCircle, onClick = onAbout)
                 HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
                 ProfileMenuRow(L10n.text("profile.version.format", languageCode).format(BuildConfig.VERSION_NAME),
-                    LobsterIconName.ArrowUpCircle, onClick = onVersion)
+                    LobsterIconName.ArrowUpCircle, onClick = onVersion,
+                    badgeDescription = availableAppVersion?.let { L10n.text("app.update.message", languageCode).format(it) })
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.fillMaxWidth().profileCard()) {
@@ -227,12 +286,13 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
 internal fun ProfileMenuRow(label: String, icon: LobsterIconName, value: String? = null,
     onClick: (() -> Unit)? = null, showChevron: Boolean = true, iconTint: Color? = null,
     trailingIcon: LobsterIconName = LobsterIconName.ChevronRight,
-    symbolLanguage: AppLanguage = AppLanguage.ENGLISH) {
+    symbolLanguage: AppLanguage = AppLanguage.ENGLISH, badgeDescription: String? = null) {
     val colors = drawerPalette()
     val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 400 &&
         LocalDensity.current.fontScale <= 1f
     Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else 54.dp)
         .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+        .then(if (badgeDescription != null) Modifier.semantics { stateDescription = badgeDescription } else Modifier)
         .padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         ProfileRowSymbol(icon, (iconTint ?: colors.primary).copy(alpha = .86f), symbolLanguage)
@@ -249,6 +309,9 @@ internal fun ProfileMenuRow(label: String, icon: LobsterIconName, value: String?
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 140.dp),
                 style = LobsterTypography.SecondaryBody.copy(fontSize = 14.5.sp))
+        }
+        if (badgeDescription != null) {
+            Spacer(Modifier.size(7.dp).background(loginCoral, CircleShape))
         }
         if (showChevron && onClick != null) {
             val tint = if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText

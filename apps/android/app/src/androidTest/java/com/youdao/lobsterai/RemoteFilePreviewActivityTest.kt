@@ -2,6 +2,7 @@ package com.youdao.lobsterai
 
 import android.content.Intent
 import android.graphics.Color
+import android.media.AudioManager
 import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -186,49 +187,80 @@ class RemoteFilePreviewActivityTest {
             text.toByteArray(), listOf(text), "wrapped-name-text")
     }
 
-    @Test fun wavAttachmentStillPlaysInTheAudioPreview() {
-        val samples = 16000
+    private fun checkTonePreview(verify: () -> Unit) {
+        val samples = 8000 * 16
         val wav = java.nio.ByteBuffer.allocate(44 + samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray()); putInt(16)
             putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
             put("data".toByteArray()); putInt(samples * 2)
+            repeat(samples) { putShort((1000 * kotlin.math.sin(it * 2.0 * Math.PI * 440 / 8000)).toInt().toShort()) }
         }.array()
-        val runner = InstrumentationRegistry.getInstrumentation()
-        val ctx = runner.targetContext
-        val dir = File(ctx.cacheDir, "remote-downloads").apply { mkdirs() }
-        val file = File.createTempFile("audio-", ".wav", dir)
-        file.writeBytes(wav)
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
-        val activity = runner.startActivitySync(RemoteFilePreviewActivity.intent(ctx, uri, file.name, "audio/wav")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        try {
-            val label = if (L10n.languageTag == AppLanguage.ENGLISH.languageTag) "Play" else "点击播放"
-            val deadline = android.os.SystemClock.elapsedRealtime() + 8000
-            var button = findLabel(label)
-            while (button == null && android.os.SystemClock.elapsedRealtime() < deadline) {
-                android.os.SystemClock.sleep(100)
-                button = findLabel(label)
-            }
-            while (button != null && !button.isClickable) button = button.parent
-            assertTrue(button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
-            fun findPlayer(view: android.view.View): android.widget.VideoView? {
-                if (view is android.widget.VideoView) return view
-                if (view is android.view.ViewGroup) for (i in 0 until view.childCount) {
-                    findPlayer(view.getChildAt(i))?.let { return it }
-                }
-                return null
-            }
-            var played = false
-            val playDeadline = android.os.SystemClock.elapsedRealtime() + 6000
-            while (!played && android.os.SystemClock.elapsedRealtime() < playDeadline) {
-                runner.runOnMainSync { played = (findPlayer(activity.window.decorView)?.currentPosition ?: 0) > 0 }
-                android.os.SystemClock.sleep(80)
-            }
-            assertTrue("Audio playhead should advance", played)
-        } finally {
-            runner.runOnMainSync { activity.finish() }
-            file.delete()
+        checkArtifactPreview("tone.wav", "audio/wav", "audio", false, wav,
+            listOf(L10n.source("播放"), "0:16", L10n.source("播放进度")), "audio-preview", verify = verify)
+    }
+
+    private fun awaitAudioLabel(label: String) {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+        while (findLabel(label) == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+            android.os.SystemClock.sleep(80)
         }
+        assertTrue("Expected $label", findLabel(label) != null)
+    }
+
+    private fun clickAudioControl(label: String) {
+        var button = findLabel(label)
+        while (button != null && !button.isClickable) button = button.parent
+        assertTrue("Click $label", button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+    }
+
+    @Test fun wavAttachmentStillPlaysInTheAudioPreview() = checkTonePreview {
+        val play = L10n.source("播放")
+        val pause = L10n.source("暂停")
+        clickAudioControl(L10n.source("前进 10 秒"))
+        awaitAudioLabel("0:10")
+        clickAudioControl(L10n.source("后退 10 秒"))
+        awaitAudioLabel("0:00")
+        clickAudioControl(play)
+        awaitAudioLabel(pause)
+        awaitAudioLabel("0:01")
+        clickAudioControl(pause)
+        awaitAudioLabel(play)
+    }
+
+    @Test fun playAfterSkippingToTheEndRestartsFromTheBeginning() = checkTonePreview {
+        val next = L10n.source("前进 10 秒")
+        clickAudioControl(next)
+        awaitAudioLabel("0:10")
+        clickAudioControl(next)
+        clickAudioControl(L10n.source("播放"))
+        awaitAudioLabel("0:01")
+        awaitAudioLabel(L10n.source("暂停"))
+    }
+
+    @Suppress("DEPRECATION")
+    @Test fun audioFocusLossPausesPreviewUntilExplicitReplay() = checkTonePreview {
+        val play = L10n.source("播放")
+        val pause = L10n.source("暂停")
+        val audio = InstrumentationRegistry.getInstrumentation().targetContext.getSystemService(AudioManager::class.java)
+        val other = AudioManager.OnAudioFocusChangeListener { }
+        clickAudioControl(play)
+        awaitAudioLabel(pause)
+        try {
+            assertTrue(audio.requestAudioFocus(other, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            awaitAudioLabel(play)
+        } finally {
+            audio.abandonAudioFocus(other)
+        }
+        clickAudioControl(play)
+        awaitAudioLabel(pause)
+        awaitAudioLabel("0:01")
+    }
+
+    @Test fun corruptAudioFallsBackToFileActions() {
+        val message = if (L10n.languageTag == AppLanguage.ENGLISH.languageTag) "You can save this file" else "你可以将此文件保存"
+        checkArtifactPreview("broken.wav", "audio/wav", "audio", false, "invalid".toByteArray(),
+            listOf(message), "broken-audio")
     }
 
     @Test fun portraitVideoFitsThePageAndPlaysInsideOpaqueMargins() = checkPortraitVideo("portrait.mp4", "video/mp4")
@@ -318,46 +350,101 @@ class RemoteFilePreviewActivityTest {
     }
 
     @Test fun unsupportedVideoOffersSaveAndExternalViewer() {
+        checkFileActions("walkthrough.mp4", "video/mp4", "video", byteArrayOf(0, 1, 2), "video-fallback",
+            if (L10n.languageTag == AppLanguage.ENGLISH.languageTag) "This device cannot play this video codec." else "此设备暂不支持该视频编码。")
+    }
+
+    @Test fun readableOfficeFileKeepsOriginalForSaveOpenAndShare() {
+        val bytes = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(bytes).use { zip ->
+            fun entry(name: String, text: String) {
+                zip.putNextEntry(java.util.zip.ZipEntry(name))
+                zip.write(text.toByteArray())
+                zip.closeEntry()
+            }
+            entry("[Content_Types].xml", """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+                </Types>""")
+            entry("_rels/.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+                </Relationships>""")
+            entry("word/document.xml", """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:r><w:t>Preview sample</w:t></w:r></w:p></w:body></w:document>""")
+        }
+        checkFileActions("sample.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "document", bytes.toByteArray(), "office-actions", inMenu = true, waitForOffice = true)
+    }
+
+    @Test fun jsonPreviewKeepsOriginalForSaveOpenAndShare() {
+        val bytes = """{"title":"周报","count":12}""".toByteArray()
+        checkFileActions("report.json", "application/json", "text", bytes, "json-actions",
+            expected = "report.json", inMenu = true)
+    }
+
+    private fun checkFileActions(name: String, mime: String, kind: String, bytes: ByteArray,
+        screenshot: String, expected: String? = null, inMenu: Boolean = false, waitForOffice: Boolean = false) {
         val english = L10n.languageTag == AppLanguage.ENGLISH.languageTag
         val save = if (english) "Save to Files" else "保存到“文件”"
         val open = if (english) "Open in another app" else "用其他 App 打开"
         val runner = InstrumentationRegistry.getInstrumentation()
         val context = runner.targetContext
-        val bytes = byteArrayOf(0, 1, 2)
         val dir = File(context.cacheDir, "remote-downloads").apply { mkdirs() }
-        val destination = File.createTempFile("saved-video-", ".mp4", dir)
+        val destination = File.createTempFile("saved-", name, dir)
         val destinationUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destination)
         val actions = java.util.concurrent.LinkedBlockingQueue<Intent>()
         val monitor = object : android.app.Instrumentation.ActivityMonitor() {
             override fun onStartActivity(intent: Intent): android.app.Instrumentation.ActivityResult? {
-                if (intent.action !in setOf(Intent.ACTION_CREATE_DOCUMENT, Intent.ACTION_VIEW)) return null
+                if (intent.action !in setOf(Intent.ACTION_CREATE_DOCUMENT, Intent.ACTION_VIEW, Intent.ACTION_CHOOSER)) return null
                 actions.offer(intent)
                 return android.app.Instrumentation.ActivityResult(android.app.Activity.RESULT_OK, Intent().setData(destinationUri))
             }
         }
         runner.addMonitor(monitor)
         try {
-            checkArtifactPreview("walkthrough.mp4", "video/mp4", "video", false, bytes,
-                listOf(if (english) "This device cannot play this video codec." else "此设备暂不支持该视频编码。", save, open), "video-fallback") {
+            checkArtifactPreview(name, mime, kind, false, bytes, listOfNotNull(expected), screenshot, waitForOffice = waitForOffice) {
+                fun click(label: String, toolbar: Boolean = false) {
+                    val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                    // The closing popup can still expose "Share file" when looking for the Share icon.
+                    while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                        var button = findLabel(label, descriptionOnly = toolbar)
+                        while (button != null && !button.isClickable) button = button.parent
+                        if (button?.isEnabled == true &&
+                            button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return
+                        android.os.SystemClock.sleep(50)
+                    }
+                    org.junit.Assert.fail("Could not tap $label")
+                }
                 fun tap(label: String): Intent {
-                    var button = findLabel(label)
-                    while (button != null && !button.isClickable) button = button.parent
-                    assertTrue(button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+                    if (inMenu) click(if (english) "Share" else "分享", toolbar = true)
+                    click(label)
                     return requireNotNull(actions.poll(5, java.util.concurrent.TimeUnit.SECONDS))
                 }
                 val picker = tap(save)
                 org.junit.Assert.assertEquals(Intent.ACTION_CREATE_DOCUMENT, picker.action)
-                org.junit.Assert.assertEquals("walkthrough.mp4", picker.getStringExtra(Intent.EXTRA_TITLE))
-                org.junit.Assert.assertEquals("video/mp4", picker.type)
+                org.junit.Assert.assertEquals(name, picker.getStringExtra(Intent.EXTRA_TITLE))
+                org.junit.Assert.assertEquals(mime, picker.type)
                 val deadline = android.os.SystemClock.elapsedRealtime() + 5000
                 while (destination.length() != bytes.size.toLong() && android.os.SystemClock.elapsedRealtime() < deadline)
                     android.os.SystemClock.sleep(50)
                 org.junit.Assert.assertArrayEquals(bytes, destination.readBytes())
                 val viewer = tap(open)
                 org.junit.Assert.assertEquals(Intent.ACTION_VIEW, viewer.action)
-                org.junit.Assert.assertEquals("video/mp4", viewer.type)
+                org.junit.Assert.assertEquals(mime, viewer.type)
                 assertTrue(viewer.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
                 org.junit.Assert.assertArrayEquals(bytes, context.contentResolver.openInputStream(requireNotNull(viewer.data))!!.use { it.readBytes() })
+                if (inMenu) {
+                    org.junit.Assert.assertNull(findLabel(if (english) "More" else "更多"))
+                    val chooser = tap(if (english) "Share file" else "分享文件")
+                    @Suppress("DEPRECATION")
+                    val share = requireNotNull(chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+                    org.junit.Assert.assertEquals(Intent.ACTION_SEND, share.action)
+                    org.junit.Assert.assertEquals(mime, share.type)
+                    org.junit.Assert.assertEquals(viewer.data, share.clipData?.getItemAt(0)?.uri)
+                    @Suppress("DEPRECATION")
+                    org.junit.Assert.assertEquals(viewer.data, share.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM))
+                    assertTrue(share.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+                }
             }
         } finally {
             runner.removeMonitor(monitor)
@@ -366,7 +453,7 @@ class RemoteFilePreviewActivityTest {
     }
 
     private fun checkArtifactPreview(name: String, mime: String, kind: String, copyOnly: Boolean, bytes: ByteArray,
-        labels: List<String>, screenshot: String, verify: () -> Unit = {}) {
+        labels: List<String>, screenshot: String, waitForOffice: Boolean = false, verify: () -> Unit = {}) {
         val runner = InstrumentationRegistry.getInstrumentation()
         val context = runner.targetContext
         val dir = File(context.cacheDir, "remote-downloads").apply { mkdirs() }
@@ -376,6 +463,20 @@ class RemoteFilePreviewActivityTest {
         val activity = runner.startActivitySync(RemoteFilePreviewActivity.intent(context, uri, name, mime,
             previewKind = kind, copyOnly = copyOnly, sizeBytes = bytes.size.toLong()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         try {
+            if (waitForOffice) {
+                fun loaded(view: android.view.View): Boolean = when (view) {
+                    is cn.jingzhuan.lib.office.OfficePreviewView -> view.pageCount > 0
+                    is android.view.ViewGroup -> (0 until view.childCount).any { loaded(view.getChildAt(it)) }
+                    else -> false
+                }
+                val deadline = android.os.SystemClock.elapsedRealtime() + 8000
+                var ready = false
+                while (!ready && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    runner.runOnMainSync { ready = loaded(activity.window.decorView) }
+                    if (!ready) android.os.SystemClock.sleep(80)
+                }
+                assertTrue("Expected rendered pages for $name", ready)
+            }
             labels.forEach { label ->
                 val deadline = android.os.SystemClock.elapsedRealtime() + 8000
                 while (findLabel(label) == null && android.os.SystemClock.elapsedRealtime() < deadline) android.os.SystemClock.sleep(100)
@@ -400,15 +501,73 @@ class RemoteFilePreviewActivityTest {
         } finally { bitmap.recycle() }
     }
 
-    private fun findLabel(value: String): android.view.accessibility.AccessibilityNodeInfo? {
+    private fun findLabel(value: String, descriptionOnly: Boolean = false): android.view.accessibility.AccessibilityNodeInfo? {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         if (android.os.Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.clearCache()
         fun find(node: android.view.accessibility.AccessibilityNodeInfo?): android.view.accessibility.AccessibilityNodeInfo? {
-            if (node == null || node.text?.toString()?.contains(value) == true || node.contentDescription?.toString() == value) return node
+            if (node == null || node.contentDescription?.toString() == value ||
+                (!descriptionOnly && node.text?.toString()?.contains(value) == true)) return node
             for (i in 0 until node.childCount) find(node.getChild(i))?.let { return it }
             return null
         }
         return find(instrumentation.uiAutomation.rootInActiveWindow)
+    }
+
+    @Test fun csvSwitchesBetweenTableAndOriginalText() {
+        val english = L10n.languageTag == AppLanguage.ENGLISH.languageTag
+        val source = if (english) "Text" else "原文"
+        val table = if (english) "Table" else "表格"
+        val body = "项目,数量\n\"测试,含逗号\",12"
+        checkArtifactPreview("sample.csv", "text/csv", "text", false,
+            body.toByteArray(), listOf(source), "csv-preview", waitForOffice = true) {
+            fun tap(label: String, expected: String) {
+                var button = findLabel(label)
+                while (button != null && !button.isClickable) button = button.parent
+                assertTrue(button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+                val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                while (findLabel(expected) == null && android.os.SystemClock.elapsedRealtime() < deadline)
+                    android.os.SystemClock.sleep(80)
+                assertTrue("Expected $expected", findLabel(expected) != null)
+            }
+            tap(source, body)
+            tap(table, source)
+        }
+    }
+
+    @Test fun csvWithOnlyMimeTypeOpensAsTable() {
+        checkArtifactPreview("report", "text/csv", "text", false, "a,b\n1,2".toByteArray(),
+            emptyList(), "csv-mime-only", waitForOffice = true)
+    }
+
+    @Test fun invalidOfficeFileKeepsSaveAndExternalOpen() {
+        val english = L10n.languageTag == AppLanguage.ENGLISH.languageTag
+        checkArtifactPreview("broken.docx", "application/octet-stream", "document", false, byteArrayOf(1, 2, 3),
+            listOf(if (english) "Save to Files" else "保存到“文件”", if (english) "Open in another app" else "用其他 App 打开"),
+            "invalid-office")
+    }
+
+    @Test fun oversizedMarkdownPagesForwardAndBackAsPlainText() {
+        val section = TextPreviewPage.PAGE_BYTES
+        val bytes = (0 until 64).joinToString("") {
+            "# Section $it".padEnd(section - 1, 'a') + "\n"
+        }.toByteArray()
+        checkArtifactPreview("large.md", "text/markdown", "markdown", false, bytes,
+            listOf("1 / 64", "# Section 0"), "preview-paged-text") {
+            val english = L10n.languageTag == AppLanguage.ENGLISH.languageTag
+            org.junit.Assert.assertNull(findLabel(if (english) "Source" else "源码"))
+            fun move(label: String, page: Int) {
+                var button = findLabel(label)
+                while (button != null && !button.isClickable) button = button.parent
+                assertTrue(button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+                val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                while (findLabel("# Section $page") == null && android.os.SystemClock.elapsedRealtime() < deadline)
+                    android.os.SystemClock.sleep(80)
+                assertTrue(findLabel("# Section $page") != null)
+                assertTrue(findLabel("${page + 1} / 64") != null)
+            }
+            move(if (english) "Next section" else "下一段", 1)
+            move(if (english) "Previous section" else "上一段", 0)
+        }
     }
 
     @Test fun markdownAboveRenderingLimitOpensInSourceOnlyMode() {

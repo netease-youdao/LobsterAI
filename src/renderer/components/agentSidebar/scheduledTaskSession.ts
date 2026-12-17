@@ -1,3 +1,5 @@
+import type { CoworkSessionSummary } from '../../types/cowork';
+
 const LEGACY_SCHEDULED_TASK_TITLE_RE = /^(\[(?:定时|cron)\])\s+/i;
 
 export const hasLegacyScheduledTaskTitle = (title: string): boolean => {
@@ -18,3 +20,11 @@ export const getScheduledTaskDisplayTitle = (title: string): string => {
   const displayTitle = title.replace(LEGACY_SCHEDULED_TASK_TITLE_RE, '').trim();
   return displayTitle || title;
 };
+
+// Only a persisted task binding proves a conversation belongs to the scheduler.
+// Legacy title prefixes alone can also be entered by users.
+export const isAgentSidebarSessionVisible = (session: CoworkSessionSummary, showScheduled = true): boolean => (
+  showScheduled || !session.scheduledTaskId?.trim()
+  || Boolean(session.parentSessionId?.trim())
+  || session.pinned
+);

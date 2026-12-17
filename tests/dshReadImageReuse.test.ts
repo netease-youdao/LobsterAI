@@ -2,6 +2,8 @@ import { createRequire } from 'node:module';
 
 import { describe, expect, test } from 'vitest';
 
+import { dsh } from '../package.json';
+
 type Block = {
   type: 'text' | 'image';
   text?: string;
@@ -11,7 +13,7 @@ type Block = {
 };
 type Message = { role: 'tool' | 'user'; content: Block[] };
 const { projectRepeatedImageReads: project, collectImageOffloadTargets: collect } = createRequire(import.meta.url)(
-  '../scripts/dsh-patches/0.2.2-rc.5/14-reuse-read-images.cjs',
+  `../scripts/dsh-patches/${dsh.version}/14-reuse-read-images.cjs`,
 ) as {
   projectRepeatedImageReads: (messages: Message[]) => Message[];
   collectImageOffloadTargets: (

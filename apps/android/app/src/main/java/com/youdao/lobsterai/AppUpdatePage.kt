@@ -2,6 +2,7 @@ package com.youdao.lobsterai
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -21,6 +22,12 @@ private enum class UpdateStore(val channel: String?, val detailsUrl: String, var
     GOOGLE_PLAY(null, MARKET_DETAILS, "com.android.vending"),
 }
 
+// Match the store we will open, even when it differs from the APK's build channel.
+internal fun appUpdateChannel(installer: String?, channel: String): String =
+    UpdateStore.entries.firstOrNull { installer in it.packages }?.channel
+        ?: UpdateStore.entries.firstOrNull { it.channel == channel }?.channel
+        ?: "official"
+
 internal data class UpdatePage(val url: String, val storePackage: String? = null)
 
 internal fun appUpdatePages(appId: String, installer: String?, channel: String): List<UpdatePage> = buildList {
@@ -36,13 +43,13 @@ internal fun appUpdatePages(appId: String, installer: String?, channel: String):
 }
 
 @Suppress("DEPRECATION")
-internal fun openAppUpdatePage(activity: Activity): Boolean {
-    val appId = activity.packageName
-    val installer = try {
+internal fun appInstaller(context: Context): String? {
+    val appId = context.packageName
+    return try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            activity.packageManager.getInstallSourceInfo(appId).installingPackageName
+            context.packageManager.getInstallSourceInfo(appId).installingPackageName
         } else {
-            activity.packageManager.getInstallerPackageName(appId)
+            context.packageManager.getInstallerPackageName(appId)
         }
     } catch (_: PackageManager.NameNotFoundException) {
         null
@@ -51,8 +58,10 @@ internal fun openAppUpdatePage(activity: Activity): Boolean {
     } catch (_: IllegalArgumentException) {
         null
     }
+}
 
-    return appUpdatePages(appId, installer, BuildConfig.UMENG_CHANNEL).any { page ->
+internal fun openAppUpdatePage(activity: Activity): Boolean {
+    return appUpdatePages(activity.packageName, appInstaller(activity), BuildConfig.UMENG_CHANNEL).any { page ->
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(page.url)).setPackage(page.storePackage)
         if (page.storePackage == XIAOMI_MARKET) {
             // Xiaomi's self-update contract requires both flags for its market details activity.

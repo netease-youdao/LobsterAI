@@ -20,6 +20,9 @@ export interface ActiveSkin {
   baseThemeId?: string;
   boundThemeId?: string;
   presentation?: SkinPresentation;
+  /** Runtime hint from main only. Never read from a skin manifest or persisted. */
+  softwareCompositing?: boolean;
+  staticParticles?: boolean;
   assets: Partial<Record<SkinAssetSlotValue, SkinAssetReference>>;
 }
 
@@ -168,6 +171,10 @@ const getRendererSkinApi = (): RendererSkinApi | null => {
   return window.electron?.skin ?? null;
 };
 
+// A 16-megapixel RGBA surface alone takes 64 MiB, before compositing.
+// Keep the full artwork but avoid continuously repainting it on the CPU.
+const SOFTWARE_ANIMATION_PIXEL_LIMIT = 16 * 1024 * 1024;
+
 class SkinService {
   async getActive(): Promise<ActiveSkin | null> {
     const api = getRendererSkinApi();
@@ -176,7 +183,12 @@ class SkinService {
     if (isRecord(result) && result.success === false) {
       throw new Error(readString(result, ['error', 'message']) ?? 'Failed to load active skin');
     }
-    return normalizeActiveSkin(result);
+    const skin = normalizeActiveSkin(result);
+    if (!skin || !result.success || result.softwareCompositing !== true) return skin;
+    const backdrop = result.activeSkin?.assets?.[SkinAssetSlot.WorkspaceBackdrop];
+    const staticParticles = backdrop?.url && backdrop.url === skin.assets[SkinAssetSlot.WorkspaceBackdrop]?.url
+      && backdrop.width * backdrop.height > SOFTWARE_ANIMATION_PIXEL_LIMIT;
+    return { ...skin, softwareCompositing: true, ...(staticParticles ? { staticParticles: true } : {}) };
   }
 
   async list(): Promise<ActiveSkin[]> {
@@ -247,3 +259,22 @@ class SkinService {
 }
 
 export const skinService = new SkinService();
+
+// Observe the same symptom with and without a custom skin. No animation loop,
+// page contents, asset URLs or script attribution are needed for diagnostics.
+const LONG_FRAME = 'long-animation-frame';
+export function observeSkinFrameDelays(active: boolean): (() => void) | undefined {
+  if (typeof PerformanceObserver === 'undefined' || !PerformanceObserver.supportedEntryTypes?.includes(LONG_FRAME)) return;
+  let nextReport = 0;
+  const observer = new PerformanceObserver(list => {
+    if (document.hidden || performance.now() < nextReport) return;
+    const longest = list.getEntries().reduce((max, entry) => Math.max(max, entry.duration), 0);
+    if (longest < 200) return;
+    nextReport = performance.now() + 60_000;
+    try {
+      window.electron?.log?.fromRenderer?.('warn', 'Skin', `Long animation frame active=${active} durationMs=${Math.round(longest)}`);
+    } catch { /* The preload may already be gone during navigation. */ }
+  });
+  observer.observe({ type: LONG_FRAME });
+  return () => observer.disconnect();
+}

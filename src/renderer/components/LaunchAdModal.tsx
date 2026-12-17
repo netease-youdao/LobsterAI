@@ -19,7 +19,11 @@ import {
   resolveLaunchAdWidth,
 } from './launchAdFrequency';
 import SidebarAdBannerHtml from './SidebarAdBannerHtml';
-import { type ClientBanner, isHtmlSidebarBanner } from './sidebarAdBannerState';
+import {
+  type ClientBanner,
+  hasClientBannerLink,
+  isHtmlSidebarBanner,
+} from './sidebarAdBannerState';
 import { logSidebarExperienceDiagnostic } from './sidebarExperienceDiagnostics';
 import { useClientBanners } from './useSidebarAdBanners';
 
@@ -135,13 +139,14 @@ const LaunchAdModal: React.FC<LaunchAdModalProps> = ({ enabled, onOpenChange, on
   }, [banner, closing]);
 
   const openLink = useCallback(() => {
-    if (!banner || closing) return;
+    if (!banner || closing || !hasClientBannerLink(banner)) return;
     void openClientBannerLink(banner);
     close();
   }, [banner, close, closing]);
 
   if (!banner) return null;
 
+  const clickable = hasClientBannerLink(banner);
   const htmlBanner = isHtmlSidebarBanner(banner);
   const aspectRatio = banner.imageWidth && banner.imageHeight
     ? `${banner.imageWidth} / ${banner.imageHeight}`
@@ -165,20 +170,22 @@ const LaunchAdModal: React.FC<LaunchAdModalProps> = ({ enabled, onOpenChange, on
         style={{ width: resolveLaunchAdWidth(banner) }}
       >
         <div
-          role="button"
-          tabIndex={0}
-          onClick={openLink}
-          onKeyDown={(event) => {
+          role={clickable ? 'button' : undefined}
+          tabIndex={clickable ? 0 : undefined}
+          onClick={clickable ? openLink : undefined}
+          onKeyDown={clickable ? (event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
               openLink();
             }
-          }}
-          className="relative block w-full cursor-pointer overflow-hidden rounded-2xl shadow-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+          } : undefined}
+          className={`relative block w-full overflow-hidden rounded-2xl shadow-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
+            clickable ? 'cursor-pointer' : 'cursor-default'
+          }`}
           style={htmlBanner ? undefined : { aspectRatio }}
         >
           {htmlBanner ? (
-            <SidebarAdBannerHtml html={banner.htmlContent ?? ''} />
+            <SidebarAdBannerHtml html={banner.htmlContent ?? ''} clickable={clickable} />
           ) : (
             <img
               src={banner.imageUrl}

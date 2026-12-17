@@ -7,8 +7,10 @@ import {
   DSH_HOST_BUNDLE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
   DshHostPhase,
+  DshPluginHealth,
   DshPluginPanelKind,
   DshPluginSurface,
+  DshPluginUpdateKind,
 } from '../../../shared/dshEngine/hostConstants';
 import {
   type DshPluginEntry,
@@ -160,11 +162,33 @@ export function resolveSidebarDirectVisibleCount(
   return Math.max(0, safeMax - 1);
 }
 
-export function resolveSidebarPluginPlacement(
+export const PluginListFilter = {
+  All: 'all',
+  Attention: 'attention',
+  Updatable: 'updatable',
+} as const;
+export type PluginListFilter = typeof PluginListFilter[keyof typeof PluginListFilter];
+
+export const PluginCardStatusTone = {
+  Danger: 'danger',
+  Warning: 'warning',
+  Primary: 'primary',
+  Neutral: 'neutral',
+} as const;
+export type PluginCardStatusTone = typeof PluginCardStatusTone[keyof typeof PluginCardStatusTone];
+
+export interface PluginCardStatusBadge {
+  tone: PluginCardStatusTone;
+  labelKey: string;
+  tooltipKey?: string;
+}
+
+export const SIDEBAR_SEARCH_THRESHOLD = 6;
+
+function collectSidebarEligiblePlugins(
   orderedPlugins: readonly DshPluginEntry[],
-  maxSlots: number = MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
-): Record<string, SidebarPluginPlacement> {
-  const eligiblePluginNames: string[] = [];
+): DshPluginEntry[] {
+  const eligible: DshPluginEntry[] = [];
   const seenPanelKeys = new Set<string>();
   for (const plugin of orderedPlugins) {
     if (plugin.managed || !plugin.enabled || plugin.isThemePlugin) continue;
@@ -173,12 +197,26 @@ export function resolveSidebarPluginPlacement(
     const panelKey = getDshPluginPanelKey({ panelId, panelKind: plugin.panelKind });
     if (seenPanelKeys.has(panelKey)) continue;
     seenPanelKeys.add(panelKey);
-    eligiblePluginNames.push(plugin.name);
+    eligible.push(plugin);
   }
-  const directVisibleCount = resolveSidebarDirectVisibleCount(eligiblePluginNames.length, maxSlots);
+  return eligible;
+}
+
+export function getSidebarOrderablePlugins(
+  orderedPlugins: readonly DshPluginEntry[],
+): DshPluginEntry[] {
+  return collectSidebarEligiblePlugins(orderedPlugins);
+}
+
+export function resolveSidebarPluginPlacement(
+  orderedPlugins: readonly DshPluginEntry[],
+  maxSlots: number = MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
+): Record<string, SidebarPluginPlacement> {
+  const eligible = collectSidebarEligiblePlugins(orderedPlugins);
+  const directVisibleCount = resolveSidebarDirectVisibleCount(eligible.length, maxSlots);
   const placement: Record<string, SidebarPluginPlacement> = {};
-  eligiblePluginNames.forEach((name, index) => {
-    placement[name] =
+  eligible.forEach((plugin, index) => {
+    placement[plugin.name] =
       index < directVisibleCount
         ? SidebarPluginPlacement.Pinned
         : SidebarPluginPlacement.Overflow;
@@ -203,32 +241,52 @@ export function partitionSidebarPluginPanels(
   };
 }
 
+export function pinPluginToSidebarOrder(
+  orderedNames: readonly string[],
+  targetName: string,
+): string[] {
+  const normalized = sanitizeDshPluginOrder(orderedNames);
+  const index = normalized.indexOf(targetName);
+  if (index <= 0) {
+    return normalized;
+  }
+  return [targetName, ...normalized.slice(0, index), ...normalized.slice(index + 1)];
+}
+
+/**
+ * Reorders only the sidebar-eligible subset within `orderedNames`, leaving
+ * non-panel and disabled plugins anchored in their existing slots.
+ */
+export function applySidebarPanelSuborder(
+  orderedNames: readonly string[],
+  nextPanelNames: readonly string[],
+): string[] {
+  const normalized = sanitizeDshPluginOrder(orderedNames);
+  const validSet = new Set(normalized);
+  const reorderedSubset = sanitizeDshPluginOrder(nextPanelNames).filter((name) => validSet.has(name));
+  if (reorderedSubset.length <= 1) {
+    return normalized;
+  }
+  const subsetSet = new Set(reorderedSubset);
+  let cursor = 0;
+  return normalized.map((name) => (subsetSet.has(name) ? reorderedSubset[cursor++] : name));
+}
+
 export function getSidebarPluginPanels(
   plugins: readonly DshPluginEntry[],
   language: 'zh' | 'en',
   t: (key: string) => string,
 ): SidebarPluginPanelItem[] {
-  const result: SidebarPluginPanelItem[] = [];
-  const seenPanelKeys = new Set<string>();
-  for (const plugin of plugins) {
-    if (plugin.managed || !plugin.enabled || plugin.isThemePlugin) continue;
-    const panelId = plugin.panelId?.trim();
-    if (!panelId) continue;
-    const panelKey = getDshPluginPanelKey({ panelId, panelKind: plugin.panelKind });
-    if (seenPanelKeys.has(panelKey)) continue;
-    seenPanelKeys.add(panelKey);
-    result.push({
-      name: plugin.name,
-      panelId,
-      ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
-      title: resolvePluginDisplayTitle(plugin, language, t),
-      ...(plugin.icon ? { icon: plugin.icon } : {}),
-      ...(resolvePluginDisplayDescription(plugin, language)
-        ? { description: resolvePluginDisplayDescription(plugin, language) }
-        : {}),
-    });
-  }
-  return result;
+  return collectSidebarEligiblePlugins(plugins).map((plugin) => ({
+    name: plugin.name,
+    panelId: plugin.panelId!.trim(),
+    ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
+    title: resolvePluginDisplayTitle(plugin, language, t),
+    ...(plugin.icon ? { icon: plugin.icon } : {}),
+    ...(resolvePluginDisplayDescription(plugin, language)
+      ? { description: resolvePluginDisplayDescription(plugin, language) }
+      : {}),
+  }));
 }
 
 export function buildDshEmbeddedPluginHash(options: {
@@ -308,10 +366,29 @@ export function resolveHostPhaseLabelKey(phase: string | undefined): string {
   }
 }
 
-export function canOpenEmbeddedPluginPanel(
-  plugin: Pick<DshPluginEntry, 'enabled' | 'panelId' | 'isThemePlugin'> | null | undefined,
+export function hasPluginIssue(
+  plugin: Pick<DshPluginEntry, 'health' | 'errorCode' | 'errorMessage'> | null | undefined,
 ): boolean {
-  return Boolean(plugin?.enabled && plugin.panelId?.trim() && !plugin.isThemePlugin);
+  return Boolean(
+    plugin
+    && (
+      plugin.health === DshPluginHealth.Failed
+      || plugin.health === DshPluginHealth.Partial
+      || Boolean(plugin.errorCode)
+      || Boolean(plugin.errorMessage?.trim())
+    ),
+  );
+}
+
+export function canOpenEmbeddedPluginPanel(
+  plugin: Pick<DshPluginEntry, 'enabled' | 'panelId' | 'isThemePlugin' | 'health'> | null | undefined,
+): boolean {
+  return Boolean(
+    plugin?.enabled
+    && plugin.panelId?.trim()
+    && !plugin.isThemePlugin
+    && plugin.health !== DshPluginHealth.Failed,
+  );
 }
 
 export function hasEmbeddablePluginPanel(
@@ -325,7 +402,7 @@ export function canOpenInFullDshView(
 ): boolean {
   return Boolean(
     plugin?.enabled
-    && plugin.surface === DshPluginSurface.WebOnly
+    && (plugin.surface === DshPluginSurface.WebOnly || plugin.surface === DshPluginSurface.Hybrid)
     && !hasEmbeddablePluginPanel(plugin),
   );
 }
@@ -397,6 +474,109 @@ export function resolveInspectProblemMessage(
     default:
       return result.reason || t('dshPluginsInspectFailed');
   }
+}
+
+export function resolvePluginSourceLabelKey(
+  plugin: Pick<DshPluginEntry, 'official' | 'update' | 'specifier'>,
+): string {
+  if (plugin.official) return 'official';
+  if (plugin.update === DshPluginUpdateKind.Registry) return 'dshPluginsSourceNpmShort';
+  if (plugin.update === DshPluginUpdateKind.Git) return 'dshPluginsSourceGitShort';
+  const spec = plugin.specifier.trim();
+  if (spec.startsWith('file:') || spec.startsWith('/') || spec.startsWith('~') || /^[a-zA-Z]:[\\/]/.test(spec)) {
+    return 'dshPluginsSourceLocalShort';
+  }
+  return 'dshPluginsSourceCustomShort';
+}
+
+export function resolvePluginSurfaceLabelKey(
+  plugin: Pick<DshPluginEntry, 'surface' | 'panelId' | 'isThemePlugin'>,
+): string {
+  if (plugin.isThemePlugin) return 'dshPluginsBadgeWebTheme';
+  if (hasEmbeddablePluginPanel(plugin)) return 'dshPluginsSurfaceHybrid';
+  if (plugin.surface === DshPluginSurface.WebOnly) return 'dshPluginsBadgeWebOnly';
+  return 'dshPluginsSurfaceNative';
+}
+
+export function resolvePluginCardStatus(options: {
+  plugin: Pick<DshPluginEntry, 'health' | 'errorCode' | 'isThemePlugin'>;
+  pendingRestart: boolean;
+  checkFailed: boolean;
+  hasBlockedNewer: boolean;
+  hasIncompatibleStable: boolean;
+  showWebOnlyBadge: boolean;
+  hasSidebarOverflow: boolean;
+  sidebarPlacement?: SidebarPluginPlacement;
+}): PluginCardStatusBadge | null {
+  const {
+    plugin,
+    pendingRestart,
+    checkFailed,
+    hasBlockedNewer,
+    hasIncompatibleStable,
+    showWebOnlyBadge,
+    hasSidebarOverflow,
+    sidebarPlacement,
+  } = options;
+
+  if (plugin.health === DshPluginHealth.Failed) {
+    return { tone: PluginCardStatusTone.Danger, labelKey: 'dshPluginHealth_failed' };
+  }
+  if (plugin.health === DshPluginHealth.Partial) {
+    return { tone: PluginCardStatusTone.Danger, labelKey: 'dshPluginHealth_partial' };
+  }
+  if (plugin.errorCode) {
+    return { tone: PluginCardStatusTone.Danger, labelKey: 'dshPluginsBadgeError' };
+  }
+  if (pendingRestart) {
+    return { tone: PluginCardStatusTone.Warning, labelKey: 'dshPluginsBadgePendingRestart' };
+  }
+  if (checkFailed) {
+    return { tone: PluginCardStatusTone.Danger, labelKey: 'dshPluginsBadgeCheckFailed' };
+  }
+  if (hasBlockedNewer) {
+    return {
+      tone: PluginCardStatusTone.Warning,
+      labelKey: hasIncompatibleStable
+        ? 'dshPluginsBadgeIncompatibleUpdate'
+        : 'dshPluginsBadgePrereleaseOnly',
+    };
+  }
+  if (plugin.health === DshPluginHealth.Starting) {
+    return { tone: PluginCardStatusTone.Warning, labelKey: 'dshPluginHealth_starting' };
+  }
+  if (plugin.health === DshPluginHealth.Unverified) {
+    return { tone: PluginCardStatusTone.Neutral, labelKey: 'dshPluginHealth_unverified' };
+  }
+  if (showWebOnlyBadge) {
+    return {
+      tone: PluginCardStatusTone.Warning,
+      labelKey: plugin.isThemePlugin ? 'dshPluginsBadgeWebTheme' : 'dshPluginsBadgeWebOnly',
+      tooltipKey: 'dshPluginsWebOnlyTooltip',
+    };
+  }
+  if (hasSidebarOverflow && sidebarPlacement === SidebarPluginPlacement.Pinned) {
+    return {
+      tone: PluginCardStatusTone.Primary,
+      labelKey: 'dshPluginsSidebarPinnedBadge',
+      tooltipKey: 'dshPluginsSidebarPinnedTooltip',
+    };
+  }
+  return null;
+}
+
+export function matchesPluginSearch(
+  plugin: Pick<DshPluginEntry, 'name'>,
+  query: string,
+  title: string,
+  description?: string,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  if (title.toLowerCase().includes(needle)) return true;
+  if (plugin.name.toLowerCase().includes(needle)) return true;
+  if (description && description.toLowerCase().includes(needle)) return true;
+  return false;
 }
 
 export function resolveMutationErrorMessage(

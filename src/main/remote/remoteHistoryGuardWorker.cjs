@@ -12,6 +12,19 @@ if (isMainThread) {
   // This preload runs only inside the child. Do not let encoding start before the guard.
   Atomics.wait(ready, 0, 0, 5000);
   if (Atomics.load(ready, 0) !== 1) stop();
+  // The guard is a preload. A PID (or the guard alone) says nothing about
+  // loading SQLite and installing the job handler in the actual entry point.
+  if (process.env.LOBSTERAI_HISTORY_READY === '1') {
+    function onListener(event) {
+      if (event !== 'message') return;
+      process.off('newListener', onListener);
+      setImmediate(() => {
+        if (!process.connected || !process.listenerCount('message')) return stop();
+        process.send({ historyReady: true });
+      });
+    }
+    process.on('newListener', onListener);
+  }
 } else {
   try {
     const pipe = new Socket({ fd: 4, readable: true, writable: false });

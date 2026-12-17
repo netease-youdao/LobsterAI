@@ -8,6 +8,7 @@ import type { RemoteAgentSummary, RemoteOwner } from '../../shared/remote/consta
 import { type LanguageType,setLanguage } from '../i18n';
 import { sameOwner } from './canonical';
 import { type ArtifactProjectionJob,projectRemoteArtifacts } from './remoteArtifactProjection';
+import { type DeliveryOutcomeRecord, FILE_DELIVERY_OUTCOME_PREFIX, parseDeliveryOutcomeRecord, projectDeliveryOutcomes } from './remoteDeliveryOutcome';
 import { questionSessionSql, remoteQuestionEvidenceDigest } from './remoteQuestionEvidence';
 import type { ReplyModelPresetNames } from './remoteReplyModel';
 import { RemoteStore } from './remoteStore';
@@ -18,7 +19,7 @@ export interface ProjectionWork {
   questionEvidenceDigest?: string;
   modelPresetNames?: ReplyModelPresetNames;
   replyModelLabelSupported?: boolean;
-  deletions?: boolean; taskCredits?: boolean; taskCreditsSourceVersion?: string; agent: RemoteAgentSummary | null; approval: boolean; questions: boolean; input: boolean; files: boolean; reply: boolean;
+  permissionDefault?: string; deletions?: boolean; taskCredits?: boolean; taskCreditsSourceVersion?: string; agent: RemoteAgentSummary | null; approval: boolean; questions: boolean; input: boolean; files: boolean; reply: boolean;
 }
 /** Runs only in a worker: consistent source read, bounded disk materialization, then projection. */
 function materialize(work: ProjectionWork): { revision: number; sourceSeq: number; targetSourceSeq: number; digest: string } {
@@ -89,6 +90,7 @@ function materialize(work: ProjectionWork): { revision: number; sourceSeq: numbe
         for (const id of runIds) copy('local_execution_origin', 'SELECT * FROM local_execution_origin WHERE session_id=? AND run_id=?', [work.sessionId, id]);
         for (const id of messageIds) copy('remote_state', 'SELECT * FROM remote_state WHERE key LIKE ?', [`desktopAsset:${id}:%`]);
         copy('remote_state', "SELECT * FROM remote_state WHERE key LIKE 'fileOutput:%' AND json_valid(value) AND json_extract(value,'$.localSessionId')=?", [work.sessionId]);
+        copy('remote_state', `SELECT * FROM remote_state WHERE key LIKE '${FILE_DELIVERY_OUTCOME_PREFIX}%' AND json_valid(value) AND json_extract(value,'$.localSessionId')=?`, [work.sessionId]);
         const artifacts = source.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_local_artifacts'").get();
         if (artifacts) {
           // Preserve foreign-key checks: materialize artifact parents before their session relations.
@@ -108,7 +110,15 @@ function materialize(work: ProjectionWork): { revision: number; sourceSeq: numbe
     store.setAgentSummaryResolver(() => work.agent);
     const jobs = store.entries<ArtifactProjectionJob & { owner: RemoteOwner; environment: string; deviceId: string }>('fileOutput:')
       .map(row => row.value).filter(job => sameOwner(job.owner, work.owner) && job.deviceId === work.deviceId && job.environment === work.environment);
-    store.setArtifactProjectionResolver((_id, messageId) => projectRemoteArtifacts(jobs, messageId));
+    const outcomes = store.entries<unknown>(FILE_DELIVERY_OUTCOME_PREFIX)
+      .map(row => parseDeliveryOutcomeRecord(row.value))
+      .filter((record): record is DeliveryOutcomeRecord => Boolean(
+        record && sameOwner(record.owner, work.owner) && record.deviceId === work.deviceId && record.environment === work.environment,
+      ));
+    store.setArtifactProjectionResolver((_id, messageId) => {
+      const projected = projectRemoteArtifacts(jobs, messageId);
+      return outcomes.length ? [...projected, ...projectDeliveryOutcomes(projected, outcomes, messageId)] : projected;
+    });
     store.transaction(() => { store.project(work.sessionId); store.pruneReplyContents(work.sessionId); });
     const targetSourceSeq = store.sync(work.sessionId)!.source_seq;
     budget();

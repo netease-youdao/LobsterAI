@@ -21,7 +21,7 @@ function prepare(db: Database.Database, sql: string): Database.Statement {
   return statement;
 }
 type Probe = { fingerprint: string; encoder_version: number; manual_retry_at: number };
-export type RecoveryCandidate = RemoteLiveCandidate & { repair?: boolean; annotationCheck?: boolean };
+export type RecoveryCandidate = RemoteLiveCandidate & { repair?: boolean; annotationCheck?: boolean; history?: boolean; inventoryOnly?: boolean; historyDigest?: string; expectedProjectionRevision?: string; expectedSnapshotVersion?: string };
 
 /** Persistent, bounded recovery admission; source revisions and sealed publications are never rewritten. */
 export class RemoteLiveRecovery {
@@ -34,9 +34,12 @@ export class RemoteLiveRecovery {
     const key = `${scope}:${localId}`, cursor = this.cursors.get(key) || '';
     const rows = prepare(this.ledger.db, `SELECT object_key FROM availability_faults
       WHERE scope=? AND local_id=? AND object_key>? AND (object_key LIKE 'message:%' OR object_key LIKE 'tool:%')
-      ORDER BY object_key LIMIT ?`).all(scope, localId, cursor, PageSize) as Array<{ object_key: string }>;
+      ORDER BY object_key LIMIT ?`).all(scope, localId, cursor, PageSize + 1) as Array<{ object_key: string }>;
     if (this.cursors.size >= 1024 && !this.cursors.has(key)) this.cursors.delete(this.cursors.keys().next().value!);
-    if (rows.length === PageSize) this.cursors.set(key, rows.at(-1)!.object_key); else this.cursors.delete(key);
+    if (rows.length > PageSize) {
+      rows.pop();
+      this.cursors.set(key, rows.at(-1)!.object_key);
+    } else this.cursors.delete(key);
     const toolKey = `${key}:tools`, toolCursor = this.cursors.get(toolKey) || '';
     const tools = prepare(this.ledger.db, 'SELECT tool_id FROM availability_tool_refresh WHERE scope=? AND local_id=? AND tool_id>? ORDER BY tool_id LIMIT ?')
       .all(scope, localId, toolCursor, PageSize) as Array<{ tool_id: string }>;
@@ -130,9 +133,9 @@ export class RemoteLiveRecovery {
         .get(localId, evidence.messageId) as { revision: number; deleted: number; type: string } | undefined;
       if (!source || source.deleted || !['tool_use','tool_result'].includes(source.type) || String(source.revision) !== evidence.sourceRevision || !/^[A-Za-z0-9_-]{1,64}$/u.test(evidence.toolId))
         throw new Error('REMOTE_LIVE_ENCODER_CONTEXT_CHANGED');
-      // Triggers already maintain the authoritative tool revision, including large metadata.
-      if (!prepare(core, 'SELECT 1 FROM remote_live_tools WHERE session_id=? AND tool_id=?').get(localId, evidence.toolId))
-        throw new Error('REMOTE_LIVE_TOOL_IDENTITY_MISSING');
+      // Pre-upgrade tool rows may have no revision yet, especially with metadata too large for a header scan.
+      prepare(core, 'INSERT INTO remote_live_tools VALUES(?,?,1) ON CONFLICT(session_id,tool_id) DO NOTHING')
+        .run(localId, evidence.toolId);
       // This runs before sealing the message publication. A crash before queuing leaves the message
       // unacknowledged, so encoding repeats; a queued tool must always see its repaired source index.
       prepare(core, `INSERT INTO remote_live_tool_sources VALUES(?,?,?) ON CONFLICT(session_id,message_id)

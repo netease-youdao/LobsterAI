@@ -47,6 +47,7 @@ export interface AgentSidebarAgentNode extends AgentSidebarAgentSummary {
   canCollapseTasks: boolean;
   isLoadingTasks: boolean;
   hasLoadError: boolean;
+  hasRunningTask: boolean;
   tasks: AgentSidebarTaskNode[];
 }
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { TDX_MCP_PROD_URL, TDX_MCP_TEST_URL } from '../../shared/mcp/constants';
 import { NeteaseMail } from '../../shared/neteaseMail/constants';
 import { neteaseMailEntry, qichachaEntry, selectMarketplaceRegistry } from '../data/mcpRegistry';
 import type { McpRegistryEntry, McpServerConfig } from '../types/mcp';
@@ -77,6 +78,23 @@ describe('curated connector marketplace', () => {
       [NeteaseMail.RegistryId, 'connector-icons/netease-mail.png'],
       ['connector-feishu', 'connector-icons/connector-feishu.png'],
     ]);
+  });
+
+  test('resolves Tongdaxin endpoint per environment even for legacy catalog entries', () => {
+    const legacyTdx = {
+      id: 'tdx',
+      name: 'Tongdaxin',
+      category: 'data-api',
+      transportType: 'http',
+      url: 'https://txmcp.tdx.com.cn:3001/txmcp',
+      auth: 'oauth',
+      enabled: true,
+      sortOrder: 20,
+    };
+    expect(selectMarketplaceRegistry([legacyTdx], true)[0]?.connector?.url).toBe(TDX_MCP_TEST_URL);
+    expect(selectMarketplaceRegistry([legacyTdx], false)[0]?.connector?.url).toBe(TDX_MCP_PROD_URL);
+    expect(selectMarketplaceRegistry(undefined, true).find(entry => entry.id === 'tdx')?.connector?.url).toBe(TDX_MCP_TEST_URL);
+    expect(selectMarketplaceRegistry(undefined, false).find(entry => entry.id === 'tdx')?.connector?.url).toBe(TDX_MCP_PROD_URL);
   });
 });
 

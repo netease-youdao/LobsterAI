@@ -1,0 +1,30 @@
+<resources>
+    <string name="desktop_history_scheduled">Desktop schedules</string>
+    <string name="desktop_history_im">IM history</string>
+    <string name="desktop_history_read">Read-only history</string>
+    <string name="desktop_history_failed">Failed</string>
+    <string name="desktop_history_success">Completed</string>
+    <string name="desktop_history_skipped">Skipped</string>
+    <string name="desktop_history_stopped">Stopped</string>
+    <string name="desktop_history_missed">Undelivered</string>
+    <string name="desktop_history_partial">Partial result</string>
+    <string name="desktop_history_empty">No synced records yet</string>
+    <string name="desktop_history_more">Load more</string>
+    <string name="desktop_history_retry">Retry</string>
+    <string name="desktop_history_close">Close</string>
+    <string name="desktop_history_none">Status only</string>
+    <string name="desktop_history_error">Could not load history</string>
+    <string name="desktop_history_device">Run on desktop</string>
+    <string name="desktop_history_ask">Ask about this result…</string>
+    <string name="desktop_history_open">Continue conversation</string>
+    <string name="desktop_history_send">Send</string>
+    <string name="desktop_history_hint">A regular task will quote this result, shortened if needed. The schedule and deliveries stay unchanged.</string>
+    <string name="desktop_history_control">To ask about this result, enable remote control on the computer and grant access.</string>
+    <string name="desktop_history_offline">Offline. Your draft is saved. Send it manually when connected.</string>
+    <string name="desktop_history_unsent">This question is unsent. Copy it into the existing conversation to keep editing.</string>
+    <string name="desktop_history_pending">Unable to confirm the conversation yet. Try again shortly or reopen history.</string>
+    <string name="desktop_history_im_create">New task from this exchange</string>
+    <string name="desktop_history_im_hint">The new task will quote this exchange and sync normally. No message will be sent to IM.</string>
+    <string name="desktop_history_im_ask">What should the new task do?</string>
+    <string name="desktop_history_im_send">Start task</string>
+</resources>

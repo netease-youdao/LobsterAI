@@ -1,8 +1,10 @@
-import { BrowserWindow, ipcMain, protocol } from 'electron';
+import { app, BrowserWindow, ipcMain, protocol } from 'electron';
 
 import {
+  SkinAssetSlot,
   type SkinBackdropVisibility,
   SkinIpc,
+  SkinParticleDensity,
   SkinProtocol,
   SkinRecordStatus,
 } from '../../shared/skin/constants';
@@ -36,6 +38,7 @@ export const notifySkinChanged = (): void => {
 };
 
 export function registerSkinElectronIntegration(store: SkinStore): void {
+  let lastAppearance: string | undefined;
   protocol.handle(SkinProtocol.Scheme, createSkinProtocolHandler({
     rootDir: store.rootDir,
     resolveAsset: (skinId, slot) => store.resolveProtocolAsset(skinId, slot),
@@ -43,10 +46,22 @@ export function registerSkinElectronIntegration(store: SkinStore): void {
 
   ipcMain.handle(SkinIpc.GetActive, async (): Promise<SkinGetActiveResponse> => {
     try {
+      const started = performance.now();
       const activeSkin = await store.getActive();
+      // Correlate slow starts with rendering load without logging names,
+      // local paths, prompts, artwork or user/skin identifiers.
+      const background = activeSkin?.assets[SkinAssetSlot.WorkspaceBackdrop];
+      const compositing = app.getGPUFeatureStatus().gpu_compositing;
+      const appearance = `active=${!!activeSkin} backdrop=${background?.width ?? 0}x${background?.height ?? 0}`
+        + ` particles=${activeSkin?.presentation?.effects?.particleDensity ?? SkinParticleDensity.None} compositing=${compositing}`;
+      if (lastAppearance !== appearance) {
+        lastAppearance = appearance;
+        console.log(`[Skin] ${appearance} lookupMs=${Math.round(performance.now() - started)}`);
+      }
       return {
         success: true,
         activeSkin: activeSkin ? presentSkin(activeSkin) : null,
+        softwareCompositing: compositing?.endsWith('_software') === true,
       };
     } catch (error) {
       console.error('[Skin] failed to load active skin:', error);

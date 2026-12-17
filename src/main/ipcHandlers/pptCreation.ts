@@ -2,10 +2,14 @@ import { ipcMain, nativeImage } from 'electron';
 
 import { type PptAssetRequest, PptCreationIpc } from '../../shared/pptCreation/constants';
 import { PptCover, type PptCoverExportRequest,PptCoverIpc, type PptCoverRequest } from '../../shared/pptCreation/cover';
+import type { TemplateRequest } from '../../shared/pptCreation/library';
 import { composeCover, readCoverTemplate } from '../libs/pptCoverPackage';
 import type { PptCreationStore } from '../libs/pptCreationStore';
+import { PptTemplateLibrary, type TemplateEnvironment } from '../libs/pptTemplateLibrary';
 
-export function registerPptCreationHandlers(store: PptCreationStore): void {
+export function registerPptCreationHandlers(store: PptCreationStore, environment: TemplateEnvironment): void {
+  const library = new PptTemplateLibrary(environment);
+  ipcMain.handle(PptCreationIpc.Library, (_event, request: TemplateRequest) => library.run(request));
   ipcMain.handle(PptCreationIpc.GetCatalog, () => store.getCatalog());
   ipcMain.handle(PptCreationIpc.GetAsset, (_event, request: PptAssetRequest) => store.getAsset(request));
   const template = async (request: PptCoverRequest) => {

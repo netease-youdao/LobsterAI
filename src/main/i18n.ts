@@ -13,6 +13,7 @@
  */
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
+import { modelGatewayTranslations } from '../shared/cowork/modelGateway';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
 import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
@@ -29,6 +30,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
     coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     coworkOutputNoProgress: '模型续写时再次达到输出上限，仍未生成答复，本轮已停止。',
+    coworkOutputLimitReached: '本轮已达到输出上限，已生成的内容会保留。发送“继续”可接着生成。',
     remoteDecisionDesktopTitle: '需要确认操作',
     remoteDecisionDesktopSummary: '请在电脑查看完整操作并处理。',
     remoteDecisionReadDirectoryTitle: '查看当前工作目录',
@@ -101,6 +103,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: '无法访问本机远程凭据文件，请检查文件权限和磁盘后重新检查。',
     remoteInitializationUnavailable: '本机远程模块未能初始化，请重新检查或联系技术支持。',
     ...messageEditTranslations.zh,
+    ...modelGatewayTranslations.zh,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: '连接器授权',
     mcpQichachaTitle: '连接企查查',
@@ -317,6 +320,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
+    dshPluginLocalApprovalRequired: '此插件操作需要在桌面端使用工作区写入权限并单独确认。',
+    dshPluginConfirmOperation: '该插件可能发送项目数据或调用外部模型并产生费用。请核对本次操作和参数。',
+    dshPluginTasksRunning: '请等待任务结束后再重启并应用更新。',
+    dshPluginStageFailed: '无法验证当前版本或准备候选版本。请确认插件已启用并正常运行，检查网络和磁盘空间后重试。',
+    dshPluginChangeUnavailable: '当前无法修改插件，请先处理待生效的更新或退出基础模式。',
     dshPluginModelUnavailable: '所选插件模型（{model}）当前不可用，请检查对应插件状态或在模型选择器中切换其他模型。',
     serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
@@ -359,6 +367,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     skillChatReadOnly: '只读会话无法安装技能。',
     agentRulesChatSavePermission: '将对话中确认的角色与规则保存到当前智能体专属的 SOUL.md，不会影响工作目录或其他智能体。',
     agentRulesChatReadOnly: '只读会话无法修改当前智能体的角色与规则。',
+    deliverFileReadOnly: '只读会话无法写入或交付文件。',
+    deliverFileOutsideWorkspace: '将文件交付到当前工作目录之外的位置（例如桌面）。',
     skillErrInvalidSource:
       '无效的技能来源。支持 owner/repo、仓库链接、npm 包名、ClawHub 链接或 GitHub tree/blob 链接。',
     skillErrClawhubNotFound: '在 ClawHub 上未找到该技能，请检查链接是否正确。',
@@ -372,6 +382,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       '当前团队身份与登录凭证不一致。相关图片和视频任务已停止轮询，请重新登录或重新选择团队身份后再试。',
     enterpriseAccountContextMismatchConfirm: '知道了',
+    terminalCloseTitle: '要关闭终端「{title}」吗？',
+    terminalCloseDetail: '终端中可能有任务正在运行，关闭后将终止这些任务。',
+    terminalKeep: '保留终端',
+    terminalEnd: '结束并关闭',
     authAccountChanged: '登录账号已发生变化，请重试。',
     authLoginRequired: '请先登录后再试。',
     mediaTaskAccountMismatch: '该媒体任务属于其他账号，无法操作。',
@@ -645,6 +659,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
     coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     coworkOutputNoProgress: 'The model reached the output limit again while continuing. This turn stopped without an answer.',
+    coworkOutputLimitReached: 'This turn reached the output limit. Any output has been kept. Send “Continue” to resume.',
     remoteDecisionDesktopTitle: 'Confirm this action',
     remoteDecisionDesktopSummary: 'Review and respond to the full request on your computer.',
     remoteDecisionReadDirectoryTitle: 'Read current directory',
@@ -717,6 +732,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: 'Local remote credential files cannot be accessed. Check file permissions and disk access, then check again.',
     remoteInitializationUnavailable: 'The local remote module could not initialize. Check again or contact support.',
     ...messageEditTranslations.en,
+    ...modelGatewayTranslations.en,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: 'Connector authorization',
     mcpQichachaTitle: 'Connect Qichacha',
@@ -953,6 +969,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
       'Agent tool calling is not enabled for this model yet.',
     serverModelAgenticNotReady:
       'This model is still undergoing agent capability validation. Please try again later.',
+    dshPluginLocalApprovalRequired: 'Use a desktop session with workspace write access and confirm this plugin action.',
+    dshPluginConfirmOperation: 'This plugin may send project data or incur additional model charges. Review the action and arguments.',
+    dshPluginTasksRunning: 'Wait for active tasks to finish before restarting to apply updates.',
+    dshPluginStageFailed: 'Could not verify or stage this update. Check plugin health, disk space and network connectivity.',
+    dshPluginChangeUnavailable: 'Cannot change plugins. Resolve staged updates or exit base mode first.',
     dshPluginModelUnavailable:
       'The selected plugin model ({model}) is currently unavailable. Check the plugin status or choose another model.',
     coworkErrorModelStreamEmptySseData:
@@ -995,6 +1016,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     skillChatReadOnly: 'Skill installation requires a writable session.',
     agentRulesChatSavePermission: 'Save the confirmed role and rules to this agent\'s private SOUL.md without touching the working folder or other agents.',
     agentRulesChatReadOnly: 'Updating this agent\'s role and rules requires a writable session.',
+    deliverFileReadOnly: 'Delivering files requires a writable session.',
+    deliverFileOutsideWorkspace: 'Deliver a file to a location outside the current working folder (such as Desktop).',
     skillErrInvalidSource:
       'Invalid skill source. Use owner/repo, repo URL, npm package spec, ClawHub URL, or a GitHub tree/blob URL.',
     skillErrClawhubNotFound: 'Skill not found on ClawHub. Please check the URL.',
@@ -1008,6 +1031,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       'Your team identity no longer matches the login credentials. Related image and video polling has stopped. Sign in again or choose a team identity before retrying.',
     enterpriseAccountContextMismatchConfirm: 'OK',
+    terminalCloseTitle: 'Close terminal “{title}”?',
+    terminalCloseDetail: 'Closing will terminate any tasks still running in this terminal.',
+    terminalKeep: 'Keep open',
+    terminalEnd: 'Terminate and close',
     authAccountChanged: 'The signed-in account changed. Try again.',
     authLoginRequired: 'Sign in and try again.',
     mediaTaskAccountMismatch: 'This media task belongs to another account.',

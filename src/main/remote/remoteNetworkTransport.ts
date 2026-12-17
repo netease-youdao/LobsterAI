@@ -1,7 +1,8 @@
-import { type ChildProcess, fork } from 'child_process';
+import type { ChildProcess, fork, ForkOptions } from 'child_process';
 import { randomUUID } from 'crypto';
 
 import { RemoteTelemetryEvent as TelemetryEvent } from '../../shared/remote/telemetry';
+import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../libs/supervisedProcess';
 import { RemoteNetworkError } from './remoteNetworkError';
 import {
   remoteNetworkBinaryDownload,
@@ -9,7 +10,7 @@ import {
   remoteNetworkCapacities as capacities,
   RemoteNetworkFailure as Failure,
   remoteNetworkFailureValue,
-  type RemoteNetworkLane as Lane,
+  RemoteNetworkLane as Lane,
   RemoteNetworkLimit as Limit,
   RemoteNetworkMessage as Message,
   type RemoteNetworkRequestBody,
@@ -26,6 +27,7 @@ import { captureRemoteTelemetry, type RemoteTelemetryRequestTracker } from './re
 import { currentRemoteTelemetryRequest, withRemoteTelemetryRequest } from './remoteTelemetryTransport';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
+type NetworkChild = ChildProcess | SupervisedProcess;
 interface BodyAdmission { bytes: number; snapshot(): RemoteNetworkRequestBody }
 function admitBody(url: string, options: RequestInit): BodyAdmission {
   const body = options.body;
@@ -44,10 +46,20 @@ function admitBody(url: string, options: RequestInit): BodyAdmission {
   return { bytes: 4 * Math.ceil(length / 3), snapshot: () => ({ bodyEncoding: RemoteNetworkBodyEncoding.Base64,
     body: Buffer.from(buffer, offset, length).toString('base64') }) };
 }
-interface QueuedRequest { lane: Lane; bytes: number; start(): void; cancel(): void }
+const MAX_QUEUE = 64;
+const RESERVED_REQUESTS = capacities[Lane.Control];
+const RESERVED_BYTES = 128 * 1024;
+interface QueuedRequest { lane: Lane; bytes: number; urgent: boolean; start(): void; cancel(): void }
+
+/** Use the existing control permits. A backlog of sync receipts must not block ticket renewal or command polling. */
+function isConnectionControl(url: string): boolean {
+  return /^\/api\/remote\/v[124]\/(?:capabilities|device-connections|connection-tickets|devices\/[^/]+\/commands\/(?:claim|unresolved))$/u
+    .test(new URL(url).pathname);
+}
 interface Pending {
   lane: Lane; resolve(response: Response): void; reject(error: Error): void;
   cancel(error?: RemoteNetworkError): void; binary: boolean;
+  message?: Record<string, unknown>;
   admittedAt: number; workerPid?: number; dispatchedAt?: number; transportStartedAt?: number; queueWaitMs: number;
   finishDiagnostic: ReturnType<typeof remotePerformance.begin>; diagnosticFinished?: boolean;
   workerTiming?: { transportMs?: number; replyDeliveryMs?: number };
@@ -96,10 +108,11 @@ class NetworkSocket implements RemoteSocket {
 }
 /** One lazy, bounded network process per desktop profile. It has no core DB, tool or token-refresh access. */
 export class RemoteNetworkTransport {
-  private child: ChildProcess | null = null;
-  private retiring: ChildProcess | null = null;
+  private child: NetworkChild | null = null;
+  private retiring: NetworkChild | null = null;
   private retirementObserver: ReturnType<typeof setInterval> | null = null;
-  private starting: Promise<ChildProcess> | null = null;
+  private starting: Promise<NetworkChild> | null = null;
+  private abortStartup: (() => void) | null = null;
   private epoch = 0;
   private startingEpoch = 0;
   private readonly pending = new Map<string, Pending>();
@@ -113,12 +126,12 @@ export class RemoteNetworkTransport {
   private readonly starts: number[] = [];
   private readonly queue: QueuedRequest[] = [];
   private workerDiagnostic: ReturnType<typeof remotePerformance.begin> | null = null;
-  private readonly killTimes = new WeakMap<ChildProcess, number>();
+  private readonly killTimes = new WeakMap<NetworkChild, number>();
   private draining = false;
-  constructor(private readonly spawn: typeof fork = fork, private readonly filename = remoteWorkerPath(RemoteWorkerFile.Network)) {}
-  private async ensure(): Promise<ChildProcess> {
-    if (this.child?.connected) return this.child;
+  constructor(private readonly spawn?: typeof fork, private readonly filename = remoteWorkerPath(RemoteWorkerFile.Network)) {}
+  private async ensure(): Promise<NetworkChild> {
     if (this.starting && this.startingEpoch === this.epoch) return this.starting;
+    if (this.child?.connected) return this.child;
     const epoch = this.epoch; this.startingEpoch = epoch;
     const starting = (async () => {
       // Foreground requests never wait indefinitely for a lost exit event.
@@ -132,26 +145,57 @@ export class RemoteNetworkTransport {
       }
       this.starts.push(now);
       const telemetry = captureRemoteTelemetry({ role: 'network', worker_instance_id: randomUUID() });
-      let child: ChildProcess;
+      let child: NetworkChild;
       const finishDiagnostic = remotePerformance.begin(PerformanceStage.NetworkWorker);
-      try { child = this.spawn(this.filename, [], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-        execArgv: [`--max-old-space-size=${Limit.WorkerMemoryMb}`], stdio: ['ignore','ignore','ignore','ipc'], serialization: 'json' });
+      const options: ForkOptions = { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        execArgv: [`--max-old-space-size=${Limit.WorkerMemoryMb}`], stdio: ['ignore','ignore','ignore','ipc'], serialization: 'json' };
+      try {
+        child = this.spawn ? this.spawn(this.filename, [], options) : new SupervisedProcess({ fork: this.filename, options });
       } catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); telemetry.emit(TelemetryEvent.WorkerExit, { phase: 'starting', reason: 'WORKER_SPAWN_ERROR' }); throw error; }
       this.child = child; this.lastAlive = this.lastWatchdogCheck = performance.now(); this.recoveryDeadline = null;
       this.workerReady = false; this.workerTelemetry = telemetry; this.workerDiagnostic = finishDiagnostic;
-      remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Spawn, { workerPid: child.pid, activeCount: this.pending.size, queuedCount: this.queue.length, reason: PerformanceReason.Spawn });
-      telemetry.emit(TelemetryEvent.WorkerRestart, { phase: 'starting', outcome: 'started', reason: 'STATE_CHANGED' });
-      child.on('message', message => { if (this.child === child) this.receive(message); });
+      const spawned = (syncMs?: number): void => {
+        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Spawn, { workerPid: child.pid, activeCount: this.pending.size,
+          queuedCount: this.queue.length, reason: PerformanceReason.Spawn, syncMs, elapsedMs: performance.now() - now });
+        telemetry.emit(TelemetryEvent.WorkerRestart, { phase: 'starting', outcome: 'started', reason: 'STATE_CHANGED' });
+      };
+      child.on('message', (message: unknown) => { if (this.child === child) this.receive(message); });
       child.once('error', () => {
         remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Instant, { workerPid: child.pid, reason: PerformanceReason.ChildError, outcome: PerformanceOutcome.Failed });
         this.failed(child, 'WORKER_SPAWN_ERROR');
       });
-      child.once('exit', code => {
+      child.once('exit', (code: number | null) => {
         const killedAt = this.killTimes.get(child);
         remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Exit, { workerPid: child.pid, exitCode: code ?? undefined,
           ...(killedAt !== undefined ? { killToExitMs: performance.now() - killedAt } : {}), reason: PerformanceReason.WorkerExit });
         this.failed(child, 'WORKER_EXIT');
       });
+      if (child instanceof SupervisedProcess) {
+        child.once('spawn', spawned);
+        // The request stays cancellable in pending until the worker has actually
+        // installed its listener. Never queue a stale request behind CreateProcess.
+        await new Promise<void>((resolve, reject) => {
+          const abort = (): void => {
+            cleanup();
+            reject(new RemoteNetworkError(Failure.WorkerUnavailable));
+          };
+          const ready = (): void => {
+            if (!this.workerReady || this.child !== child) return;
+            cleanup();
+            resolve();
+          };
+          const timer = setTimeout(() => this.failed(child, 'WORKER_WATCHDOG'), PROCESS_START_TIMEOUT_MS);
+          const cleanup = (): void => {
+            clearTimeout(timer);
+            child.off('message', ready);
+            this.abortStartup = null;
+          };
+          this.abortStartup = abort;
+          child.on('message', ready);
+        });
+        if (this.child !== child || this.epoch !== epoch) throw new RemoteNetworkError(Failure.Cancelled);
+        this.lastWatchdogCheck = performance.now();
+      } else spawned();
       this.watchdog = setInterval(() => {
         if (this.child !== child) return;
         const checkedAt = performance.now(), checkIntervalMs = checkedAt - this.lastWatchdogCheck;
@@ -182,8 +226,9 @@ export class RemoteNetworkTransport {
     this.starting = starting;
     try { return await starting; } finally { if (this.starting === starting) this.starting = null; }
   }
-  private failed(child: ChildProcess, reason: string): void {
+  private failed(child: NetworkChild, reason: string): void {
     if (this.child !== child) return;
+    this.abortStartup?.();
     this.workerTelemetry?.emit(TelemetryEvent.WorkerExit, { phase: 'exit', reason, outcome: reason === 'WORKER_DISPOSE' ? 'cancelled' : 'failed' });
     this.workerTelemetry = null;
     const diagnosticReason = reason === 'WORKER_DISPOSE' ? PerformanceReason.Dispose : reason === 'WORKER_WATCHDOG' ? PerformanceReason.Watchdog
@@ -195,11 +240,13 @@ export class RemoteNetworkTransport {
       { reason: diagnosticReason, workerPid: child.pid, lastAliveAgeMs: performance.now() - this.lastAlive, activeCount: this.pending.size, queuedCount: this.queue.length });
     this.workerDiagnostic = null;
     this.child = null; if (this.watchdog) clearInterval(this.watchdog); this.watchdog = null;
-    if (child.pid && child.exitCode === null && child.signalCode === null) {
+    if (child instanceof SupervisedProcess ? !child.closed : child.pid && child.exitCode === null && child.signalCode === null) {
       this.retiring = child;
       child.once('exit', () => this.finishRetirement(child));
-      this.retirementObserver = setInterval(() => this.observeRetirement(), 1000);
-      this.retirementObserver.unref?.();
+      if (!(child instanceof SupervisedProcess)) {
+        this.retirementObserver = setInterval(() => this.observeRetirement(), 1000);
+        this.retirementObserver.unref?.();
+      }
       this.killTimes.set(child, performance.now());
       try { child.kill('SIGKILL'); } catch { /* Keep the exact child fenced until absence is confirmed. */ }
     }
@@ -214,7 +261,7 @@ export class RemoteNetworkTransport {
     }
     remoteDiagnosticLog(TelemetryEvent.WorkerExit, { lane: 'transport', reason: 'DEPENDENCY_UNAVAILABLE' }, 'warn');
   }
-  private finishRetirement(child: ChildProcess): void {
+  private finishRetirement(child: NetworkChild): void {
     if (this.retiring !== child) return;
     const killedAt = this.killTimes.get(child);
     remotePerformance.event(PerformanceStage.WorkerRetirement, PerformanceEvent.Exit, { workerPid: child.pid, reason: PerformanceReason.WorkerExit,
@@ -225,7 +272,7 @@ export class RemoteNetworkTransport {
   }
   private observeRetirement(): void {
     const child = this.retiring;
-    if (!child) return;
+    if (!child || child instanceof SupervisedProcess) return;
     if (child.exitCode !== null || child.signalCode !== null) { this.finishRetirement(child); return; }
     if (!child.pid) return;
     try { process.kill(child.pid, 0); }
@@ -239,7 +286,8 @@ export class RemoteNetworkTransport {
     if (!child?.connected) throw new RemoteNetworkError(Failure.WorkerUnavailable);
     try {
       // false is Node's queued-write backpressure, not a failed send. Request/frame counts bound retained bytes.
-      child.send(message, error => { if (error) this.failed(child, 'WORKER_IPC_FAILURE'); });
+      if (child instanceof SupervisedProcess) child.send(message);
+      else child.send(message, error => { if (error) this.failed(child, 'WORKER_IPC_FAILURE'); });
     } catch { this.failed(child, 'WORKER_IPC_FAILURE'); throw new RemoteNetworkError(Failure.IpcFailed); }
   }
   private readWorkerTiming(request: Pending, message: any): void {
@@ -393,18 +441,39 @@ export class RemoteNetworkTransport {
         if (this.child?.connected) { try { this.send({ type: Message.Cancel, id }); } catch { /* Worker failure rejects and releases every pending slot. */ } }
       };
       const aborted = (): void => cancel();
-      this.pending.set(id, { lane, binary, resolve, reject, cancel, admittedAt: performance.now(), queueWaitMs, finishDiagnostic: remotePerformance.begin(PerformanceStage.NetworkRequest), cancelled: false, dispatched: false, transportStarted: false, telemetry, removeAbort: () => signal?.removeEventListener('abort', aborted) });
+      this.pending.set(id, { lane, binary, resolve, reject, cancel, admittedAt: performance.now(), queueWaitMs,
+        message: { type: Message.Fetch, id, url, method: options.method || 'GET', headers, ...body },
+        finishDiagnostic: remotePerformance.begin(PerformanceStage.NetworkRequest),
+        cancelled: false, dispatched: false, transportStarted: false, telemetry, removeAbort: () => signal?.removeEventListener('abort', aborted) });
       signal?.addEventListener('abort', aborted, { once: true });
       if (signal?.aborted) cancel();
       if (!this.pending.has(id)) return;
-      void this.ensure().then(() => {
-        if (!this.pending.has(id)) return;
-        if (this.pending.get(id)!.cancelled) { this.pending.delete(id); signal?.removeEventListener('abort', aborted); this.drain(); return; }
-        this.pending.get(id)!.dispatched = true; this.pending.get(id)!.dispatchedAt = performance.now(); this.pending.get(id)!.workerPid = this.child?.pid;
-        this.send({ type: Message.Fetch, id, url, method: options.method || 'GET', headers, ...body });
-      }).catch(error => { const item = this.pending.get(id); if (item) this.finishRequestDiagnostic(item, error instanceof RemoteNetworkError ? error : new RemoteNetworkError(Failure.WorkerUnavailable)); this.pending.delete(id); signal?.removeEventListener('abort', aborted); reject(error instanceof RemoteNetworkError ? error : new RemoteNetworkError(Failure.WorkerUnavailable)); this.drain(); });
+      void this.dispatchWhenReady(id);
     });
   };
+  // Only retain the ID across a potentially long startup. Aborting releases
+  // the pending slot and its headers/upload body immediately.
+  private async dispatchWhenReady(id: string): Promise<void> {
+    try {
+      const child = await this.ensure();
+      const item = this.pending.get(id);
+      if (!item?.message || item.cancelled) return;
+      if (child !== this.child) throw new RemoteNetworkError(Failure.Cancelled);
+      item.dispatched = true;
+      item.dispatchedAt = performance.now();
+      item.workerPid = child.pid;
+      const message = item.message;
+      item.message = undefined;
+      this.send(message);
+    } catch (error) {
+      const item = this.pending.get(id);
+      if (!item) return;
+      this.pending.delete(id);
+      item.removeAbort();
+      this.reject(item, error instanceof RemoteNetworkError ? error : new RemoteNetworkError(Failure.WorkerUnavailable));
+      this.drain();
+    }
+  }
   /** Admission waits for an actual permit release; it never spins on the worker's Busy response. */
   readonly queuedFetch = (url: string, options: RequestInit = {}): Promise<Response> => {
     if (options.signal?.aborted) return Promise.reject(new RemoteNetworkError(Failure.Cancelled));
@@ -414,10 +483,12 @@ export class RemoteNetworkTransport {
     const headerBytes = Buffer.byteLength(JSON.stringify(headers)), urlBytes = Buffer.byteLength(JSON.stringify(url));
     if (headerBytes > Limit.HeaderBytes || urlBytes > Limit.HeaderBytes) return Promise.reject(new RemoteNetworkError(Failure.RequestBudget));
     // Include JSON/base64 IPC expansion before allocating the immutable body snapshot.
-    const bytes = body.bytes + headerBytes + urlBytes + 256, background = lane === 'background';
-    const queued = this.queue.filter(item => (item.lane === 'background') === background);
-    if (this.queue.length >= 64 || background && queued.length >= Limit.BackgroundQueueRequests
-      || queued.reduce((sum, item) => sum + item.bytes, bytes) > (background ? Limit.BackgroundQueueBytes : Limit.QueueBytes))
+    const bytes = body.bytes + headerBytes + urlBytes + 256, background = lane === Lane.Background;
+    const urgent = lane === Lane.Control && isConnectionControl(url);
+    const capacity = background ? Limit.BackgroundQueueBytes : Limit.QueueBytes - (urgent ? 0 : RESERVED_BYTES);
+    const queued = this.queue.filter(item => (item.lane === Lane.Background) === background);
+    if (this.queue.length >= MAX_QUEUE - (urgent ? 0 : RESERVED_REQUESTS) || background && queued.length >= Limit.BackgroundQueueRequests
+      || queued.reduce((sum, item) => sum + item.bytes, bytes) > capacity)
       return Promise.reject(new RemoteNetworkError(Failure.AdmissionBusy));
     let snapshot: RemoteNetworkRequestBody;
     try { snapshot = body.snapshot(); } catch { return Promise.reject(new RemoteNetworkError(Failure.RequestInvalid)); }
@@ -427,7 +498,7 @@ export class RemoteNetworkTransport {
     const queuedAt = performance.now(), finishQueue = remotePerformance.begin(PerformanceStage.NetworkQueue);
     return new Promise((resolve, reject) => {
       const remove = (): void => { const index = this.queue.indexOf(item); if (index >= 0) this.queue.splice(index, 1); options.signal?.removeEventListener('abort', item.cancel); };
-      const item: QueuedRequest = { lane, bytes,
+      const item: QueuedRequest = { lane, bytes, urgent,
         cancel: () => { remove(); finishQueue(PerformanceOutcome.Cancelled, { reason: PerformanceReason.Aborted, queueWaitMs: performance.now() - queuedAt, activeCount: this.pending.size, queuedCount: this.queue.length }); reject(new RemoteNetworkError(Failure.Cancelled)); },
         start: () => {
           remove();
@@ -445,9 +516,12 @@ export class RemoteNetworkTransport {
     if (this.draining) return;
     this.draining = true;
     try {
-      for (const lane of ['control', 'live', 'background'] as const) {
+      for (const lane of [Lane.Control, Lane.Live, Lane.Background]) {
         while (this.pending.size < Limit.Requests && [...this.pending.values()].filter(item => item.lane === lane).length < capacities[lane]) {
-          const next = this.queue.find(item => item.lane === lane); if (!next) break; next.start();
+          const next = (lane === Lane.Control ? this.queue.find(item => item.urgent) : undefined)
+            ?? this.queue.find(item => item.lane === lane);
+          if (!next) break;
+          next.start();
         }
       }
     } finally { this.draining = false; }

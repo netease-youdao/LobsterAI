@@ -1,6 +1,13 @@
 import SwiftUI
 
 enum LobsterIconName: String {
+    // Desktop permission picker, Heroicons 24.
+    case permissionEye = "permission-eye"
+    case permissionShieldCheck = "permission-shield-check"
+    case permissionShieldExclamation = "permission-shield-exclamation"
+    case permissionFolder = "permission-folder"
+    case permissionCommandLine = "permission-command-line"
+    case permissionGlobeAlt = "permission-globe-alt"
     // The same SVGs used by desktop ActivityStepLine, scoped to execution steps.
     case activityThinking = "activity-thinking"
     case activityCommand = "activity-command"
@@ -32,6 +39,8 @@ enum LobsterIconName: String {
     case closeCircleFilled = "tabler-close-circle-filled"
     case circlePlus = "tabler-circle-plus"
     case forkBranch = "fork-branch"
+    case githubMark = "github-mark"
+    case repoForked = "repo-forked"
     case computer = "tabler-computer"
     case composerAdd = "composer-add"
     case composerExpand = "tabler-composer-expand"

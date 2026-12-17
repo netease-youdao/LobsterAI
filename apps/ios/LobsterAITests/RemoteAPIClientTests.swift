@@ -23,12 +23,68 @@ final class RemoteAPIClientTests: XCTestCase {
         }
     }
 
+    func testHistoryPagingOptsIntoAnchorsAndSendsPriorityOnlyOnExplicitRead() {
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
+        service.configureProjection(.v5)
+        for explicit in [false, true] {
+            let finished = expectation(description: "read message page")
+            RemoteURLProtocolStub.install { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+                let fields = components?.queryItems ?? []
+                XCTAssertEqual(fields.first { $0.name == "historyAnchor" }?.value, "1")
+                XCTAssertEqual(fields.first { $0.name == "historyPriority" }?.value, explicit ? "1" : nil)
+                XCTAssertEqual(fields.first { $0.name == "beforeCursor" }?.value, "opaque")
+                let json = #"{"code":0,"data":{"items":[],"beforeCursor":"next","readSeq":"9","tools":[],"toolsNextCursor":null,"orderChanged":true}}"#
+                return .init(statusCode: 200, data: Data(json.utf8))
+            }
+            service.fetchMessages(sessionId: "s1", beforeCursor: "opaque", prioritizeHistory: explicit,
+                                  user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice) { result in
+                let page = try? result.get()
+                XCTAssertEqual(page?.orderChanged, true)
+                XCTAssertEqual(page?.beforeCursor, "next")
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 3)
+        }
+    }
+
+    func testReadQueryIgnoresInvalidAndUnrequestedReceiptsAndRefreshesAuthenticationOnce() {
+        let finished = expectation(description: "read query")
+        var attempts = 0
+        RemoteURLProtocolStub.install { request in
+            attempts += 1
+            XCTAssertEqual(request.url?.path, "/api/remote/v1/session-reads/query")
+            XCTAssertEqual(request.httpMethod, "POST")
+            if attempts == 1 {
+                return .init(statusCode: 401, data: Data(#"{"code":40100,"message":"expired"}"#.utf8))
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer refreshed-token")
+            return .init(statusCode: 200, data: Data(#"""
+            {"code":0,"data":{"items":[null,{"sessionId":"s","runId":false},
+             {"sessionId":"s","runId":"wrong","deviceId":"another"},
+             {"sessionId":"not_requested","runId":"r"},{"sessionId":"s","runId":"r"}]}}
+            """#.utf8))
+        }
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
+        service.sessionReadsEnabled = true
+        service.queryReads(deviceId: "d", sessionIds: ["s"], user: RemoteTestFixture.user,
+                           localDevice: RemoteTestFixture.localDevice) { receipts in
+            XCTAssertEqual(receipts, [.init(deviceId: "d", sessionId: "s", runId: "r")])
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 3)
+        XCTAssertEqual(attempts, 2)
+    }
+
     func testCatalogServicePausesOtherAgentsDuringRateLimitAndRetriesReadOnly() {
         let finished = expectation(description: "both lists complete")
         finished.expectedFulfillmentCount = 2
         var paths: [String] = []
         var times: [TimeInterval] = []
         RemoteURLProtocolStub.install { request in
+            let fields = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertTrue(fields.contains(URLQueryItem(name: "historyCoverage", value: "1")))
             paths.append(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
                 .queryItems!.first(where: { $0.name == "agentId" })!.value!)
             times.append(ProcessInfo.processInfo.systemUptime)
@@ -199,6 +255,8 @@ final class RemoteAPIClientTests: XCTestCase {
             let path = try XCTUnwrap(request.url).path
             paths.append(path)
             XCTAssertEqual(request.httpMethod, "GET")
+            let fields = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertTrue(fields.contains(URLQueryItem(name: "historyAnchor", value: "1")))
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Remote-Projection-Version"), "5")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer access-token")
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Remote-Device-Credential"),
@@ -1996,6 +2054,66 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [second], timeout: 2)
     }
 
+    private func allowCloudSharing(_ cloud: CloudWorkspace, file: StaticString = #filePath, line: UInt = #line) throws {
+        cloud.authorizeSharing {}
+        if let prompt = cloud.sharingRequest { cloud.resolveSharing(prompt, allow: true) }
+        XCTAssertTrue(cloud.permitsAISharing, file: file, line: line)
+    }
+
+    func testCloudSharingIgnoresStaleConfirmationsAfterNavigationAndAccountChange() throws {
+        let auth = RemoteAuthStub()
+        func useNewAccount() throws {
+            let claims = try JSONEncoder().encode(["sub": UUID().uuidString])
+            auth.accessTokens = [.success("fixture." + claims.base64EncodedString().replacingOccurrences(of: "=", with: "") + ".fixture")]
+        }
+        try useNewAccount()
+        let cloud = CloudWorkspace(auth: auth, client: makeClient())
+        RemoteURLProtocolStub.install { request in
+            let data: String
+            switch request.url?.path {
+            case "/api/cloud/v1/capabilities":
+                data = #"{"environmentId":"fixture","protocolVersions":[1],"features":{"mainAgent":true},"admission":{"available":true}}"#
+            case "/api/cloud/v1/main-agent":
+                data = #"{"catalogVersion":"1","executionModes":[{"executionMode":"standard","models":[{"modelRef":"m","version":"1","displayName":"M"}]}]}"#
+            default: XCTFail("Unexpected request"); throw URLError(.badURL)
+            }
+            return .init(statusCode: 200, data: Data(#"{"code":0,"data":\#(data)}"#.utf8))
+        }
+        func configure() {
+            cloud.configure(RemoteTestFixture.user)
+            wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in cloud.catalog != nil }, object: nil)], timeout: 4)
+        }
+        var sends = 0
+        func pendingSend() throws -> CloudSharingRequest {
+            cloud.authorizeSharing { sends += 1 }
+            return try XCTUnwrap(cloud.sharingRequest)
+        }
+        configure()
+        let previousTask = try pendingSend()
+        cloud.openedTask = try JSONDecoder().decode(CloudTaskSummary.self, from: Data(#"{"id":"another","version":"1","title":"Task","canContinue":false}"#.utf8))
+        cloud.resolveSharing(previousTask, allow: true)
+        XCTAssertFalse(cloud.permitsAISharing)
+        let previousLocation = try pendingSend()
+        cloud.selectCloud(false)
+        cloud.resolveSharing(previousLocation, allow: true)
+        XCTAssertFalse(cloud.permitsAISharing)
+        cloud.configure(nil)
+        configure()
+        let previousAccount = try pendingSend()
+        cloud.configure(nil)
+        try useNewAccount()
+        configure()
+        let current = try pendingSend()
+        XCTAssertNotEqual(current.scope, previousAccount.scope)
+        cloud.resolveSharing(previousAccount, allow: true)
+        XCTAssertFalse(cloud.permitsAISharing)
+        XCTAssertEqual(sends, 0)
+        cloud.resolveSharing(current, allow: true)
+        cloud.resolveSharing(current, allow: true)
+        XCTAssertTrue(cloud.permitsAISharing)
+        XCTAssertEqual(sends, 1)
+    }
+
     func testCloudDiscoveryRefreshesOnceAndIsolatesCatalogFromDesktop() {
         let auth = RemoteAuthStub()
         let cloud = CloudWorkspace(auth: auth, client: makeClient())
@@ -2215,6 +2333,28 @@ final class RemoteAPIClientTests: XCTestCase {
         cloud.selectModel(try XCTUnwrap(cloud.creationOptions?.models.last))
         XCTAssertEqual(cloud.model?.modelRef, "b")
         XCTAssertFalse(cloud.creationPaused)
+        XCTAssertFalse(cloud.permitsAISharing)
+        cloud.offerSharingOnEntry()
+        let entry = try XCTUnwrap(cloud.sharingRequest)
+        XCTAssertNil(entry.onAllow)
+        cloud.resolveSharing(entry, allow: false)
+        cloud.offerSharingOnEntry()
+        XCTAssertNil(cloud.sharingRequest)
+        XCTAssertFalse(cloud.create(text: "must not leave the device"))
+        XCTAssertFalse(cloud.hasPendingTurn)
+        var sendCount = 0
+        cloud.authorizeSharing { sendCount += 1 }
+        let retry = try XCTUnwrap(cloud.sharingRequest)
+        cloud.resolveSharing(retry, allow: false)
+        XCTAssertEqual(sendCount, 0)
+        cloud.authorizeSharing { sendCount += 1 }
+        let accepted = try XCTUnwrap(cloud.sharingRequest)
+        cloud.resolveSharing(accepted, allow: true)
+        cloud.resolveSharing(accepted, allow: true)
+        XCTAssertEqual(sendCount, 1)
+        cloud.authorizeSharing { sendCount += 1 }
+        XCTAssertEqual(sendCount, 2)
+        XCTAssertNil(cloud.sharingRequest)
         XCTAssertTrue(cloud.create(text: "test"))
         wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in cloud.writeError != nil }, object: nil)], timeout: 5)
         XCTAssertEqual(cloud.writeError, L10n.text("cloud.admission.unavailable"))
@@ -2321,11 +2461,19 @@ final class RemoteAPIClientTests: XCTestCase {
         let skills = try XCTUnwrap(first.creationOptions?.selectableSkills)
         first.selectModel(try XCTUnwrap(first.creationOptions?.models.first))
         first.skills = skills
+        first.offerSharingOnEntry()
+        let entry = try XCTUnwrap(first.sharingRequest)
+        first.resolveSharing(entry, allow: false)
+        XCTAssertFalse(first.create(text: "declined"))
+        XCTAssertFalse(first.hasPendingTurn)
+        try allowCloudSharing(first)
         XCTAssertTrue(first.create(text: "original input"))
         until { first.hasPendingTurn && first.writeError != nil }
         XCTAssertEqual(first.skills, skills)
         XCTAssertFalse(first.create(text: "duplicate"))
         first.configure(nil)
+        // An existing installation can have a journal from before the disclosure.
+        UserDefaults.standard.removeObject(forKey: entry.scope)
         let reopened = CloudWorkspace(auth: auth, client: api)
         reopened.configure(RemoteTestFixture.user)
         until { reopened.hasPendingTurn && reopened.catalog != nil }
@@ -2336,6 +2484,11 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertTrue(reopened.hasPendingTurn)
         XCTAssertEqual(bodies.count, 1)
         reopened.selectCloud(true)
+        reopened.recoverPendingOperation()
+        XCTAssertFalse(reopened.sending)
+        XCTAssertTrue(reopened.hasPendingTurn)
+        XCTAssertEqual(bodies.count, 1)
+        try allowCloudSharing(reopened)
         reopened.recoverPendingOperation()
         reopened.recoverPendingOperation()
         until { !reopened.hasPendingTurn && reopened.tasks.count == 1 }
@@ -2436,6 +2589,15 @@ final class RemoteAPIClientTests: XCTestCase {
         }
         cloud.configure(RemoteTestFixture.user)
         until { cloud.canCreate }
+        let blocked = expectation(description: "upload requires cloud sharing permission")
+        cloud.upload([.init(fileName: "sample.txt", mimeType: "text/plain", data: bytes, intent: .file)],
+                     draftID: draft, policy: .init(maxInputFiles: 2, maxFileBytes: "10", maxInputBytes: "20")) { result in
+            if case .failure(CloudFileError.sharingPermissionRequired) = result { blocked.fulfill() }
+            else { XCTFail("Expected a permission error before starting the upload") }
+        }
+        wait(for: [blocked], timeout: 2)
+        XCTAssertNil(rejectedUploadID)
+        try allowCloudSharing(cloud)
         let rejected = expectation(description: "expired upload")
         cloud.upload([.init(fileName: "sample.txt", mimeType: "text/plain", data: bytes, intent: .file)],
                      draftID: draft, policy: .init(maxInputFiles: 2, maxFileBytes: "10", maxInputBytes: "20")) { result in
@@ -2541,6 +2703,7 @@ final class RemoteAPIClientTests: XCTestCase {
         }
         cloud.configure(RemoteTestFixture.user)
         wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in cloud.catalog != nil }, object: nil)], timeout: 5)
+        try allowCloudSharing(cloud)
         for action in ["approve", "claim"] {
             let done = expectation(description: action)
             cloud.imageOperations(run: "r") { result in
@@ -2834,6 +2997,7 @@ final class RemoteAPIClientTests: XCTestCase {
         }
         cloud.configure(RemoteTestFixture.user)
         until { cloud.catalog != nil }
+        try allowCloudSharing(cloud)
         let homeDraftSkills: [CloudCatalog.Skill] = [.init(id: "pdf", version: "v1")]
         cloud.skills = homeDraftSkills
         cloud.open(task)
@@ -2977,6 +3141,7 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertEqual(cloud.model?.modelRef, "a")
         cloud.selectCreationMode("file_processing")
         XCTAssertEqual(cloud.model?.modelRef, "b")
+        try allowCloudSharing(cloud)
         XCTAssertTrue(cloud.create(text: String(repeating: "a", count: 512 * 1024)))
         let journal = try JSONDecoder().decode(CloudPendingTurn.self, from: Data(contentsOf: cloud.journalURL()))
         XCTAssertEqual(journal.request.executionMode, "file_processing")
@@ -3032,6 +3197,7 @@ final class RemoteAPIClientTests: XCTestCase {
             RemoteUploadAttachment(fileName: name, mimeType: "application/octet-stream",
                                    data: Data(repeating: 1, count: size), intent: .file)
         }
+        try allowCloudSharing(cloud)
         let oversized = file(named: "oversized.dat", size: 200 * mib + 1)
         cloud.upload([oversized], draftID: UUID(), policy: policy) { result in
             guard case .failure(CloudFileError.fileTooLarge(let name, let limit)) = result else {
@@ -3139,6 +3305,7 @@ final class RemoteAPIClientTests: XCTestCase {
         let task = try JSONDecoder().decode(CloudTaskSummary.self, from: Data(ready.utf8))
         cloud.open(task)
         until { cloud.snapshot?.canSendFollowup == true }
+        try allowCloudSharing(cloud)
         cloud.sendFollowup(for: task, text: "Next", model: nil, skills: [], files: [], draftID: UUID(), requestID: UUID(),
                            isCurrent: { true }, progress: { _, _ in }, completion: { _ in })
         until { cloud.snapshot?.task.version == "2" }
@@ -3348,6 +3515,7 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertEqual(cloud.snapshot?.task.agentProfile?.name, "Report")
         let turn = CloudTurnRequest(requestId: UUID().uuidString.lowercased(), catalogVersion: nil, expert: nil, model: nil,
             expectedVersion: nil, input: .init(text: "old draft", assets: [], preferredSkills: nil))
+        try allowCloudSharing(cloud)
         XCTAssertTrue(cloud.submit(.init(taskID: nil, request: turn)))
         until { !cloud.hasPendingTurn }
         XCTAssertNil(cloud.acceptedText)
@@ -4349,6 +4517,7 @@ extension RemoteAPIClientTests {
         }
         cloud.configure(RemoteTestFixture.user)
         wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in cloud.canCreate }, object: nil)], timeout: 5)
+        try allowCloudSharing(cloud)
         XCTAssertTrue(cloud.create(text: "test"))
         wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in cloud.rejectedTurn != nil }, object: nil)], timeout: 5)
         XCTAssertEqual(cloud.rejectedTurn?.failure.message, "Server reason")

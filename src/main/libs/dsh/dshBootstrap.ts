@@ -9,7 +9,7 @@
 // - `LobsterScheduler` (SQLite-backed scheduled tasks -> DSH turns + IM delivery)
 // - `McpOAuthManager` (encrypted Remote MCP OAuth 2.1 PKCE token manager)
 // - `DshChannelsBridge` (retained IM platforms via `@lobsterai/dsh-channels`)
-// - Isolated Dual-Track DSH Ecosystem Web View (`BrowserWindow`)
+// - Shared DSH plugin workbench (embedded and standalone)
 import type Database from 'better-sqlite3';
 import { app, BrowserWindow, safeStorage, session } from 'electron';
 import * as fs from 'fs';
@@ -30,7 +30,6 @@ import {
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
 import {
-  DSH_ECOSYSTEM_PARTITION,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
@@ -41,10 +40,16 @@ import {
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
+import {
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionIpc,
+} from '../../../shared/dshEngine/sessionExtensions';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
+  OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
@@ -55,6 +60,7 @@ import {
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
 import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
+import { listEnrichedPlugins } from '../../ipcHandlers/dshHost/handlers';
 import {
   decodePlainOrBase64McpOAuthToken,
   type McpOAuthFetch,
@@ -84,6 +90,10 @@ import {
   LobsterScheduler,
   type LobsterSchedulerRunResult,
 } from '../../scheduledTask/lobsterScheduler';
+import {
+  cleanupScheduledTaskStorage,
+  ScheduledTaskCleanupMode,
+} from '../../scheduledTask/scheduledTaskStorage';
 import {
   DshExternalSessionSync,
   type DshExternalSyncCoworkStorePort,
@@ -122,6 +132,7 @@ import {
   wireDshHostBridge,
 } from './dshHostBridgeWiring';
 import {
+  type DshBridgeDeliveryWitnessHandler,
   type DshBridgeWebSearchHandler,
   type DshChildEnvAdditions,
   type DshHostAgentSpec,
@@ -135,6 +146,7 @@ import {
 import { classifyMcpTools, type DshMcpToolHealth } from './dshMcpToolStatus';
 import { resolveInitialDshPermissionPreset } from './dshPermissionPresetStorage';
 import type { DshNodeToolchain } from './dshProfileManager';
+import { profileRecoveryDirectory } from './dshProfileRecovery';
 import {
   buildDshMcpServerSpecs,
   buildDshProvidersPayload,
@@ -144,15 +156,18 @@ import {
 import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
+import { DshWorkbench } from './dshWorkbench';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
 import {
   isPendingMessageEditDshSession,
   LocalDshSessionDeletions,
 } from './localDshSessionDeletions';
+import { SessionExtensionRegistry } from './sessionExtensionRegistry';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
   version: string;
+  profileRecovery?: DshProfileRecoveryState;
   message?: string;
   progress?: number;
   errorCode?: OpenClawEngineErrorCode;
@@ -226,6 +241,7 @@ export interface DshBootstrapOptions {
     forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
     getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
+    evictLocalSessions?: CoworkStore['evictLocalSessions'];
   };
   reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
@@ -248,6 +264,7 @@ export interface DshBootstrapOptions {
   allowRules?: ApprovalAllowRulePort;
   toolProviders?: HostToolProvider[];
   webSearchHandler?: DshBridgeWebSearchHandler;
+  deliveryWitnessHandler?: DshBridgeDeliveryWitnessHandler;
   instanceId?: string;
   ecosystemWindowTitle?: string;
   mcpOAuthFetcher?: McpOAuthFetch;
@@ -380,10 +397,11 @@ export function runPreBootLegacyOpenClawMigration(options: {
 }
 
 export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCompatEngineStatus {
-  const version = hostStatus.runtimeVersion ?? '0.2.2-rc.5';
+  const version = hostStatus.runtimeVersion ?? '';
+  const recovery = hostStatus.profileRecovery ? { profileRecovery: hostStatus.profileRecovery } : {};
   switch (hostStatus.phase) {
     case DshHostPhase.Ready:
-      return { phase: OpenClawEnginePhase.Running, version };
+      return { phase: OpenClawEnginePhase.Running, version, ...recovery };
     case DshHostPhase.Starting:
     case DshHostPhase.Restarting:
       return {
@@ -395,6 +413,7 @@ export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCo
       return {
         phase: OpenClawEnginePhase.Error,
         version,
+        ...recovery,
         message: hostStatus.lastError ?? 'DeepSeek Harness host failed to start',
       };
     case DshHostPhase.Stopped:
@@ -522,14 +541,6 @@ function createProxyAwareOAuthFetcher(): McpOAuthFetch {
   };
 }
 
-function webOrigin(url: string): string | null {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
-}
-
 function resolveDshNodeToolchain(electronPath: string): DshNodeToolchain {
   const npmBinDir = app.isPackaged
     ? path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'npm', 'bin')
@@ -586,7 +597,8 @@ export class DshBootstrap {
     syncDynamicHostTools: () => Promise<Record<string, unknown>>;
     dispose: () => void;
   };
-  private ecosystemWindow: BrowserWindow | null = null;
+  readonly workbench: DshWorkbench;
+  readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
   private started = false;
@@ -600,11 +612,19 @@ export class DshBootstrap {
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
   private readonly mcpOAuthRefreshScheduler: McpOAuthRefreshScheduler;
+  private retentionStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  private retentionIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private readonly cleanShutdownMarkerPath: string;
   private initialShellPathProbe: Promise<string | null> | null = null;
 
   constructor(options: DshBootstrapOptions) {
     this.options = options;
+    this.workbench = new DshWorkbench(
+      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
+      (payload) => {
+        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      },
+    );
     const bundled = options.runtimePaths ?? resolveBundledDshPaths({
       isPackaged: app.isPackaged,
       appRootDir: app.getAppPath(),
@@ -620,7 +640,14 @@ export class DshBootstrap {
     fs.mkdirSync(this.workspacesDir, { recursive: true });
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
+    this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      kvStorage: this.kvStorage,
+      onChanged: (snapshot) => {
+        this.broadcastSessionExtensionsChanged(snapshot);
+      },
+    });
     this.defaultPermissionPreset = resolveInitialDshPermissionPreset(options.db, this.kvStorage);
+    options.coworkStore.remote?.setPermissionDefault?.(this.defaultPermissionPreset);
     this.cleanShutdownMarkerPath = path.join(
       options.userDataDir,
       DSH_PROFILE_DIR_NAME,
@@ -691,6 +718,9 @@ export class DshBootstrap {
     });
     if (options.webSearchHandler) {
       this.hostManager.setWebSearchHandler(options.webSearchHandler);
+    }
+    if (options.deliveryWitnessHandler) {
+      this.hostManager.setDeliveryWitnessHandler(options.deliveryWitnessHandler);
     }
 
     this.channelsBridge = new DshChannelsBridge({
@@ -779,6 +809,7 @@ export class DshBootstrap {
       onPermissionPresetChanged: async (preset, coworkSessionId) => {
         if (!coworkSessionId) {
           this.defaultPermissionPreset = preset;
+          options.coworkStore.remote?.setPermissionDefault?.(preset);
           this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, preset);
         }
       },
@@ -938,6 +969,9 @@ export class DshBootstrap {
     this.scheduler.on('runUpdate', (event: ScheduledTaskRunEvent) => {
       this.broadcastScheduledTaskEvent(ScheduledTaskIpc.RunUpdate, event);
     });
+    this.scheduler.on('refresh', () => {
+      this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
+    });
 
     this.bridgeWiring = wireDshHostBridge({
       hostManager: this.hostManager,
@@ -961,15 +995,30 @@ export class DshBootstrap {
     }
 
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
+      if (hostStatus.phase !== DshHostPhase.Ready) {
+        this.workbench.dispose();
+        if (this.hostManager.isBaseProfile?.()) {
+          this.sessionExtensionRegistry.syncPlugins({
+            runtimeVersion: hostStatus.runtimeVersion,
+            plugins: [],
+            safeMode: true,
+          });
+        }
+      }
       options.onStatusChange?.(this.mapEffectiveEngineStatus(hostStatus), hostStatus);
       if (hostStatus.phase === DshHostPhase.Ready) {
         this.runtimeAdapter.syncHostConnection();
+        void this.refreshSessionExtensions();
       }
       if (hostStatus.phase === DshHostPhase.Ready && this.lastImInstances) {
         void this.channelsBridge.syncInstances(this.lastImInstances).catch((error) => {
           console.warn('[DshBootstrap] Failed to replay IM channels after host ready:', error);
         });
       }
+    });
+
+    this.hostManager.on('pluginsChanged', () => {
+      void this.refreshSessionExtensions();
     });
 
     this.hostManager.on('log', (entry: { stream: string; text: string }) => {
@@ -1020,7 +1069,7 @@ export class DshBootstrap {
     console.error(
       `[DshBootstrap] loopback self-test blocked across ${loopback.attempts} attempts (${code}, ${loopback.last.elapsedMs}ms); pausing DSH start`,
     );
-    const version = this.hostManager.getStatus().runtimeVersion ?? '0.2.2-rc.5';
+    const version = this.hostManager.getStatus().runtimeVersion ?? '';
     const status: DshCompatEngineStatus = {
       phase: OpenClawEnginePhase.Error,
       version,
@@ -1118,10 +1167,32 @@ export class DshBootstrap {
     // (home / new-session composer). Per-session switches stay isolated to that session.
     if (!normalizedSessionId) {
       this.defaultPermissionPreset = validated;
+      this.options.coworkStore.remote?.setPermissionDefault?.(validated);
       this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, validated);
     }
     await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
+  }
+
+  async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
+    try {
+      const status = this.hostManager.getStatus();
+      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      const safeMode = Boolean(this.hostManager.isBaseProfile?.());
+      return this.sessionExtensionRegistry.syncPlugins({
+        runtimeVersion: status.runtimeVersion ?? '',
+        plugins,
+        safeMode,
+        provisional: !hmrAvailable && !safeMode,
+      });
+    } catch (error) {
+      console.warn('[DshBootstrap] Failed to refresh session extensions:', error);
+      return this.sessionExtensionRegistry.getSnapshot();
+    }
+  }
+
+  private broadcastSessionExtensionsChanged(snapshot: SessionExtensionCatalogSnapshot): void {
+    this.broadcastScheduledTaskEvent(SessionExtensionIpc.Changed, snapshot);
   }
 
   private broadcastScheduledTaskEvent(channel: string, payload?: unknown): void {
@@ -1483,7 +1554,8 @@ export class DshBootstrap {
       try {
         await this.hostManager.start();
       } catch (error) {
-        if (!(error instanceof DshHostBootTimeoutError) || !this.startingInProgress) throw error;
+        if (!(error instanceof DshHostBootTimeoutError) || !this.startingInProgress
+          || isAutomaticBaseMode(this.hostManager.getStatus().profileRecovery)) throw error;
         // A later host-only start cannot restore initial IM configuration or
         // activate the scheduler. Keep the retry inside this bootstrap.
         console.warn('[DshBootstrap] Host launch timed out, retrying startup with the saved configuration');
@@ -1546,6 +1618,7 @@ export class DshBootstrap {
       this.startingInProgress = false;
       this.emitStatusChange();
       this.scheduleOneShotLegacySessionBackfill(startGeneration);
+      this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
       this.startingInProgress = false;
@@ -1591,7 +1664,40 @@ export class DshBootstrap {
     return run;
   }
 
-  async restart(options?: DshBootstrapStartOptions): Promise<DshCompatEngineStatus> {
+  /** Quick Repair may be invoked while the user is working in base mode. */
+  async repair(desktopBusy: () => boolean) {
+    const manager = this.hostManager;
+    const generation = this.lifecycleGeneration;
+    const busy = () => ({
+      success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy, status: this.getEngineStatus(),
+    });
+    return manager.pluginRecovery.exclusive(async () => {
+      const { phase, profileRecovery } = manager.getStatus();
+      if (desktopBusy() || this.isBootstrapInProgress()
+        || phase === DshHostPhase.Starting || phase === DshHostPhase.Restarting) return busy();
+      if (phase === DshHostPhase.Ready) {
+        if (!manager.isReady()) return busy();
+        const client = manager.getClient();
+        const check = await client.callOps<{ idle: boolean }>(
+          DshOpsAction.PluginRecoveryIdle, {}, AbortSignal.timeout(3_000),
+        ).catch((): null => null);
+        if (check?.idle !== true || !manager.isReady() || client !== manager.getClient()) return busy();
+      }
+      if (desktopBusy() || generation !== this.lifecycleGeneration || this.isBootstrapInProgress() || manager.isStopping()) return busy();
+      // A plain retry from a plugin failure or a busy reader must not reset
+      // files that may have changed while the notice was on screen.
+      const repairProfile = !isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig;
+      const status = await this.restart({ repairProfile });
+      return {
+        success: status.phase === OpenClawEnginePhase.Running && !isAutomaticBaseMode(status.profileRecovery),
+        status,
+        ...(status.profileRecovery === DshProfileRecoveryState.Restored || status.profileRecovery === DshProfileRecoveryState.Defaults
+          ? { backupPath: profileRecoveryDirectory(manager.getStatus().profileDir) } : {}),
+      };
+    });
+  }
+
+  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean }): Promise<DshCompatEngineStatus> {
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
     }
@@ -1602,7 +1708,7 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
-      await this.hostManager.restart();
+      await this.hostManager.restart({ repairProfile: options?.repairProfile });
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
       });
@@ -1616,6 +1722,7 @@ export class DshBootstrap {
       this.startingInProgress = false;
       this.emitStatusChange();
       this.scheduleOneShotLegacySessionBackfill(this.lifecycleGeneration);
+      this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
       this.startingInProgress = false;
@@ -1631,6 +1738,46 @@ export class DshBootstrap {
    * `bridgeWiring` and `memoryService` alive so a subsequent `start()` cleanly
    * resumes after re-authentication.
    */
+  private startScheduledTaskRetentionSweep(): void {
+    if (this.retentionStartupTimer || this.retentionIntervalTimer) return;
+    const runSweep = () => {
+      if (!this.started || this.scheduler.hasRunningTasks() || this.options.db.inTransaction) return;
+      const evict = this.options.coworkStore.evictLocalSessions;
+      if (!evict) return;
+      try {
+        const result = cleanupScheduledTaskStorage(this.options.db, {
+          mode: ScheduledTaskCleanupMode.Automatic,
+          ownership: this.options.coworkStore,
+          evictSessions: evict,
+          hasRunningTasks: () => this.scheduler.hasRunningTasks(),
+        });
+        if (result.deletedExpiredOneShotTasks > 0 || result.prunedRuns > 0 || result.prunedNotices > 0) {
+          this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
+        }
+      } catch (error) {
+        console.warn('[DshBootstrap] Scheduled task retention sweep failed:', error);
+      }
+    };
+    this.retentionStartupTimer = setTimeout(() => {
+      this.retentionStartupTimer = null;
+      runSweep();
+    }, 60_000);
+    this.retentionStartupTimer.unref?.();
+    this.retentionIntervalTimer = setInterval(runSweep, 24 * 60 * 60 * 1000);
+    this.retentionIntervalTimer.unref?.();
+  }
+
+  private stopScheduledTaskRetentionSweep(): void {
+    if (this.retentionStartupTimer) {
+      clearTimeout(this.retentionStartupTimer);
+      this.retentionStartupTimer = null;
+    }
+    if (this.retentionIntervalTimer) {
+      clearInterval(this.retentionIntervalTimer);
+      this.retentionIntervalTimer = null;
+    }
+  }
+
   async suspend(): Promise<void> {
     this.lifecycleGeneration += 1;
     this.started = false;
@@ -1639,6 +1786,7 @@ export class DshBootstrap {
     this.initialConfigSynced = false;
     this.initialSyncPromise = null;
     this.mcpOAuthRefreshScheduler.stop();
+    this.stopScheduledTaskRetentionSweep();
     this.scheduler.stop();
     this.closeEcosystemWindow();
     this.externalSessionSync?.detachClient();
@@ -1662,6 +1810,7 @@ export class DshBootstrap {
     this.initialConfigSynced = false;
     this.initialSyncPromise = null;
     this.mcpOAuthRefreshScheduler.stop();
+    this.stopScheduledTaskRetentionSweep();
     this.scheduler.stop();
     this.closeEcosystemWindow();
     this.externalSessionSync?.dispose();
@@ -1850,49 +1999,12 @@ export class DshBootstrap {
     }
   }
 
-  openEcosystemWindow(authenticatedUrl: string, routeHash?: string): void {
-    const targetUrl = routeHash
-      ? `${authenticatedUrl.split('#')[0]}#${routeHash.replace(/^#/, '')}`
-      : authenticatedUrl;
-
-    if (this.ecosystemWindow && !this.ecosystemWindow.isDestroyed()) {
-      const currentOrigin = webOrigin(this.ecosystemWindow.webContents.getURL());
-      const nextOrigin = webOrigin(targetUrl);
-      if (currentOrigin !== nextOrigin || routeHash) {
-        void this.ecosystemWindow.loadURL(targetUrl);
-      }
-      if (this.ecosystemWindow.isMinimized()) {
-        this.ecosystemWindow.restore();
-      }
-      this.ecosystemWindow.focus();
-      return;
-    }
-
-    this.ecosystemWindow = new BrowserWindow({
-      width: 1320,
-      height: 880,
-      title: this.options.ecosystemWindowTitle ?? 'DeepSeek Harness Ecosystem',
-      autoHideMenuBar: true,
-      webPreferences: {
-        partition: DSH_ECOSYSTEM_PARTITION,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-
-    this.ecosystemWindow.on('closed', () => {
-      this.ecosystemWindow = null;
-    });
-
-    void this.ecosystemWindow.loadURL(targetUrl);
+  openEcosystemWindow(authenticatedUrl: string): void {
+    this.workbench.openWindow(authenticatedUrl);
   }
 
   closeEcosystemWindow(): void {
-    if (this.ecosystemWindow && !this.ecosystemWindow.isDestroyed()) {
-      this.ecosystemWindow.close();
-    }
-    this.ecosystemWindow = null;
+    this.workbench.dispose();
   }
 
   private async executeScheduledTask(

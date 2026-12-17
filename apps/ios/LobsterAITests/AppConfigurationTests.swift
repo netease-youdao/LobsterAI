@@ -1,6 +1,68 @@
 import XCTest
 
 final class AppConfigurationTests: XCTestCase {
+    @MainActor func testUpdateChecksOnlyIOSReleaseForSelectedEnvironment() async {
+        let original = AppConfiguration.environment
+        let session = RemoteURLProtocolStub.session()
+        defer {
+            AppConfiguration.select(original)
+            session.invalidateAndCancel()
+            RemoteURLProtocolStub.reset()
+        }
+        for (environment, path) in [(AppEnvironment.production, "prod"), (.test, "test")] {
+            AppConfiguration.select(environment)
+            RemoteURLProtocolStub.install { request in
+                XCTAssertEqual(request.url?.absoluteString,
+                    "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/\(path)/mobile-version")
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                XCTAssertFalse(request.httpShouldHandleCookies)
+                return .init(statusCode: 200, data: Data(#"{"code":0,"data":{"value":{"official":"9.0.0","ios":"1.10.0"}}}"#.utf8))
+            }
+            for installed in ["1.9.9", "1.10", "1.10.0", "2.0.0", "invalid"] {
+                let update = await AppUpdateChecker.availableVersion(installedVersion: installed, session: session)
+                XCTAssertEqual(update, installed == "1.9.9" ? "1.10.0" : nil, installed)
+            }
+        }
+    }
+
+    @MainActor func testUpdateIgnoresFailuresAndInvalidVersions() async {
+        let session = RemoteURLProtocolStub.session()
+        defer { session.invalidateAndCancel(); RemoteURLProtocolStub.reset() }
+        for (status, body) in [
+            (503, #"{"code":0,"data":{"value":{"ios":"2.0.0"}}}"#),
+            (200, #"{"code":1,"data":{"value":{"ios":"2.0.0"}}}"#),
+            (200, #"{"code":0,"data":{"value":{"official":"2.0.0"}}}"#),
+            (200, #"{"code":0,"data":{"value":{"ios":"2..0"}}}"#),
+            (200, #"{"code":0,"data":{"value":{"ios":"2.0.0-beta"}}}"#),
+            (200, "bad response")
+        ] {
+            RemoteURLProtocolStub.install { _ in .init(statusCode: status, data: Data(body.utf8)) }
+            let update = await AppUpdateChecker.availableVersion(installedVersion: "1.0.0", session: session)
+            XCTAssertNil(update, body)
+        }
+    }
+
+    @MainActor func testUpdateRejectsResponseAfterSwitchingEnvironmentsAndBack() async {
+        let original = AppConfiguration.environment
+        let session = RemoteURLProtocolStub.session()
+        defer {
+            AppConfiguration.select(original)
+            session.invalidateAndCancel()
+            RemoteURLProtocolStub.reset()
+        }
+        let started = expectation(description: "version request started")
+        RemoteURLProtocolStub.install { _ in
+            started.fulfill()
+            return .init(statusCode: 200, data: Data(#"{"code":0,"data":{"value":{"ios":"2.0.0"}}}"#.utf8), delay: 0.2)
+        }
+        async let update = AppUpdateChecker.availableVersion(installedVersion: "1.0.0", session: session)
+        await fulfillment(of: [started], timeout: 2)
+        AppConfiguration.select(original == .production ? .test : .production)
+        AppConfiguration.select(original)
+        let result = await update
+        XCTAssertNil(result)
+    }
+
     @MainActor func testPublicModelPricingRequestFollowsProductionTestProductionWithoutCredentials() async throws {
         let original = AppConfiguration.environment
         let session = RemoteURLProtocolStub.session()

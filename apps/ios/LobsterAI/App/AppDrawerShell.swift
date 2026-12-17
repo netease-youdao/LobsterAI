@@ -529,7 +529,6 @@ struct AppDrawer: View {
     var filter: DrawerTaskFilter = .all
     var funnelSourceFilter: DrawerTaskFilter? = nil
     var onSelectFilter: (DrawerTaskFilter) -> Void = { _ in }
-    var onSelectAgentDevice: ((String) -> Void)? = nil
     var cloudTasks: [CloudTaskSummary] = []
     var selectedCloudTaskID: String? = nil
     var hasMoreCloudTasks: Bool = false
@@ -1361,41 +1360,6 @@ struct AppDrawer: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 Spacer(minLength: 4)
-                if readableDevices.count >= 2,
-                   effectiveFilter.desktopDeviceID == nil,
-                   let activeAgentDevice = device,
-                   let onSelectAgentDevice {
-                    Menu {
-                        ForEach(readableDevices) { desktop in
-                            let name = DrawerDeviceNameFormatter.compactDisplayName(desktop.displayName)
-                            Button {
-                                LobsterHaptics.play(.selectionChanged)
-                                onSelectAgentDevice(desktop.deviceId)
-                            } label: {
-                                if desktop.deviceId == activeAgentDevice.deviceId {
-                                    Label(name, systemImage: "checkmark")
-                                } else {
-                                    Text(name)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(verbatim: DrawerDeviceNameFormatter.compactDisplayName(activeAgentDevice.displayName))
-                                .lobsterFont(size: 11.5, weight: .medium)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .accessibilityHidden(true)
-                        }
-                        .foregroundColor(LobsterTheme.Colors.tertiaryText)
-                        .frame(maxWidth: 112, alignment: .trailing)
-                        .frame(minHeight: 28)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("drawer.agents.deviceSwitcher")
-                }
                 if showsSourceFilter {
                     drawerFilterMenuButton
                 }

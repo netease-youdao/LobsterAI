@@ -1,5 +1,7 @@
 import type { OfficeOpenResult } from '../../../../shared/office/core/officeFile';
+import { SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
 import type { SlidesPackageInfo } from '../../../../shared/office/slides/slidesFile';
+import { PptPath, pptPathEnabled } from '../../../../shared/pptCreation/authoring';
 import { i18nService } from '../../i18n';
 import { themeColorGrid } from '../core/officeColors';
 import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
@@ -10,13 +12,25 @@ import {
   addSlide, deleteSlide, duplicateSlide, layoutAfter, layoutOf, masterOf, moveSlide, notesText, setNotes, type SlideRef, slideRefs, SlidesEditError,
   slideSize, SlidesRefusal, themeOf,
 } from './slidesDeck';
+import { feedbackSnapshot, verifyFeedback } from './slidesFeedback';
 import { type HistoryEntry, SlidesHistory } from './slidesHistory';
+import {
+  extractEditedMetricNumber,
+  findLinkedInputAtLocation,
+  InlineLinkedMetricResultStatus,
+  type LinkedInputTarget,
+  type PendingLinkedMetricUpdate,
+} from './slidesInlineMetricPrompt';
 import {
   resolveFitZoom, resolveSlidesThumbLayout, resolveStagePadding, SLIDES_ZOOM_LIMITS, SlidesThumbLayout,
 } from './slidesLayout';
+import { checkLinkedLayout, LinkedLayoutError } from './slidesMeasurement';
+import type { MetricChange } from './slidesMetricBindings';
 import { type Box, buildSlideView, fontsOf, type ShapeView, ShapeViewKind, type SlideView, type TextView } from './slidesModel';
 import { type PackageChange, SlidesPackage } from './slidesPackage';
 import { innerShapeElement, ownShapeElement, renderParagraphs, renderSlide, SlideElement, type SlideRenderLabels } from './slidesRender';
+import { blocksLinkedUpdate, reviewSlides, type SlidesReview } from './slidesReview';
+import { recordMetricPreview } from './slidesReviewedBatch';
 import {
   addTextBox, cellBody, deleteShape, ensureTextBody, findShape, setShapeBounds, shapeNameOf, shapeText, slideTree, textBodies,
 } from './slidesShapes';
@@ -95,6 +109,8 @@ interface TextEditing {
   composing: boolean;
   /** The history entry that inserted this text box; an empty box is taken out again when editing ends. */
   created?: HistoryEntry<ViewState>;
+  /** Bound input metric detected before editing, used to offer linked updates after commit. */
+  linkedMetric?: LinkedInputTarget;
 }
 
 interface EditOptions<T> {
@@ -180,6 +196,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   private thumbLayoutState: SlidesThumbLayout = SlidesThumbLayout.Bottom;
   private notesOpenState = false;
   private notesPreviewValue = '';
+  private pendingLinkedMetricState?: PendingLinkedMetricUpdate;
   private readonly slideList = new SlidesThumbnailList({
     draw: (ref, frame) => this.drawThumbnail(ref, frame),
     select: index => this.selectSlide(index),
@@ -308,6 +325,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.pkg = pkg;
     this.history.clear();
     this.notesPending = false;
+    this.pendingLinkedMetricState = undefined;
     if (!refs.some(ref => ref.id === this.currentSlideId)) this.currentSlideId = refs[0]?.id;
     this.selectedShapeId = undefined;
     const current = this.currentRef();
@@ -415,6 +433,13 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   get notesPreview(): string {
     return this.notesPreviewValue;
+  }
+
+  get pendingLinkedMetric(): PendingLinkedMetricUpdate | undefined {
+    const pending = this.pendingLinkedMetricState;
+    if (!pending) return undefined;
+    if (pending.afterRevision !== this.document.currentRevision) return undefined;
+    return pending;
   }
 
   /** Fonts used on the current slide so the font selector can list them. */
@@ -788,7 +813,10 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   /** Keep a change for undo and tell the document; changes that change nothing are dropped. */
   private record(change: PackageChange, before: ViewState, key?: string): HistoryEntry<ViewState> | undefined {
     const entry = this.history.record(change, before, this.viewState(), key);
-    if (entry) this.document.changed();
+    if (entry) {
+      this.pendingLinkedMetricState = undefined;
+      this.document.changed();
+    }
     return entry;
   }
 
@@ -829,6 +857,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncNotes();
     const entry = this.pkg ? this.history.undo(this.pkg) : undefined;
     if (!entry) return;
+    this.pendingLinkedMetricState = undefined;
     this.restoreView(entry.before);
     this.document.changed();
     this.renderAll();
@@ -839,6 +868,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncNotes();
     const entry = this.pkg ? this.history.redo(this.pkg) : undefined;
     if (!entry) return;
+    this.pendingLinkedMetricState = undefined;
     this.restoreView(entry.after);
     this.document.changed();
     this.renderAll();
@@ -932,9 +962,14 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     container.addEventListener('compositionend', this.onCompositionEnd);
     container.addEventListener('paste', this.onTextPaste);
     container.addEventListener('drop', this.onTextDrop);
+    const linkedMetric = pptPathEnabled[PptPath.Revision]
+      ? findLinkedInputAtLocation(this.pkg, readSlides(this.pkg), { slideId: ref.id, shapeId, cell: options.cell })
+      : undefined;
+    this.pendingLinkedMetricState = undefined;
     this.editing = {
       slideId: ref.id, part: ref.part, shapeId, container, shapeElement, key: `text:${++this.editCount}`, pending: false, composing: false,
       ...(options.cell ? { cell: options.cell } : {}),
+      ...(linkedMetric ? { linkedMetric } : {}),
     };
     const top = ownShapeElement(shapeElement)?.dataset.shapeId;
     this.selectedShapeId = top ?? shapeId;
@@ -1009,11 +1044,89 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     if (!editing) return;
     editing.composing = false;
     this.syncTextEditing();
+    const nextLinkedPrompt = this.detectLinkedMetricUpdate(editing);
     this.dropTextEditing(true);
     if (editing.created && this.isEmptyText(editing)) this.revertTo(editing.created);
+    this.pendingLinkedMetricState = nextLinkedPrompt;
     this.renderStage();
     this.redrawThumbnail(editing.slideId);
     this.bump();
+  }
+
+  private detectLinkedMetricUpdate(editing: TextEditing): PendingLinkedMetricUpdate | undefined {
+    const target = editing.linkedMetric;
+    if (!target || !this.pkg || this.readOnly || !this.canUndo || !pptPathEnabled[PptPath.Revision]) return undefined;
+    try {
+      const shape = findShape(slideTree(this.pkg.xml(editing.part)), editing.shapeId);
+      const nextText = editing.cell
+        ? paragraphsOf(cellBody(shape, editing.cell.row, editing.cell.column)).map(paragraphText).join('\n')
+        : shapeText(shape);
+      const value = extractEditedMetricNumber(target, nextText);
+      if (value === undefined) return undefined;
+      return {
+        key: target.key,
+        label: target.label,
+        unit: target.unit,
+        expectedValue: target.expectedValue,
+        value,
+        otherTargetCount: target.otherTargetCount,
+        affectedSlides: target.affectedSlides,
+        afterRevision: this.document.currentRevision,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  dismissLinkedMetricPrompt(): void {
+    if (!this.pendingLinkedMetricState) return;
+    this.pendingLinkedMetricState = undefined;
+    this.bump();
+  }
+
+  applyPendingLinkedMetric(): { status: InlineLinkedMetricResultStatus; count?: number; slide?: number } {
+    const pending = this.pendingLinkedMetric;
+    const pkg = this.pkg;
+    if (!pending || !pkg || !this.editable || !this.canUndo || !pptPathEnabled[PptPath.Revision]) {
+      this.dismissLinkedMetricPrompt();
+      return { status: InlineLinkedMetricResultStatus.Stale };
+    }
+    this.pendingLinkedMetricState = undefined;
+    const undone = this.history.undo(pkg);
+    if (!undone) {
+      this.bump();
+      return { status: InlineLinkedMetricResultStatus.Stale };
+    }
+    this.document.changed();
+    const restoreManualEdit = () => {
+      this.history.redo(pkg);
+      this.document.changed();
+      this.renderAll();
+    };
+    try {
+      const review = reviewSlides(pkg, {
+        key: pending.key,
+        expectedValue: pending.expectedValue,
+        value: pending.value,
+      });
+      if (blocksLinkedUpdate(review) || !review.metrics?.changes.length || review.metrics.risks?.length) {
+        restoreManualEdit();
+        return { status: InlineLinkedMetricResultStatus.Blocked };
+      }
+      this.applyAgentEdits([{
+        type: SlidesEditType.SetMetric,
+        metricKey: pending.key,
+        expectedValue: pending.expectedValue,
+        value: pending.value,
+      }], this.document.currentRevision, [], true);
+      return { status: InlineLinkedMetricResultStatus.Applied, count: review.metrics.changes.length };
+    } catch (error) {
+      restoreManualEdit();
+      return {
+        status: InlineLinkedMetricResultStatus.Blocked,
+        ...(error instanceof LinkedLayoutError ? { slide: error.slide } : {}),
+      };
+    }
   }
 
   private isEmptyText(editing: TextEditing): boolean {
@@ -1348,6 +1461,20 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   // ---- Agent ----------------------------------------------------------------------------------
 
+  feedbackSnapshot() {
+    if (!this.pkg) throw new SlidesEditError('The presentation is still opening.');
+    this.syncTextEditing();
+    this.syncNotes();
+    return feedbackSnapshot(this.pkg, this.document.currentRevision);
+  }
+
+  presentationReview(update?: MetricChange): SlidesReview {
+    if (!this.pkg) throw new SlidesEditError('The presentation is still opening.');
+    this.syncTextEditing();
+    this.syncNotes();
+    return reviewSlides(this.pkg, update);
+  }
+
   /** ppt_read: the slides, with what the user has selected. */
   agentRead(args: Record<string, unknown>): Record<string, unknown> {
     const pkg = this.pkg;
@@ -1356,7 +1483,15 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncNotes();
     const ref = this.currentRef();
     const summary = readSlides(pkg, { slides: args.slides });
+    const update = args.previewMetric as { metricKey: string; expectedValue: number; value: number } | undefined;
+    const change = update ? { key: update.metricKey, expectedValue: update.expectedValue, value: update.value } : undefined;
+    const review = args.review === true || update ? reviewSlides(pkg, change, args.slides ? undefined : summary) : undefined;
+    if (change) {
+      recordMetricPreview(this, this.document.currentRevision,
+        review?.metrics?.changes.length && !blocksLinkedUpdate(review) ? change : undefined);
+    }
     return {
+      ...(review ? { review } : {}),
       preserveLayout: args.preserveLayout !== false,
       ...(args.preserveLayout !== false ? slidesContent(summary) : summary),
       ...(ref ? { selection: { slide: ref.index + 1, ...(this.editing?.shapeId ?? this.selectedShapeId ? { shape: this.editing?.shapeId ?? this.selectedShapeId } : {}) } } : {}),
@@ -1364,14 +1499,27 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   }
 
   /** ppt_edit: all edits as one undoable step, shown when done; nothing changes when one is refused. */
-  applyAgentEdits(edits: unknown, revision: number, keepReferences?: unknown, preserveLayout = false): SlidesEditResult {
+  applyAgentEdits(edits: unknown, revision: number, keepReferences?: unknown, preserveLayout = false, checkFeedback = false): SlidesEditResult {
     const pkg = this.pkg;
     if (!pkg) throw new SlidesEditError('The PowerPoint editor is still opening this presentation; try again.');
     this.endTextEditing();
     this.syncNotes();
+    if (this.readOnly || this.document.locked) throw new SlidesEditError('This presentation is read-only.');
     if (this.document.currentRevision !== revision) throw new SlidesEditError('The user edited the presentation while the change was prepared. Call ppt_read again.');
     const before = this.viewState();
-    const { result, change } = pkg.transaction(() => applySlidesEdits(pkg, edits, keepReferences, preserveLayout));
+    const { result, change } = pkg.transaction(() => {
+      const original = checkFeedback && reviewSlides(pkg);
+      const outcome = applySlidesEdits(pkg, edits, keepReferences, preserveLayout);
+      if (original) {
+        verifyFeedback(original, reviewSlides(pkg));
+        checkLinkedLayout(pkg, outcome.changed, { image: this.imageUrl, editing: false, labels: this.labels() });
+      }
+      if (Array.isArray(edits) && edits[0]?.type === SlidesEditType.SetMetric) {
+        if (blocksLinkedUpdate(reviewSlides(pkg))) throw new SlidesEditError('The updated slides did not pass review. Nothing changed.');
+        checkLinkedLayout(pkg, outcome.changed, { image: this.imageUrl, editing: false, labels: this.labels() });
+      }
+      return outcome;
+    });
     const refs = slideRefs(pkg);
     const focus = result.focus ? refs[result.focus.slide - 1] : undefined;
     if (focus) this.currentSlideId = focus.id;

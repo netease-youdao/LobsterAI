@@ -63,8 +63,8 @@ class RecommendationInputModeTest {
             f.mode.selectVoiceMode(true)
             f.setState("draft", example.prompt)
             val attachmentType = MainActivity::class.java.declaredClasses.single { it.simpleName == "HomeAttachment" }
-            attachment = attachmentType.declaredConstructors.single { it.parameterCount == 7 }
-                .apply { isAccessible = true }.newInstance("test-file", "note.txt", false, null, null, false, "text/plain")
+            attachment = attachmentType.declaredConstructors.single { !it.isSynthetic }
+                .apply { isAccessible = true }.newInstance("test-file", "note.txt", false, null, null, false, "text/plain", null, null)
             f.attachments().add(attachment!!)
         }
         f.click("数据分析")

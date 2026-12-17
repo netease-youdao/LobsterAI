@@ -1,11 +1,14 @@
 import { createHash } from 'crypto';
 
+import { REMOTE_DEVICE_CONNECTIONS_PATH } from '../../shared/remote/connections';
 import { RemoteConnectionReason, RemoteSyncConflict } from '../../shared/remote/constants';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
 import { RemoteImportValidation } from '../../shared/remote/retention';
+import { RemoteRecoveryTrigger } from './remoteConnectionSupervisor';
 import { RemoteDeletionReason } from './remoteDeletionSyncPolicy';
+import { HistoryProtocol, HistoryRoute } from './remoteHistoryProtocol';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { enqueueRemoteLog } from './remoteLogSink';
 import { remoteTransportErrorMetadata } from './remoteNetworkError';
@@ -146,9 +149,16 @@ export function remoteSyncResultMetadata(raw: unknown): Record<string, unknown> 
     committedSourceSeq: sequence(result.committedSourceSeq), committedSeq: sequence(result.committedSeq) };
 }
 
+// Server diagnostics are untrusted. Only emit known resource budgets, never raw details.
+const diagnosticLimitKinds = new Set([
+  'database_admission', 'device_request', 'http', 'credential-validation', 'history_recovery',
+  'registration', 'ticket', 'handshake', 'handshake_rate', 'handshake_capacity',
+]);
+
 export function remoteSyncErrorMetadata(error: unknown): Record<string, any> {
   const value = object(error), details = object(value.data);
   return { code: count(value.code), httpStatus: count(value.httpStatus), reason: reason(details.reason), reasonDetail: reason(details.reasonDetail),
+    ...(diagnosticLimitKinds.has(details.limitKind) ? { limitKind: details.limitKind } : {}),
     requestId: remoteSyncRequestId(value.requestId) ?? remoteSyncRequestId(details.requestId),
     validation: validationMessages.has(value.message) ? value.message : null,
     errorType: ['Error', 'RemoteApiError', 'AbortError', 'TimeoutError', 'TypeError', 'SyntaxError', 'SqliteError', 'AuthSessionRequestError', 'RemoteNetworkError', 'RemoteSecurityJournalError'].includes(value.name) ? value.name : 'Error',
@@ -157,6 +167,8 @@ export function remoteSyncErrorMetadata(error: unknown): Record<string, any> {
 }
 
 const operationRoutes: Array<[RegExp, string]> = [
+  [HistoryRoute.Check, 'sync_state'],
+  [HistoryRoute.Batch, 'history_batch'],
   [/^\/sync\/mode-activations(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'mode_activation'],
   [/^\/sync\/live-projections(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'live_projection'],
   [/^\/sync\/recoveries(?:\/[A-Za-z0-9_-]{1,64}(?:\/(?:parts\/\d+|commit|abort))?)?$/u, 'history_recovery'],
@@ -167,7 +179,7 @@ const operationRoutes: Array<[RegExp, string]> = [
   [/^\/commands(?:\/[A-Za-z0-9_-]{1,64}(?:\/(?:ack|reconcile))?)?$/u, 'command'],
   [/^\/devices\/[A-Za-z0-9_-]{1,64}\/commands(?:\/(?:claim|unresolved))?$/u, 'command_poll'],
   [/^\/sessions(?:\/[A-Za-z0-9_-]{1,64}(?:\/(?:snapshot|messages|events|tools|contents)(?:\/[A-Za-z0-9_-]{1,64})?)?)?$/u, 'session_read'],
-  [/^\/(?:connection-tickets|capabilities|devices\/register)$/u, 'connection'],
+  [/^\/(?:connection-tickets|device-connections|capabilities|devices\/register)$/u, 'connection'],
   [/^\/devices\/[A-Za-z0-9_-]{1,64}\/connections(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'connection'],
 ];
 const diagnosticRoutes: Array<[RegExp, string]> = [
@@ -183,7 +195,7 @@ const diagnosticRoutes: Array<[RegExp, string]> = [
   [/^\/sync\/mode-activations\/[^/]+$/u, '/sync/mode-activations/:operationId'],
   [/^\/sync\/live-projections\/[^/]+$/u, '/sync/live-projections/:publicationId'],
 ];
-const diagnosticExactRoutes = new Set(['/capabilities', '/devices/register', '/connection-tickets', '/sync/state', '/sync/batches',
+const diagnosticExactRoutes = new Set([HistoryProtocol.Check, HistoryProtocol.Batch, '/capabilities', '/devices/register', '/connection-tickets', REMOTE_DEVICE_CONNECTIONS_PATH, '/sync/state', '/sync/batches',
   '/sync/imports', '/sync/mode-activations', '/sync/live-projections', '/sync/recoveries', '/control/bootstrap', '/control/facts/batches']);
 const diagnosticRouteTemplates = new Set([...diagnosticExactRoutes, ...diagnosticRoutes.map(([, template]) => template)]);
 /** Fixed route templates only: URL queries and identifiers never enter this field. */
@@ -196,7 +208,7 @@ function remoteOperationMetadata(pathname: string, raw: unknown): Record<string,
   if (!operation) return null;
   const body = object(raw), command = /^\/commands\/([A-Za-z0-9_-]{1,64})/u.exec(route);
   const operationPath = /^\/(?:sync\/(?:mode-activations|live-projections|recoveries)|control\/(?:bootstrap|operations))\/([A-Za-z0-9_-]{1,64})/u.exec(route);
-  return { operation, commandId: id(body.commandId ?? command?.[1]), operationId: id(body.operationId ?? body.publicationId ?? body.recoveryId ?? body.batchId ?? operationPath?.[1]),
+  return { operation, commandId: id(body.commandId ?? command?.[1]), operationId: id(body.operationId ?? body.publicationId ?? body.coverageId ?? body.recoveryId ?? body.batchId ?? operationPath?.[1]),
     localSessionId: id(body.localSessionId), sessionId: id(body.sessionId), runId: id(body.runId), deviceId: id(body.deviceId),
     writerGeneration: id(body.writerGeneration), connectionGeneration: sequence(body.connectionGeneration),
     sourceObjectRevision: sequence(body.sourceObjectRevision), objectId: id(body.objectId),
@@ -234,7 +246,8 @@ const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','close
 const diagnosticBooleans = new Set(['wasClean', 'opened']);
 const diagnosticConnectionReasons = new Set<string>(Object.values(RemoteConnectionReason));
 const diagnosticValues = new Set(['desktop','mobile','im','cron','control','live','history','files','transport','success','failed','unknown','deferred','corrupt','active','ready','blocked','fencing','stopping','validating','recovery_required','prepared','executing','applied','rejected','accepted','superseded','starting','running','waiting_approval','waiting_local','waiting_user','succeeded','cancelled','interrupted','complete','error']);
-const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
+const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason),
+  ...Object.values(RemoteRecoveryTrigger), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
 const diagnosticWindows = new Map<string, { at: number; count: number }>();
 /** Never let diagnostic output or an injected logger change a committed business result. */
 export function remoteLogMessage(level: 'debug' | 'warn' | 'error' | 'info', message: string, fields: Record<string, unknown>): void {
@@ -270,7 +283,7 @@ export function remoteDiagnosticLog(event: string, fields: Record<string, unknow
       lane: clean.lane, routeTemplate: clean.routeTemplate, method: clean.method, apiVersion: clean.apiVersion,
       closeCode: clean.closeCode, httpStatus: clean.httpStatus, transportSystemCode: clean.transportSystemCode, error: clean.error && {
         code: object(clean.error).code, httpStatus: object(clean.error).httpStatus, validation: object(clean.error).validation,
-        reason: object(clean.error).reason, authFailureKind: object(clean.error).authFailureKind }, sessionId: clean.localSessionId ?? clean.sessionId,
+        reason: object(clean.error).reason, limitKind: object(clean.error).limitKind, authFailureKind: object(clean.error).authFailureKind }, sessionId: clean.localSessionId ?? clean.sessionId,
       preparationId: clean.preparationId, assetId: clean.assetId, stage: clean.stage,
       objectId: clean.objectId, operationId: clean.operationId, commandId: clean.commandId, reason: clean.reason })).digest('hex');
     const previous = diagnosticWindows.get(key), now = Date.now();

@@ -7,7 +7,7 @@ import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
 import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
 import { isClaimedOwnershipSource } from '../../shared/ownership/constants';
 import { ImPeerKind } from '../../shared/platform';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { t } from '../i18n';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
@@ -18,6 +18,7 @@ import {
   imAutomationSourceId,
 } from '../remote/automationOwnership';
 import { sameOwner } from '../remote/canonical';
+import { RESTORED_IM_CLAIM_SOURCE } from '../remote/remoteCloudSyncPolicy';
 import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
@@ -38,7 +39,8 @@ export interface ImConversationRouteEvent {
 }
 
 export interface ImRouteCoworkStorePort extends AutomationOwnershipPort {
-  getSession(id: string): CoworkSession | null;
+  runSessionTransaction?<T>(operation: () => T): T;
+  getSession(id: string, messageLimit?: number): CoworkSession | null;
   updateSession(
     id: string,
     updates: Partial<Pick<CoworkSession, 'title' | 'claudeSessionId' | 'goal' | 'status' | 'modelPresetId' | 'contextWindowOverride' | 'contextWindowOwnerKey' | 'permissionPreset'>>,
@@ -149,7 +151,8 @@ export interface ResolvedImConversationRoute {
   storedChatId: string;
   storedPlatform: Platform;
   sourceOwner: RemoteOwner | null;
-  canResumeClaim?: () => boolean;
+  canResumeClaim?: (sessionId: string) => boolean;
+  restored?: { owner: RemoteOwner; canReplace: () => boolean };
   differentQQGroup: boolean;
   existingSession: CoworkSession | null;
   resolvedCwd: string;
@@ -356,25 +359,72 @@ export function resolveImConversationRoute(
   // authorizes only the original bot route (including verified legacy aliases).
   const originalRoute = existingMapping && (storedPlatform === mappingPlatform
     || existingMapping === legacyDirect || existingMapping === legacyFeishuGroup || existingMapping === legacyPopo);
+  const ownership = mappedId ? remote?.ownershipRecord(mappedId) : null;
   const claimedRoute = remote && mappedId && originalRoute && !sourceOwner
-    && isClaimedOwnershipSource(remote.ownershipRecord(mappedId)?.source);
-  const canResumeClaim = claimedRoute ? () => {
+    && (isClaimedOwnershipSource(ownership?.source) || ownership?.source === RESTORED_IM_CLAIM_SOURCE);
+  const canResumeClaim = claimedRoute ? (sessionId: string) => {
     const mapping = deps.imStore.getSessionMapping(storedChatId, storedPlatform, existingMapping.agentId);
-    return mapping?.coworkSessionId === mappedId && sameOwner(currentOwner, remote.owner(mappedId))
+    return mapping?.coworkSessionId === sessionId && sameOwner(currentOwner, remote.owner(sessionId))
       && sameOwner(currentOwner, deps.coworkStore.remoteCreationOwner?.() ?? null) && !remote.sourceOwner(sourceId)
       && canUseAutomationSource(deps.coworkStore, sourceId) && deps.coworkStore.agentOwnership?.canView(agentId, currentOwner) !== false;
   } : undefined;
-  if (canResumeClaim && !canResumeClaim()) return null;
   const actor = canResumeClaim ? currentOwner : sourceOwner;
-  if (deps.coworkStore.agentOwnership?.canView(agentId, actor) === false) return null;
-  if (mappedId) remote?.assertActor(mappedId, actor);
+  if (deps.coworkStore.agentOwnership?.canView(agentId, actor) === false) {
+    console.warn(`[ImConversationRoute] Agent access denied platform=${platform} sourceBound=${!!sourceOwner}`);
+    return null;
+  }
   const differentQQGroup = Boolean(
     existingMapping && groupId && platform === RetainedImPlatform.QQ
     && !deps.imStore.canReuseQQGroupSession(mappingPlatform, groupId, existingMapping.coworkSessionId),
   );
-  const existingSession = existingMapping && !differentQQGroup
+  let restored: ResolvedImConversationRoute['restored'];
+  if (remote && mappedId) {
+    const readOnly = ownership?.ownership_status === RemoteHistoryRestore.ReadOnly;
+    try {
+      if (readOnly) {
+        if (!remote.assertHistoryReader(mappedId, actor)) return null;
+        remote.assertNoDeletionEffect(mappedId);
+      } else {
+        remote.assertActor(mappedId, actor);
+      }
+    } catch {
+      console.warn(`[ImConversationRoute] Session access denied platform=${platform} restored=${readOnly} sourceBound=${!!sourceOwner} claimed=${!!claimedRoute}`);
+      return null;
+    }
+    if (readOnly) {
+      // A history reader can open a separate conversation only on the original
+      // bot/peer/agent route. Never pass the restored session to a writer.
+      if (!actor || !sameOwner(actor, currentOwner) || !sameOwner(actor, deps.coworkStore.remoteCreationOwner?.() ?? null)
+        || !originalRoute || differentQQGroup || existingMapping.agentId !== agentId
+        || deps.coworkStore.getSession(mappedId, 0)?.agentId !== agentId) {
+        console.warn(`[ImConversationRoute] Restored route mismatch platform=${platform} sourceBound=${!!sourceOwner}`);
+        return null;
+      }
+      restored = {
+        owner: actor,
+        canReplace: () => {
+          // Resolve again inside the write transaction, including legacy aliases
+          // and shared groups, in case a different route has taken precedence.
+          const latest = resolveImConversationRoute(event, deps);
+          return !!latest?.restored && sameOwner(actor, latest.restored.owner)
+            && latest.sourceId === sourceId && latest.conversationId === conversationId
+            && !!latest.sourceOwner === !!sourceOwner && latest.agentId === agentId
+            && latest.storedPlatform === storedPlatform && latest.storedChatId === storedChatId
+            && latest.existingMapping?.coworkSessionId === mappedId;
+        },
+      };
+    } else if (canResumeClaim && !canResumeClaim(mappedId)) {
+      console.warn(`[ImConversationRoute] Claim changed platform=${platform}`);
+      return null;
+    }
+  }
+  const existingSession = existingMapping && !differentQQGroup && !restored
     ? deps.coworkStore.getSession(existingMapping.coworkSessionId)
     : null;
+  if (canResumeClaim && !restored && !existingSession) {
+    console.warn(`[ImConversationRoute] Claimed session unavailable platform=${platform}`);
+    return null;
+  }
 
   return {
     platform,
@@ -401,6 +451,7 @@ export function resolveImConversationRoute(
     storedPlatform,
     sourceOwner,
     canResumeClaim,
+    restored,
     differentQQGroup,
     existingSession,
     resolvedCwd,
@@ -448,17 +499,41 @@ export function syncFeishuTopicMappingsAndTitle(
   return imSessionTitle;
 }
 
-export function createAndBindImSession(
-  route: ResolvedImConversationRoute,
-  deps: {
-    coworkStore: ImRouteCoworkStorePort;
-    imStore: ImRouteIMStorePort;
-    notifySessionsChanged?: (sessionId: string) => void;
-  },
-): CoworkSession {
-  const ownershipOptions = deps.coworkStore.remote
-    ? automationSessionOptions(deps.coworkStore, route.sourceId)
-    : undefined;
+interface ImSessionCreationDeps {
+  coworkStore: ImRouteCoworkStorePort;
+  imStore: ImRouteIMStorePort;
+  notifySessionsChanged?: (sessionId: string) => void;
+}
+
+export function createAndBindImSession(route: ResolvedImConversationRoute, deps: ImSessionCreationDeps): CoworkSession {
+  const { restored } = route;
+  const remote = deps.coworkStore.remote;
+  let session: CoworkSession;
+  if (restored) {
+    if (!remote || !deps.coworkStore.runSessionTransaction) throw new Error('IM history ownership unavailable');
+    session = deps.coworkStore.runSessionTransaction(() => {
+      if (!restored.canReplace()) throw new Error('Restored IM route changed');
+      const created = createMappedSession(route, deps);
+      const mapping = deps.imStore.getSessionMapping(route.storedChatId, route.storedPlatform, route.agentId);
+      if (mapping?.coworkSessionId !== created.id || !sameOwner(restored.owner, remote.owner(created.id))) {
+        throw new Error('Restored IM route replacement failed');
+      }
+      return created;
+    });
+    console.log(`[ImConversationRoute] Replaced read-only session platform=${route.platform} sourceBound=${!!route.sourceOwner}`);
+  } else {
+    session = createMappedSession(route, deps);
+  }
+  deps.notifySessionsChanged?.(session.id);
+  return deps.coworkStore.getSession(session.id) ?? session;
+}
+
+function createMappedSession(route: ResolvedImConversationRoute, deps: ImSessionCreationDeps): CoworkSession {
+  // Carry forward the verified conversation claim without claiming the bot or
+  // any of its other peers. No remote publication authority is inherited.
+  const ownershipOptions = route.restored && !route.sourceOwner
+    ? { owner: route.restored.owner, ownershipSource: RESTORED_IM_CLAIM_SOURCE, syncEnabled: false }
+    : deps.coworkStore.remote ? automationSessionOptions(deps.coworkStore, route.sourceId) : undefined;
   const session = ownershipOptions
     ? deps.coworkStore.createSession(
         route.imSessionTitle,
@@ -479,7 +554,7 @@ export function createAndBindImSession(
         route.agentId,
       );
 
-  if (route.existingMapping && !route.ordinaryGroup) {
+  if (route.existingMapping && (!route.ordinaryGroup || route.restored)) {
     deps.imStore.updateSessionMappingTarget(
       route.storedChatId,
       route.storedPlatform,
@@ -493,13 +568,26 @@ export function createAndBindImSession(
   }
 
   if (route.ordinaryGroup) {
+    if (route.restored) {
+      const current = deps.imStore.getSessionMapping(route.ordinaryGroup, route.mappingPlatform, route.agentId);
+      if (current && current.coworkSessionId !== session.id && current.coworkSessionId !== route.existingMapping?.coworkSessionId) {
+        throw new Error('Conflicting restored IM group mapping');
+      }
+    }
     deps.imStore.recordGroupSessionRoute(route.ordinaryGroup, route.mappingPlatform, session.id, route.agentId);
   }
 
   if (route.topic) {
+    if (route.restored) {
+      for (const key of [route.conversationId, route.topicAlias]) {
+        if (!key) continue;
+        const alias = deps.imStore.getSessionMapping(key, route.mappingPlatform, route.agentId);
+        if (alias && alias.coworkSessionId === route.existingMapping?.coworkSessionId) {
+          deps.imStore.updateSessionMappingTarget(key, route.mappingPlatform, session.id, route.agentId, undefined, route.agentId);
+        }
+      }
+    }
     syncFeishuTopicMappingsAndTitle(route, session, deps.imStore);
   }
-
-  deps.notifySessionsChanged?.(session.id);
-  return deps.coworkStore.getSession(session.id) ?? session;
+  return session;
 }

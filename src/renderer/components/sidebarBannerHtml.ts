@@ -25,3 +25,14 @@ export const sanitizeSidebarBannerHtml = (html: string): string => String(
 
 /** Host styles for the shadow root: block layout, clip anything positioned outside the banner box. */
 export const SIDEBAR_BANNER_HTML_HOST_STYLE = ':host{display:block;overflow:hidden;contain:layout paint;}';
+
+/**
+ * Equal-height carousel host styles: lets the shadow host and its outer card
+ * wrapper stretch to match the tallest banner in a multi-banner sidebar slot
+ * without distorting intrinsic sizing or clipping taller content.
+ */
+export const SIDEBAR_BANNER_HTML_FILL_HEIGHT_HOST_STYLE = [
+  ':host{display:flex;flex-direction:column;height:100%;overflow:hidden;contain:layout paint;}',
+  ':host>:not(style){flex:1 0 auto;display:flex;flex-direction:column;min-height:100%;box-sizing:border-box;}',
+  ':host>:not(style)>:only-child{flex:1 0 auto;box-sizing:border-box;}',
+].join('');

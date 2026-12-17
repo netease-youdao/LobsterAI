@@ -6,6 +6,8 @@ import { type AvailabilityContext, RemoteAvailabilityPublisher } from './remoteA
 import { availabilityControlSnapshot } from './remoteAvailabilitySource';
 import { ReplyModelDisplayVersion } from './remoteAvailabilityStore';
 import type { RemoteLiveProjectionJob } from './remoteLiveProjectionJob';
+import type { RemoteLiveRecovery } from './remoteLiveRecovery';
+import { deferStartupHistory, releaseStartupHistory } from './remoteStartup';
 import { RemoteStore } from './remoteStore';
 
 // Keep diagnostics out of the timer inventory; the Store/Publisher wake circuit remains real.
@@ -20,11 +22,13 @@ interface SchedulingAccess {
   history(context: AvailabilityContext): Promise<void>;
   live(context: AvailabilityContext): Promise<void>;
   encoder: RemoteLiveProjectionJob;
+  liveRecovery: RemoteLiveRecovery;
   failures: Map<string, { count: number; retryAt: number }>;
 }
 const cleanup: Array<() => void> = [];
 afterEach(() => {
   cleanup.splice(0).reverse().forEach(dispose => dispose());
+  releaseStartupHistory();
   vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();
 });
 function deferred<T>() {
@@ -178,6 +182,47 @@ describe('availability scheduling with the real SQLite Store wake circuit', () =
     expect(live.mock.calls.length).toBeGreaterThan(1);
     expect(f.request).toHaveBeenCalledTimes(1);
     expect(f.publisher.ledger.scanPending(f.context().scope, 'live', 'local').rows).toHaveLength(0);
+  });
+
+  it('does not consume a recovery claim while cold and refreshes the revision on wake', async () => {
+    const f = fixture();
+    let ready = false, wake: () => void;
+    vi.spyOn(f.access.encoder, 'ensureReady').mockImplementation((_db, onReady) => { wake = onReady; return ready; });
+    const claim = vi.spyOn(f.access.liveRecovery, 'claim');
+    const encode = vi.spyOn(f.access.encoder, 'project');
+    const controls = vi.spyOn(f.access, 'controls');
+    f.changeMessage();
+    f.publisher.start();
+    await advanceBounded(4_200);
+    expect(controls.mock.calls.length).toBeGreaterThan(1);
+    expect(claim).not.toHaveBeenCalled();
+    expect(encode).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.ledger.object(f.context().scope, 'local', 'message:message')?.sourceRevision).toBe('1');
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET content='New revision' WHERE id='message'").run());
+    ready = true;
+    wake!();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(claim).toHaveBeenCalledOnce();
+    expect(encode).toHaveBeenCalledOnce();
+    expect(encode.mock.calls[0][1].revision).toBe('3');
+    expect(f.publisher.ledger.object(f.context().scope, 'local', 'message:message')?.sourceRevision).toBe('3');
+  });
+
+  it.each([true, false])('defers only background scans until first frame or a bounded fallback (paint=%s)', async paint => {
+    const f = fixture();
+    const controls = vi.spyOn(f.access, 'controls');
+    const history = vi.spyOn(f.access, 'history');
+    f.changeMessage();
+    deferStartupHistory();
+    f.publisher.start();
+    await advanceBounded(1_200);
+    expect(controls).toHaveBeenCalled();
+    expect(f.request).toHaveBeenCalledOnce();
+    expect(history).not.toHaveBeenCalled();
+    if (paint) releaseStartupHistory();
+    await advanceBounded(paint ? 1_000 : 4_000);
+    expect(history).toHaveBeenCalledOnce();
   });
 
   it('does not reenter encoding while its first current-content projection is pending', async () => {

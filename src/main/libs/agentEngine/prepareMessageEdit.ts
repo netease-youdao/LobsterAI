@@ -287,6 +287,7 @@ export async function prepareMessageEdit(
         bytes: fileBytes,
         fileName: fileRef.name,
         isImage: Boolean(fileRef.originalIsImage),
+        sourceLocalPath: fileRef.sourceLocalPath,
       });
       if (staged) {
         stagedAttachments.push({

@@ -11,14 +11,16 @@ import { readLegacyContext } from './legacy-openclaw-context.mjs';
 // Only the desktop pre-seeder writes an empty system placeholder and model messages
 // with this provider. Close the span at the last complete synthetic turn; real DSH
 // turns have request headers, streamed attempts, and their own system/context events.
-function seedSurface(session) {
+async function seedSurface(session) {
   const head = session.eventAt(2);
   if (session.inheritedEventCount || head?.type !== 'system/message' || head.data.message.content.length
     || session.eventAt(3)?.type !== 'user/message' || session.surface.nodes[1] !== 3) return [];
   const nodes = [];
   let completed = 0;
   let legacyAssistant = false;
-  for (const event of session.log) {
+  const events = await session.readEvents();
+  if (session.seq !== events.length) return [];
+  for (const event of events) {
     switch (event.type) {
       case 'system/message':
         if (event.seq !== 2) return finish();
@@ -64,7 +66,7 @@ function seedSurface(session) {
 /** Install a proven OpenClaw boundary once, before auto-compaction sees the imported history. */
 export async function restoreLegacyContext(ctx, session) {
   if (!process.env.DSH_HOME || ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null) return;
-  const seed = seedSurface(session);
+  const seed = await seedSurface(session);
   if (!seed.length) return;
   const context = await readLegacyContext(path.dirname(process.env.DSH_HOME), session.id);
   if (!context) return;
@@ -117,7 +119,7 @@ function fitLegacyRequest(user, budget, model) {
 export async function limitFirstLegacyTurn(ctx, session, retainTokens, model) {
   const { openTurnStartSeq } = ctx.agents.turnBoundaryOf(session);
   if (openTurnStartSeq == null || session.requestHeader()) return false;
-  const seed = seedSurface(session);
+  const seed = await seedSurface(session);
   if (!seed.length || session.surface.nodes.length !== seed.length + 1) return false;
   const last = seed.at(-1);
   // The seeder closes its last step and turn directly after the last message.
@@ -159,7 +161,7 @@ async function installCheckpoint(ctx, session, shadowed, turn, { content: summar
   const end = shadowed.at(-1);
   const compactionId = randomUUID();
   const lifecycle = { compactionId, turn };
-  const opening = session.log.length;
+  const opening = session.seq;
   const selection = new Set(shadowed);
   const shadowedTokenCount = ctx.tokenMeter.measure(session).nodes.reduce(
     (sum, node) => sum + (selection.has(node.seq) ? node.heuristicTokens : 0), 0,

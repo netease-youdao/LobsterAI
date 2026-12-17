@@ -12,16 +12,22 @@ import {
   RemoteSyncFileIssueStatus,
 } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
-import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteArtifactManifest, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
+import { DesktopDeliveryAction, type DesktopDeliveryRequest, type DesktopDeliveryResult, DesktopDeliveryState } from '../../shared/remote/desktopDelivery';
+import { negotiatedArtifactRule, previewRequiresUtf8, REMOTE_DIRECTORY_MIME_TYPE, type RemoteArtifactManifest, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { RemoteInputAsset } from '../../shared/remote/input';
-import { sameOwner, stableJson } from './canonical';
+import { payloadHash, sameOwner, stableJson } from './canonical';
+import { DesktopDeliveryHistory, type DesktopSource as Source, manualDeliveryUnavailable } from './desktopDeliveryHistory';
 import type { DesktopInputSource } from './desktopInputMetadata';
 import { hasRemoteArtifactSyncFailure, projectRemoteArtifacts, type RejectedArtifactMessage,type RemoteArtifactProjection, remoteArtifactReasons } from './remoteArtifactProjection';
 import { touchAvailabilityMessage } from './remoteAvailabilitySource';
+import { isCloudSyncExcludedSession } from './remoteCloudSyncPolicy';
 import { captureCompatibleImagePreview } from './remoteCompatiblePreview';
 import { type DeliveredFileDependencies,RemoteDeliveredFileSync } from './remoteDeliveredFileSync';
+import { deliveryPathHash, RemoteDeliveryLedger } from './remoteDeliveryLedger';
+import { DeliveryOutcomeState, listScopeDeliveryOutcomes, projectDeliveryOutcomes, readDeliveryOutcome, removeDeliveryOutcomeByArtifactId, removeDeliveryOutcomeItem, upsertDeliveryOutcomeItem } from './remoteDeliveryOutcome';
 import { type DesktopMessageAssetJob, uploadDesktopMessageAsset } from './remoteDesktopAssetUpload';
 import { captureDocumentPreviewOnly } from './remoteDocumentPreviewOnly';
+import { samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { remoteFileDiagnostic } from './remoteFileDiagnostics';
 import { fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase, type RemoteFileRetryState, RemoteFileWriterStale } from './remoteFileRetry';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, type RemoteFileSnapshot, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
@@ -32,13 +38,14 @@ import { capturePreparedInputSnapshot, type RemotePreparedInputSource } from './
 import type { RemoteStore } from './remoteStore';
 import { captureSvgPreviewOnly } from './remoteSvgPreviewOnly';
 import { archivedRemoteSyncReferences } from './remoteSyncTargetStore';
+import { activeRemoteSyncTargetContext } from './remoteSyncTargetStore';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
 import { captureWorkbookPreviewOnly } from './remoteWorkbookPreviewOnly';
 
-interface Source { id: string; file_path: string; file_name: string; file_identity: string; updated_at: number; message_id: string; run_id: string; session_id: string }
 interface PublicationPreviews { previewBundle?: RemoteFileSnapshot; compatiblePreview?: RemoteFileSnapshot }
 interface Publication extends PublicationPreviews {
+  manual?: true;
   preview?: RemoteFileSnapshot; // Previously persisted HTML bundle.
   publicationId: string; captureSequence: string; messageId: string; runId: string; fileName: string; mimeType: string;
   snapshot: RemoteFileSnapshot; terminal: boolean; expectedLatestVersion?: string; assetId?: string; artifactVersion?: string;
@@ -391,9 +398,109 @@ export class RemoteFileSync {
   }
   private observationCursor = 0;
   private coldObservationAt = new Map<string, number>();
+  private readonly history = new DesktopDeliveryHistory();
+  private sendingSelection = false;
+  private manualCursor = 0;
+  private publishingManual = false;
+
+  async desktopDelivery(input: DesktopDeliveryRequest, valid: () => boolean): Promise<DesktopDeliveryResult> {
+    const connection = this.connection, store = this.deps.store;
+    if (!connection || !valid() || !this.current(connection)) return manualDeliveryUnavailable;
+    const result = (state: DesktopDeliveryState): DesktopDeliveryResult => ({ state });
+    const policy = this.policy, sessionId = input.sessionId;
+    if (!policy?.features.artifactPublish || !safeId(sessionId)) return manualDeliveryUnavailable;
+    const sync = store.sync(sessionId);
+    if (!sync || sync.device_id !== connection.deviceId) return manualDeliveryUnavailable;
+    const target = activeRemoteSyncTargetContext(store, connection.owner);
+    const scope = payloadHash([connection.owner, connection.deviceId, connection.environment, sync.session_id,
+      sync.sync_environment, target, connection.generation, input.expectedAccountEpoch]);
+    const assert = (): void => {
+      this.assert(connection, sessionId);
+      const active = store.sync(sessionId);
+      const currentTarget = activeRemoteSyncTargetContext(store, connection.owner);
+      if (!valid() || policy !== this.policy || currentTarget?.targetId !== target?.targetId || currentTarget?.epoch !== target?.epoch
+        || active?.device_id !== connection.deviceId || active.session_id !== sync.session_id || active.migration_frozen
+        || active.sync_environment !== sync.sync_environment
+        || (active.sync_environment && active.sync_environment !== (target?.targetId ?? connection.environment)
+          && !samePersistedRemoteEnvironment(store, connection, active.sync_environment, target?.targetId ?? connection.environment))
+        || isCloudSyncExcludedSession(store.db, sessionId)) throw new Error(RemoteFileReason.Access);
+    };
+    const existing = (source: Source): DesktopDeliveryState | undefined => {
+      const { job } = this.getJob(connection, source);
+      if (job.sessionId !== sync.session_id || job.rename) return DesktopDeliveryState.Restricted;
+      if (job.references[source.message_id]) return DesktopDeliveryState.Published;
+      if (job.queue.length) {
+        if (!job.queue.some(item => item.messageId === source.message_id)) return DesktopDeliveryState.Busy;
+        if (job.retry?.phase === RemoteFileRetryPhase.Isolated) return DesktopDeliveryState.Failed;
+        return job.retry ? DesktopDeliveryState.Retrying : DesktopDeliveryState.Queued;
+      }
+      return undefined;
+    };
+    try {
+      assert();
+      if (input.action === DesktopDeliveryAction.List) {
+        if (input.after != null && !safeId(input.after)) return manualDeliveryUnavailable;
+        const page = await this.history.list(store, sessionId, scope, policy, input.after || '', assert,
+          file => this.deps.access(file).assertAllowed(), existing);
+        return { ...result(DesktopDeliveryState.Available), ...page };
+      }
+      if (input.action !== DesktopDeliveryAction.Send || !safeId(input.ticket)) return manualDeliveryUnavailable;
+      if (this.sendingSelection) return result(DesktopDeliveryState.Busy);
+      this.sendingSelection = true;
+      try {
+        const chosen = await this.history.consume(store, sessionId, scope, input.ticket, assert);
+        if (!chosen) return result(DesktopDeliveryState.Changed);
+        const { source, check, identity, size } = chosen;
+        const prior = existing(source);
+        if (prior) return result(prior);
+        if (remoteFileRule(policy, source.file_name, String(size), true)) return result(DesktopDeliveryState.Restricted);
+        const lease = this.deps.access(source.file_path);
+        const allowed = (): void => { check(); lease.assertAllowed(); };
+        const snapshot = await captureRemoteFileSnapshot(source.file_path, this.deps.cacheRoot, connection.owner, size, allowed,
+          previewRequiresUtf8(negotiatedArtifactRule(policy, source.file_name)?.previewKind, source.file_name), true);
+        let queued = false;
+        let manual: Publication | undefined;
+        try {
+          allowed();
+          if (snapshot.identity !== identity) return result(DesktopDeliveryState.Changed);
+          const state = existing(source);
+          if (state) return result(state);
+          const { key, job } = this.getJob(connection, source);
+          // A confirmed resend is a current version. Never turn a history link into an automatic watcher.
+          await this.enqueueCurrentSnapshot(connection, source, job, snapshot, allowed, true);
+          manual = job.queue.at(-1)!;
+          allowed();
+          const conflict = existing(source);
+          if (conflict) return result(conflict);
+          manual.manual = true;
+          job.signature = source.message_id + ':' + identity;
+          job.reason = undefined;
+          if (!job.terminalRuns.includes(source.run_id)) job.terminalRuns.push(source.run_id);
+          this.save(connection, key, job);
+          removeDeliveryOutcomeItem(this.deps.store.db, connection, sessionId, source.message_id, deliveryPathHash(source.file_path));
+          queued = true;
+          this.wake();
+          return result(DesktopDeliveryState.Queued);
+        } finally {
+          if (!queued) await this.discardSelection(snapshot, manual);
+        }
+      } finally { this.sendingSelection = false; }
+    } catch (error) {
+      return result(error instanceof Error && error.message === RemoteFileReason.Source ? DesktopDeliveryState.Changed : DesktopDeliveryState.Restricted);
+    }
+  }
+
+  private async discardSelection(snapshot: RemoteFileSnapshot, item?: Publication): Promise<void> {
+    await Promise.all([snapshot, item?.compatiblePreview, item?.previewBundle].map(file =>
+      file && fs.promises.rm(file.path, { force: true }).catch((): void => undefined)));
+  }
+
   private readonly delivered: RemoteDeliveredFileSync;
+  private restoreDeliveries = true;
   constructor(private readonly deps: RemoteFileSyncDependencies) {
-    this.delivered = new RemoteDeliveredFileSync(deps);
+    this.delivered = new RemoteDeliveredFileSync(deps, (sessionId, runId) => this.captureTerminal(sessionId, runId),
+      () => !!this.connection && this.current(this.connection),
+      () => this.wake());
     deps.store.setArtifactProjectionResolver((sessionId, messageId) => this.projection(sessionId, messageId));
     deps.store.setFileTerminalBoundary((sessionId, runId) => this.captureTerminal(sessionId, runId));
   }
@@ -406,6 +513,7 @@ export class RemoteFileSync {
     if (!connection || !this.current(connection, sessionId)) {
       remoteFileDiagnostic('prepare_skipped', { sessionId, reason: !connection ? 'FILE_CONNECTION_NOT_READY' : 'FILE_CONTEXT_NOT_CURRENT' }); return;
     }
+    if (this.publishingManual) this.rerunRequested = true;
     // Discovery belongs to the authorized run, not a particular transport generation.
     // HTTP/file operations still use current(connection) to invalidate in-flight work on reconnect.
     const deliveryCurrent = (): boolean => validEpoch() && this.connection !== null
@@ -414,9 +522,11 @@ export class RemoteFileSync {
       this.delivered.startPreparation(sessionId, roots, connection.owner, deliveryCurrent);
     } else await this.delivered.prepare(sessionId, roots, connection.owner, deliveryCurrent);
   }
-  pause(): void {
+  pause(preserveDeliveries = false): void {
     this.rerunRequested = false;
-    this.delivered.clear();
+    this.history.clear();
+    this.delivered.clear(preserveDeliveries);
+    this.restoreDeliveries = true;
     this.jobHealth.clear();
     this.staleDirtyChecked.clear();
     this.pendingArtifactKeys.clear();
@@ -562,6 +672,7 @@ export class RemoteFileSync {
     const markDegraded = (): void => { cycleDegraded = true; };
     if (Date.now() - this.cleanupAt > 3_600_000) {
       // Unknown references prohibit garbage collection, not independent publication of verified resources.
+      if (this.deps.store.db) new RemoteDeliveryLedger(this.deps.store.db).pruneExpired();
       await this.cleanupSnapshots(connection).catch(error => { telemetry.emit(Telemetry.Stage, { stage: Telemetry.Cleanup, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error) }); });
       this.assert(connection); this.cleanupAt = Date.now();
     }
@@ -569,6 +680,11 @@ export class RemoteFileSync {
     if (!this.policy?.features.artifactPublish || !this.current(connection)) {
       this.commitHealth(connection, cycleDegraded);
       return;
+    }
+    if (this.restoreDeliveries) {
+      this.delivered.restore(connection, id => !!this.connection && this.sameDeliveryScope(connection, this.connection)
+        && this.current(this.connection, id));
+      this.restoreDeliveries = false;
     }
     await this.delivered.collect(connection.owner, this.policy, sessionId => this.current(connection, sessionId),
       async (sessionId, messageId, runId, filePath, snapshot, assert) => {
@@ -578,15 +694,80 @@ export class RemoteFileSync {
         const source = this.sources(sessionId, runId, { messageId, filePath })[0];
         if (!source) return false;
         const { key, job } = this.getJob(connection, source);
+        // Recovery can follow a crash between committing this job and removing
+        // the delivery checkpoint. The existing version owns its own snapshot.
+        if (job.queue.some(item => item.messageId === messageId && item.runId === runId && (item.manual || item.snapshot.sha256 === snapshot.sha256))
+          || job.references[messageId]?.runId === runId && job.references[messageId].latest.sha256 === snapshot.sha256) {
+          await fs.promises.rm(snapshot.path, { force: true });
+          removeDeliveryOutcomeItem(this.deps.store.db, connection, sessionId, messageId, deliveryPathHash(filePath));
+          return true;
+        }
+        // Retire unstarted queued snapshots superseded by a newer revision for the same message.
+        const superseded = job.queue.filter(item => item.messageId === messageId && !item.assetId
+          && !item.expectedLatestVersion && item.snapshot.sha256 !== snapshot.sha256);
+        if (superseded.length) {
+          const supersededIds = new Set(superseded.map(item => item.publicationId));
+          job.queue = job.queue.filter(item => !supersededIds.has(item.publicationId));
+          job.completedPublications = [...(job.completedPublications || []), ...supersededIds];
+          await Promise.all(superseded.map(item => fs.promises.rm(item.snapshot.path, { force: true }).catch((): void => undefined)));
+        }
         // The immutable bytes were sealed after completion: publish current/latest, never fabricate a terminal version.
         await this.enqueueCurrentSnapshot(connection, source, job, snapshot, assert, true);
+        // The user may have confirmed this exact card while the preview worker was running.
+        const raced = this.deps.store.get<ArtifactJob>(key);
+        if (raced?.queue.some(item => item.manual && item.messageId === messageId && item.runId === runId)) {
+          await this.discardSelection(snapshot, job.queue.at(-1));
+          return true;
+        }
         job.signature = `${source.message_id}:${snapshot.identity}`;
-        job.reason = undefined; job.terminalRuns.push(runId);
+        job.reason = undefined;
+        if (!job.terminalRuns.includes(runId)) job.terminalRuns.push(runId);
         this.save(connection, key, job);
+        removeDeliveryOutcomeItem(this.deps.store.db, connection, sessionId, messageId, deliveryPathHash(filePath));
         return true;
+      }, (sessionId, messageId, runId, filePath, reason) => {
+        // A rejection can annotate an existing card only. It never creates a
+        // library relation, authorizes a new file or replaces a published version.
+        const source = this.sources(sessionId, runId, { messageId, filePath })[0];
+        if (!source) return false;
+        if (this.deps.store.sync(sessionId)?.device_id !== connection.deviceId) return;
+        const { key, job } = this.getJob(connection, source);
+        if (job.references[messageId] || job.queue.some(item => item.messageId === messageId)) {
+          removeDeliveryOutcomeItem(this.deps.store.db, connection, sessionId, messageId, deliveryPathHash(filePath));
+          return;
+        }
+        const file = this.deps.store.db.prepare('SELECT size_bytes FROM library_local_artifacts WHERE id=?')
+          .get(source.id) as { size_bytes: number };
+        if (!Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || !remoteArtifactReasons.has(reason)) return;
+        job.rejectedMessages = { ...job.rejectedMessages, [messageId]: { name: source.file_name, sizeBytes: String(file.size_bytes), reason } };
+        this.save(connection, key, job);
+        removeDeliveryOutcomeItem(this.deps.store.db, connection, sessionId, messageId, deliveryPathHash(filePath));
+        removeDeliveryOutcomeByArtifactId(this.deps.store.db, connection, sessionId, messageId, source.id);
+      }, outcome => {
+        if (!this.current(connection, outcome.sessionId)) return;
+        if (this.deps.store.sync(outcome.sessionId)?.device_id !== connection.deviceId) return;
+        const changed = upsertDeliveryOutcomeItem(this.deps.store.db, connection, {
+          sessionId: outcome.sessionId,
+          messageId: outcome.messageId,
+          runId: outcome.runId,
+          pathHash: deliveryPathHash(outcome.filePath),
+          item: {
+            name: path.basename(outcome.filePath),
+            sizeBytes: outcome.sizeBytes,
+            state: outcome.state,
+            reason: outcome.reason,
+            updatedAt: Date.now(),
+            ...(outcome.explicitDelivery ? { explicitDelivery: true as const } : {}),
+          },
+        });
+        if (changed) {
+          this.deps.store.markFilesDirty(outcome.sessionId);
+          touchAvailabilityMessage(this.deps.store.db, outcome.sessionId, outcome.messageId);
+        }
       }).catch(error => { if (!this.current(connection)) return; cycleDegraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.Discovery, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); });
     this.assert(connection);
     await this.observe(connection, markDegraded).catch(error => { if (!this.current(connection)) return; cycleDegraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.Discovery, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); });
+    this.reconcileDeliveryOutcomes(connection);
     this.assert(connection);
     const artifactPrefix = this.prefix(connection);
     const artifactPage = this.fileEntriesPage<ArtifactJob>(artifactPrefix, true, false, markDegraded);
@@ -608,13 +789,15 @@ export class RemoteFileSync {
       seenArtifactKeys.add(entry.key);
       orderedArtifacts.push(entry);
     }
-    for (const { key, value: job } of orderedArtifacts) {
+    // The page and hot set above are deduplicated by job key. Each iterator
+    // item owns a distinct artifact and advances only its oldest version.
+    const publishOne = async ({ key, value: job }: typeof orderedArtifacts[number]): Promise<void> => {
       const telemetry = captureRemoteFileTelemetry(connection.owner, { device_id: connection.deviceId, direction: Telemetry.Artifact,
         local_session_id: job.localSessionId, session_id: job.sessionId, operation_id: job.queue?.[0]?.publicationId ?? job.rename?.operationId, operation_kind: 'file_publication' });
       try {
-        if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); continue; }
+        if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); return; }
         if (!this.current(connection)) return;
-        if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); continue; }
+        if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); return; }
         // Older clients permanently isolated registration before its message reached the server.
         // Restore only that exact failure; publish still verifies ownership, binding and sealed bytes.
         if (job.queue.length && !job.artifactId && job.reason === RemoteFileContextRequired
@@ -656,7 +839,7 @@ export class RemoteFileSync {
         }
         this.recordJobHealth(key, this.artifactJobHealth(job));
         this.commitHealth(connection, cycleDegraded);
-        if ((!job.queue.length && !job.rename) || !this.retryAllowed(job)) continue;
+        if ((!job.queue.length && !job.rename) || !this.retryAllowed(job)) return;
         try {
           if (job.rename && job.artifactId) {
             const rename = job.rename;
@@ -674,9 +857,9 @@ export class RemoteFileSync {
           }
         }
         catch (error) {
-          if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); continue; }
+          if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); return; }
           if (!this.current(connection)) return;
-          if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); continue; }
+          if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); return; }
           job.reason = error instanceof Error ? error.message : RemoteFileReason.Transfer;
           job.retry = nextFileRetry(job.retry, error, Date.now(), this.policy?.policyVersion || ''); job.retryAt = job.retry.nextRetryAt;
           this.save(connection, key, job);
@@ -699,6 +882,24 @@ export class RemoteFileSync {
           }, 'PUT').catch((): void => undefined);
         }
       } catch (error) { if (!this.current(connection)) return; cycleDegraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.LocalCommit, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); /* Preserve the resource and continue even if its failure record is malformed. */ }
+    };
+    // Use at most one of the two upload slots for user-approved history. Never reorder versions of one artifact.
+    const manual = orderedArtifacts.filter(item => item.value.queue[0]?.manual);
+    const pendingJobs = orderedArtifacts.filter(item => !item.value.queue[0]?.manual).values();
+    const publishNext = async (): Promise<void> => {
+      for (const item of pendingJobs) {
+        if (!this.current(connection)) return;
+        await publishOne(item);
+      }
+    };
+    await Promise.all([publishNext(), publishNext()]);
+    if (manual.length && this.current(connection) && !this.rerunRequested) {
+      const ready = manual.filter(candidate => this.retryAllowed(candidate.value));
+      if (ready.length) {
+        this.publishingManual = true;
+        try { await publishOne(ready[this.manualCursor++ % ready.length]); }
+        finally { this.publishingManual = false; }
+      }
     }
     this.commitHealth(connection, cycleDegraded);
   }
@@ -839,6 +1040,14 @@ export class RemoteFileSync {
         if (BigInt(persisted.captureSequence) > BigInt(job.captureSequence)) job.captureSequence = persisted.captureSequence;
         job.references = { ...persisted.references, ...job.references };
         if (persisted.rejectedMessages || job.rejectedMessages) job.rejectedMessages = { ...persisted.rejectedMessages, ...job.rejectedMessages };
+      }
+      if (job.rejectedMessages) {
+        for (const messageId of Object.keys(job.rejectedMessages)) {
+          if (job.references[messageId] || job.queue.some(item => item.manual && item.messageId === messageId)) delete job.rejectedMessages[messageId];
+        }
+      }
+      for (const messageId of new Set([...Object.keys(job.references), ...job.queue.filter(item => item.manual).map(item => item.messageId)])) {
+        removeDeliveryOutcomeByArtifactId(this.deps.store.db, connection, job.localSessionId, messageId, job.localArtifactId);
       }
       const durable = durableJson(job);
       this.trackPendingArtifact(key, durable);
@@ -1119,6 +1328,9 @@ export class RemoteFileSync {
     if (!ordinal || run?.runId !== runId || !run.finishedAt || !terminal.has(run.status)) return;
     this.deps.store.put(`fileTerminalBoundary:${sessionId}:${runId}`, { owner: connection.owner, environment: connection.environment,
       deviceId: connection.deviceId, ordinal, finishedAt: run.finishedAt } satisfies TerminalBoundary);
+    if (this.delivered.checkpoint(sessionId, runId, connection)) {
+      queueMicrotask(() => { if (this.connection === connection) this.wake(); });
+    }
     // In the independent protocol, the control commit records only the trustworthy boundary.
     // Optional producer snapshots are observed later; old clients retain their original final-capture behavior.
     if (this.deps.store.isIndependentControlReady(sessionId) || this.deps.store.hasIndependentHistoryFence(sessionId)) return;
@@ -1152,7 +1364,9 @@ export class RemoteFileSync {
         if (!session || session.device_id !== connection.deviceId || session.session_id !== job.sessionId) continue;
         if (!this.deps.store.isIndependentControlReady(job.localSessionId) && (session.needs_snapshot || session.source_seq !== session.ack_seq)) continue;
         try {
-          const reason = remoteFileRule(this.policy, job.fileName, job.sizeBytes || '0', false);
+          const reason = job.mimeType === REMOTE_DIRECTORY_MIME_TYPE
+            ? RemoteFileReason.Type
+            : remoteFileRule(this.policy, job.fileName, job.sizeBytes || '0', false);
           if (reason) throw new Error(reason);
           // The quota boundary must include every sibling, even outside this scheduler page. Corrupt siblings block only this message.
           const siblings = this.deps.store.entries<InputJob>(`desktopAsset:${job.messageId}:`).map(row => row.value);
@@ -1376,6 +1590,8 @@ export class RemoteFileSync {
       for (let partNo = 1; partNo <= partCount; partNo++) {
         if (!current()) throw new Error(RemoteFileReason.Access);
         if (completed.has(partNo)) continue;
+        // A live turn arrived while sending a historical file. Resume on the same server upload ID.
+        if (this.publishingManual && this.rerunRequested) return false;
         const offset = (partNo - 1) * partBytes, length = Math.min(partBytes, size - offset), buffer = new Uint8Array(length);
         let read = 0;
         while (read < length) { const chunk = await handle.read(buffer, read, length - read, offset + read); if (!chunk.bytesRead) throw new Error(RemoteFileReason.Source); read += chunk.bytesRead; }
@@ -1505,16 +1721,74 @@ export class RemoteFileSync {
     job.completedPublications = [...(job.completedPublications || []), pending.publicationId];
     if (job.reason !== RemoteFileReason.Final) job.reason = undefined;
     job.retry = undefined; job.retryAt = undefined; this.save(connection, key, job);
+    removeDeliveryOutcomeByArtifactId(this.deps.store.db, connection, job.localSessionId, pending.messageId, job.localArtifactId);
     remoteFileDiagnostic('publication_finished', { sessionId: job.localSessionId, remoteSessionId: job.sessionId, runId: pending.runId, messageId: pending.messageId,
       localArtifactId: job.localArtifactId, artifactId: job.artifactId, version: job.latest.artifactVersion, referenced: Boolean(job.references[pending.messageId]), pinned: pending.terminal });
     telemetry.emit(Telemetry.File, { phase: Telemetry.LocalCommit, outcome: Telemetry.Succeeded });
     const preview = pending.previewBundle ?? pending.compatiblePreview;
     await Promise.all([pending.snapshot, ...(preview ? [preview] : [])].map(file => fs.promises.rm(file.path, { force: true }))).catch(error => { telemetry.emit(Telemetry.Stage, { stage: Telemetry.Cleanup, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error) }); });
   }
+  private reconcileDeliveryOutcomes(connection: Connection): void {
+    const db = this.deps.store.db;
+    if (!db || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_local_artifacts'").get()) return;
+    const outcomes = listScopeDeliveryOutcomes(db, connection);
+    if (!outcomes.length) return;
+    const lookup = db.prepare(`
+      SELECT a.id, a.file_path, a.file_name, a.size_bytes
+      FROM library_local_artifacts a
+      JOIN library_artifact_sessions r ON r.artifact_id = a.id
+      WHERE r.session_id = ? AND r.last_message_id = ? AND a.file_path IS NOT NULL
+      ORDER BY a.id LIMIT 64
+    `);
+    for (const { record } of outcomes) {
+      if (!this.current(connection, record.localSessionId)) continue;
+      if (this.deps.store.sync(record.localSessionId)?.device_id !== connection.deviceId) continue;
+      const rows = lookup.all(record.localSessionId, record.messageId) as Array<{
+        id: string; file_path: string; file_name: string; size_bytes: number;
+      }>;
+      if (!rows.length) continue;
+      const byHash = new Map(rows.map(row => [deliveryPathHash(row.file_path), row]));
+      let touched = false;
+      for (const [pathHash, item] of Object.entries(record.items)) {
+        const matched = byHash.get(pathHash);
+        if (!matched || !safeId(matched.id) || !safeId(record.messageId) || !safeId(record.runId)) continue;
+        if (item.state === DeliveryOutcomeState.Blocked && remoteArtifactReasons.has(item.reason)
+          && Number.isSafeInteger(matched.size_bytes) && matched.size_bytes >= 0) {
+          const { key, job } = this.getJob(connection, {
+            id: matched.id, file_path: matched.file_path, file_name: matched.file_name,
+            file_identity: '', updated_at: 0, message_id: record.messageId,
+            run_id: record.runId, session_id: record.localSessionId,
+          });
+          if (!job.references[record.messageId] && !job.queue.some(queued => queued.messageId === record.messageId)) {
+            job.rejectedMessages = {
+              ...job.rejectedMessages,
+              [record.messageId]: {
+                name: matched.file_name,
+                sizeBytes: String(matched.size_bytes),
+                reason: item.reason,
+                ...(item.explicitDelivery ? { explicitDelivery: true as const } : {}),
+              },
+            };
+            this.save(connection, key, job);
+          }
+          if (removeDeliveryOutcomeItem(db, connection, record.localSessionId, record.messageId, pathHash)) touched = true;
+        } else if (item.state === DeliveryOutcomeState.NeedsConfirmation || !remoteArtifactReasons.has(item.reason)) {
+          // Once catalogued, the raw catalog row projects desktop_only with its real artifact ID and no failure reason.
+          if (removeDeliveryOutcomeItem(db, connection, record.localSessionId, record.messageId, pathHash)) touched = true;
+        }
+      }
+      if (touched) {
+        this.deps.store.markFilesDirty(record.localSessionId);
+        touchAvailabilityMessage(db, record.localSessionId, record.messageId);
+      }
+    }
+  }
   private projection(sessionId: string, messageId: string): RemoteArtifactProjection[] {
     const connection = this.connection;
     if (!connection || !this.current(connection, sessionId)) return [];
-    return projectRemoteArtifacts(this.fileEntries<ArtifactJob>(`${this.prefix(connection)}${sessionId}:`, false, true)
+    const projected = projectRemoteArtifacts(this.fileEntries<ArtifactJob>(`${this.prefix(connection)}${sessionId}:`, false, true)
       .map(row => row.value).filter(job => job.localSessionId === sessionId), messageId);
+    const outcome = readDeliveryOutcome(this.deps.store.db, connection, sessionId, messageId);
+    return outcome ? [...projected, ...projectDeliveryOutcomes(projected, [outcome], messageId)] : projected;
   }
 }

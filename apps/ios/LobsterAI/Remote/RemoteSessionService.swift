@@ -1,6 +1,11 @@
 import Foundation
 import os.log
 
+enum RemoteHistoryQuery {
+    static let coverage = URLQueryItem(name: "historyCoverage", value: "1")
+    static let anchor = URLQueryItem(name: "historyAnchor", value: "1")
+}
+
 enum RemoteSessionServiceError: LocalizedError {
     case bootstrapIncomplete
     case invalidIdentifier
@@ -186,6 +191,8 @@ final class RemoteSessionService {
     }
     #endif
 
+    var sessionReadsEnabled = false
+
     func configureProjection(_ version: RemoteProjectionVersion) {
         if projectionVersion != version { readViewUnavailable = false }
         projectionVersion = version
@@ -279,7 +286,8 @@ final class RemoteSessionService {
             catalogRequests.cancel()
             catalogIdentity = identity
         }
-        var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100))))]
+        var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100)))), RemoteHistoryQuery.coverage]
+        if sessionReadsEnabled { query.append(.init(name: "readState", value: "1")) }
         if let deviceId = deviceId, !deviceId.isEmpty { query.append(.init(name: "deviceId", value: deviceId)) }
         if let agentId = agentId, deviceId != nil, !agentId.isEmpty {
             query.append(.init(name: "agentId", value: agentId))
@@ -292,6 +300,66 @@ final class RemoteSessionService {
             self?.get(path: "/api/remote/v1/sessions", query: query, user: user,
                       localDevice: localDevice, completion: reply)
         }, completion: completion)
+    }
+
+    private struct ReadResult: Decodable {
+        let accepted: Bool
+        let retryable: Bool?
+    }
+
+    private struct ReadQuery: Encodable {
+        let deviceId: String
+        let sessionIds: [String]
+    }
+
+    private struct ReadPage: Decodable {
+        struct Item: Decodable {
+            struct Fields: Decodable {
+                let deviceId: String?
+                let sessionId: String
+                let runId: String
+            }
+            let fields: Fields?
+            init(from decoder: Decoder) throws { fields = try? Fields(from: decoder) }
+        }
+        let items: [Item]
+    }
+
+    func queryReads(deviceId: String, sessionIds: [String], user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                    completion: @escaping ([RemoteReadReceipt]?) -> Void) {
+        post(path: "/api/remote/v1/session-reads/query", body: ReadQuery(deviceId: deviceId, sessionIds: sessionIds),
+             user: user, localDevice: localDevice) { (result: Result<ReadPage, Error>) in
+            switch result {
+            case .success(let page):
+                completion(page.items.compactMap { item in
+                    guard let fields = item.fields, fields.deviceId == nil || fields.deviceId == deviceId,
+                          sessionIds.contains(fields.sessionId) else { return nil }
+                    let receipt = RemoteReadReceipt(deviceId: deviceId, sessionId: fields.sessionId, runId: fields.runId)
+                    return receipt.isValid ? receipt : nil
+                })
+            case .failure(let error):
+                if case let RemoteAPIError.server(status, code, _, _) = error,
+                   status == 403 || status == 410 || code == 47002 {
+                    completion([])
+                } else { completion(nil) }
+            }
+        }
+    }
+
+    func markRead(_ receipt: RemoteReadReceipt, user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                  completion: @escaping (Bool) -> Void) {
+        guard let id = encoded(receipt.sessionId) else { completion(false); return }
+        post(path: "/api/remote/v1/sessions/\(id)/read", body: ["runId": receipt.runId],
+             user: user, localDevice: localDevice) { (result: Result<ReadResult, Error>) in
+            // A stale run is a terminal no-op. The phone can only display a server-confirmed completion.
+            switch result {
+            case .success(let value): completion(value.accepted || value.retryable == false)
+            case .failure(let error):
+                if case let RemoteAPIError.server(status, code, _, _) = error {
+                    completion(status == 403 || status == 410 || code == 47002)
+                } else { completion(false) }
+            }
+        }
     }
 
     func requestSessionDeletion(
@@ -385,7 +453,7 @@ final class RemoteSessionService {
     ) {
         get(
             path: "/api/remote/v1/devices",
-            query: [.init(name: "kind", value: "desktop"), .init(name: "limit", value: "100")],
+            query: [.init(name: "kind", value: "desktop"), .init(name: "limit", value: "100"), RemoteHistoryQuery.coverage],
             user: user, localDevice: localDevice, completion: completion
         )
     }
@@ -1209,7 +1277,7 @@ final class RemoteSessionService {
         }
         get(
             path: path,
-            query: [.init(name: "messageLimit", value: String(max(1, min(messageLimit, 100))))],
+            query: [.init(name: "messageLimit", value: String(max(1, min(messageLimit, 100)))), RemoteHistoryQuery.anchor],
             user: user, localDevice: localDevice, completion: completion
         )
     }
@@ -1224,7 +1292,8 @@ final class RemoteSessionService {
         guard let encodedId = encoded(sessionId) else {
             completion(.failure(RemoteSessionServiceError.invalidIdentifier)); return
         }
-        var query = [URLQueryItem(name: "messageLimit", value: String(max(1, min(messageLimit, 100))))]
+        var query = [URLQueryItem(name: "messageLimit", value: String(max(1, min(messageLimit, 100)))),
+                     RemoteHistoryQuery.anchor]
         for (name, cursor) in [
             ("beforeCursor", beforeCursor), ("toolsCursor", toolsCursor),
             ("approvalsCursor", approvalsCursor), ("questionsCursor", questionsCursor)
@@ -1247,7 +1316,7 @@ final class RemoteSessionService {
     }
 
     func fetchMessages(
-        sessionId: String, beforeCursor: String?, limit: Int = 50,
+        sessionId: String, beforeCursor: String?, limit: Int = 50, prioritizeHistory: Bool = false,
         user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
         completion: @escaping (Result<RemoteMessagePage, Error>) -> Void
     ) {
@@ -1255,6 +1324,8 @@ final class RemoteSessionService {
             completion(.failure(RemoteSessionServiceError.invalidIdentifier)); return
         }
         var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100))))]
+        query.append(RemoteHistoryQuery.anchor)
+        if prioritizeHistory { query.append(.init(name: "historyPriority", value: "1")) }
         if let cursor = beforeCursor, !cursor.isEmpty { query.append(.init(name: "beforeCursor", value: cursor)) }
         get(path: path, query: query, user: user, localDevice: localDevice, completion: completion)
     }
@@ -1662,6 +1733,39 @@ final class RemoteSessionService {
             }
         }
         if let task = task { tasks.append(task) }
+    }
+
+    private struct HistoryQuestionBody: Encodable {
+        let deviceId: String
+        let id: String
+        let revision: String
+        let requestId: String
+        let text: String
+        let createFromIm: Bool?
+    }
+
+    func askAboutRun(device: String, item: DesktopHistoryPage.Item, draft: RunQuestionDraft,
+                     user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                     completion: @escaping (Result<RunConversation, Error>) -> Void) {
+        guard item.acceptsQuestion || item.allowsIndependentTask, draft.valid, localDevice.registration?.syncTarget != nil else {
+            completion(.failure(RemoteSessionServiceError.invalidIdentifier))
+            return
+        }
+        let body = HistoryQuestionBody(deviceId: device, id: item.id, revision: item.revision,
+                                       requestId: draft.requestId, text: draft.text,
+                                       createFromIm: item.allowsIndependentTask ? true : nil)
+        post(path: "/api/remote/v1/automation-history/follow-up", body: body,
+             user: user, localDevice: localDevice, completion: completion)
+    }
+
+    func automationHistory(device: String, kind: DesktopHistoryKind, cursor: String?,
+                           user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+                           completion: @escaping (Result<DesktopHistoryPage, Error>) -> Void) {
+        var query = [URLQueryItem(name: "deviceId", value: device), URLQueryItem(name: "kind", value: kind.rawValue),
+                     URLQueryItem(name: "actions", value: "1")]
+        if let cursor = cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
+        get(path: "/api/remote/v1/automation-history", query: query, user: user, localDevice: localDevice,
+            completion: completion)
     }
 
     private func get<Response: Decodable>(

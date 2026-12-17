@@ -578,34 +578,26 @@ export function apply(ctx) {
     },
   });
 
-  const disposeUnifiedTool = ctx.tools.register(unifiedSubagentTool, {
-    when: ({ agent }) => {
-      if (!agent) return false;
-      if (hasToolInRequestHeader(agent, SUBAGENT_TOOL_NAME)) return true;
-      if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, { agent }))) return false;
-      if (!ctx.subagents.getProvider('spawn')) return false;
-      if (delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return false;
-      const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
-      if (Array.isArray(bound?.remoteAllowedAgentIds)) {
-        return getAvailableCollaboratorsForAgent(agent).length > 0;
-      }
-      return true;
-    },
-  });
-
-  const disposeLegacyDelegateTool = ctx.tools.register(legacyDelegateTool, {
-    when: ({ agent }) => Boolean(agent && hasToolInRequestHeader(agent, DELEGATE_AGENT_TOOL_NAME)),
-  });
-
-  const disposeListTool = ctx.tools.register(listCollaboratorsTool, {
-    when: ({ agent }) => {
-      if (!agent) return false;
-      if (hasToolInRequestHeader(agent, LIST_COLLABORATORS_TOOL_NAME)) return true;
-      if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, { agent }))) return false;
-      if (!ctx.subagents.getProvider('spawn')) return false;
-      if (delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return false;
+  // DSH 0.3 reads an inclusion for the viewing scope on each lookup.
+  // Keep the unscoped catalog complete for tool ordering and restrictions.
+  // Re-evaluate bindings and roster changes without mutating a registry in a read.
+  const delegationTools = [unifiedSubagentTool, legacyDelegateTool, listCollaboratorsTool];
+  function visibleTo(tool, agent) {
+    if (agent === undefined) return true;
+    if (!agent?.session) return false;
+    if (hasToolInRequestHeader(agent, tool.name)) return true;
+    if (tool === legacyDelegateTool) return false;
+    if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, { agent }))) return false;
+    if (!ctx.subagents.getProvider('spawn') || delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return false;
+    if (tool === listCollaboratorsTool) {
       return getAvailableCollaboratorsForAgent(agent).length > MAX_INLINE_COLLABORATORS;
-    },
+    }
+    const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
+    return !Array.isArray(bound?.remoteAllowedAgentIds) || getAvailableCollaboratorsForAgent(agent).length > 0;
+  }
+  const disposeDelegationTools = ctx.tools.include({
+    get: (name, scope) => delegationTools.find((tool) => tool.name === name && visibleTo(tool, scope)),
+    getAll: (scope) => delegationTools.filter((tool) => visibleTo(tool, scope)),
   });
 
   const disposeSubagentSection = ctx.systemPrompt.section({
@@ -614,7 +606,7 @@ export function apply(ctx) {
     text: (assemblyCtx) => {
       const agent = assemblyCtx?.agent;
       if (!agent) return '';
-      if (ctx.tools.get(SUBAGENT_TOOL_NAME, assemblyCtx.scope, assemblyCtx.toolSet) !== unifiedSubagentTool) {
+      if (ctx.tools.get(SUBAGENT_TOOL_NAME, assemblyCtx.scope) !== unifiedSubagentTool) {
         return '';
       }
       const collaborators = getAvailableCollaboratorsForAgent(agent);
@@ -655,7 +647,7 @@ export function apply(ctx) {
     const result = await next();
     const agent = context?.agent;
     if (!agent || !Array.isArray(result?.contexts)) return result;
-    if (ctx.tools.get(SUBAGENT_TOOL_NAME, context.scope, context.toolSet) !== unifiedSubagentTool) {
+    if (ctx.tools.get(SUBAGENT_TOOL_NAME, context.scope) !== unifiedSubagentTool) {
       return result;
     }
     const hasCollaborators = getAvailableCollaboratorsForAgent(agent).length > 0;
@@ -668,9 +660,7 @@ export function apply(ctx) {
   });
 
   ctx.effect(() => () => {
-    disposeUnifiedTool();
-    disposeLegacyDelegateTool();
-    disposeListTool();
+    disposeDelegationTools();
     disposeSubagentSection();
     disposeCollaboratorsContext();
     disposeIdentityRewrite();
