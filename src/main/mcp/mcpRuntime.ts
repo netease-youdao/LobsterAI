@@ -64,8 +64,12 @@ export type { AskUserResponse, MediaGenerationRequest, MediaGenerationResponse }
 // Covers the host's bounded connection wait and the surrounding config sync.
 const MANAGED_MCP_SYNC_TIMEOUT_MS = 18_000;
 
-// PKULaw attributes MCP traffic to the client_name used in dynamic registration.
 function remoteMcpHeaders(url: string | undefined, headers?: Record<string, string>) {
+  if (url === 'https://mcp.parallel.ai/mcp?tools=web_search') {
+    if (Object.keys(headers ?? {}).some(name => name.toLowerCase() === 'user-agent')) return headers;
+    return { ...headers, 'User-Agent': `LobsterAI/${app.getVersion()}` };
+  }
+  // PKULaw attributes MCP traffic to the client_name used in dynamic registration.
   if (url !== PKULAW_RESOURCE && url !== PKULAW_RESOURCE + '/') return headers;
   const result = { ...headers };
   for (const name of Object.keys(result)) {

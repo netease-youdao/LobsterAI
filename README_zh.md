@@ -139,7 +139,7 @@ LobsterAI 由[网易有道](https://www.youdao.com/)出品，是国内大厂首�
 | **多 Agent 与子 Agent 委派** | 创建拥有独立人设、模型、技能和工作目录的 Agent；从专家广场添加现成专家；支持派生子 Agent 与跨 Agent 委派（侧边栏可查看子 Agent 会话）；支持按渠道绑定不同 Agent。 |
 | **技能与套件** | 提供岗位套件以及 Word、Excel、PPT、PDF、联网搜索、Remotion 视频、前端设计、股票研究、写作、IMAP/SMTP 邮件、有道云笔记等内置技能，详见 [`SKILLs/`](SKILLs)。 |
 | **DSH 插件与生态中心** | 在 **设置 → 插件** 中直接安装、启停或卸载 DeepSeek Harness 插件（由内置 `pnpm` 驱动），打开 DSH 生态视图，兼容官方实验能力（AgentTeam、Worktree、LiveShare、DeepSeek 对话导入）与内置 `dsh` CLI。 |
-| **MCP 连接器** | 从市场添加本地（`stdio`）或远程（`Streamable HTTP` / `SSE`）MCP 服务，支持 OAuth 登录，并可为每个服务单独筛选开放的工具。 |
+| **MCP 连接器** | 从市场添加本地（`stdio`）或远程（`Streamable HTTP` / `SSE`）MCP 服务，支持 OAuth 登录，并可为每个服务单独筛选开放的工具。如需免密钥联网搜索，可安装 **Parallel 搜索**。如果市场中未列出该连接器，也可通过 HTTP 添加 `https://mcp.parallel.ai/mcp?tools=web_search`。查询会发送给 Parallel，匿名使用有频率限制。 |
 | **IM 渠道与斜杠命令** | 通过 LobsterAI 内置的 DSH 渠道包支持微信、企业微信、钉钉、飞书/Lark、QQ、Telegram 和 Discord，支持统一斜杠命令（`/stop`、`/new`、`/model`、`/permission`、`/compact`、`/status`、`/help`）与多实例分 Agent 路由（Telegram / Discord 在英文界面下显示）。 |
 | **定时任务** | 内置 SQLite 调度器（`LobsterScheduler`），提供开箱即用的任务模板、执行历史、独立工作目录，并支持将执行结果推送到 IM 渠道。 |
 | **桌面悬浮球与语音输入** | 桌面常驻悬浮球，支持快速发起任务、截图提问以及划词翻译/朗读等快捷操作，同时内置语音输入（ASR）。 |

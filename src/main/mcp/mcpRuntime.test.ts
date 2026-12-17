@@ -46,6 +46,7 @@ vi.mock('electron', () => ({
   app: {
     getAppPath: vi.fn(() => process.cwd()),
     getName: vi.fn(() => 'LobsterAI'),
+    getVersion: vi.fn(() => '2026.12.11'),
     getPath: vi.fn((name: string) => (name === 'userData' ? TEST_USER_DATA : '')),
     isPackaged: false,
   },
@@ -205,6 +206,15 @@ describe.each(MAC_RUNTIMES)('McpRuntime Computer Use integration ($target)', (ma
 describe('McpRuntime resolved server metadata', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  test('identifies LobsterAI to Parallel Search unless the user supplies a User-Agent', async () => {
+    const runtime = new McpRuntime({ getStore: vi.fn(), syncOpenClawConfig: vi.fn() });
+    const request = { name: 'Parallel Search', transportType: 'http' as const, url: 'https://mcp.parallel.ai/mcp?tools=web_search' };
+    const headers = { 'user-agent': 'custom-client' };
+    expect((await runtime.resolveToolDiscoveryLaunch(request)).headers).toEqual({ 'User-Agent': 'LobsterAI/2026.12.11' });
+    expect((await runtime.resolveToolDiscoveryLaunch({ ...request, headers })).headers).toEqual(headers);
+    expect((await runtime.resolveToolDiscoveryLaunch({ ...request, url: 'https://example.com/mcp' })).headers).toBeUndefined();
   });
 
   test('carries real SQLite server.id and timeouts across raw stdio, optimized stdio, and remote servers', async () => {
