@@ -17,6 +17,7 @@ const brandIconStyles = new Map([
   ['connector-icons/connector-github.png', 'bg-[#242a2f] object-contain p-[5px]'],
   ['connector-icons/netease-mail.png', 'object-contain'],
   ['connector-icons/notion-oauth.png', 'border border-black/5 bg-white object-contain p-[7px]'],
+  ['connector-icons/parallel-search.png', 'border border-black/5 bg-white object-contain p-[7px]'],
 ]);
 
 /**
