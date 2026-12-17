@@ -128,6 +128,8 @@ class CloudProjectionTest {
         assertEquals(listOf("5", "6", "7"), rows.last().steps.map { it.item.field("toolCallId") })
         assertEquals("读取网页 · 结果待核对", uncertain.cloudToolTitle(snapshot.getJSONObject("run")) { it })
         assertTrue(uncertain.cloudToolDetails().isEmpty())
+        assertEquals("结果待核对", uncertain.cloudToolStatus(snapshot.getJSONObject("run")))
+        assertEquals("已完成", tool(8, status = "succeeded").put("summary", "Tool completed").cloudToolStatus(null))
         assertFalse(uncertain.isExecutingCloudTool())
         assertTrue(rows.last().steps.last().item.isExecutingCloudTool())
     }

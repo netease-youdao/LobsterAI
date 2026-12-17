@@ -4818,9 +4818,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             }
                         }
                         }
-                        "activity" -> CompositionLocalProvider(LocalCompactActivityRows provides true) {
-                            CloudActivitySteps(ws, entry, live = entry.liveActivity)
-                        }
+                        "activity" -> CloudActivitySteps(ws, entry, live = entry.liveActivity)
                         "questions" -> Column {
                             Text(row.field("prompt") ?: t("待回答"), style = LobsterTypography.SecondaryBody)
                             if (row.field("questionId") != null && row.field("questionId") == pendingQuestion?.field("questionId")) {
@@ -4837,7 +4835,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                     Box(Modifier.fillMaxWidth().padding(top = rowTop, bottom = rowBottom)) {
                         if (timelineEntry.section == "process") {
                             var expanded by rememberSaveable(id, timelineEntry.key) { mutableStateOf(false) }
-                            ActivityGroupContent(RemoteActivityPresentation.completedProcessTitle(timelineEntry.timestamps, languageStore.language), false, null, expanded, { expanded = !expanded }) {
+                            RemoteCompletedProcess(
+                                title = RemoteActivityPresentation.completedProcessTitle(timelineEntry.timestamps, languageStore.language),
+                                expanded = expanded,
+                                onExpansionChanged = { expanded = it },
+                            ) {
                                 timelineEntry.folded.forEach { child -> androidx.compose.runtime.key(child.key) { render(child) } }
                             }
                         } else {
@@ -7962,15 +7964,19 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         }
                                     }
                                 }
-                                if (partition.folded.isNotEmpty()) RemoteCompletedProcess(
-                                    "activity:${entry.key}:completed",
-                                    title = RemoteActivityPresentation.completedProcessTitle(
-                                        RemoteActivityPresentation.turnDates(entry.values, remoteTools, remoteMessages), languageStore.language, terminalNotice),
-                                    onExpansionChanged = { expanded ->
-                                        preservesProcessExpansionPosition = expanded
-                                        processLayoutGeneration++
-                                    },
-                                ) { render(partition.folded, true) }
+                                if (partition.folded.isNotEmpty()) {
+                                    val processKey = "activity:${entry.key}:completed"
+                                    RemoteCompletedProcess(
+                                        title = RemoteActivityPresentation.completedProcessTitle(
+                                            RemoteActivityPresentation.turnDates(entry.values, remoteTools, remoteMessages), languageStore.language, terminalNotice),
+                                        expanded = processKey in expandedReplyBlocks,
+                                        onExpansionChanged = { expanded ->
+                                            preservesProcessExpansionPosition = expanded
+                                            processLayoutGeneration++
+                                            if (expanded) expandedReplyBlocks.add(processKey) else expandedReplyBlocks.remove(processKey)
+                                        },
+                                    ) { render(partition.folded, true) }
+                                }
                                 render(partition.visible, false)
                                 // Reuse the original message for full-answer copy/model metadata and file actions.
                                 if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(session.id, artifacts, entry.values.last().body, entry.values.map { it.id }.toSet())
@@ -8528,20 +8534,16 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @Composable
     private fun RemoteCompletedProcess(
-        key: String, title: String,
+        title: String, expanded: Boolean,
         onExpansionChanged: (Boolean) -> Unit,
         content: @Composable () -> Unit,
     ) {
-        val expanded = key in expandedReplyBlocks
         Column(Modifier.fillMaxWidth()) {
             RemoteProcessHeader(
                 title = title,
                 expanded = expanded,
                 isLive = false,
-                onToggle = {
-                    onExpansionChanged(!expanded)
-                    if (expanded) expandedReplyBlocks.remove(key) else expandedReplyBlocks.add(key)
-                },
+                onToggle = { onExpansionChanged(!expanded) },
             )
             if (expanded) Column { content() }
         }
@@ -8579,16 +8581,18 @@ class MainActivity : AdaptiveOrientationActivity() {
         val draw: @Composable (Int) -> Unit = { index ->
             val step = steps[index]
             androidx.compose.runtime.key(step.key) {
-                if (step.section == "tools") CloudToolRow(ws, step.item)
-                else {
-                    val thought = step.item.field("text").orEmpty()
-                    if (step.item.field("displayKind") == "activity") {
-                        RemoteProcessNoticeLabel(LobsterIconName.ActivityThinking, thought, Modifier.padding(vertical = 4.dp))
-                    } else {
-                        var open by rememberSaveable(ws.taskId, step.key) { mutableStateOf(false) }
-                        ThinkingRow(thought, "深度思考", live && index == steps.lastIndex, true, open, remoteSpacing = false, onToggle = { open = !open }) { body ->
-                            if (body.isNotEmpty()) SelectionContainer {
-                                Text(body, style = LobsterTypography.SecondaryBody, color = processTextColor())
+                CompositionLocalProvider(LocalCompactActivityRows provides true) {
+                    if (step.section == "tools") CloudToolRow(ws, step.item)
+                    else {
+                        val thought = step.item.field("text").orEmpty()
+                        if (step.item.field("displayKind") == "activity") {
+                            RemoteProcessNoticeLabel(LobsterIconName.ActivityThinking, thought)
+                        } else {
+                            var open by rememberSaveable(ws.taskId, step.key) { mutableStateOf(false) }
+                            ThinkingRow(thought, "深度思考", live && index == steps.lastIndex, true, open, onToggle = { open = !open }) { body ->
+                                if (body.isNotEmpty()) SelectionContainer {
+                                    Text(body, style = LobsterTypography.SecondaryBody, color = processTextColor())
+                                }
                             }
                         }
                     }
@@ -8597,8 +8601,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         Column {
             if (live) {
-                if (window.earlier.isNotEmpty()) RemoteProcessHeader(
-                    t(if (expanded) "收起更早步骤" else "显示更早的 ${window.count} 步"), expanded, false) { expanded = !expanded }
+                if (window.earlier.isNotEmpty()) {
+                    RemoteProcessHeader(t(if (expanded) "收起更早步骤" else "显示更早的 ${window.count} 步"), expanded, false) { expanded = !expanded }
+                    Spacer(Modifier.height(8.dp))
+                }
                 if (expanded && window.earlier.isNotEmpty()) {
                     val maxHeight = minOf(400.dp, LocalConfiguration.current.screenHeightDp.dp / 2)
                     Column(Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState())) {
@@ -8607,7 +8613,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
                 for (index in steps.indices) if (index in window.recent) draw(index)
             } else if (RemoteActivityLayout.shouldFoldGroup(blocks)) {
-                ActivityGroupContent(RemoteActivityLayout.header(blocks, states), false, null, expanded, { expanded = !expanded }) {
+                ActivityGroupContent(RemoteActivityLayout.header(blocks, states), false,
+                    RemoteActivityLayout.groupKind(blocks, states).icon, expanded, { expanded = !expanded }) {
                     steps.indices.forEach { draw(it) }
                 }
             } else steps.indices.forEach { draw(it) }
@@ -8624,14 +8631,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         val inputRef = tool.cloudToolContentRef("input")
         val outputRef = tool.cloudToolContentRef("output")
         val hasContentRef = inputRef != null || outputRef != null
-        val details = tool.cloudToolDetails()
+        val details = tool.cloudToolDetails().ifBlank { tool.cloudToolStatus(ownerRun)?.let(::t).orEmpty() }
         if (details.isEmpty() && !hasContentRef) {
-            RemoteProcessNoticeLabel(icon, title, Modifier.padding(vertical = 4.dp), failed = isFailed)
+            RemoteProcessNoticeLabel(icon, title, failed = isFailed)
         } else {
             var expanded by rememberSaveable(ws.taskId, tool.field("toolCallId")) { mutableStateOf(false) }
             val live = tool.isExecutingCloudTool() && runId == ws.run?.field("id") && ws.run?.field("status") == "running"
-            ActivityGroupContent(title, live, icon, expanded, { expanded = !expanded }, failed = isFailed) {
-                Column(Modifier.fillMaxWidth().heightIn(max = minOf(240.dp, LocalConfiguration.current.screenHeightDp.dp / 2))
+            Column(Modifier.fillMaxWidth()) {
+                RemoteProcessHeader(title, expanded, live, icon, failed = isFailed, onToggle = { expanded = !expanded })
+                if (expanded) Column(Modifier.padding(bottom = 8.dp).remoteProcessContentStyle()
+                    .heightIn(max = minOf(240.dp, LocalConfiguration.current.screenHeightDp.dp / 2))
                     .verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (hasContentRef) {
                         CloudToolContentPart(ws, tool, "input", tool.cloudToolInputText(), inputRef)
@@ -8705,10 +8714,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun ActivityGroupContent(
         header: String, isLive: Boolean, icon: LobsterIconName?, expanded: Boolean,
-        onToggle: () -> Unit, failed: Boolean = false, content: @Composable () -> Unit,
+        onToggle: () -> Unit, content: @Composable () -> Unit,
     ) {
         Column(Modifier.fillMaxWidth()) {
-            RemoteProcessHeader(title = header, icon = icon, expanded = expanded, isLive = isLive, failed = failed, onToggle = onToggle)
+            RemoteProcessHeader(title = header, icon = icon, expanded = expanded, isLive = isLive, onToggle = onToggle)
             if (expanded) {
                 val borderColor = MaterialTheme.colorScheme.outlineVariant
                 Column(Modifier.fillMaxWidth().drawBehind {
@@ -8721,7 +8730,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun ThinkingRow(
         text: String, title: String, active: Boolean, nested: Boolean, expanded: Boolean,
-        remoteSpacing: Boolean, onToggle: () -> Unit, content: @Composable (String) -> Unit,
+        onToggle: () -> Unit, content: @Composable (String) -> Unit,
     ) {
         val body = remember(text) { RemoteActivityPresentation.thinkingBody(text) }
         val summary = if (!expanded && !active) remember(body) { RemoteActivityPresentation.thinkingSummary(body) } else null
@@ -8729,7 +8738,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             RemoteProcessHeader(title, expanded, active, icon = LobsterIconName.ActivityThinking,
                 summary = summary, onToggle = onToggle)
             if (!expanded && active && nested && body.isNotBlank()) {
-                Box(Modifier.fillMaxWidth().padding(start = 14.dp * LocalDensity.current.fontScale + 6.dp, bottom = if (!remoteSpacing) 4.dp else 8.dp)) {
+                Box(Modifier.fillMaxWidth().padding(start = 14.dp * LocalDensity.current.fontScale + 6.dp, bottom = 8.dp)) {
                     LiveThinkingPreview(body, Modifier.fillMaxWidth())
                 }
             }
@@ -8739,6 +8748,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     @Composable
+    private fun activityRowHeight() =
+        if (LocalCompactActivityRows.current && LocalDensity.current.fontScale < 1.5f) 32.dp else 44.dp
+
+    @Composable
     private fun RemoteProcessHeader(
         title: String, expanded: Boolean, isLive: Boolean, icon: LobsterIconName? = null,
         failed: Boolean = false, status: String? = null,
@@ -8746,7 +8759,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     ) {
         val tint = if (failed) LobsterColors.Notification else processTextColor()
         val scale = LocalDensity.current.fontScale
-        Row(Modifier.fillMaxWidth().heightIn(min = if (LocalCompactActivityRows.current && scale < 1.5f) 32.dp else 44.dp)
+        Row(Modifier.fillMaxWidth().heightIn(min = activityRowHeight())
             .semantics { stateDescription = listOfNotNull(status?.let { t(it) }, t(if (expanded) "已展开" else "已收起")).joinToString(", ") }
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Button, onClick = onToggle), verticalAlignment = Alignment.CenterVertically) {
             if (isLive || icon != null) {
@@ -8890,7 +8903,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 val title = if (!isNestedThinking && isThinkingActive) "思考中" else "深度思考"
                 Column(Modifier.fillMaxWidth().then(if (isNestedThinking) Modifier else
                     Modifier.background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp))) {
-                    ThinkingRow(resolvedText, title, isThinkingActive, isNestedThinking, expanded, remoteSpacing = true, onToggle = {
+                    ThinkingRow(resolvedText, title, isThinkingActive, isNestedThinking, expanded, onToggle = {
                         if (expanded) expandedReplyBlocks.remove(key) else expandedReplyBlocks.add(key)
                     }) { body ->
                         if (body.isNotBlank()) {
@@ -9044,13 +9057,13 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun RemoteProcessNoticeLabel(
         icon: LobsterIconName,
         text: String,
-        modifier: Modifier = Modifier,
         failed: Boolean = false,
     ) {
         val density = LocalDensity.current
         val textTint = processTextColor()
         val iconTint = if (failed) LobsterColors.Notification else textTint
-        Row(modifier, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        val row = if (LocalCompactActivityRows.current) Modifier.heightIn(min = activityRowHeight()).wrapContentHeight() else Modifier
+        Row(row, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             // Match the tool icon scale and align its center to the first text line.
             LobsterIcon(icon, 14.dp * density.fontScale, tint = iconTint,
                 modifier = Modifier.alignBy {

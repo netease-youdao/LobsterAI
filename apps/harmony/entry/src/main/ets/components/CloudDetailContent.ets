@@ -49,13 +49,14 @@ import { ActivityRow,cloudActivityRows } from '../model/CloudActivity';
 import { callTitle,replyTime } from '../model/ToolCalls';
 import { ThinkingCard } from './ThinkingCard';
 import { CloudToolContent } from './CloudToolContent';
-import { activityToolIcon } from './ToolCallCard';
+import { ActivityRowLabel } from './ToolCallCard';
+import { thinkingBody } from '../model/Thinking';
 import { CloudTaskStream } from '../model/CloudTaskStream';
 import { common } from '@kit.AbilityKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { sameBusinessLogin } from '../model/BusinessIdentity';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
-import { CloudContentRef,RunNotice,cloudFailureNotice,Run,CloudHeader,CloudCompletion,cloudHeader,cloudReplyModel,runNotice,readPastRuns,CloudAccess,cloudAccess,CloudTaskDetail,cloudId,CloudMessage,CloudTool,cloudToolPath,cloudToolRef,cloudToolPreview,cloudToolTitle,cloudToolDetails,CloudRead } from '../model/CloudTasks';
+import { CloudContentRef,RunNotice,cloudFailureNotice,Run,CloudHeader,CloudCompletion,cloudHeader,cloudReplyModel,runNotice,readPastRuns,CloudAccess,cloudAccess,CloudTaskDetail,cloudId,CloudMessage,CloudTool,cloudToolPath,cloudToolRef,cloudToolPreview,cloudToolTitle,cloudToolStatus,cloudToolDetails,CloudRead } from '../model/CloudTasks';
 import { CloudModelChoice,followModelRows,selectedFollowModel } from '../model/CloudModels';
 import { CloudReadFailure,cloudRead,turnRejected,withCloudReadAuthorization } from '../model/CloudRequest';
 import { visibleText,cloudCopyText,conversationPageMaxWidth } from '../model/Conversation';
@@ -175,6 +176,8 @@ export struct CloudDetailContent {
   @State attachmentFailures:Map<string,string> = new Map();
   @State originals:Map<string,CloudShareFile[]> = new Map();
   private expandedGroups:string[] = [];
+  private readonly stepHeight:number = 32;
+  private readonly groupHeight:number = 36;
   private openThoughts:Set<string> = new Set();
   @State expandedTools:string[] = [];
   @State title:string = '';
@@ -1008,20 +1011,32 @@ export struct CloudDetailContent {
     if (row.tool) { this.toolRow(row.tool!) }
     else if (row.notice) {
       Row({space:6}) {
-        Image($r('app.media.activity_thinking')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-        Text(row.thought).fontSize(14).fontColor($r('app.color.secondary'))
-      }.width('100%')
+        Image($r('app.media.activity_thinking')).width('14fp').height('14fp').colorFilter(iconTint($r('app.color.process_text')))
+        Text(row.thought).fontSize(14).lineHeight('20fp').fontColor($r('app.color.process_text')).layoutWeight(1)
+      }.width('100%').constraintSize({minHeight:this.stepHeight})
     } else if (row.thought) {
-      ThinkingCard({body:row.thought,active:!!row.active,initiallyExpanded:this.openThoughts.has(row.key),onToggle:() => {
+      ThinkingCard({body:thinkingBody(row.thought),minRowHeight:this.stepHeight,active:!!row.active,initiallyExpanded:this.openThoughts.has(row.key),onToggle:() => {
         if (this.openThoughts.has(row.key)) this.openThoughts.delete(row.key); else this.openThoughts.add(row.key);
       }})
     }
   }
-  private toolTitle(tool:CloudTool):string {
-    return cloudToolTitle(tool,this.detail.run?.id === tool.runId ? this.detail.run?.status || '' : this.pastRuns.get(tool.runId || '')?.status || '',s => this.tr(s));
+  private toolRunStatus(tool:CloudTool):string {
+    return this.detail.run?.id === tool.runId ? this.detail.run?.status || '' : this.pastRuns.get(tool.runId || '')?.status || '';
+  }
+  private toolDetails(tool:CloudTool):string {
+    const details = cloudToolDetails(tool);
+    if (details.trim()) return details;
+    const status = cloudToolStatus(tool,this.toolRunStatus(tool));
+    return status ? this.tr(status) : '';
   }
   private hasDetails(t:CloudTool):boolean {
-    return !!(cloudToolDetails(t) || cloudToolRef(t,'input') || cloudToolRef(t,'output'));
+    return !!(cloudToolRef(t,'input') || cloudToolRef(t,'output') || this.toolDetails(t));
+  }
+  private toggleTool(tool:CloudTool):void {
+    if (!this.hasDetails(tool)) return;
+    playTapFeedback();
+    this.expandedTools = this.expandedTools.includes(tool.toolCallId) ?
+      this.expandedTools.filter(id => id !== tool.toolCallId) : this.expandedTools.concat(tool.toolCallId);
   }
   private async readMessage(message:CloudMessage):Promise<void> {
     const p = this.task, conn = businessFormsConnection(), epoch = this.epoch;
@@ -1366,20 +1381,15 @@ export struct CloudDetailContent {
   }
   @Builder
   toolRow(tool:CloudTool) {
-    Column({space:4}) {
-      Row({space:6}) {
-        Image(activityToolIcon(tool.name || '')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-        Text(this.toolTitle(tool)).fontSize(14)
-          .fontColor(['failed','cancelled'].includes(tool.outcome || tool.status || '') ? $r('app.color.login_error') : $r('app.color.secondary'))
-        if (this.hasDetails(tool)) {
-          Image($r('app.media.next')).width(10).height(10).rotate({angle:this.expandedTools.includes(tool.toolCallId) ? 90 : 0})
-        }
-      }.width('100%').constraintSize({minHeight:32}).onClick(() => {
-        if (!this.hasDetails(tool)) return;
-        playTapFeedback();
-        this.expandedTools = this.expandedTools.includes(tool.toolCallId) ?
-          this.expandedTools.filter(id => id !== tool.toolCallId) : this.expandedTools.concat(tool.toolCallId);
-      })
+    Column() {
+      // The tool's execution status follows its name, including on rows without details.
+      ActivityRowLabel({title:cloudToolTitle(tool,this.toolRunStatus(tool),s => this.tr(s)),
+        toolName:tool.name || 'tool',wrapTitle:true,minRowHeight:this.stepHeight,
+        failed:['failed','cancelled'].includes(tool.outcome || tool.status || ''),
+        expandable:this.hasDetails(tool),expanded:this.expandedTools.includes(tool.toolCallId)})
+        .accessibilityGroup(true)
+        .accessibilityDescription(this.hasDetails(tool) ? this.tr(this.expandedTools.includes(tool.toolCallId) ? '已展开' : '已收起') : '')
+        .onClick(() => this.toggleTool(tool))
       if (this.expandedTools.includes(tool.toolCallId) && this.hasDetails(tool)) {
         Scroll() {
           if (cloudToolRef(tool,'input') || cloudToolRef(tool,'output')) {
@@ -1391,8 +1401,9 @@ export struct CloudDetailContent {
                 }
               })
             }.width('100%')
-          } else { Text(cloudToolDetails(tool)).fontSize(14).lineHeight(21).fontColor($r('app.color.secondary')).copyOption(CopyOptions.LocalDevice).width('100%') }
+          } else { Text(this.toolDetails(tool)).fontSize(14).lineHeight(21).fontColor($r('app.color.secondary')).copyOption(CopyOptions.LocalDevice).width('100%') }
         }.width('100%').constraintSize({maxHeight:Math.min(240,this.pageHeight/2)}).padding(12).border({width:1,color:$r('app.color.border'),radius:8})
+          .margin({bottom:8})
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1432,11 +1443,8 @@ export struct CloudDetailContent {
             } else if (row.header) {
               Column() {
                 Button({type:ButtonType.Normal,stateEffect:false}) {
-                  Row({space:6}) {
-                    Text(this.tr(row.header!)).fontSize(14).fontColor($r('app.color.secondary'))
-                    Image($r('app.media.next')).width(10).height(10).rotate({angle:row.open ? 90 : 0})
-                  }.width('100%')
-                }.width('100%').constraintSize({minHeight:44}).backgroundColor(Color.Transparent).padding(0)
+                  ActivityRowLabel({title:this.tr(row.header!),toolName:row.activityTool ?? '',expanded:!!row.open,minRowHeight:this.groupHeight})
+                }.width('100%').constraintSize({minHeight:this.groupHeight}).backgroundColor(Color.Transparent).padding(0)
                   .accessibilityText(this.tr(row.header!)+'，'+this.tr(row.open ? '已展开' : '已收起')).onClick(() => this.toggleGroup(row.key))
                 if (row.earlier) {
                   Scroll() { Column() {
@@ -1469,11 +1477,11 @@ export struct CloudDetailContent {
                 top:ConversationMessageSpacing.assistantContentVertical,bottom:ConversationMessageSpacing.assistantContentVertical})
             }
             if (row.inlineNotice) { CloudRunNotice({notice:row.inlineNotice!}) }
-            }.alignItems(HorizontalAlign.Start).width('100%').padding({left:row.indent || 0,
+            }.alignItems(HorizontalAlign.Start).width('100%').padding({
               top:row.rowTop ?? ConversationMessageSpacing.defaultTop,bottom:row.rowBottom ?? ConversationMessageSpacing.defaultBottom})
             .onAreaChange((before,after) => { if (before.height !== after.height) this.followLayout(); })
           }
-        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.indent,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
+        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.activityTool,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
         if (this.snapshotReady && this.failed) {
           ListItem() { this.inlineRetry(this.readFailureMessage(),'cloud-history-page-retry',!this.busy,() => this.load(this.retryOlder)) }
             .padding({top:ConversationMessageSpacing.defaultTop,bottom:ConversationMessageSpacing.defaultBottom})

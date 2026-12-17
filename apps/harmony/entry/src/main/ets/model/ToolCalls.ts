@@ -160,7 +160,7 @@ function transientCall(call:ToolCall):boolean {
   return transientStep(toolName(call),call.input?.text);
 }
 
-function activityIconName(names:string[]):string {
+export function activityIconName(names:string[]):string {
   const normalized = names.map(name => name.toLowerCase().replace(/[\s_]/g,''));
   for (const kinds of [['cloudexec','exec','bash','shell','process'],['read','readfile'],
     editTools]) {

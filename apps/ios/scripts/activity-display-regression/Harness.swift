@@ -10,16 +10,6 @@ enum RemoteMessageItem {
 }
 struct RemoteSession {}
 struct RemoteSessionCache { var session = RemoteSession(); var messages: [RemoteMessageItem] = [] }
-struct RemoteArtifactManifest {
-    struct Latest { let fileName: String? }
-    let artifactId: String
-    let sessionId: String
-    let name: String
-    let availability: String
-    let reason: String?
-    let syncState: String?
-    let latest: Latest?
-}
 struct RemoteMarkdownArtifactLinkContext {
     enum Availability {
         case ready, desktopOnly, syncing, notSynced, unavailable
@@ -39,7 +29,7 @@ struct RemoteMarkdownArtifactLinkContext {
 enum RemoteReplyContentLoadState { case loading(String), loaded(String), failed(String) }
 final class RemoteSessionsViewModel: ObservableObject {
     var detail: RemoteSessionCache? = nil
-    var artifacts: [RemoteArtifactManifest] = []
+    var artifacts: [RemoteArtifact] = []
     @Published var states: [String: RemoteReplyContentLoadState] = [:]
     func supportsArtifactDownload(for session: RemoteSession) -> Bool { false }
     func loadReplyContent(_ block: RemoteContentBlock, sessionId: String, messageId: String, retry: Bool = false) {
@@ -269,7 +259,9 @@ struct WindowActivityHarness: View {
         return RemoteResponseLayout.sections(items)
     }
     private func steps(_ section: RemoteResponseSection, live: Bool, expanded: Bool) -> some View {
-        RemoteActivityWindowView(blocks: section.blocks, tools: tools, isLive: live, blockForEntry: \.block) { row, expansionChanged in
+        RemoteActivityWindowView(blocks: section.blocks, tools: tools, isLive: live,
+                                 scrollEarlierSteps: ProcessInfo.processInfo.arguments.contains("--cloud-activity"),
+                                 blockForEntry: \.block) { row, expansionChanged in
             RemoteReplyBlockView(viewModel: model, block: row.block, responseArtifacts: [], pairedToolOutput: weatherMessages.compactMap { message in
                                      message.blocks.first { $0.type == "tool_output" && $0.toolCallId == row.block.toolCallId }
                                          .map { RemoteResponseBlock(block: $0, messageId: message.messageId) }
@@ -279,7 +271,6 @@ struct WindowActivityHarness: View {
                                  isThinkingActive: live && row.block.type == "thinking", isNestedThinking: true,
                                  onExpansionChanged: expansionChanged)
         }
-        .environment(\.compactCloudActivity, ProcessInfo.processInfo.arguments.contains("--cloud-activity"))
     }
     var body: some View {
         VStack {

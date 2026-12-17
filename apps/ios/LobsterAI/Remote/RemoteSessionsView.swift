@@ -5552,17 +5552,6 @@ private struct RemoteResponseProcessView<Content: View>: View {
     }
 }
 
-private struct CompactCloudActivityKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var compactCloudActivity: Bool {
-        get { self[CompactCloudActivityKey.self] }
-        set { self[CompactCloudActivityKey.self] = newValue }
-    }
-}
-
 /// Rows keep one ForEach parent when they move out of the recent window, so
 /// streaming updates and opening history do not reset another row's disclosure.
 /// Matches desktop ActivityGroupBlock: live runs show their latest 5 work steps
@@ -5572,13 +5561,13 @@ struct RemoteActivityWindowView<Entry: Identifiable, Row: View>: View where Entr
     let blocks: [Entry]
     let tools: [RemoteToolState]
     let isLive: Bool
+    var scrollEarlierSteps = false
     let blockForEntry: (Entry) -> RemoteContentBlock
     @ViewBuilder let row: (Entry, @escaping (Bool) -> Void) -> Row
     @State private var earlierExpanded = false
     @State private var expandedRowIDs: Set<String> = []
 
-    @Environment(\.compactCloudActivity) private var compactCloudActivity
-    @State private var earlierHeight: CGFloat = 32
+    @State private var earlierHeight: CGFloat = 44
 
     private var window: RemoteResponseLayout.Window {
         let base = RemoteResponseLayout.window(blocks.map(blockForEntry), tools: tools,
@@ -5615,7 +5604,7 @@ struct RemoteActivityWindowView<Entry: Identifiable, Row: View>: View where Entr
                         .accessibilityValue(Text(L10n.text(earlierExpanded
                             ? "remote.error.expanded" : "remote.error.collapsed")))
                     }
-                    if compactCloudActivity && earlierExpanded && !liveWindow.earlier.isEmpty {
+                    if scrollEarlierSteps && earlierExpanded && !liveWindow.earlier.isEmpty {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(blocks.filter { earlierIDs.contains($0.id) }) { block in
@@ -5631,7 +5620,7 @@ struct RemoteActivityWindowView<Entry: Identifiable, Row: View>: View where Entr
                         .accessibilityIdentifier("cloud.activity.earlierSteps")
                     }
                     ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-                        if (!compactCloudActivity && earlierExpanded && liveWindow.earlier.contains(index))
+                        if (!scrollEarlierSteps && earlierExpanded && liveWindow.earlier.contains(index))
                             || liveWindow.recent.contains(index)
                             || expandedRowIDs.contains(block.id) {
                             activityRow(block)
@@ -5699,8 +5688,6 @@ extension RemoteActivityPresentation.StepKind {
 /// shimmers the label when active, and optionally displays a single-line
 /// settled summary beside the label.
 struct RemoteProcessRowLabel: View {
-    @Environment(\.compactCloudActivity) private var compactCloudActivity
-    @Environment(\.sizeCategory) private var sizeCategory
     let title: String
     var summary: String? = nil
     var icon: LobsterIconName? = nil
@@ -5763,7 +5750,7 @@ struct RemoteProcessRowLabel: View {
         }
         .lobsterFont(.secondaryBody)
         .foregroundColor(LobsterTheme.Colors.processText)
-        .frame(minHeight: compactCloudActivity && !sizeCategory.isAccessibilityCategory ? 32 : 44)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
     }
 }
@@ -6039,7 +6026,6 @@ private struct RemoteReplyErrorCard: View {
 }
 
 struct ConversationThinkingStep<LoadStatus: View>: View {
-    @Environment(\.compactCloudActivity) private var compactCloudActivity
     let text: String
     let isThinkingActive: Bool
     let onExpansionChanged: (Bool) -> Void
@@ -6080,7 +6066,7 @@ struct ConversationThinkingStep<LoadStatus: View>: View {
                     reservesTwoLines: false
                 )
                 .padding(.leading, stepIconSize + 6)
-                .padding(.bottom, compactCloudActivity ? 4 : 8)
+                .padding(.bottom, 8)
             }
 
             if isExpanded {

@@ -35,7 +35,7 @@ import { RemoteChatImage } from './RemoteChatImage';
 import { MessageAttachmentLabel } from './MessageAttachmentLabel';
 import { ThinkingCard } from './ThinkingCard';
 import { thinkingBody } from '../model/Thinking';
-import { ToolCallCard, activityToolIcon } from './ToolCallCard';
+import { ActivityRowLabel, ToolCallCard } from './ToolCallCard';
 import { InputConnection } from '../model/RemoteInputFile';
 import { cacheGeneration } from '../model/ConversationCache';
 import { historyRequest } from '../model/RemoteHistoryRequest';
@@ -630,16 +630,10 @@ export struct ConversationTimeline {
         CloudMessageReference({read:() => this.readReference(this.messages[this.rows[index].source])})
       }.width('100%').alignItems(HorizontalAlign.Start)
     } else if (part.processTitle !== undefined || part.activityTitle !== undefined) {
-      Row({space:6}) {
-        if (this.rows[index].activityTool) {
-          Image(activityToolIcon(this.rows[index].activityTool!)).width('14fp').height('14fp')
-            .colorFilter(iconTint(this.rows[index].activityError ? $r('app.color.notification_red') : $r('app.color.process_text')))
-        }
-        Text(this.rows[index].processTitle ?? this.rows[index].activityTitle).fontSize(14).lineHeight('20fp')
-          .fontColor($r('app.color.process_text')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-        Image($r('app.media.reply_chevron_right')).width(12).height(12).colorFilter(iconTint($r('app.color.process_text')))
-          .rotate({angle:this.expandedProcesses.includes(part.key) ? 90 : 0})
-      }.width('100%').constraintSize({minHeight:44}).accessibilityGroup(true)
+      ActivityRowLabel({title:this.rows[index].processTitle ?? this.rows[index].activityTitle ?? '',
+        toolName:this.rows[index].activityTool ?? '',failed:!!this.rows[index].activityError,
+        expanded:this.expandedProcesses.includes(part.key)})
+        .accessibilityGroup(true)
         .accessibilityDescription(interfaceText(this.expandedProcesses.includes(part.key) ? '已展开' : '已收起',this.appLanguage))
         .onClick(() => {
           playTapFeedback();
@@ -652,7 +646,7 @@ export struct ConversationTimeline {
       ArtifactGroup({ resolveFile:this.resolveFile,files: this.rows[index].artifacts!, reply: this.rows[index].text ?? '', loader: this.loader,
         beginPresentation:() => this.beginFilePresentation() })
     } else if (part.thought !== undefined) {
-      ThinkingCard({ compact:false, body: thinkingBody(this.rows[index].thought ?? ''), active: !this.runState.paused && !!this.rows[index].thinkingLive,
+      ThinkingCard({ body: thinkingBody(this.rows[index].thought ?? ''), active: !this.runState.paused && !!this.rows[index].thinkingLive,
         onToggle: () => { this.preservingExpansion = true; } })
     } else if (part.errorText !== undefined) {
       ReplyErrorCard({source:this.rows[index].errorText!,

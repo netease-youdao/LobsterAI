@@ -27,6 +27,32 @@ export function activityToolIcon(toolName:string, displayKind?:string): Resource
   }
 
 @Component
+export struct ActivityRowLabel {
+  @Prop title:string = '';
+  @Prop toolName:string = '';
+  @Prop expanded:boolean = false;
+  @Prop failed:boolean = false;
+  @Prop expandable:boolean = true;
+  @Prop wrapTitle:boolean = false;
+  minRowHeight:number = 44;
+
+  build() {
+    Row({ space: 6 }) {
+      if (this.toolName) {
+        Image(activityToolIcon(this.toolName)).width('14fp').height('14fp')
+          .colorFilter(iconTint(this.failed ? $r('app.color.notification_red') : $r('app.color.process_text')))
+      }
+      Text(this.title).fontSize(14).lineHeight('20fp').fontColor($r('app.color.process_text'))
+        .maxLines(this.wrapTitle ? undefined : 1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+      if (this.expandable) {
+        Image($r('app.media.reply_chevron_right')).width('12fp').height('12fp')
+          .colorFilter(iconTint($r('app.color.process_text'))).rotate({ angle: this.expanded ? 90 : 0 })
+      }
+    }.width('100%').constraintSize({ minHeight: this.minRowHeight })
+  }
+}
+
+@Component
 export struct ToolCallCard {
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @Prop @Watch('updateInput') call: ToolCall = { active: false };
