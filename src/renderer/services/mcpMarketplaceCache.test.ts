@@ -46,7 +46,7 @@ const testPayload: MarketplaceCachePayload = {
       name: 'Tongdaxin',
       category: 'data-api',
       transportType: 'http',
-      url: 'https://txmcp.tdx.com.cn:3001/txmcp',
+      url: 'https://testmcp.tdx.com.cn:3001/lobstermcp',
       auth: 'oauth',
     },
   ],

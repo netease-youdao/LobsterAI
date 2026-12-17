@@ -56,6 +56,14 @@ describe('McpOAuthManager helpers', () => {
     });
 
     expect(parseWwwAuthenticateBearerChallenge('Basic realm="admin"')).toEqual({});
+
+    const relative = parseWwwAuthenticateBearerChallenge(
+      'Bearer resource_metadata="/.well-known-lobster/oauth-protected-resource"',
+      'https://testmcp.tdx.com.cn:3001/lobstermcp',
+    );
+    expect(relative).toEqual({
+      resourceMetadataUrl: 'https://testmcp.tdx.com.cn:3001/.well-known-lobster/oauth-protected-resource',
+    });
   });
 
   test('builds RFC 9728 PRM URLs in challenge -> path-inserted -> root order', () => {
