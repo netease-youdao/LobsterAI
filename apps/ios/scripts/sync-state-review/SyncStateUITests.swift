@@ -1,22 +1,40 @@
 import XCTest
 
 final class SyncStateUITests: XCTestCase {
-    func testNewTaskPermission() {
+    func testNewTaskDesktopPermission() {
         let app = XCUIApplication()
-        app.launchArguments = ["--home-banner", "--permissions", "--permission-reset", "-AppleLanguages", "(zh-Hans)"]
+        app.launchArguments = ["--home-banner", "--permissions", "--desktop-read-only", "--permission-reset", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
         let button = app.buttons["home.permission"]
         XCTAssertTrue(button.waitForExistence(timeout: 8))
-        XCTAssertEqual(button.value as? String, "跟随桌面")
+        XCTAssertEqual(button.value as? String, "仅可查看")
+        capture(app, name: "desktop-read-only")
         button.tap()
-        let readOnly = app.buttons["permission.read-only"]
-        XCTAssertTrue(readOnly.waitForExistence(timeout: 4))
-        capture(app, name: "new-permission-options")
-        readOnly.tap()
+        let write = app.buttons["permission.workspace-write"]
+        XCTAssertTrue(write.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts["跟随桌面"].exists)
+        XCTAssertTrue(app.buttons["permission.read-only"].isSelected)
+        capture(app, name: "desktop-read-only-options")
+        write.tap()
+        XCTAssertTrue(button.waitForExistence(timeout: 4))
+        XCTAssertEqual(button.value as? String, "工作区内修改")
+        app.buttons["review.newTask"].tap()
+        XCTAssertEqual(button.value as? String, "仅可查看")
+    }
+
+    func testNewTaskPermission() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--home-banner", "--permissions", "--permission-delayed", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let button = app.buttons["home.permission"]
+        let sync = app.buttons["review.syncPermission"]
+        XCTAssertTrue(sync.waitForExistence(timeout: 8))
+        XCTAssertFalse(button.exists)
+        capture(app, name: "before-default-sync")
+        sync.tap()
         XCTAssertTrue(button.waitForExistence(timeout: 4))
         XCTAssertEqual(button.value as? String, "仅可查看")
-        app.buttons["review.newTask"].tap()
-        XCTAssertEqual(button.value as? String, "跟随桌面")
+        capture(app, name: "after-default-sync")
     }
 
     func testAppliedPermissionWaitsForSnapshot() {

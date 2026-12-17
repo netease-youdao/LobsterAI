@@ -1924,3 +1924,99 @@ it('claims a session permission change once, persists it and publishes the confi
     .toBe(DshPermissionPreset.ReadOnly);
   bridge.stop();
 });
+
+describe('desktop default permission metadata', () => {
+  it('publishes only on negotiated devices without rotating settings or changing sessions', async () => {
+    const { bridge, store } = fixture();
+    store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    store.setPermissionProjectionSupported(true);
+    const api = vi.spyOn(bridge, 'api').mockResolvedValue({ metadataVersion: '2' });
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset] };
+    await bridge.publishPermissionDefault();
+    expect(api).not.toHaveBeenCalled();
+    bridge.capabilitySnapshot.capabilities.push(RemoteCapability.PermissionDefault);
+    await bridge.publishPermissionDefault();
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(api).toHaveBeenCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '1', defaultPermissionPreset: DshPermissionPreset.ReadOnly,
+    });
+    store.setPermissionDefault(DshPermissionPreset.FullAccess);
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenLastCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '2', defaultPermissionPreset: DshPermissionPreset.FullAccess,
+    });
+    expect(bridge.generation).toBe('1');
+    expect(bridge.controls()).toHaveLength(0);
+    expect(bridge.advertisedCapabilities(false)).not.toContain(RemoteCapability.PermissionDefault);
+  });
+
+  it('coalesces changes in flight and ignores a late reply after switching devices', async () => {
+    const { bridge, store } = fixture();
+    store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    store.setPermissionProjectionSupported(true);
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset, RemoteCapability.PermissionDefault] };
+    let complete!: () => void;
+    const api = vi.spyOn(bridge, 'api').mockImplementationOnce(() => new Promise(resolve => {
+      complete = () => resolve({ metadataVersion: '2' });
+    })).mockResolvedValue({ metadataVersion: '9' });
+    const first = bridge.publishPermissionDefault();
+    store.setPermissionDefault(DshPermissionPreset.FullAccess);
+    store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(1);
+    bridge.registration = { ...bridge.registration, deviceId: 'second', metadataVersion: '8' };
+    complete();
+    await first;
+    expect(bridge.registration.metadataVersion).toBe('8');
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(api).toHaveBeenLastCalledWith('/devices/second/metadata', 'PATCH', {
+      expectedMetadataVersion: '8', defaultPermissionPreset: DshPermissionPreset.WorkspaceWrite,
+    });
+  });
+
+  it('reasserts the latest default when a timed-out change might have been applied', async () => {
+    const { bridge, store } = fixture();
+    store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    store.setPermissionProjectionSupported(true);
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset, RemoteCapability.PermissionDefault] };
+    const api = vi.spyOn(bridge, 'api').mockResolvedValue({ metadataVersion: '2' });
+    await bridge.publishPermissionDefault();
+    store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+    api.mockRejectedValueOnce(new Error('timeout'));
+    await bridge.publishPermissionDefault();
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(2);
+    bridge.permissionRetryAt = 0;
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(3);
+    expect(api).toHaveBeenLastCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '2', defaultPermissionPreset: DshPermissionPreset.ReadOnly,
+    });
+    expect(bridge.generation).toBe('1');
+  });
+
+  it('recovers from metadata conflicts and republishes after registration changes', async () => {
+    const { bridge, store } = fixture();
+    store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+    store.setPermissionProjectionSupported(true);
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset, RemoteCapability.PermissionDefault] };
+    const api = vi.spyOn(bridge, 'api')
+      .mockRejectedValueOnce(new RemoteApiError(47020, 'changed', { currentMetadataVersion: '5' }))
+      .mockResolvedValue({ metadataVersion: '6' });
+    await bridge.publishPermissionDefault();
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenLastCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '5', defaultPermissionPreset: DshPermissionPreset.WorkspaceWrite,
+    });
+    bridge.registration = { ...bridge.registration, deviceId: 'second' };
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(3);
+    expect(api.mock.calls[2][0]).toBe('/devices/second/metadata');
+  });
+});

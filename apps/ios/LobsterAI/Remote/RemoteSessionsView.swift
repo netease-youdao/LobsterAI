@@ -9263,14 +9263,13 @@ extension RemotePermissionPreset {
 
 struct RemotePermissionPresetPicker: View {
     let selected: RemotePermissionPreset?
-    var inherit: (() -> Void)? = nil
     let finish: (RemotePermissionPreset?) -> Void
     @State private var confirm = false
     private let warning = LobsterTheme.Colors.catalogWarning
 
     var body: some View {
         if #available(iOS 16, *) {
-            panel.presentationDetents([.height(confirm ? 500 : (inherit == nil ? 364 : 420)), .large])
+            panel.presentationDetents([.height(confirm ? 500 : 364), .large])
                 .presentationDragIndicator(.visible)
         } else {
             panel
@@ -9303,17 +9302,6 @@ struct RemotePermissionPresetPicker: View {
                     }.padding(.horizontal, 8)
                 } else {
                     VStack(spacing: 0) {
-                        if let inherit {
-                            Button(action: inherit) {
-                                HStack {
-                                    LobsterIcon(.permissionShieldCheck, size: 22)
-                                    Text(L10n.source("跟随桌面")).lobsterFont(size: 16)
-                                    Spacer()
-                                    if selected == nil { ModelPickerFlatCheckmark() }
-                                }.padding(.horizontal, 4).frame(minHeight: 52).contentShape(Rectangle())
-                            }.buttonStyle(ModelPickerFlatRowButtonStyle())
-                            ModelPickerFlatDivider(horizontalInset: 4)
-                        }
                         ForEach(RemotePermissionPreset.allCases) { preset in
                             if preset != RemotePermissionPreset.allCases.first {
                                 ModelPickerFlatDivider(horizontalInset: 4)

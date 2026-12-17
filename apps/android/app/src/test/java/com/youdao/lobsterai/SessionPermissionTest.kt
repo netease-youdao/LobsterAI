@@ -5,6 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionPermissionTest {
+    @Test fun desktopDefaultRequiresOneRecognizedMarker() {
+        for (preset in sessionPermissionLabels.keys) {
+            assertTrue(desktopPermissionDefault(setOf("session.create", "permission.default.$preset")) == preset)
+        }
+        assertTrue(desktopPermissionDefault(emptySet()) == null)
+        assertTrue(desktopPermissionDefault(setOf("permission.default.unknown")) == null)
+        assertTrue(desktopPermissionDefault(setOf("permission.default.read-only", "permission.default.danger-full-access")) == null)
+    }
+
     @Test fun onlyNewerMatchingSessionResolvesChange() {
         val target = RemoteSessionSummary("s", "d", "Mac", "title", "", "", null,
             controlVersion = "7", permissionPreset = "workspace-write")

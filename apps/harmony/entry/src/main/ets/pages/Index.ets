@@ -58,7 +58,7 @@ import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
 import { SettingsRejected,SettingsModel,settingsModels,selectableModels } from '../model/AgentSettings';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { PermissionSheet } from '../components/PermissionSheet';
-import { permissionAvailable,permissionNames,permissionValues,changePermission,reflectsPermissionChange } from '../model/SessionPermission';
+import { desktopPermissionDefault,permissionAvailable,permissionNames,permissionValues,changePermission,reflectsPermissionChange } from '../model/SessionPermission';
 import { StopTarget,canStop,stopRun,stopReceipt } from '../model/RemoteStop';
 import { ConversationTitle } from '../components/ConversationTitle';
 import { preferences } from '@kit.ArkData';
@@ -2228,13 +2228,19 @@ struct Index {
   @State private permissionTarget?:StopTarget = undefined;
   private permissionBars = new SystemBarLayer();
 
+  private desktopPermission():string {
+    return desktopPermissionDefault(this.findDesktop(this.selectedDesktop)?.capabilities || []);
+  }
+
   private permissionLabel():string {
     if (!this.currentId) {
       const device = this.findDesktop(this.selectedDesktop);
       if (this.cloudLocation || !this.pickerOnline || !canCreate(device) || !this.deletionCaps?.features?.sessionControl ||
         !this.deletionCaps?.capabilities?.includes('session.create_permission_preset') ||
         !device?.capabilities.includes('session.create_permission_preset')) return '';
-      return permissionNames[permissionValues.indexOf(this.initialPermission)] || '跟随桌面';
+      const desktopDefault = this.desktopPermission();
+      if (!desktopDefault) return '';
+      return permissionNames[permissionValues.indexOf(this.initialPermission || desktopDefault)] || '';
     }
     const target = this.liveControl;
     if (!target || !this.remoteIds.has(this.currentId) || this.questionReplyFocused || (this.permissionBusy !== target.session && !this.showPermissions(target))) return '';
@@ -2244,7 +2250,8 @@ struct Index {
   @Builder
   private permissionSheet() {
     if (this.permissionTarget) {
-      PermissionSheet({viewport:this.visibleHeight,creating:!this.permissionTarget.session,selected:this.permissionTarget.permissionPreset || '',
+      PermissionSheet({viewport:this.visibleHeight,
+        selected:this.permissionTarget.session ? this.permissionTarget.permissionPreset || '' : this.initialPermission || this.desktopPermission(),
         close:() => { this.permissionOpen = false; },
         choose:(preset:string) => {
           const target = this.permissionTarget;
@@ -4061,7 +4068,7 @@ struct Index {
           .onClick(() => this.refreshDetailInput())
       }
       HomeComposer({voiceEnabled:!this.sendingText && (this.currentId ? !this.desktopEditorLocked() : !this.desktopLock() && !this.agentBlocked()),allowUpdatePrompt:this.canPromptForUpdate(),targetConnectionStatus:this.findDesktop(this.selectedDesktop)?.connectionStatus || '',
-        permissionLabel:this.permissionLabel(),permissionPreset:this.currentId ? this.liveControl?.permissionPreset || '' : this.initialPermission,
+        permissionLabel:this.permissionLabel(),permissionPreset:this.currentId ? this.liveControl?.permissionPreset || '' : this.initialPermission || this.desktopPermission(),
         changingPermission:!!this.currentId && this.permissionBusy === this.currentId,onPermission:() => {
           if (!this.currentId && this.permissionLabel() && !this.sendingText) {
             this.permissionTarget = {session:'',device:this.selectedDesktop,run:'',status:'',permissionPreset:this.initialPermission};

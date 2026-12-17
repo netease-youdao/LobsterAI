@@ -2,6 +2,15 @@ import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testDesktopPermissionIsOptionalAndUnambiguous() {
+        for preset in RemotePermissionPreset.allCases {
+            XCTAssertEqual(RemotePermissionPreset.desktopDefault(["session.create", "permission.default.\(preset.rawValue)"]), preset)
+        }
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["session.create"]))
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["permission.default.unknown"]))
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["permission.default.read-only", "permission.default.danger-full-access"]))
+    }
+
     func testPermissionReceiptWaitsForMatchingNewerSession() throws {
         var session = try Self.snapshot().session
         let command = RemoteCommandRequest.setPermissionPreset(

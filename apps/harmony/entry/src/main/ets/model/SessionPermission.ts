@@ -3,6 +3,13 @@ import type { CommandRequest, StopReceipt, StopTarget } from './RemoteStop';
 
 export const permissionValues:string[] = ['read-only','workspace-write','danger-full-access'];
 export const permissionNames:string[] = ['仅可查看','工作区内修改','完全权限'];
+export function desktopPermissionDefault(capabilities:string[]):string {
+  const prefix = 'permission.default.';
+  const markers = capabilities.filter((value:string) => value.startsWith(prefix));
+  const preset = markers.length === 1 ? markers[0].slice(prefix.length) : '';
+  return permissionValues.includes(preset) ? preset : '';
+}
+
 interface PermissionFeatures { sessionControl?:boolean }
 interface PermissionServer { capabilities?:string[]; features?:PermissionFeatures; serverTime?:string }
 

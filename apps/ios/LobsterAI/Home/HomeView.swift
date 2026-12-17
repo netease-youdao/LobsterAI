@@ -622,26 +622,26 @@ private struct HomeMainContent: View {
 
     private var homePermissionControl: AnyView? {
         guard !cloud.isCloud, let device = remoteSessionsViewModel.selectedCreateDevice,
-              remoteSessionsViewModel.canChooseInitialPermission(on: device) else { return nil }
+              remoteSessionsViewModel.canChooseInitialPermission(on: device),
+              let desktopDefault = RemotePermissionPreset.desktopDefault(device.capabilities) else { return nil }
+        // Only the explicit choice belongs in the create request.
+        let displayed = initialPermission ?? desktopDefault
         return AnyView(Button {
             LobsterHaptics.play(.selectionChanged)
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             choosingPermission = true
         } label: {
-            LobsterIcon(initialPermission?.permissionIcon ?? .permissionShieldCheck, size: 22)
-                .foregroundColor(initialPermission == .fullAccess ? LobsterTheme.Colors.catalogWarning : LobsterTheme.Colors.primaryText)
+            LobsterIcon(displayed.permissionIcon, size: 22)
+                .foregroundColor(displayed == .fullAccess ? LobsterTheme.Colors.catalogWarning : LobsterTheme.Colors.primaryText)
                 .frame(width: 40, height: 44).contentShape(Rectangle())
         }
         .buttonStyle(LobsterScalePressStyle())
         .disabled(isPreparingAttachments || remoteSessionsViewModel.isSubmittingCommand)
         .accessibilityIdentifier("home.permission")
         .accessibilityLabel(Text(L10n.source("权限模式")))
-        .accessibilityValue(Text(initialPermission?.displayName ?? L10n.source("跟随桌面")))
+        .accessibilityValue(Text(displayed.displayName))
         .sheet(isPresented: $choosingPermission) {
-            RemotePermissionPresetPicker(selected: initialPermission, inherit: {
-                initialPermission = nil
-                choosingPermission = false
-            }) { choice in
+            RemotePermissionPresetPicker(selected: displayed) { choice in
                 if let choice { initialPermission = choice }
                 choosingPermission = false
             }
