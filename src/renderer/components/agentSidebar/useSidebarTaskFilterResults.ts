@@ -77,6 +77,7 @@ export const useSidebarTaskFilterResults = (filter: SidebarTaskFilter): SidebarT
     }
     const isFilterChange = (
       lastQueriedFilterRef.current?.status !== filter.status
+      || (lastQueriedFilterRef.current?.showScheduled !== false) !== (filter.showScheduled !== false)
       || lastQueriedFilterRef.current?.time !== filter.time
     );
     setIsLoading(true);

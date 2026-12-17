@@ -33,7 +33,9 @@ import {
 import type { CoworkErrorDetail } from '../shared/cowork/errorDetail';
 import {
   type CoworkGoal,
+  CoworkGoalActivation,
   normalizeCoworkGoal,
+  stripCoworkGoalActivation,
 } from '../shared/cowork/goal';
 import {
   type CoworkLlmTrace,
@@ -109,6 +111,7 @@ import {
 } from './libs/sessionProjectionNotifications';
 import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
+import { withAutomationLocalEviction } from './remote/automationHistoryLedger';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
 import { DesktopDeliveryTool, observeDesktopTool } from './remote/desktopDeliveryEvidence';
@@ -1138,7 +1141,8 @@ export class CoworkStore {
   private parseGoalJson(value: string | null | undefined): CoworkGoal | null {
     if (!value) return null;
     try {
-      return normalizeCoworkGoal(JSON.parse(value));
+      const normalized = normalizeCoworkGoal(JSON.parse(value));
+      return normalized ? { ...normalized, activation: CoworkGoalActivation.Disarmed } : null;
     } catch (error) {
       console.warn('[CoworkStore] Failed to parse goal_json:', error);
       return null;
@@ -1146,7 +1150,7 @@ export class CoworkStore {
   }
 
   private serializeGoal(goal: CoworkGoal | null | undefined): string | null {
-    return goal ? JSON.stringify(goal) : null;
+    return goal ? JSON.stringify(stripCoworkGoalActivation(goal)) : null;
   }
 
   private mapSessionSummaryRow(row: CoworkSessionSummaryRow): CoworkSessionSummary {
@@ -2047,11 +2051,13 @@ export class CoworkStore {
     }));
   }
 
-  private deleteSessionRows(ids: string[]): string[] {
+  private deleteSessionRows(ids: string[], options?: { skipRemoteDeletion?: boolean }): string[] {
     if (ids.length === 0) return [];
     this.sessionProjectionNotifications.capture(ids);
     this.dshDeletions.record(ids);
-    for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
+    if (!options?.skipRemoteDeletion) {
+      for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
+    }
     const placeholders = ids.map(() => '?').join(',');
     const affectedArtifactRows = this.getAll<{ artifact_id: string }>(
       `SELECT DISTINCT artifact_id
@@ -2071,6 +2077,12 @@ export class CoworkStore {
     );
     if (hasSubagentBindingsTable) {
       this.db.prepare(`DELETE FROM dsh_subagent_agent_bindings WHERE root_cowork_session_id IN (${placeholders})`).run(...ids);
+    }
+    const hasScheduledArchivesTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_scheduled_session_archives'").get(),
+    );
+    if (hasScheduledArchivesTable) {
+      this.db.prepare(`DELETE FROM cowork_scheduled_session_archives WHERE session_id IN (${placeholders})`).run(...ids);
     }
     this.db.prepare(`DELETE FROM cowork_sessions WHERE id IN (${placeholders})`).run(...ids);
     const affectedArtifactIds = affectedArtifactRows.map(row => row.artifact_id);
@@ -2121,6 +2133,42 @@ export class CoworkStore {
     });
     this.markOrphanImplicitMemoriesStale();
     return affectedArtifactIds;
+  }
+
+  /**
+   * Removes local session records for storage eviction without emitting remote
+   * or automation-history deletion tombstones, and preserves extracted memories.
+   */
+  evictLocalSessions(ids: string[]): string[] {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    return this.runSessionTransaction(() =>
+      withAutomationLocalEviction(this.db, () =>
+        this.deleteSessionRows(uniqueIds, { skipRemoteDeletion: true }),
+      ),
+    );
+  }
+
+  /**
+   * Returns unpinned, non-running top-level sessions (including folded archives)
+   * bound to a scheduled task that have no child forks or subagent sessions.
+   */
+  listDeletableScheduledTaskSessionIds(taskId: string, actor?: RemoteOwner | null): string[] {
+    const normalized = taskId.trim();
+    if (!normalized) return [];
+    const access = scopedSessionVisibilitySql(this.db, actor, 's', true);
+    const rows = this.getAll<{ id: string }>(
+      `SELECT s.id
+       FROM cowork_sessions s
+       WHERE s.scheduled_task_id = ?
+         AND s.parent_session_id IS NULL
+         AND s.pinned = 0
+         AND s.status <> ?
+         AND ${access.sql}
+         AND NOT EXISTS (SELECT 1 FROM cowork_sessions c WHERE c.parent_session_id = s.id)`,
+      [normalized, CoworkSessionStatusValue.Running, ...access.parameters],
+    );
+    return rows.map(row => row.id);
   }
 
   setSessionPinned(id: string, pinned: boolean): number | null {
@@ -2211,7 +2259,7 @@ export class CoworkStore {
     // Keep in sync with isAgentSidebarSessionVisible for live renderer updates.
     if (agentSidebar) {
       clauses.push(`(NULLIF(TRIM(s.scheduled_task_id), '') IS NULL OR NULLIF(TRIM(s.parent_session_id), '') IS NOT NULL
-        OR s.pinned = 1 OR s.status = '${CoworkSessionStatusValue.Running}')`);
+        OR s.pinned = 1)`);
     }
     const parameters = [...access.parameters];
     if (agentId) {
@@ -2356,7 +2404,7 @@ export class CoworkStore {
     const limit = Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(COWORK_SESSION_FILTER_MAX_LIMIT, Math.floor(requestedLimit)))
       : COWORK_SESSION_FILTER_DEFAULT_LIMIT;
-    const filter = this.sessionListFilter(undefined, actor, undefined, true);
+    const filter = this.sessionListFilter(undefined, actor, undefined, query.showScheduled === false);
     const conditions: string[] = [filter.sql];
     const params: (string | number)[] = [...filter.parameters];
 

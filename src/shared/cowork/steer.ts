@@ -3,6 +3,7 @@ import type { KitReference, ResolvedKitCapabilities } from '../kit/constants';
 import type { MediaSelection } from '../media/defaultPolicy';
 import type { CoworkBrowserAnnotationMessageBatch } from './browserAnnotations';
 import type { CoworkImageAttachmentPayload } from './imageAttachments';
+import type { CoworkCollaborationMode } from './planMode';
 import type { CoworkSelectedTextSnippet } from './selectedText';
 
 export const CoworkSteerStatus = {
@@ -63,6 +64,7 @@ export interface CoworkSteerResponse {
 }
 
 export interface CoworkPendingSteer extends CoworkSteerContent {
+  collaborationMode?: CoworkCollaborationMode;
   delivery?: CoworkSteerDelivery;
   id: string;
   sessionId: string;

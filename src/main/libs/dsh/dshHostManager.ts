@@ -37,6 +37,11 @@ import {
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
 import type { McpToolFilter } from '../../../shared/mcp/toolFilter';
+import type {
+  DiscoveredModel,
+  ProviderConnectionTestRequest,
+  ProviderConnectionTestResult,
+} from '../../../shared/providers';
 import type { LOBSTERAI_REQUEST_OPTIONS_VERSION } from '../../../shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '../../../shared/providers/modelRuntimeProfiles';
 import type {
@@ -116,8 +121,8 @@ export interface DshHostProviderSpec {
   id: string;
   displayName?: string;
   catalogProvider?: string;
-  api: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
-  baseURL: string;
+  api?: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
+  baseURL?: string;
   apiKey?: string;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
@@ -1027,6 +1032,26 @@ export class DshHostManager extends EventEmitter {
     return Array.isArray(res?.skills) ? res.skills : [];
   }
 
+  private applySyncProvidersResult(result: Record<string, unknown> | null | undefined): void {
+    if (!result || typeof result !== 'object') return;
+    if (Array.isArray(result.registeredRoutes)) {
+      this.syncedProviderIds = new Set(
+        result.registeredRoutes
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id) => id.trim()),
+      );
+      this.invalidatePluginModelsCache();
+    }
+    if (Array.isArray(result.skippedConflicts) && result.skippedConflicts.length > 0) {
+      const conflicts = result.skippedConflicts.filter((id): id is string => typeof id === 'string');
+      if (conflicts.length > 0) {
+        console.warn(
+          `[DshHostManager] Skipped provider route(s) already owned by another DSH plugin: ${conflicts.join(', ')}`,
+        );
+      }
+    }
+  }
+
   async syncProviders(payload: {
     providers: DshHostProviderSpec[];
     virtualAliases?: Record<string, { provider: string; model: string }>;
@@ -1039,7 +1064,26 @@ export class DshHostManager extends EventEmitter {
     );
     this.invalidatePluginModelsCache();
     if (!this.isReady()) return { deferred: true };
-    return this.getClient().callOps(DshOpsAction.SyncProviders, payload);
+    const result = await this.getClient().callOps(DshOpsAction.SyncProviders, payload);
+    this.applySyncProvidersResult(result);
+    return result;
+  }
+
+  async listCatalogModels(providerId: string): Promise<{ models: DiscoveredModel[] }> {
+    const result = await this.getClient().callOps<{ models?: DiscoveredModel[] }>(
+      DshOpsAction.ListCatalogModels,
+      { providerId },
+    );
+    return { models: Array.isArray(result?.models) ? result.models : [] };
+  }
+
+  async testProviderConnection(
+    request: ProviderConnectionTestRequest & { catalogProvider?: string },
+  ): Promise<ProviderConnectionTestResult> {
+    return this.getClient().callOps<ProviderConnectionTestResult>(
+      DshOpsAction.TestProviderConnection,
+      request,
+    );
   }
 
   async syncMcpServers(
@@ -1406,7 +1450,8 @@ export class DshHostManager extends EventEmitter {
     const client = clientArg ?? this.client;
     if (!client || !client.isConnected()) return;
     if (this.lastProvidersPayload) {
-      await client.callOps(DshOpsAction.SyncProviders, this.lastProvidersPayload);
+      const result = await client.callOps(DshOpsAction.SyncProviders, this.lastProvidersPayload);
+      this.applySyncProvidersResult(result);
     }
     if (this.lastSkillsPolicy) {
       await client.callOps(DshOpsAction.SyncSkillsPolicy, this.lastSkillsPolicy);

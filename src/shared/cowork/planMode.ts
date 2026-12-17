@@ -1,3 +1,70 @@
+export const CoworkCollaborationMode = {
+  Default: 'default',
+  Plan: 'plan',
+} as const;
+
+export type CoworkCollaborationMode =
+  typeof CoworkCollaborationMode[keyof typeof CoworkCollaborationMode];
+
+/** Wire shape of DSH `@deepseek-ai/dsh-plan-mode`'s `plan` session projection. */
+export interface CoworkPlanState {
+  active: boolean;
+  /** True when a mode switch is queued for the next accepted `agent/pre-step`. */
+  pending: boolean;
+}
+
+export const DEFAULT_COWORK_PLAN_STATE: Readonly<CoworkPlanState> = Object.freeze({
+  active: false,
+  pending: false,
+});
+
+/** Target plan mode accounting for any queued in-turn toggle (`wanted !== active`). */
+export const effectivePlanModeActive = (state: CoworkPlanState | null | undefined): boolean => {
+  if (!state) return false;
+  return state.pending ? !state.active : state.active;
+};
+
+export const PlanSlashCommandKind = {
+  Enter: 'enter',
+  Exit: 'exit',
+} as const;
+
+export type PlanSlashCommandKind = typeof PlanSlashCommandKind[keyof typeof PlanSlashCommandKind];
+
+export type ParsedPlanSlashCommand =
+  | { kind: typeof PlanSlashCommandKind.Enter; message: string }
+  | { kind: typeof PlanSlashCommandKind.Exit };
+
+const PLAN_COMMAND_PREFIX_RE = /^\/plan(?=$|\s)([\s\S]*)$/i;
+
+export const isPlanCommandPrompt = (prompt: string): boolean =>
+  PLAN_COMMAND_PREFIX_RE.test(prompt.trim());
+
+/**
+ * Match DSH `@deepseek-ai/dsh-plan-mode`'s `/plan [off|message]` grammar:
+ * only bare `off` leaves plan mode; `/plan offline mode` enters plan mode with that message.
+ */
+export const parsePlanSlashCommand = (input: string): ParsedPlanSlashCommand | null => {
+  const match = PLAN_COMMAND_PREFIX_RE.exec(input.trim());
+  if (!match) return null;
+  const rest = (match[1] ?? '').trim();
+  if (rest.toLowerCase() === 'off') {
+    return { kind: PlanSlashCommandKind.Exit };
+  }
+  return { kind: PlanSlashCommandKind.Enter, message: rest };
+};
+
+export interface CoworkSetPlanModeResult {
+  plan: CoworkPlanState;
+  outcomeText?: string;
+}
+
+export interface CoworkSessionModesSnapshot {
+  goal: import('./goal').CoworkGoal | null;
+  plan: CoworkPlanState;
+  live: boolean;
+}
+
 export const PLAN_MODE_PROMPT_MARKER = '# Plan Mode';
 export const PLAN_MODE_EXECUTION_OVERRIDE_MARKER = '# Plan Mode Execution Override';
 

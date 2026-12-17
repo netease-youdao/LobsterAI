@@ -541,7 +541,16 @@ type MatchedProvider = {
 };
 
 function getEffectiveProviderApiFormat(providerName: string, apiFormat: unknown): AnthropicApiFormat {
-  if (providerName === ProviderName.OpenAI || providerName === ProviderName.Gemini || providerName === ProviderName.Xai || providerName === ProviderName.StepFun || providerName === ProviderName.Youdaozhiyun || providerName === ProviderName.Copilot) {
+  if (
+    providerName === ProviderName.OpenAI
+    || providerName === ProviderName.Gemini
+    || providerName === ProviderName.Xai
+    || providerName === ProviderName.StepFun
+    || providerName === ProviderName.Youdaozhiyun
+    || providerName === ProviderName.Copilot
+    || providerName === ProviderName.Nvidia
+    || ProviderRegistry.isCatalogRouted(providerName)
+  ) {
     return 'openai';
   }
   // Like the built-in Gemini provider: not Anthropic; native routing is
@@ -733,11 +742,13 @@ function resolveMatchedProvider(appConfig: AppConfig): { matched: MatchedProvide
     apiFormat = resolved.effectiveFormat;
   }
 
-  if (!baseURL) {
+  const isCatalogRouted = ProviderRegistry.isCatalogRouted(providerName);
+  if (!baseURL && !isCatalogRouted) {
     const serverFallback = tryLobsteraiServerFallback(modelId);
     if (serverFallback) return { matched: serverFallback };
     return { matched: null, error: `Provider ${providerName} is missing base URL.` };
   }
+  const resolvedBaseURL = baseURL ?? '';
 
    // Check for API key or OAuth credentials
   const hasApiKey = providerConfig.apiKey?.trim();
@@ -762,7 +773,7 @@ function resolveMatchedProvider(appConfig: AppConfig): { matched: MatchedProvide
       },
       modelId,
       apiFormat,
-      baseURL,
+      baseURL: resolvedBaseURL,
       supportsImage: matchedModel?.supportsImage,
       supportsVideo: matchedModel?.supportsVideo,
       supportsThinking: matchedModel?.supportsThinking,
@@ -1050,7 +1061,7 @@ export function resolveAllEnabledProviderConfigs(): ProviderRawConfig[] {
       effectiveApiFormat = resolved.effectiveFormat;
     }
 
-    if (!effectiveBaseURL) continue;
+    if (!effectiveBaseURL && !ProviderRegistry.isCatalogRouted(providerName)) continue;
 
     const models = normalizeProviderModels(providerName, providerConfig.models);
     if (models.length === 0) continue;

@@ -10,6 +10,8 @@ import {
   ModelDiscoveryModality,
   ModelRuntimeProfileSource,
   OpenClawApi,
+  type ProviderConnectionTestRequest,
+  type ProviderConnectionTestResult,
   ProviderDiscoveryProtocol,
   type ProviderModelDiscoveryRequest,
   type ProviderModelDiscoveryResult,
@@ -125,6 +127,9 @@ export function resolveProviderDiscoveryAvailability(
   config: ProviderConfig,
   authState: ProviderDiscoveryAuthState,
 ): ProviderDiscoveryAvailability {
+  if (ProviderRegistry.isCatalogRouted(provider)) {
+    return { available: true };
+  }
   if (provider === ProviderName.OpenAI && authState.openaiIsOAuthMode) {
     return { available: false, reasonKey: 'fetchModelsUnsupportedInOAuth' };
   }
@@ -174,6 +179,16 @@ export function buildProviderDiscoveryRequest(params: {
   effectiveApiFormat: 'anthropic' | 'openai' | 'gemini';
 } {
   const { provider, config, authState, copilotCredential } = params;
+  if (ProviderRegistry.isCatalogRouted(provider)) {
+    return {
+      effectiveApiFormat: 'openai',
+      request: {
+        provider,
+        baseUrl: '',
+        apiProtocol: ProviderDiscoveryProtocol.OpenAICompletions,
+      },
+    };
+  }
   const resolved = resolveEffectiveDiscoveryEndpoint(provider, config, authState);
 
   if (provider === ProviderName.Copilot && copilotCredential) {
@@ -270,14 +285,16 @@ export function adoptDiscoveredModel(
   const modelId = candidate.id.trim();
   const modelName = candidate.name?.trim() || modelId;
 
-  const runtimeProfile = resolveModelRuntimeProfile({
-    source: isCustomProvider(provider)
-      ? ModelRuntimeProfileSource.Custom
-      : ModelRuntimeProfileSource.BuiltIn,
-    providerId: provider,
-    modelId,
-    api: mapEffectiveFormatToOpenClawApi(effectiveApiFormat),
-  });
+  const runtimeProfile = ProviderRegistry.isCatalogRouted(provider)
+    ? undefined
+    : resolveModelRuntimeProfile({
+        source: isCustomProvider(provider)
+          ? ModelRuntimeProfileSource.Custom
+          : ModelRuntimeProfileSource.BuiltIn,
+        providerId: provider,
+        modelId,
+        api: candidate.api ?? mapEffectiveFormatToOpenClawApi(effectiveApiFormat),
+      });
 
   const discoveredSupportsImage = candidate.inputModalities?.includes(ModelDiscoveryModality.Image);
   const discoveredSupportsThinking = candidate.reasoning ?? inferReasoningFromModelId(modelId);
@@ -421,4 +438,10 @@ export async function discoverModelsForProvider(params: {
 
   const result = await window.electron.providerModels.discover(request);
   return { result, effectiveApiFormat };
+}
+
+export async function testCatalogProviderConnection(
+  request: ProviderConnectionTestRequest,
+): Promise<ProviderConnectionTestResult> {
+  return window.electron.providerModels.testConnection(request);
 }

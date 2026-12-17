@@ -146,7 +146,13 @@ import {
 import type { CoworkLocalInput } from '../shared/cowork/inputAttachments';
 import type { CoworkMessageEditRequest } from '../shared/cowork/messageEdit';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
-import { containsPlanModePrompt } from '../shared/cowork/planMode';
+import {
+  containsPlanModePrompt,
+  CoworkCollaborationMode,
+  effectivePlanModeActive,
+  parsePlanSlashCommand,
+  PlanSlashCommandKind,
+} from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import {
   type CoworkSelectedTextSnippet,
@@ -251,6 +257,7 @@ import { OwnershipIpc } from '../shared/ownership/constants';
 import type { PptCoverRequest } from '../shared/pptCreation/cover';
 import {
   canonicalizeDshProviderId,
+  ModelDiscoveryErrorCode,
   ModelRuntimeProfile,
   OpenClawProviderId,
   parseModelThinkingLevel,
@@ -375,6 +382,7 @@ import { registerXLoginHandlers } from './ipcHandlers/browserXLogin/handlers';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
+import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
 import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
@@ -847,6 +855,15 @@ import { remoteLogMessage } from './remote/remoteSyncLog';
 import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
 import { assertRemoteExecutionPermit,currentRemoteExecution, SessionCommandService } from './remote/sessionCommandService';
 import { SessionDeletionService } from './remote/sessionDeletionService';
+import {
+  cleanupScheduledTaskStorageAsync,
+  loadScheduledTaskRetentionSettings,
+  measureScheduledTaskStorage,
+  resolveAndPersistScheduledTaskRetentionPolicy,
+  runPendingSqliteVacuum,
+  saveScheduledTaskRetentionSettings,
+  ScheduledTaskCleanupMode,
+} from './scheduledTask/scheduledTaskStorage';
 import { SkillManager } from './skills/skillManager';
 import {
   notifySkinChanged,
@@ -2642,6 +2659,7 @@ const getDshBootstrap = (): DshBootstrap => {
         forkSession: options => storeInstance.forkSession(options),
         prepareScheduledTaskSession: options => storeInstance.prepareScheduledTaskSession(options),
         getScheduledRunSummary: (sessionId, runId) => storeInstance.getScheduledRunSummary(sessionId, runId),
+        evictLocalSessions: ids => storeInstance.evictLocalSessions(ids),
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
@@ -3772,6 +3790,19 @@ const bindCoworkRuntimeForwarder = (): void => {
         win.webContents.send(CoworkIpcChannel.StreamGoal, { sessionId, goal });
       } catch (error) {
         console.error('[CoworkRuntime] failed to forward goal update:', error);
+      }
+    });
+  });
+
+  runtime.on('planUpdate', (sessionId, plan) => {
+    if (!canViewCoworkSession(sessionId)) return;
+    const windows = BrowserWindow.getAllWindows();
+    windows.forEach(win => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamPlan, { sessionId, plan });
+      } catch (error) {
+        console.error('[CoworkRuntime] failed to forward plan update:', error);
       }
     });
   });
@@ -11251,7 +11282,42 @@ if (!gotTheLock) {
     getService: getContextCleanupService,
   });
 
-  registerProviderModelDiscoveryHandlers();
+  registerProviderModelDiscoveryHandlers({
+    listCatalogModels: async (catalogProviderId) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: 'Agent runtime is not ready yet',
+        };
+      }
+      try {
+        const { models } = await manager.listCatalogModels(catalogProviderId);
+        return { ok: true, models };
+      } catch (error) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    testCatalogConnection: async (request) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return { ok: false, message: 'Agent runtime is not ready yet' };
+      }
+      try {
+        return await manager.testProviderConnection(request);
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  });
 
   registerWorkbenchHandlers({
     getWindow: () => mainWindow,
@@ -11373,6 +11439,7 @@ if (!gotTheLock) {
         prompt: string;
         cwd?: string;
         systemPrompt?: string;
+        collaborationMode?: CoworkCollaborationMode;
         title?: string;
         activeSkillIds?: string[];
         exampleConnectorId?: string;
@@ -11501,7 +11568,10 @@ if (!gotTheLock) {
           );
         }
 
-        const turnIsPlan = containsPlanModePrompt(systemPrompt);
+        const parsedStartPlan = parsePlanSlashCommand(prompt);
+        const turnIsPlan = options.collaborationMode === CoworkCollaborationMode.Plan
+          || parsedStartPlan?.kind === PlanSlashCommandKind.Enter
+          || containsPlanModePrompt(systemPrompt);
         let turnMediaSelection = await mediaDefaults.turn({
           selection: normalizeMediaSelectionState(options.mediaSelection),
           isPlan: turnIsPlan,
@@ -11666,6 +11736,9 @@ if (!gotTheLock) {
             analytics: options.analytics,
             skipInitialUserMessage: true,
             systemPrompt,
+            ...(options.collaborationMode === CoworkCollaborationMode.Plan || options.collaborationMode === CoworkCollaborationMode.Default
+              ? { collaborationMode: options.collaborationMode }
+              : {}),
             skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: runtimeSkillIds,
             messageSkillIds: options.activeSkillIds,
@@ -11757,6 +11830,7 @@ if (!gotTheLock) {
         sessionId: string;
         prompt: string;
         systemPrompt?: string;
+        collaborationMode?: CoworkCollaborationMode;
         activeSkillIds?: string[];
         inheritedSkillIds?: string[];
         runtimeSkillIds?: string[];
@@ -11921,7 +11995,16 @@ if (!gotTheLock) {
             error: imageAttachmentValidation.error,
           };
         }
-        const turnIsPlan = containsPlanModePrompt(continuationSystemPrompt);
+        const parsedContinuePlan = parsePlanSlashCommand(options.prompt);
+        const knownContinuePlan = getCoworkEngineRouter().getKnownPlanState(options.sessionId);
+        const turnIsPlan = parsedContinuePlan?.kind === PlanSlashCommandKind.Exit
+          ? false
+          : (
+            options.collaborationMode === CoworkCollaborationMode.Plan
+            || parsedContinuePlan?.kind === PlanSlashCommandKind.Enter
+            || effectivePlanModeActive(knownContinuePlan)
+            || containsPlanModePrompt(continuationSystemPrompt)
+          );
         const fileBaseline = reservation.tracksPrompt && existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()
           ? prepareRemoteFileRun?.(options.sessionId, existingSession.cwd) : undefined;
         const deferBaseline = !options.editRequest && !execution?.commandId;
@@ -12024,6 +12107,9 @@ if (!gotTheLock) {
             localMediaAttachments: options.localMediaAttachments,
             analytics: options.analytics,
             systemPrompt: continuationSystemPrompt,
+            ...(options.collaborationMode === CoworkCollaborationMode.Plan || options.collaborationMode === CoworkCollaborationMode.Default
+              ? { collaborationMode: options.collaborationMode }
+              : {}),
             skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
@@ -12413,63 +12499,29 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(CoworkIpcChannel.GoalCommand, async (
-    _event,
-    options: { sessionId: string; command: string },
-  ) => {
-    try {
-      const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
-      const command = typeof options?.command === 'string' ? options.command.trim() : '';
-      if (!sessionId || !command) {
-        return {
-          success: false,
-          error: 'Session id and goal command are required.',
-        };
-      }
-      const epoch = getRemoteAccountEpoch();
-      const checkAccess = () => {
-        if (epoch !== getRemoteAccountEpoch()) throw new Error(t('authAccountChanged'));
-        const store = getCoworkStore().remote;
-        store.assertActor(sessionId, getCurrentRemoteOwner());
-        if (remoteSessionCommands) remoteSessionCommands.assertLocalGoalAvailable(sessionId);
-        else {
-          store.assertNoDeletionEffect(sessionId);
-          if (store.activeDecisionRun(sessionId) || store.get(`inputFence:${sessionId}`)) throw new Error(t('coworkSessionCommandBusy'));
+  registerCoworkModeHandlers({
+    ipcMain,
+    getRemoteAccountEpoch,
+    canViewCoworkSession,
+    reconcileLocalMode: sessionId => remoteSessionCommands?.reconcileLocalMode(sessionId),
+    assertLocalModeAccess: (sessionId, allowRunning) => {
+      const store = getCoworkStore().remote;
+      store.assertActor(sessionId, getCurrentRemoteOwner());
+      if (remoteSessionCommands) {
+        remoteSessionCommands.assertLocalGoalAvailable(sessionId, allowRunning);
+      } else {
+        store.assertNoDeletionEffect(sessionId);
+        if (store.activeDecisionRun(sessionId) || store.get(`inputFence:${sessionId}`)) {
+          throw new Error(t('coworkSessionCommandBusy'));
         }
-      };
-      checkAccess();
-      // Starting or resuming a goal continues the session on its model.
-      const engineStatus = await ensureOpenClawRunningForCowork({
-        taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
-      });
-      if (engineStatus.phase !== 'running') {
-        return getEngineNotReadyResponse(engineStatus);
       }
-      const runtime = getCoworkEngineRouter();
-      if (!runtime.runGoalCommand) {
-        return {
-          success: false,
-          error: 'Goal commands are not supported by the current runtime.',
-        };
-      }
-      const action = command.split(/\s+/, 2)[1] ?? 'status';
-      console.debug(
-        '[CoworkGoal] goal command IPC received.',
-        `Session ${sessionId}.`,
-        `Action ${action}.`,
-      );
-      checkAccess();
-      const goal = await runtime.runGoalCommand(sessionId, command, checkAccess);
-      checkAccess();
-      const isRunning = runtime.isSessionActive(sessionId);
-      return { success: true, goal, isRunning };
-    } catch (error) {
-      console.error('[CoworkGoal] goal command IPC failed:', error);
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to run goal command',
-      };
-    }
+    },
+    getStoredGoal: (sessionId: string) => getCoworkStore().getSession(sessionId, 0)?.goal ?? null,
+    ensureEngineRunning: (sessionId: string) => ensureOpenClawRunningForCowork({
+      taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
+    }),
+    getEngineNotReadyResponse: (status) => getEngineNotReadyResponse(status as Parameters<typeof getEngineNotReadyResponse>[0]),
+    getRuntime: () => getCoworkEngineRouter(),
   });
 
   const reviewSources = new WorkspaceReviewSourceStore(sessionId => canViewCoworkSession(sessionId)
@@ -12988,6 +13040,7 @@ if (!gotTheLock) {
           statuses: Array.isArray(query?.statuses) ? query.statuses : undefined,
           sessionIds: Array.isArray(query?.sessionIds) ? query.sessionIds : undefined,
           updatedSince: typeof query?.updatedSince === 'number' ? query.updatedSince : undefined,
+          showScheduled: query?.showScheduled !== false,
           pinnedOnly: query?.pinnedOnly === true ? true : undefined,
           limit: typeof query?.limit === 'number' ? query.limit : undefined,
         }, getCurrentRemoteOwner());
@@ -13747,7 +13800,64 @@ if (!gotTheLock) {
     }),
   });
   const scheduledTaskHandlerDeps = {
+    followUp: { sender: () => mainWindow?.webContents, store: getCoworkStore, history: () => remoteBridge?.automationHistory,
+      owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, canView: canViewCoworkSession,
+      cwd: (agentId: string) => resolveSessionWorkingDirectory({ agentId }) },
     canViewSession: canViewCoworkSession,
+    findScheduledTaskSessionId: (taskId: string) => {
+      const task = getDshBootstrap().scheduler?.getTask(taskId);
+      if (!task) return null;
+      return getCoworkStore().getSessionIdByScheduledTaskId(taskId, task.agentId, getCurrentRemoteOwner());
+    },
+    findDeletableScheduledTaskSessionIds: (taskId: string) =>
+      getCoworkStore().listDeletableScheduledTaskSessionIds(taskId, getCurrentRemoteOwner()),
+    deleteScheduledTaskSessions: async (sessionIds: string[]) => {
+      const unique = [...new Set(sessionIds.filter(Boolean))];
+      if (!unique.length) return 0;
+      const owner = getCurrentRemoteOwner();
+      const storeInstance = getCoworkStore();
+      const owned = unique.filter((sessionId) => {
+        try {
+          storeInstance.remote.assertActor(sessionId, owner);
+          return canViewCoworkSession(sessionId);
+        } catch {
+          return false;
+        }
+      });
+      if (!owned.length) return 0;
+      const release = ownershipOperationGate.tryAcquire({ agentIds: [], sessionIds: owned });
+      if (!release) return 0;
+      try {
+        await getSessionDeletionService().deleteLocalBatch(owned);
+        return owned.length;
+      } finally {
+        release();
+      }
+    },
+    storage: {
+      getSummary: () => {
+        const storeInstance = getCoworkStore();
+        return measureScheduledTaskStorage(storeInstance.remote.db, {
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+        });
+      },
+      clean: () => {
+        const storeInstance = getCoworkStore();
+        return cleanupScheduledTaskStorageAsync(storeInstance.remote.db, {
+          mode: ScheduledTaskCleanupMode.Manual,
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+          evictSessions: ids => storeInstance.evictLocalSessions(ids),
+          hasRunningTasks: () => getDshBootstrap().scheduler?.hasRunningTasks() ?? false,
+        });
+      },
+      getRetentionPolicy: () => loadScheduledTaskRetentionSettings(getCoworkStore().remote.db),
+      setRetentionPolicy: (policy: Parameters<typeof saveScheduledTaskRetentionSettings>[1]) =>
+        saveScheduledTaskRetentionSettings(getCoworkStore().remote.db, policy),
+    },
     canUseImInstance: (platform: string, instanceId?: string) => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(platform, instanceId)),
     getCronJobService,
     getIMGatewayManager: () => ({
@@ -16898,6 +17008,9 @@ if (!gotTheLock) {
     await coworkStore?.remote.closeSynchronization();
     // Close the SQLite database to flush the WAL and release the file lock.
     try {
+      if (reason === 'quit' && coworkStore) {
+        runPendingSqliteVacuum(coworkStore.remote.db);
+      }
       getStore().close();
     } catch {
       // Store may not have been initialized — safe to ignore.
@@ -17102,11 +17215,17 @@ if (!gotTheLock) {
       { userDataDir: app.getPath('userData') },
     );
     resolvedAuthAccessPolicy = authAccessPolicyResult.policy;
-    resolvedCloudSyncDefaultPolicy = resolveAndPersistCloudSyncDefaultPolicy(
+    const cloudSyncDefaultPolicyResult = resolveAndPersistCloudSyncDefaultPolicy(
       store.getDatabase(),
       store,
       { userDataDir: app.getPath('userData'), authAccessPolicyResult },
-    ).policy;
+    );
+    resolvedCloudSyncDefaultPolicy = cloudSyncDefaultPolicyResult.policy;
+    resolveAndPersistScheduledTaskRetentionPolicy(store.getDatabase(), {
+      userDataDir: app.getPath('userData'),
+      authAccessPolicyResult,
+      cloudSyncDefaultPolicyResult,
+    });
     if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) {
       await recoverStartupHistory(store.getDatabase(), {
         appData: app.getPath('appData'), userData: app.getPath('userData'), cipher: safeStorage,

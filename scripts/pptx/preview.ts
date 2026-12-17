@@ -10,7 +10,7 @@ import { SlidesShapeKind } from '../../src/shared/office/slides/slidesAgent';
 import { pageFingerprint, type PresentationJob } from './jobs';
 import { openPresentation } from './nativePackage';
 import type { PageMeasurement } from './previewPage';
-import { pageImage, readingCopies } from './reading';
+import { overviewSheets, pageImage, readingCopies } from './reading';
 
 /** Prioritize the cover, the main evidence and the page most likely to run out of space. */
 export function prioritySlides(summary: SlidesSummary): number[] {
@@ -31,7 +31,24 @@ export function prioritySlides(summary: SlidesSummary): number[] {
   return [...new Set([1, evidence?.slide ?? 1, dense, ...(withImage ? [withImage.slide] : [])])];
 }
 
-export interface PreviewOptions { alternate?: string; pdf?: boolean; job?: PresentationJob; language?: string }
+export interface PreviewOptions { alternate?: string; pdf?: boolean; job?: PresentationJob; language?: string; overview?: boolean }
+
+// Give the author enough information to fix all affected boxes in a single revision.
+// Restrict excerpts to drafts with a full readback. Page-scoped checks never return them.
+export function previewFailures(bytes: Uint8Array, pages: PageMeasurement[], fullDraft: boolean) {
+  const summary = fullDraft ? readSlides(openPresentation(bytes)) : undefined;
+  return pages.filter(p => p.overflow.length || p.placeholders.length).map(page => {
+    const shapes = summary?.slides[page.slide - 1]?.shapes;
+    if (!shapes) return page;
+    const bounds = new Map(page.textBounds?.map(item => [item.id, item.outsidePt]));
+    const boxes = shapes.filter(s => page.overflow.includes(s.id)).map(s => ({
+      id: s.id, text: s.text?.slice(0, 28), widthPt: s.width, heightPt: s.height,
+      outsidePt: bounds.get(s.id),
+    }));
+    return { slide: page.slide, overflow: page.overflow, placeholders: page.placeholders, boxes };
+  });
+}
+
 export async function previewPresentation(bytes: Uint8Array, folder?: string, proofOnly = false, options: PreviewOptions = {}) {
   const start = performance.now();
   if (options.alternate !== undefined && !/^[\p{L}\d ._-]{1,72}$/u.test(options.alternate)) throw new Error('Expected a local font family name.');
@@ -93,7 +110,8 @@ export async function previewPresentation(bytes: Uint8Array, folder?: string, pr
     pages.sort((a, b) => a.slide - b.slide);
     if (folder && !failed) await readingCopies(browser, folder, pages.map(p => p.slide), Boolean(options.pdf), options.language);
     const font = options.alternate ? { name: options.alternate, available, pages: alternate } : undefined;
-    return { status: failed ? ReviewStatus.Failed : ReviewStatus.Passed, priority, pages, font, reused, firstPageMs };
+    const overview = folder && options.overview ? await overviewSheets(browser, folder, pages.map(p => p.slide)) : undefined;
+    return { status: failed ? ReviewStatus.Failed : ReviewStatus.Passed, priority, pages, font, reused, firstPageMs, overview };
   } finally {
     await browser.close();
   }

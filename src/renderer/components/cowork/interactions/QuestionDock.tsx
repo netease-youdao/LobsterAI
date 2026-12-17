@@ -17,9 +17,11 @@ import type { CoworkPermissionRequest, CoworkPermissionResult } from '../../../t
 import { stripQuestionRecommendation } from '../questionOptionLabel';
 import { readInteractionDraft, saveInteractionDraft } from './interactionDraft';
 import MediaConfirmationCard from './MediaConfirmationCard';
+import PlanReviewCard from './PlanReviewCard';
 import {
   type DockRequest,
   emptyQuestionDraft,
+  findPlanReviewQuestion,
   permissionDockAnswer,
   permissionDockRequest,
   type QuestionDraft,
@@ -79,9 +81,14 @@ interface QuestionDockCardProps {
 }
 
 export function QuestionDockCard(props: QuestionDockCardProps) {
-  return readMediaConfirmationState(props.request.permission.toolInput?.mediaConfirmation)
-    ? <MediaConfirmationCard request={props.request} queueCount={props.queueCount} hidden={props.hidden} />
-    : <StandardQuestionDockCard {...props} />;
+  if (readMediaConfirmationState(props.request.permission.toolInput?.mediaConfirmation)) {
+    return <MediaConfirmationCard request={props.request} queueCount={props.queueCount} hidden={props.hidden} />;
+  }
+  const planReviewQuestion = findPlanReviewQuestion(props.request);
+  if (planReviewQuestion) {
+    return <PlanReviewCard {...props} question={planReviewQuestion} />;
+  }
+  return <StandardQuestionDockCard {...props} />;
 }
 
 function StandardQuestionDockCard({ request, queueCount = 1, onRespond, onMinimize, hidden = false }: QuestionDockCardProps) {

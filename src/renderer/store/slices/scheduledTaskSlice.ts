@@ -5,6 +5,7 @@ import {
   type ScheduledTaskDataStatus as ScheduledTaskDataStatusValue,
 } from '../../../scheduledTask/constants';
 import type {
+  RunNotice,
   ScheduledTask,
   ScheduledTaskRun,
   ScheduledTaskRunWithName,
@@ -19,6 +20,7 @@ interface ScheduledTaskState {
   viewMode: ScheduledTaskViewMode;
   runs: Record<string, ScheduledTaskRun[]>;
   runsHasMore: Record<string, boolean>;
+  notices: RunNotice[];
   allRuns: ScheduledTaskRunWithName[];
   allRunsHasMore: boolean;
   taskListStatus: ScheduledTaskDataStatusValue;
@@ -34,6 +36,7 @@ const initialState: ScheduledTaskState = {
   viewMode: 'list',
   runs: {},
   runsHasMore: {},
+  notices: [],
   allRuns: [],
   allRunsHasMore: false,
   taskListStatus: ScheduledTaskDataStatus.Starting,
@@ -95,6 +98,7 @@ const scheduledTaskSlice = createSlice({
       }
       delete state.runs[action.payload];
       delete state.runsHasMore[action.payload];
+      state.notices = state.notices.filter(r => r.taskId !== action.payload);
       state.allRuns = state.allRuns.filter(r => r.taskId !== action.payload);
     },
     updateTaskState(
@@ -173,6 +177,9 @@ const scheduledTaskSlice = createSlice({
         state.allRuns.unshift(runWithName);
       }
     },
+    setRunNotices(state, action: PayloadAction<RunNotice[]>) {
+      state.notices = action.payload;
+    },
     setAllRuns(
       state,
       action: PayloadAction<{ runs: ScheduledTaskRunWithName[]; hasMore: boolean }>,
@@ -209,6 +216,7 @@ export const {
   selectTask,
   setViewMode,
   setRuns,
+  setRunNotices,
   appendRuns,
   addOrUpdateRun,
   setAllRuns,

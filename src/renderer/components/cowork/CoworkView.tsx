@@ -22,6 +22,7 @@ import {
   type HomeShowcasePrimaryEntryId,
 } from '../../../shared/homeShowcase/constants';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { isPptOutlineSystemPrompt } from '../../../shared/pptCreation/outline';
 import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.svg';
 import { EnterpriseQuotaPrompt } from '../../features/enterpriseAccount/components/EnterpriseQuotaPrompt';
 import { refreshEnterpriseAccountContext } from '../../features/enterpriseAccount/context';
@@ -55,7 +56,7 @@ import {
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionPlanState, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import { clearSelection, selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -586,6 +587,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         browserAnnotations,
       });
       const isPlanMode = startPlan.isPlanMode;
+      const isPptOutlineStart = Boolean(skillPrompt && isPptOutlineSystemPrompt(skillPrompt));
       const goalSettingMetadata = buildGoalSettingMessageMetadata(effectivePrompt);
       const displayDirectSkillIds = startPlan.displaySkillIds;
       const exampleConnectorId = draftExampleConnectorId && displayDirectSkillIds.includes(draftExampleConnectorId)
@@ -671,10 +673,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setCurrentSession(tempSession));
       currentSessionIdRef.current = tempSessionId;
       if (isPlanMode) {
-        dispatch(setDraftCollaborationMode({
-          draftKey: tempSessionId,
-          mode: CoworkCollaborationMode.Plan,
-        }));
+        if (isPptOutlineStart) {
+          dispatch(setDraftCollaborationMode({
+            draftKey: tempSessionId,
+            mode: CoworkCollaborationMode.Plan,
+          }));
+        } else {
+          dispatch(updateSessionPlanState({
+            sessionId: tempSessionId,
+            plan: { active: true, pending: false },
+          }));
+        }
       }
       dispatch(setStreaming(true));
 
@@ -738,10 +747,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }
       }
       if (isPlanMode) {
-        dispatch(setDraftCollaborationMode({
-          draftKey: startedSession.id,
-          mode: CoworkCollaborationMode.Plan,
-        }));
+        if (isPptOutlineStart) {
+          dispatch(setDraftCollaborationMode({
+            draftKey: startedSession.id,
+            mode: CoworkCollaborationMode.Plan,
+          }));
+        } else {
+          dispatch(updateSessionPlanState({
+            sessionId: startedSession.id,
+            plan: { active: true, pending: false },
+          }));
+        }
       }
 
       // Stop immediately if user cancelled while startup request was in flight.
@@ -816,12 +832,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         kitReferences,
         resolvedKitCapabilities,
       } = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
-      const isPlanMode = collaborationMode === CoworkCollaborationMode.Plan;
+      const isPptOutlineContinue = Boolean(skillPrompt && isPptOutlineSystemPrompt(skillPrompt));
+      const isNativePlanContinue = !isPptOutlineContinue && collaborationMode === CoworkCollaborationMode.Plan;
       const displayDirectSkillIds = directSkillIds;
       const displayKitIds = sessionKitIds;
-      const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
-      if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        logCoworkViewModel('suppressed selected capabilities for a plan-mode continue turn');
+      const effectiveRuntimeSkillIds = isPptOutlineContinue ? [] : runtimeSkillIds;
+      if (isPptOutlineContinue && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
+        logCoworkViewModel('suppressed selected capabilities for a PPT outline continue turn');
       }
 
       // Only send a continuation system prompt when this turn selects new skills.
@@ -833,9 +850,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         submissionId,
         prompt,
         systemPrompt: combinedSystemPrompt,
+        ...(isNativePlanContinue ? { collaborationMode: CoworkCollaborationMode.Plan } : {}),
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         inheritedSkillIds: store.getState().cowork.draftInheritedSkillIds[currentSession.id],
-        runtimeSkillIds: isPlanMode ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
+        runtimeSkillIds: isPptOutlineContinue ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,

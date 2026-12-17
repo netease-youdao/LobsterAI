@@ -37,6 +37,7 @@ const makeAgent = (overrides: Partial<AgentSidebarAgentNode> = {}): AgentSidebar
   canCollapseTasks: false,
   isLoadingTasks: false,
   hasLoadError: false,
+  hasRunningTask: false,
   tasks: [],
   ...overrides,
 });
@@ -143,6 +144,42 @@ test('agent header reveals trailing actions when hovering tasks in its section w
   expect(html).toContain('group-hover/agent-section:opacity-100');
   expect(html).toContain('group-has-[:focus-visible]/agent-header:opacity-100');
   expect(html).not.toContain('group-focus-within:');
+});
+
+test('collapsed agent row shows a right-aligned running spinner that hides for trailing actions and when expanded', () => {
+  const originalLanguage = i18nService.getLanguage();
+  try {
+    i18nService.setLanguage('zh', { persist: false });
+    const idleCollapsedHtml = renderAgent(makeAgent({ isExpanded: false, hasRunningTask: false }));
+    expect(idleCollapsedHtml).not.toContain('animate-spin');
+
+    const runningCollapsedHtml = renderAgent(makeAgent({ isExpanded: false, hasRunningTask: true }));
+    expect(runningCollapsedHtml).toContain('animate-spin');
+    expect(runningCollapsedHtml).toContain('role="img"');
+    expect(runningCollapsedHtml).toContain('title="运行中"');
+    expect(runningCollapsedHtml).toContain('aria-label="运行中"');
+    expect(runningCollapsedHtml).toContain('pointer-events-none absolute right-2 top-1/2');
+    expect(runningCollapsedHtml).toContain('group-hover/agent-section:opacity-0');
+    expect(runningCollapsedHtml).toContain('group-has-[:focus-visible]/agent-header:opacity-0');
+    expect(runningCollapsedHtml).not.toContain('group-focus-within:');
+
+    const runningExpandedHtml = renderAgent(makeAgent({
+      isExpanded: true,
+      hasRunningTask: true,
+      tasks: [makeTask({ indicator: AgentSidebarIndicator.Running })],
+    }));
+    expect(runningExpandedHtml).not.toContain('pointer-events-none absolute right-2 top-1/2');
+    expect(runningExpandedHtml.match(/animate-spin/g)).toHaveLength(1);
+
+    const runningExpandedHiddenHtml = renderAgent(makeAgent({
+      isExpanded: true,
+      hasRunningTask: true,
+      tasks: [makeTask()],
+    }));
+    expect(runningExpandedHiddenHtml).not.toContain('animate-spin');
+  } finally {
+    i18nService.setLanguage(originalLanguage, { persist: false });
+  }
 });
 
 test('AgentAvatar preserves each agent icon type at filtered task-row size with unique gradient IDs', () => {

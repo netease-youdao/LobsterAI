@@ -41,6 +41,8 @@ describe('report generation and delivery are shown separately', () => {
       .toBe('scheduledTasksWeixinContextExpired');
     expect(getWeixinDeliveryHint(`${WeixinDeliveryError.AccountExpired} ret=0 errcode=-14`))
       .toBe('scheduledTasksWeixinAccountExpired');
+    expect(getWeixinDeliveryHint(WeixinDeliveryError.Unknown, 'IM channel instance "weixin:bot" is not running'))
+      .toBe('scheduledTasksWeixinNotRunning');
   });
 
   test('renders the expired-session guidance for a ret=-2 Weixin report delivery', () => {

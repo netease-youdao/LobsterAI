@@ -11,6 +11,31 @@ const translations = {
 };
 export const pageImage = (n: number) => String(n).padStart(2, '0') + '.png';
 const save = (name: string, value: string | Uint8Array) => writeFile(name, value, { flag: 'wx', mode: 0o600 });
+
+/** Use only the renderer's own screenshots; never interpret slide text as HTML. */
+export async function overviewSheets(browser: Browser, folder: string, numbers: number[]) {
+  const names: string[] = [];
+  const page = await browser.newPage({ offline: true, javaScriptEnabled: false, serviceWorkers: 'block' });
+  try {
+    await page.route('**/*', route => route.abort());
+    for (let i = 0; i < numbers.length; i += 12) {
+      const batch = numbers.slice(i, i + 12), columns = Math.min(3, batch.length);
+      await page.setViewportSize({ width: columns * 424, height: Math.ceil(batch.length / columns) * 260 });
+      const tiles = [];
+      for (const n of batch) {
+        const data = await readFile(join(folder, pageImage(n)));
+        tiles.push('<div><img width="400" height="225" src="data:image/png;base64,' + data.toString('base64') + '">' + n + '</div>');
+      }
+      await page.setContent('<style>body{display:flex;flex-wrap:wrap;margin:0;background:#192528;color:white;font:14px/25px system-ui}'
+        + 'div{padding:10px 12px 0}img{display:block}</style>' + tiles.join(''));
+      const name = 'overview-' + (names.length + 1) + '.jpg';
+      await save(join(folder, name), await page.screenshot({ type: 'jpeg', quality: 88 }));
+      names.push(name);
+    }
+    return names;
+  } finally { await page.close(); }
+}
+
 const css = `
 *{box-sizing:border-box}body{margin:0;background:#192528;color:white;font-family:system-ui,sans-serif}
 nav{position:fixed;top:0;display:flex;align-items:center;gap:1em;padding:10px 3vw;width:100%;background:#192528ee;z-index:1}

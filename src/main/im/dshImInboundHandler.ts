@@ -21,6 +21,7 @@ import { lookupTranslation, t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime, CoworkStartOptions } from '../libs/agentEngine/types';
 import { isGoalCommandPrompt } from '../libs/dsh/dshGoalPrompt';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
+import { recordImHistoryTurn } from '../remote/automationHistoryLedger';
 import { canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
 import { sameOwner } from '../remote/canonical';
 import { isRetainedImPlatform } from './dshChannelsBridge';
@@ -833,6 +834,7 @@ export class DshImInboundHandler {
       return !!initialRoute.existingSession && initialRoute.canResumeClaim(initialRoute.existingSession.id);
     };
     const textParts: string[] = [];
+    const historyTextLengths: number[] = [];
     const imageAttachments: CoworkImageAttachmentPayload[] = [];
     const files: CoworkLocalMediaAttachment[] = [];
     const fileErrors: string[] = [];
@@ -888,6 +890,7 @@ export class DshImInboundHandler {
 
       if (eventText) {
         const speaker = event.chatType === ImPeerKind.Group ? event.senderName || event.senderId : undefined;
+        historyTextLengths.push(eventText.length);
         textParts.push(speaker ? `[${speaker}] ${eventText}` : eventText);
       }
 
@@ -1067,6 +1070,7 @@ export class DshImInboundHandler {
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
+    const historyStartedAt = Date.now();
     const turnStartedAt = performance.now();
     const feedback = this.deps.replyFeedback;
     const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext
@@ -1140,6 +1144,19 @@ export class DshImInboundHandler {
 
     const updatedSession = this.deps.coworkStore.getSession(sessionId);
     const assistantReply = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds);
+    if (updatedSession && remote?.db && !route.restored && isCurrentAccount()) {
+      try {
+        // A shared group can resume a session first opened by another bot. Attribute
+        // this turn to the instance that actually received it, never to that alias.
+        const historyRoute = route.ordinaryGroup ? {
+          storedPlatform: route.mappingPlatform, storedChatId: route.ordinaryGroup, agentId: route.agentId,
+        } : route;
+        recordImHistoryTurn(remote.db, historyRoute, sessionId, latestEvent.chatType === ImPeerKind.Group,
+          historyStartedAt, textParts, updatedSession.messages.filter(message => !beforeMessageIds.has(message.id)), historyTextLengths);
+      } catch {
+        console.warn('[DshImInbound] Unable to index local history turn');
+      }
+    }
     // Native goal queries and edits can complete by updating the projection alone.
     if (!assistantReply && isGoalCommandPrompt(modelPrompt)) {
       const goal = updatedSession?.goal;

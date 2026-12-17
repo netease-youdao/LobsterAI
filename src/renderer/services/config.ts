@@ -140,16 +140,18 @@ const normalizeProviderModels = (
     canonicalModelId,
     model.maxTokens,
   );
-  const runtimeProfile = resolveModelRuntimeProfile({
-    source: isCustomProvider(providerKey)
-      ? ModelRuntimeProfileSource.Custom
-      : ModelRuntimeProfileSource.BuiltIn,
-    providerId: providerKey,
-    modelId: canonicalModelId,
-    api: providerContext.apiFormat === ApiFormat.OpenAI
-      ? OpenClawApi.OpenAICompletions
-      : OpenClawApi.AnthropicMessages,
-  });
+  const runtimeProfile = ProviderRegistry.isCatalogRouted(providerKey)
+    ? undefined
+    : resolveModelRuntimeProfile({
+        source: isCustomProvider(providerKey)
+          ? ModelRuntimeProfileSource.Custom
+          : ModelRuntimeProfileSource.BuiltIn,
+        providerId: providerKey,
+        modelId: canonicalModelId,
+        api: providerContext.apiFormat === ApiFormat.OpenAI
+          ? OpenClawApi.OpenAICompletions
+          : OpenClawApi.AnthropicMessages,
+      });
   const kimiK3Migration = runtimeProfile === ModelRuntimeProfile.MoonshotKimiK3
     ? migrateKimiK3LegacyCustomParams(rawCustomParams, maxTokens)
     : null;

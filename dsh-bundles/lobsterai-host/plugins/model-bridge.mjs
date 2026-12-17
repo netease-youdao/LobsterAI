@@ -13,6 +13,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import {
+  isAgentLoopRequest,
   LlmError,
   offloadedImageText,
   resolveImageAttachmentAccess,
@@ -29,8 +30,12 @@ import {
   createFallbackImageRequestPricing,
   dispatchProviderStream,
   evaluatePreflightContextBudget,
+  extractCatalogModelExtras,
   fitRequestMaxTokens,
+  formatCatalogModelSummary,
+  formatProviderProbeError,
   hasVerifiedModelThinkingLevels,
+  isProbeSuccessChunk,
   lookupBuiltinCatalogModel,
   normalizeProtocol,
   normalizeProviderBaseUrl,
@@ -48,6 +53,7 @@ import {
   deriveExternalTurnTraceId,
   extractExternalUserMessageText,
 } from './ops-rpc-helpers.mjs';
+import { reviewPlanStream, shouldReviewPlan } from './plan-review-stream.mjs';
 import { getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 
 export const name = 'lobster-model-bridge';
@@ -57,6 +63,8 @@ const NO_COST = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 16_384;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
+const CONNECTION_PROBE_TIMEOUT_MS = 30_000;
+const CONNECTION_PROBE_MAX_TOKENS = 64;
 const retryPolicies = createGatewayRetryPolicy(resolveRetryPolicy);
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGES = 50;
@@ -64,13 +72,20 @@ const DEFAULT_REQUEST_IMAGE_BUDGET_COUNT = 20;
 const DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET = 2048 * 2048;
 const DEFAULT_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024;
 
-/** @type {Promise<{ protocols: Record<string, () => unknown>; getBuiltinModel?: (provider: string, modelId: string) => unknown }> | null} */
+/**
+ * @type {Promise<{
+ *   protocols: Record<string, () => unknown>;
+ *   getBuiltinModel?: (provider: string, modelId: string) => unknown;
+ *   getBuiltinModels?: (provider: string) => unknown[];
+ *   catalogProviders: Map<string, { id: string; baseUrl?: string; stream: Function; streamSimple: Function }>;
+ * }> | null}
+ */
 let piAiRuntimePromise = null;
 
 /**
- * Load pi-ai's lazy protocol factories and built-in model catalog lookup through
- * DSH's profile ESM resolver so the exact installed `@earendil-works/pi-ai`
- * package is used.
+ * Load pi-ai's lazy protocol factories and built-in provider/model catalog
+ * through DSH's profile ESM resolver so the exact installed
+ * `@earendil-works/pi-ai` package is used.
  */
 async function loadPiAiRuntime() {
   if (!piAiRuntimePromise) {
@@ -88,6 +103,17 @@ async function loadPiAiRuntime() {
         import('@earendil-works/pi-ai/api/google-generative-ai.lazy'),
         import('@earendil-works/pi-ai/providers/all').catch(() => null),
       ]);
+      const getBuiltinModels = typeof catalogModule?.getBuiltinModels === 'function'
+        ? catalogModule.getBuiltinModels
+        : undefined;
+      const catalogProviders = new Map();
+      if (typeof catalogModule?.builtinProviders === 'function') {
+        for (const provider of catalogModule.builtinProviders()) {
+          if (provider && typeof provider.id === 'string' && typeof provider.streamSimple === 'function') {
+            catalogProviders.set(provider.id, provider);
+          }
+        }
+      }
       return {
         protocols: {
           'openai-completions': openAICompletionsApi,
@@ -98,6 +124,8 @@ async function loadPiAiRuntime() {
         getBuiltinModel: typeof catalogModule?.getBuiltinModel === 'function'
           ? catalogModule.getBuiltinModel
           : undefined,
+        getBuiltinModels,
+        catalogProviders,
       };
     })();
   }
@@ -188,6 +216,7 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
       spec,
       protocols,
       apiImplCache,
+      catalogProvider: spec.catalogProvider,
       model: effectiveModel,
       context,
       options: effectiveOptions,
@@ -196,10 +225,11 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
     });
   };
 
+  const displayBaseUrl = spec.baseURL ?? spec.catalogProvider?.baseUrl;
   return {
     id: spec.provider,
     name: spec.displayName,
-    ...(spec.baseURL ? { baseUrl: spec.baseURL } : {}),
+    ...(displayBaseUrl ? { baseUrl: displayBaseUrl } : {}),
     auth: {
       apiKey: {
         name: spec.displayName,
@@ -219,19 +249,37 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
  * Normalize one incoming LobsterAI provider definition into the exact
  * resolved profile shape consumed by `PiAiAdapter`.
  */
-function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestContext, ctx, state) {
+function buildResolvedProfile(
+  entry,
+  protocols,
+  getBuiltinModel,
+  getRequestContext,
+  ctx,
+  state,
+  catalogProviders,
+) {
   const provider = canonicalizeProviderId(String(entry.id || ''));
   if (!provider) {
     throw new Error('lobster-model-bridge: provider id must be non-empty');
   }
   const displayName = String(entry.displayName || provider).trim() || provider;
-  const api = normalizeProtocol(entry.api);
+  const catalogProviderId = typeof entry.catalogProvider === 'string' && entry.catalogProvider.trim().length > 0
+    ? entry.catalogProvider.trim()
+    : '';
+  const hasExplicitProviderApi = typeof entry.api === 'string' && entry.api.trim().length > 0;
+  const baseCatalogProvider = !hasExplicitProviderApi && catalogProviderId
+    ? catalogProviders?.get(catalogProviderId)
+    : undefined;
+  const reusingCatalogProvider = Boolean(baseCatalogProvider);
+  const api = reusingCatalogProvider ? undefined : normalizeProtocol(entry.api);
   const rawBaseURL = typeof entry.baseURL === 'string' && entry.baseURL.trim().length > 0
     ? entry.baseURL.trim()
     : '';
-  const baseURL = rawBaseURL ? normalizeProviderBaseUrl(rawBaseURL, api) : undefined;
-  if (!protocols[api]) {
-    throw new Error(`lobster-model-bridge: unsupported protocol "${api}" for provider "${provider}"`);
+  const baseURL = rawBaseURL
+    ? (api ? normalizeProviderBaseUrl(rawBaseURL, api) : rawBaseURL.replace(/\/+$/, ''))
+    : undefined;
+  if (!reusingCatalogProvider && (!api || !protocols[api])) {
+    throw new Error(`lobster-model-bridge: unsupported protocol "${String(api)}" for provider "${provider}"`);
   }
 
   const defaultContextWindow = Number.isInteger(entry.defaultContextWindow) && entry.defaultContextWindow > 0
@@ -263,22 +311,45 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     if (!rawModel || typeof rawModel !== 'object') continue;
     const modelId = String(rawModel.id || '').trim();
     if (!modelId) continue;
-    const modelApi = rawModel.api ? normalizeProtocol(rawModel.api) : api;
-    if (!protocols[modelApi]) {
+    const hasExplicitModelApi = typeof rawModel.api === 'string' && rawModel.api.trim().length > 0;
+    const requestedModelApi = hasExplicitModelApi ? normalizeProtocol(rawModel.api) : api;
+    const catalogModel = lookupBuiltinCatalogModel(
+      getBuiltinModel,
+      catalogProviderCandidates,
+      modelId,
+      requestedModelApi,
+    );
+    const catalogModelApi = typeof catalogModel?.api === 'string' && catalogModel.api.trim().length > 0
+      ? catalogModel.api.trim()
+      : undefined;
+    const modelApi = requestedModelApi ?? catalogModelApi;
+    if (!modelApi) continue;
+    if (!reusingCatalogProvider && !protocols[modelApi]) {
       throw new Error(`lobster-model-bridge: unsupported protocol "${modelApi}" for model "${provider}/${modelId}"`);
     }
     const hasExplicitModelBaseUrl = typeof rawModel.baseURL === 'string' && rawModel.baseURL.trim().length > 0;
+    const catalogModelBaseUrl = typeof catalogModel?.baseUrl === 'string' && catalogModel.baseUrl.trim().length > 0
+      ? catalogModel.baseUrl.trim()
+      : '';
     const modelBaseUrl = hasExplicitModelBaseUrl
       ? normalizeProviderBaseUrl(rawModel.baseURL, modelApi, api, true)
-      : (rawBaseURL ? normalizeProviderBaseUrl(rawBaseURL, modelApi, api, false) : '');
-    if (!modelBaseUrl) continue;
+      : rawBaseURL
+        ? normalizeProviderBaseUrl(rawBaseURL, modelApi, api, false)
+        : catalogModelBaseUrl;
+    if (!modelBaseUrl && !(reusingCatalogProvider && catalogModel)) continue;
 
+    const catalogContextWindow = Number.isInteger(catalogModel?.contextWindow) && catalogModel.contextWindow > 0
+      ? catalogModel.contextWindow
+      : undefined;
+    const catalogMaxTokens = Number.isInteger(catalogModel?.maxTokens) && catalogModel.maxTokens > 0
+      ? catalogModel.maxTokens
+      : undefined;
     const contextWindow = Number.isInteger(rawModel.contextWindow) && rawModel.contextWindow > 0
       ? rawModel.contextWindow
-      : defaultContextWindow;
+      : (catalogContextWindow ?? defaultContextWindow);
     const rawMaxTokens = Number.isInteger(rawModel.maxTokens) && rawModel.maxTokens > 0
       ? rawModel.maxTokens
-      : defaultMaxTokens;
+      : (catalogMaxTokens ?? defaultMaxTokens);
     const maxTokens = Math.min(rawMaxTokens, contextWindow);
     const explicitMaxTokens = Number.isInteger(rawModel.maxTokens) && rawModel.maxTokens > 0
       ? Math.min(rawModel.maxTokens, contextWindow)
@@ -323,18 +394,23 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     modelAuthorizedCeilings.set(modelId, authorizedCeiling);
     modelMaxTokens.set(modelId, maxTokens);
 
+    const catalogInput = Array.isArray(catalogModel?.input) && catalogModel.input.length > 0
+      ? catalogModel.input.filter((m) => m === 'text' || m === 'image')
+      : undefined;
     const input = Array.isArray(rawModel.input) && rawModel.input.length > 0
       ? rawModel.input.filter((m) => m === 'text' || m === 'image')
-      : (rawModel.supportsImage ? ['text', 'image'] : ['text']);
-    const reasoning = Boolean(rawModel.reasoning || rawModel.supportsThinking);
-    const catalogModel = lookupBuiltinCatalogModel(
-      getBuiltinModel,
-      catalogProviderCandidates,
-      modelId,
-      modelApi,
-    );
+      : rawModel.supportsImage !== undefined
+        ? (rawModel.supportsImage ? ['text', 'image'] : ['text'])
+        : (catalogInput ?? ['text']);
+    const hasExplicitReasoning = rawModel.reasoning !== undefined || rawModel.supportsThinking !== undefined;
+    const reasoning = hasExplicitReasoning
+      ? Boolean(rawModel.reasoning || rawModel.supportsThinking)
+      : Boolean(catalogModel?.reasoning);
 
     const catalogCompat = resolveCatalogModelCompat(modelApi, catalogModel);
+    const preserveCatalogCompat = Boolean(
+      reusingCatalogProvider && catalogModel && !rawBaseURL && !hasExplicitModelBaseUrl,
+    );
     const compat = resolveModelCompat(
       modelApi,
       modelBaseUrl,
@@ -343,7 +419,9 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       api,
       catalogCompat,
       { provider, model: modelId },
+      preserveCatalogCompat,
     );
+    const catalogExtras = extractCatalogModelExtras(catalogModel);
     const thinkingLevelMap = resolveModelThinkingLevelMap(rawModel, reasoning, catalogModel);
     if (hasVerifiedModelThinkingLevels(rawModel, reasoning, catalogModel)) {
       verifiedThinkingModels.add(modelId);
@@ -383,6 +461,8 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       contextWindow: authorizedCeiling,
       maxTokens,
       reasoning,
+      ...(catalogExtras.headers ? { headers: catalogExtras.headers } : {}),
+      ...(catalogExtras.inputLimits ? { inputLimits: catalogExtras.inputLimits } : {}),
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       ...(Object.keys(compat).length > 0 ? { compat } : {}),
     });
@@ -397,7 +477,16 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     : undefined;
 
   const piProvider = createProviderObject(
-    { provider, displayName, api, baseURL, models, modelContextWindows, modelDefaultContextWindows },
+    {
+      provider,
+      displayName,
+      api,
+      baseURL,
+      models,
+      catalogProvider: baseCatalogProvider,
+      modelContextWindows,
+      modelDefaultContextWindows,
+    },
     protocols,
     modelRuntimeMeta,
     getRequestContext,
@@ -412,7 +501,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
   return {
     provider,
     displayName,
-    api,
+    ...(api ? { api } : {}),
     ...(baseURL ? { baseURL } : {}),
     ...(headers ? { headers } : {}),
     planProxyOrigin: entry.planProxyOrigin,
@@ -800,10 +889,18 @@ export function apply(ctx) {
     return guardEmptyStopStream(next(), options, ctx.logger);
   });
 
+  // Wrap the original loop request before virtual model aliases are resolved.
+  ctx.on('llm/stream', (options, next) => {
+    if (!isAgentLoopRequest(options) || !shouldReviewPlan(ctx, state.sessionContexts.get(options.sessionId), options)) {
+      return next();
+    }
+    return reviewPlanStream(next(), options.signal, options.messages);
+  }, { prepend: true });
+
   state.syncProviders = async (payload) => {
     const body = payload && typeof payload === 'object' ? payload : {};
     const providersList = Array.isArray(body.providers) ? body.providers : [];
-    const { protocols, getBuiltinModel } = await loadPiAiRuntime();
+    const { protocols, getBuiltinModel, catalogProviders } = await loadPiAiRuntime();
 
     const nextProfiles = new Map();
     const nextKeys = new Map();
@@ -827,6 +924,7 @@ export function apply(ctx) {
         getRequestContext,
         ctx,
         state,
+        catalogProviders,
       );
       nextProfiles.set(id, resolved);
       if (typeof entry.apiKey === 'string' && entry.apiKey.length > 0) {
@@ -908,12 +1006,146 @@ export function apply(ctx) {
     };
   };
 
+  state.listCatalogModels = async (payload) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : '';
+    if (!providerId) {
+      return { models: [] };
+    }
+    const { getBuiltinModels } = await loadPiAiRuntime();
+    if (typeof getBuiltinModels !== 'function') {
+      return { models: [] };
+    }
+    const rawModels = getBuiltinModels(providerId);
+    const models = Array.isArray(rawModels)
+      ? rawModels.map(formatCatalogModelSummary).filter(Boolean)
+      : [];
+    return { models };
+  };
+
+  state.testProviderConnection = async (payload, callerSignal) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const providerId = canonicalizeProviderId(String(body.provider || ''));
+    const catalogProvider = typeof body.catalogProvider === 'string' && body.catalogProvider.trim().length > 0
+      ? body.catalogProvider.trim()
+      : undefined;
+    const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    const rawBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim().length > 0
+      ? body.baseUrl.trim()
+      : undefined;
+    if (!providerId || !modelId) {
+      return { ok: false, message: 'Provider and model ID are required for connection test.' };
+    }
+    if (!apiKey) {
+      return { ok: false, message: 'API key is required for connection test.' };
+    }
+
+    const { protocols, getBuiltinModel, catalogProviders } = await loadPiAiRuntime();
+    let resolved;
+    try {
+      resolved = buildResolvedProfile(
+        {
+          id: providerId,
+          displayName: providerId,
+          ...(catalogProvider ? { catalogProvider } : {}),
+          ...(rawBaseUrl ? { baseURL: rawBaseUrl } : {}),
+          models: [{ id: modelId }],
+        },
+        protocols,
+        getBuiltinModel,
+        () => undefined,
+        ctx,
+        state,
+        catalogProviders,
+      );
+    } catch (error) {
+      return { ok: false, ...formatProviderProbeError(error, apiKey) };
+    }
+
+    if (resolved.piProvider.getModels().length === 0) {
+      const label = catalogProvider ?? providerId;
+      return {
+        ok: false,
+        message: `Model "${modelId}" is not in the built-in "${label}" catalog.`,
+      };
+    }
+
+    const probeProfiles = new Map([[providerId, resolved]]);
+    const probeAdapter = new PiAiAdapter({
+      profiles: () => probeProfiles,
+      resolveApiKey: async () => apiKey,
+      auth: emptyAuth,
+    });
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`Connection test timed out after ${CONNECTION_PROBE_TIMEOUT_MS}ms`));
+    }, CONNECTION_PROBE_TIMEOUT_MS);
+    const onCallerAbort = () => controller.abort(callerSignal?.reason ?? new Error('Connection test cancelled'));
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        onCallerAbort();
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+
+    let succeeded = false;
+    try {
+      const stream = probeAdapter.stream({
+        provider: providerId,
+        model: modelId,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+        maxTokens: CONNECTION_PROBE_MAX_TOKENS,
+        sessionId: `probe-${randomBytes(8).toString('hex')}`,
+        signal: controller.signal,
+      });
+      for await (const chunk of stream) {
+        if (chunk?.type === 'finish') {
+          if (chunk.reason?.kind === 'error') {
+            return { ok: false, ...formatProviderProbeError(chunk.reason.failure, apiKey) };
+          }
+          if (chunk.reason?.kind === 'aborted') {
+            if (succeeded) return { ok: true };
+            return {
+              ok: false,
+              ...formatProviderProbeError(
+                chunk.reason.failure ?? new Error('Connection test timed out or was cancelled.'),
+                apiKey,
+              ),
+            };
+          }
+          return { ok: true };
+        }
+        // Only content-bearing chunks confirm auth, endpoint, and routing succeeded;
+        // ignore metadata such as `usage` (also emitted right before error `finish`).
+        if (isProbeSuccessChunk(chunk)) {
+          succeeded = true;
+          controller.abort('probe-succeeded');
+          return { ok: true };
+        }
+      }
+      return { ok: false, message: 'Connection test stream ended without a response.' };
+    } catch (error) {
+      if (succeeded) {
+        return { ok: true };
+      }
+      return { ok: false, ...formatProviderProbeError(error, apiKey) };
+    } finally {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
+  };
+
   ctx.effect(() => () => {
     if (registration) {
       registration();
       registration = undefined;
     }
     state.syncProviders = null;
+    state.listCatalogModels = null;
+    state.testProviderConnection = null;
     state.getProviderAuth = null;
     state.workbenchModelSource = null;
     state.resolveSessionModelWindow = null;

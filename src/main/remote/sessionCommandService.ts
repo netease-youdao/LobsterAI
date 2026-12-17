@@ -7,6 +7,7 @@ import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
 import { CoworkSessionStatusValue, desktopRequestId } from '../../shared/cowork/constants';
+import { isPlanCommandPrompt } from '../../shared/cowork/planMode';
 import { type DshRemoteTurnUnknownReason, parseDshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { modelPresetModelId, parseModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
@@ -34,6 +35,7 @@ import { RemoteInputError, type RemoteModelCatalog } from './remoteModelCatalog'
 import { remotePublicationAllowed,RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { RemoteRunRecovery } from './remoteRunRecovery';
+import { LocalDispatchOrigin, LocalDispatchPhase } from './remoteStore';
 import { remoteDiagnosticLog, remoteLogMessage } from './remoteSyncLog';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
@@ -674,11 +676,35 @@ export class SessionCommandService {
     return { modelRef: item.modelRef, version: item.version, source: item.source, displayName: item.displayName, providerLabel: item.providerLabel,
       thinkingLevel: prepared.resolvedInput.options.thinkingLevel || null };
   }
-  assertLocalGoalAvailable(sessionId: string): void {
+  async reconcileLocalMode(sessionId: string): Promise<void> {
+    const checkAccess = () => this.store.remote.assertActor(sessionId, this.getOwner());
+    checkAccess();
+    // Re-read the original journal before a mode change in a completed
+    // desktop session. Never release a run solely on its visible UI status.
+    const closing = closingDesktopTurn(this.store, this.runtime, sessionId);
+    if (closing) await closing.wait(new AbortController().signal, () => this.reconcileSession(sessionId), checkAccess);
+  }
+
+  assertLocalGoalAvailable(sessionId: string, allowRunning = false): void {
     this.store.remote.assertNoDeletionEffect(sessionId);
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)
       || preparingLocalGoalCommand(sessionId) && !inLocalGoalCommand(sessionId) && !this.runtime.isSessionActive?.(sessionId)
-      || this.store.remote.get(`inputFence:${sessionId}`) || this.store.remote.activeDecisionRun(sessionId)) {
+      || this.store.remote.get(`inputFence:${sessionId}`)) {
+      throw new Error(t('coworkSessionCommandBusy'));
+    }
+    const run = this.store.remote.activeDecisionRun(sessionId);
+    if (!run) return;
+    // A switch or status command may share a live, locally dispatched DSH
+    // turn. It must never take over remote, passive or recovering work.
+    const dispatch = allowRunning && run.status === RemoteRunStatus.Running
+      ? this.store.remote.getDispatchSummary(sessionId, run.runId) : null;
+    if (dispatch?.origin !== LocalDispatchOrigin.Local || dispatch.phase !== LocalDispatchPhase.Dispatching
+      || dispatch.isPriorBoot || !this.runtime.isSessionActive?.(sessionId)
+      || this.store.remote.get(`runCommand:${sessionId}`) !== null
+      || this.store.remote.get(`desktopStop:${sessionId}`) !== null
+      || this.store.remote.get(`pendingRunStop:${sessionId}`) !== null
+      || classifyPersistedRunBinding(this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
+        run.runId, this.store.getSession(sessionId, 0)?.claudeSessionId, true) !== LegacyRunClassification.ActiveDshBinding) {
       throw new Error(t('coworkSessionCommandBusy'));
     }
   }
@@ -941,7 +967,8 @@ export class SessionCommandService {
     const preparedInput = this.preparedInput(command, owner);
     const payload = preparedInput ? preparedInput.resolvedInput : request.payload;
     if ((command.type === 'create_session' || command.type === 'send_message')
-      && typeof payload?.text === 'string' && isGoalCommandPrompt(payload.text)) throw new RemoteInputError(RemoteInputReason.Invalid);
+      && typeof payload?.text === 'string'
+      && (isGoalCommandPrompt(payload.text) || isPlanCommandPrompt(payload.text))) throw new RemoteInputError(RemoteInputReason.Invalid);
     if (preparedInput) this.input!.preparations.validate(preparedInput, owner, preparedInput.deviceId, true);
     let localId: string;
     if (command.type === 'create_session') {

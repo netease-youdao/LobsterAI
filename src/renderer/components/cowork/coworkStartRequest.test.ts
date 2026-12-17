@@ -60,10 +60,24 @@ describe('cowork start plan', () => {
     expect(suppressedCapabilities).toBe(false);
   });
 
-  test('plan mode keeps skills on the message but loads none of them', () => {
+  test('native plan mode passes collaborationMode and preserves runtime skills for same-turn execution after approval', () => {
     const plan = buildCoworkStartPlan({ ...base, collaborationMode: CoworkCollaborationMode.Plan });
     expect(plan.isPlanMode).toBe(true);
+    expect(plan.options.collaborationMode).toBe(CoworkCollaborationMode.Plan);
     expect(plan.displaySkillIds).toEqual(['docx']);
+    expect(plan.runtimeSkillIds).toEqual(['docx', 'kit-skill']);
+    expect(plan.options.runtimeSkillIds).toEqual(['docx', 'kit-skill']);
+    expect(plan.suppressedCapabilities).toBe(false);
+  });
+
+  test('PPT outline mode stays decoupled from native collaborationMode and suppresses runtime skills', () => {
+    const plan = buildCoworkStartPlan({
+      ...base,
+      collaborationMode: CoworkCollaborationMode.Default,
+      skillPrompt: '# Plan Mode\n# Presentation Outline\nOutline only.',
+    });
+    expect(plan.isPlanMode).toBe(true);
+    expect(plan.options.collaborationMode).toBeUndefined();
     expect(plan.runtimeSkillIds).toEqual([]);
     expect(plan.options.runtimeSkillIds).toEqual([]);
     expect(plan.suppressedCapabilities).toBe(true);

@@ -555,6 +555,85 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     @Published private var capabilities: RemoteCapabilities?
+
+    var desktopHistoryDevice: RemoteDesktopDevice? {
+        guard capabilities?.capabilities.contains("automation_history_read_v1") == true,
+              let current = context, current.localDevice.registration?.syncTarget != nil else { return nil }
+        let eligible = devices.filter { $0.hasReadAccess && $0.remoteEnabled && $0.connectionBlockReason == nil }
+        if let id = selectedDeviceId { return eligible.first { $0.deviceId == id } }
+        return eligible.count == 1 ? eligible.first : nil
+    }
+
+    var desktopHistoryScope: RemoteOwnerScope? { context?.scope }
+    var desktopHistoryTarget: RemoteSyncTarget? { context?.localDevice.registration?.syncTarget }
+
+    var supportsRunQuestions: Bool {
+        capabilities?.capabilities.contains("automation_follow_up_v1") == true
+    }
+
+    func canAskAboutRun(on device: RemoteDesktopDevice) -> Bool {
+        guard supportsRunQuestions, isNetworkAvailable, !isSubmittingCommand,
+              let latest = desktopHistoryDevice, latest.deviceId == device.deviceId else { return false }
+        return canCreateSession(on: latest)
+    }
+
+    func askAboutRun(device: RemoteDesktopDevice, item: DesktopHistoryPage.Item, draft: RunQuestionDraft,
+                     completion: @escaping (RunConversation?) -> Void) {
+        guard let expected = context, canAskAboutRun(on: device) else { completion(nil); return }
+        service.askAboutRun(device: device.deviceId, item: item, draft: draft, user: expected.user,
+                            localDevice: expected.localDevice) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, self.context?.scope == expected.scope,
+                      self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget,
+                      self.desktopHistoryDevice?.deviceId == device.deviceId else { return }
+                let link = try? result.get()
+                completion(UUID(uuidString: link?.sessionId ?? "") == nil ? nil : link)
+            }
+        }
+    }
+
+    // Session publication may lag command admission. Only repeat reads, never the send.
+    func openRunConversation(_ id: String, device: String, completion: @escaping (RemoteSessionSummary?) -> Void) {
+        guard let expected = context, desktopHistoryDevice?.deviceId == device else { completion(nil); return }
+        if let loaded = sessions.first(where: { $0.sessionId == id && $0.deviceId == device }) {
+            completion(loaded)
+            return
+        }
+        func read(_ attempts: Int) {
+            guard self.context?.scope == expected.scope, self.desktopHistoryDevice?.deviceId == device,
+                  self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget else { return }
+            self.service.fetchSnapshot(sessionId: id, messageLimit: 1, user: expected.user,
+                                       localDevice: expected.localDevice) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self = self, self.context?.scope == expected.scope,
+                          self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget,
+                          self.desktopHistoryDevice?.deviceId == device else { return }
+                    if let session = try? result.get().session, session.sessionId == id, session.deviceId == device {
+                        completion(session)
+                    } else if attempts > 0 && self.isNetworkAvailable {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { read(attempts - 1) }
+                    } else {
+                        completion(nil)
+                    }
+                }
+            }
+        }
+        read(4)
+    }
+
+    func loadDesktopHistory(device: String, kind: DesktopHistoryKind, cursor: String?,
+                            completion: @escaping (Result<DesktopHistoryPage, Error>) -> Void) {
+        guard let expected = context, desktopHistoryDevice?.deviceId == device else { return }
+        service.automationHistory(device: device, kind: kind, cursor: cursor, user: expected.user,
+                                  localDevice: expected.localDevice) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, self.context?.scope == expected.scope,
+                      self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget,
+                      self.desktopHistoryDevice?.deviceId == device else { return }
+                completion(result)
+            }
+        }
+    }
     private var serverClock = RemoteServerClock()
     private var nextCursor: String?
     private var deferredCatalog: DeferredCatalog?

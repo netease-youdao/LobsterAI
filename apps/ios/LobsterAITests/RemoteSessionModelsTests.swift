@@ -21,6 +21,51 @@ final class RemoteSessionModelsTests: XCTestCase {
         }
     }
 
+    func testReadOnlyHistoryStaysOutsideSessionCatalogAndDeduplicatesPages() throws {
+        let data = Data("""
+        {"items":[{"id":"a","sourceId":"s","revision":"1","kind":"scheduled","status":"success",
+        "occurredAt":"2026-12-16T02:30:00.000Z","title":"Report","question":"","answer":"Result",
+        "partial":false,"deliveryFailed":true}],"nextCursor":"next"}
+        """.utf8)
+        let page = try JSONDecoder().decode(DesktopHistoryPage.self, from: data)
+        XCTAssertEqual(page.nextCursor, "next")
+        XCTAssertEqual(page.merged(with: page.items, kind: .scheduled).count, 1)
+        XCTAssertTrue(page.merged(with: [], kind: .im).isEmpty)
+        XCTAssertEqual(page.items.first?.answer, "Result")
+        XCTAssertEqual(page.items.first?.deliveryFailed, true)
+        XCTAssertThrowsError(try JSONDecoder().decode(RemoteSessionSummary.self, from: data))
+    }
+
+    func testScheduledQuestionsNeedOptInAndCannotPromoteIM() throws {
+        func decode(_ extra: String, kind: String = "scheduled") throws -> DesktopHistoryPage.Item {
+            let data = Data("""
+            {"id":"a","sourceId":"s","revision":"1","kind":"\(kind)","status":"success",
+            "occurredAt":"2026-12-16T02:30:00.000Z","title":"Report","question":"","answer":"Result",
+            "partial":false,"deliveryFailed":false\(extra)}
+            """.utf8)
+            return try JSONDecoder().decode(DesktopHistoryPage.Item.self, from: data)
+        }
+        let allowed = #","canFollowUp":true"#
+        XCTAssertFalse(try decode("").acceptsQuestion)
+        XCTAssertTrue(try decode(allowed).acceptsQuestion)
+        XCTAssertFalse(try decode(allowed, kind: "im").acceptsQuestion)
+        XCTAssertFalse(try decode(allowed, kind: "im").allowsIndependentTask)
+        let selected = #","canCreateTask":true"#
+        XCTAssertTrue(try decode(selected, kind: "im").allowsIndependentTask)
+        XCTAssertFalse(try decode(selected).allowsIndependentTask)
+        XCTAssertFalse(try decode(selected, kind: "im").acceptsQuestion)
+        let id = UUID().uuidString
+        let extra = allowed + ",\"sessionId\":\"\(id)\""
+        XCTAssertEqual(try decode(extra).linkedSession, id)
+        XCTAssertFalse(try decode(extra).acceptsQuestion)
+        XCTAssertNil(try decode(extra, kind: "im").linkedSession)
+        let saved = RunQuestionDraft("Explain this")
+        XCTAssertTrue(saved.valid)
+        XCTAssertNotEqual(saved.requestId, RunQuestionDraft(saved.text).requestId)
+        XCTAssertFalse(RunQuestionDraft("  ").valid)
+        XCTAssertFalse(RunQuestionDraft(String(repeating: "🙂", count: 2001)).valid)
+    }
+
     func testDesktopQuoteRequiresAnExplicitTextBlock() throws {
         for heading in ["引用原文", "Quoted text"] {
             for (id, type, expected) in [("text0", "text", false), ("quote_example", "text", true),

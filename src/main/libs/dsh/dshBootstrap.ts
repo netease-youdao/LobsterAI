@@ -91,6 +91,10 @@ import {
   type LobsterSchedulerRunResult,
 } from '../../scheduledTask/lobsterScheduler';
 import {
+  cleanupScheduledTaskStorage,
+  ScheduledTaskCleanupMode,
+} from '../../scheduledTask/scheduledTaskStorage';
+import {
   DshExternalSessionSync,
   type DshExternalSyncCoworkStorePort,
 } from '../agentEngine/dshExternalSessionSync';
@@ -236,6 +240,7 @@ export interface DshBootstrapOptions {
     forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
     getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
+    evictLocalSessions?: CoworkStore['evictLocalSessions'];
   };
   reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
@@ -605,6 +610,8 @@ export class DshBootstrap {
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
   private readonly mcpOAuthRefreshScheduler: McpOAuthRefreshScheduler;
+  private retentionStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  private retentionIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private readonly cleanShutdownMarkerPath: string;
   private initialShellPathProbe: Promise<string | null> | null = null;
 
@@ -956,6 +963,9 @@ export class DshBootstrap {
     });
     this.scheduler.on('runUpdate', (event: ScheduledTaskRunEvent) => {
       this.broadcastScheduledTaskEvent(ScheduledTaskIpc.RunUpdate, event);
+    });
+    this.scheduler.on('refresh', () => {
+      this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
     });
 
     this.bridgeWiring = wireDshHostBridge({
@@ -1603,6 +1613,7 @@ export class DshBootstrap {
       this.startingInProgress = false;
       this.emitStatusChange();
       this.scheduleOneShotLegacySessionBackfill(startGeneration);
+      this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
       this.startingInProgress = false;
@@ -1706,6 +1717,7 @@ export class DshBootstrap {
       this.startingInProgress = false;
       this.emitStatusChange();
       this.scheduleOneShotLegacySessionBackfill(this.lifecycleGeneration);
+      this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
       this.startingInProgress = false;
@@ -1721,6 +1733,46 @@ export class DshBootstrap {
    * `bridgeWiring` and `memoryService` alive so a subsequent `start()` cleanly
    * resumes after re-authentication.
    */
+  private startScheduledTaskRetentionSweep(): void {
+    if (this.retentionStartupTimer || this.retentionIntervalTimer) return;
+    const runSweep = () => {
+      if (!this.started || this.scheduler.hasRunningTasks() || this.options.db.inTransaction) return;
+      const evict = this.options.coworkStore.evictLocalSessions;
+      if (!evict) return;
+      try {
+        const result = cleanupScheduledTaskStorage(this.options.db, {
+          mode: ScheduledTaskCleanupMode.Automatic,
+          ownership: this.options.coworkStore,
+          evictSessions: evict,
+          hasRunningTasks: () => this.scheduler.hasRunningTasks(),
+        });
+        if (result.deletedExpiredOneShotTasks > 0 || result.prunedRuns > 0 || result.prunedNotices > 0) {
+          this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
+        }
+      } catch (error) {
+        console.warn('[DshBootstrap] Scheduled task retention sweep failed:', error);
+      }
+    };
+    this.retentionStartupTimer = setTimeout(() => {
+      this.retentionStartupTimer = null;
+      runSweep();
+    }, 60_000);
+    this.retentionStartupTimer.unref?.();
+    this.retentionIntervalTimer = setInterval(runSweep, 24 * 60 * 60 * 1000);
+    this.retentionIntervalTimer.unref?.();
+  }
+
+  private stopScheduledTaskRetentionSweep(): void {
+    if (this.retentionStartupTimer) {
+      clearTimeout(this.retentionStartupTimer);
+      this.retentionStartupTimer = null;
+    }
+    if (this.retentionIntervalTimer) {
+      clearInterval(this.retentionIntervalTimer);
+      this.retentionIntervalTimer = null;
+    }
+  }
+
   async suspend(): Promise<void> {
     this.lifecycleGeneration += 1;
     this.started = false;
@@ -1729,6 +1781,7 @@ export class DshBootstrap {
     this.initialConfigSynced = false;
     this.initialSyncPromise = null;
     this.mcpOAuthRefreshScheduler.stop();
+    this.stopScheduledTaskRetentionSweep();
     this.scheduler.stop();
     this.closeEcosystemWindow();
     this.externalSessionSync?.detachClient();
@@ -1752,6 +1805,7 @@ export class DshBootstrap {
     this.initialConfigSynced = false;
     this.initialSyncPromise = null;
     this.mcpOAuthRefreshScheduler.stop();
+    this.stopScheduledTaskRetentionSweep();
     this.scheduler.stop();
     this.closeEcosystemWindow();
     this.externalSessionSync?.dispose();

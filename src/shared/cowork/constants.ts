@@ -13,6 +13,15 @@ export const SESSION_AGNOSTIC_PERMISSION_SESSION_ID = '__askuser__';
  */
 export const ASK_USER_QUESTION_TOOL_NAME = 'AskUserQuestion';
 
+export const EXIT_PLAN_MODE_TOOL_NAME = 'exit_plan_mode';
+
+export const PlanReviewProtocol = {
+  QuestionId: 'plan-review',
+  IntentKind: 'plan-review',
+  ApproveLabel: 'Approve',
+  KeepPlanningLabel: 'Keep planning',
+} as const;
+
 /**
  * How long an AskUserQuestion request waits for the user, matching OpenClaw's
  * native ask_user default (900 s): it carries choice questions as well as
@@ -174,6 +183,9 @@ export const CoworkIpcChannel = {
   OpenSessionFromNotification: 'cowork:session:openFromNotification',
   OpenSessionFromNotificationReady: 'cowork:session:openFromNotificationReady',
   GoalCommand: 'cowork:session:goalCommand',
+  GoalAction: 'cowork:session:goalAction',
+  SetPlanMode: 'cowork:session:setPlanMode',
+  HydrateSessionModes: 'cowork:session:hydrateModes',
   SubmitBtw: 'cowork:session:submitBtw',
   AbortBtw: 'cowork:session:abortBtw',
   SubmitSteer: 'cowork:session:submitSteer',
@@ -181,6 +193,7 @@ export const CoworkIpcChannel = {
   SessionsChanged: 'cowork:sessions:changed',
   StreamBtwResult: 'cowork:stream:btwResult',
   StreamGoal: 'cowork:stream:goal',
+  StreamPlan: 'cowork:stream:plan',
   StreamTurnUsage: 'cowork:stream:turnUsage',
   RefreshTurnUsage: 'cowork:turnUsage:refresh',
   MemoryListEntries: 'cowork:memory:listEntries',

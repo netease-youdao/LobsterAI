@@ -25,7 +25,12 @@ import {
   CoworkSubmissionReceiptState,
   desktopSubmissionMessageId,
 } from '../../shared/cowork/constants';
-import { CoworkGoalStatus, normalizeCoworkGoal } from '../../shared/cowork/goal';
+import {
+  type CoworkGoalActionRequest,
+  CoworkGoalErrorCode,
+  CoworkGoalStatus,
+  normalizeCoworkGoal,
+} from '../../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../../shared/cowork/llmTurnUsage';
 import type {
   CoworkMessageEditRequest,
@@ -103,6 +108,7 @@ import {
   updatePendingPermissionState,
   updateSessionGoal,
   updateSessionPinned,
+  updateSessionPlanState,
   updateSessionStatus,
   updateSessionTitle,
   updateToolUseMediaStatus,
@@ -128,6 +134,7 @@ import type {
   OpenClawSessionPolicyConfig,
 } from '../types/cowork';
 import { CoworkSessionStatusValue } from '../types/cowork';
+import { getGoalStatusToast } from '../utils/goalSummary';
 import { clearSettledMessageMarkdown } from '../utils/settledMessageMarkdown';
 import { accountBoundRequest } from './accountBoundRequest';
 import { CoworkQueuedFollowUpCoordinator } from './coworkQueuedFollowUpCoordinator';
@@ -586,6 +593,13 @@ class CoworkService {
     });
     if (goalCleanup) {
       this.streamListenerCleanups.push(goalCleanup);
+    }
+
+    const planCleanup = cowork.onStreamPlan?.(({ sessionId, plan }) => {
+      store.dispatch(updateSessionPlanState({ sessionId, plan }));
+    });
+    if (planCleanup) {
+      this.streamListenerCleanups.push(planCleanup);
     }
 
     const turnUsageCleanup = cowork.onStreamTurnUsage?.(({ sessionId, messageId, turnUsage }) => {
@@ -1214,6 +1228,7 @@ class CoworkService {
     agentId: string,
     limit: number,
     offset: number,
+    showScheduled = true,
   ): Promise<CoworkSessionListResult> {
     try {
       const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({
@@ -1221,7 +1236,7 @@ class CoworkService {
         offset,
         agentId,
         pinnedFirst: false,
-        agentSidebar: true,
+        agentSidebar: !showScheduled,
       }));
       const resolved = result ?? { success: false, error: 'Cowork IPC is unavailable' };
       if (!resolved.success) {
@@ -1467,6 +1482,7 @@ class CoworkService {
       sessionId: options.sessionId,
       prompt: options.prompt,
       systemPrompt: options.systemPrompt,
+      collaborationMode: options.collaborationMode,
       activeSkillIds: options.activeSkillIds,
       inheritedSkillIds: options.inheritedSkillIds,
       runtimeSkillIds: options.runtimeSkillIds,
@@ -1869,13 +1885,20 @@ class CoworkService {
       }
       const errorContent = result.code === 'ENGINE_NOT_READY'
         ? resolveEngineNotReadyMessage(result.engineStatus)
-        : classifyError(result.error || 'Failed to run goal command');
+        : result.code === CoworkGoalErrorCode.NotFound
+          ? i18nService.t('coworkGoalNotSet')
+          : classifyError(result.error || 'Failed to run goal command');
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: errorContent }));
       console.error('[CoworkGoal] goal command failed:', result.error);
       return false;
     }
 
-    store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal: result.goal ?? null }));
+    const goal = normalizeCoworkGoal(result.goal);
+    store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal }));
+    if (normalizedAction === 'status' || command.toLowerCase() === '/goal') {
+      const detail = goal ? getGoalStatusToast(goal) : i18nService.t('coworkGoalNotSet');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+    }
     if (mayStartRun && result.isRunning === false) {
       const latestCoworkState = store.getState().cowork;
       const latestStatus = latestCoworkState.currentSession?.id === options.sessionId
@@ -1890,6 +1913,82 @@ class CoworkService {
       }
     }
     return true;
+  }
+
+  hasGoalActionApi(): boolean {
+    return typeof window.electron?.cowork?.runGoalAction === 'function';
+  }
+
+  async runGoalAction(options: CoworkGoalActionRequest): Promise<{ success: boolean; stale?: boolean; code?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.runGoalAction) {
+      return { success: false };
+    }
+    const result = await accountBoundRequest(async () => cowork.runGoalAction!(options));
+    if (result.goal !== undefined) {
+      store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal: normalizeCoworkGoal(result.goal) }));
+    }
+    if (!result.success) {
+      if (result.engineStatus) {
+        this.notifyOpenClawStatus(result.engineStatus);
+      }
+      const detail = result.stale
+        ? i18nService.t('coworkGoalStaleConflict')
+        : result.code === CoworkGoalErrorCode.InvalidTransition
+          ? (result.error || i18nService.t('coworkGoalRoundLimitReached'))
+          : result.code === 'ENGINE_NOT_READY'
+            ? resolveEngineNotReadyMessage(result.engineStatus)
+            : classifyError(result.error || 'Failed to run goal action');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+      return { success: false, stale: result.stale, code: result.code };
+    }
+    return { success: true };
+  }
+
+  async setPlanMode(options: { sessionId: string; active: boolean; silent?: boolean }): Promise<boolean> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.setPlanMode) return false;
+    const result = await accountBoundRequest(async () => cowork.setPlanMode!({
+      sessionId: options.sessionId,
+      active: options.active,
+    }));
+    if (!result.success) {
+      if (result.engineStatus) {
+        this.notifyOpenClawStatus(result.engineStatus);
+      }
+      const detail = result.code === 'ENGINE_NOT_READY'
+        ? resolveEngineNotReadyMessage(result.engineStatus)
+        : (result.error || 'Failed to update plan mode');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+      return false;
+    }
+    if (result.plan) {
+      store.dispatch(updateSessionPlanState({ sessionId: options.sessionId, plan: result.plan }));
+      if (!options.silent) {
+        const toastKey = result.plan.pending
+          ? (result.plan.active ? 'coworkPlanModeQueuedExitToast' : 'coworkPlanModeQueuedEnterToast')
+          : (result.plan.active ? 'coworkPlanModeEnabledToast' : 'coworkPlanModeDisabledToast');
+        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t(toastKey) }));
+      }
+    }
+    return true;
+  }
+
+  async hydrateSessionModes(sessionId: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.hydrateSessionModes) return;
+    try {
+      const result = await accountBoundRequest(async () => cowork.hydrateSessionModes!({ sessionId }));
+      if (!result?.success) return;
+      store.dispatch(updateSessionPlanState({ sessionId, plan: result.plan }));
+      const current = store.getState().cowork.currentSession;
+      const normalized = normalizeCoworkGoal(result.goal);
+      if (current?.id === sessionId || normalized !== null) {
+        store.dispatch(updateSessionGoal({ sessionId, goal: normalized }));
+      }
+    } catch {
+      // Non-fatal; projection control stream will refresh once DSH connects.
+    }
   }
 
   async stopSession(sessionId: string): Promise<boolean> {
@@ -2153,6 +2252,7 @@ class CoworkService {
       if (result.success && result.session) {
         store.dispatch(addSession(result.session));
         this.setCurrentSessionStreaming(result.session.id, false, 'fork_session_created');
+        await this.hydrateSessionModes(result.session.id);
         console.log(`[CoworkFork] renderer received forked session ${result.session.id} successfully`);
         window.dispatchEvent(new CustomEvent('app:showToast', {
           detail: i18nService.t('coworkForkCreated'),
@@ -2434,6 +2534,7 @@ class CoworkService {
         store.dispatch(setCurrentSession(session));
         this.setCurrentSessionStreaming(sessionId, session.status === 'running', 'load_session_completed');
         this.refreshContextUsageForSessionEntry(sessionId);
+        void this.hydrateSessionModes(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
         void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);

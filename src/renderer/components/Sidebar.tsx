@@ -1048,7 +1048,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             selectedKeys={selectedKeys}
             taskFilter={taskFilter}
             onTaskFilterChange={onTaskFilterChange}
-            onClearTaskFilter={() => onTaskFilterChange(DEFAULT_SIDEBAR_TASK_FILTER)}
+            onClearTaskFilter={() => onTaskFilterChange({ ...DEFAULT_SIDEBAR_TASK_FILTER, showScheduled: taskFilter.showScheduled })}
             onShowCowork={onShowCowork}
             onTaskSelected={(params) => {
               console.debug('[Sidebar] reporting agent sidebar task selection analytics');

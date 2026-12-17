@@ -3,10 +3,11 @@ import { pathToFileURL } from 'node:url';
 
 import { beforeAll, describe, expect, it } from 'vitest';
 
-type Outcome = { value?: { path: string; before: string; after: string }; isError: boolean; error?: { info: { code: string } } };
+type Outcome = { value?: { path: string; before: string; after: string } | { approved: boolean }; isError: boolean; error?: { info: { code: string } } };
 type Call = { name: string; arguments: Record<string, unknown> };
 type Progress = {
   record(exec: Call, outcome: Outcome, decision: { kind: string }): void;
+  takePlanReminder(): string | undefined;
   advance(): string | undefined;
 };
 let Progress: new (turn: number) => Progress;
@@ -29,6 +30,31 @@ function step(policy: Progress, call: Call, result: Outcome) {
 }
 
 describe('edit progress between model steps', () => {
+  it('only reminds the approving turn to execute and to verify successful writes', () => {
+    const policy = new Progress(1);
+    const review = { name: 'exit_plan_mode', arguments: {} };
+    const write = { name: 'write', arguments: {} };
+    step(policy, review, { isError: false, value: { approved: false } });
+    step(policy, write, ok('', 'text'));
+    expect(policy.takePlanReminder()).toBeUndefined();
+    step(policy, review, { isError: true, value: { approved: true } });
+    expect(policy.takePlanReminder()).toBeUndefined();
+    step(policy, review, { isError: true, error: { info: { code: 'PLAN_REVISION_REQUESTED' } } });
+    expect(policy.takePlanReminder()).toContain('Wait for approval');
+    expect(policy.takePlanReminder()).toBeUndefined();
+    step(policy, review, { isError: false, value: { approved: true } });
+    expect(policy.takePlanReminder()).toContain('Approve and execute');
+    expect(policy.takePlanReminder()).toBeUndefined();
+    step(policy, write, missing);
+    expect(policy.takePlanReminder()).toBeUndefined();
+    step(policy, write, ok('', 'text'));
+    expect(policy.takePlanReminder()).toContain('use read');
+    expect(policy.takePlanReminder()).toBeUndefined();
+    const next = new Progress(2);
+    step(next, write, ok('', 'new'));
+    expect(next.takePlanReminder()).toBeUndefined();
+  });
+
   it('offers recovery before pausing the fifth identical failed modification', () => {
     const policy = new Progress(1);
     expect(Array.from({ length: 5 }, () => step(policy, edit('a', 'b'), missing)))

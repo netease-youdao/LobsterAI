@@ -29,6 +29,7 @@ const makeAgent = (id: string, name: string): AgentSidebarAgentNode => ({
   canCollapseTasks: false,
   isLoadingTasks: false,
   hasLoadError: false,
+  hasRunningTask: false,
   tasks: [],
 });
 

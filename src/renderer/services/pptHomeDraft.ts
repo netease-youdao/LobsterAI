@@ -13,6 +13,7 @@ import {
   type TemplateRevision,
   TemplateScope,
 } from '../../shared/pptCreation/library';
+import { layoutDirection } from '../../shared/pptCreation/templateDirection';
 import type { LanguageType } from './i18n';
 import { buildPptCreationPrompt } from './pptCreationPrompt';
 import { requestedSlideCount } from './pptSlideCount';
@@ -47,7 +48,7 @@ export interface PptStarterPrompt {
 }
 
 export function buildPptStarterPrompt(
-  draft: Pick<PptHomeDraft, 'source' | 'id' | 'label' | 'libraryRevision'>,
+  draft: Pick<PptHomeDraft, 'source' | 'id' | 'label' | 'libraryRevision' | 'remoteExample'>,
   language: LanguageType,
 ): PptStarterPrompt {
   const zh = language === 'zh';
@@ -59,6 +60,9 @@ export function buildPptStarterPrompt(
     text = zh
       ? `用「${draft.libraryRevision.name}」模板做一份关于${token}的演示文稿`
       : `Create a presentation about ${token} using the "${draft.libraryRevision.name}" template`;
+  } else if (draft.remoteExample?.defaultWorkflow === PptWorkflow.Strict) {
+    token = zh ? '【页码与修改要求】' : '[slides and changes]';
+    text = zh ? `请只修改原稿的${token}，其余页面保持不变` : `Revise only ${token} in the source deck and preserve all other slides`;
   } else if (draft.id === 'ppt-tpl-makeover') {
     token = zh ? '【需要优化的重点】' : '[what to improve]';
     text = zh
@@ -87,15 +91,17 @@ export function composePptHomePrompt(
   const workflow = draft.confirmOutline ? PptWorkflow.Outline : PptWorkflow.Generate;
 
   if (draft.source === PptHomeDraftSource.Remote && draft.remoteExample) {
+    const original = draft.remoteExample.defaultWorkflow === PptWorkflow.Strict;
     return buildPptCreationPrompt(draft.remoteExample, {
       language,
       useDemo: false,
       topic: trimmed,
       audience: '',
       slideCount: draft.slideCount ?? draft.remoteExample.slideCount,
-      workflow,
+      workflow: original && !draft.confirmOutline ? PptWorkflow.Strict : workflow,
       templateName: stagedTemplateName,
-      sourceDeck: false,
+      templateId: draft.remoteExample.templateId,
+      sourceDeck: original,
     });
   }
 
@@ -125,6 +131,7 @@ export function composePptHomePrompt(
         ? `模板：使用附件中的「${stagedTemplateName}」，先检查原生布局、配色和占位符；模板中的示例文字与数值不作为本次事实材料。另存新文件，保留原始模板。`
         : `Template: inspect the native layouts, colors and placeholders in the attached "${stagedTemplateName}". Do not treat its example text or figures as facts for this task. Save a new file and preserve the original.`,
     );
+    lines.push(layoutDirection(undefined, language));
   }
 
   lines.push(

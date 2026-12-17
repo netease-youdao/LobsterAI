@@ -112,9 +112,10 @@ import type {
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
 import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
-import type { CoworkGoal } from '../../shared/cowork/goal';
+import type { CoworkGoal, CoworkGoalActionRequest } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';
+import type { CoworkCollaborationMode, CoworkPlanState } from '../../shared/cowork/planMode';
 import type { CoworkMessageRailIndexItem } from '../../shared/cowork/rail';
 import type {
   CoworkSearchMessage,
@@ -244,6 +245,8 @@ import type {
 import type { PptAssetRequest, PptCatalog, PptPreparedFile } from '../../shared/pptCreation/constants';
 import type { PptCoverExportRequest,PptCoverRequest } from '../../shared/pptCreation/cover';
 import type {
+  ProviderConnectionTestRequest,
+  ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
 } from '../../shared/providers/modelDiscovery';
@@ -1072,6 +1075,7 @@ interface IElectronAPI {
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
+    testConnection: (request: ProviderConnectionTestRequest) => Promise<ProviderConnectionTestResult>;
   };
   openclaw: {
     engine: {
@@ -1183,6 +1187,7 @@ interface IElectronAPI {
       prompt: string;
       cwd?: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       title?: string;
       activeSkillIds?: string[];
       exampleConnectorId?: string;
@@ -1222,6 +1227,7 @@ interface IElectronAPI {
       sessionId: string;
       prompt: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       activeSkillIds?: string[];
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
@@ -1267,10 +1273,35 @@ interface IElectronAPI {
     runGoalCommand: (options: { sessionId: string; command: string }) => Promise<{
       success: boolean;
       goal?: CoworkGoal | null;
+      message?: string;
       isRunning?: boolean;
       error?: string;
       code?: string;
       engineStatus?: OpenClawEngineStatus;
+    }>;
+    runGoalAction?: (options: CoworkGoalActionRequest) => Promise<{
+      success: boolean;
+      stale?: boolean;
+      goal?: CoworkGoal | null;
+      isRunning?: boolean;
+      error?: string;
+      code?: string;
+      engineStatus?: OpenClawEngineStatus;
+    }>;
+    setPlanMode?: (options: { sessionId: string; active: boolean }) => Promise<{
+      success: boolean;
+      plan?: CoworkPlanState;
+      outcomeText?: string;
+      error?: string;
+      code?: string;
+      engineStatus?: OpenClawEngineStatus;
+    }>;
+    hydrateSessionModes?: (options: { sessionId: string }) => Promise<{
+      success: boolean;
+      goal: CoworkGoal | null;
+      plan: CoworkPlanState;
+      live: boolean;
+      error?: string;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
     stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
@@ -1570,6 +1601,9 @@ interface IElectronAPI {
     ) => () => void;
     onStreamGoal?: (
       callback: (data: { sessionId: string; goal: CoworkGoal | null }) => void,
+    ) => () => void;
+    onStreamPlan?: (
+      callback: (data: { sessionId: string; plan: CoworkPlanState }) => void,
     ) => () => void;
     onStreamTurnUsage?: (
       callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
@@ -2194,7 +2228,10 @@ interface IElectronAPI {
       task?: import('../../scheduledTask/types').ScheduledTask;
       error?: string;
     }>;
-    delete: (id: string) => Promise<{ success: boolean; error?: string }>;
+    delete: (
+      id: string,
+      options?: import('../../scheduledTask/types').DeleteScheduledTaskOptions,
+    ) => Promise<{ success: boolean; deletedSessionsCount?: number; error?: string }>;
     toggle: (
       id: string,
       enabled: boolean,
@@ -2218,6 +2255,30 @@ interface IElectronAPI {
       error?: string;
     }>;
     countRuns: (taskId: string) => Promise<{ success: boolean; count?: number; error?: string }>;
+    runFollowUp: (input: import('../../scheduledTask/types').RunFollowUpRequest) =>
+      Promise<import('../../scheduledTask/types').RunFollowUpResult | null>;
+    runNotices: (readIds?: string[]) => Promise<import('../../scheduledTask/types').RunNotice[]>;
+    getStorageSummary: () => Promise<{
+      success: boolean;
+      summary?: import('../../scheduledTask/types').ScheduledTaskStorageSummary;
+      error?: string;
+    }>;
+    cleanStorage: () => Promise<{
+      success: boolean;
+      error?: string;
+    } & Partial<import('../../scheduledTask/types').ScheduledTaskStorageCleanResult>>;
+    getRetentionPolicy: () => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
+    setRetentionPolicy: (
+      policy: import('../../scheduledTask/constants').ScheduledTaskRetentionPolicy,
+    ) => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
     listAllRuns: (
       limit?: number,
       offset?: number,

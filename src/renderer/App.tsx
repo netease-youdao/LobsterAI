@@ -29,7 +29,7 @@ import { isCliConnectorId } from '../shared/mcp/cliConnector';
 import { NetworkStatus } from '../shared/network/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
-import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
+import { DEFAULT_SIDEBAR_TASK_FILTER, ScheduledVisibilityKey, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
 import { CoworkView } from './components/cowork';
 import {
   CoworkShortcutDirection,
@@ -57,6 +57,7 @@ import { MigrationReportModal } from './components/migration/MigrationReportModa
 import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModal';
 import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
+import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
 import { SettingsTabId } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
@@ -255,7 +256,10 @@ const App: React.FC = () => {
   const [toastMessage, setToastMessage] = useState<ToastEventDetail | null>(null);
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(DEFAULT_SIDEBAR_TASK_FILTER);
+  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(() => ({
+    ...DEFAULT_SIDEBAR_TASK_FILTER,
+    showScheduled: localStorage.getItem(ScheduledVisibilityKey) !== String(false),
+  }));
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
@@ -341,6 +345,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!isInitialized || isAuthGateRestricted || loadedAccountGeneration.current === accountGeneration) return;
     loadedAccountGeneration.current = accountGeneration;
+    void scheduledTaskService.refreshNotices();
     void Promise.all([agentService.loadAgents(), coworkService.loadSessions()]).catch(error => {
       console.warn('[App] Failed to load tasks after account change', error);
     });
@@ -776,9 +781,16 @@ const App: React.FC = () => {
     setMainView(MainView.Cowork);
   }, []);
 
-  const handleShowScheduledTasks = useCallback(() => {
+  useEffect(() => {
+    window.addEventListener(OpenRunConversation, handleShowCowork);
+    return () => window.removeEventListener(OpenRunConversation, handleShowCowork);
+  }, [handleShowCowork]);
+
+  const [runTarget, setRunTarget] = useState<{ generation: number; ids?: string[]; nonce: number }>();
+  const handleShowScheduledTasks = useCallback((ids?: string[]) => {
+    setRunTarget(previous => ({ generation: accountGeneration, ids, nonce: (previous?.nonce ?? 0) + 1 }));
     setMainView(MainView.ScheduledTasks);
-  }, []);
+  }, [accountGeneration]);
 
   const handleShowMcp = useCallback(() => {
     setMainView(MainView.Connectors);
@@ -1023,7 +1035,9 @@ const App: React.FC = () => {
   }, [isSidebarCollapsed, mainView]);
 
   const handleTaskFilterChange = useCallback((nextFilter: SidebarTaskFilter) => {
-    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time) return;
+    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time
+      && (nextFilter.showScheduled !== false) === (taskFilter.showScheduled !== false)) return;
+    localStorage.setItem(ScheduledVisibilityKey, String(nextFilter.showScheduled !== false));
     const message = `task filter change requested activeView=${mainView} status=${nextFilter.status} time=${nextFilter.time} platform=${window.electron.platform}`;
     console.debug(`[TaskFilter] ${message}`);
     try {
@@ -2387,6 +2401,8 @@ const App: React.FC = () => {
               />
             ) : mainView === MainView.ScheduledTasks ? (
               <ScheduledTasksView
+                key={accountGeneration}
+                navigation={runTarget?.generation === accountGeneration ? runTarget : undefined}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
