@@ -1336,7 +1336,7 @@ struct AttachmentMenu {
       }.id('composer-attachment-menu').width(this.layout.width).constraintSize({maxHeight:this.layout.maxHeight})
         .scrollBar(BarState.Off).edgeEffect(EdgeEffect.None).borderRadius(28)
         .attributeModifier(glassMenu)
-        .border({width:0.75,color:this.dark ? '#33FFFFFF' : '#240F172A',radius:28}).clip(true)
+        .border({width:0.5,color:$r('app.color.session_modal_border'),radius:28}).clip(true)
         .shadow({radius:20,offsetY:8,color:this.dark ? '#57000000' : '#14000000'})
         .margin({left:this.layout.left,bottom:this.layout.bottom})
     }.width('100%').height('100%').onAreaChange((_old:Area,area:Area) => this.measureMenu(area))

@@ -2668,6 +2668,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 text = ::t,
                 manualRefreshUntil = homeDevicePickerManualRefreshUntil,
                 statusText = { t(homeDevicePickerStatus(it)) },
+                presentation = ::remoteDevicePresentation,
                 onManageComputers = {
                     dismissHomeDevicePicker()
                     openHomeDevices("device_switcher")
@@ -3442,10 +3443,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                 Box(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 14.dp)) {
                     val menuShape = HomePanelShape(28.dp)
                     val dark = isLobsterInDarkTheme()
-                    val rim = if (dark) Color.White.copy(alpha = .20f) else Color(0xFF0F172A).copy(alpha = .14f)
+                    val rim = if (dark) LobsterColors.DarkModalBorder else LobsterColors.ModalBorder
                     Surface(modifier = Modifier.width(if (inSkillList) 292.dp else if (largeText) 300.dp else 252.dp)
                         .homeSoftShadow(28.dp, Color.Black.copy(alpha = if (dark) .34f else .08f), 20.dp, 8.dp)
-                        .homePanelBorder(menuShape, .75.dp, rim)
+                        .homePanelBorder(menuShape, .5.dp, rim)
                         .clip(menuShape).menuMaterial(backdropHost, dark),
                         shape = menuShape, color = Color.Transparent) {
                         if (inSkillList) {

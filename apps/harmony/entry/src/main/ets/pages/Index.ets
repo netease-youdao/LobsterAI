@@ -66,7 +66,7 @@ import { HomeAgentHeader } from '../components/HomeAgentHeader';
 import { customHomeAgent, homeAgentRestriction, composerAgent,ComposerAgent,conversationAvatar } from '../model/DrawerAgents';
 import { AgentDirectory, CatalogAgent, canSelectAgent, catalogLabel, loadAgentDirectory, usableAgent } from '../model/AgentCatalog';
 import { ConversationCache, cacheGeneration } from '../model/ConversationCache';
-import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, prependHistory } from '../model/RemoteHistory';
+import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
 import { historyRequest, readDesktopHistory, SessionReadUnavailable, HistoryReadFailure, BusinessReadUnauthorized } from '../model/RemoteHistoryRequest';
 import { SnapshotRateLimit, SnapshotReadRetry } from '../model/RemoteReadRetry';
 import { downloadInputFile, InputConnection } from '../model/RemoteInputFile';
@@ -102,7 +102,7 @@ import { shouldOpenDrawer } from '../model/DrawerGesture';
 import { SessionDrawer } from '../components/SessionDrawer';
 import { KeyboardAvoidMode, router } from '@kit.ArkUI';
 import { capabilities, HomeCapability, HomeCase } from '../model/HomeCatalog';
-import { caseInset, caseLargeOnly, caseSheetWidth, caseTabsFit, largeCaseText, narrowCases } from '../model/HomeCaseLayout';
+import { caseInset, caseLargeOnly, caseSheetWidth, caseTabsFit, largeCaseText } from '../model/HomeCaseLayout';
 
 interface BackgroundReadTarget { id:string; deviceId:string; previousRun?:string; expectedRun?:string }
 
@@ -1388,6 +1388,7 @@ struct Index {
           this.showHistory(target.session,merged,false); this.beforeMessage = merged.before;
           this.refreshManifests();
           if (merged.before) { this.olderCursors.add(merged.before); }
+          if (merged === page) this.continueActivityHistory(target.session,this.activityPageLimit);
           try { this.snapshotStore?.save(this.historyScope,target.device,target.session,page,generation); } catch (_) {}
         }
         if (page.fact) this.recordFacts([page.fact],page.serverTime);
@@ -1418,14 +1419,31 @@ struct Index {
     return true;
   }
 
-  private async loadEarlier(id:string):Promise<void> {
+  // Limit background reads for unusually long responses. Manual paging is still available.
+  private readonly activityPageLimit:number = 8;
+
+  private continueActivityHistory(id:string,remaining:number):void {
+    const cursor = this.beforeMessage;
+    if (!cursor || remaining <= 0 || !needsActivityHistory(this.current()?.messages ?? [])) return;
+    const epoch = this.historyEpoch;
+    const generation = cacheGeneration();
+    const connection = AppStorage.get<InputConnection>('remoteInputConnection');
+    // Yield the shared read slot to realtime updates and manual pulls between pages.
+    setTimeout(() => {
+      if (epoch !== this.historyEpoch || cursor !== this.beforeMessage || generation !== cacheGeneration() ||
+          connection !== AppStorage.get<InputConnection>('remoteInputConnection')) return;
+      this.loadEarlier(id,remaining-1);
+    },100);
+  }
+
+  private async loadEarlier(id:string,remaining:number = 0):Promise<void> {
     if (!this.pageVisible || !this.inForeground || !this.pickerOnline || this.currentId !== id ||
         this.liveRequestEpoch === this.historyEpoch || !this.beforeMessage || !this.liveControl ||
         this.snapshotUnverified || this.partialHistory || this.snapshotError) return;
-    await this.restoreHistory(id,this.beforeMessage);
+    await this.restoreHistory(id,this.beforeMessage,remaining);
   }
 
-  private async restoreHistory(id:string, before:string = ''): Promise<void> {
+  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit): Promise<void> {
     const session = this.current();
     const connection = AppStorage.get<InputConnection>('remoteInputConnection');
     if (!connection || !session?.deviceId || !this.remoteIds.has(id) || this.readingMessages) { return; }
@@ -1483,6 +1501,9 @@ struct Index {
       if (!before && page.fact) this.recordFacts([page.fact],page.serverTime);
       this.beforeMessage = page.before;
       if (!before) { this.recoverText(); }
+      if (!before || (this.current()?.messages.length ?? 0) > session.messages.length) {
+        this.continueActivityHistory(id,remaining);
+      }
     } catch (e) {
       if (epoch === this.historyEpoch && generation === cacheGeneration() && this.currentId === id &&
         this.current()?.deviceId === session.deviceId && connection === AppStorage.get<InputConnection>('remoteInputConnection')) {
@@ -1500,7 +1521,7 @@ struct Index {
           this.historyRoute = undefined; this.beforeMessage = ''; this.liveControl = undefined;
           this.olderCursors.clear();
           this.readingMessages = false;
-          await this.restoreHistory(id);
+          await this.restoreHistory(id,'',0);
         } else {
           this.messageReadFailed = true;
           if (!before) {
@@ -2132,10 +2153,6 @@ struct Index {
   private readonly caseTabScroller:Scroller = new Scroller();
   private readonly caseContentScroller:Scroller = new Scroller();
 
-  private caseNarrow():boolean {
-    return narrowCases(this.overlayWindowWidth,this.caseFontScale);
-  }
-
   private caseTabsSegmented():boolean {
     if (largeCaseText(this.caseFontScale)) return false;
     const ui = this.getUIContext();
@@ -2187,52 +2204,51 @@ struct Index {
 
   @Builder
   caseTag(item:HomeCase) {
-    Text(this.tr(item.tag)).maxLines(1).fontSize(12).fontColor($r('app.color.secondary'))
-      .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.context'))
+    Text(this.tr(item.tag)).maxLines(1).fontSize(11.5).fontWeight(500).fontColor($r('app.color.secondary'))
+      .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.purchase_badge_neutral'))
   }
 
   @Builder
   caseSheet() {
     Column() {
-      if (caseLargeOnly(this.overlayLandscape,this.caseFontScale)) { sheetHandle(18) }
+      if (caseLargeOnly(this.overlayLandscape,this.caseFontScale)) { sheetHandle(16) }
       Stack() {
-        Text(this.tr('场景案例')).fontSize(17).fontWeight(600)
+        Text(this.tr('场景案例')).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+          .padding({left:48,right:48}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Row() {
           SheetIconButton({label:this.tr('关闭推荐示例'),controlId:'cases-close',action:() => { this.showCases = false; }})
         }.width('100%')
-      }.width('100%').constraintSize({minHeight:48})
-      Column() { this.caseTabs() }.width('100%').padding({top:6,bottom:6})
+      }.width('100%').constraintSize({minHeight:44})
+      Column() { this.caseTabs() }.width('100%').padding({top:12,bottom:14})
       Scroll(this.caseContentScroller) {
-        Column({ space: this.caseNarrow() ? 8 : 10 }) {
+        Column({ space: 10 }) {
           Row({space:8}) {
             Text(this.tr(capabilities[this.category].subtitle)).fontSize(13).fontWeight(500)
               .fontColor($r('app.color.secondary')).layoutWeight(1)
             if (!largeCaseText(this.caseFontScale)) {
-              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.history_neutral'))
+              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.profile_menu_arrow'))
             }
           }.width('100%').padding({left:4,right:4})
           ForEach(capabilities[this.category].cases, (item: HomeCase) => {
             Button({ type: ButtonType.Normal, stateEffect: false }) {
-              Column({ space: this.caseNarrow() ? 6 : 8 }) {
+              Column({ space: 8 }) {
                 if (largeCaseText(this.caseFontScale)) {
                   Text(this.tr(item.title)).fontSize(15).fontWeight(600).fontColor($r('app.color.ink'))
                   this.caseTag(item)
                 } else {
-                  Row({ space: 8 }) {
+                  Row({ space: 10 }) {
                     Text(this.tr(item.title)).fontSize(15).layoutWeight(1).fontWeight(600).fontColor($r('app.color.ink'))
                     this.caseTag(item)
                   }.width('100%')
                 }
-                Text(this.tr(item.prompt)).fontSize(13.5).fontColor($r('app.color.secondary'))
-              }.alignItems(HorizontalAlign.Start).width('100%').padding({left:this.caseNarrow() ? 12 : 16,
-                right:this.caseNarrow() ? 12 : 16,top:this.caseNarrow() ? 11 : 14,bottom:this.caseNarrow() ? 11 : 14})
+                Text(this.tr(item.prompt)).fontSize(13.5).lineHeight('20fp').fontColor($r('app.color.secondary'))
+              }.alignItems(HorizontalAlign.Start).width('100%').padding({left:16,right:16,top:14,bottom:14})
             }.width('100%').padding(0).backgroundColor($r('app.color.surface')).border({ width: 0.5, radius: 18, color: $r('app.color.border') }).borderRadius(18)
             .onClick(() => this.chooseHomeCase(item))
           }, (item: HomeCase) => item.title)
-        }.width('100%').padding({top:this.caseNarrow() ? 6 : 12,bottom:12})
+        }.width('100%').padding({bottom:28})
       }.width('100%').layoutWeight(1).align(Alignment.Top)
-    }.height('100%').width('100%').padding({left:caseInset(this.overlayWindowWidth,this.caseFontScale),
-      right:caseInset(this.overlayWindowWidth,this.caseFontScale)})
+    }.height('100%').width('100%').padding({left:caseInset,right:caseInset})
   }
 
   @Builder
@@ -3171,12 +3187,16 @@ struct Index {
     if (!readable(d)) return 3;
     return d.connectionStatus === 'online' ? 1 : 2;
   }
+  private pickerSyncError(d:Desktop):boolean {
+    return d.connectionStatus === 'online' && readable(d) && d.remoteEnabled && !d.connectionBlockReason &&
+      d.connection?.connectionState !== 'removed' && d.syncStatus === 'error';
+  }
   private pickerStatus(d:Desktop):string {
     const removed = d.connection?.connectionState === 'removed';
     const displayed = this.pickerConnections.get(d.deviceId) ?? d.connectionStatus;
     if (!readable(d)) return removed ? '连接已断开，需在电脑端恢复' : deviceStatus(d,d.syncStatus,displayed);
     const online = d.connectionStatus === 'online';
-    if (online && d.remoteEnabled && !d.connectionBlockReason && !removed && d.syncStatus === 'error') return '在线 · 记录同步异常';
+    if (this.pickerSyncError(d)) return '在线 · 记录同步异常';
     if (canCreate(d)) return '在线';
     if (online && syncOnly(d)) return '仅云端同步 · 可查看历史';
     if (!removed && (!d.remoteEnabled || d.connectionBlockReason === 'REMOTE_DISABLED')) return '远控已关闭 · 可查看历史';
@@ -3215,7 +3235,7 @@ struct Index {
       if (!this.pickerLargeText()) {
         Stack() {
           Image($r('app.media.drawer_computer')).width(18).height(18)
-            .colorFilter(iconTint(d.connectionStatus === 'online' && readable(d) ? $r('app.color.ink') : $r('app.color.supporting_icon')))
+            .colorFilter(iconTint(canCreate(d) && !this.pickerSyncError(d) ? $r('app.color.ink') : $r('app.color.supporting_icon')))
         }.width(36).height(36).borderRadius(10).backgroundColor(selected ? $r('app.color.location_selected_icon') : $r('app.color.device_secondary_surface'))
           .border({width:0.5,color:$r('app.color.border'),radius:10})
       }
@@ -3223,9 +3243,11 @@ struct Index {
         Text(d.name?.trim() ? d.name : d.hostName || this.tr('未命名电脑')).fontSize(15).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
           .maxLines(this.pickerLargeText() ? 100 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
         Row({space:6}) {
-          Circle().width(6).height(6).foregroundColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
+          Circle().width(6).height(6).foregroundColor(this.pickerSyncError(d) ? $r('app.color.history_warning') :
+            canCreate(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
           Text(this.tr(this.pickerStatus(d))).fontSize(12.5).lineHeight('17fp')
-            .fontColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
+            .fontColor(this.pickerSyncError(d) ? $r('app.color.history_warning') :
+              canCreate(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       this.pickerSelection(selected)
@@ -3319,14 +3341,16 @@ struct Index {
                   if (!this.catalog.items.length) { Text(this.tr('用手机远程指挥电脑操作本地文件与工具')).fontSize(12.5).fontColor($r('app.color.secondary')) }
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 Image($r('app.media.reply_chevron_right')).width(11.5).height(11.5).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
-              }.id('location-manage').width('100%').constraintSize({minHeight:this.catalog.items.length ? 50 : 62}).padding(14)
+              }.id('location-manage').width('100%').constraintSize({minHeight:this.catalog.items.length ? 50 : 62})
+                .margin({top:this.catalog.items.length ? 2 : 0})
+                .padding({left:14,right:14,top:this.catalog.items.length ? 13 : 12,bottom:this.catalog.items.length ? 13 : 12})
                 .backgroundColor($r('app.color.surface')).border({width:0.5,color:$r('app.color.border'),radius:18})
                 .onClick(() => { this.locationOpen = false; this.openDevices(); })
             }
           }.width('100%')
         }.width('100%').padding({left:16,right:16,top:6,bottom:24})
       }.id('location-list').width('100%').layoutWeight(1).align(Alignment.Top)
-    }.width('100%').height('100%').backgroundColor($r('app.color.session_modal_surface'))
+    }.width('100%').height('100%').backgroundColor($r('app.color.profile_canvas'))
   }
   @Builder
   creationModelSheet() {
@@ -3939,7 +3963,7 @@ struct Index {
       }
     }.id('home-reading-column').padding({ left: 16, right: 16, bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12 })
       .width('100%').constraintSize({maxWidth:conversationPageMaxWidth}).height('100%')
-      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.session_modal_surface'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
+      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
   }
 
   build() {
@@ -4087,10 +4111,10 @@ struct Index {
     // The inset sheet paints its own bottom. Its exposed sides need the same
     // underlying canvas as the rest of the native mask.
     .bindSheet($$this.showCases, this.caseSheet(), { maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
-      width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,
+      width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},
       height:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? SheetSize.LARGE : '70%',
       detents:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? [SheetSize.LARGE] : ['70%',SheetSize.LARGE],
-      backgroundColor:$r('app.color.session_modal_surface'),showClose:false,onWillDisappear:() => this.casesBars.hide(),
+      backgroundColor:$r('app.color.profile_canvas'),showClose:false,onWillDisappear:() => this.casesBars.hide(),
       onDisappear:() => { if (this.focusAfterCase) { this.focusAfterCase = false; focusControl.requestFocus('home-editor'); } } })
   }
 }

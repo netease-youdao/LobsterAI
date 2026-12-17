@@ -18,7 +18,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.SpanStyle
@@ -48,6 +50,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -347,7 +350,7 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically) {
-                                        Text(plan.name, color = ink, style = LobsterTypography.CardTitle)
+                                        Text(plan.name, color = ink, style = LobsterTypography.CardTitle.copy(fontSize = 15.sp))
                                         val validity = if (plan.hasMonthlyPresentation) plan.monthlyPresentation?.compactValidityText
                                         else if (english) "Valid for 1 month" else "有效期1个月"
                                         if (!validity.isNullOrBlank()) {
@@ -443,17 +446,18 @@ private fun SubscriptionFeatureRow(text: String, tooltip: String?, ink: Color, m
     var showTip by remember(text, tooltip) { mutableStateOf(false) }
     val density = LocalDensity.current
     val baselineOffset = with(density) { 4.dp.roundToPx() }
+    val screen = LocalConfiguration.current
+    var arrowY by remember { mutableIntStateOf(0) }
     val tipPosition = remember(density) {
         object : PopupPositionProvider {
             override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize,
                 layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
-                val gap = with(density) { 8.dp.roundToPx() }
-                val x = (anchorBounds.center.x - popupContentSize.width / 2)
-                    .coerceIn(gap, (windowSize.width - popupContentSize.width - gap).coerceAtLeast(gap))
-                val above = anchorBounds.top - popupContentSize.height - gap
-                val y = (if (above >= gap) above else anchorBounds.bottom + gap)
+                val gap = with(density) { 12.dp.roundToPx() }
+                val x = anchorBounds.center.x - gap - popupContentSize.width
+                val y = (anchorBounds.center.y - popupContentSize.height / 2)
                     .coerceIn(gap, (windowSize.height - popupContentSize.height - gap).coerceAtLeast(gap))
-                return IntOffset(x, y)
+                arrowY = anchorBounds.center.y - y
+                return IntOffset(x.coerceAtLeast(gap), y)
             }
         }
     }
@@ -480,9 +484,28 @@ private fun SubscriptionFeatureRow(text: String, tooltip: String?, ink: Color, m
                         if (dark) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText)
                     if (showTip) Popup(popupPositionProvider = tipPosition, onDismissRequest = { showTip = false },
                         properties = PopupProperties(focusable = true, dismissOnClickOutside = true, dismissOnBackPress = true)) {
-                        Column(Modifier.width(280.dp).shadow(8.dp, RoundedCornerShape(16.dp))
-                            .background(card, RoundedCornerShape(16.dp))
-                            .border(0.5.dp, muted.copy(alpha = 0.25f), RoundedCornerShape(16.dp)).verticalScroll(rememberScrollState()).padding(18.dp),
+                        val shape = HomePanelShape(24.dp)
+                        val tipWidth = (screen.screenWidthDp - 88).coerceIn(120, 280).dp
+                        Column(Modifier.width(tipWidth + 10.dp).heightIn(max = screen.screenHeightDp.dp * .65f)
+                            .drawWithCache {
+                                val arrow = 10.dp.toPx()
+                                val inset = minOf(32.dp.toPx(), size.height / 2)
+                                val center = arrowY.toFloat().coerceIn(inset, size.height - inset)
+                                val pointer = Path().apply {
+                                    moveTo(size.width - arrow - 1, center - arrow)
+                                    lineTo(size.width, center)
+                                    lineTo(size.width - arrow - 1, center + arrow)
+                                    close()
+                                }
+                                onDrawWithContent {
+                                    drawContent()
+                                    drawPath(pointer, card)
+                                }
+                            }
+                            .padding(end = 10.dp)
+                            .shadow(8.dp, shape).background(card, shape)
+                            .homePanelBorder(shape, .5.dp, MaterialTheme.colorScheme.outline)
+                            .verticalScroll(rememberScrollState()).padding(18.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(text, color = ink, style = LobsterTypography.Emphasis)
                             Text(detail, color = muted, style = LobsterTypography.SecondaryBody)

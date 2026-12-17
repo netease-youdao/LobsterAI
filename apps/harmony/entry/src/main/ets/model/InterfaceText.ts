@@ -1469,9 +1469,16 @@ export function interfaceText(source:string,language:string):string {
   if (/^正在上传附件 [0-9]+%$/.test(source)) return source.replace(/^正在上传附件 /,'Uploading attachments… ');
   if (/^你还有 \d+ 个任务排在前面$/.test(source)) return source.replace(/^你还有 (\d+) 个任务排在前面$/,'$1 of your tasks are ahead in the queue');
   if (source === '执行过程') return 'Execution process';
-  if (/^显示更早的 \d+ 步$/.test(source)) return source.replace(/^显示更早的 (\d+) 步$/,'Show $1 earlier steps');
-  if (source.startsWith('耗时 ')) return source.replace(/^耗时 /,'Worked for ').replace('小时','h').replace('分钟','m').replace('秒','s');
-  if (/^(运行了|读取了|进行了|调用了) \d+ /.test(source)) return source.replace(/运行了 (\d+) 个命令/g,'Ran $1 commands')
-    .replace(/读取了 (\d+) 个文件/g,'Read $1 files').replace(/进行了 (\d+) 次编辑/g,'Made $1 edits').replace(/调用了 (\d+) 次工具/g,'Made $1 tool calls').replace(/、/g,', ');
+  const earlier = /^(显示|收起)更早的 (\d+) 步$/.exec(source);
+  if (earlier) return (earlier[1] === '显示' ? 'Show ' : 'Hide ') + earlier[2] + (earlier[2] === '1' ? ' earlier step' : ' earlier steps');
+  if (source.startsWith('耗时 ') || source.startsWith('执行过程 · ')) return source.replace(/^耗时 /,'Worked for ')
+    .replace(/^执行过程 · /,'Execution steps · ').replace('小时','h').replace('分钟','m').replace('秒','s');
+  if (/^(运行了|读取了|进行了|已修改|调用了|有) \d+ |^有文件修改未完成/.test(source)) {
+    return source.replace(/运行了 (\d+) 个命令/g,'Ran $1 commands').replace(/读取了 (\d+) 个文件/g,'Read $1 files')
+      .replace(/进行了 (\d+) 次编辑/g,'Made $1 edits').replace(/调用了 (\d+) 次工具/g,'Made $1 tool calls')
+      .replace(/已修改 (\d+) 个文件/g,'Modified $1 files').replace(/有 (\d+) 次修改失败/g,'$1 edits failed')
+      .replace('有文件修改未完成','File changes not completed').replace(/、/g,', ')
+      .replace(/\b1 (command|file|edit|tool call)s\b/g,'1 $1');
+  }
   return source;
 }

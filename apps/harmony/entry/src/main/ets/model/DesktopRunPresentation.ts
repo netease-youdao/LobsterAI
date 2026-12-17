@@ -10,7 +10,7 @@ export interface RunPresentation {
   paused:boolean; banner:string; informational:boolean; notice?:RunNotice;
 }
 export const syncWarningDelay = 90000;
-const terminal = ['failed','timed_out','interrupted','succeeded','cancelled'];
+export const terminalRunStatuses = ['failed','timed_out','interrupted','succeeded','cancelled'];
 
 // Optimistic user rows have no server ordinal. Their display position still separates
 // old replies from a new answer that arrived before the server projected its user row.
@@ -51,7 +51,7 @@ export function presentDesktopRun(run:DesktopRun | undefined,messages:Conversati
   elapsed:boolean,readError:boolean):RunPresentation {
   if (!run) return {paused:false,banner:'',informational:false};
   const status = run.status || '';
-  const done = terminal.includes(status) && !run.awaitingInput;
+  const done = terminalRunStatuses.includes(status) && !run.awaitingInput;
   const active = run.awaitingInput || !done && (['starting','queued','running','reconciling'].includes(status) ||
     messages.some(m => m.status === 'streaming' && m.type !== 'reference' && (!run.id || !m.runId || m.runId === run.id)));
   let banner = '';

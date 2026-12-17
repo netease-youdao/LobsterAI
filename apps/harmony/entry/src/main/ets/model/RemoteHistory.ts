@@ -309,6 +309,22 @@ export function provisionalMessages(existing:ConversationMessage[],incoming:Conv
     a.messageId.localeCompare(b.messageId));
 }
 
+// A page can begin in the middle of a long tool sequence. The user message
+// or a different run bounds the turn used for duration and activity totals.
+export function needsActivityHistory(messages:ConversationMessage[]):boolean {
+  let runId = '';
+  let activity = false;
+  for (const message of messages) {
+    if (message.role === 'user' || message.type === 'reference' || message.contentState === 'reference') return false;
+    if (message.runId) {
+      if (runId && runId !== message.runId) return false;
+      runId = message.runId;
+    }
+    if (message.blocks?.some(block => ['thinking','tool_input','tool_output'].includes(block.type))) activity = true;
+  }
+  return activity;
+}
+
 export function prependHistory(older:ConversationMessage[], current:ConversationMessage[]): ConversationMessage[] {
   const known = new Set(current.map(m => m.messageId));
   return older.filter(m => {

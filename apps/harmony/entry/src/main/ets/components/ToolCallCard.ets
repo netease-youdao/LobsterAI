@@ -1,7 +1,7 @@
 import { playTapFeedback } from './CopyFeedback';
 import { interfaceText } from '../model/InterfaceText';
 import { iconTint } from './IconTint';
-import { ToolCall, ToolFileDiff, toolFileDiff, callTitle, callDetail, callStatus } from '../model/ToolCalls';
+import { ToolCall, ToolFileDiff, toolFileDiff, failedTool, callTitle, callDetail, callStatus } from '../model/ToolCalls';
 import { ToolFileChanges } from './ToolFileChanges';
 
 export function activityToolIcon(toolName:string, displayKind?:string): Resource {
@@ -29,6 +29,7 @@ export function activityToolIcon(toolName:string, displayKind?:string): Resource
 export struct ToolCallCard {
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @Prop @Watch('updateInput') call: ToolCall = { active: false };
+  onToggle:() => void = () => {};
   @State expanded: boolean = false;
   @State diff?:ToolFileDiff = undefined;
   private lastName:string = '';
@@ -47,7 +48,7 @@ export struct ToolCallCard {
     this.lastInput = input;
     this.diff = toolFileDiff(this.call);
   }
-  private failed():boolean { return this.call.state?.status==='failed' || this.call.state?.status==='cancelled'; }
+  private failed():boolean { return failedTool(this.call); }
   private description():string {
     const states = [callTitle(this.call,this.language)];
     if (this.diff) states.push('+'+this.diff.added+' -'+this.diff.removed);
@@ -71,7 +72,7 @@ export struct ToolCallCard {
   build() {
     Column() {
       Button({ type: ButtonType.Normal, stateEffect: false }) {
-        Row({ space: 7 }) {
+        Row({ space: 6 }) {
           if (this.call.active) { LoadingProgress().width(14).height(14) }
           else { Image(activityToolIcon(this.toolName(),
               this.call.output?.displayKind ?? this.call.output?.display?.kind ?? this.call.input?.displayKind ?? this.call.input?.display?.kind))
@@ -84,12 +85,12 @@ export struct ToolCallCard {
               Span(' -'+this.diff!.removed).fontColor($r('app.color.notification_red'))
             }.fontSize(14).maxLines(1).flexShrink(0)
           }
-          Image($r('app.media.next')).width('14fp').height('14fp').rotate({ angle: this.expanded ? 90 : 0 })
+          Image($r('app.media.reply_chevron_right')).width('12fp').height('12fp').rotate({ angle: this.expanded ? 90 : 0 })
             .colorFilter(iconTint($r('app.color.process_text')))
         }.width('100%')
       }.width('100%').constraintSize({ minHeight: 44 }).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText(this.description())
-        .onClick(() => { playTapFeedback(); this.expanded = !this.expanded; })
+        .onClick(() => { playTapFeedback(); this.onToggle(); this.expanded = !this.expanded; })
       if (this.expanded) {
         Column({ space: 14 }) {
           if (this.call.state?.summary && this.call.state?.summary !== callTitle(this.call,this.language)) {
@@ -103,6 +104,6 @@ export struct ToolCallCard {
           } else { Text(callStatus(this.call,this.language)).fontSize(12).fontColor($r('app.color.secondary')) }
         }.width('100%').alignItems(HorizontalAlign.Start).padding(12).border({ width: 1, color: $r('app.color.border'), radius: 8 }).margin({ bottom: 8 })
       }
-    }.width('100%').padding({ left: 12, right: 12 }).backgroundColor($r('app.color.surface')).borderRadius(10)
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

@@ -10,6 +10,7 @@ export struct ThinkingCard {
   private tr(value:string):string { return interfaceText(value,this.language); }
   @Prop @Watch('updatePreview') body: string = '';
   @Prop @Watch('updatePreview') active: boolean = false;
+  compact:boolean = true;
   initiallyExpanded:boolean = false;
   @State expanded: boolean = false;
   @State preview: string = '';
@@ -70,9 +71,11 @@ export struct ThinkingCard {
             Text(this.summary).fontSize(14).fontColor($r('app.color.secondary')).opacity(0.75)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           }
-          Image($r('app.media.next')).width(10).height(10).rotate({ angle: this.expanded ? 90 : 0 })
+          Image(this.compact ? $r('app.media.next') : $r('app.media.reply_chevron_right'))
+            .width(this.compact ? '10fp' : '12fp').height(this.compact ? '10fp' : '12fp')
+            .rotate({ angle: this.expanded ? 90 : 0 }).colorFilter(iconTint($r('app.color.process_text')))
         }.width('100%')
-      }.width('100%').constraintSize({ minHeight: 32 }).padding(0).backgroundColor(Color.Transparent)
+      }.width('100%').constraintSize({ minHeight: this.compact ? 32 : 44 }).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText([this.title(),this.tr(this.expanded ? '已展开' : '已收起'),this.summary].filter((s:string) => !!s).join(this.language === 'en' ? ', ' : '，'))
         .onClick(() => {
           playTapFeedback();
