@@ -2,6 +2,45 @@ import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testPermissionReceiptWaitsForMatchingNewerSession() throws {
+        var session = try Self.snapshot().session
+        let command = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .workspaceWrite
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .readOnly
+        XCTAssertTrue(command.isPermissionReflected(in: session))
+        let sameVersion = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(sameVersion.isPermissionReflected(in: session))
+        let other = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: "another", controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(other.isPermissionReflected(in: session))
+    }
+
+    func testPermissionPresetRoundTripAndCommand() throws {
+        var session = try Self.snapshot().session
+        XCTAssertNil(session.permissionPreset)
+        for preset in RemotePermissionPreset.allCases {
+            session.permissionPreset = preset
+            let data = try JSONEncoder().encode(session)
+            let decoded = try JSONDecoder().decode(RemoteSessionSummary.self, from: data)
+            XCTAssertEqual(session.merged(with: decoded).permissionPreset, preset)
+            let request = RemoteCommandRequest.setPermissionPreset(
+                deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+                preset: preset, expiresAt: RemoteCommandDate.string(Date()))
+            let wire = try JSONEncoder().encode(request)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: wire), request)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            XCTAssertEqual(json["payload"] as? [String: String], ["permissionPreset": preset.rawValue])
+            XCTAssertEqual(json["type"] as? String, "set_permission_preset")
+        }
+    }
+
     func testReadOnlyHistoryStaysOutsideSessionCatalogAndDeduplicatesPages() throws {
         let data = Data("""
         {"items":[{"id":"a","sourceId":"s","revision":"1","kind":"scheduled","status":"success",
@@ -45,25 +84,6 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertNotEqual(saved.requestId, RunQuestionDraft(saved.text).requestId)
         XCTAssertFalse(RunQuestionDraft("  ").valid)
         XCTAssertFalse(RunQuestionDraft(String(repeating: "🙂", count: 2001)).valid)
-    }
-
-    func testPermissionPresetRoundTripAndCommand() throws {
-        var session = try Self.snapshot().session
-        XCTAssertNil(session.permissionPreset)
-        for preset in RemotePermissionPreset.allCases {
-            session.permissionPreset = preset
-            let data = try JSONEncoder().encode(session)
-            let decoded = try JSONDecoder().decode(RemoteSessionSummary.self, from: data)
-            XCTAssertEqual(session.merged(with: decoded).permissionPreset, preset)
-            let request = RemoteCommandRequest.setPermissionPreset(
-                deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
-                preset: preset, expiresAt: RemoteCommandDate.string(Date()))
-            let wire = try JSONEncoder().encode(request)
-            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: wire), request)
-            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
-            XCTAssertEqual(json["payload"] as? [String: String], ["permissionPreset": preset.rawValue])
-            XCTAssertEqual(json["type"] as? String, "set_permission_preset")
-        }
     }
 
     func testDesktopQuoteRequiresAnExplicitTextBlock() throws {

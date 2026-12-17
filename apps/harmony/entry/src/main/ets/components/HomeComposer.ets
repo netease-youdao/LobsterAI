@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { glassPanel, glassMenu } from './GlassSurface';
 import { analytics, AnalyticsOperation } from '../model/AppAnalytics';
 import { AttachmentMenuLayout, MenuViewport, attachmentMenuLayout } from '../model/AttachmentMenuLayout';
@@ -85,6 +86,10 @@ export struct HomeComposer {
   @Prop placeholder: string = '分配一个任务或提问任何问题';
   @Prop @Watch('inputAvailabilityChanged') inputLocked: boolean = false;
   onLockedTap: () => void = () => {};
+  @Prop permissionLabel:string = '';
+  @Prop permissionPreset:string = '';
+  @Prop changingPermission:boolean = false;
+  onPermission:() => void = () => {};
   @Prop @Watch('inputAvailabilityChanged') voiceEnabled: boolean = true;
   @State voicePreview: boolean = false;
 
@@ -1130,7 +1135,7 @@ export struct HomeComposer {
             } else { this.editor(false) }
             if (!this.inputLocked && this.showResize()) { this.resizeButton(false) }
           }.width('100%').onAreaChange((_old: Area, area: Area) => { this.editorWidth = parseFloat(String(area.width)); })
-          Row({ space: this.cloudDetail ? 8 : 4 }) {
+          Row({ space: 4 }) {
             if (this.attachmentEnabled) {
             Button({ type: ButtonType.Circle, stateEffect: false }) { this.icon($r('app.media.add'), 24) }
               .width(44).height(44).padding(0).backgroundColor(Color.Transparent).id('composer-add-attachment').accessibilityText(this.tr('添加附件')).enabled(!this.picking && !this.inputLocked)
@@ -1147,7 +1152,7 @@ export struct HomeComposer {
                     .padding({left:5,right:5,top:2,bottom:2}).borderRadius(10).backgroundColor($r('app.color.model_custom_surface'))
                 }
                 this.icon($r('app.media.down'),11)
-              }.id(this.remoteDetail ? 'detail-model-picker' : 'home-model-picker').height(40).constraintSize({maxWidth:'55%'}).padding({left:6,right:6})
+              }.id(this.remoteDetail ? 'detail-model-picker' : 'home-model-picker').height(40).constraintSize({maxWidth:'55%'}).flexShrink(this.permissionLabel ? 1 : 0).padding({left:6,right:6})
                 .onClick(() => { playTapFeedback(); this.blurEditor(); this.modelSheet = true; })
                 .bindSheet($$this.modelSheet,this.modelPicker(),{maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:true})
             }
@@ -1161,10 +1166,25 @@ export struct HomeComposer {
                 .enabled(this.cloudModelEnabled).onClick(() => { playTapFeedback(); this.blurEditor(); this.onCloudModel(); })
             }
             Blank()
+            if (!this.cloudLocation && !this.cloudDetail && this.permissionLabel && !this.inputLocked) {
+              Button({type:ButtonType.Circle}) {
+                if (this.changingPermission) {
+                  ActivityIndicator().scale({x:0.8,y:0.8})
+                } else {
+                  Image(this.permissionPreset === 'read-only' ? $r('app.media.permission_eye') :
+                    (this.permissionPreset === 'danger-full-access' ? $r('app.media.permission_shield_exclamation') :
+                      $r('app.media.permission_shield_check'))).width(22).height(22)
+                    .colorFilter(iconTint(this.permissionPreset === 'danger-full-access' ? $r('app.color.history_warning') : $r('app.color.ink')))
+                }
+              }.id('session-permission').width(40).height(44).padding(0).backgroundColor(Color.Transparent)
+                .accessibilityText(this.tr('权限模式')+' · '+this.tr(this.permissionLabel))
+                .enabled(!this.changingPermission && !this.picking && !this.voicePhase)
+                .onClick(() => { playTapFeedback(); this.blurEditor(); this.onPermission(); })
+            }
             if (!this.generating) {
             Button({ type: ButtonType.Circle, stateEffect: false }) {
-              if (this.permissionPending) { LoadingProgress().width(16).height(16).color($r('app.color.ink')) }
-              else { this.icon($r('app.media.mic'), 20) }
+              if (this.permissionPending) { ActivityIndicator().scale({x:0.8,y:0.8}) }
+              else { Row() { this.icon($r('app.media.mic'), 20) }.offset({x:this.permissionLabel ? -3 : 0}) }
             }
               .id('composer-voice').width(40).height(44).backgroundColor(Color.Transparent)
               .enabled(this.voiceEnabled && !this.inputLocked && !this.picking && !this.permissionPending && !this.voicePhase)

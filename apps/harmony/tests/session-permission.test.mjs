@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {changePermission,permissionAvailable} from '../entry/src/main/ets/model/SessionPermission.ts';
+import {changePermission,permissionAvailable,reflectsPermissionChange} from '../entry/src/main/ets/model/SessionPermission.ts';
 
 const target={session:'s',device:'d',version:'7',permissionPreset:'workspace-write'};
 const capabilities=['session.permission_preset'];
@@ -26,4 +26,26 @@ test('session change waits for applied receipt and does not bind a run',async()=
   assert.ok(await changePermission(request,target,device,'read-only','c',()=>true,async()=>{}));
   assert.equal(calls.at(-1),'/api/remote/v1/commands/c');
   assert.equal(calls.length,3);
+});
+
+test('only a newer matching session snapshot resolves a permission change',()=>{
+  const updated={...target,version:'8',permissionPreset:'read-only'};
+  for (const patch of [{version:'7'},{version:'6'},{device:'other'},{session:'other'},{permissionPreset:'workspace-write'}]) {
+    assert.equal(reflectsPermissionChange({...updated,...patch},target,'read-only'),false);
+  }
+  assert.equal(reflectsPermissionChange(updated,target,'read-only'),true);
+  assert.equal(reflectsPermissionChange({...updated,version:'10000000000000001'},
+    {...target,version:'10000000000000000'},'read-only'),true);
+});
+
+test('expired permission change reports timeout without resubmission',async()=>{
+  let writes=0,expired=0;
+  const request=async(path,body)=>{
+    if(path.endsWith('/capabilities'))return JSON.stringify(server);
+    if(body) writes++;
+    return JSON.stringify({commandId:'c',sessionId:'s',status:body?'accepted':'expired'});
+  };
+  assert.equal(await changePermission(request,target,device,'read-only','c',()=>true,async()=>{},()=>{expired++;}),false);
+  assert.equal(writes,1);
+  assert.equal(expired,1);
 });

@@ -1803,7 +1803,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private var homeTaskGeneration by mutableIntStateOf(0)
+
     private fun startNewTaskFromDrawer() {
+        homeTaskGeneration++
         if (workspace?.cloud == true && screen != Screen.SESSION_DETAIL || screen == Screen.CLOUD_DETAIL) {
             resetCloudInput(); workspace?.skills = emptySet(); workspace?.close(); screen = Screen.HOME; return
         }
@@ -2280,6 +2283,9 @@ class MainActivity : AdaptiveOrientationActivity() {
         val canAddFiles = composerFiles.size < fileLimit
         val chosenModel = if (cloudDetail) ws?.selectedFollowModel ?: ws?.takeUnless { it.followModelNeedsReview }?.run?.optJSONObject("selection")?.optJSONObject("model") else ws?.model
         val selectedDevice = homeExecutionDevice
+        var initialPermission by remember(user?.userId, selectedDevice?.id, inCloud, screen, homeTaskGeneration) { mutableStateOf<String?>(null) }
+        val canChoosePermission = !inCloud && !cloudDetail && selectedDevice != null &&
+            selectedDevice.availableForHomeTask && supportsInitialPermission(selectedDevice)
         val options = homeOptions(selectedDevice)
         val metadata = options?.metadata?.value
         val agentId = options?.agentId?.value
@@ -2524,6 +2530,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                 Spacer(Modifier.height(if (cloudDetail) 8.dp else 4.dp))
                 TaskComposerField(
                         compactHomeLayout = !cloudDetail,
+                        permissionControl = if (!canChoosePermission) null else {{
+                            androidx.compose.runtime.key(selectedDevice?.id, homeTaskGeneration) {
+                                SessionPermissionControl(initialPermission, remoteHomeSubmitting, ::t, creating = true) {
+                                    initialPermission = it.ifEmpty { null }
+                                }
+                            }
+                        }},
                         onEditingChanged = onEditingChanged,
                         attachmentEnabled = fileLimit > 0 && !importingDocument,
                         inputLocked = homeLocked != null && composerDraft.isEmpty() && composerFiles.isEmpty(),
@@ -2581,7 +2594,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         },
                         onSend = {
                             focusManager.clearFocus(); keyboardController?.hide()
-                            submitHomeTask()
+                            submitHomeTask(initialPermission) { initialPermission = null }
                         },
                         attachmentPreview = if (composerFiles.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 2.dp, start = 8.dp, end = 2.dp),
@@ -5023,7 +5036,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
-    private fun submitHomeTask() {
+    private fun supportsInitialPermission(device: RemoteDesktop): Boolean {
+        val capability = "session.create_permission_preset"
+        val caps = remoteClient?.controlCapabilities ?: return false
+        return caps.sessionControl && capability in device.capabilities && capability in caps.capabilities
+    }
+
+    private fun submitHomeTask(initialPermission: String?, consumePermission: () -> Unit) {
         if (inCloud) { sendCloudInput(); return }
         val analytics = beginSubmit("new_task", "new", draft, attachments.size)
         val commandStore = remoteCommandStore
@@ -5059,6 +5078,10 @@ class MainActivity : AdaptiveOrientationActivity() {
             return analytics.blocked("unavailable")
         }
         val capabilities = client.controlCapabilities
+        if (initialPermission != null && !supportsInitialPermission(device)) {
+            showHomeAlert("任务未提交", t("服务尚未就绪，请稍后重试。"))
+            return analytics.blocked("unavailable")
+        }
         if (capabilities?.canSendText != true || !device.availableForHomeTask) {
             val message = when {
                 !device.isOnline -> "电脑当前离线，请上线后重试。"
@@ -5128,6 +5151,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         val submittedAttachments = attachments.toList()
         val submissionGeneration = ++remoteHomeSubmissionGeneration
         val attribution = AndroidAttribution.taskAttribution(this, owner.ownerId)
+        consumePermission()
         remoteHomeActiveOperationGeneration = submissionGeneration
         remoteHomeSubmitting = true
         remoteHomeSubmissionStatus = if (submittedAttachments.isEmpty()) "正在创建会话…" else "正在读取附件…"
@@ -5211,12 +5235,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                         check(isCurrentHomeSubmission(submissionGeneration, owner.userId)) { "任务提交已取消。" }
                         JSONObject().apply {
                             put("commandId", UUID.randomUUID().toString().lowercase())
+                            initialPermission?.let { put("initialPermissionPreset", it) }
                             put("type", "create_session"); put("deviceId", device.id); put("inputSchemaVersion", 2)
                             put("expiresAt", client.sendExpiration())
                             put("payload", JSONObject().put("inputPreparationId", receipt.id).put("inputDigest", receipt.inputDigest))
                         }.also { client.checkpointCommand(receipt.id, it) }
                     } else JSONObject().apply {
                         put("commandId", UUID.randomUUID().toString().lowercase())
+                        initialPermission?.let { put("initialPermissionPreset", it) }
                         put("type", "create_session"); put("deviceId", device.id); put("expiresAt", client.sendExpiration())
                         put("payload", JSONObject().apply {
                             put("text", text)
@@ -7721,7 +7747,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 style = LobsterTypography.Caption)
                         }
                     }
-                    SessionPermissionButton(session)
                     Spacer(Modifier.height(6.dp))
                     TaskComposerField(
                         modifier = Modifier.padding(horizontal = 16.dp),
@@ -7735,6 +7760,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                         inputLocked = lockedEmpty,
                         onLockedTap = { detailLock?.let { toast(t(it)) } },
                         attachmentEnabled = !importingDocument && !session.id.startsWith("pending:"),
+                        permissionControl = if (lockedEmpty || (permissionBusy != session.id && !permissionAvailable(session))) null else {{
+                            androidx.compose.runtime.key(session.id, session.controlVersion) {
+                                SessionPermissionControl(session.permissionPreset, permissionBusy == session.id, ::t) { submitPermission(session, it) }
+                            }
+                        }},
                         inlineModel = if (lockedEmpty || session.id.startsWith("pending:") || !supportsInputV2) null else {{
                             val label = when {
                                 selectedDetailModel != null -> listOfNotNull(selectedDetailModel.displayName,
@@ -9581,61 +9611,51 @@ class MainActivity : AdaptiveOrientationActivity() {
             session.controlVersion?.toLongOrNull()?.let { it >= 0 } == true && session.permissionPreset in sessionPermissionLabels
     }
 
-    @Composable
-    private fun SessionPermissionButton(session: RemoteSessionSummary) {
-        if (!permissionAvailable(session)) return
-        var open by remember(session.id, session.controlVersion) { mutableStateOf(false) }
-        var confirm by remember(session.id, session.controlVersion) { mutableStateOf(false) }
-        val current = sessionPermissionLabels[session.permissionPreset] ?: return
-        Text(t(current), Modifier.clickable(enabled = permissionBusy == null) { open = true }
-            .padding(horizontal = 16.dp, vertical = 8.dp), style = LobsterTypography.Caption)
-        if (open) LobsterAlertDialog(
-            onDismissRequest = { open = false }, title = { Text(t("会话权限")) },
-            text = {
-                Column {
-                    sessionPermissionLabels.forEach { (preset, label) ->
-                        Text((if (preset == session.permissionPreset) "✓  " else "") + t(label),
-                            Modifier.fillMaxWidth().clickable {
-                                open = false
-                                if (preset != session.permissionPreset) {
-                                    if (preset == "danger-full-access") confirm = true
-                                    else submitPermission(session, preset)
-                                }
-                            }.padding(vertical = 14.dp))
-                    }
-                }
-            },
-            confirmButton = { Text(t("取消"), Modifier.clickable { open = false }.padding(12.dp)) },
-        )
-        if (confirm) LobsterConfirmationDialog(
-            title = t("开启完全权限后，此会话可修改工作区外的文件并执行命令，无需逐次确认。"),
-            cancelTitle = t("取消"), confirmTitle = t("确认开启"), onCancel = { confirm = false },
-            onConfirm = { confirm = false; submitPermission(session, "danger-full-access") })
-    }
-
     private fun submitPermission(session: RemoteSessionSummary, preset: String) {
         val client = remoteClient ?: return
         val owner = user?.userId ?: return
         if (!permissionAvailable(session) || permissionBusy != null || selectedSession?.id != session.id ||
             selectedSession?.controlVersion != session.controlVersion) return
+        val epoch = remoteDetailEpoch
         permissionBusy = session.id
         lifecycleScope.launch {
-            fun current() = remoteClient === client && user?.userId == owner && selectedSession?.id == session.id
+            fun current() = remoteClient === client && user?.userId == owner && epoch == remoteDetailEpoch &&
+                selectedSession?.id == session.id && selectedSession?.deviceId == session.deviceId
+            fun reflected() = selectedSession?.reflectsPermissionChange(session, preset) == true
             try {
                 var receipt = withContext(Dispatchers.IO) { client.setPermissionPreset(session, preset) }
                 val id = receipt.id
-                for (attempt in 1..30) {
-                    if (!current() || receipt.status in setOf("applied", "rejected", "expired")) break
+                for (attempt in 0..30) {
+                    if (!current() || reflected()) return@launch
+                    check(receipt.id == id && receipt.sessionId == session.id && receipt.runId == null)
+                    if (receipt.status == "applied") break
+                    if (receipt.status == "rejected" || receipt.status == "expired" || attempt == 30) {
+                        toast(if (receipt.status == "rejected") "权限切换失败，请重试" else "权限切换超时，请重试")
+                        fetchRemoteMessages(silent = true)
+                        return@launch
+                    }
                     delay(1000)
-                    if (!current()) break
+                    if (!current() || reflected()) return@launch
                     receipt = withContext(Dispatchers.IO) { client.command(id) }
                 }
-                if (current() && receipt.status != "applied") toast(receipt.error ?: t("权限切换未确认，请刷新会话"))
-            } catch (error: Exception) {
-                if (current()) toast(error.message ?: t("权限切换未确认，请刷新会话"))
+                // The receipt may precede the session update. Refresh at 0, 1, 2 and 5 seconds.
+                for (waitMs in listOf(1000L, 1000L, 3000L, 5000L)) {
+                    if (!current() || reflected()) return@launch
+                    fetchRemoteMessages(silent = true)
+                    kotlinx.coroutines.withTimeoutOrNull(waitMs) {
+                        snapshotFlow { !current() || reflected() }.first { it }
+                    }
+                }
+                if (current() && !reflected()) toast("权限同步超时，请刷新会话")
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (current() && !reflected()) {
+                    toast("权限切换失败，请重试")
+                    fetchRemoteMessages(silent = true)
+                }
             } finally {
                 permissionBusy = null
-                if (current()) fetchRemoteMessages(silent = true)
             }
         }
     }

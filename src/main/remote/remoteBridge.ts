@@ -1951,6 +1951,9 @@ export class RemoteBridge {
     const supported = ['session.read', ...Object.entries(CommandCapability)
       .filter(([type]) => type !== RemoteQuestion.Command && this.supportsCommand(type) && (type !== 'create_session' || allowCreate))
       .map(([, capability]) => capability)];
+    if (allowCreate && this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.CreatePermissionPreset)) {
+      supported.push(RemoteCapability.CreatePermissionPreset);
+    }
     return [...(this.sameAccountAccess ? [...supported, RemoteCapability.SameAccountAccess] : supported), ...agents, ...inputs, ...this.fileCapabilities, ...(this.replySupported ? [RemoteReplyCapability] : []), ...(this.taskCreditsSupported ? [RemoteTaskCredits.Capability] : []), ...(this.commandAvailable(RemoteQuestion.Command) ? [RemoteQuestion.Capability] : []), ...(this.retentionSupported ? [RemoteRetention.Capability] : []), ...(this.receiptsSupported ? [RemoteRetention.Receipts] : []), ...(this.dualApprovalSupported && this.supportsCommand(RemoteCommandKind.ApprovalResponse) ? [RemoteCapability.DualApproval] : []), ...(this.connectionManagement ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : []), ...(this.deletionSupported ? [RemoteDeletion.Capability] : []), ...(this.controlDeletionSupported ? [RemoteDeletion.ControlCapability] : []), ...(remoteControl && this.agentSettingsCapability ? [RemoteAgentSettings.Capability] : [])];
   }
   private async ensureRegistration(): Promise<void> {

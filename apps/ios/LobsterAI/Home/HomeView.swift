@@ -262,6 +262,8 @@ private struct HomeMainContent: View {
         hasCloudSwitchOption || remoteSessionsViewModel.hasOtherAvailableDesktop
     }
 
+    @State private var initialPermission: RemotePermissionPreset?
+    @State private var choosingPermission = false
     @State private var composerGeneration = 0
     @State private var composerFocusRequest = 0
     @State private var pendingHomeSubmission: (commandId: String, text: String)?
@@ -396,6 +398,7 @@ private struct HomeMainContent: View {
                         progressLabel: cloud.isCloud && (isPreparingAttachments || cloud.hasPendingTurn) ? L10n.text("cloud.turn.sending") : nil,
                         contextHeader: AnyView(self.composerContextHeader(desktopAgent: desktopAgent)),
                         inlineModelChip: AnyView(self.homeInlineModelChip),
+                        permissionControl: self.homePermissionControl,
                         focusRequestToken: self.composerFocusRequest,
                         inputLockedPlaceholder: lockedPlaceholder,
                         onLockedTap: self.handleLockedComposerTap
@@ -506,6 +509,7 @@ private struct HomeMainContent: View {
             DispatchQueue.main.async { cloud.clearAcceptedText() }
         }
         .onChange(of: newTaskGeneration) { _ in
+            resetInitialPermission()
             cloud.rejectedTurn = nil
             if let catalog = cloud.catalog { cloud.selectCreationMode(catalog.defaultMode) }
             cloud.abandonUploads(cloudDraftID)
@@ -526,12 +530,15 @@ private struct HomeMainContent: View {
         }
         .onChange(of: isLoggedIn) { loggedIn in
             if !loggedIn {
+                resetInitialPermission()
                 activeConfigurationPicker = nil
                 retryBannerAvailability = nil
             }
         }
         .onAppear { refreshHomeFallbackMetadata() }
+        .onChange(of: cloud.isCloud) { _ in resetInitialPermission() }
         .onChange(of: remoteSessionsViewModel.selectedCreateDevice?.deviceId) { _ in
+            resetInitialPermission()
             refreshHomeFallbackMetadata()
             if activeConfigurationPicker == .agent || activeConfigurationPicker == .model {
                 activeConfigurationPicker = nil
@@ -605,6 +612,39 @@ private struct HomeMainContent: View {
         guard isAttachmentMenuPresented else { return }
         os_log("Home attachment menu dismissed", log: AppLog.renderer, type: .debug)
         isAttachmentMenuPresented = false
+    }
+
+    private func resetInitialPermission() {
+        initialPermission = nil
+        choosingPermission = false
+    }
+
+    private var homePermissionControl: AnyView? {
+        guard !cloud.isCloud, let device = remoteSessionsViewModel.selectedCreateDevice,
+              remoteSessionsViewModel.canChooseInitialPermission(on: device) else { return nil }
+        return AnyView(Button {
+            LobsterHaptics.play(.selectionChanged)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            choosingPermission = true
+        } label: {
+            LobsterIcon(initialPermission?.permissionIcon ?? .permissionShieldCheck, size: 22)
+                .foregroundColor(initialPermission == .fullAccess ? LobsterTheme.Colors.catalogWarning : LobsterTheme.Colors.primaryText)
+                .frame(width: 40, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .disabled(isPreparingAttachments || remoteSessionsViewModel.isSubmittingCommand)
+        .accessibilityIdentifier("home.permission")
+        .accessibilityLabel(Text(L10n.source("权限模式")))
+        .accessibilityValue(Text(initialPermission?.displayName ?? L10n.source("跟随桌面")))
+        .sheet(isPresented: $choosingPermission) {
+            RemotePermissionPresetPicker(selected: initialPermission, inherit: {
+                initialPermission = nil
+                choosingPermission = false
+            }) { choice in
+                if let choice { initialPermission = choice }
+                choosingPermission = false
+            }
+        })
     }
 
     @ViewBuilder private var homeInlineModelChip: some View {
@@ -983,8 +1023,11 @@ private struct HomeMainContent: View {
                                  uploads: [RemoteUploadAttachment], attachmentIds: Set<UUID>,
                                  generation: Int) -> Bool {
         let started = remoteSessionsViewModel.createSession(
-            on: device, text: text, attachments: uploads, analytics: analytics, onAccepted: { command in
+            on: device, text: text, initialPermissionPreset: initialPermission, attachments: uploads, analytics: analytics, onAccepted: { command in
             guard self.composerGeneration == generation else { return }
+            if self.remoteSessionsViewModel.selectedCreateDevice?.deviceId == device.deviceId {
+                self.initialPermission = nil
+            }
             self.pendingHomeSubmission = command.status.isTerminal ? nil : (command.commandId, text)
             if self.viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                 self.viewModel.draft = ""
@@ -3657,6 +3700,7 @@ struct TaskComposer: View {
     var progressLabel: String? = nil
     var contextHeader: AnyView? = nil
     var inlineModelChip: AnyView? = nil
+    var permissionControl: AnyView? = nil
     var openSkillsPicker: (() -> Void)? = nil
     var focusRequestToken: Int = 0
     var inputLockedPlaceholder: String? = nil
@@ -4109,6 +4153,7 @@ struct TaskComposer: View {
             }
             Spacer(minLength: 4)
             composerTrailingControls
+                .layoutPriority(permissionControl == nil ? 0 : 3)
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
@@ -4117,6 +4162,7 @@ struct TaskComposer: View {
 
     private var composerTrailingControls: some View {
         HStack(spacing: 4) {
+            permissionControl
             if stopControl == nil { voiceInputButton }
             primaryActionButton
         }
@@ -4200,6 +4246,7 @@ struct TaskComposer: View {
                     VoiceDictationSpinner(color: LobsterTheme.Colors.primaryText, size: 16)
                 } else {
                     LobsterIcon(.microphone, size: 20)
+                        .offset(x: permissionControl == nil ? 0 : -3)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                 }
             }

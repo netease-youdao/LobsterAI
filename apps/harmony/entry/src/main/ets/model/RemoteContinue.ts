@@ -27,7 +27,7 @@ export function restoreHomeModel(saved:string, rows:Model[], agent?:CatalogAgent
   return {ref:choice.ref,version:choice.ref ? choice.version : '',thinking:model.thinking?.options?.includes(choice.thinking) ? choice.thinking : ''};
 }
 interface ModelPage { items:Model[] }
-export interface HomeSelection { selected:string; catalog?:AgentDirectory; model?:ModelChoice }
+export interface HomeSelection { initialPermissionPreset?:string; selected:string; catalog?:AgentDirectory; model?:ModelChoice }
 export interface InputCaps { capabilities?:string[]; models?:Model[]; inputSchemaVersions:number[]; features:Features; purposes:Purposes; limits:Limits }
 export function detailModelNotice(server?:InputServerCaps,device?:Desktop,input?:InputCaps):string {
   if (server && !server.projectionVersions?.some(v => v >= 2)) return '服务端当前使用 projection 1，暂不支持模型选择。';
@@ -206,6 +206,8 @@ export async function prepareText(request:CommandRequest,target:StopTarget,devic
   const serverTime = Date.parse(server.serverTime);
   const projection = server.projectionVersions ?? [];
   const names = server.capabilities ?? [];
+  if (home?.initialPermissionPreset && (!names.includes('session.create_permission_preset') ||
+    !device.capabilities.includes('session.create_permission_preset'))) throw new Error('当前会话暂不可控制');
   const supported = projection.includes(4) && names.includes('reply_content_v1') ||
     projection.includes(5) && names.includes('question_response_v1') ||
     projection.includes(6) && ['task_credits_v1','reply_content_v1','question_response_v1'].every(n=>names.includes(n));
@@ -291,7 +293,7 @@ export async function prepareText(request:CommandRequest,target:StopTarget,devic
   check();
   const id = uuid();
   const expires = serverTime+clock()-started+55000;
-  const base = {commandId:id,type:purpose,deviceId:target.device,sessionId:home ? undefined : target.session,
+  const base = {commandId:id,type:purpose,initialPermissionPreset:home?.initialPermissionPreset || undefined,deviceId:target.device,sessionId:home ? undefined : target.session,
     expectedControlVersion:home ? undefined : target.version,expiresAt:new Date(expires).toISOString()};
   const body = v2 ? JSON.stringify({...base,inputSchemaVersion:2,expectedInputVersion:home ? undefined : target.inputVersion || '0',
     payload:{inputPreparationId:prepId,inputDigest:digest}}) : JSON.stringify({...base,payload:{text,agentId:agent?.agentId,expectedAgentVersion:agent?.version}});
