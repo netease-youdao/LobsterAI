@@ -4501,6 +4501,38 @@ final class RemoteSessionsViewModel: ObservableObject {
         return RemoteRunControlResolver.canRequestStop(status: run.status) && !isStoppingCurrentRun
     }
 
+    func canSetPermissionPreset(in target: RemoteSessionSummary) -> Bool {
+        guard isNetworkAvailable, isCurrentControlReady, !isSubmittingCommand,
+              let session = detail?.session,
+              let device = devices.first(where: { $0.deviceId == session.deviceId }),
+              let capabilities = capabilities,
+              capabilities.features.sessionControl,
+              capabilities.capabilities.contains("session.permission_preset"),
+              device.isReadyForControl,
+              device.capabilities.contains("session.permission_preset"),
+              RemoteDecimalString.normalized(session.controlVersion) != nil else { return false }
+        guard !areSnapshotDependentReadsSuspended, device.connectionBlockReason == nil,
+              session.sessionId == activeSessionId, session.sessionId == target.sessionId,
+              session.deviceId == target.deviceId, session.controlVersion == target.controlVersion,
+              session.permissionPreset != nil, session.permissionPreset == target.permissionPreset else { return false }
+        return !pendingCommands.values.contains {
+            $0.request.type == .setPermissionPreset
+                && $0.request.sessionId == session.sessionId
+                && !$0.status.isTerminal
+        }
+    }
+
+    func setPermissionPreset(_ preset: RemotePermissionPreset, in target: RemoteSessionSummary) {
+        guard canSetPermissionPreset(in: target), target.permissionPreset != preset, let context = context,
+              let capabilities = capabilities, let session = detail?.session else { return }
+        let request = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId,
+            controlVersion: session.controlVersion, preset: preset,
+            expiresAt: serverClock.expiration(for: .setPermissionPreset)
+        )
+        submit(request, context: context, maxTextBytes: capabilities.limits.maxTextBytes)
+    }
+
     var showsCurrentRunStopControl: Bool {
         guard let status = currentRunForControl?.status else { return false }
         return RemoteRunControlResolver.canRequestStop(status: status) || status == "cancelling"
@@ -8846,6 +8878,17 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
+    private func reconcilePermissionChange(_ command: RemotePendingCommand) {
+        guard command.request.type == .setPermissionPreset, command.status.isTerminal,
+              let id = command.request.sessionId, id == activeSessionId else { return }
+        if command.status != .applied {
+            detailCommandErrors.send(Self.commandFailureMessage(
+                command.response?.error, fallback: L10n.source("权限切换未确认，请刷新会话")))
+        }
+        scheduleDetailRefresh(after: 1)
+        rebuildSnapshot(sessionId: id, generation: detailGeneration)
+    }
+
     private func submit(
         _ request: RemoteCommandRequest,
         context: Context,
@@ -8889,6 +8932,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                        command.status.rawValue, command.response?.error?.code ?? 0,
                        command.response?.error?.reason ?? "none")
                 self.restoreDraftAfterTerminalFailure(command)
+                self.reconcilePermissionChange(mergedCommand)
                 if [.approvalResponse, .questionResponse].contains(command.request.type),
                    command.status == .applied,
                    let sessionId = command.request.sessionId {
@@ -8999,6 +9043,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                            command.status.rawValue, command.response?.error?.code ?? 0,
                            command.response?.error?.reason ?? "none")
                     self.restoreDraftAfterTerminalFailure(command)
+                    self.reconcilePermissionChange(mergedCommand)
                     if command.request.type == .createSession {
                         if let optimistic = self.optimisticCreate,
                            optimistic.sessionId.hasPrefix("pending:"),
@@ -9111,7 +9156,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             if detail?.session.sessionId == command.request.sessionId, detailDraftText.isEmpty {
                 detailDraftText = text
             }
-        case .cancelRun, .approvalResponse, .questionResponse:
+        case .cancelRun, .approvalResponse, .questionResponse, .setPermissionPreset:
             break
         }
     }
@@ -9496,7 +9541,7 @@ private extension RemoteCommandPayload {
         switch self {
         case .createSession(let text, _, _, _), .sendMessage(let text): return text
         case .preparedInput: return ""
-        case .cancelRun, .approvalResponse, .questionResponse: return nil
+        case .cancelRun, .approvalResponse, .questionResponse, .setPermissionPreset: return nil
         }
     }
 

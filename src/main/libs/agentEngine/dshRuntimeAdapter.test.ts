@@ -3123,6 +3123,12 @@ describe('DshRuntimeAdapter', () => {
       resolveDefaultPermissionPreset: () => defaultPreset,
     });
 
+    sessions.set('unbound', { id: 'unbound', cwd: '/tmp/unbound', claudeSessionId: null, permissionPreset: null });
+    await expect(adapter.setSessionPermissionPreset(DshPermissionPreset.FullAccess, 'unbound', () => {}, true))
+      .rejects.toThrow();
+    expect(sessions.get('unbound')?.permissionPreset).toBeNull();
+    expect(setPermissionPreset).not.toHaveBeenCalled();
+
     // Switch Session A to FullAccess — must ONLY update Session A and NOT bleed to Session B or global default.
     await adapter.setSessionPermissionPreset(DshPermissionPreset.FullAccess, 'sess-a');
     expect(setPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.FullAccess, 'dsh-a', expect.any(Function));

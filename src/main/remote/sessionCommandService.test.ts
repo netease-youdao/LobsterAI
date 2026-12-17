@@ -6,7 +6,8 @@ import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { desktopRequestId } from '../../shared/cowork/constants';
-import { RemoteRunStatus, type RemoteRunStatusValue } from '../../shared/remote/constants';
+import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import { RemoteCommandKind, RemoteRunStatus, type RemoteRunStatusValue } from '../../shared/remote/constants';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
@@ -763,4 +764,26 @@ it('refreshes local execution agent version snapshot after in-turn cloud-sync op
     assertRemoteExecutionPermit();
     return { success: true };
   })).resolves.toEqual({ success: true });
+});
+
+it('changes only the bound session without consuming a run or answering an approval', async () => {
+  const { remote, runtime, service, entry } = fixture();
+  const setSessionPermissionPreset = vi.fn(async (_preset, _id, check) => check());
+  Object.assign(runtime, { setSessionPermissionPreset });
+  const type = RemoteCommandKind.SetPermissionPreset;
+  const sessionId = entry.remoteSessionId;
+  const request = { type, sessionId, expectedControlVersion: remote.controlVersion('local'),
+    payload: { permissionPreset: DshPermissionPreset.ReadOnly } };
+  const command = { ...entry.command, commandId: 'permissions', type, runId: undefined, request };
+  const prepared = service.prepare(command, owner, null);
+  expect(prepared.runId).toBeNull();
+  const change = { ...entry, command, ...prepared };
+  await expect(service.execute(change, () => true)).resolves.toEqual({ outcome: 'permission_applied' });
+  expect(setSessionPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.ReadOnly, 'local', expect.any(Function));
+  expect(runtime.respondToPermissionConfirmed).not.toHaveBeenCalled();
+  expect(remote.run('local')?.runId).toBe('server-run');
+  remote.permissionChanged('local');
+  expect(() => service.prepare(command, owner, null)).toThrow('REMOTE_CONTROL_CONFLICT');
+  await expect(service.execute(change, () => true)).rejects.toThrow();
+  expect(setSessionPermissionPreset).toHaveBeenCalledTimes(1);
 });

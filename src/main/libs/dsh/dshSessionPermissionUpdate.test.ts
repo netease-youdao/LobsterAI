@@ -30,3 +30,35 @@ test('a late expansion cannot commit over a newly requested restriction', async 
   expect(first).not.toHaveBeenCalled();
   expect(last).toHaveBeenCalledOnce();
 });
+
+test('an unconfirmed remote expansion cannot be replayed by the next turn', async () => {
+  const updates = new DshSessionPermissionUpdate(() => undefined);
+  const commit = vi.fn();
+  const preset = DshPermissionPreset.FullAccess;
+  await expect(updates.applyRemote('cw', 'native', preset, async () => ({ deferred: true }), () => {}, commit)).rejects.toThrow();
+  expect(updates.get('cw')).toBeNull();
+  expect(commit).not.toHaveBeenCalled();
+  await updates.applyRemote('cw', 'native', preset, async () => ({ preset, appliedSessions: ['native'] }), () => {}, commit);
+  expect(commit).toHaveBeenCalledOnce();
+});
+
+test('a local restriction supersedes an in-flight remote expansion and blocks a second remote write', async () => {
+  const updates = new DshSessionPermissionUpdate(() => undefined);
+  const receipt = Promise.withResolvers<Record<string, unknown>>();
+  const expand = DshPermissionPreset.FullAccess;
+  const restrict = DshPermissionPreset.ReadOnly;
+  const send = vi.fn(() => receipt.promise);
+  const remoteCommit = vi.fn();
+  const localCommit = vi.fn();
+  const remote = updates.applyRemote('cw', 'native', expand, send, () => {}, remoteCommit);
+  const local = updates.apply('cw', 'native', restrict,
+    async () => ({ preset: restrict, appliedSessions: ['native'] }), () => {}, localCommit);
+  await expect(updates.applyRemote('cw', 'native', expand, send, () => {}, remoteCommit)).rejects.toThrow();
+  expect(send).toHaveBeenCalledOnce();
+  receipt.resolve({ preset: expand, appliedSessions: ['native'] });
+  await expect(remote).rejects.toThrow();
+  await local;
+  expect(remoteCommit).not.toHaveBeenCalled();
+  expect(localCommit).toHaveBeenCalledOnce();
+  expect(updates.get('cw')).toBeNull();
+});

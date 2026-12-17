@@ -8,11 +8,11 @@ import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
 import { CoworkSessionStatusValue, desktopRequestId } from '../../shared/cowork/constants';
 import { isPlanCommandPrompt } from '../../shared/cowork/planMode';
-import type { DshRemoteTurnUnknownReason } from '../../shared/dshEngine/hostConstants';
+import { type DshRemoteTurnUnknownReason, parseDshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { modelPresetModelId, parseModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
 import { parseModelThinkingLevel } from '../../shared/providers/modelThinking';
-import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
+import { RemoteCommandKind, type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase, RemoteInputReason } from '../../shared/remote/input';
 import { type QuestionDecisionOutcome, RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
@@ -1006,6 +1006,11 @@ export class SessionCommandService {
       if (command.type === 'send_message' && request.expectedInputVersion !== this.store.remote.inputVersion(localId)) throw new RemoteInputError(RemoteInputReason.Version);
       this.input!.preparations.bind(preparedInput, command.commandId);
     }
+    if (command.type === RemoteCommandKind.SetPermissionPreset) {
+      if (request.sessionId !== command.sessionId || command.runId != null || !parseDshPermissionPreset(payload.permissionPreset)
+        || request.expectedControlVersion !== this.store.remote.controlVersion(localId)) throw new Error('REMOTE_CONTROL_CONFLICT');
+      return { localSessionId: localId, remoteSessionId: command.sessionId!, runId: null };
+    }
     let runId = this.store.remote.run(localId)?.runId || null;
     if (['create_session', 'send_message'].includes(command.type)) {
       if (!command.runId) throw new Error('Server run mapping is required');
@@ -1161,6 +1166,20 @@ export class SessionCommandService {
       }
       if (entry.command.type === 'create_session') return this.startHandler!({ prompt: payload.text, cwd: fixedCwd, agentId: fixedAgentId });
       if (entry.command.type === 'send_message') return this.continueHandler!({ prompt: payload.text, sessionId: localId });
+      if (entry.command.type === RemoteCommandKind.SetPermissionPreset) {
+        const preset = parseDshPermissionPreset(payload.permissionPreset);
+        if (!preset || !this.runtime.setSessionPermissionPreset) throw new Error('Permission preset unavailable');
+        const check = (): void => {
+          if (!session || request.expectedControlVersion !== this.store.remote.controlVersion(localId)) throw new RemoteInputError(RemoteInputReason.Version);
+          assertRemoteExecutionPermit();
+          this.store.remote.assertActor(localId, entry.owner);
+          if (!sameOwner(this.getOwner(), entry.owner)) throw new Error('Account changed');
+        };
+        check();
+        await this.runtime.setSessionPermissionPreset(preset, localId, check);
+        try { this.ownershipOptions.onInputConfigurationChanged?.(localId); } catch { /* Already persisted. */ }
+        return { success: true };
+      }
       if (entry.command.type === 'cancel_run') {
         const telemetry = captureRemoteTelemetry({ remoteOwnerId: entry.owner.userId, ownerScopeId: entry.owner.scopeKey,
           commandId: entry.command.commandId, commandType: entry.command.type, runId: entry.runId, localSessionId: localId });
@@ -1249,7 +1268,8 @@ export class SessionCommandService {
     }
     return { outcome: ['create_session', 'send_message'].includes(entry.command.type) ? 'started'
       : entry.command.type === 'cancel_run' ? (result.alreadyTerminal ? 'already_terminal' : 'cancel_requested')
-      : entry.command.type === RemoteQuestion.Command ? 'question_applied' : 'approval_applied' };
+      : entry.command.type === RemoteQuestion.Command ? 'question_applied'
+        : entry.command.type === RemoteCommandKind.SetPermissionPreset ? 'permission_applied' : 'approval_applied' };
     } finally { release(); }
   }
   private permission(sessionId: string, request: PermissionRequest): void {

@@ -56,6 +56,7 @@ import { recoverDesktopSend, UnsentCommand } from '../model/DesktopSendRecovery'
 import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
 import { SettingsRejected,SettingsModel,settingsModels,selectableModels } from '../model/AgentSettings';
 import { systemDateTime } from '@kit.BasicServicesKit';
+import { permissionAvailable,permissionNames,permissionValues,changePermission } from '../model/SessionPermission';
 import { StopTarget,canStop,stopRun,stopReceipt } from '../model/RemoteStop';
 import { ConversationTitle } from '../components/ConversationTitle';
 import { preferences } from '@kit.ArkData';
@@ -475,6 +476,50 @@ struct Index {
     } catch (_) { /* Keep the original command while its outcome is unknown. */ }
     if (current() && id && this.stopIds.get(key) === id) { this.pollStoppedRun(target); }
   }
+  @State private permissionBusy:boolean = false;
+
+  private showPermissions(target:StopTarget):boolean {
+    return this.pickerOnline && !this.snapshotUnverified && !this.liveStale && !this.messageReadFailed &&
+      this.capsLoadedFor === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      permissionAvailable(target,this.findDesktop(target.device),this.deletionCaps);
+  }
+
+  private async pickPermission(target:StopTarget):Promise<void> {
+    const conn = AppStorage.get<InputConnection>('remoteInputConnection');
+    const device = this.findDesktop(target.device);
+    if (!conn || !device || this.permissionBusy || !this.showPermissions(target)) return;
+    const same = ():boolean => conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      this.pageVisible && this.currentId === target.session && this.liveControl?.device === target.device;
+    const valid = ():boolean => same() && this.liveControl?.version === target.version && this.showPermissions(target);
+    const prompt = this.getUIContext().getPromptAction();
+    this.permissionBusy = true;
+    let submitted = false;
+    let applied = false;
+    try {
+      const choice = await prompt.showActionMenu({title:this.tr('会话权限'),buttons:[
+        {text:this.tr(permissionNames[0]),color:'#3879DB'}, {text:this.tr(permissionNames[1]),color:'#3879DB'},
+        {text:this.tr(permissionNames[2]),color:'#D33B35'}]});
+      const preset = permissionValues[choice.index];
+      if (!preset || preset === target.permissionPreset || !valid()) return;
+      if (preset === 'danger-full-access') {
+        const confirmation = await prompt.showDialog({message:this.tr('开启完全权限后，此会话可修改工作区外的文件并执行命令，无需逐次确认。'),
+          buttons:[{text:this.tr('取消'),color:'#3879DB'},{text:this.tr('确认开启'),color:'#D33B35'}]});
+        if (confirmation.index !== 1 || !valid()) return;
+      }
+      submitted = true;
+      applied = await changePermission(settingsRequest(conn,same),target,device,preset,util.generateRandomUUID(),
+        valid,ms=>new Promise<void>(resolve=>setTimeout(resolve,ms)));
+    } catch (_) {
+      // Dismissing the system menu also rejects its promise.
+    } finally {
+      this.permissionBusy = false;
+      if (submitted && same()) {
+        if (!applied && valid()) prompt.showToast({message:this.tr('权限切换未确认，请刷新会话')});
+        this.retrySnapshot(target.session);
+      }
+    }
+  }
+
   private async stopRemote():Promise<void> {
     const target = this.liveControl;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
@@ -3885,6 +3930,12 @@ struct Index {
             approvalHeight:Math.max(96,this.visibleHeight-(this.questionReplyFocused ? 0 : this.composerHeight)-112),
             onReplyFocus:(focused:boolean) => { this.questionReplyFocused = focused; }})
         },(key:string) => key)
+      }
+      if (this.liveControl && this.remoteIds.has(this.currentId) && this.showPermissions(this.liveControl) && !this.questionReplyFocused) {
+        Button(this.tr(permissionNames[permissionValues.indexOf(this.liveControl.permissionPreset || '')]))
+          .id('session-permission').fontSize(13).height(34).backgroundColor(Color.Transparent)
+          .fontColor($r('app.color.history_active')).enabled(!this.permissionBusy)
+          .onClick(() => { if (this.liveControl) this.pickPermission(this.liveControl); })
       }
       if (this.sendingText || this.pendingText) {
         Row({space:8}) {

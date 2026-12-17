@@ -3,6 +3,13 @@ package com.youdao.lobsterai
 // Kept in source-string form while Android screens migrate to semantic keys. This mirrors the
 // iOS Localizable.strings catalog so the two clients use the same English product language.
 internal val IOS_ENGLISH_SOURCE: Map<String, String> = mapOf(
+    "权限切换未确认，请刷新会话" to "Permission change unconfirmed. Refresh the session.",
+    "开启完全权限后，此会话可修改工作区外的文件并执行命令，无需逐次确认。" to "Full access lets this session edit files outside the workspace and run commands without asking each time.",
+    "确认开启" to "Enable",
+    "会话权限" to "Session permissions",
+    "完全权限" to "Full access",
+    "工作区内修改" to "Workspace write",
+    "仅可查看" to "Read only",
     "角色与规则" to "Role & Rules",
     "基础配置" to "Basic Settings",
     "记忆与画像" to "Memory & Profile",

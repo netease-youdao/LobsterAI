@@ -1,5 +1,12 @@
 // Product copy ported from the Android source-string catalog.
 const english:Record<string,string> = {
+  "权限切换未确认，请刷新会话": "Permission change unconfirmed. Refresh the session.",
+  "开启完全权限后，此会话可修改工作区外的文件并执行命令，无需逐次确认。": "Full access lets this session edit files outside the workspace and run commands without asking each time.",
+  "确认开启": "Enable",
+  "会话权限": "Session permissions",
+  "完全权限": "Full access",
+  "工作区内修改": "Workspace write",
+  "仅可查看": "Read only",
   "当前 Agent 不可用，请在电脑端检查访问权限和启用状态后重试。": "This agent is unavailable. Check its access and enabled status on your computer and try again.",
   "所选模型当前不可用，请重新选择模型或在电脑端检查 Agent 配置。": "The selected model is unavailable. Select a different model or check the agent settings on your computer.",
   "当前模型或输入格式不受支持，请更换模型或移除附件后重试。": "This model or input format isn’t supported. Change the model or remove attachments and try again.",

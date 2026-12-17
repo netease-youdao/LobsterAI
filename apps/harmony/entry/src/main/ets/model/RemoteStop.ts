@@ -1,6 +1,6 @@
 import type { Desktop } from './DesktopCatalog';
 
-export interface StopTarget { session:string; device:string; run:string; version?:string; inputVersion?:string; modelRef?:string; modelVersion?:string; modelSource?:string; modelName?:string; modelThinking?:string; status:string;
+export interface StopTarget { permissionPreset?:string; session:string; device:string; run:string; version?:string; inputVersion?:string; modelRef?:string; modelVersion?:string; modelSource?:string; modelName?:string; modelThinking?:string; status:string;
   runErrorMessage?:string; runLabel?:string; syncStatus?:string }
 interface StopCaps { capabilities:string[]; serverTime:string }
 interface CommandError { message?:string }

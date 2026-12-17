@@ -2020,6 +2020,7 @@ export class CoworkStore {
       `,
         )
         .run(...values);
+      if (updates.permissionPreset !== undefined) this.remote.permissionChanged(id);
     });
   }
 

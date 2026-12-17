@@ -116,6 +116,7 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
       if (bytes > maxBytes || capturedBytes > 1024 * 1024) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
     };
     const session = store.db.prepare(`SELECT substr(title,1,128) AS title,created_at,updated_at,status,
+      ${store.projectedPermissionDefault ? 'permission_preset,' : ''}
       ${store.hasForkParentColumn ? 'parent_session_id' : 'NULL'} AS parent_session_id FROM cowork_sessions WHERE id=?`).get(localId) as Record<string, any> | undefined;
     if (!session) throw new Error('REMOTE_CONTROL_CORE_SESSION_MISSING');
     const binding = store.controlBinding(localId);
@@ -188,6 +189,7 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
       updatedAt: new Date(session.updated_at).toISOString(), localStatus: session.status, controlVersion, run,
       ...(store.currentTaskUsage(localId) ? { taskUsage: store.currentTaskUsage(localId) } : {}),
       agent: store.currentAgentSummary(localId), deletionGuard: store.deletionGuard(localId), inputVersion, inputModel: store.get(`inputModel:${localId}`),
+      ...(store.projectedPermissionDefault ? { permissionPreset: session.permission_preset || store.projectedPermissionDefault } : {}),
     });
     const records: ProjectionRecord[] = [{ eventType: 'session.upsert', payload: { session: summary } }];
     // Closed decisions precede terminal runs. Pending decisions follow introduction of their run.

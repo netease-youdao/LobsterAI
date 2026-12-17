@@ -191,6 +191,7 @@ const CommandCapability = {
   [RemoteCommandKind.CancelRun]: 'run.cancel',
   [RemoteCommandKind.ApprovalResponse]: 'approval.respond',
   [RemoteCommandKind.QuestionResponse]: RemoteQuestion.Capability,
+  [RemoteCommandKind.SetPermissionPreset]: RemoteCapability.SessionPermissionPreset,
 } as const satisfies Record<RemoteCommandKind, string>;
 const SocketFailureCode = { Transport: 1006, Protocol: 1002, PayloadTooLarge: 1009, HeartbeatTimeout: 4408 } as const;
 const CONNECTION_REMOVED_CODE = 47121;
@@ -1923,6 +1924,8 @@ export class RemoteBridge {
     catch (error) { remoteDiagnosticLog('remote.sync.task_deferred', { lane: 'history', reason: 'DEPENDENCY_EVIDENCE_UNAVAILABLE', error }, 'warn'); }
   }
   private supportsCommand(type: string): boolean {
+    if (type === RemoteCommandKind.SetPermissionPreset
+      && !this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.SessionPermissionPreset)) return false;
     return this.isRemoteControlActive() && Object.hasOwn(CommandCapability, type) && (this.deps.supportsCommand?.(type) ?? true);
   }
   runtimeCapabilitiesChanged(): void {
@@ -2072,6 +2075,7 @@ export class RemoteBridge {
     this.deps.store.setProjectionIdentity(this.remoteEnvironment(), this.owner, this.registration.deviceId);
     this.agentCatalog?.configureIconKeys(this.owner, this.agentCapabilities.includes(RemoteCapability.SessionAgent)
       && this.capabilitySnapshot?.capabilities?.includes(RemoteAgentIcon.Capability) === true);
+    this.deps.store.setPermissionProjectionSupported(this.supportsCommand(RemoteCommandKind.SetPermissionPreset));
     this.deps.store.setDeletionProjectionSupported(this.deletionSupported);
     this.deps.store.setReplyProjectionSupported(this.replySupported);
     this.deps.store.setTaskCreditsProjectionSupported(this.taskCreditsSupported);
@@ -3919,6 +3923,7 @@ export class RemoteBridge {
     if (this.disablingLocally || this.shuttingDown || !this.commandAvailable(command.type) || !store.areControlsAdmitted()) return false;
     if (!localSessionId && !this.commandCapabilityAvailable(command)) return false;
     const boundSessionId = command.sessionId ? store.localSessionId(command.sessionId) : null;
+    if (command.type === RemoteCommandKind.SetPermissionPreset && !boundSessionId) return false;
     if (boundSessionId && store.isRunIsolated(boundSessionId) || localSessionId && store.isRunIsolated(localSessionId)) return false;
     return (!boundSessionId || store.isTaskAdmitted(boundSessionId)) && (!localSessionId || store.isTaskAdmitted(localSessionId));
   }

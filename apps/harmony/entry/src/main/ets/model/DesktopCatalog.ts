@@ -23,7 +23,7 @@ export interface Desktop {
   syncStatus?: string;
 }
 
-const commands: string[] = ['session.create','session.continue','run.cancel','approval.respond','question_response_v1'];
+const commands: string[] = ['session.create','session.continue','run.cancel','approval.respond','question_response_v1','session.permission_preset'];
 
 export function syncOnly(d: Desktop): boolean {
   return d.remoteEnabled && d.capabilities.includes('session.read') && !d.capabilities.some(c => commands.includes(c));

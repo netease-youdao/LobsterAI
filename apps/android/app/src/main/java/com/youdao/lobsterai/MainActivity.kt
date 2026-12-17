@@ -7721,6 +7721,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 style = LobsterTypography.Caption)
                         }
                     }
+                    SessionPermissionButton(session)
                     Spacer(Modifier.height(6.dp))
                     TaskComposerField(
                         modifier = Modifier.padding(horizontal = 16.dp),
@@ -9564,6 +9565,77 @@ class MainActivity : AdaptiveOrientationActivity() {
                 selectedSession?.id == sessionId) {
                 remoteQuestionBusyId = null
                 remoteCommandError = "暂未确认问题处理结果，请稍后重试"
+            }
+        }
+    }
+
+    private var permissionBusy by mutableStateOf<String?>(null)
+
+    private fun permissionAvailable(session: RemoteSessionSummary): Boolean {
+        val caps = remoteClient?.controlCapabilities ?: return false
+        val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return false
+        return networkAvailable && decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() &&
+            !remoteControlStateStale && desktop.isOnline && desktop.remoteEnabled && desktop.blockReason == null &&
+            desktop.hasControlAccess && desktop.grantActive && desktop.protocolVersion == 1 && caps.sessionControl &&
+            "session.permission_preset" in desktop.capabilities && "session.permission_preset" in caps.capabilities &&
+            session.controlVersion?.toLongOrNull()?.let { it >= 0 } == true && session.permissionPreset in sessionPermissionLabels
+    }
+
+    @Composable
+    private fun SessionPermissionButton(session: RemoteSessionSummary) {
+        if (!permissionAvailable(session)) return
+        var open by remember(session.id, session.controlVersion) { mutableStateOf(false) }
+        var confirm by remember(session.id, session.controlVersion) { mutableStateOf(false) }
+        val current = sessionPermissionLabels[session.permissionPreset] ?: return
+        Text(t(current), Modifier.clickable(enabled = permissionBusy == null) { open = true }
+            .padding(horizontal = 16.dp, vertical = 8.dp), style = LobsterTypography.Caption)
+        if (open) LobsterAlertDialog(
+            onDismissRequest = { open = false }, title = { Text(t("会话权限")) },
+            text = {
+                Column {
+                    sessionPermissionLabels.forEach { (preset, label) ->
+                        Text((if (preset == session.permissionPreset) "✓  " else "") + t(label),
+                            Modifier.fillMaxWidth().clickable {
+                                open = false
+                                if (preset != session.permissionPreset) {
+                                    if (preset == "danger-full-access") confirm = true
+                                    else submitPermission(session, preset)
+                                }
+                            }.padding(vertical = 14.dp))
+                    }
+                }
+            },
+            confirmButton = { Text(t("取消"), Modifier.clickable { open = false }.padding(12.dp)) },
+        )
+        if (confirm) LobsterConfirmationDialog(
+            title = t("开启完全权限后，此会话可修改工作区外的文件并执行命令，无需逐次确认。"),
+            cancelTitle = t("取消"), confirmTitle = t("确认开启"), onCancel = { confirm = false },
+            onConfirm = { confirm = false; submitPermission(session, "danger-full-access") })
+    }
+
+    private fun submitPermission(session: RemoteSessionSummary, preset: String) {
+        val client = remoteClient ?: return
+        val owner = user?.userId ?: return
+        if (!permissionAvailable(session) || permissionBusy != null || selectedSession?.id != session.id ||
+            selectedSession?.controlVersion != session.controlVersion) return
+        permissionBusy = session.id
+        lifecycleScope.launch {
+            fun current() = remoteClient === client && user?.userId == owner && selectedSession?.id == session.id
+            try {
+                var receipt = withContext(Dispatchers.IO) { client.setPermissionPreset(session, preset) }
+                val id = receipt.id
+                for (attempt in 1..30) {
+                    if (!current() || receipt.status in setOf("applied", "rejected", "expired")) break
+                    delay(1000)
+                    if (!current()) break
+                    receipt = withContext(Dispatchers.IO) { client.command(id) }
+                }
+                if (current() && receipt.status != "applied") toast(receipt.error ?: t("权限切换未确认，请刷新会话"))
+            } catch (error: Exception) {
+                if (current()) toast(error.message ?: t("权限切换未确认，请刷新会话"))
+            } finally {
+                permissionBusy = null
+                if (current()) fetchRemoteMessages(silent = true)
             }
         }
     }

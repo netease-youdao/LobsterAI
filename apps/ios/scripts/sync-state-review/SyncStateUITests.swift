@@ -1,6 +1,24 @@
 import XCTest
 
 final class SyncStateUITests: XCTestCase {
+    func testPermissionConfirmation() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--permissions", "--body-status=succeeded", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let chip = app.buttons["conversation.permission"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 8))
+        chip.tap()
+        let full = app.buttons["permission.danger-full-access"]
+        XCTAssertTrue(full.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["permission.read-only"].exists)
+        XCTAssertTrue(app.buttons["permission.workspace-write"].exists)
+        full.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 4))
+        alert.buttons["取消"].tap()
+        XCTAssertTrue(full.waitForExistence(timeout: 4))
+    }
+
     private let notice = "任务状态暂未更新，请稍后查看。"
 
     func testCloudSharingRefusalRetryAndRememberedChoice() {

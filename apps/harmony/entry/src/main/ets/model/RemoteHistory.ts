@@ -12,7 +12,7 @@ interface SessionSummary extends SessionFact {
   syncStatus?:string;
   deletionGuard?:DeletionGuard;
   inputModel?:SessionModel;
-  controlVersion?:string; inputVersion?:string;
+  permissionPreset?:string; controlVersion?:string; inputVersion?:string;
   sessionId:string; deviceId:string; title?:string; deviceName?:string; deviceHostName?:string;
   preview?:string; localStatus?:string; updatedAt?:string; agent?:Agent; run?:Run | null;
 }
@@ -169,7 +169,7 @@ function snapshotPage(data:Snapshot):HistoryPage {
   const session = data.session.sessionId, device = data.session.deviceId;
   const sequence = data.snapshotSeq.replace(/^0+(?=\d)/,'');
   const result = messagePage(data.messages,data.tools ?? [],'');
-  result.control = {session,device,run:data.session.run?.runId || '',status:data.session.run?.status || '',version:data.session.controlVersion,inputVersion:data.session.inputVersion,modelRef:data.session.inputModel?.modelRef,modelVersion:data.session.inputModel?.version,
+  result.control = {session,device,run:data.session.run?.runId || '',status:data.session.run?.status || '',version:data.session.controlVersion,permissionPreset:data.session.permissionPreset,inputVersion:data.session.inputVersion,modelRef:data.session.inputModel?.modelRef,modelVersion:data.session.inputModel?.version,
     runErrorMessage:data.session.run?.error?.message,runLabel:statusLabel(data.session),syncStatus:data.session.syncStatus,
     modelSource:data.session.inputModel?.source,modelName:data.session.inputModel?.displayName,modelThinking:data.session.inputModel?.thinkingLevel};
   result.sequence = sequence;

@@ -58,10 +58,19 @@ const PermissionModeSelector: React.FC<PermissionModeSelectorProps> = ({
   useEffect(() => {
     setConfirmFullAccessOpen(false);
     let active = true;
-    void dshHostService.getPermissionPreset(normalizedSessionId).then((res) => {
-      if (active) setPreset(res.preset);
-    });
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      void dshHostService.getPermissionPreset(normalizedSessionId).then((res) => {
+        if (active && revision === request) setPreset(res.preset);
+      });
+    };
+    refresh();
+    const unsubscribe = normalizedSessionId ? window.electron.cowork.onSessionsChanged((change) => {
+      if (change?.sessionIds?.includes(normalizedSessionId)) refresh();
+    }) : undefined;
     return () => {
+      unsubscribe?.();
       active = false;
     };
   }, [normalizedSessionId]);
