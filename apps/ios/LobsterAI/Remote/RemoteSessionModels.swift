@@ -332,6 +332,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
     let controlVersion: String
     let inputVersion: String?
     let inputModel: RemoteInputModel?
+    var permissionPreset: RemotePermissionPreset? = nil
     let latestSeq: String
     let syncStatus: String
     let syncedAt: String?
@@ -369,7 +370,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
 // caches omitted nil fields; they remain unknown until an authoritative refresh.
 extension RemoteSessionSummary {
     private enum CodingKeys: String, CodingKey {
-        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked, historyCoverage, lastReadRunId
+        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, permissionPreset, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked, historyCoverage, lastReadRunId
     }
 
     init(from decoder: Decoder) throws {
@@ -404,6 +405,7 @@ extension RemoteSessionSummary {
         controlVersion = try values.decode(String.self, forKey: .controlVersion)
         inputVersion = try values.decodeIfPresent(String.self, forKey: .inputVersion)
         inputModel = try values.decodeIfPresent(RemoteInputModel.self, forKey: .inputModel)
+        permissionPreset = try? values.decodeIfPresent(RemotePermissionPreset.self, forKey: .permissionPreset)
         latestSeq = try values.decode(String.self, forKey: .latestSeq)
         syncStatus = try values.decode(String.self, forKey: .syncStatus)
         syncedAt = try values.decodeIfPresent(String.self, forKey: .syncedAt)
@@ -437,6 +439,7 @@ extension RemoteSessionSummary {
         try values.encode(controlVersion, forKey: .controlVersion)
         try values.encodeIfPresent(inputVersion, forKey: .inputVersion)
         try values.encodeIfPresent(inputModel, forKey: .inputModel)
+        try values.encodeIfPresent(permissionPreset, forKey: .permissionPreset)
         try values.encode(latestSeq, forKey: .latestSeq)
         try values.encode(syncStatus, forKey: .syncStatus)
         try values.encodeIfPresent(syncedAt, forKey: .syncedAt)
@@ -2673,6 +2676,7 @@ struct RemoteInputRecoveryRecord: Codable, Equatable, Identifiable {
     var attachments: [RemoteInputRecoveryAttachment]
     var preparation: RemoteInputPreparationReceipt?
     var command: RemoteCommandRequest?
+    var initialPermissionPreset: RemotePermissionPreset? = nil
     var updatedAt: Date
 
     var id: String { draftId }
@@ -6761,7 +6765,7 @@ extension RemoteSessionSummary {
             workspaceId: content.workspaceId, preview: content.preview, createdAt: content.createdAt,
             updatedAt: content.updatedAt, localStatus: content.localStatus,
             controlVersion: content.controlVersion, inputVersion: input.inputVersion,
-            inputModel: input.inputModel, latestSeq: latestSeq,
+            inputModel: input.inputModel, permissionPreset: content.permissionPreset, latestSeq: latestSeq,
             syncStatus: content.syncStatus, syncedAt: content.syncedAt, run: content.run,
             summaryTruncated: content.summaryTruncated,
             agent: RemoteAgentSummary.newer(agent, incoming: incoming.agent),
@@ -6779,7 +6783,7 @@ extension RemoteSessionSummary {
             deviceMetadataVersion: deviceMetadataVersion, title: title, origin: origin,
             workspaceId: workspaceId, preview: preview, createdAt: createdAt, updatedAt: updatedAt,
             localStatus: localStatus, controlVersion: controlVersion, inputVersion: inputVersion,
-            inputModel: inputModel, latestSeq: latestSeq,
+            inputModel: inputModel, permissionPreset: permissionPreset, latestSeq: latestSeq,
             syncStatus: syncStatus, syncedAt: syncedAt, run: run, summaryTruncated: summaryTruncated,
             agent: agent, deletionGuard: deletionGuard, hasExplicitNullRun: false, isForked: isForked,
             taskUsage: taskUsage, historyCoverage: historyCoverage
@@ -6807,6 +6811,7 @@ extension RemoteSessionSummary {
             && controlVersion == other.controlVersion
             && inputVersion == other.inputVersion
             && inputModel == other.inputModel
+            && permissionPreset == other.permissionPreset
             && latestSeq == other.latestSeq
             && syncStatus == other.syncStatus
             && run == other.run

@@ -6417,6 +6417,7 @@ if (!gotTheLock) {
     switch (type) {
       case RemoteCommandKind.CreateSession:
       case RemoteCommandKind.SendMessage:
+      case RemoteCommandKind.SetPermissionPreset:
       case RemoteCommandKind.CancelRun: return runtime.supportsRemoteTurns();
       case RemoteCommandKind.ApprovalResponse: return runtime.supportsDualApproval();
       case RemoteCommandKind.QuestionResponse: return runtime.supportsRemoteQuestions();

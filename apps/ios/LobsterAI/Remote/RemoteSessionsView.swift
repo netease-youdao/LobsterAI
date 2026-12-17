@@ -1283,6 +1283,7 @@ private struct RemoteConversationDetail: View {
     @State private var commandToastToken = UUID()
     @State private var detailVoiceInput = VoiceInputController()
     @State private var isModelPickerPresented = false
+    @State private var permissionTarget: RemoteSessionSummary?
     @State private var localModelChanges = RemoteLocalModelChanges()
     @State private var modelChangeTipID: UUID?
     @State private var isAttachmentMenuPresented = false
@@ -1426,6 +1427,14 @@ private struct RemoteConversationDetail: View {
                         dismiss: { self.isModelPickerPresented = false },
                         didSelect: self.recordModelChange
                     )
+                }
+            }
+            .sheet(item: self.$permissionTarget) { target in
+                RemotePermissionPresetPicker(selected: target.permissionPreset) { preset in
+                    self.permissionTarget = nil
+                    if let preset, self.isActive {
+                        self.viewModel.setPermissionPreset(preset, in: target)
+                    }
                 }
             }
             .fullScreenCover(item: self.$conversationShare) { request in
@@ -1573,7 +1582,7 @@ private struct RemoteConversationDetail: View {
     private var isReadContentVisible: Bool {
         isActive && isContentPresentationReady && isTranscriptRevealed && !isArtifactListPresented
             && artifactPresentation == nil && !isRenamePresented && !isDeleteConfirmationPresented
-            && !isModelPickerPresented && previewExport == nil && conversationShare == nil
+            && permissionTarget == nil && !isModelPickerPresented && previewExport == nil && conversationShare == nil
             && previewImage == nil && activeAttachmentPicker == nil && !isSessionMenuPresented
             && !isAttachmentMenuPresented && attachmentErrorMessage == nil
     }
@@ -3568,6 +3577,7 @@ private struct RemoteConversationDetail: View {
                 analyticsPage: "conversation",
                 showsAttachmentButton: hasSessionID,
                 inlineModelChip: (hasSessionID && !isInputVisuallyLocked) ? detailInlineModelChip : nil,
+                permissionControl: hasSessionID && !isInputVisuallyLocked ? permissionControl : nil,
                 inputLockedPlaceholder: lockedPlaceholder,
                 onLockedTap: {
                     LobsterHaptics.play(.selectionChanged)
@@ -3581,6 +3591,32 @@ private struct RemoteConversationDetail: View {
         }
         .padding(.top, 4)
         .background(LobsterTheme.Colors.surface)
+    }
+
+    private var permissionControl: AnyView? {
+        let busy = viewModel.isChangingPermission(in: currentSession)
+        guard let preset = currentSession.permissionPreset,
+              busy || viewModel.showsPermissionPreset(in: currentSession) else { return nil }
+        return AnyView(Button {
+            LobsterHaptics.play(.selectionChanged)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            permissionTarget = currentSession
+        } label: {
+            Group {
+                if busy {
+                    LobsterActivityIndicator(size: 16)
+                } else {
+                    LobsterIcon(preset.permissionIcon, size: 22)
+                        .foregroundColor(preset == .fullAccess ? LobsterTheme.Colors.catalogWarning : LobsterTheme.Colors.primaryText)
+                }
+            }
+            .frame(width: 40, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .disabled(!viewModel.canSetPermissionPreset(in: currentSession))
+        .accessibilityIdentifier("conversation.permission")
+        .accessibilityLabel(Text(L10n.source("权限模式")))
+        .accessibilityValue(Text(busy ? L10n.source("正在加载") : preset.displayName)))
     }
 
     private var detailInlineModelChip: AnyView? {
@@ -4469,7 +4505,8 @@ private struct RemoteConversationDetail: View {
     }
     private func displayedPendingCommands(for sessionId: String) -> [RemotePendingCommand] {
         viewModel.pendingCommands(for: sessionId).filter { command in
-            !(command.request.type == .sendMessage && !command.status.isTerminal)
+            command.request.type != .setPermissionPreset
+                && !(command.request.type == .sendMessage && !command.status.isTerminal)
         }
     }
     private func continuationHasTerminalRun(_ continuation: RemoteOptimisticContinuation,
@@ -4525,6 +4562,7 @@ private struct RemoteConversationDetail: View {
             RemoteDecimalString.compare(left.displayOrdinal, right.displayOrdinal) == .orderedAscending
         }
         let pending = viewModel.pendingCommands(for: cache.session.sessionId)
+            .filter { $0.request.type != .setPermissionPreset }
             .map { "\($0.commandId):\($0.status.rawValue)" }
             .joined(separator: ",")
         return [
@@ -8837,6 +8875,8 @@ private extension RemoteCommandPayload {
             return action == .answer
                 ? L10n.source("正在提交回答")
                 : L10n.source("正在取消问题")
+        case .setPermissionPreset(let preset):
+            return L10n.source("正在切换权限 · %@", preset.displayName)
         }
     }
 }
@@ -9222,6 +9262,142 @@ private struct ConversationMenuIcon: View {
             .lobsterGlassControl(in: Circle())
             .frame(width: LobsterTheme.Metrics.iconButton, height: LobsterTheme.Metrics.iconButton)
             .contentShape(Circle())
+    }
+}
+
+extension RemotePermissionPreset {
+    var permissionIcon: LobsterIconName {
+        switch self {
+        case .readOnly: return .permissionEye
+        case .workspaceWrite: return .permissionShieldCheck
+        case .fullAccess: return .permissionShieldExclamation
+        }
+    }
+}
+
+struct RemotePermissionPresetPicker: View {
+    let selected: RemotePermissionPreset?
+    var inherit: (() -> Void)? = nil
+    let finish: (RemotePermissionPreset?) -> Void
+    @State private var confirm = false
+    private let warning = LobsterTheme.Colors.catalogWarning
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            panel.presentationDetents([.height(confirm ? 500 : (inherit == nil ? 364 : 420)), .large])
+                .presentationDragIndicator(.visible)
+        } else {
+            panel
+        }
+    }
+
+    private var panel: some View {
+        VStack(spacing: 8) {
+            ZStack(alignment: .leading) {
+                Text(confirm ? L10n.source("确认启用完全权限？") : L10n.source("权限模式"))
+                    .lobsterFont(.navigationTitle)
+                    .foregroundColor(LobsterTheme.Colors.titleText)
+                    .padding(.horizontal, 44).frame(maxWidth: .infinity)
+                    .accessibilityAddTraits(.isHeader)
+                ModelPickerGlassCircleButton(
+                    systemImage: "xmark", accessibilityLabel: L10n.source("关闭"),
+                    accessibilityIdentifier: "permission.close", action: { finish(nil) }
+                )
+            }.frame(minHeight: 48)
+            ScrollView {
+                if confirm {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(L10n.source("启用完全权限后，智能体将在未经逐项确认的情况下，在此计算机上直接执行命令、访问网络以及创建和编辑文件。这包括但不限于：")).lobsterFont(size: 15)
+                        risk(.permissionFolder, L10n.source("文件和文件夹"), L10n.source("读取、创建、修改、上传或删除此计算机上任意位置的文件"))
+                        risk(.permissionCommandLine, L10n.source("终端命令"), L10n.source("运行命令、安装软件和更改系统设置"))
+                        risk(.permissionGlobeAlt, L10n.source("互联网和已连接的应用"), L10n.source("访问网站、发送数据并使用已启用的技能或插件"))
+                        Text(L10n.source("这会带来敏感数据丢失或泄露、提示注入等风险。仅建议在你信任当前任务时使用，随时可在权限模式中切回。")).lobsterFont(size: 14)
+                            .foregroundColor(LobsterTheme.Colors.approvalDestructiveTitle)
+                            .padding(12).background(RoundedRectangle(cornerRadius: 14).fill(LobsterTheme.Colors.approvalDestructiveSurface))
+                    }.padding(.horizontal, 8)
+                } else {
+                    VStack(spacing: 0) {
+                        if let inherit {
+                            Button(action: inherit) {
+                                HStack {
+                                    LobsterIcon(.permissionShieldCheck, size: 22)
+                                    Text(L10n.source("跟随桌面")).lobsterFont(size: 16)
+                                    Spacer()
+                                    if selected == nil { ModelPickerFlatCheckmark() }
+                                }.padding(.horizontal, 4).frame(minHeight: 52).contentShape(Rectangle())
+                            }.buttonStyle(ModelPickerFlatRowButtonStyle())
+                            ModelPickerFlatDivider(horizontalInset: 4)
+                        }
+                        ForEach(RemotePermissionPreset.allCases) { preset in
+                            if preset != RemotePermissionPreset.allCases.first {
+                                ModelPickerFlatDivider(horizontalInset: 4)
+                            }
+                            option(preset)
+                        }
+                    }
+                }
+            }.id(confirm)
+            if confirm {
+                HStack(spacing: 12) {
+                    Button { confirm = false } label: {
+                        Text(L10n.source("取消")).frame(maxWidth: .infinity, minHeight: 48)
+                            .background(Capsule().fill(LobsterTheme.Colors.modalButtonSurface))
+                    }.accessibilityIdentifier("permission.cancel")
+                    Button { finish(.fullAccess) } label: {
+                        Text(L10n.source("启用完全权限")).foregroundColor(LobsterTheme.Colors.surface)
+                            .frame(maxWidth: .infinity, minHeight: 48).background(Capsule().fill(LobsterTheme.Colors.approvalDestructiveTitle))
+                    }.accessibilityIdentifier("permission.enable")
+                }.lobsterFont(size: 16, weight: .semibold).padding(.bottom, 8)
+            }
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .foregroundColor(LobsterTheme.Colors.primaryText)
+        .padding(.horizontal, 16).padding(.top, 14)
+        .modelPickerSheetSurface()
+    }
+
+    private func risk(_ icon: LobsterIconName, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            LobsterIcon(icon, size: 20).frame(width: 24, height: 22)
+            labels(title, detail)
+        }
+    }
+
+    private func labels(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).lobsterFont(size: 16)
+            Text(detail).lobsterFont(size: 14).lineSpacing(2).foregroundColor(LobsterTheme.Colors.secondaryText)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func option(_ preset: RemotePermissionPreset) -> some View {
+        let active = preset == selected
+        return Button {
+            if active { finish(nil) }
+            else if preset == .fullAccess { confirm = true }
+            else { finish(preset) }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                LobsterIcon(preset.permissionIcon, size: 22)
+                    .foregroundColor(preset == .fullAccess ? warning : LobsterTheme.Colors.primaryText)
+                    .frame(width: 24, height: 22)
+                labels(preset.displayName, description(preset))
+                if active {
+                    ModelPickerFlatCheckmark()
+                }
+            }.padding(.horizontal, 4).padding(.vertical, 14).contentShape(Rectangle())
+        }
+        .buttonStyle(ModelPickerFlatRowButtonStyle())
+        .accessibilityIdentifier("permission." + preset.rawValue)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func description(_ preset: RemotePermissionPreset) -> String {
+        switch preset {
+        case .readOnly: return L10n.source("仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认")
+        case .workspaceWrite: return L10n.source("工作区内自动读写和执行常规命令；越界或敏感操作时再确认")
+        case .fullAccess: return L10n.source("自动执行所有操作，不再反复弹窗确认（仅建议在信任任务时开启）")
+        }
     }
 }
 

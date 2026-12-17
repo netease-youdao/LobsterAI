@@ -1220,7 +1220,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     preset: DshPermissionPreset,
     coworkSessionId?: string,
     checkAccess?: () => void,
+    remoteOnly = false,
   ): Promise<void> {
+    if (remoteOnly && (!coworkSessionId || !checkAccess)) throw new Error(t('dshPermissionPending'));
     checkAccess?.();
     if (coworkSessionId) {
       const nativeId = this.resolveExistingDshSessionId(coworkSessionId);
@@ -1228,6 +1230,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.store.updateSession(coworkSessionId, { permissionPreset: preset });
       };
       if (!nativeId) {
+        if (remoteOnly) throw new Error(t('dshPermissionPending'));
         commit();
         this.sessionPermissionPresets.set(coworkSessionId, preset);
         return;
@@ -1237,8 +1240,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.store.remote?.assertActor(coworkSessionId, this.store.remoteCreationOwner?.() ?? null);
         if (this.resolveExistingDshSessionId(coworkSessionId) !== nativeId) throw new Error(t('dshPermissionPending'));
       };
-      await this.permissionUpdates.apply(coworkSessionId, nativeId, preset, async () =>
-        await this.hostManager.setPermissionPreset?.(preset, nativeId, check) ?? {}, check, commit);
+      if (remoteOnly) {
+        await this.permissionUpdates.applyRemote(coworkSessionId, nativeId, preset, async () =>
+          await this.hostManager.setPermissionPreset?.(preset, nativeId, check, true) ?? {}, check, commit);
+      } else {
+        await this.permissionUpdates.apply(coworkSessionId, nativeId, preset, async () =>
+          await this.hostManager.setPermissionPreset?.(preset, nativeId, check) ?? {}, check, commit);
+      }
       this.sessionPermissionPresets.set(coworkSessionId, preset);
       return;
     }

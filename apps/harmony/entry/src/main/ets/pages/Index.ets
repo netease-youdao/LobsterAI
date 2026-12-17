@@ -56,6 +56,8 @@ import { recoverDesktopSend, UnsentCommand } from '../model/DesktopSendRecovery'
 import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
 import { SettingsRejected,SettingsModel,settingsModels,selectableModels } from '../model/AgentSettings';
 import { systemDateTime } from '@kit.BasicServicesKit';
+import { PermissionSheet } from '../components/PermissionSheet';
+import { permissionAvailable,permissionNames,permissionValues,changePermission,reflectsPermissionChange } from '../model/SessionPermission';
 import { StopTarget,canStop,stopRun,stopReceipt } from '../model/RemoteStop';
 import { ConversationTitle } from '../components/ConversationTitle';
 import { preferences } from '@kit.ArkData';
@@ -1143,6 +1145,7 @@ struct Index {
       this.deleteDialog?.close(); this.deletionAttempt++; this.deletedRemote.clear(); this.deletionIds.clear(); this.deletionCaps = undefined; this.deleting = '';
       this.remoteIds.clear(); this.catalogRead = undefined; this.catalogMore = false; this.catalogCount = 0;
       this.agentDirectories = new Map(); this.readyAgentIds.clear();
+      this.initialPermission = ''; this.permissionOpen = false; this.permissionTarget = undefined;
       this.resetHomeMetadata(); this.desktopEpoch++; this.statusRetryDevice = undefined;
       this.catalogLoaded = false; this.catalogBusy = false; this.catalogError = ''; this.catalog = {items:[]}; this.selectedDesktop = '';
       if (connection && !localPreview) {
@@ -1514,6 +1517,7 @@ struct Index {
   }
 
   private selectSession(id: string, fresh: boolean = false, keepCloud:boolean = false): void {
+    if (fresh || id !== this.currentId) { this.initialPermission = ''; this.permissionOpen = false; }
     if (id) analytics.page('conversation',this.searchOpen ? 'search' : this.historyOpen ? 'history' : 'drawer');
     else if (fresh) analytics.page('new_task','drawer');
     if (!keepCloud) this.closeHomeCloud();
@@ -1677,7 +1681,7 @@ struct Index {
     if (checkOnly && home && (this.cloudLocation || this.homeCloud.length || this.selectedDesktop!==target?.device)) return;
     if (!conn || !target || (!checkOnly && !device) || this.sendingText ||
       (checkOnly ? !this.pendingText : !(home ? this.homeRemoteEnabled() : this.remoteTextEnabled()))) { return; }
-    const selection:HomeSelection | undefined = home ? {selected:this.chosenAgent,catalog:this.agentCatalog,model:this.homeModel} : undefined;
+    const selection:HomeSelection | undefined = home ? {selected:this.chosenAgent,catalog:this.agentCatalog,model:this.homeModel,initialPermissionPreset:this.initialPermission} : undefined;
     const detail = home ? undefined : this.detailChoice;
     const selectedFiles = this.attachments.slice();
     clearTimeout(this.sendPoll);
@@ -1708,7 +1712,7 @@ struct Index {
     try {
       if (!checkOnly) {
         const ready = ():boolean => current() && this.pickerOnline !== false && (home ? this.selectedDesktop === target.device &&
-          this.homeModel === selection?.model && this.chosenAgent === selection?.selected && this.agentCatalog === selection?.catalog && canCreate(this.findDesktop(target.device)) :
+          this.initialPermission === selection?.initialPermissionPreset && this.homeModel === selection?.model && this.chosenAgent === selection?.selected && this.agentCatalog === selection?.catalog && canCreate(this.findDesktop(target.device)) :
           !this.liveStale && !this.messageReadFailed && this.detailChoice === detail && !!this.liveControl && this.liveControl.version === target.version && this.liveControl.inputVersion === target.inputVersion &&
           canContinue(this.liveControl,this.findDesktop(target.device))) && selectedFiles.length === this.attachments.length &&
           selectedFiles.every((f,i) => f.id === this.attachments[i].id);
@@ -1729,6 +1733,7 @@ struct Index {
         pending.baselineOrdinal = this.outgoingTurn?.baselineOrdinal;
         pending.previousRun = target.run;
         this.draftDatabase().savePending(scope,pending);
+        if (home) this.initialPermission = '';
         this.pendingText = pending;
         submit?.record('local_result','accepted',{'command_id':pending.id});
         this.textStatus = '正在提交';
@@ -2191,6 +2196,82 @@ struct Index {
       .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.context'))
   }
 
+  @State private permissionBusy:string = '';
+
+  private showPermissions(target:StopTarget):boolean {
+    return this.pickerOnline && !this.snapshotUnverified && !this.liveStale && !this.messageReadFailed &&
+      this.capsLoadedFor === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      permissionAvailable(target,this.findDesktop(target.device),this.deletionCaps);
+  }
+
+  @State private initialPermission:string = '';
+  @State private permissionOpen:boolean = false;
+  @State private permissionTarget?:StopTarget = undefined;
+  private permissionBars = new SystemBarLayer();
+
+  private permissionLabel():string {
+    if (!this.currentId) {
+      const device = this.findDesktop(this.selectedDesktop);
+      if (this.cloudLocation || !this.pickerOnline || !canCreate(device) || !this.deletionCaps?.features?.sessionControl ||
+        !this.deletionCaps?.capabilities?.includes('session.create_permission_preset') ||
+        !device?.capabilities.includes('session.create_permission_preset')) return '';
+      return permissionNames[permissionValues.indexOf(this.initialPermission)] || '跟随桌面';
+    }
+    const target = this.liveControl;
+    if (!target || !this.remoteIds.has(this.currentId) || this.questionReplyFocused || (this.permissionBusy !== target.session && !this.showPermissions(target))) return '';
+    return permissionNames[permissionValues.indexOf(target.permissionPreset || '')] || '';
+  }
+
+  @Builder
+  private permissionSheet() {
+    if (this.permissionTarget) {
+      PermissionSheet({viewport:this.visibleHeight,creating:!this.permissionTarget.session,selected:this.permissionTarget.permissionPreset || '',
+        close:() => { this.permissionOpen = false; },
+        choose:(preset:string) => {
+          const target = this.permissionTarget;
+          this.permissionOpen = false;
+          if (target?.session) this.submitPermission(target,preset);
+          else if (target && !this.currentId && target.device === this.selectedDesktop && this.permissionLabel()) {
+            this.initialPermission = preset;
+          }
+        }})
+    }
+  }
+
+  private async submitPermission(target:StopTarget,preset:string):Promise<void> {
+    const conn = AppStorage.get<InputConnection>('remoteInputConnection');
+    const device = this.findDesktop(target.device);
+    if (!conn || !device || this.permissionBusy || preset === target.permissionPreset) return;
+    const epoch = this.historyEpoch;
+    const same = ():boolean => conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      this.historyEpoch === epoch && this.pageVisible && this.currentId === target.session && this.liveControl?.device === target.device;
+    const reflected = ():boolean => reflectsPermissionChange(this.liveControl,target,preset);
+    const valid = ():boolean => same() && this.liveControl?.version === target.version && this.showPermissions(target);
+    if (!valid()) return;
+    this.permissionBusy = target.session;
+    let expired = false;
+    try {
+      const applied = await changePermission(settingsRequest(conn,same),target,device,preset,util.generateRandomUUID(),
+        valid,ms=>new Promise<void>(resolve=>setTimeout(resolve,ms)),() => { expired = true; });
+      if (!same() || reflected()) return;
+      if (!applied) throw new Error('Permission change unconfirmed');
+      // Keep the toolbar slot while the read model catches up. Never retry the write.
+      for (let tick = 0; tick < 100; tick++) {
+        if (!same() || reflected()) return;
+        if (tick === 0 || tick === 10 || tick === 20 || tick === 50) this.readLive(target,epoch,1000);
+        await new Promise<void>(resolve=>setTimeout(resolve,100));
+      }
+      if (same() && !reflected()) this.getUIContext().getPromptAction().showToast({message:this.tr('权限同步超时，请刷新会话')});
+    } catch (_) {
+      if (same() && !reflected()) {
+        this.getUIContext().getPromptAction().showToast({message:this.tr(expired ? '权限切换超时，请重试' : '权限切换失败，请重试')});
+        this.readLive(target,epoch,1000);
+      }
+    } finally {
+      this.permissionBusy = '';
+    }
+  }
+
   @Builder
   caseSheet() {
     Column() {
@@ -2522,7 +2603,7 @@ struct Index {
       store.flush().catch(() => {});
     }
     const changed = this.selectedDesktop !== id;
-    if (changed) settingsConversation.clear();
+    if (changed) { settingsConversation.clear(); this.initialPermission = ''; this.permissionOpen = false; }
     this.selectedDesktop = id;
     if (changed) this.recoverHome();
     const selected = this.findDesktop(id);
@@ -3046,6 +3127,7 @@ struct Index {
     if (this.cloudCreating || this.sendingText) return;
     if (this.cloudLocation && !cloud) this.discardHomeUploads();
     if (cloud) settingsConversation.clear();
+    if (cloud) this.initialPermission = '';
     this.cloudLocation = cloud; this.locationOpen = false; this.editorGeneration++;
     if (cloud) this.recoverHome();
     this.homeLocation.pick(this.locationKey,cloud);
@@ -3921,6 +4003,16 @@ struct Index {
           .onClick(() => this.refreshDetailInput())
       }
       HomeComposer({voiceEnabled:!this.sendingText && (this.currentId ? !this.desktopEditorLocked() : !this.desktopLock() && !this.agentBlocked()),allowUpdatePrompt:this.canPromptForUpdate(),targetConnectionStatus:this.findDesktop(this.selectedDesktop)?.connectionStatus || '',
+        permissionLabel:this.permissionLabel(),permissionPreset:this.currentId ? this.liveControl?.permissionPreset || '' : this.initialPermission,
+        changingPermission:!!this.currentId && this.permissionBusy === this.currentId,onPermission:() => {
+          if (!this.currentId && this.permissionLabel() && !this.sendingText) {
+            this.permissionTarget = {session:'',device:this.selectedDesktop,run:'',status:'',permissionPreset:this.initialPermission};
+            this.permissionOpen = true;
+          } else if (this.currentId && this.liveControl && this.permissionLabel()) {
+            this.permissionTarget = this.liveControl;
+            this.permissionOpen = true;
+          }
+        },
         agent:this.composerAgentInfo(),desktopDrafts:this.desktopDrafts,checkDetailAttachments:() => this.checkDetailAttachments(),
         inputLocked:this.desktopEditorLocked(),placeholder:this.desktopPlaceholder(),
         onReadBlocked:(blocked:boolean) => { this.composerReadBlocked = blocked; },
@@ -3933,6 +4025,12 @@ struct Index {
         .visibility(this.hideDesktopComposer() ? Visibility.None : Visibility.Visible)
         .onAreaChange((_,area) => { if (Number(area.height)>0) this.composerHeight = Number(area.height); })
         .bindSheet($$this.agentSheet,this.agentPicker(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
+      // ArkUI replaces an earlier bindSheet on the same node. Keep the agent picker independent.
+      Blank().width(0).height(0).hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.permissionOpen,this.permissionSheet(),{preferType:SheetType.BOTTOM,backgroundColor:$r('app.color.session_modal_surface'),
+          maskColor:$r('app.color.home_model_sheet_scrim'),onWillAppear:() => this.permissionBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.home_model_sheet_scrim')),
+          onWillDisappear:() => this.permissionBars.hide(),onDisappear:() => { this.permissionTarget = undefined; },
+          showClose:false,height:SheetSize.FIT_CONTENT,dragBar:false,width:Math.min(this.overlayWindowWidth,640)})
       if (this.currentId && !this.keyboardVisible && !this.hideDesktopComposer()) {
         conversationDisclaimer(this.language,12)
       }

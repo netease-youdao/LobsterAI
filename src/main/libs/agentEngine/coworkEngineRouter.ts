@@ -22,6 +22,7 @@ import type {
   CoworkSetPlanModeResult,
 } from '../../../shared/cowork/planMode';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
+import type { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import type { LocalQuestionState, QuestionAnswers, QuestionDecisionOptions, QuestionDecisionOutcome, QuestionStatus } from '../../../shared/remote/questions';
 import { type QuestionRegistration, RemoteQuestionError } from '../../remote/remoteQuestionService';
 import type { TaskUsageAnalytics } from '../usageAnalytics';
@@ -110,6 +111,12 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
       this.clearRequestEngineBySession(sessionId);
       throw error;
     }
+  }
+
+  async setSessionPermissionPreset(preset: DshPermissionPreset, sessionId: string, checkAccess?: () => void): Promise<void> {
+    if (!this.runtime.setSessionPermissionPreset) throw new Error('Session permission presets are unavailable.');
+    this.assertSessionAccess(sessionId);
+    await this.runtime.setSessionPermissionPreset(preset, sessionId, checkAccess, true);
   }
 
   async forkDshSession(

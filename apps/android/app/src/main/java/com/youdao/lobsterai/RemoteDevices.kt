@@ -61,7 +61,7 @@ internal data class RemoteDesktop(
     val isSyncOnly: Boolean get() = remoteEnabled && "session.read" in capabilities &&
         capabilities.none { it in remoteCommands }
     private companion object {
-        val remoteCommands = setOf("session.create", "session.continue", "run.cancel", "approval.respond", "question_response_v1")
+        val remoteCommands = setOf("session.create", "session.continue", "run.cancel", "approval.respond", "question_response_v1", "session.permission_preset")
     }
     val availableForHomeTask: Boolean get() = protocolVersion == 1 && isOnline && remoteEnabled &&
         blockReason == null && grantActive && hasReadAccess && hasControlAccess && "session.create" in capabilities
@@ -265,6 +265,7 @@ internal data class RemoteSessionSummary(
     val agentKind: String? = null,
     val isForked: Boolean = false,
     val lastReadRunId: String? = null,
+    val permissionPreset: String? = null,
 ) {
     val displayTitle: String
         get() = title.ifBlank { L10n.source("未命名会话") }
@@ -1791,6 +1792,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 RemoteTaskCredits.task(item.optJSONObject("taskUsage"))),
             runErrorMessage = item.optJSONObject("run")?.optJSONObject("error")?.nullableString("message"),
             controlVersion = item.nullableString("controlVersion"),
+            permissionPreset = item.nullableString("permissionPreset"),
             deviceHostName = item.nullableString("deviceHostName"),
             agentId = item.optJSONObject("agent")?.nullableString("agentId"),
             agentName = item.optJSONObject("agent")?.nullableString("name"),
@@ -2424,6 +2426,20 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         return parseCommand(get(path, token, credential), path).also {
             synchronized(cacheLock) { if (identityEpoch == epoch) { backgroundActivity.command(it); settingsConversation.observe(it) } }
         }
+    }
+
+    fun setPermissionPreset(session: RemoteSessionSummary, preset: String): RemoteCommandResult {
+        require(preset in sessionPermissionLabels)
+        val request = JSONObject().apply {
+            put("commandId", UUID.randomUUID().toString())
+            put("type", "set_permission_preset")
+            put("deviceId", session.deviceId)
+            put("sessionId", session.id)
+            put("expectedControlVersion", requireNotNull(session.controlVersion))
+            put("expiresAt", sendExpiration(30))
+            put("payload", JSONObject().put("permissionPreset", preset))
+        }
+        return sendMessageReconciled(request)
     }
 
     fun respondToApproval(
@@ -3257,3 +3273,15 @@ internal fun reconcileDisconnectedDevices(
             remove(connection.deviceId)
     }
 }
+
+internal fun RemoteSessionSummary.reflectsPermissionChange(target: RemoteSessionSummary, preset: String): Boolean {
+    val before = target.controlVersion?.toLongOrNull() ?: return false
+    val after = controlVersion?.toLongOrNull() ?: return false
+    return id == target.id && deviceId == target.deviceId && after > before && permissionPreset == preset
+}
+
+internal val sessionPermissionLabels = mapOf(
+    "read-only" to "仅可查看",
+    "workspace-write" to "工作区内修改",
+    "danger-full-access" to "完全权限",
+)

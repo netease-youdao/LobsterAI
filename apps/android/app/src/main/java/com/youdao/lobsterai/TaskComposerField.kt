@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -116,6 +117,7 @@ internal fun TaskComposerField(
     contextHeader: (@Composable () -> Unit)? = null,
     openSkills: (() -> Unit)? = null,
     inlineModel: (@Composable () -> Unit)? = null,
+    permissionControl: (@Composable () -> Unit)? = null,
 ) {
     val hasContent = text.isNotBlank() || hasAttachments
     val actions = TaskComposerActionPolicy.resolve(hasContent, canSend, stopControl != null, canStartVoiceInput)
@@ -275,8 +277,9 @@ internal fun TaskComposerField(
     }
     @Composable fun composerActions() {
         val home = contextHeader != null
-        val actionSize = Modifier.size(width = if (home) 40.dp else 44.dp, height = 44.dp)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (home) 4.dp else 8.dp)) {
+        val actionSize = Modifier.size(width = 40.dp, height = 44.dp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            permissionControl?.invoke()
             if (actions.showVoice) {
                 IconButton(
                     onClick = {
@@ -288,7 +291,7 @@ internal fun TaskComposerField(
                     modifier = actionSize.alpha(if (actions.voiceEnabled) 1f else if (home) .38f else .42f).semantics {
                         contentDescription = L10n.source("语音输入")
                     },
-                ) { LobsterIcon(LobsterIconName.Microphone, 20.dp) }
+                ) { LobsterIcon(LobsterIconName.Microphone, 20.dp, Modifier.offset(x = if (permissionControl != null) (-3).dp else 0.dp)) }
             }
 
             if (stopControl != null) {

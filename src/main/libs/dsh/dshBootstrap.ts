@@ -647,6 +647,7 @@ export class DshBootstrap {
       },
     });
     this.defaultPermissionPreset = resolveInitialDshPermissionPreset(options.db, this.kvStorage);
+    options.coworkStore.remote?.setPermissionDefault?.(this.defaultPermissionPreset);
     this.cleanShutdownMarkerPath = path.join(
       options.userDataDir,
       DSH_PROFILE_DIR_NAME,
@@ -808,6 +809,7 @@ export class DshBootstrap {
       onPermissionPresetChanged: async (preset, coworkSessionId) => {
         if (!coworkSessionId) {
           this.defaultPermissionPreset = preset;
+          options.coworkStore.remote?.setPermissionDefault?.(preset);
           this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, preset);
         }
       },
@@ -1165,6 +1167,7 @@ export class DshBootstrap {
     // (home / new-session composer). Per-session switches stay isolated to that session.
     if (!normalizedSessionId) {
       this.defaultPermissionPreset = validated;
+      this.options.coworkStore.remote?.setPermissionDefault?.(validated);
       this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, validated);
     }
     await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);

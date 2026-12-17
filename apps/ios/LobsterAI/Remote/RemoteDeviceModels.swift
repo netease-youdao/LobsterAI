@@ -300,6 +300,7 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
         "session.continue",
         "run.cancel",
         "approval.respond",
+        "session.permission_preset",
         "question_response_v1"
     ]
 
