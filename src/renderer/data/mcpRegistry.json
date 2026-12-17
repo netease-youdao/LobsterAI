@@ -6,11 +6,6 @@
       "name_en": "All"
     },
     {
-      "id": "search",
-      "name_zh": "搜索",
-      "name_en": "Search"
-    },
-    {
       "id": "developer",
       "name_zh": "开发工具",
       "name_en": "Dev Tools"
@@ -213,7 +208,7 @@
       "icon": "connector-icons/parallel-search.png",
       "description_zh": "将查询发送给 Parallel，搜索网页并获取来源链接。无需 API 密钥，匿名使用有频率限制。",
       "description_en": "Send queries to Parallel to search the web and get source links. No API key required. Anonymous searches are rate limited.",
-      "category": "search",
+      "category": "data-api",
       "transportType": "http",
       "url": "https://mcp.parallel.ai/mcp?tools=web_search",
       "auth": "none",
