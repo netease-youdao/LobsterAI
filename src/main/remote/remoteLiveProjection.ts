@@ -6,6 +6,7 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import type { LanguageType } from '../i18n';
 import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
+import { matchesProjectedArtifact, projectDeliveryOutcomes, readDeliveryOutcome } from './remoteDeliveryOutcome';
 import { isLiveIdentityValid, liveMetadataToolId, normalizeBoundedScalarMetadata, type NormalizedLiveMetadata, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
 import { redactReplyText, replyToolState, truncateRedactedBytes, truncateRedactedChars } from './remoteReplyProjection';
@@ -339,11 +340,13 @@ function liveArtifactBlocks(db: Database.Database, input: LiveProjectionInput, m
         projected.push(...projectRemoteArtifacts([job],messageId));
     } catch { /* One damaged file display never removes the message text. */ }
   }
+  const outcome = readDeliveryOutcome(db, { owner: input.owner, environment: input.environment, deviceId: input.deviceId }, input.localId, messageId);
+  if (outcome) projected.push(...projectDeliveryOutcomes(projected, [outcome], messageId));
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_local_artifacts'").get()) {
     const local = db.prepare(`SELECT a.id,a.file_name,a.extension,a.size_bytes,a.availability FROM library_local_artifacts a
       JOIN library_artifact_sessions r ON r.artifact_id=a.id WHERE r.session_id=? AND r.last_message_id=? ORDER BY a.id LIMIT 64`)
       .all(input.localId,messageId) as any[];
-    for (const item of local) if (isConversationArtifactFileName(item.file_name) && !projected.some(value => value.localArtifactId === item.id)) projected.push({ localArtifactId: item.id, block: {
+    for (const item of local) if (isConversationArtifactFileName(item.file_name) && !matchesProjectedArtifact(projected, item)) projected.push({ localArtifactId: item.id, block: {
       type: 'artifact', artifactId: item.id, name: String(item.file_name).split(/[\\/]/u).at(-1)!.slice(0,128),
       mimeType: 'application/octet-stream', sizeBytes: Number.isSafeInteger(item.size_bytes) && item.size_bytes >= 0 ? String(item.size_bytes) : null,
       availability: item.availability === 'missing' ? 'missing' : 'desktop_only',

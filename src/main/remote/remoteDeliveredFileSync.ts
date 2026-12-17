@@ -9,13 +9,15 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { payloadHash, sameOwner } from './canonical';
-import { bindDesktopToolObserver, DesktopDeliveryEvidence, type DesktopReceipt, desktopRun, receiptCurrent } from './desktopDeliveryEvidence';
-import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, FILE_DELIVERY_PREFIX, newWebsiteDirectory, PartialDeliveryProof, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
+import { bindDesktopToolObserver, DesktopDeliveryEvidence, DesktopDeliveryRollout, type DesktopReceipt, desktopRunOrigin, isExplicitDeliveryEnabled, type LiveDeliveryOrigin, MOBILE_DELIVERY_EVIDENCE_ENV, receiptCurrent } from './desktopDeliveryEvidence';
+import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, FILE_DELIVERY_PREFIX, localDeliveryPath, newWebsiteDirectory, PartialDeliveryProof, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
 import { deliveredToolOutputs, type DeliveryMessage } from './remoteDeliveredToolOutputs';
+import { cleanupEmptyRunArtifactsDir, DeliveryReceiptSource, DeliverySyncEligibility, normalizeDeliveryPathKey, RemoteDeliveryLedger } from './remoteDeliveryLedger';
+import { DeliveryOutcomeState } from './remoteDeliveryOutcome';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot } from './remoteFileSnapshots';
 import { captureRemoteFileTelemetry, RemoteFileTelemetry as Telemetry, remoteFileTelemetryReason } from './remoteFileTelemetry';
-import type { RemoteRun, RemoteStore } from './remoteStore';
+import { LocalDispatchOrigin, type RemoteRun, type RemoteStore } from './remoteStore';
 
 export interface DeliveredFileDependencies {
   store: RemoteStore;
@@ -66,15 +68,53 @@ const deliveryKey = (sessionId: string, runId: string): string => `${FILE_DELIVE
 export class RemoteDeliveredFileSync {
   private readonly pending = new Map<string, PendingRun>();
   private readonly latest = new Map<string, PreparedDelivery[]>();
+  private readonly ledger: RemoteDeliveryLedger;
   constructor(private readonly deps: DeliveredFileDependencies, private readonly prepared?: (sessionId: string, runId: string) => void,
     private readonly desktopEnabled?: () => boolean, private readonly evidenceReady?: () => void) {
+    this.ledger = new RemoteDeliveryLedger(deps.store.db);
     if (desktopEnabled) bindDesktopToolObserver(deps.store, (sessionId, runId, id, type, metadata) =>
       this.pending.get(deliveryKey(sessionId, runId))?.evidence?.observe(id, type, metadata));
   }
 
+  private desktopOrigin(entry: PendingRun): LiveDeliveryOrigin | null {
+    try { return this.desktopEnabled?.() ? desktopRunOrigin(this.deps.store, entry.owner, entry.sessionId, entry.runId) : null; }
+    catch { return null; }
+  }
+
   private desktopAllowed(entry: PendingRun): boolean {
-    try { return !!this.desktopEnabled?.() && desktopRun(this.deps.store, entry.owner, entry.sessionId, entry.runId); }
-    catch { return false; }
+    return this.desktopOrigin(entry) !== null;
+  }
+
+  private explicitPublishAllowed(entry: PendingRun): boolean {
+    if (!isExplicitDeliveryEnabled()) return false;
+    const origin = this.desktopOrigin(entry);
+    if (!origin) return false;
+    if (process.env.LOBSTERAI_DESKTOP_DELIVERY === DesktopDeliveryRollout.Observe) return false;
+    if (origin === LocalDispatchOrigin.Mobile && process.env[MOBILE_DELIVERY_EVIDENCE_ENV] === DesktopDeliveryRollout.Observe) return false;
+    return true;
+  }
+
+  private presentDeclarations(messages: DeliveryMessage[], cwd?: string): string[] {
+    const succeeded = new Set(messages
+      .filter(row => row.type === 'tool_result' && row.metadata.isFinal === true
+        && row.metadata.isError !== true && row.metadata.isStreaming !== true
+        && typeof row.metadata.toolUseId === 'string')
+      .map(row => row.metadata.toolUseId as string));
+    const files: string[] = [];
+    for (const row of messages) {
+      if (row.type !== 'tool_use' || row.metadata.toolName !== 'present'
+        || typeof row.metadata.toolUseId !== 'string' || !succeeded.has(row.metadata.toolUseId)) continue;
+      const input = row.metadata.toolInput as { files?: unknown } | undefined;
+      if (!Array.isArray(input?.files)) continue;
+      for (const item of input.files.slice(0, 8)) {
+        const rawPath = item && typeof item === 'object' ? (item as { path?: unknown }).path : undefined;
+        if (typeof rawPath !== 'string' || !rawPath.trim()) continue;
+        const resolved = localDeliveryPath(rawPath.trim(), false, cwd)
+          ?? (cwd && !path.isAbsolute(rawPath.trim()) ? localDeliveryPath(path.resolve(cwd, rawPath.trim()), false) : null);
+        if (resolved) files.push(resolved);
+      }
+    }
+    return files;
   }
 
   private persistEvidence(entry: PendingRun): void {
@@ -101,6 +141,11 @@ export class RemoteDeliveredFileSync {
     if (this.pending.get(key) !== entry) return;
     if (entry.checkpoint) this.deps.store.remove(entry.checkpoint.key);
     this.pending.delete(key);
+    const active = this.deps.store.run(entry.sessionId);
+    if (!active || active.runId !== entry.runId || terminal.has(active.status)) {
+      this.ledger.deleteForRun(entry.sessionId, entry.runId);
+      void cleanupEmptyRunArtifactsDir(entry.cwd, entry.runId);
+    }
   }
   private finalReply(messages: DeliveryMessage[]): DeliveryMessage | undefined {
     return messages.find(message => message.type === 'assistant' && message.metadata.isThinking !== true
@@ -129,6 +174,8 @@ export class RemoteDeliveredFileSync {
     const final = this.finalReply(messages);
     // Leave no durable directory metadata for ordinary text-only turns.
     if (!final || final.content === null || (!deliveredFileDeclarations(final.content, entry.cwd, true).length
+      && !this.presentDeclarations(messages, entry.cwd).length
+      && !(isExplicitDeliveryEnabled() && this.ledger.hasExplicitDeliveries(sessionId, runId, payloadHash(entry.owner)))
       && ![...deliveredToolOutputs(messages, () => undefined).values()].some(output => output.generatedMedia))) return false;
     const digest = payloadHash(messages);
     const saved: DeliveryCheckpoint = {
@@ -206,9 +253,10 @@ export class RemoteDeliveredFileSync {
         && !!this.runFor(entry),
     };
     this.pending.set(key, entry);
-    if (this.desktopAllowed(entry)) {
+    const runOrigin = this.desktopOrigin(entry);
+    if (runOrigin) {
       entry.evidence = new DesktopDeliveryEvidence(roots.slice(0, 2), () => entry.current() && this.desktopAllowed(entry),
-        file => this.deps.access(file), () => this.persistEvidence(entry));
+        file => this.deps.access(file), () => this.persistEvidence(entry), runOrigin);
     }
     remoteFileDiagnostic('prepare_started', { sessionId, runId: run.runId, rootCount: Math.min(roots.length, 2), asynchronous: observedBefore !== undefined });
     try {
@@ -325,7 +373,8 @@ export class RemoteDeliveredFileSync {
 
   async collect(owner: RemoteOwner, policy: RemoteFilePolicy, current: (sessionId: string) => boolean,
     accept: (sessionId: string, messageId: string, runId: string, filePath: string, snapshot: RemoteFileSnapshot, assert: () => void) => boolean | Promise<boolean>,
-    reject?: (sessionId: string, messageId: string, runId: string, filePath: string, reason: string) => void | boolean): Promise<void> {
+    reject?: (sessionId: string, messageId: string, runId: string, filePath: string, reason: string) => void | boolean,
+    recordOutcome?: (outcome: { sessionId: string; messageId: string; runId: string; filePath: string; sizeBytes: string | null; state: DeliveryOutcomeState; reason: string; explicitDelivery?: true }) => void): Promise<void> {
     if (!policy.features.artifactPublish || !this.deps.recordArtifact) return;
     for (const [key, entry] of [...this.pending].slice(0, MAX_PENDING_RUNS)) {
       const { sessionId } = entry;
@@ -372,25 +421,60 @@ export class RemoteDeliveredFileSync {
           .get(id, sessionId) as { content: string } | undefined;
         return row?.content;
       });
-      const declarations = deliveredFileDeclarations(final.content, entry.cwd, true);
+      const explicitEnabled = isExplicitDeliveryEnabled();
+      const ledgerReceipts = explicitEnabled && this.desktopAllowed(entry)
+        ? this.ledger.listForRun(sessionId, run.runId, payloadHash(owner))
+        : [];
+      const ledgerByPath = new Map(ledgerReceipts.map(item => [normalizeDeliveryPathKey(item.filePath), item]));
+      const declarations: ReturnType<typeof deliveredFileDeclarations> = [];
+      const seenDeclarations = new Set<string>();
+      const addDeclaration = (filePath: string, kind: typeof RemoteFileDeliveryKind[keyof typeof RemoteFileDeliveryKind]): void => {
+        const pathKey = normalizeDeliveryPathKey(filePath);
+        if (seenDeclarations.has(pathKey)) return;
+        seenDeclarations.add(pathKey);
+        declarations.push({ filePath, kind });
+      };
+      for (const receipt of ledgerReceipts) {
+        if (receipt.sourceKind === DeliveryReceiptSource.DeliverTool) {
+          addDeclaration(receipt.filePath, RemoteFileDeliveryKind.Link);
+        }
+      }
+      for (const item of deliveredFileDeclarations(final.content, entry.cwd, true)) {
+        addDeclaration(item.filePath, item.kind);
+      }
+      for (const presentedPath of this.presentDeclarations(messages, entry.cwd)) {
+        addDeclaration(presentedPath, RemoteFileDeliveryKind.Link);
+      }
       // A text-only final reply can accompany a native media card. When the reply selects files, honor that selection.
       if (!declarations.length) {
         for (const [filePath, output] of outputs) {
-          if (output.generatedMedia) declarations.push({ filePath, kind: RemoteFileDeliveryKind.Link });
+          if (output.generatedMedia) addDeclaration(filePath, RemoteFileDeliveryKind.Link);
         }
       }
       remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length,
-        declarationCount: declarations.length, produced: produced || outputs.size > 0, toolOutputCount: outputs.size });
+        declarationCount: declarations.length, produced: produced || outputs.size > 0 || ledgerReceipts.length > 0, toolOutputCount: outputs.size, ledgerCount: ledgerReceipts.length });
       let history: ReturnType<RemoteDeliveredFileSync['deckHistory']> | undefined;
       const messagesByRun = new Map<string, DeliveryMessage[]>();
       // Verify the written report first, irrespective of link order. Only its
       // explicitly declared, same-directory descendants are eligible as attachments.
-      const selected = declarations.slice(0, Math.min(20, policy.limits.maxTaskArtifactCount));
+      const selectionLimit = Math.min(20, policy.limits.maxTaskArtifactCount);
+      const selected = declarations.slice(0, selectionLimit);
+      for (const overflow of declarations.slice(selectionLimit)) {
+        recordOutcome?.({
+          sessionId, messageId: final.id, runId: run.runId, filePath: overflow.filePath, sizeBytes: null,
+          state: DeliveryOutcomeState.Blocked, reason: 'ARTIFACT_COUNT_LIMIT',
+        });
+      }
       const writes = new Map(selected.map(({ filePath }) => [filePath, this.writtenEntry(messages, filePath, entry.cwd)]));
       const attachments = new Map<string, () => boolean>();
       const hasScript = hasSuccessfulFileProducer(messages.filter(row => row.type !== 'tool_use'
         || ['exec', 'bash', 'pwsh'].includes(String(row.metadata.toolName))));
-      selected.sort((a, b) => Number(!!writes.get(b.filePath)) - Number(!!writes.get(a.filePath)));
+      const selectionRank = (filePath: string): number => {
+        if (ledgerByPath.get(normalizeDeliveryPathKey(filePath))?.sourceKind === DeliveryReceiptSource.DeliverTool) return 2;
+        if (writes.get(filePath)) return 1;
+        return 0;
+      };
+      selected.sort((a, b) => selectionRank(b.filePath) - selectionRank(a.filePath));
       for (const delivery of selected) {
         const explicitMedia = delivery.kind === RemoteFileDeliveryKind.Media;
         let filePath = delivery.filePath;
@@ -399,15 +483,45 @@ export class RemoteDeliveredFileSync {
         if (directoryLink) filePath = path.join(filePath, 'index.html');
         const context = { sessionId, runId: run.runId, messageId: final.id, fileKey: remoteFileDiagnosticKey(filePath), explicitMedia };
         const output = explicitMedia ? undefined : outputs.get(filePath);
-        const unavailable = (reason: string): void => {
-          if (entry.current() && current(sessionId) && this.declarationCurrent(sessionId, run.runId, final)
-            && reject?.(sessionId, final.id, run.runId, filePath, reason) === false && this.desktopAllowed(entry)) waiting.set(filePath, reason);
+        const ledgerReceipt = ledgerByPath.get(normalizeDeliveryPathKey(filePath));
+        const isDeliverTool = ledgerReceipt?.sourceKind === DeliveryReceiptSource.DeliverTool;
+        const ledgerEligible = Boolean(
+          ledgerReceipt && ledgerReceipt.syncEligibility === DeliverySyncEligibility.Eligible
+          && this.explicitPublishAllowed(entry),
+        );
+        const ledgerNeedsConfirm = Boolean(
+          isDeliverTool && ledgerReceipt?.syncEligibility === DeliverySyncEligibility.NeedsConfirmation,
+        );
+        const unavailable = (reason: string, sizeBytes: string | null = null, explicitDelivery?: true): void => {
+          if (!entry.current() || !current(sessionId) || !this.declarationCurrent(sessionId, run.runId, final)) return;
+          if (reject?.(sessionId, final.id, run.runId, filePath, reason) === false) {
+            recordOutcome?.({
+              sessionId, messageId: final.id, runId: run.runId, filePath, sizeBytes,
+              state: DeliveryOutcomeState.Blocked, reason,
+              ...(explicitDelivery ? { explicitDelivery: true as const } : {}),
+            });
+            if (this.desktopAllowed(entry)) waiting.set(filePath, reason);
+          }
         };
+        if (ledgerNeedsConfirm && ledgerReceipt) {
+          recordOutcome?.({
+            sessionId, messageId: final.id, runId: run.runId, filePath,
+            sizeBytes: String(ledgerReceipt.sizeBytes),
+            state: DeliveryOutcomeState.NeedsConfirmation, reason: RemoteFileReason.Final,
+            explicitDelivery: true,
+          });
+          remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'DELIVER_NEEDS_CONFIRMATION' });
+          continue;
+        }
         const previousDeck = entry.previous.length > 0 && !explicitMedia && /\.pptx?$/iu.test(filePath);
         const witness = witnessed.get(filePath);
-        const validWitness = (): boolean => !!witness && this.desktopAllowed(entry)
-          && receiptCurrent(this.deps.store, sessionId, run.runId, witness) && !this.claimedByAnotherTask(sessionId, filePath);
-        if (!explicitMedia && !produced && !output && !previousDeck && !witness) {
+        const validWitness = (): boolean => {
+          const origin = this.desktopOrigin(entry);
+          return !!witness && !!origin
+            && receiptCurrent(this.deps.store, sessionId, run.runId, witness, origin)
+            && !this.claimedByAnotherTask(sessionId, filePath);
+        };
+        if (!explicitMedia && !produced && !output && !previousDeck && !witness && !ledgerEligible) {
           if (this.desktopAllowed(entry)) unavailable(RemoteFileReason.Final);
           remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' });
           continue;
@@ -421,8 +535,11 @@ export class RemoteDeliveredFileSync {
           : parentCurrent ? PartialDeliveryProof.Attachment : undefined;
         const partial = proof && !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep));
         let usedWitness = false;
+        let usedLedger = false;
         const valid = (): boolean => entry.current() && current(sessionId)
           && (!usedWitness || validWitness())
+          && (!usedLedger || (this.explicitPublishAllowed(entry)
+            && (ledgerReceipt?.sourceKind === DeliveryReceiptSource.HookEdit || !this.claimedByAnotherTask(sessionId, filePath))))
           && this.runFor(entry)?.finishedAt === run.finishedAt
           && this.declarationCurrent(sessionId, run.runId, final)
           && (!partial || !this.claimedByAnotherTask(sessionId, filePath))
@@ -451,8 +568,31 @@ export class RemoteDeliveredFileSync {
           const lease = this.deps.access(filePath);
           const assert = (): void => { if (!valid()) throw new Error(RemoteFileReason.Access); lease.assertAllowed(); };
           assert();
-          let receipt = (explicitMedia || produced || output) ? await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia || continuedWebsite && !!verifiedWrite,
-            reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile ? 'written' : 'created', proof) : null;
+          let receipt: Awaited<ReturnType<typeof changedDeliveredFile>> = null;
+          if (ledgerEligible && ledgerReceipt) {
+            const ledgerProof = ledgerReceipt.sourceKind === DeliveryReceiptSource.HookCreate
+              ? PartialDeliveryProof.Produced
+              : PartialDeliveryProof.Written;
+            const candidate = await changedDeliveredFile(
+              entry.baseline, filePath, finishedAt + 1, valid, false, undefined, 'written', ledgerProof,
+            );
+            if (candidate) {
+              const crossTaskBlocked = ledgerReceipt.sourceKind !== DeliveryReceiptSource.HookEdit
+                && this.claimedByAnotherTask(sessionId, filePath);
+              if (crossTaskBlocked) {
+                if (isDeliverTool) { unavailable(RemoteFileReason.Final, candidate.sizeBytes, true); continue; }
+              } else if (candidate.identity !== ledgerReceipt.fileIdentity) {
+                if (isDeliverTool) { unavailable(RemoteFileReason.Source, candidate.sizeBytes, true); continue; }
+              } else {
+                usedLedger = true;
+                receipt = candidate;
+              }
+            }
+          }
+          if (!receipt && (explicitMedia || produced || output)) {
+            receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia || continuedWebsite && !!verifiedWrite,
+              reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile ? 'written' : 'created', proof);
+          }
           if (!receipt && previousDeck) {
             history ??= this.deckHistory(sessionId, entry);
             for (const { delivery: previous, finishedAt: previousFinish } of history) {
@@ -488,12 +628,15 @@ export class RemoteDeliveredFileSync {
           const detectedType = negotiated?.previewKind ?? getLibraryArtifactTypeForExtension(path.extname(filePath));
           const policyReason = remoteFileRule(policy, name, receipt.sizeBytes, true);
           if (!detectedType || policyReason) {
-            unavailable(policyReason || RemoteFileReason.Type);
+            unavailable(policyReason || RemoteFileReason.Type, receipt.sizeBytes, isDeliverTool || undefined);
             remoteFileDiagnostic('delivery_skipped', { ...context, reason: policyReason || 'ARTIFACT_TYPE_UNKNOWN' }); continue;
           }
           snapshot = await captureRemoteFileSnapshot(filePath, this.deps.cacheRoot, owner, Number(receipt.sizeBytes), assert, previewRequiresUtf8(negotiated?.previewKind, name));
           assert();
           if (snapshot.identity !== receipt.identity) throw new Error(RemoteFileReason.Source);
+          if (usedLedger && (!ledgerReceipt || snapshot.sha256 !== ledgerReceipt.sha256)) {
+            unavailable(RemoteFileReason.Source, snapshot.sizeBytes, isDeliverTool || undefined); continue;
+          }
           if (usedWitness && (!witness?.sha256 || snapshot.sha256 !== witness.sha256)) {
             unavailable(RemoteFileReason.Source); continue;
           }

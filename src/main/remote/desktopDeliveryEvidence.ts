@@ -16,6 +16,9 @@ const shells = new Set<string>([Tool.Bash, Tool.Pwsh, Tool.Exec]);
 const maximum = 20;
 const supported = /\.(?:pptx|docx|xlsx|pdf|png|jpe?g|webp|mp4|mov|webm|srt|vtt|md|txt|csv)$/iu;
 export const DesktopDeliveryRollout = { Off: 'off', Observe: 'observe' } as const;
+export const MOBILE_DELIVERY_EVIDENCE_ENV = 'LOBSTERAI_MOBILE_DELIVERY_EVIDENCE' as const;
+export const EXPLICIT_DELIVERY_ENV = 'LOBSTERAI_EXPLICIT_DELIVERY' as const;
+export type LiveDeliveryOrigin = typeof LocalDispatchOrigin.Local | typeof LocalDispatchOrigin.Mobile;
 type Metadata = Record<string, unknown>;
 // Match CoworkStore's persisted metadata when the runtime omits optional fields such as seq.
 const storedMetadataHash = (metadata: Metadata): string => payloadHash(JSON.parse(JSON.stringify(metadata)));
@@ -32,13 +35,26 @@ export async function observeDesktopTool(store: RemoteStore, sessionId: string, 
   catch { remoteFileDiagnostic('desktop_probe_failed', { sessionId, runId }); }
 }
 
-export function desktopRun(store: RemoteStore, owner: RemoteOwner, sessionId: string, runId: string): boolean {
-  if (process.env.LOBSTERAI_DESKTOP_DELIVERY === DesktopDeliveryRollout.Off) return false;
+export function isExplicitDeliveryEnabled(): boolean {
+  return process.env[EXPLICIT_DELIVERY_ENV] !== DesktopDeliveryRollout.Off;
+}
+
+/** Returns the committed origin (`local` or `mobile`) when live observation is permitted for this run. */
+export function desktopRunOrigin(store: RemoteStore, owner: RemoteOwner, sessionId: string, runId: string): LiveDeliveryOrigin | null {
+  if (process.env.LOBSTERAI_DESKTOP_DELIVERY === DesktopDeliveryRollout.Off) return null;
   const target = activeRemoteSyncTargetContext(store, owner);
-  return !isCloudSyncExcludedSession(store.db, sessionId)
-    && (!target || store.get('syncRunTarget:' + runId) === target.targetId)
-    && !!store.db.prepare('SELECT 1 FROM local_execution_origin WHERE session_id=? AND run_id=? AND origin=? AND owner_hash=?')
-      .get(sessionId, runId, LocalDispatchOrigin.Local, payloadHash(owner));
+  if (isCloudSyncExcludedSession(store.db, sessionId)
+    || (target && store.get('syncRunTarget:' + runId) !== target.targetId)) return null;
+  const row = store.db.prepare('SELECT origin FROM local_execution_origin WHERE session_id=? AND run_id=? AND origin IN (?,?) AND owner_hash=?')
+    .get(sessionId, runId, LocalDispatchOrigin.Local, LocalDispatchOrigin.Mobile, payloadHash(owner)) as { origin: LiveDeliveryOrigin } | undefined;
+  if (!row) return null;
+  if (row.origin === LocalDispatchOrigin.Mobile && process.env[MOBILE_DELIVERY_EVIDENCE_ENV] === DesktopDeliveryRollout.Off) return null;
+  return row.origin;
+}
+
+/** Allows live observation only for committed local or mobile runs of the active owner and sync target. */
+export function desktopRun(store: RemoteStore, owner: RemoteOwner, sessionId: string, runId: string): boolean {
+  return desktopRunOrigin(store, owner, sessionId, runId) !== null;
 }
 
 interface Target { file: string; expected?: string }
@@ -48,11 +64,34 @@ export interface DesktopReceipt {
   call: string; result: string; callHash: string; resultHash: string;
 }
 
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = '', quote: '"' | '\'' | '' = '';
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === '\'') { quote = ch; current += ch; continue; }
+    if (ch === ';' || ch === '\n' || ch === '|') {
+      segments.push(current); current = '';
+      if (ch === '|' && command[i + 1] === '|') i++;
+      continue;
+    }
+    if (ch === '&' && command[i + 1] === '&') { segments.push(current); current = ''; i++; continue; }
+    current += ch;
+  }
+  if (current) segments.push(current);
+  return segments;
+}
+
 // A literal output argument only selects a path to observe. Never evaluate shell text or trust stdout.
 export function desktopOutputTargets(command: string, cwd: string, roots: string[]): Target[] {
   if (!command || command.length > 32768 || command.includes('\0')) return [];
   const targets = new Map<string, Target>();
-  for (const segment of command.split(/(?:&&|\|\||[;\n])/u).slice(0, 32)) {
+  for (const segment of splitShellSegments(command).slice(0, 32)) {
     const argv = Array.from(segment.matchAll(/"([^"\n]*)"|'([^'\n]*)'|[^\s"']+/gu), m => m[1] ?? m[2] ?? m[0]);
     if (argv[0] === '&') argv.shift();
     const program = path.basename(argv[0] || '');
@@ -90,7 +129,8 @@ export class DesktopDeliveryEvidence {
   private readonly waiting = new Set<Promise<void>>();
   private readonly records = new Map<string, DesktopReceipt>();
   constructor(private readonly roots: string[], private readonly current: () => boolean,
-    private readonly access: (file: string) => { assertAllowed(): void }, private readonly changed: () => void) {}
+    private readonly access: (file: string) => { assertAllowed(): void }, private readonly changed: () => void,
+    private readonly origin?: LiveDeliveryOrigin) {}
 
   observe(id: string, type: string, metadata: Metadata): Promise<void> | undefined {
     const token = metadata.toolUseId;
@@ -142,17 +182,20 @@ export class DesktopDeliveryEvidence {
           () => { lease.assertAllowed(); return this.current(); });
         if (!this.current() || target.expected && sha256 !== target.expected) continue;
         this.records.set(file, { file, identity, sha256, call: call.id, callHash: call.metadata, result, resultHash });
-        remoteFileDiagnostic('desktop_write_observed', { fileKey: remoteFileDiagnosticKey(file) });
-      } catch { remoteFileDiagnostic('desktop_write_unverified', { fileKey: remoteFileDiagnosticKey(file) }); }
+        remoteFileDiagnostic('desktop_write_observed', { fileKey: remoteFileDiagnosticKey(file), ...(this.origin ? { origin: this.origin } : {}) });
+      } catch { remoteFileDiagnostic('desktop_write_unverified', { fileKey: remoteFileDiagnosticKey(file), ...(this.origin ? { origin: this.origin } : {}) }); }
     }
   }
   receipts(): DesktopReceipt[] { return [...this.records.values()]; }
   get pending(): boolean { return this.waiting.size !== 0; }
 }
 
-export function receiptCurrent(store: RemoteStore, sessionId: string, runId: string, receipt: DesktopReceipt): boolean {
+export function receiptCurrent(store: RemoteStore, sessionId: string, runId: string, receipt: DesktopReceipt, origin?: LiveDeliveryOrigin): boolean {
   if (process.env.LOBSTERAI_DESKTOP_DELIVERY === DesktopDeliveryRollout.Observe || !receipt.call || !receipt.result
     || typeof receipt.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(receipt.sha256)) return false;
+  const resolvedOrigin = origin ?? (store.db.prepare('SELECT origin FROM local_execution_origin WHERE session_id=? AND run_id=?')
+    .get(sessionId, runId) as { origin?: string } | undefined)?.origin;
+  if (resolvedOrigin === LocalDispatchOrigin.Mobile && process.env[MOBILE_DELIVERY_EVIDENCE_ENV] === DesktopDeliveryRollout.Observe) return false;
   const rows = store.db.prepare('SELECT id,type,metadata FROM cowork_messages WHERE session_id=? AND id IN (?,?) AND length(metadata)<=65536')
     .all(sessionId, receipt.call, receipt.result) as Array<{ id: string; type: string; metadata: string }>;
   return rows.length === 2 && rows.every(row => {

@@ -22,17 +22,32 @@ import { RemoteFileCapability } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { AuthSessionManager } from '../libs/authSessionManager';
 import { buildBlankSlidesBytes } from '../office/blankDocuments';
-import { DesktopDeliveryRollout, DesktopDeliveryTool, observeDesktopTool } from './desktopDeliveryEvidence';
+import { payloadHash } from './canonical';
+import {
+  DesktopDeliveryRollout,
+  DesktopDeliveryTool,
+  EXPLICIT_DELIVERY_ENV,
+  MOBILE_DELIVERY_EVIDENCE_ENV,
+  observeDesktopTool,
+} from './desktopDeliveryEvidence';
 import { captureDesktopInput } from './desktopInputMetadata';
 import { RemoteBridge } from './remoteBridge';
+import {
+  DeliveryReceiptSource,
+  DeliverySyncEligibility,
+  RemoteDeliveryLedger,
+} from './remoteDeliveryLedger';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import * as documentPreviewOnly from './remoteDocumentPreviewOnly';
 import { RemoteFileContextRequired, RemoteFileRetryPhase, RemoteFileWriterStale } from './remoteFileRetry';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
 import { RemoteFileSync } from './remoteFileSync';
 import { projectLiveMessage } from './remoteLiveProjection';
 import { RemoteNetworkTransport } from './remoteNetworkTransport';
-import { RemoteStore } from './remoteStore';
+import { LocalDispatchOrigin, RemoteStore } from './remoteStore';
 import * as workerPaths from './remoteWorkerPath';
+
+type LocalDispatchOriginValue = typeof LocalDispatchOrigin[keyof typeof LocalDispatchOrigin];
 
 const owner = { userId: 'A', scopeKey: 'personal' };
 const disposable: Array<() => void> = [];
@@ -47,7 +62,7 @@ function folder(): string { const result = fs.realpathSync(fs.mkdtempSync(path.j
 const ok = (data: unknown): Response => new Response(JSON.stringify({ code: 0, data }));
 function fixture(sealedProducer = true, deliveries = false, fileName = 'report.md', partBytes = 4194304,
   partTransport?: (pathname: string, init: RequestInit) => Promise<Response>,
-  dispatch?: { phone: boolean; mobileSession: boolean }) {
+  dispatch?: { phone: boolean; mobileSession: boolean; origin?: LocalDispatchOriginValue | null }) {
   const directory = folder(), source = path.join(directory, fileName), cache = path.join(directory, 'cache'); fs.writeFileSync(source, 'first');
   const db = new Database(':memory:'); disposable.push(() => db.close());
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT,model_override TEXT,thinking_level TEXT);
@@ -60,6 +75,27 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
   store.beginRun('s', 'run1', dispatch?.phone ? 'command1' : null);
   if (dispatch) {
     if (!dispatch.phone) store.prepareLocalDispatch('s', { prompt: 'test' });
+    else if (dispatch.origin === undefined) {
+      const cmdRequest = { commandId: 'command1', type: 'send_message', payload: { prompt: 'continue' } };
+      const operation = { owner, commandId: 'command1', requestHash: payloadHash(cmdRequest), sessionId: 's', runId: 'run1', phase: 'executing', inboxKey: 'inbox:command1' };
+      store.transaction(() => {
+        store.bindRemote('s', 'remote-s', 'pc');
+        store.put(operation.inboxKey, {
+          owner, localSessionId: 's', remoteSessionId: 'remote-s', runId: 'run1', state: 'executing', result: null,
+          command: { commandId: 'command1', runId: 'run1', type: 'send_message', request: cmdRequest, requestHash: payloadHash(cmdRequest),
+            claimId: 'claim1', claimToken: 'permit1', claimUntil: '2099-01-01T00:00:00Z' },
+        });
+        store.recordCommittedExecution('command1', operation, {
+          version: 1, sequence: 1, operationId: 'command1', operationDigest: payloadHash(operation),
+          previousDigest: '0'.repeat(64), recordDigest: 'a'.repeat(64), identityDigest: 'b'.repeat(64),
+        });
+      });
+      expect(db.prepare("SELECT origin FROM local_execution_origin WHERE session_id='s' AND run_id='run1'").get())
+        .toEqual({ origin: LocalDispatchOrigin.Mobile });
+    } else if (dispatch.origin !== null) {
+      db.prepare('INSERT INTO local_execution_origin VALUES (?,?,?,?,?)')
+        .run('s', 'run1', dispatch.origin, payloadHash(owner), '{}');
+    }
     store.markRunDispatched('s');
   }
   store.transaction(() => {
@@ -1914,13 +1950,18 @@ describe('desktop file delivery stays scoped to the current turn', () => {
   const request = { expectedAccountEpoch: 'account-a', sessionId: 's' };
   const list = { ...request, action: DesktopDeliveryAction.List } as const;
 
-  async function run(options: { phone?: boolean; mobileSession?: boolean; cloudOff?: boolean; script?: boolean;
+  async function run(options: { phone?: boolean; mobileSession?: boolean; origin?: LocalDispatchOriginValue | null;
+    wrongOriginOwner?: boolean; cloudOff?: boolean; script?: boolean;
     alreadyExists?: boolean; fakeDigest?: boolean; late?: boolean; omitLive?: boolean; count?: number;
     reconnect?: boolean; followUp?: boolean; afterWrite?: 'mutate' | 'link' | 'revoke' | 'edit-call' | 'other-task' | 'long';
     partBytes?: number; failed?: boolean; unselected?: boolean } = {}) {
     const f = fixture(false, true, 'final.pptx', options.partBytes ?? 4194304, undefined,
-      { phone: !!options.phone, mobileSession: !!options.mobileSession });
+      { phone: !!options.phone, mobileSession: !!options.mobileSession, origin: options.origin });
     const { db, store, source } = f;
+    if (options.wrongOriginOwner) {
+      db.prepare("UPDATE local_execution_origin SET owner_hash=? WHERE session_id='s' AND run_id='run1'")
+        .run(payloadHash({ userId: 'B', scopeKey: 'personal' }));
+    }
     db.exec("ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; UPDATE library_artifact_sessions SET relation_kind='referenced'");
     if (options.late) db.exec('DELETE FROM library_artifact_sessions');
     const bytes = Buffer.from(buildBlankSlidesBytes());
@@ -1973,7 +2014,9 @@ describe('desktop file delivery stays scoped to the current turn', () => {
   }
 
   it.each([{ late: true }, { mobileSession: true }, { count: 256 }, { script: true }, { count: 10000 },
-    { reconnect: true }, { followUp: true }, { afterWrite: 'long' as const }, { phone: true, count: 256 }])(
+    { reconnect: true }, { followUp: true }, { afterWrite: 'long' as const }, { phone: true },
+    { phone: true, mobileSession: true }, { phone: true, mobileSession: true, late: true }, { phone: true, script: true },
+    { phone: true, count: 256 }, { phone: true, count: 10000 }, { phone: true, reconnect: true }, { phone: true, followUp: true }])(
     'delivers only once under the existing cloud sync setting %j', async options => {
       const { f, bytes } = await run(options);
       expect(f.uploads.size).toBe(1);
@@ -1981,17 +2024,20 @@ describe('desktop file delivery stays scoped to the current turn', () => {
       expect(f.jobs()[0].completedPublications).toHaveLength(1);
       expect(f.jobs()[0].references.m1.runId).toBe('run1');
     });
-  it.each([{ phone: true }, { phone: true, mobileSession: true }, { alreadyExists: true }, { cloudOff: true },
+  it.each([{ phone: true, origin: null }, { phone: true, origin: LocalDispatchOrigin.Im },
+    { phone: true, origin: LocalDispatchOrigin.Cron }, { phone: true, origin: LocalDispatchOrigin.Unknown },
+    { phone: true, wrongOriginOwner: true }, { alreadyExists: true }, { cloudOff: true },
     { omitLive: true }, { fakeDigest: true }, { afterWrite: 'mutate' as const }, { afterWrite: 'link' as const },
     { afterWrite: 'edit-call' as const }, { afterWrite: 'revoke' as const }, { afterWrite: 'other-task' as const },
     { failed: true }, { unselected: true }])('does not expand admission for %j', async options => {
     expect((await run(options)).f.uploads.size).toBe(0);
   });
-  it.each(Object.values(DesktopDeliveryRollout))('keeps the operational rollback mode %s independent of settings', async mode => {
-    vi.stubEnv('LOBSTERAI_DESKTOP_DELIVERY', mode);
-    try { expect((await run()).f.uploads.size).toBe(0); }
-    finally { vi.unstubAllEnvs(); }
-  });
+  it.each(Object.values(DesktopDeliveryRollout).flatMap(mode => [{ mode, phone: false }, { mode, phone: true }]))(
+    'keeps the operational rollback mode %j independent of settings', async ({ mode, phone }) => {
+      vi.stubEnv('LOBSTERAI_DESKTOP_DELIVERY', mode);
+      try { expect((await run({ phone, mobileSession: phone })).f.uploads.size).toBe(0); }
+      finally { vi.unstubAllEnvs(); }
+    });
   it.each([false, true])('preserves the phone report and four charts in a phone-created session %s', async mobileSession => {
     const f = fixture(false, true, 'report.md', 4194304, undefined, { phone: true, mobileSession });
     const root = path.dirname(f.source);
@@ -2038,8 +2084,8 @@ describe('desktop file delivery stays scoped to the current turn', () => {
       expect(f.bytes.get(job.references.m1.latest.assetId)).toEqual(job.localArtifactId === 'local' ? Buffer.from(report) : png);
     }
   });
-  it('retains an explanation for late cards and lets the owner explicitly send the current version once', async () => {
-    const { f, bytes } = await run({ omitLive: true, late: true });
+  it.each([false, true])('retains an explanation for late cards and lets the owner explicitly send the current version once (phone=%s)', async phone => {
+    const { f, bytes } = await run({ phone, mobileSession: phone, omitLive: true, late: true });
     expect(f.jobs()[0]?.rejectedMessages?.m1?.reason).toBe(RemoteFileReason.Final);
     const ticket = (await f.delivery(list)).items?.[0]?.ticket;
     expect(ticket).toBeTruthy();
@@ -2101,5 +2147,210 @@ describe('desktop file delivery stays scoped to the current turn', () => {
     expect((await f.delivery({ ...request, expectedAccountEpoch, action: DesktopDeliveryAction.Send, ticket: ticket! })).state)
       .not.toBe(DesktopDeliveryState.Queued);
     await f.tick(); expect(f.uploads.size).toBe(0);
+  });
+
+  it.each(Object.values(DesktopDeliveryRollout))(
+    'blocks mobile evidence only when LOBSTERAI_MOBILE_DELIVERY_EVIDENCE=%s', async mode => {
+      vi.stubEnv(MOBILE_DELIVERY_EVIDENCE_ENV, mode);
+      try {
+        expect((await run({ phone: true, mobileSession: true })).f.uploads.size).toBe(0);
+        expect((await run({ phone: false, mobileSession: false })).f.uploads.size).toBe(1);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+  it('publishes an eligible deliver_tool receipt in a >256 directory without a markdown link', async () => {
+    const f = fixture(false, true, 'deck.pptx', 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+    const root = path.dirname(f.source);
+    const bytes = Buffer.from(buildBlankSlidesBytes());
+    fs.unlinkSync(f.source);
+    for (let i = fs.readdirSync(root).length; i < 257; i++) fs.writeFileSync(path.join(root, 'n' + i), '');
+    await f.tick();
+    await f.prepareDelivery();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    fs.writeFileSync(f.source, bytes);
+    const stat = fs.statSync(f.source);
+    const identity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const ledger = new RemoteDeliveryLedger(f.db);
+    ledger.record({
+      receiptId: 'rec-1',
+      sessionId: 's',
+      runId: 'run1',
+      callId: 'c-deliver',
+      ownerHash: payloadHash(owner),
+      origin: LocalDispatchOrigin.Mobile,
+      filePath: f.source,
+      fileIdentity: identity,
+      sizeBytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      sourceKind: DeliveryReceiptSource.DeliverTool,
+      syncEligibility: DeliverySyncEligibility.Eligible,
+    });
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_messages SET content='Finished without link',sequence=10 WHERE id='m1'").run();
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    f.store.updateRun('s', 'succeeded');
+    await f.tick(); await f.tick();
+    expect(f.uploads.size).toBe(1);
+    expect(f.bytes.get('asset1')).toEqual(bytes);
+    expect(ledger.listForRun('s', 'run1', payloadHash(owner))).toEqual([]);
+  });
+
+  it('does not auto-upload a needs_confirmation deliver_tool receipt even in a <=256 directory', async () => {
+    const f = fixture(false, true, 'copy.pptx', 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+    const bytes = Buffer.from(buildBlankSlidesBytes());
+    fs.unlinkSync(f.source);
+    await f.tick();
+    await f.prepareDelivery();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    fs.writeFileSync(f.source, bytes);
+    const stat = fs.statSync(f.source);
+    const ledger = new RemoteDeliveryLedger(f.db);
+    ledger.record({
+      receiptId: 'rec-nc',
+      sessionId: 's',
+      runId: 'run1',
+      callId: 'c-deliver',
+      ownerHash: payloadHash(owner),
+      origin: LocalDispatchOrigin.Mobile,
+      filePath: f.source,
+      fileIdentity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
+      sizeBytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      sourceKind: DeliveryReceiptSource.DeliverTool,
+      syncEligibility: DeliverySyncEligibility.NeedsConfirmation,
+    });
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_messages SET content='[copy](./copy.pptx)',sequence=10 WHERE id='m1'").run();
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    f.store.updateRun('s', 'succeeded');
+    await f.tick(); await f.tick();
+    expect(f.uploads.size).toBe(0);
+    const rev = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
+    const live = projectLiveMessage(f.db, {
+      database: '',
+      localId: 's',
+      sessionId: f.store.sync('s')!.session_id,
+      deviceId: 'pc',
+      owner,
+      objectId: 'm1',
+      revision: String(rev.revision),
+      environment: 'https://example.invalid',
+    });
+    const blocks = live?.payload.blocks.filter((block: { type: string }) => block.type === 'artifact') ?? [];
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({ name: 'copy.pptx', availability: 'desktop_only' });
+    expect('reason' in blocks[0]).toBe(false);
+  });
+
+  it('publishes an edited pre-existing file via hook_edit in a >256 directory and honors LOBSTERAI_EXPLICIT_DELIVERY=off', async () => {
+    const runHookEdit = async () => {
+      const f = fixture(false, true, 'existing.pptx', 4194304, undefined, { phone: true, mobileSession: true });
+      f.db.exec("ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; UPDATE library_artifact_sessions SET relation_kind='referenced'");
+      const root = path.dirname(f.source);
+      const initial = Buffer.from(buildBlankSlidesBytes());
+      fs.writeFileSync(f.source, initial);
+      for (let i = fs.readdirSync(root).length; i < 257; i++) fs.writeFileSync(path.join(root, 'e' + i), '');
+      await f.tick();
+      await f.prepareDelivery();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const updated = Buffer.concat([initial, Buffer.from('v2')]);
+      fs.writeFileSync(f.source, updated);
+      const stat = fs.statSync(f.source);
+      new RemoteDeliveryLedger(f.db).record({
+        receiptId: 'rec-edit',
+        sessionId: 's',
+        runId: 'run1',
+        callId: 'c-edit',
+        ownerHash: payloadHash(owner),
+        origin: LocalDispatchOrigin.Mobile,
+        filePath: f.source,
+        fileIdentity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
+        sizeBytes: updated.length,
+        sha256: createHash('sha256').update(updated).digest('hex'),
+        sourceKind: DeliveryReceiptSource.HookEdit,
+        syncEligibility: DeliverySyncEligibility.Eligible,
+      });
+      f.store.transaction(() => {
+        f.db.prepare("UPDATE cowork_messages SET content='[deck](./existing.pptx)',sequence=10 WHERE id='m1'").run();
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      f.store.updateRun('s', 'succeeded');
+      await f.tick(); await f.tick();
+      return { f, updated };
+    };
+
+    const enabled = await runHookEdit();
+    expect(enabled.f.uploads.size).toBe(1);
+    expect(enabled.f.bytes.get('asset1')).toEqual(enabled.updated);
+
+    vi.stubEnv(EXPLICIT_DELIVERY_ENV, DesktopDeliveryRollout.Off);
+    try {
+      expect((await runHookEdit()).f.uploads.size).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('projects blocked unindexed outcomes immediately and reconciles after restart without duplicates', async () => {
+    const f = fixture(false, true, 'late.pptx', 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+    const root = path.dirname(f.source);
+    const bytes = Buffer.from(buildBlankSlidesBytes());
+    fs.unlinkSync(f.source);
+    for (let i = fs.readdirSync(root).length; i < 257; i++) fs.writeFileSync(path.join(root, 'l' + i), '');
+    await f.tick();
+    await f.prepareDelivery();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    fs.writeFileSync(f.source, bytes);
+    const stat = fs.statSync(f.source);
+    f.db.prepare("UPDATE library_local_artifacts SET path_key=?,file_identity=?,size_bytes=? WHERE id='local'")
+      .run(f.source, `${stat.dev}:${stat.ino}:${Math.trunc(stat.birthtimeMs)}`, bytes.length);
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_messages SET content='[slides](./late.pptx)',sequence=10 WHERE id='m1'").run();
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    f.store.updateRun('s', 'succeeded');
+    await f.tick(); await f.tick();
+
+    expect(f.store.entries(FILE_DELIVERY_OUTCOME_PREFIX)).toHaveLength(1);
+    const revBefore = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
+    const beforeIndex = projectLiveMessage(f.db, {
+      database: '',
+      localId: 's',
+      sessionId: f.store.sync('s')!.session_id,
+      deviceId: 'pc',
+      owner,
+      objectId: 'm1',
+      revision: String(revBefore.revision),
+      environment: 'https://example.invalid',
+    });
+    expect(beforeIndex?.payload.blocks.filter((b: { type: string }) => b.type === 'artifact')).toEqual([
+      expect.objectContaining({ name: 'late.pptx', availability: 'desktop_only', reason: RemoteFileReason.Final }),
+    ]);
+
+    // Drop in-memory waiting map via reconnect, then let library_artifact_sessions arrive late.
+    f.reconnect();
+    f.db.exec("INSERT OR IGNORE INTO library_artifact_sessions VALUES('local','s','m1','referenced')");
+    await f.tick(); await f.tick();
+    expect(f.store.entries(FILE_DELIVERY_OUTCOME_PREFIX)).toHaveLength(0);
+    expect(f.jobs()[0]?.rejectedMessages?.m1?.reason).toBe(RemoteFileReason.Final);
+    const revAfter = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
+    const afterIndex = projectLiveMessage(f.db, {
+      database: '',
+      localId: 's',
+      sessionId: f.store.sync('s')!.session_id,
+      deviceId: 'pc',
+      owner,
+      objectId: 'm1',
+      revision: String(revAfter.revision),
+      environment: 'https://example.invalid',
+    });
+    expect(afterIndex?.payload.blocks.filter((b: { type: string }) => b.type === 'artifact')).toHaveLength(1);
   });
 });

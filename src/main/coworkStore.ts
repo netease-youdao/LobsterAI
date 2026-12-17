@@ -117,6 +117,7 @@ import { sameOwner } from './remote/canonical';
 import { DesktopDeliveryTool, observeDesktopTool } from './remote/desktopDeliveryEvidence';
 import { retryLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
 import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
+import { deleteDeliveryReceiptsForSessions } from './remote/remoteDeliveryLedger';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
 import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
 import { RemoteStore } from './remote/remoteStore';
@@ -2083,6 +2084,7 @@ export class CoworkStore {
     if (hasScheduledArchivesTable) {
       this.db.prepare(`DELETE FROM cowork_scheduled_session_archives WHERE session_id IN (${placeholders})`).run(...ids);
     }
+    deleteDeliveryReceiptsForSessions(this.db, ids);
     this.db.prepare(`DELETE FROM cowork_sessions WHERE id IN (${placeholders})`).run(...ids);
     const affectedArtifactIds = affectedArtifactRows.map(row => row.artifact_id);
     this.sessionProjectionNotifications.recordDeletion(ids, affectedArtifactIds);

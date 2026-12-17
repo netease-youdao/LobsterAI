@@ -6,6 +6,7 @@ import { RemoteEnvironment, sameRemoteEnvironment } from '../../shared/remote/en
 import { RemoteRetention } from '../../shared/remote/retention';
 import { parseRemoteSyncTarget } from '../../shared/remote/syncTarget';
 import { payloadHash, stableJson } from './canonical';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import { RemoteSyncStateError } from './remoteRetention';
 import type { RemoteStore } from './remoteStore';
 
@@ -16,6 +17,7 @@ const StatePrefix = {
   Connection: 'deviceConnection:',
   DeletionCapability: 'deletionCapability:',
   FileOutput: 'fileOutput:',
+  FileDeliveryOutcome: FILE_DELIVERY_OUTCOME_PREFIX,
   DesktopAsset: 'desktopAsset:',
   FileBoundary: 'fileTerminalBoundary:',
   LocalDeletion: 'localGcDeleted:',
@@ -107,9 +109,11 @@ export function migrateVerifiedRemoteTargetFileRouting(store: Pick<RemoteStore, 
         && (row.sync_environment === context.targetId || row.sync_environment !== null && aliases.has(row.sync_environment)));
     const byId = new Map(sessions.map(row => [row.local_id, row]));
     if (!byId.size) return;
-    const filePrefix = `${StatePrefix.FileOutput}${createHash('sha256')
-      .update(JSON.stringify([context.targetId, context.owner, context.deviceId])).digest('hex')}:`;
-    for (const prefix of [StatePrefix.FileOutput, StatePrefix.DesktopAsset, StatePrefix.FileBoundary]) {
+    const scopeHex = createHash('sha256')
+      .update(JSON.stringify([context.targetId, context.owner, context.deviceId])).digest('hex');
+    const filePrefix = `${StatePrefix.FileOutput}${scopeHex}:`;
+    const outcomePrefix = `${StatePrefix.FileDeliveryOutcome}${scopeHex}:`;
+    for (const prefix of [StatePrefix.FileOutput, StatePrefix.FileDeliveryOutcome, StatePrefix.DesktopAsset, StatePrefix.FileBoundary]) {
       const rows = store.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<?').all(prefix, `${prefix}\uffff`) as StateRow[];
       for (const row of rows) {
         const value = parse(row.value);
@@ -123,6 +127,10 @@ export function migrateVerifiedRemoteTargetFileRouting(store: Pick<RemoteStore, 
           if (typeof value.localArtifactId !== 'string' || !/^fileOutput:[a-f0-9]{64}:/u.test(row.key)
             || row.key.slice(row.key.indexOf(':', prefix.length) + 1) !== `${localId}:${value.localArtifactId}`) continue;
           destination = `${filePrefix}${localId}:${value.localArtifactId}`;
+        } else if (prefix === StatePrefix.FileDeliveryOutcome) {
+          if (typeof value.messageId !== 'string' || !/^fileDeliveryOutcome:[a-f0-9]{64}:/u.test(row.key)
+            || row.key.slice(row.key.indexOf(':', prefix.length) + 1) !== `${localId}:${value.messageId}`) continue;
+          destination = `${outcomePrefix}${localId}:${value.messageId}`;
         }
         const serialized = stableJson({ ...value, environment: context.targetId });
         const existing = store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(destination) as { value: string } | undefined;
@@ -259,9 +267,11 @@ export function migrateRemoteEnvironment(store: Pick<RemoteStore, 'db'>, context
       }
     }
 
-    const filePrefix = `${StatePrefix.FileOutput}${createHash('sha256')
-      .update(JSON.stringify([context.environment, context.owner, context.deviceId])).digest('hex')}:`;
-    if (byId.size) for (const prefix of [StatePrefix.FileOutput, StatePrefix.DesktopAsset, StatePrefix.FileBoundary, StatePrefix.LocalDeletion, StatePrefix.Import]) {
+    const envScopeHex = createHash('sha256')
+      .update(JSON.stringify([context.environment, context.owner, context.deviceId])).digest('hex');
+    const filePrefix = `${StatePrefix.FileOutput}${envScopeHex}:`;
+    const outcomePrefix = `${StatePrefix.FileDeliveryOutcome}${envScopeHex}:`;
+    if (byId.size) for (const prefix of [StatePrefix.FileOutput, StatePrefix.FileDeliveryOutcome, StatePrefix.DesktopAsset, StatePrefix.FileBoundary, StatePrefix.LocalDeletion, StatePrefix.Import]) {
       const rows = db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<?').all(prefix, `${prefix}\uffff`) as StateRow[];
       for (const row of rows) {
         const value = parse(row.value);
@@ -277,6 +287,10 @@ export function migrateRemoteEnvironment(store: Pick<RemoteStore, 'db'>, context
           if (typeof value.localArtifactId !== 'string' || !/^fileOutput:[a-f0-9]{64}:/u.test(row.key)
             || row.key.slice(row.key.indexOf(':', prefix.length) + 1) !== `${localId}:${value.localArtifactId}`) continue;
           destination = `${filePrefix}${localId}:${value.localArtifactId}`;
+        } else if (prefix === StatePrefix.FileDeliveryOutcome) {
+          if (typeof value.messageId !== 'string' || !/^fileDeliveryOutcome:[a-f0-9]{64}:/u.test(row.key)
+            || row.key.slice(row.key.indexOf(':', prefix.length) + 1) !== `${localId}:${value.messageId}`) continue;
+          destination = `${outcomePrefix}${localId}:${value.messageId}`;
         }
         // An import's environment is not part of its manifest or upload body. A GC tombstone's
         // completion receipt is immutable: change only the outer local routing field.
