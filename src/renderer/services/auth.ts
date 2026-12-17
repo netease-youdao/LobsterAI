@@ -75,6 +75,7 @@ const CachedAuthHydrationResult = {
   Unauthenticated: 'unauthenticated',
   AuthenticatedPendingRefresh: 'authenticated-pending-refresh',
   FallbackBlocking: 'fallback-blocking',
+  Aborted: 'aborted',
 } as const;
 type CachedAuthHydrationResult = typeof CachedAuthHydrationResult[keyof typeof CachedAuthHydrationResult];
 
@@ -1512,25 +1513,54 @@ class AuthService {
   }
 
   /**
+   * Hydrate a secondary renderer window (such as the desktop companion composer)
+   * from the locally cached auth and server-model snapshot without emitting
+   * startup lifecycle analytics or waiting on remote network requests.
+   */
+  async hydrateCachedSnapshot(): Promise<void> {
+    if (store.getState().auth.ownerAccountKey !== null) return;
+    await this.tryHydrateFromCachedSnapshot({
+      reportLifecycle: false,
+      applyUnauthenticated: false,
+    });
+  }
+
+  /**
    * Stale-While-Revalidate startup hydration: reads locally persisted user,
    * quota, and server models in a few milliseconds so App can render the main
    * shell immediately without waiting on remote HTTPS round trips.
    */
-  private async tryHydrateFromCachedSnapshot(): Promise<CachedAuthHydrationResult> {
+  private async tryHydrateFromCachedSnapshot(options: {
+    reportLifecycle?: boolean;
+    applyUnauthenticated?: boolean;
+  } = {}): Promise<CachedAuthHydrationResult> {
+    const { reportLifecycle = true, applyUnauthenticated = true } = options;
     if (typeof window.electron?.auth?.getCachedSnapshot !== 'function') {
       return CachedAuthHydrationResult.FallbackBlocking;
     }
+    const generationAtStart = this.authRestoreGeneration;
+    const authStateAtStart = store.getState().auth;
     try {
       const snapshot = await window.electron.auth.getCachedSnapshot();
+      if (
+        this.authRestoreGeneration !== generationAtStart
+        || !isAuthAccountRequestCurrent(authStateAtStart, store.getState().auth)
+      ) {
+        return CachedAuthHydrationResult.Aborted;
+      }
       if (!snapshot?.success) {
         return CachedAuthHydrationResult.FallbackBlocking;
       }
       if (!snapshot.hasCredentials) {
-        await this.applyLoggedOutState(false);
-        reportAuthLifecycleEvent({
-          eventType: AuthLifecycleEventType.Restore,
-          outcome: AuthSessionStatus.Unauthenticated,
-        });
+        if (applyUnauthenticated) {
+          await this.applyLoggedOutState(false);
+        }
+        if (reportLifecycle) {
+          reportAuthLifecycleEvent({
+            eventType: AuthLifecycleEventType.Restore,
+            outcome: AuthSessionStatus.Unauthenticated,
+          });
+        }
         return CachedAuthHydrationResult.Unauthenticated;
       }
       const cachedUser = snapshot.cachedUser ?? null;

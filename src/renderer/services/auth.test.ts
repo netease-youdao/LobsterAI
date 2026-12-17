@@ -1742,6 +1742,85 @@ describe('auth state restoration', () => {
     expect(store.getState().auth.isLoggedIn).toBe(false);
     expect(getUser).not.toHaveBeenCalled();
   });
+
+  test('hydrateCachedSnapshot restores cached auth and models without remote calls and skips once signed in', async () => {
+    const getCachedSnapshot = vi.fn().mockResolvedValue({
+      success: true,
+      hasCredentials: true,
+      cachedUser: { yid: 'cached@example.com', userId: '6', nickname: 'Cached', avatarUrl: null },
+      cachedQuota: null,
+      cachedModels: [{
+        modelId: modelPresetModelId(ModelPresetId.Balanced),
+        presetId: ModelPresetId.Balanced,
+        modelName: '快速',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        accessible: true,
+      }],
+      cachedEnterpriseContext: null,
+    });
+    const getUser = vi.fn();
+    const getPricingCatalog = vi.fn();
+
+    vi.stubGlobal('window', {
+      electron: {
+        auth: { getCachedSnapshot, getUser, getPricingCatalog },
+        modelPresets: { getPreferences: vi.fn().mockResolvedValue({ success: true, data: {} }) },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    await authService.hydrateCachedSnapshot();
+
+    expect(getCachedSnapshot).toHaveBeenCalledOnce();
+    expect(store.getState().auth.isLoggedIn).toBe(true);
+    expect(store.getState().auth.ownerAccountKey).toBe('personal:6');
+    expect(store.getState().model.availableModels.some(m => m.id === modelPresetModelId(ModelPresetId.Balanced))).toBe(true);
+    expect(getUser).not.toHaveBeenCalled();
+    expect(getPricingCatalog).not.toHaveBeenCalled();
+
+    // Calling again once already hydrated must not overwrite live state with cache.
+    await authService.hydrateCachedSnapshot();
+    expect(getCachedSnapshot).toHaveBeenCalledOnce();
+  });
+
+  test('hydrateCachedSnapshot leaves unauthenticated state alone and discards stale snapshots', async () => {
+    let resolveSnapshot!: (value: unknown) => void;
+    const getCachedSnapshot = vi.fn()
+      .mockResolvedValueOnce({ success: true, hasCredentials: false })
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSnapshot = resolve; }));
+    const getPricingCatalog = vi.fn();
+
+    vi.stubGlobal('window', {
+      electron: {
+        auth: { getCachedSnapshot, getPricingCatalog },
+        modelPresets: { getPreferences: vi.fn().mockResolvedValue({ success: true, data: {} }) },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    await authService.hydrateCachedSnapshot();
+    expect(store.getState().auth.isLoggedIn).toBe(false);
+    expect(getPricingCatalog).not.toHaveBeenCalled();
+
+    const pending = authService.hydrateCachedSnapshot();
+    store.dispatch(setLoggedIn({
+      user: { yid: 'newer@example.com', userId: '99', nickname: 'Newer', avatarUrl: null },
+      quota: null,
+      ownerAccountKey: 'personal:99',
+    }));
+    resolveSnapshot({
+      success: true,
+      hasCredentials: true,
+      cachedUser: { yid: 'stale@example.com', userId: '6', nickname: 'Stale', avatarUrl: null },
+      cachedQuota: null,
+      cachedModels: [],
+      cachedEnterpriseContext: null,
+    });
+    await pending;
+
+    expect(store.getState().auth.ownerAccountKey).toBe('personal:99');
+  });
 });
 
 describe('lightweight credits activity refresh', () => {
