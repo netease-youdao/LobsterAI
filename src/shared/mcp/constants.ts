@@ -27,8 +27,13 @@ export const McpIpcChannel = {
 } as const;
 export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];
 
-export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail', Pkulaw: 'pkulaw' } as const;
+export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail', Pkulaw: 'pkulaw', Tdx: 'tdx' } as const;
 export type McpManagedProvider = typeof McpManagedProvider[keyof typeof McpManagedProvider];
+export const TDX_MCP_TEST_URL = 'https://testmcp.tdx.com.cn:3001/lobstermcp';
+export const TDX_MCP_PROD_URL = 'https://txmcp.tdx.com.cn:3001/LobsterAImcp';
+export function getTdxMcpUrl(testMode: boolean): string {
+  return testMode ? TDX_MCP_TEST_URL : TDX_MCP_PROD_URL;
+}
 // The six services included in the built-in Qichacha connector.
 export const QICHACHA_SERVICES = ['company', 'risk', 'ipr', 'operation', 'executive', 'history'] as const;
 

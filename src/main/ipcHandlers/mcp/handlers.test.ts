@@ -6,7 +6,13 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { McpAuthMode, McpOAuthState } from '../../../shared/mcp/auth';
-import { McpIpcChannel, McpManagedProvider, McpMarketplaceSource } from '../../../shared/mcp/constants';
+import {
+  McpIpcChannel,
+  McpManagedProvider,
+  McpMarketplaceSource,
+  TDX_MCP_PROD_URL,
+  TDX_MCP_TEST_URL,
+} from '../../../shared/mcp/constants';
 import {
   DEFAULT_MCP_OAUTH_CLIENT_ID,
   type McpOAuthFetch,
@@ -42,7 +48,7 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { createSerializedMcpConfigSync, registerMcpHandlers } from './handlers';
+import { createSerializedMcpConfigSync, registerMcpHandlers, syncTdxEnvironment } from './handlers';
 
 describe('createSerializedMcpConfigSync', () => {
   afterEach(() => {
@@ -651,5 +657,48 @@ describe('registerMcpHandlers FetchMarketplace IPC', () => {
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  test('syncTdxEnvironment migrates legacy URL and switches between test and prod endpoints', () => {
+    const server = makeOAuthServer({
+      id: 'tdx-1',
+      name: 'Tongdaxin',
+      registryId: McpManagedProvider.Tdx,
+      url: 'https://txmcp.tdx.com.cn:3001/txmcp',
+    });
+    const updates: Array<{ id: string; patch: Partial<McpServerFormData> }> = [];
+    const store = {
+      listServers: () => [server],
+      updateServer: (id: string, patch: Partial<McpServerFormData>) => {
+        updates.push({ id, patch });
+        Object.assign(server, patch);
+        return server;
+      },
+    };
+    const oauth = new McpOAuthManager({ storage: createMemoryStorage() });
+    oauth.saveToken({
+      serverId: server.id,
+      accessToken: 'stale-token',
+      tokenType: 'Bearer',
+      updatedAt: 1,
+    });
+
+    // Unpackaged test environment defaults to testMode=true -> TDX_MCP_TEST_URL.
+    electronState.isPackaged = false;
+    syncTdxEnvironment({ getStore: () => store } as never, oauth);
+    expect(server.url).toBe(TDX_MCP_TEST_URL);
+    expect(oauth.getToken(server.id)).toBeNull();
+    expect(updates).toEqual([{ id: 'tdx-1', patch: { url: TDX_MCP_TEST_URL } }]);
+
+    oauth.saveToken({
+      serverId: server.id,
+      accessToken: 'test-token',
+      tokenType: 'Bearer',
+      updatedAt: 2,
+    });
+    electronState.isPackaged = true;
+    syncTdxEnvironment({ getStore: () => store } as never, oauth, true);
+    expect(server.url).toBe(TDX_MCP_PROD_URL);
+    expect(oauth.getToken(server.id)).toBeNull();
   });
 });

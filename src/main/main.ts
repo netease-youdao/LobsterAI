@@ -404,7 +404,7 @@ import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { hasUnsafeMarkdownEdits, registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
-import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment } from './ipcHandlers/mcp';
+import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment, syncTdxEnvironment } from './ipcHandlers/mcp';
 import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
 import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
 import { registerOwnershipHandlers } from './ipcHandlers/ownership';
@@ -2898,6 +2898,7 @@ const getDshBootstrap = (): DshBootstrap => {
       },
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
+    syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
     // A legacy OAuth App token has broader repository access than a GitHub App installation.
     for (const server of getMcpRuntime().getStore().listServers()) {
       if (server.registryId !== 'connector-github') continue;
@@ -5656,6 +5657,7 @@ if (!gotTheLock) {
       refreshEndpointsTestMode(getStore());
       if (dshBootstrap && previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) {
         syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
+        syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
       }
       if (isAuthGateBlocked()) {
         return;
