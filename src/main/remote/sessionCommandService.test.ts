@@ -6,7 +6,7 @@ import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { desktopRequestId } from '../../shared/cowork/constants';
-import { RemoteRunStatus } from '../../shared/remote/constants';
+import { RemoteRunStatus, type RemoteRunStatusValue } from '../../shared/remote/constants';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
@@ -16,7 +16,7 @@ import { type CoworkRuntime,CoworkRuntimeDiagnosticEvent } from '../libs/agentEn
 import { OwnershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash } from './canonical';
 import type { InboxEntry } from './remoteBridge';
-import { RemoteStore } from './remoteStore';
+import { LocalDispatchOrigin, LocalDispatchPhase, RemoteStore } from './remoteStore';
 import * as telemetry from './remoteTelemetry';
 import { assertRemoteExecutionPermit, currentRemoteExecution, DSH_REMOTE_BINDING_VERSION, markRemoteExecutionDispatched, SessionCommandService } from './sessionCommandService';
 
@@ -37,6 +37,43 @@ it('recognizes the stored desktop request before admitting a replay, including w
 });
 
 const owner = { userId: '10001', scopeKey: 'personal' };
+
+it('only allows mode controls on the live local request, keeping all other run locks', () => {
+  const runtime = Object.assign(new EventEmitter(), { isSessionActive: vi.fn(() => true) });
+  const state = new Map<string, unknown>([['gatewayRun:s', {
+    runId: 'desktop-1', remoteRunId: 'run', gatewayBootId: DSH_REMOTE_BINDING_VERSION, sessionKey: 'session-1',
+  }]]);
+  const dispatch: NonNullable<ReturnType<RemoteStore['getDispatchSummary']>> = {
+    origin: LocalDispatchOrigin.Local, phase: LocalDispatchPhase.Dispatching, isPriorBoot: false,
+  };
+  const run: { status: RemoteRunStatusValue; runId: string } = { status: RemoteRunStatus.Running, runId: 'run' };
+  const remote = {
+    get: (key: string) => state.get(key) ?? null, setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(),
+    activeDecisionRun: vi.fn(() => run), getDispatchSummary: vi.fn(() => dispatch),
+  };
+  const store = { remote, getSession: () => ({ claudeSessionId: 'dsh:session-1' }) };
+  const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
+  const check = () => service.assertLocalGoalAvailable('s', true);
+  expect(check).not.toThrow();
+  expect(() => service.assertLocalGoalAvailable('s')).toThrow();
+  for (const key of ['runCommand:s', 'desktopStop:s', 'pendingRunStop:s', 'inputFence:s']) {
+    state.set(key, 'busy');
+    expect(check).toThrow();
+    state.delete(key);
+  }
+  for (const origin of [LocalDispatchOrigin.Mobile, LocalDispatchOrigin.Unknown, LocalDispatchOrigin.Im, LocalDispatchOrigin.Cron]) {
+    remote.getDispatchSummary.mockReturnValueOnce({ ...dispatch, origin });
+    expect(check).toThrow();
+  }
+  remote.getDispatchSummary.mockReturnValueOnce({ ...dispatch, isPriorBoot: true });
+  expect(check).toThrow();
+  remote.activeDecisionRun.mockReturnValueOnce({ ...run, status: RemoteRunStatus.Reconciling });
+  expect(check).toThrow();
+  runtime.isSessionActive.mockReturnValueOnce(false);
+  expect(check).toThrow();
+  state.delete('gatewayRun:s');
+  expect(check).toThrow();
+});
 const testWorkspaceDir = realpathSync(tmpdir());
 const databases: Database.Database[] = [];
 const approvalDirectories: string[] = [];

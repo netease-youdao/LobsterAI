@@ -142,6 +142,17 @@ function matchesPolicyNotice(message, text) {
     && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === text;
 }
 
+// dsh-plan-mode narrates a user switch either via an immediate next-step
+// injection (idle) or directly in the next accepted pre-step (running).
+function matchesPlanNotice(message, active) {
+  const text = active ? 'The user switched this session to plan mode.'
+    : 'The user switched this session back to the default mode.';
+  return typeof active === 'boolean' && typeof message?.id === 'string' && message.id.length > 0
+    && message.role === 'user' && message.source?.kind === 'plan-mode' && message.source.form === 'notice'
+    && message.source.rpcId === undefined && message.source.summary === text
+    && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === text;
+}
+
 // dsh-tool-jobs synchronously appends job/settled and injects one tool-jobs notice
 // for a previously registered background job (e.g. pwsh/bash completing while idle).
 function matchesJobNotice(message, jobId) {
@@ -204,6 +215,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const inheritedIds = new Set();
   const passiveIds = new Map();
   const policyNotices = new Map();
+  const planNotices = new Map();
+  let stepPlanMode;
   const registeredJobs = new Set();
   const jobNotices = new Map();
   const continuationNotices = new Map();
@@ -267,6 +280,17 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       && message.source.form === 'notice' && !externalChildren.has(message.source.senderSessionId));
   const claim = (message, inboxTarget) => {
     if (openTurn === null || attestedContext(message, passiveIds, originalInputs)) return;
+    const notice = planNotices.get(message.id);
+    if (notice && matchesPlanNotice(message, notice.active)) {
+      if (inboxTarget === 'next-step' && !notice.consumed) {
+        notice.consumed = true;
+        return;
+      }
+      if (!inboxTarget && notice.consumed) {
+        planNotices.delete(message.id);
+        return;
+      }
+    }
     if (policyNotices.has(message.id)) {
       if (matchesPolicyNotice(message, policyNotices.get(message.id))) {
         policyNoticeInTurn = true;
@@ -331,6 +355,18 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   for (const event of events) {
     const { type, seq, data } = event;
     const inherited = seq < inheritedCount;
+    const transition = previous?.type === 'plan/mode' && previous.seq + 1 === seq && !inherited
+      ? previous.data?.active : undefined;
+    if (type === 'agent/inbox/spliced' && data.target === 'next-step' && !data.removedCount
+      && data.inserted?.length === 1 && matchesPlanNotice(data.inserted[0], transition)
+      && !inheritedIds.has(data.inserted[0].id) && !planNotices.has(data.inserted[0].id)) {
+      planNotices.set(data.inserted[0].id, { active: transition, consumed: false });
+    }
+    if (type === 'step/start' && openTurn !== null && data.turn === openTurn) {
+      stepPlanMode = transition;
+    } else if (type !== 'system/message' && type !== 'user/message') {
+      stepPlanMode = undefined;
+    }
     if (!inherited && expectedNotice && expectedNotice.seq === seq && type === 'agent/inbox/spliced' && data.target === 'next-step'
       && !data.removedCount && data.inserted?.length === 1 && matchesPolicyNotice(data.inserted[0], expectedNotice.text)) {
       policyNotices.set(data.inserted[0].id, expectedNotice.text);
@@ -463,6 +499,11 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
       if (data.inserted.some(owns)) { accepted = true; status = 'queued'; unknownReason = undefined; unknownForeignSources = undefined; }
     } else if (type === 'user/message') {
+      if (!inherited && !inheritedIds.has(data.id) && !planNotices.has(data.id)
+        && matchesPlanNotice(data, stepPlanMode)) {
+        stepPlanMode = undefined;
+        continue;
+      }
       if (isStepContext(data, passiveIds) || attestedContext(data, passiveIds, originalInputs)) continue;
       if (inherited) inheritedIds.add(data.id);
       else {

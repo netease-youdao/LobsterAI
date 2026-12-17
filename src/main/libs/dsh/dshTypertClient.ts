@@ -444,6 +444,44 @@ export interface DshCommandExecution {
   result: DshCommandResult;
 }
 
+export interface DshGoalRef {
+  id: string;
+  revision: number;
+}
+
+export interface DshGoalBlockReason {
+  code: string;
+  message: string;
+}
+
+export type DshGoalPhase = 'active' | 'paused' | 'blocked' | 'complete';
+export type DshGoalActivation = 'armed' | 'disarmed';
+
+export interface DshGoalView extends DshGoalRef {
+  objective: string;
+  phase: DshGoalPhase;
+  blockedReason?: DshGoalBlockReason;
+  maxGoalRounds: number;
+  roundsStarted: number;
+  createdAt: number;
+  updatedAt: number;
+  activation: DshGoalActivation;
+}
+
+export interface DshCreateGoalRequest {
+  objective: string;
+  maxGoalRounds?: number;
+}
+
+export interface DshEditGoalRequest {
+  objective?: string;
+  maxGoalRounds?: number;
+}
+
+export interface DshGoalCreateResult {
+  ref: DshGoalRef;
+}
+
 export type DshLocalizedText = string | { readonly en: string; readonly [locale: string]: string };
 
 export interface DshPluginLocalizedMeta {
@@ -1072,6 +1110,34 @@ export class DshTypertClient extends EventEmitter {
       },
       signal,
     );
+  }
+
+  getGoal(agentId: string, signal?: AbortSignal): Promise<DshGoalView | undefined> {
+    return this.call<DshGoalView | undefined>('goals/get', { agentId }, signal);
+  }
+
+  createGoal(agentId: string, request: DshCreateGoalRequest, signal?: AbortSignal): Promise<DshGoalCreateResult> {
+    return this.call<DshGoalCreateResult>('goals/create', { agentId, request }, signal);
+  }
+
+  editGoal(agentId: string, ref: DshGoalRef, request: DshEditGoalRequest, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/edit', { agentId, ref, request }, signal);
+  }
+
+  pauseGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/pause', { agentId, ref }, signal);
+  }
+
+  resumeGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/resume', { agentId, ref }, signal);
+  }
+
+  completeGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalView> {
+    return this.call<DshGoalView>('goals/complete', { agentId, ref }, signal);
+  }
+
+  clearGoal(agentId: string, ref: DshGoalRef, signal?: AbortSignal): Promise<DshGoalRef> {
+    return this.call<DshGoalRef>('goals/clear', { agentId, ref }, signal);
   }
 
   getSessionState(sessionId: string): Promise<Record<string, unknown>> {

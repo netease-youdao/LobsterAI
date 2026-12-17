@@ -13,6 +13,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import {
+  isAgentLoopRequest,
   LlmError,
   offloadedImageText,
   resolveImageAttachmentAccess,
@@ -52,6 +53,7 @@ import {
   deriveExternalTurnTraceId,
   extractExternalUserMessageText,
 } from './ops-rpc-helpers.mjs';
+import { reviewPlanStream, shouldReviewPlan } from './plan-review-stream.mjs';
 import { getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 
 export const name = 'lobster-model-bridge';
@@ -886,6 +888,14 @@ export function apply(ctx) {
 
     return guardEmptyStopStream(next(), options, ctx.logger);
   });
+
+  // Wrap the original loop request before virtual model aliases are resolved.
+  ctx.on('llm/stream', (options, next) => {
+    if (!isAgentLoopRequest(options) || !shouldReviewPlan(ctx, state.sessionContexts.get(options.sessionId), options)) {
+      return next();
+    }
+    return reviewPlanStream(next(), options.signal, options.messages);
+  }, { prepend: true });
 
   state.syncProviders = async (payload) => {
     const body = payload && typeof payload === 'object' ? payload : {};

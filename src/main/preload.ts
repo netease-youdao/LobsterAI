@@ -105,7 +105,9 @@ import {
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
 import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
+import type { CoworkGoalActionRequest } from '../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
+import type { CoworkCollaborationMode, CoworkPlanState } from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
@@ -948,6 +950,7 @@ contextBridge.exposeInMainWorld('electron', {
       prompt: string;
       cwd?: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       title?: string;
       activeSkillIds?: string[];
       exampleConnectorId?: string;
@@ -980,6 +983,7 @@ contextBridge.exposeInMainWorld('electron', {
       sessionId: string;
       prompt: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       activeSkillIds?: string[];
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
@@ -1062,6 +1066,12 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubmitSteer, options),
     runGoalCommand: (options: { sessionId: string; command: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GoalCommand, options),
+    runGoalAction: (options: CoworkGoalActionRequest) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GoalAction, options),
+    setPlanMode: (options: { sessionId: string; active: boolean }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SetPlanMode, options),
+    hydrateSessionModes: (options: { sessionId: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.HydrateSessionModes, options),
     refreshTurnUsage: (options: { sessionId: string; messageId: string }): Promise<CoworkTurnUsage | null> =>
       ipcRenderer.invoke(CoworkIpcChannel.RefreshTurnUsage, options),
     stopSession: (sessionId: string) =>
@@ -1270,6 +1280,11 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = (_event: any, data: { sessionId: string; goal: any }) => callback(data);
       ipcRenderer.on(CoworkIpcChannel.StreamGoal, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamGoal, handler);
+    },
+    onStreamPlan: (callback: (data: { sessionId: string; plan: CoworkPlanState }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; plan: CoworkPlanState }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamPlan, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPlan, handler);
     },
     onStreamTurnUsage: (
       callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,

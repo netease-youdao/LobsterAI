@@ -39,8 +39,18 @@ import {
   CoworkSessionStatusValue,
   desktopSubmissionMessageId,
 } from '../../../shared/cowork/constants';
-import type { CoworkGoal } from '../../../shared/cowork/goal';
-import { CoworkGoalStatus } from '../../../shared/cowork/goal';
+import type {
+  CoworkGoal,
+  CoworkGoalActionRequest,
+  CoworkGoalActionResult,
+  CoworkGoalCommandResult,
+} from '../../../shared/cowork/goal';
+import { CoworkGoalActivation, CoworkGoalStatus } from '../../../shared/cowork/goal';
+import {
+  GoalCommandKind,
+  type TranslatedGoalCommand,
+  translateGoalCommandToDsh,
+} from '../../../shared/cowork/goalCommand';
 import {
   buildCoworkImageAttachmentPreviews,
   CoworkImageAttachmentRole,
@@ -48,6 +58,16 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import { getGatewayHttpCode, MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
+import {
+  CoworkCollaborationMode,
+  type CoworkPlanState,
+  type CoworkSessionModesSnapshot,
+  type CoworkSetPlanModeResult,
+  DEFAULT_COWORK_PLAN_STATE,
+  isPlanCommandPrompt,
+  parsePlanSlashCommand,
+  PlanSlashCommandKind,
+} from '../../../shared/cowork/planMode';
 import {
   buildSelectedTextPromptSection,
   CoworkSelectedTextSource,
@@ -112,7 +132,7 @@ import type { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
 import { requestsNoTodoUpdates } from '../coworkSystemPrompt';
 import { resolveSelectedSkillIdsForTurn } from '../dsh/dshAgentSync';
 import { DshDesktopStop } from '../dsh/dshDesktopStop';
-import { isGoalCommandPrompt, withLocalGoalCommand } from '../dsh/dshGoalPrompt';
+import { isGoalCommandPrompt, runInLocalGoalScope, withLocalGoalCommand } from '../dsh/dshGoalPrompt';
 import {
   buildApprovalScopeKey,
   extractShellCommandFromArgs,
@@ -158,7 +178,24 @@ import {
   formatCoworkContinuityCapsuleBridge,
 } from './coworkContinuityCapsule';
 import type { DshExternalSessionSync } from './dshExternalSessionSync';
+import {
+  activationForGoalOperation,
+  dispatchGoalAction,
+  dispatchGoalCommand,
+  type DshGoalControllerHost,
+  DshGoalOperation,
+  extractGoalFromDshPayload,
+  extractGoalFromProjections,
+  type GoalTurnHandle,
+} from './dshGoalController';
 import { DshMessageEditCoordinator } from './dshMessageEdit';
+import {
+  executeDshPlanCommand,
+  extractPlanFromProjections,
+  parseDshPlanProjection,
+  samePlanState,
+  syncPlanModeBeforePrompt,
+} from './dshPlanMode';
 import {
   buildPersistedDshErrorMetadata,
   DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN,
@@ -319,32 +356,12 @@ export interface DshRuntimeAdapterDeps {
   attachmentStageService?: CoworkAttachmentStageService;
 }
 
-export const DshGoalCommandKind = {
-  Create: 'create',
-  Edit: 'edit',
-  Pause: 'pause',
-  Resume: 'resume',
-  Clear: 'clear',
-  Show: 'show',
-} as const;
-export type DshGoalCommandKind = typeof DshGoalCommandKind[keyof typeof DshGoalCommandKind];
-
-export const DshGoalOperation = {
-  Create: 'create',
-  Edit: 'edit',
-  Pause: 'pause',
-  Resume: 'resume',
-  Complete: 'complete',
-  Block: 'block',
-  Clear: 'clear',
-} as const;
-export type DshGoalOperation = typeof DshGoalOperation[keyof typeof DshGoalOperation];
-
-export interface TranslatedDshGoalCommand {
-  kind: DshGoalCommandKind;
-  line: string;
-  objective?: string;
-}
+export {
+  GoalCommandKind as DshGoalCommandKind,
+  DshGoalOperation,
+  type TranslatedGoalCommand as TranslatedDshGoalCommand,
+  translateGoalCommandToDsh as translateLobsterGoalCommandToDsh,
+};
 
 interface ExtractedTurnEndError {
   message: string;
@@ -494,6 +511,13 @@ function cancelledInteraction(kind: PendingInteraction['kind']): DshWaterfallOut
   return kind === 'approval'
     ? { kind: 'result', value: 'cancelled' }
     : { kind: 'rejected', error: { name: 'UserQuestionError', code: 'ASK_ABORTED', message: 'The question was cancelled.' } };
+}
+
+function userDismissedQuestion(): DshWaterfallOutcome {
+  return {
+    kind: 'rejected',
+    error: { name: 'UserQuestionError', code: 'ASK_CANCELLED', message: 'User dismissed the question.' },
+  };
 }
 const DSH_SUPPORTED_REASONING_EFFORTS = new Set([
   'off',
@@ -717,63 +741,7 @@ function resolveLocalTimeZone(): string | undefined {
 
 
 
-/**
- * Translate LobsterAI `/goal` syntax (`/goal start <obj>`, `/goal set <obj>`,
- * `/goal edit <obj>`, `/goal pause`, `/goal resume`, `/goal clear`, `/goal status`)
- * into DSH 0.2.2's exact `dsh-command-goal` grammar (`/goal <obj>`,
- * `/goal edit <obj>`, `/goal pause`, `/goal resume`, `/goal clear`, `/goal`).
- */
-export function translateLobsterGoalCommandToDsh(
-  command: string,
-  currentGoal?: CoworkGoal | null,
-): TranslatedDshGoalCommand {
-  const trimmed = command.trim();
-  const normalized = /^\/goal(?=$|\s)/i.test(trimmed)
-    ? trimmed
-    : trimmed.length > 0
-      ? `/goal ${trimmed}`
-      : '/goal';
-  const rest = normalized.replace(/^\/goal\b/i, '').trim();
-  if (!rest) {
-    return { kind: DshGoalCommandKind.Show, line: '/goal' };
-  }
-  const lower = rest.toLowerCase();
-  if (lower === 'status') {
-    return { kind: DshGoalCommandKind.Show, line: '/goal' };
-  }
-  if (lower === 'pause') {
-    return { kind: DshGoalCommandKind.Pause, line: '/goal pause' };
-  }
-  if (lower === 'resume') {
-    return { kind: DshGoalCommandKind.Resume, line: '/goal resume' };
-  }
-  if (lower === 'clear') {
-    return { kind: DshGoalCommandKind.Clear, line: '/goal clear' };
-  }
-  const subMatch = /^(start|create|set|edit)(?=$|\s)/i.exec(rest);
-  const sub = subMatch?.[1]?.toLowerCase();
-  const objective = sub ? rest.slice(sub.length).trim() : rest;
-  if (!objective) {
-    if (sub === 'edit') {
-      return { kind: DshGoalCommandKind.Edit, line: '/goal edit' };
-    }
-    throw new Error('Goal objective cannot be empty');
-  }
 
-  const hasNonCompleteGoal = Boolean(currentGoal && currentGoal.status !== CoworkGoalStatus.Complete);
-  if (hasNonCompleteGoal) {
-    return {
-      kind: DshGoalCommandKind.Edit,
-      line: `/goal edit ${objective}`,
-      objective,
-    };
-  }
-  return {
-    kind: DshGoalCommandKind.Create,
-    line: `/goal ${objective}`,
-    objective,
-  };
-}
 
 function normalizeBridgeToolName(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().toLowerCase().replace(/[_-]/g, '') : '';
@@ -1176,6 +1144,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly sessionResolvedContextTokens = new Map<string, number>();
   private readonly sessionBoundModels = new Map<string, string>();
   private readonly liveProjectionsByDshSession = new Map<string, Record<string, unknown>>();
+  private readonly liveDshSessionIds = new Set<string>();
+  private readonly knownPlanStates = new Map<string, CoworkPlanState>();
+  private readonly knownGoalStates = new Map<string, CoworkGoal | null>();
   private controlStreamAbort: AbortController | null = null;
   private controlStreamClient: DshTypertClient | null = null;
   private controlStreamRunning = false;
@@ -1346,6 +1317,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       systemPrompt: options.systemPrompt,
+      collaborationMode: options.collaborationMode,
       skipTodoUpdates: options.skipTodoUpdates,
       confirmationMode: options.confirmationMode ?? 'modal',
       autoApprove: options.autoApprove,
@@ -1383,6 +1355,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       systemPrompt: options.systemPrompt,
+      collaborationMode: options.collaborationMode,
       skipTodoUpdates: options.skipTodoUpdates,
       confirmationMode: 'modal',
       imageAttachments: options.imageAttachments,
@@ -2044,260 +2017,329 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }
   }
 
-  async runGoalCommand(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null> {
-    return withLocalGoalCommand(sessionId, command, () => this.executeGoalCommand(sessionId, command, checkAccess));
+  private persistAndEmitGoal(sessionId: string, goal: CoworkGoal | null): void {
+    this.knownGoalStates.set(sessionId, goal);
+    this.store.updateSession(sessionId, { goal });
+    this.emit('goalUpdate', sessionId, goal);
   }
 
-  private async executeGoalCommand(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null> {
-    if (this.desktopStops.isPending(sessionId)) throw new Error(t('dshStopAwaitingConfirmation'));
-    checkAccess?.();
-    const session = this.store.getSession(sessionId);
-    if (!session) {
-      throw new Error(`Cowork session "${sessionId}" not found`);
-    }
-    assertAgentSettingsLocalWriteAllowed(session.agentId || 'main');
+  private updateKnownPlanState(sessionId: string, plan: CoworkPlanState): void {
+    const previous = this.knownPlanStates.get(sessionId);
+    if (samePlanState(previous, plan)) return;
+    this.knownPlanStates.set(sessionId, plan);
+    this.emit('planUpdate', sessionId, plan);
+  }
 
-    const pendingCancel = this.pendingCancels.get(sessionId);
-    const hadPriorCancel = Boolean(pendingCancel);
-    if (pendingCancel) {
-      await pendingCancel;
-    }
+  private wrapGoalTurnHandle(turn: ActiveTurnState, streamTask: Promise<void>): GoalTurnHandle {
+    return {
+      get currentGoal() { return turn.currentGoal; },
+      set currentGoal(value) { turn.currentGoal = value; },
+      get goalArmed() { return turn.goalArmed; },
+      set goalArmed(value) { turn.goalArmed = value; },
+      get waitingForNextGoalRound() { return turn.waitingForNextGoalRound; },
+      set waitingForNextGoalRound(value) { turn.waitingForNextGoalRound = value; },
+      streamTask,
+      abort: (reason: unknown) => turn.abortController.abort(reason),
+    };
+  }
 
-    checkAccess?.();
-    const client = await this.ensureReadyClient();
-    checkAccess?.();
-    const existingDshSessionId = this.resolveExistingDshSessionId(sessionId);
-    let dshSessionId = existingDshSessionId;
-    let lazyBridgePrefix = '';
-    let boundFreshSession = false;
+  private createGoalControllerHost(): DshGoalControllerHost {
+    return {
+      ensureReadyClient: () => this.ensureReadyClient(),
+      assertLocalWriteAllowed: (agentId) => assertAgentSettingsLocalWriteAllowed(agentId),
+      assertNotPendingStop: (sessionId) => {
+        if (this.desktopStops.isPending(sessionId)) throw new Error(t('dshStopAwaitingConfirmation'));
+      },
+      getStoredGoal: (sessionId) => this.knownGoalStates.get(sessionId) ?? this.store.getSession(sessionId, 0)?.goal ?? null,
+      isLiveDshSession: (dshSessionId) => this.liveDshSessionIds.has(dshSessionId),
+      safeGetSessionProjections: (client, dshSessionId) => this.safeGetSessionProjections(client, dshSessionId),
+      ensureGoalSession: async (sessionId, checkAccess) => {
+        const session = this.store.getSession(sessionId);
+        if (!session) throw new Error(`Cowork session "${sessionId}" not found`);
+        const agentId = session.agentId || 'main';
+        assertAgentSettingsLocalWriteAllowed(agentId);
 
-    if (!dshSessionId) {
-      const priorMessages = [...(session.messages ?? [])];
-      const staged = pendingModelBinding(this.store.remote, sessionId, session.claudeSessionId);
-      const requestedAgentPreset = session.dshAgentPreset?.trim();
-      const nativeId = staged.read() ?? (await client.createSession({
-        cwd: session.cwd,
-        ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
-          ? { agentPreset: requestedAgentPreset }
-          : {}),
-      })).sessionId;
-      checkAccess?.();
-      if (this.store.getSession(sessionId, 0)?.claudeSessionId !== session.claudeSessionId) throw new Error('Original session history changed');
-      dshSessionId = nativeId;
-      this.store.runSessionTransaction(() => {
-        this.store.updateSession(sessionId, { claudeSessionId: formatStoredDshSessionId(nativeId) });
-        staged.clear(nativeId);
-      });
+        const pendingCancel = this.pendingCancels.get(sessionId);
+        const hadPriorCancel = Boolean(pendingCancel);
+        if (pendingCancel) await pendingCancel;
 
-      const resetSlice = sliceMessagesAfterLastReset(priorMessages);
-      const hasLegacyHistory = Boolean(
-        resetSlice.messages.length > 0
-        || session.goal
-        || (!resetSlice.hasResetBoundary && session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
-      );
-      if (hasLegacyHistory) {
-        const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);
-        lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, resetSlice.messages, session.goal);
-      }
-      boundFreshSession = true;
-    }
-
-    this.dshToCoworkSession.set(dshSessionId, sessionId);
-
-    const existingProjections = existingDshSessionId
-      ? await this.safeGetSessionProjections(client, dshSessionId)
-      : null;
-    checkAccess?.();
-    const currentDshGoal = extractGoalFromProjections(existingProjections);
-
-    let translated = translateLobsterGoalCommandToDsh(command, currentDshGoal);
-    // Upgraded legacy session may carry a persisted SQLite goal before DSH has any
-    // goal events. Translate `/goal resume` into creating that goal in DSH, and
-    // settle `/goal pause` directly when DSH has not created the goal yet.
-    if (!currentDshGoal && session.goal) {
-      if (translated.kind === DshGoalCommandKind.Resume && session.goal.objective.trim()) {
-        const legacyObjective = session.goal.objective.trim();
-        translated = {
-          kind: DshGoalCommandKind.Create,
-          line: `/goal ${legacyObjective}`,
-          objective: legacyObjective,
-        };
-      } else if (translated.kind === DshGoalCommandKind.Pause) {
-        const now = Date.now();
-        const pausedGoal: CoworkGoal = {
-          ...session.goal,
-          status: CoworkGoalStatus.Paused,
-          updatedAt: now,
-          pausedAt: now,
-        };
-        this.store.updateSession(sessionId, { goal: pausedGoal });
-        this.emit('goalUpdate', sessionId, pausedGoal);
-        return pausedGoal;
-      }
-    }
-
-    const willStartGoalTurn =
-      (translated.kind === DshGoalCommandKind.Create || translated.kind === DshGoalCommandKind.Resume)
-      && !this.activeTurns.has(sessionId);
-
-    let llmTraceId = '';
-    let goalModelSelection: DshModelSelection | null = null;
-    if (boundFreshSession || willStartGoalTurn) {
-      const llmTrace = createCoworkLlmTrace();
-      llmTraceId = llmTrace.traceId;
-      const modelSelection = this.resolveModelSelection
-        ? await this.resolveModelSelection(sessionId, session.modelOverride, undefined, checkAccess)
-        : null;
-      goalModelSelection = modelSelection;
-      checkAccess?.();
-      if (!modelSelection?.isDshPluginModel) {
-        registerLlmUsageContext(llmTrace.traceId, sessionId, translated.line, {
-          title: session.title,
-          modelPresetId: session.modelPresetId ?? undefined,
-          resolvedModelId: modelSelection?.model,
-        });
-      }
-
-      const agentId = session.agentId || 'main';
-      const allowedSkillIds = this.resolveAllowedSkillIds
-        ? this.resolveAllowedSkillIds(sessionId, agentId)
-        : null;
-      const effectiveSystemPrompt = [session.systemPrompt ?? '', lazyBridgePrefix]
-        .filter((part) => part.trim().length > 0)
-        .join('\n\n');
-      const contextPayload: DshHostSessionContext = {
-        sessionId: dshSessionId,
-        agentId,
-        coworkSessionId: sessionId,
-        traceId: llmTrace.traceId,
-        workspaceDir: session.cwd,
-        userQuestionsDisabled: session.userQuestionsDisabled,
-        goalToolsEnabled: true,
-        allowedSkillIds,
-        selectedSkillIds: [],
-        customSystemPrompt: effectiveSystemPrompt,
-        remoteRequestId: null,
-        remoteAllowedAgentIds: null,
-        ...(session.executionMode ? { executionMode: session.executionMode } : {}),
-        permissionPreset: this.getEffectivePermissionPreset(sessionId),
-      };
-      await this.bindTurnContext(sessionId, contextPayload, checkAccess);
-
-      checkAccess?.();
-      if (modelSelection) {
-        await selectModelWithReasoningFallback(client, {
-          sessionId: dshSessionId,
-          provider: modelSelection.provider,
-          model: modelSelection.model,
-          reasoningEffort: modelSelection.reasoningEffort,
-        }, checkAccess);
         checkAccess?.();
-      }
-    } else if (
-      translated.kind === DshGoalCommandKind.Create
-      || translated.kind === DshGoalCommandKind.Resume
-      || translated.kind === DshGoalCommandKind.Edit
-    ) {
-      await this.hostManager.bindSessionContext({
-        sessionId: dshSessionId,
-        coworkSessionId: sessionId,
-        goalToolsEnabled: true,
-      });
-    }
-
-    if (willStartGoalTurn) {
-      const { hadRecentCancel, cancelledTurnNumber } = this.consumeRecentCancelState(
-        sessionId,
-        dshSessionId,
-        hadPriorCancel,
-      );
-      const abortController = new AbortController();
-      const turn = this.createActiveTurnState({
-        coworkSessionId: sessionId,
-        dshSessionId,
-        traceId: llmTraceId || createCoworkLlmTrace().traceId,
-        abortController,
-        confirmationMode: 'modal',
-        ignoreStaleAbortedTurnEnd: hadRecentCancel,
-        cancelledDshTurnNumber: cancelledTurnNumber,
-        goalArmed: true, checkAccess,
-        currentGoal: currentDshGoal,
-        provider: goalModelSelection?.provider,
-        model: goalModelSelection?.model,
-      });
-      this.activeTurns.set(sessionId, turn);
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emit('sessionStatus', sessionId, 'running');
-
-      const followStream = client.followSession<Record<string, unknown>>(
-        {
-          address: { kind: 'session', sessionId: dshSessionId },
-          assistantStream: true,
-          activate: true,
-        },
-        abortController.signal,
-      );
-      void this.consumeFollowStream(turn, followStream);
-
-      let execution: Awaited<ReturnType<DshTypertClient['executeCommand']>>;
-      try {
+        const client = await this.ensureReadyClient();
         checkAccess?.();
-        assertAgentSettingsLocalWriteAllowed(session.agentId || 'main');
-        execution = await client.executeCommand({
-          agentId: dshSessionId,
-          line: translated.line,
-          submittedAttachments: [],
-        });
-        checkAccess?.();
-        if (!execution || execution.result.kind === 'error') {
-          throw new Error(execution?.result.text ?? `DSH did not recognize goal command "${translated.line}"`);
+        const existingDshSessionId = this.resolveExistingDshSessionId(sessionId);
+        let dshSessionId = existingDshSessionId;
+        let lazyBridgePrefix = '';
+        let boundFreshSession = false;
+
+        if (!dshSessionId) {
+          const priorMessages = [...(session.messages ?? [])];
+          const staged = pendingModelBinding(this.store.remote, sessionId, session.claudeSessionId);
+          const requestedAgentPreset = session.dshAgentPreset?.trim();
+          const nativeId = staged.read() ?? (await client.createSession({
+            cwd: session.cwd,
+            ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
+              ? { agentPreset: requestedAgentPreset }
+              : {}),
+          })).sessionId;
+          checkAccess?.();
+          if (this.store.getSession(sessionId, 0)?.claudeSessionId !== session.claudeSessionId) {
+            throw new Error('Original session history changed');
+          }
+          dshSessionId = nativeId;
+          this.store.runSessionTransaction(() => {
+            this.store.updateSession(sessionId, { claudeSessionId: formatStoredDshSessionId(nativeId) });
+            staged.clear(nativeId);
+          });
+
+          const resetSlice = sliceMessagesAfterLastReset(priorMessages);
+          const hasLegacyHistory = Boolean(
+            resetSlice.messages.length > 0
+            || session.goal
+            || (!resetSlice.hasResetBoundary && session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
+          );
+          if (hasLegacyHistory) {
+            const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);
+            lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, resetSlice.messages, session.goal);
+          }
+          boundFreshSession = true;
         }
-      } catch (error) {
-        abortController.abort(error);
-        if (this.activeTurns.get(sessionId) === turn) {
+
+        this.dshToCoworkSession.set(dshSessionId, sessionId);
+        return {
+          dshSessionId,
+          existingDshSessionId,
+          boundFreshSession,
+          lazyBridgePrefix,
+          hadPriorCancel,
+          agentId,
+          storedGoal: session.goal ?? null,
+        };
+      },
+      prepareGoalContext: async ({ client, sessionId, dshSessionId, agentId, label, lazyBridgePrefix, fullBind, enableTools, checkAccess }) => {
+        if (!fullBind) {
+          if (enableTools) {
+            await this.hostManager.bindSessionContext({
+              sessionId: dshSessionId,
+              coworkSessionId: sessionId,
+              goalToolsEnabled: true,
+            });
+          }
+          return { traceId: '' };
+        }
+        const session = this.store.getSession(sessionId, 0);
+        if (!session) throw new Error(`Cowork session "${sessionId}" not found`);
+        const llmTrace = createCoworkLlmTrace();
+        const modelSelection = this.resolveModelSelection
+          ? await this.resolveModelSelection(sessionId, session.modelOverride, undefined, checkAccess)
+          : null;
+        checkAccess?.();
+        if (!modelSelection?.isDshPluginModel) {
+          registerLlmUsageContext(llmTrace.traceId, sessionId, label, {
+            title: session.title,
+            modelPresetId: session.modelPresetId ?? undefined,
+            resolvedModelId: modelSelection?.model,
+          });
+        }
+        const allowedSkillIds = this.resolveAllowedSkillIds
+          ? this.resolveAllowedSkillIds(sessionId, agentId)
+          : null;
+        const effectiveSystemPrompt = [session.systemPrompt ?? '', lazyBridgePrefix]
+          .filter((part) => part.trim().length > 0)
+          .join('\n\n');
+        const contextPayload: DshHostSessionContext = {
+          sessionId: dshSessionId,
+          agentId,
+          coworkSessionId: sessionId,
+          traceId: llmTrace.traceId,
+          workspaceDir: session.cwd,
+          userQuestionsDisabled: session.userQuestionsDisabled,
+          goalToolsEnabled: true,
+          allowedSkillIds,
+          selectedSkillIds: [],
+          customSystemPrompt: effectiveSystemPrompt,
+          remoteRequestId: null,
+          remoteAllowedAgentIds: null,
+          ...(session.executionMode ? { executionMode: session.executionMode } : {}),
+          permissionPreset: this.getEffectivePermissionPreset(sessionId),
+        };
+        await this.bindTurnContext(sessionId, contextPayload, checkAccess);
+        checkAccess?.();
+        if (modelSelection) {
+          await selectModelWithReasoningFallback(client, {
+            sessionId: dshSessionId,
+            provider: modelSelection.provider,
+            model: modelSelection.model,
+            reasoningEffort: modelSelection.reasoningEffort,
+          }, checkAccess);
+          checkAccess?.();
+        }
+        return {
+          traceId: llmTrace.traceId,
+          provider: modelSelection?.provider,
+          model: modelSelection?.model,
+        };
+      },
+      getActiveTurn: (sessionId) => {
+        const turn = this.activeTurns.get(sessionId);
+        return turn ? this.wrapGoalTurnHandle(turn, Promise.resolve()) : undefined;
+      },
+      startGoalTurn: ({ client, sessionId, dshSessionId, traceId, hadPriorCancel, currentGoal, provider, model, confirmationMode, autoApprove, requestId, userMessageId, checkAccess }) => {
+        const { hadRecentCancel, cancelledTurnNumber } = this.consumeRecentCancelState(
+          sessionId,
+          dshSessionId,
+          hadPriorCancel,
+        );
+        const abortController = new AbortController();
+        const turn = this.createActiveTurnState({
+          coworkSessionId: sessionId,
+          dshSessionId,
+          requestId,
+          userMessageId,
+          traceId: traceId || createCoworkLlmTrace().traceId,
+          abortController,
+          confirmationMode,
+          autoApprove,
+          ignoreStaleAbortedTurnEnd: hadRecentCancel,
+          cancelledDshTurnNumber: cancelledTurnNumber,
+          goalArmed: true,
+          checkAccess,
+          currentGoal,
+          provider,
+          model,
+        });
+        this.activeTurns.set(sessionId, turn);
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emit('sessionStatus', sessionId, 'running');
+        const followStream = client.followSession<Record<string, unknown>>(
+          {
+            address: { kind: 'session', sessionId: dshSessionId },
+            assistantStream: true,
+            activate: true,
+          },
+          abortController.signal,
+        );
+        const streamTask = this.consumeFollowStream(turn, followStream);
+        return this.wrapGoalTurnHandle(turn, streamTask);
+      },
+      failGoalTurn: (sessionId, turnHandle, error, checkAccess) => {
+        turnHandle.abort(error);
+        const active = this.activeTurns.get(sessionId);
+        if (active && active.abortController.signal.aborted) {
           this.activeTurns.delete(sessionId);
         }
         checkAccess?.();
         this.store.updateSession(sessionId, { status: 'idle' });
         this.emit('sessionStatus', sessionId, 'idle');
-        throw error;
-      }
+      },
+      persistAndEmitGoal: (sessionId, goal) => this.persistAndEmitGoal(sessionId, goal),
+    };
+  }
 
-      const projections = await this.safeGetSessionProjections(client, dshSessionId);
-      checkAccess?.();
-      const projectedGoal = extractGoalFromProjections(projections);
-      const goal = projectedGoal ?? turn.currentGoal;
-      turn.currentGoal = goal;
-      this.store.updateSession(sessionId, { goal });
-      this.emit('goalUpdate', sessionId, goal);
-      return goal;
-    }
+  async runGoalCommand(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoalCommandResult> {
+    return runInLocalGoalScope(sessionId, () => dispatchGoalCommand(this.createGoalControllerHost(), {
+      sessionId,
+      command,
+      awaitStream: false,
+      allowLegacyBridge: true,
+      checkAccess,
+    }));
+  }
 
+  async runGoalAction(request: CoworkGoalActionRequest, checkAccess?: () => void): Promise<CoworkGoalActionResult> {
+    return runInLocalGoalScope(request.sessionId, () => dispatchGoalAction(
+      this.createGoalControllerHost(),
+      request,
+      checkAccess,
+    ));
+  }
+
+  async setPlanMode(sessionId: string, active: boolean, checkAccess?: () => void): Promise<CoworkSetPlanModeResult> {
+    if (this.desktopStops.isPending(sessionId)) throw new Error(t('dshStopAwaitingConfirmation'));
     checkAccess?.();
+    const session = this.store.getSession(sessionId, 0);
+    if (!session) throw new Error(`Cowork session "${sessionId}" not found`);
+    if (session.userQuestionsDisabled) {
+      throw new Error('Plan mode is unavailable for sessions without interactive questions.');
+    }
     assertAgentSettingsLocalWriteAllowed(session.agentId || 'main');
-    const execution = await client.executeCommand({
-      agentId: dshSessionId,
-      line: translated.line,
-      submittedAttachments: [],
-    });
-    checkAccess?.();
-    if (!execution || execution.result.kind === 'error') {
-      throw new Error(execution?.result.text ?? `DSH did not recognize goal command "${translated.line}"`);
+
+    const dshSessionId = this.resolveExistingDshSessionId(sessionId);
+    if (!dshSessionId) {
+      // Do not materialize an empty DSH session before the first prompt is sent;
+      // keep the desired mode in memory and sync right before `session/prompt`.
+      const plan: CoworkPlanState = { active, pending: false };
+      this.updateKnownPlanState(sessionId, plan);
+      return { plan };
     }
 
+    const client = await this.ensureReadyClient();
+    checkAccess?.();
+    this.dshToCoworkSession.set(dshSessionId, sessionId);
+    const result = await executeDshPlanCommand({
+      client,
+      dshSessionId,
+      active,
+      safeGetSessionProjections: (c, id) => this.safeGetSessionProjections(c, id),
+      checkAccess,
+    });
+    this.liveDshSessionIds.add(dshSessionId);
+    this.updateKnownPlanState(sessionId, result.plan);
+    return result;
+  }
+
+  async hydrateSessionModes(sessionId: string, checkAccess?: () => void): Promise<CoworkSessionModesSnapshot> {
+    checkAccess?.();
+    const session = this.store.getSession(sessionId, 0);
+    const cachedPlan = this.knownPlanStates.get(sessionId) ?? { ...DEFAULT_COWORK_PLAN_STATE };
+    const cachedGoal = session?.goal
+      ? { ...session.goal, activation: CoworkGoalActivation.Disarmed }
+      : null;
+    const dshSessionId = this.resolveExistingDshSessionId(sessionId);
+    if (!dshSessionId || !this.hostManager.isReady()) {
+      return { goal: cachedGoal, plan: cachedPlan, live: false };
+    }
+
+    this.dshToCoworkSession.set(dshSessionId, sessionId);
+    const client = this.hostManager.getClient();
+    const live = this.liveDshSessionIds.has(dshSessionId);
+
+    // Always read projections without activating cold sessions.
     const projections = await this.safeGetSessionProjections(client, dshSessionId);
     checkAccess?.();
-    const goal = extractGoalFromProjections(projections);
-    const activeTurn = this.activeTurns.get(sessionId);
-    if (activeTurn) {
-      activeTurn.currentGoal = goal;
-      if (translated.kind === DshGoalCommandKind.Pause || translated.kind === DshGoalCommandKind.Clear) {
-        activeTurn.goalArmed = false;
+    const plan = extractPlanFromProjections(projections);
+    this.updateKnownPlanState(sessionId, plan);
+
+    let goal = extractGoalFromProjections(
+      projections,
+      live ? (this.knownGoalStates.get(sessionId)?.activation ?? CoworkGoalActivation.Disarmed) : CoworkGoalActivation.Disarmed,
+    );
+    // Preserve legacy SQLite goal if DSH has no goal events yet.
+    if (!goal && cachedGoal && projections && (projections.values as Record<string, unknown> | undefined)?.goal === undefined) {
+      goal = cachedGoal;
+    }
+
+    if (live && goal && goal.status === CoworkGoalStatus.Active && typeof client.getGoal === 'function') {
+      try {
+        const view = await client.getGoal(dshSessionId);
+        checkAccess?.();
+        if (view !== undefined && view !== null) {
+          goal = extractGoalFromDshPayload(view) ?? goal;
+        }
+      } catch {
+        // Keep projection-backed goal view if `goals/get` fails transiently.
       }
     }
-    this.store.updateSession(sessionId, { goal });
-    this.emit('goalUpdate', sessionId, goal);
-    return goal;
+
+    this.knownGoalStates.set(sessionId, goal);
+    if (goal !== null || session?.goal) {
+      this.store.updateSession(sessionId, { goal });
+      this.emit('goalUpdate', sessionId, goal);
+    }
+    return { goal, plan, live };
+  }
+
+  getKnownPlanState(sessionId: string): CoworkPlanState | null {
+    return this.knownPlanStates.get(sessionId) ?? null;
   }
 
   async submitBtw(
@@ -3096,7 +3138,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const outcomeValue = result.behavior === 'allow' ? 'allowed-once' : 'rejected';
       pending.resolve({ kind: 'result', value: outcomeValue });
     } else if (result.behavior !== 'allow') {
-      pending.resolve(cancelledInteraction(pending.kind));
+      pending.resolve(userDismissedQuestion());
     } else if (Array.isArray(result.updatedInput?.answers)) {
       pending.resolve({ kind: 'result', value: { answers: result.updatedInput.answers } });
     } else {
@@ -3164,12 +3206,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.sessionUnlockedCapabilities.delete(sessionId);
     this.sessionResolvedContextTokens.delete(sessionId);
     this.sessionBoundModels.delete(sessionId);
+    this.knownPlanStates.delete(sessionId);
+    this.knownGoalStates.delete(sessionId);
 
     if (previousDshSessionId) {
       this.trackInternalDshSessionId(previousDshSessionId);
       this.externalSessionSync?.stopPassiveFollow(previousDshSessionId);
       this.dshToCoworkSession.delete(previousDshSessionId);
       this.liveProjectionsByDshSession.delete(previousDshSessionId);
+      this.liveDshSessionIds.delete(previousDshSessionId);
     }
 
     let nextDshSessionId: string | null = null;
@@ -3281,10 +3326,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.sessionContextWindows.delete(sessionId);
     this.sessionResolvedContextTokens.delete(sessionId);
     this.sessionBoundModels.delete(sessionId);
+    this.knownPlanStates.delete(sessionId);
+    this.knownGoalStates.delete(sessionId);
 
     for (const dshSessionId of dshSessionIds) {
       this.dshToCoworkSession.delete(dshSessionId);
       this.liveProjectionsByDshSession.delete(dshSessionId);
+      this.liveDshSessionIds.delete(dshSessionId);
     }
     if (!this.externalSessionSync) {
       for (const dshSessionId of dshSessionIds) {
@@ -3416,19 +3464,40 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           goal?: { activation?: unknown };
         };
         if (typeof rec.sessionId !== 'string') return;
-        const coworkSessionId = this.dshToCoworkSession.get(rec.sessionId);
+        const coworkSessionId = this.resolveCoworkSessionIdForDshSession(rec.sessionId);
         if (!coworkSessionId) return;
+        const activation = rec.goal?.activation === CoworkGoalActivation.Armed
+          ? CoworkGoalActivation.Armed
+          : CoworkGoalActivation.Disarmed;
         const turn = this.activeTurns.get(coworkSessionId);
-        if (!turn) return;
-        if (rec.goal?.activation === 'armed') {
-          turn.goalArmed = true;
-        } else {
-          turn.goalArmed = false;
-          if (turn.waitingForNextGoalRound) {
-            turn.waitingForNextGoalRound = false;
-            turn.disarmedBetweenRounds = true;
-            turn.abortController.abort(new Error('Goal disarmed between rounds'));
+        if (turn) {
+          if (activation === CoworkGoalActivation.Armed) {
+            turn.goalArmed = true;
+          } else {
+            turn.goalArmed = false;
+            if (turn.waitingForNextGoalRound) {
+              turn.waitingForNextGoalRound = false;
+              turn.disarmedBetweenRounds = true;
+              turn.abortController.abort(new Error('Goal disarmed between rounds'));
+            }
           }
+          if (turn.currentGoal && turn.currentGoal.activation !== activation) {
+            turn.currentGoal = { ...turn.currentGoal, activation };
+          }
+        }
+        const known = turn?.currentGoal
+          ?? this.knownGoalStates.get(coworkSessionId)
+          ?? this.store.getSession(coworkSessionId, 0)?.goal
+          ?? null;
+        if (known && known.activation !== activation) {
+          const updated: CoworkGoal = { ...known, activation };
+          this.knownGoalStates.set(coworkSessionId, updated);
+          this.emit('goalUpdate', coworkSessionId, updated);
+        } else if (!rec.goal && known) {
+          // Goal cleared; `goal/change` or `goal` projection clears the record.
+          const updated: CoworkGoal = { ...known, activation: CoworkGoalActivation.Disarmed };
+          this.knownGoalStates.set(coworkSessionId, updated);
+          this.emit('goalUpdate', coworkSessionId, updated);
         }
       };
       const onConnected = () => {
@@ -3475,21 +3544,111 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }
   }
 
+  private refreshLiveGoalActivation(
+    client: DshTypertClient | null,
+    dshSessionId: string,
+    coworkSessionId: string,
+  ): void {
+    if (!client || typeof client.getGoal !== 'function') return;
+    void client.getGoal(dshSessionId).then((view) => {
+      if (this.wiredClient !== client) return;
+      if (view === undefined || view === null) return;
+      const goal = extractGoalFromDshPayload(view);
+      if (!goal) return;
+      const previous = this.knownGoalStates.get(coworkSessionId);
+      if (previous && previous.id === goal.id && previous.revision === goal.revision && previous.activation === goal.activation) {
+        return;
+      }
+      this.knownGoalStates.set(coworkSessionId, goal);
+      const turn = this.activeTurns.get(coworkSessionId);
+      if (turn) {
+        turn.currentGoal = goal;
+        turn.goalArmed = goal.activation === CoworkGoalActivation.Armed;
+      }
+      this.emit('goalUpdate', coworkSessionId, goal);
+    }).catch((): void => undefined);
+  }
+
+  private applyProjectedGoalValue(
+    dshSessionId: string,
+    rawGoal: unknown,
+    isBaseline: boolean,
+  ): void {
+    const coworkSessionId = this.resolveCoworkSessionIdForDshSession(dshSessionId);
+    if (!coworkSessionId) return;
+    if (rawGoal === null) {
+      const prev = this.knownGoalStates.get(coworkSessionId);
+      if (prev) {
+        this.knownGoalStates.set(coworkSessionId, null);
+        this.store.updateSession(coworkSessionId, { goal: null });
+        this.emit('goalUpdate', coworkSessionId, null);
+      } else if (prev === undefined) {
+        this.knownGoalStates.set(coworkSessionId, null);
+      }
+      return;
+    }
+    const prev = this.knownGoalStates.get(coworkSessionId);
+    const turn = this.activeTurns.get(coworkSessionId);
+    const preservedActivation = turn?.goalArmed
+      ? CoworkGoalActivation.Armed
+      : (prev?.activation ?? CoworkGoalActivation.Disarmed);
+    const goal = extractGoalFromDshPayload(rawGoal, preservedActivation);
+    if (!goal) return;
+    const unchanged = prev
+      && prev.id === goal.id
+      && prev.revision === goal.revision
+      && prev.status === goal.status
+      && prev.objective === goal.objective
+      && prev.continuationTurns === goal.continuationTurns
+      && prev.maxGoalRounds === goal.maxGoalRounds
+      && prev.lastStatusNote === goal.lastStatusNote
+      && prev.activation === goal.activation;
+    if (!unchanged) {
+      this.persistAndEmitGoal(coworkSessionId, goal);
+    }
+    if (isBaseline && goal.status === CoworkGoalStatus.Active) {
+      this.refreshLiveGoalActivation(this.wiredClient, dshSessionId, coworkSessionId);
+    }
+  }
+
   private applyProjectionControlFrame(frame: DshSessionControlFrame): void {
     if (frame.type === DshSessionControlFrameType.Baseline) {
       const projections = asPlainRecord(frame.value?.projections);
-      if (!projections) return;
-      for (const [dshSessionId, block] of Object.entries(projections)) {
-        const blockRec = asPlainRecord(block);
-        const values = asPlainRecord(blockRec?.values);
-        if (typeof values?.title === 'string') {
-          this.externalSessionSync?.handleTitleProjection(dshSessionId, values.title, {
-            isBaseline: true,
-            seq: typeof blockRec?.asOfSeq === 'number' ? blockRec.asOfSeq : undefined,
-          });
+      this.liveDshSessionIds.clear();
+      if (projections) {
+        for (const [dshSessionId, block] of Object.entries(projections)) {
+          this.liveDshSessionIds.add(dshSessionId);
+          const blockRec = asPlainRecord(block);
+          const values = asPlainRecord(blockRec?.values);
+          if (typeof values?.title === 'string') {
+            this.externalSessionSync?.handleTitleProjection(dshSessionId, values.title, {
+              isBaseline: true,
+              seq: typeof blockRec?.asOfSeq === 'number' ? blockRec.asOfSeq : undefined,
+            });
+          }
+          if (values && 'goal' in values) {
+            this.applyProjectedGoalValue(dshSessionId, values.goal, true);
+          }
+          if (values && 'plan' in values) {
+            const coworkSessionId = this.resolveCoworkSessionIdForDshSession(dshSessionId);
+            const plan = parseDshPlanProjection(values.plan);
+            if (coworkSessionId && plan) {
+              this.updateKnownPlanState(coworkSessionId, plan);
+            }
+          }
+          if (this.cacheContextUsageProjectionValues(dshSessionId, values)) {
+            this.emitContextUsageFromLiveProjection(dshSessionId);
+          }
         }
-        if (this.cacheContextUsageProjectionValues(dshSessionId, values)) {
-          this.emitContextUsageFromLiveProjection(dshSessionId);
+      }
+      // Any session no longer in the live host set cannot remain armed (e.g. after DSH restart or reaping).
+      for (const [coworkSessionId, known] of this.knownGoalStates.entries()) {
+        if (!known || known.activation !== CoworkGoalActivation.Armed) continue;
+        const nativeId = this.resolveExistingDshSessionId(coworkSessionId);
+        if (!nativeId || !this.liveDshSessionIds.has(nativeId)) {
+          const disarmed: CoworkGoal = { ...known, activation: CoworkGoalActivation.Disarmed };
+          this.knownGoalStates.set(coworkSessionId, disarmed);
+          this.emit('goalUpdate', coworkSessionId, disarmed);
         }
       }
       return;
@@ -3497,12 +3656,21 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
     if (frame.type === DshSessionControlFrameType.Projection) {
       if (typeof frame.sessionId !== 'string' || !Array.isArray(frame.changes)) return;
+      this.liveDshSessionIds.add(frame.sessionId);
       const updates: Record<string, unknown> = {};
       let relevantChanged = false;
       for (const entry of frame.changes) {
         if (!entry || typeof entry.key !== 'string') continue;
         if (entry.key === 'title') {
           this.externalSessionSync?.handleTitleProjection(frame.sessionId, entry.val, { isBaseline: false, seq: frame.seq });
+        } else if (entry.key === 'goal') {
+          this.applyProjectedGoalValue(frame.sessionId, entry.val, false);
+        } else if (entry.key === 'plan') {
+          const coworkSessionId = this.resolveCoworkSessionIdForDshSession(frame.sessionId);
+          const plan = parseDshPlanProjection(entry.val);
+          if (coworkSessionId && plan) {
+            this.updateKnownPlanState(coworkSessionId, plan);
+          }
         }
         if (CONTEXT_USAGE_PROJECTION_KEYS.has(entry.key)) {
           updates[entry.key] = entry.val;
@@ -3570,6 +3738,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.controlStreamClient = null;
     this.controlStreamRunning = false;
     this.liveProjectionsByDshSession.clear();
+    this.liveDshSessionIds.clear();
   }
 
   private handleHostWaterfall(
@@ -3829,6 +3998,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets?: CoworkStartOptions['selectedTextSnippets'];
       browserAnnotations?: CoworkStartOptions['browserAnnotations'];
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       skipTodoUpdates?: boolean;
       confirmationMode: 'modal' | 'text';
       autoApprove?: boolean;
@@ -3842,7 +4012,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       workspaceRoot?: string;
     },
   ): Promise<void> {
-    if (params.remoteTurn && (!params.requestId || isGoalCommandPrompt(prompt))) {
+    if (params.remoteTurn && (!params.requestId || isGoalCommandPrompt(prompt) || isPlanCommandPrompt(prompt))) {
       throw new Error('This command cannot be admitted as a remote prompt.');
     }
     this.messageEditing?.assertCanSend(sessionId, params.requestId);
@@ -4263,12 +4433,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       if (goalPrompt) {
         params.localTurnEvidence?.notDispatched?.();
-        const existingProjections = existingDshSessionId
-          ? await this.safeGetSessionProjections(client, dshSessionId)
-          : null;
-        params.checkAccount?.();
-        const currentDshGoal = extractGoalFromProjections(existingProjections);
-        const translated = translateLobsterGoalCommandToDsh(prompt, currentDshGoal);
         const stagedGoalStageIds = (params.stagedAttachments ?? [])
           .map(item => item.stageId)
           .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
@@ -4283,94 +4447,47 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...buildCommandSubmitAttachments(params.imageAttachments),
           ...resolvedGoalStaged.attachments,
         ];
-        const startsGoalTurn =
-          translated.kind === DshGoalCommandKind.Create
-          || translated.kind === DshGoalCommandKind.Resume;
-
-        if (!startsGoalTurn) {
-          clearStartingAbort();
-          params.checkAccount?.();
-          assertAgentSettingsLocalWriteAllowed(agentId);
-          const execution = await client.executeCommand({
-            agentId: dshSessionId,
-            line: translated.line,
-            submittedAttachments,
-          });
-          params.checkAccount?.();
-          if (!execution || execution.result.kind === 'error') {
-            const msg = execution?.result.text ?? `DSH did not recognize goal command "${translated.line}"`;
-            this.store.updateSession(sessionId, { status: 'error' });
-            this.emit('sessionStatus', sessionId, 'error');
-            this.emit('error', sessionId, msg);
-            throw new Error(msg);
-          }
-          if (resolvedGoalStaged.consumedStageIds.length > 0 && this.attachmentStageService) {
-            void this.attachmentStageService.discardMany(resolvedGoalStaged.consumedStageIds);
-          }
-          params.onAccepted?.();
-          const projections = await this.safeGetSessionProjections(client, dshSessionId);
-          params.checkAccount?.();
-          const goal = extractGoalFromProjections(projections);
-          this.store.updateSession(sessionId, { goal, status: 'completed' });
-          this.emit('goalUpdate', sessionId, goal);
-          this.emit('sessionStatus', sessionId, 'completed');
-          this.emit('complete', sessionId, formatStoredDshSessionId(dshSessionId));
-          return;
-        }
-
-        const turn = this.createActiveTurnState({
-          coworkSessionId: sessionId,
-          dshSessionId,
-          requestId: params.requestId,
-          userMessageId: turnUserMessage?.id,
-          traceId: llmTrace.traceId,
-          abortController,
-          confirmationMode: params.confirmationMode,
-          autoApprove: Boolean(params.autoApprove),
-          ignoreStaleAbortedTurnEnd: hadRecentCancel,
-          cancelledDshTurnNumber: cancelledTurnNumber,
-          goalArmed: true, checkAccess: params.checkAccount,
-          currentGoal: currentDshGoal,
-          provider: modelSelection?.provider,
-          model: modelSelection?.model,
-        });
-        clearStartingAbort();
-        this.activeTurns.set(sessionId, turn);
-
-        this.store.updateSession(sessionId, { status: 'running' });
-        this.emit('sessionStatus', sessionId, 'running');
-
-        const followStream = client.followSession<Record<string, unknown>>(
-          {
-            address: { kind: 'session', sessionId: dshSessionId },
-            assistantStream: true,
-            activate: true,
-          },
-          abortController.signal,
-        );
-        const streamTask = this.consumeFollowStream(turn, followStream);
-
         try {
-          params.checkAccount?.();
-          assertAgentSettingsLocalWriteAllowed(agentId);
-          const execution = await client.executeCommand({
-            agentId: dshSessionId,
-            line: translated.line,
+          await dispatchGoalCommand(this.createGoalControllerHost(), {
+            sessionId,
+            command: prompt,
             submittedAttachments,
+            client,
+            preparedSession: {
+              dshSessionId,
+              existingDshSessionId,
+              boundFreshSession: !existingDshSessionId,
+              lazyBridgePrefix,
+              hadPriorCancel,
+              agentId,
+              storedGoal: session.goal ?? null,
+            },
+            skipContextPrepare: true,
+            traceId: llmTrace.traceId,
+            provider: modelSelection?.provider,
+            model: modelSelection?.model,
+            confirmationMode: params.confirmationMode,
+            autoApprove: Boolean(params.autoApprove),
+            requestId: params.requestId,
+            userMessageId: turnUserMessage?.id,
+            awaitStream: true,
+            allowLegacyBridge: false,
+            beforeStartTurn: clearStartingAbort,
+            onAccepted: () => {
+              if (resolvedGoalStaged.consumedStageIds.length > 0 && this.attachmentStageService) {
+                void this.attachmentStageService.discardMany(resolvedGoalStaged.consumedStageIds);
+              }
+              params.onAccepted?.();
+            },
+            onNonStartingComplete: () => {
+              this.store.updateSession(sessionId, { status: 'completed' });
+              this.emit('sessionStatus', sessionId, 'completed');
+              this.emit('complete', sessionId, formatStoredDshSessionId(dshSessionId));
+            },
+            checkAccess: params.checkAccount,
           });
-          params.checkAccount?.();
-          if (!execution || execution.result.kind === 'error') {
-            throw new Error(execution?.result.text ?? `DSH did not recognize goal command "${translated.line}"`);
-          }
-          if (resolvedGoalStaged.consumedStageIds.length > 0 && this.attachmentStageService) {
-            void this.attachmentStageService.discardMany(resolvedGoalStaged.consumedStageIds);
-          }
-          params.onAccepted?.();
         } catch (error) {
-          abortController.abort(error);
-          if (this.activeTurns.get(sessionId) === turn) {
-            this.activeTurns.delete(sessionId);
-          }
+          clearStartingAbort();
           params.checkAccount?.();
           const msg = error instanceof Error ? error.message : String(error);
           this.store.updateSession(sessionId, { status: 'error' });
@@ -4378,17 +4495,61 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('error', sessionId, msg);
           throw error;
         }
-
-        const projections = await this.safeGetSessionProjections(client, dshSessionId);
-        params.checkAccount?.();
-        const projectedGoal = extractGoalFromProjections(projections);
-        const goal = projectedGoal ?? turn.currentGoal;
-        turn.currentGoal = goal;
-        this.store.updateSession(sessionId, { goal });
-        this.emit('goalUpdate', sessionId, goal);
-
-        await streamTask;
         return;
+      }
+
+      let effectivePrompt = prompt;
+      if (!params.remoteTurn && !session.userQuestionsDisabled) {
+        const parsedPlan = parsePlanSlashCommand(prompt);
+        if (parsedPlan) {
+          if (parsedPlan.kind === PlanSlashCommandKind.Exit || !parsedPlan.message) {
+            clearStartingAbort();
+            params.localTurnEvidence?.notDispatched?.();
+            params.checkAccount?.();
+            const hasAttachments = Boolean(
+              params.imageAttachments?.length
+              || params.stagedAttachments?.length
+              || params.localMediaAttachments?.length,
+            );
+            if (parsedPlan.kind === PlanSlashCommandKind.Exit && hasAttachments) {
+              throw new Error('Attachments cannot accompany /plan off.');
+            }
+            const result = await executeDshPlanCommand({
+              client,
+              dshSessionId,
+              active: parsedPlan.kind === PlanSlashCommandKind.Enter,
+              safeGetSessionProjections: (c, id) => this.safeGetSessionProjections(c, id),
+              checkAccess: params.checkAccount,
+            });
+            this.liveDshSessionIds.add(dshSessionId);
+            this.updateKnownPlanState(sessionId, result.plan);
+            params.onAccepted?.();
+            this.store.updateSession(sessionId, { status: 'completed' });
+            this.emit('sessionStatus', sessionId, 'completed');
+            this.emit('complete', sessionId, formatStoredDshSessionId(dshSessionId));
+            return;
+          }
+          effectivePrompt = parsedPlan.message;
+          await syncPlanModeBeforePrompt({
+            client,
+            dshSessionId,
+            desiredActive: true,
+            knownPlan: existingDshSessionId ? this.knownPlanStates.get(sessionId) : { ...DEFAULT_COWORK_PLAN_STATE },
+            safeGetSessionProjections: (c, id) => this.safeGetSessionProjections(c, id),
+            onPlanUpdated: (plan) => this.updateKnownPlanState(sessionId, plan),
+            checkAccess: params.checkAccount,
+          });
+        } else if (params.collaborationMode === CoworkCollaborationMode.Plan) {
+          await syncPlanModeBeforePrompt({
+            client,
+            dshSessionId,
+            desiredActive: true,
+            knownPlan: existingDshSessionId ? this.knownPlanStates.get(sessionId) : { ...DEFAULT_COWORK_PLAN_STATE },
+            safeGetSessionProjections: (c, id) => this.safeGetSessionProjections(c, id),
+            onPlanUpdated: (plan) => this.updateKnownPlanState(sessionId, plan),
+            checkAccess: params.checkAccount,
+          });
+        }
       }
 
       // A managed MCP package may have finished installing while we prepared
@@ -4441,7 +4602,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         selectedTextSection,
         preparedBrowser.browserAnnotationSection,
       ].filter(Boolean).join('\n\n');
-      const baseContentParts = buildPromptContentParts(prompt, turnPrefix, preparedBrowser.imageAttachments);
+      const baseContentParts = buildPromptContentParts(effectivePrompt, turnPrefix, preparedBrowser.imageAttachments);
       const streamTask = this.consumeFollowStream(turn, followStream);
       turn.checkAccess = params.checkAccount;
       turn.assertDelegate = params.remoteTurn?.assertDelegate;
@@ -5279,10 +5440,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       if (evType === 'goal/change') {
         const op = typeof data.operation === 'string' ? data.operation : '';
-        const updatedGoal = extractGoalFromDshPayload(data);
+        const updatedGoal = extractGoalFromDshPayload(
+          data,
+          activationForGoalOperation(op, turn.currentGoal?.activation),
+        );
         turn.currentGoal = updatedGoal;
-        this.store.updateSession(coworkSessionId, { goal: updatedGoal });
-        this.emit('goalUpdate', coworkSessionId, updatedGoal);
+        this.persistAndEmitGoal(coworkSessionId, updatedGoal);
 
         if (op === DshGoalOperation.Create || op === DshGoalOperation.Resume) {
           turn.goalArmed = true;
@@ -5301,6 +5464,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             return true;
           }
         }
+        return false;
+      }
+
+      if (evType === 'plan/mode' && typeof data.active === 'boolean') {
+        this.updateKnownPlanState(coworkSessionId, { active: data.active, pending: false });
         return false;
       }
 
@@ -5324,8 +5492,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
               updatedAt: Date.now(),
             };
             turn.currentGoal = updatedGoal;
-            this.store.updateSession(coworkSessionId, { goal: updatedGoal });
-            this.emit('goalUpdate', coworkSessionId, updatedGoal);
+            this.persistAndEmitGoal(coworkSessionId, updatedGoal);
           }
         } else if (
           !turn.ignoreStaleAbortedTurnEnd
@@ -6340,103 +6507,5 @@ function extractContextUsageFromProjections(
   };
 }
 
-function mapDshGoalPhaseToStatus(rawStatus: unknown): CoworkGoalStatus {
-  if (rawStatus === CoworkGoalStatus.Complete || rawStatus === 'completed') {
-    return CoworkGoalStatus.Complete;
-  }
-  if (rawStatus === CoworkGoalStatus.Paused || rawStatus === 'cancelled') {
-    return CoworkGoalStatus.Paused;
-  }
-  if (rawStatus === CoworkGoalStatus.Blocked) {
-    return CoworkGoalStatus.Blocked;
-  }
-  if (rawStatus === CoworkGoalStatus.UsageLimited) {
-    return CoworkGoalStatus.UsageLimited;
-  }
-  if (rawStatus === CoworkGoalStatus.BudgetLimited) {
-    return CoworkGoalStatus.BudgetLimited;
-  }
-  return CoworkGoalStatus.Active;
-}
-
-export function extractGoalFromDshPayload(raw: unknown): CoworkGoal | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const container = raw as Record<string, unknown>;
-  if (container.operation === DshGoalOperation.Clear) return null;
-
-  // DSH 0.2.2-rc.5 real shape:
-  // `{ goal: { id, revision, objective, phase, maxGoalRounds, blockedReason? }, roundsStarted, createdAt, updatedAt }`
-  // Also stays tolerant of flat legacy mock shapes (`{ id, text/objective, status, createdAt, tokensUsed }`).
-  const nested = container.goal && typeof container.goal === 'object' && !Array.isArray(container.goal)
-    ? container.goal as Record<string, unknown>
-    : null;
-  const source = nested ?? container;
-
-  const objective = typeof source.objective === 'string' && source.objective.trim()
-    ? source.objective.trim()
-    : typeof source.text === 'string' && source.text.trim()
-      ? source.text.trim()
-      : '';
-  if (!objective) return null;
-
-  const now = Date.now();
-  const status = mapDshGoalPhaseToStatus(source.phase ?? source.status ?? container.phase ?? container.status);
-  const createdAt = typeof container.createdAt === 'number'
-    ? container.createdAt
-    : typeof source.createdAt === 'number'
-      ? source.createdAt
-      : now;
-  const updatedAt = typeof container.updatedAt === 'number'
-    ? container.updatedAt
-    : typeof source.updatedAt === 'number'
-      ? source.updatedAt
-      : now;
-  const roundsStarted = typeof container.roundsStarted === 'number'
-    ? container.roundsStarted
-    : typeof source.roundsStarted === 'number'
-      ? source.roundsStarted
-      : typeof container.continuationTurns === 'number'
-        ? container.continuationTurns
-        : undefined;
-  const rawBlocked = source.blockedReason && typeof source.blockedReason === 'object' && !Array.isArray(source.blockedReason)
-    ? source.blockedReason as Record<string, unknown>
-    : null;
-  const blockedNote = rawBlocked
-    ? (typeof rawBlocked.message === 'string' && rawBlocked.message.trim()
-        ? rawBlocked.message.trim()
-        : typeof rawBlocked.code === 'string' && rawBlocked.code.trim()
-          ? rawBlocked.code.trim()
-          : undefined)
-    : undefined;
-  const lastStatusNote = blockedNote
-    ?? (typeof container.lastStatusNote === 'string' && container.lastStatusNote.trim()
-      ? container.lastStatusNote.trim()
-      : undefined);
-
-  return {
-    id: typeof source.id === 'string' && source.id ? source.id : `goal-${now}`,
-    objective,
-    status,
-    createdAt,
-    updatedAt,
-    tokensUsed: typeof container.tokensUsed === 'number'
-      ? container.tokensUsed
-      : typeof source.tokensUsed === 'number'
-        ? source.tokensUsed
-        : 0,
-    ...(roundsStarted !== undefined ? { continuationTurns: Math.max(0, Math.floor(roundsStarted)) } : {}),
-    ...(lastStatusNote ? { lastStatusNote } : {}),
-    ...(status === CoworkGoalStatus.Paused ? { pausedAt: updatedAt } : {}),
-    ...(status === CoworkGoalStatus.Blocked ? { blockedAt: updatedAt } : {}),
-    ...(status === CoworkGoalStatus.Complete ? { completedAt: updatedAt } : {}),
-  };
-}
-
-export function extractGoalFromProjections(projections: Record<string, unknown> | null): CoworkGoal | null {
-  if (!projections || typeof projections !== 'object') return null;
-  const values = (projections.values as Record<string, unknown> | undefined) ?? projections;
-  if (!values || typeof values !== 'object') return null;
-  return extractGoalFromDshPayload(values.goal);
-}
-
+export { extractGoalFromDshPayload, extractGoalFromProjections };
 export { isGoalCommandPrompt } from '../dsh/dshGoalPrompt';
