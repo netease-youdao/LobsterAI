@@ -478,6 +478,7 @@ const english:Record<string,string> = {
   "有效期%@天": "Valid for %@ days",
   "领取失败，请重试": "Unable to claim credits. Please try again.",
   "每日积分礼": "Daily credit gift",
+  "立即领取": "Claim now",
   "领取中…": "Claiming…",
   "最近": "Recent",
   "设置": "Settings",

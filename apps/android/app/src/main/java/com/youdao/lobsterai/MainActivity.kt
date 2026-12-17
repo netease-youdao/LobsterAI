@@ -1647,7 +1647,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         }
                                     } else LaunchedEffect(Unit) { agentSettingsRequest = null; screen = Screen.HOME }
                                 }
-                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen,
+                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen, checkInState, scope,
                                     availableVersion?.takeIf { !updateDismissed && drawerState.isClosedAndSettled &&
                                         !openHistoryDrawer && !drawerNavigationPending }) { updateDismissed = true }
                                 Screen.ACCOUNT_CLOSURE -> {
@@ -2161,7 +2161,8 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun HomeScreen(openDrawer: () -> Unit, isActive: Boolean, pendingUpdate: String?, dismissUpdate: () -> Unit) {
+    private fun HomeScreen(openDrawer: () -> Unit, isActive: Boolean, checkInState: DailyCheckInState?,
+        claimScope: kotlinx.coroutines.CoroutineScope, pendingUpdate: String?, dismissUpdate: () -> Unit) {
         var editing by remember { mutableStateOf(false) }
         val homeDensity = LocalDensity.current
         val homeImeInsets = WindowInsets.ime
@@ -2239,7 +2240,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                     AppAnalytics.record(RLogAction.RECOMMENDATION, "operation" to "open_category", "recommendation_id" to capability.id)
                     selectedRecommendation = capability
                 }
-
+                val owner = user
+                HomeDailyCheckInBanner(checkInState, isActive, languageStore.language, claimScope,
+                    modifier = Modifier.padding(top = 12.dp), ownerId = owner?.ownerId,
+                    onLogin = {
+                        profileLoginReturn = null
+                        screen = Screen.LOGIN_METHOD
+                    },
+                    onBalanceChanged = { if (owner != null && user?.ownerId == owner.ownerId) reloadProfile(owner) })
             }
         }
         if (pendingUpdate != null && readForeground && LocalPageTransitionReady.current &&

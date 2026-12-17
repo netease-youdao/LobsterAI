@@ -61,10 +61,8 @@ internal class DailyCheckInState(private val api: DailyCheckInApi, private val i
     var loadFailed by mutableStateOf(false); private set
     var needsLogin by mutableStateOf(false); private set
     var feedback by mutableStateOf<DailyCheckInFeedback?>(null); private set
-    // Home is opt-in only after a successful eligibility response. Retain that
-    // confirmed state during refresh/claim so the entry does not flicker.
     val showsHomeBanner: Boolean
-        get() = context?.claimable == true && !loadFailed && !needsLogin
+        get() = context?.claimed != true && (context?.visible == true || loading || claiming || loadFailed || needsLogin)
     // Keep the gift visible while refreshing already confirmed eligibility.
     val showsLoadingIndicator: Boolean
         get() = claiming || (loading && context == null)
@@ -104,7 +102,11 @@ internal class DailyCheckInState(private val api: DailyCheckInApi, private val i
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
             checkInDiagnostic("failure type=${error.javaClass.simpleName}")
-            if (valid(stamp)) { context = null; loadFailed = true; needsLogin = checkInNeedsLogin(error) }
+            if (valid(stamp)) {
+                context = context?.takeIf { it.claimed }
+                loadFailed = true
+                needsLogin = checkInNeedsLogin(error)
+            }
         } finally { if (valid(stamp)) loading = false }
     }
     suspend fun claim(entry: String = "drawer"): CheckInOutcome {

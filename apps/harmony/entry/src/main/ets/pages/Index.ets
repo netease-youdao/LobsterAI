@@ -45,7 +45,8 @@ import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
-import { readGift, claimGift, Gift, GiftError } from '../model/DailyCheckIn';
+import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
+import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
 import { artifactDetailPath, resolveRemoteArtifact, remoteArtifactFile } from '../model/Artifacts';
@@ -996,6 +997,7 @@ struct Index {
     this.startRealtime(); this.syncPickerMonitor();
     this.refreshUnread();
     if (this.pageVisible) {
+      this.refreshVisibleGift();
       this.syncHistory(); this.scheduleLive();
       if (this.pendingText && !this.sendingText) this.queueTextCheck();
     }
@@ -3604,17 +3606,30 @@ struct Index {
 
   @State accountLabel: string = '';
   @State gift?:Gift = undefined;
+  @State giftLoadFailed:boolean = false;
+  @StorageLink('homeGiftDismissals') homeGiftDismissals:string[] = [];
+
+  private homeGiftOwner():string {
+    const conn = businessFormsConnection();
+    return conn && !this.loginRequired ? JSON.stringify([conn.origin,conn.owner]) : '';
+  }
+
+  private refreshVisibleGift():void {
+    const owner = this.homeGiftOwner();
+    if (this.pageVisible && this.inForeground && (this.drawerOpen || (!this.currentId && !this.homeCloud.length &&
+      !this.editing && !this.customHeader() &&
+      !this.homeGiftDismissals.includes(owner)))) this.refreshGift();
+  }
   @State awardCredits:string = '';
   @State awardFailed:boolean = false;
   private openingGiftLogin:boolean = false;
   @State awardDays:number = 0;
   @State giftLogin:boolean = false;
   private awardTimer:number = -1;
-  private loginForGift():void {
-    if (this.openingGiftLogin || !this.pageVisible || !this.drawerOpen) return;
+  private loginForGift(entry:string):void {
+    if (this.openingGiftLogin || !this.pageVisible || (entry === 'drawer' ? !this.drawerOpen : this.drawerOpen || !!this.currentId || !!this.homeCloud.length)) return;
     if (localPreview) { this.openLogin(); return; }
-    analytics.record('check_in_action',{'operation':'login','entry':'drawer'});
-    // Keep the drawer underneath sign-in so returning refreshes the gift.
+    analytics.record('check_in_action',{'operation':'login','entry':entry});
     this.openingGiftLogin = true;
     router.pushUrl({url:'pages/LoginMethod'}).catch(() => {
       this.openingGiftLogin = false;
@@ -3638,10 +3653,12 @@ struct Index {
   private async refreshGift():Promise<void> {
     const conn = businessFormsConnection();
     if (conn !== this.giftOwner && !(this.giftOwner && currentGiftLogin(this.giftOwner))) {
+      this.giftLoadFailed = false;
       this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
       this.giftLogin = false; this.awardCredits = ''; this.awardFailed = false; this.giftOwner = conn; this.giftKey = ''; this.giftScope = '';
     }
     if (!conn || this.giftBusy || !this.pageVisible) { return; }
+    this.giftLoadFailed = false;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
     this.giftBusy = true;
@@ -3653,19 +3670,24 @@ struct Index {
         this.giftScope = scope; this.gift = next; this.giftLogin = !!next && !next.authenticated;
       }
     } catch (e) {
-      if (current()) { this.gift = undefined; this.giftLogin = e instanceof GiftError && [401,40100,40101,51102].includes(e.code); }
+      if (current()) {
+        if (!this.gift?.claimed) this.gift = undefined;
+        this.giftLogin = e instanceof GiftError && [401,40100,40101,51102].includes(e.code);
+        this.giftLoadFailed = !this.giftLogin;
+      }
     }
     finally { if (current()) { this.giftBusy = false; } }
   }
-  private async receiveGift():Promise<void> {
+  private async receiveGift(entry:string = 'drawer'):Promise<void> {
     const conn = businessFormsConnection();
     if (!this.giftOwner || !currentGiftLogin(this.giftOwner)) { await this.refreshGift(); return; }
-    if (!conn || !this.gift?.authenticated) { this.loginForGift(); return; }
+    if (this.giftLoadFailed) { this.showAward('',0); await this.refreshGift(); return; }
+    if (!conn || !this.gift?.authenticated) { this.loginForGift(entry); return; }
     if (!this.gift.claimable || this.giftBusy) { return; }
     const previous = this.gift;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
-    const claim = analytics.begin('check_in_action',{'operation':'claim','entry':'drawer'});
+    const claim = analytics.begin('check_in_action',{'operation':'claim','entry':entry});
     this.giftBusy = true; this.giftClaiming = true;
     if (!this.giftKey) { this.giftKey = util.generateRandomUUID(); }
     try {
@@ -3674,12 +3696,13 @@ struct Index {
       claim.success();
       this.gift = award.next; this.giftKey = '';
       this.showAward(award.credits,award.days);
+      return;
     } catch (e) {
       if (!current()) { return; }
       const code = e instanceof GiftError ? e.code : 0;
       const login = [401,40100,40101,51102].includes(code);
       claim.finish(login ? 'login_required' : code === 51104 ? 'already_claimed' : [51100,51101].includes(code) ? 'unavailable' : 'failed');
-      if (login) { this.gift = undefined; this.giftKey = ''; this.giftLogin = true; this.loginForGift(); return; }
+      if (login) { this.gift = undefined; this.giftKey = ''; this.giftLogin = true; this.loginForGift(entry); return; }
       else {
         if ([51100,51101,51104,51106].includes(code)) { this.gift = undefined; this.giftKey = ''; }
         if (code === 51104) { this.showAward(previous.reward,0); }
@@ -3700,7 +3723,7 @@ struct Index {
     if (this.homeCloud.some(task => task.origin !== connection?.origin || task.owner !== connection?.owner)) this.closeHomeCloud();
     if (!this.pageVisible) return;
     this.discoverLocation();
-    if (this.drawerOpen) this.refreshGift();
+    this.refreshVisibleGift();
     this.recoverHome();
   }
   private desktopReady():void {
@@ -3741,8 +3764,8 @@ struct Index {
     }
     this.host().getApplicationContext().eventHub.emit('lobsterIndexVisible');
     this.pageVisible = true; this.syncShellBars(); this.startRealtime(); this.syncPickerMonitor(); this.discoverLocation(); this.restoreAgentPicker();
-    clearInterval(this.giftTimer); if (this.drawerOpen) { this.refreshGift(); }
-    this.giftTimer = setInterval(() => { if (this.drawerOpen) { this.refreshGift(); } },60000);
+    clearInterval(this.giftTimer); this.refreshVisibleGift();
+    this.giftTimer = setInterval(() => this.refreshVisibleGift(),60000);
     if (this.displayedGeneration !== cacheGeneration()) {
       this.displayedGeneration = cacheGeneration(); this.historyEpoch++; this.clearManifests();
       this.cancelLive(); this.clearSnapshotRetry(); this.liveControl = undefined; this.liveSequence = ''; this.liveViewVersion = undefined; this.partialHistory = undefined; this.historyRoute = undefined; this.liveStale = false;
@@ -3891,11 +3914,22 @@ struct Index {
               .fontColor($r('app.color.ink')).lineHeight('34fp').letterSpacing(-0.3).textAlign(TextAlign.Center)
           }
           if (!this.editing && !this.customHeader()) {
-            GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
-              ForEach(capabilities, (item: HomeCapability, index: number) => {
-                GridCol() { this.card(item, index) }
-              }, (item: HomeCapability) => item.title)
-            }.width('100%')
+            Column({space:12}) {
+              GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
+                ForEach(capabilities, (item: HomeCapability, index: number) => {
+                  GridCol() { this.card(item, index) }
+                }, (item: HomeCapability) => item.title)
+              }.width('100%')
+              if (showsHomeGift(this.gift,this.giftBusy,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
+                HomeGiftBanner({
+                  title:this.tr('每日积分礼'),action:this.tr(this.giftClaiming ? '领取中…' : '立即领取'),closeLabel:this.tr('关闭'),
+                  large:largeCaseText(this.caseFontScale),loading:this.giftClaiming || (this.giftBusy && !this.gift),
+                  available:!this.giftBusy && (this.giftLogin || this.giftLoadFailed || this.gift?.claimable === true),
+                  claim:() => { this.receiveGift('home'); },
+                  dismiss:() => { this.homeGiftDismissals.push(this.homeGiftOwner()); }
+                })
+              }
+            }.width('100%').onAppear(() => this.refreshVisibleGift())
           }
         }.constraintSize({ maxWidth: 688 }).width('100%').padding({ top: this.customHeader() ? 0 : 20, bottom: this.customHeader() ? 0 : 20 })
       }.layoutWeight(1).width('100%').align(Alignment.Center).scrollBar(BarState.Off)

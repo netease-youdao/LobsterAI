@@ -207,11 +207,15 @@ internal fun HomeDailyCheckInFeedback(state: DailyCheckInState?, isActive: Boole
     CheckInTip(state?.feedback.takeIf { isActive }, language)
 }
 
+// Process-local so recreating Home or the activity keeps the banner dismissed.
+private val dismissedGiftOwners = mutableStateMapOf<String?, Boolean>()
+
 /** Uses the account-level state and coroutine scope so hiding Home never cancels a claim. */
 @Composable
 internal fun HomeDailyCheckInBanner(state: DailyCheckInState?, isActive: Boolean, language: AppLanguage,
-    claimScope: CoroutineScope, modifier: Modifier = Modifier,
+    claimScope: CoroutineScope, modifier: Modifier = Modifier, ownerId: String? = null,
     onLogin: () -> Unit, onBalanceChanged: () -> Unit) {
+    if (dismissedGiftOwners[ownerId] == true) return
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val currentActive by rememberUpdatedState(isActive)
     val login by rememberUpdatedState(onLogin)
@@ -231,7 +235,7 @@ internal fun HomeDailyCheckInBanner(state: DailyCheckInState?, isActive: Boolean
         Box(modifier.fillMaxWidth()) {
             DailyCheckInBannerLabel(loading = state?.showsLoadingIndicator == true, claiming = state?.claiming == true,
                 enabled = isActive && !busy && (state == null || state.needsLogin || state.context == null || state.context?.claimable == true),
-                language = language, onClick = {
+                language = language, onDismiss = { dismissedGiftOwners[ownerId] = true }, onClick = {
                     when {
                         state == null || state.needsLogin -> { AppAnalytics.record(RLogAction.CHECK_IN, "operation" to "login", "entry" to "home"); login() }
                         state.context?.claimable == true -> claimScope.launch {
@@ -250,15 +254,16 @@ internal fun HomeDailyCheckInBanner(state: DailyCheckInState?, isActive: Boolean
 
 @Composable
 internal fun DailyCheckInBannerLabel(loading: Boolean, claiming: Boolean, enabled: Boolean,
-    language: AppLanguage, onClick: () -> Unit) {
+    language: AppLanguage, onDismiss: () -> Unit, onClick: () -> Unit) {
     val dark = isLobsterInDarkTheme()
     val large = LocalDensity.current.fontScale > 1.5f
     val shape = RoundedCornerShape(12.dp)
-    val surface = if (dark) Color(0xFF352A25) else Color(0xFFFFF8F3)
-    val border = if (dark) Color(0xFF614337) else Color(0xFFF4E5DA)
+    val surface = if (dark) Color(0xFF271D1A) else Color(0xFFFFF7F2)
+    val border = if (dark) Color(0xFF4C3227) else Color(0xFFF4E4D8)
     val titleColor = if (dark) Color(0xFFF7D5C1) else Color(0xFF59321F)
-    val actionColor = if (dark) Color(0xFFFFA56F) else Color(0xFFAD4817)
-    val actionSurface = if (dark) Color(0xFF593824) else Color(0xFFFFE8D7)
+    val actionColor = if (dark) Color(0xFFFFA56F) else Color(0xFFC2410C)
+    val actionSurface = if (dark) Color(0xFF4B2F20) else Color(0xFFFFE8D7)
+    val closeColor = if (dark) Color(0xFFC6A28E) else Color(0xFF805E4D)
     val title = checkInText("title", language)
     val action = checkInText(if (claiming) "claiming" else "claim", language)
     val titleContent: @Composable () -> Unit = {
@@ -274,16 +279,21 @@ internal fun DailyCheckInBannerLabel(loading: Boolean, claiming: Boolean, enable
         Text(action, color = actionColor, style = LobsterTypography.Emphasis,
             modifier = Modifier.background(actionSurface, RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 6.dp))
     }
-    Box(Modifier.fillMaxWidth().heightIn(min = 52.dp)
-        .background(surface, shape).border(0.5.dp, border, shape)
-        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
-            enabled = enabled, role = Role.Button, onClick = onClick)
-        .semantics(mergeDescendants = true) { contentDescription = "$title, $action" }
-        .padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-        if (large) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { titleContent(); actionContent() }
-        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { titleContent() }
-            actionContent()
+    Row(Modifier.fillMaxWidth().background(surface, shape).border(0.5.dp, border, shape),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f).heightIn(min = 52.dp)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
+                enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) { contentDescription = "$title, $action" }
+            .padding(start = 16.dp, top = 8.dp, bottom = 8.dp), contentAlignment = Alignment.CenterStart) {
+            if (large) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { titleContent(); actionContent() }
+            else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { titleContent() }
+                actionContent()
+            }
+        }
+        IconButton(onClick = onDismiss, modifier = Modifier.size(44.dp)) {
+            LobsterIcon(LobsterIconName.Close, 16.dp, tint = closeColor, contentDescription = L10n.source("关闭", language))
         }
     }
 }

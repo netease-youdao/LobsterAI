@@ -356,6 +356,7 @@ private struct HomeMainContent: View {
                     HomeWorkspace(
                         content: self.viewModel.content,
                         showsRecommendations: self.dockedKeyboardFrame.isNull,
+                        dailyCheckInBanner: self.dailyCheckInBanner,
                         customAgent: customAgent,
                         isRefreshingAgent: isRefreshingAgent,
                         onRefreshAgent: selectedDevice.map { device in
@@ -2483,6 +2484,7 @@ private struct HomeWorkspace: View {
     @ScaledMetric(relativeTo: .body) private var headlineFontSize: CGFloat = 27
     let content: HomeContent
     let showsRecommendations: Bool
+    let dailyCheckInBanner: HomeDailyCheckInBanner?
     let customAgent: HomeActiveAgentInfo?
     var isRefreshingAgent: Bool = false
     var onRefreshAgent: (() -> Void)? = nil
@@ -2536,6 +2538,11 @@ private struct HomeWorkspace: View {
                             .padding(.top, isCompactHeight ? 20 : 28)
                             .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
                             .frame(maxWidth: .infinity)
+
+                            dailyCheckInBanner
+                                .padding(.horizontal, HomeVisualMetrics.horizontalPadding)
+                                .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
+                                .frame(maxWidth: .infinity)
                         }
                     }
 

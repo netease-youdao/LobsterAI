@@ -42,10 +42,12 @@ class DailyCheckInBannerTest {
     @Test fun dimensionsAndPressedBackgroundMatchIOS() {
         val activity = inst.startActivitySync(Intent(inst.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         val clicks = AtomicInteger()
+        val dismissals = AtomicInteger()
         try {
             inst.runOnMainSync { activity.setContent { LobsterTheme {
                 Box(Modifier.width(375.dp).padding(horizontal = 16.dp, vertical = 40.dp)) {
-                    DailyCheckInBannerLabel(false, false, true, AppLanguage.SIMPLIFIED_CHINESE) { clicks.incrementAndGet() }
+                    DailyCheckInBannerLabel(false, false, true, AppLanguage.SIMPLIFIED_CHINESE,
+                        onDismiss = { dismissals.incrementAndGet() }) { clicks.incrementAndGet() }
                 }
             } } }
             inst.waitForIdleSync()
@@ -54,7 +56,9 @@ class DailyCheckInBannerTest {
             val density = activity.resources.displayMetrics.density
             // Compose constrains the 375dp fixture to the device's available width.
             val availableWidth = activity.window.decorView.width / density
-            assertEquals(minOf(375f, availableWidth) - 32f, bounds.width() / density, 1f)
+            val close = Rect().also { node("关闭")!!.getBoundsInScreen(it) }
+            assertEquals(minOf(375f, availableWidth) - 32f, (close.right - bounds.left) / density, 1f)
+            assertTrue(close.centerX() > bounds.right)
             assertEquals(52f, bounds.height() / density, 1f)
             val before = inst.uiAutomation.takeScreenshot()!!
             val downTime = SystemClock.uptimeMillis()
@@ -69,6 +73,10 @@ class DailyCheckInBannerTest {
             for (dx in -8..8) assertEquals(before.getPixel(bounds.centerX() + dx, bounds.centerY()), pressed.getPixel(bounds.centerX() + dx, bounds.centerY()))
             touch(MotionEvent.ACTION_UP)
             waitUntil { clicks.get() == 1 }
+            assertEquals(0, dismissals.get())
+            node("关闭")!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            waitUntil { dismissals.get() == 1 }
+            assertEquals(1, clicks.get())
             before.recycle(); pressed.recycle()
         } finally { inst.runOnMainSync { activity.finish() } }
     }

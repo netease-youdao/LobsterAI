@@ -287,13 +287,32 @@ final class SyncStateUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--home-banner", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
-        XCTAssertTrue(app.buttons["home.dailyCheckIn"].waitForExistence(timeout: 10))
+        let banner = app.buttons["home.dailyCheckIn"]
+        let close = app.buttons["home.dailyCheckIn.close"]
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'home.capability.'"))
+        XCTAssertTrue(banner.waitForExistence(timeout: 10))
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let denyNotifications = springboard.buttons["不允许"]
         if denyNotifications.waitForExistence(timeout: 3) { denyNotifications.tap() }
-        XCTAssertTrue(app.staticTexts["为你推荐"].exists)
-        XCTAssertTrue(app.buttons["home.dailyCheckIn"].isHittable)
+        XCTAssertTrue(cards.firstMatch.exists)
+        for card in cards.allElementsBoundByIndex {
+            XCTAssertLessThanOrEqual(card.frame.maxY, banner.frame.minY)
+        }
+        XCTAssertTrue(banner.isHittable)
+        XCTAssertTrue(close.isHittable)
         capture(app, name: "home-warm-banner-composition")
+        close.tap()
+        XCTAssertFalse(banner.exists)
+        XCTAssertFalse(close.exists)
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(banner.exists)
+        XCTAssertFalse(close.exists)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(banner.waitForExistence(timeout: 10))
+        XCTAssertTrue(close.isHittable)
         app.terminate()
     }
 
