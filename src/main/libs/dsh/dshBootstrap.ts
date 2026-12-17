@@ -132,6 +132,7 @@ import {
   wireDshHostBridge,
 } from './dshHostBridgeWiring';
 import {
+  type DshBridgeDeliveryWitnessHandler,
   type DshBridgeWebSearchHandler,
   type DshChildEnvAdditions,
   type DshHostAgentSpec,
@@ -263,6 +264,7 @@ export interface DshBootstrapOptions {
   allowRules?: ApprovalAllowRulePort;
   toolProviders?: HostToolProvider[];
   webSearchHandler?: DshBridgeWebSearchHandler;
+  deliveryWitnessHandler?: DshBridgeDeliveryWitnessHandler;
   instanceId?: string;
   ecosystemWindowTitle?: string;
   mcpOAuthFetcher?: McpOAuthFetch;
@@ -715,6 +717,9 @@ export class DshBootstrap {
     });
     if (options.webSearchHandler) {
       this.hostManager.setWebSearchHandler(options.webSearchHandler);
+    }
+    if (options.deliveryWitnessHandler) {
+      this.hostManager.setDeliveryWitnessHandler(options.deliveryWitnessHandler);
     }
 
     this.channelsBridge = new DshChannelsBridge({

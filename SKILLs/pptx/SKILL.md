@@ -47,7 +47,7 @@ version: 2.9.0
 1. `node "<工具>" work "<用户授权目录>"` 返回本次独立路径。**培训、提案、看图讲解在这一步就附上材料**。有几项带几项，例如 `--pages 5 --source brief="<原始文本>" --asset first="<原图>" --asset second="<原图>"`。先看 `direction` 的原文行号、图片和建议页序。`direction.formats` 列出所建议模块的必填项、可选项和嵌套位置。现场任务的写法见 [field-guide.md](field-guide.md)。只在这个新目录内写计划和中间文件，用户要求的最终文件名先留空。
 2. 对照建议页序与用户要求，将计划写入返回的 `plan` 路径。新建用 `node "<工具>" draft "<plan>" "<folder>"`，再次传入本稿真正使用的原文、图片和验收参数。不指定坐标，默认让工具比较候选组合。程序每次自动创建新的候选和预览。要改稿就调整计划后再运行 draft。draft 自带渲染，省略 `--preview`。
 3. 对照原材料检查 `readback.content.slides` 内真实文字、表格、图表点值、讲稿，查 `report.checks`、`probes`、`reminders` 和 `handoff.preview` 里的渲染图。只读补查用 `node "<工具>" check "<文件>" --content` 或 `--read-page N`。内嵌数据已自动核查。材料没给的设备操作、交接办法、人员义务不写成事实。逐项解决提示后交付。若核实只是同义转述，保留合适的表达，无需重复试排、写校验脚本或解压。
-4. 通过后取刚才返回的 `output` 和 `sha256`，执行 `node "<工具>" deliver "<output>" "<用户指定的新文件.pptx>" --sha256 "<sha256>"`。工具复验并按原字节新建成品。摘要相同即为同一文件。到此交付，不再操作中间稿。遇到同名旧件先保留，按授权选择新路径或询问用户。只有用户明确要求原位修改时才走实时编辑。
+4. 通过后取刚才返回的 `output` 和 `sha256`，优先调用 `lobster_deliver_file` 工具（传入 `source: "<output>"`、`destination: "<用户指定的新文件.pptx>"`、`expectedSha256: "<sha256>"`）原子复验、按原字节新建成品并记录宿主交付回执（便于手机端同步）；若当前环境未提供 `lobster_deliver_file`，再退回执行 `node "<工具>" deliver "<output>" "<用户指定的新文件.pptx>" --sha256 "<sha256>"`。摘要相同即为同一文件。到此交付，不再操作中间稿。遇到同名旧件先保留，按授权选择新路径或询问用户。只有用户明确要求原位修改时才走实时编辑。
 
 **选用对应制作方式**
 

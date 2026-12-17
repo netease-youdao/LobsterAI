@@ -570,6 +570,10 @@ import {
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
+import {
+  createDshDeliverFileProvider,
+  createDshDeliveryWitnessHandler,
+} from './libs/dsh/dshDeliverFileTool';
 import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
 import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
 import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
@@ -2440,6 +2444,7 @@ let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
 let mainLogReporter: MainLogReporter | null = null;
 let libraryIndexService: LibraryIndexService | null = null;
 let prepareRemoteFileRun: ((sessionId: string, cwd: string) => Promise<void>) | null = null;
+let captureRemoteDeliveryFileAccess: ((filePath: string) => { assertAllowed(): void }) | null = null;
 let unsubscribeLibrarySessionChanges: (() => void) | null = null;
 let resolvedAuthAccessPolicy: AuthAccessPolicy = AuthAccessPolicy.LoginRequired;
 let resolvedCloudSyncDefaultPolicy: CloudSyncDefaultPolicy = CloudSyncDefaultPolicy.LegacyDefaultOff;
@@ -2593,7 +2598,28 @@ const getDshBootstrap = (): DshBootstrap => {
           },
           render: (jobs, signal) => renderHtmlFilesOffscreen(jobs, signal),
         }),
+        createDshDeliverFileProvider({
+          remote: storeInstance.remote,
+          getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+          getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+          getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
+          isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          access: filePath => {
+            if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+            return captureRemoteDeliveryFileAccess(filePath);
+          },
+        }),
       ],
+      deliveryWitnessHandler: createDshDeliveryWitnessHandler({
+        remote: storeInstance.remote,
+        getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+        getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+        isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+        access: filePath => {
+          if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+          return captureRemoteDeliveryFileAccess(filePath);
+        },
+      }),
       webSearchHandler: ({ query, maxResults, signal }) => (
         getWebSearchHost().search({ query, maxResults }, signal)
       ),
@@ -5925,6 +5951,7 @@ if (!gotTheLock) {
     if (!libraryFileAccess) throw new Error(t('libraryFileUnavailable'));
     return libraryFileAccess.capture(filePath, access);
   };
+  captureRemoteDeliveryFileAccess = filePath => captureLibraryFileAccess(filePath);
   const revalidateArtifactPreviews = (): void => {
     revalidatePreviewSessions();
     revalidateLocalFileProtocolStreams();

@@ -270,6 +270,9 @@
     - id: lobster-approval-guard
       name: './plugins/approval-guard.mjs'
 
+    - id: lobster-delivery-witness
+      name: './plugins/delivery-witness.mjs'
+
     - id: lobster-netease-mail-quota
       name: './plugins/netease-mail-quota.mjs'
 

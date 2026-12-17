@@ -117,6 +117,12 @@ export const COWORK_TEMP_DIR_NAME = '.cowork-temp';
  */
 export const COWORK_TEMP_ATTACHMENTS_DIR_NAME = 'attachments';
 
+/**
+ * Per-run scratch directory under `.cowork-temp` where shell scripts stage
+ * intermediate files before promoting final deliverables via `lobster_deliver_file`.
+ */
+export const COWORK_TEMP_RUN_ARTIFACTS_DIR_NAME = 'run-artifacts';
+
 export const CoworkTempDirKind = {
   SessionTemp: 'session-temp',
   LegacySqliteBackup: 'legacy-sqlite-backup',

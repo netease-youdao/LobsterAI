@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import { isUnpublishedDesktopInputJob } from './remoteDesktopInputAdmission';
 import { remotePublicationAllowed, RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteSyncStateError } from './remoteRetention';
@@ -21,7 +22,7 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const parse = (raw: string): unknown => { try { return JSON.parse(raw); } catch { return undefined; } };
 export const taskPrefixes = ['import', 'run', 'runHistory', 'inputFence', 'question', 'questionDecision', 'approval', 'deletionGuard', 'localGcDeleted', 'deletionClosed'];
 export const controlPrefixes = ['inbox:', 'syncRunTarget:', 'inputOperation:', 'sessionDeletion:', 'inputPreparation:', 'questionDecision:'];
-const sharedPrefixes = [...controlPrefixes, 'desktopAsset:', 'fileOutput:'];
+const sharedPrefixes = [...controlPrefixes, 'desktopAsset:', 'fileOutput:', FILE_DELIVERY_OUTCOME_PREFIX];
 export const stateIdentitySql = (field: string): string => `CASE WHEN json_valid(value) THEN CASE
   WHEN json_type(value,'$.${field}')='text' AND length(json_extract(value,'$.${field}'))<=256 THEN json_extract(value,'$.${field}') END END`;
 export const invalidInboxSql = "CASE WHEN json_valid(value) THEN json_type(value)<>'object' ELSE 1 END";

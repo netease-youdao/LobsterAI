@@ -9,7 +9,13 @@ export interface ArtifactProjectionJob {
   references: Record<string, { latest: NonNullable<RemoteArtifactManifest['latest']>; pinned: boolean; explicitDelivery?: true }>;
 }
 /** A null block retains this message's identity so the current library name cannot revive a hidden version. */
-export interface RemoteArtifactProjection { localArtifactId: string; block: Record<string, unknown> | null }
+export interface RemoteArtifactProjection {
+  localArtifactId: string;
+  block: Record<string, unknown> | null;
+  /** Unindexed outcome match hints used to suppress duplicate raw catalog rows until reconciled. */
+  matchName?: string;
+  matchSizeBytes?: string | null;
+}
 export const remoteArtifactReasons = new Set(['FILE_TOO_LARGE', 'FILE_TYPE_NOT_ALLOWED', 'FILE_CONTENT_INVALID', 'ARTIFACT_COUNT_LIMIT', 'TASK_FILE_QUOTA_EXCEEDED',
   'ACCOUNT_FILE_QUOTA_EXCEEDED', 'ACCOUNT_FILE_COUNT_LIMIT', 'UPLOAD_DAILY_QUOTA_EXCEEDED', 'FILE_SOURCE_CHANGED', 'FILE_TRANSFER_BUSY',
   'NOS_PRIVATE_STORAGE_UNAVAILABLE', 'FINAL_SNAPSHOT_UNAVAILABLE', 'FILE_MISSING']);
