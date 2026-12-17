@@ -1479,6 +1479,7 @@ export class RemoteBridge {
       }
       if (this.connectionManagementKnown && !this.generation) { this.backoff = 5000; return; }
       this.availability.wake();
+      void this.publishPermissionDefault();
       if (Date.now() >= Math.max(this.commandPollAt, this.commandRetryAt)) {
         // Set the next deadline before awaiting: a notification during I/O must remain pending.
         this.commandPollAt = Date.now() + (this.hasActiveWork() ? ACTIVE_POLL_MS : COMMAND_IDLE_POLL_MS);
@@ -1953,6 +1954,9 @@ export class RemoteBridge {
       .map(([, capability]) => capability)];
     if (allowCreate && this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.CreatePermissionPreset)) {
       supported.push(RemoteCapability.CreatePermissionPreset);
+      if (this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.PermissionDefault)) {
+        supported.push(RemoteCapability.PermissionDefault);
+      }
     }
     return [...(this.sameAccountAccess ? [...supported, RemoteCapability.SameAccountAccess] : supported), ...agents, ...inputs, ...this.fileCapabilities, ...(this.replySupported ? [RemoteReplyCapability] : []), ...(this.taskCreditsSupported ? [RemoteTaskCredits.Capability] : []), ...(this.commandAvailable(RemoteQuestion.Command) ? [RemoteQuestion.Capability] : []), ...(this.retentionSupported ? [RemoteRetention.Capability] : []), ...(this.receiptsSupported ? [RemoteRetention.Receipts] : []), ...(this.dualApprovalSupported && this.supportsCommand(RemoteCommandKind.ApprovalResponse) ? [RemoteCapability.DualApproval] : []), ...(this.connectionManagement ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : []), ...(this.deletionSupported ? [RemoteDeletion.Capability] : []), ...(this.controlDeletionSupported ? [RemoteDeletion.ControlCapability] : []), ...(remoteControl && this.agentSettingsCapability ? [RemoteAgentSettings.Capability] : [])];
   }
@@ -1964,7 +1968,7 @@ export class RemoteBridge {
   }
   private commandCapabilitySignature: string | null = null;
   private projectionCapabilitySignature(): string {
-    return stableJson([this.agentCapabilities, this.dualApprovalSupported, this.inputCapabilities, this.fileCapabilities, this.replySupported, this.questionsSupported, this.retentionSupported, this.receiptsSupported, this.connectionManagement, this.deletionSupported, this.controlDeletionSupported, this.agentSettingsCapability, this.taskCreditsSupported, this.replyModelLabelSupported]);
+    return stableJson([this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.PermissionDefault) === true, this.agentCapabilities, this.dualApprovalSupported, this.inputCapabilities, this.fileCapabilities, this.replySupported, this.questionsSupported, this.retentionSupported, this.receiptsSupported, this.connectionManagement, this.deletionSupported, this.controlDeletionSupported, this.agentSettingsCapability, this.taskCreditsSupported, this.replyModelLabelSupported]);
   }
   private async refreshCapabilities(confirmedSnapshot?: any): Promise<void> {
     const { signal } = this.lifecycle;
@@ -2113,7 +2117,7 @@ export class RemoteBridge {
     const target = parseRemoteSyncTarget(result.syncTarget);
     if (stableJson(target) !== stableJson(this.discoveredTarget)) throw new RemoteSyncStateError('Registration data identity does not match discovery');
     if (target) result.syncTarget = target;
-    this.registration = result; this.capabilityReconcileAt = 0;
+    this.registration = result; this.capabilityReconcileAt = 0; this.permissionRetryAt = 0;
     try {
       const active = this.targets.active(this.owner!);
       const sameTarget = target && active?.syncTarget && active.deviceId === result.deviceId && stableJson(target) === stableJson(active.syncTarget);
@@ -2335,6 +2339,7 @@ export class RemoteBridge {
         remoteEnabled: next.enabled, protocolVersion: REMOTE_PROTOCOL_VERSION, capabilities, workspaces: next.workspaces });
       if (!current()) return;
       const latest = this.settings(); latest.settingsVersion = result.settingsVersion;
+      this.publishedPermission = undefined;
       this.deps.store.transaction(() => {
         this.deps.store.put(this.settingsKey(), latest);
         this.deps.store.put(key, this.controls().filter(intent => intent.id !== next.id));
@@ -2348,6 +2353,45 @@ export class RemoteBridge {
       this.disconnect(); this.changed();
     }
   }
+  private publishedPermission?: { registration: Registration; preset: string };
+  private permissionPublishing = false;
+  private permissionRetryAt = 0;
+
+  // Publish metadata independently of settings (which rotate auth and reconnect the socket).
+  private async publishPermissionDefault(): Promise<void> {
+    const registration = this.registration;
+    const preset = this.deps.store.projectedPermissionDefault;
+    if (!registration || !preset || this.permissionPublishing || Date.now() < this.permissionRetryAt
+      || (this.publishedPermission?.registration === registration && this.publishedPermission.preset === preset)
+      || !this.advertisedCapabilities().includes(RemoteCapability.PermissionDefault)) return;
+    this.permissionPublishing = true;
+    // A timed-out request may have committed even if the user switched back meanwhile.
+    this.publishedPermission = undefined;
+    const expectedMetadataVersion = registration.metadataVersion;
+    try {
+      const result = await this.api(`/devices/${registration.deviceId}/metadata`, 'PATCH',
+        { expectedMetadataVersion, defaultPermissionPreset: preset });
+      if (this.registration !== registration || registration.metadataVersion !== expectedMetadataVersion) return;
+      if (typeof result?.metadataVersion !== 'string' || !result.metadataVersion) {
+        this.permissionRetryAt = Date.now() + 30000;
+        return;
+      }
+      registration.metadataVersion = result.metadataVersion;
+      this.publishedPermission = { registration, preset };
+    } catch (error) {
+      if (this.registration !== registration || registration.metadataVersion !== expectedMetadataVersion) return;
+      if (error instanceof RemoteApiError && error.code === 47020 && error.data?.currentMetadataVersion) {
+        registration.metadataVersion = String(error.data.currentMetadataVersion);
+      } else {
+        this.permissionRetryAt = Date.now() + 30000;
+        remoteLogMessage('debug', '[RemoteSync] Permission default update deferred', remoteSyncErrorMetadata(error));
+      }
+    } finally {
+      this.permissionPublishing = false;
+      if (this.registration === registration && preset !== this.deps.store.projectedPermissionDefault) this.schedule(0);
+    }
+  }
+
   private async writeName(): Promise<void> {
     if (!this.registration) return;
     const key = this.nameKey();
@@ -2440,6 +2484,7 @@ export class RemoteBridge {
           this.deviceCheck = null; this.serviceRetryAt = 0; this.localRetryAt = 0;
           this.quotaBlocked = false; this.retryAfter = 0; this.transportRetryAt = 0;
           this.generation = String(frame.connectionGeneration); this.lastPong = Date.now();
+          this.publishedPermission = undefined;
           this.configureSessionReads(frame.hasAuthorizedMobile);
           connectedAt = performance.now(); socketOpened = true;
           this.commandPollAt = 0; this.commandRetryAt = 0; this.inputPollAt = 0; this.inputRetryAt = 0;

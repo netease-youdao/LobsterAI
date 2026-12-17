@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {changePermission,permissionAvailable,reflectsPermissionChange} from '../entry/src/main/ets/model/SessionPermission.ts';
+import {desktopPermissionDefault,changePermission,permissionAvailable,reflectsPermissionChange} from '../entry/src/main/ets/model/SessionPermission.ts';
 
 const target={session:'s',device:'d',version:'7',permissionPreset:'workspace-write'};
 const capabilities=['session.permission_preset'];
@@ -48,4 +48,13 @@ test('expired permission change reports timeout without resubmission',async()=>{
   assert.equal(await changePermission(request,target,device,'read-only','c',()=>true,async()=>{},()=>{expired++;}),false);
   assert.equal(writes,1);
   assert.equal(expired,1);
+});
+
+test('desktop permission requires one recognized marker',()=>{
+  for (const preset of ['read-only','workspace-write','danger-full-access']) {
+    assert.equal(desktopPermissionDefault(['session.create','permission.default.'+preset]),preset);
+  }
+  assert.equal(desktopPermissionDefault([]),'');
+  assert.equal(desktopPermissionDefault(['permission.default.unknown']),'');
+  assert.equal(desktopPermissionDefault(['permission.default.read-only','permission.default.danger-full-access']),'');
 });

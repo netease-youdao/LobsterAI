@@ -59,7 +59,10 @@ struct SyncReviewRoot: View {
                             user: nil, isActive: true, isLoginInProgress: false,
                             onLoginRequired: {}, onBalanceChanged: {}))
                 .overlay(alignment: .topTrailing) {
-                    if args.contains("--permission-reset") {
+                    if args.contains("--permission-delayed") {
+                        Button("Sync") { model.seedSyncReview(failed: false, defaultArrived: true) }
+                            .accessibilityIdentifier("review.syncPermission")
+                    } else if args.contains("--permission-reset") {
                         Button("New") { newTaskGeneration += 1 }.accessibilityIdentifier("review.newTask")
                     }
                 }

@@ -3280,6 +3280,12 @@ internal fun RemoteSessionSummary.reflectsPermissionChange(target: RemoteSession
     return id == target.id && deviceId == target.deviceId && after > before && permissionPreset == preset
 }
 
+internal fun desktopPermissionDefault(capabilities: Set<String>): String? {
+    val prefix = "permission.default."
+    return capabilities.singleOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
+        ?.takeIf { it in sessionPermissionLabels }
+}
+
 internal val sessionPermissionLabels = mapOf(
     "read-only" to "仅可查看",
     "workspace-write" to "工作区内修改",

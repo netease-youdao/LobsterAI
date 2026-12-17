@@ -1,7 +1,7 @@
 
 // Appended to a temporary copy only, for access to production ViewModel state.
 extension RemoteSessionsViewModel {
-    func seedSyncReview(failed: Bool) {
+    func seedSyncReview(failed: Bool, defaultArrived: Bool = false) {
         let args = ProcessInfo.processInfo.arguments
         var agentCapabilities = args.contains("--agent-management")
             ? ["agent_catalog_v1", "session_agent_v1", "agent_selection_v1"] : []
@@ -42,7 +42,8 @@ extension RemoteSessionsViewModel {
             hostName: "MacBook Pro", instanceLabel: "默认配置", platform: "macos", appVersion: "2026.10.28",
             metadataVersion: "1", protocolVersion: 1, connectionStatus: "online", connectionBlockReason: nil,
             lastSeenAt: nil, remoteEnabled: true, syncStatus: "synced",
-            capabilities: ["session.create", "session.continue", "input_schema_v2", "model_selection_v1"] + agentCapabilities,
+            capabilities: ["session.create", "session.continue", "input_schema_v2", "model_selection_v1"] + agentCapabilities
+                + (defaultArrived || args.contains("--desktop-read-only") ? ["permission.default.read-only"] : []),
             grant: RemoteDeviceGrant(grantId: "review-grant", status: "active", permissions: ["sessions:read", "sessions:control"]))]
         if args.contains("--agent-management") {
             var agents = [RemoteAgentCatalogItem(agentId: "main", name: "主 Agent", icon: nil, kind: "default",

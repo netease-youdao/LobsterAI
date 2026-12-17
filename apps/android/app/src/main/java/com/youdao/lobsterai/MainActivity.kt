@@ -2292,7 +2292,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         val chosenModel = if (cloudDetail) ws?.selectedFollowModel ?: ws?.takeUnless { it.followModelNeedsReview }?.run?.optJSONObject("selection")?.optJSONObject("model") else ws?.model
         val selectedDevice = homeExecutionDevice
         var initialPermission by remember(user?.userId, selectedDevice?.id, inCloud, screen, homeTaskGeneration) { mutableStateOf<String?>(null) }
-        val canChoosePermission = !inCloud && !cloudDetail && selectedDevice != null &&
+        val desktopDefault = selectedDevice?.let { desktopPermissionDefault(it.capabilities) }
+        val canChoosePermission = desktopDefault != null && !inCloud && !cloudDetail && selectedDevice != null &&
             selectedDevice.availableForHomeTask && supportsInitialPermission(selectedDevice)
         val options = homeOptions(selectedDevice)
         val metadata = options?.metadata?.value
@@ -2541,8 +2542,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                         compactHomeLayout = !cloudDetail,
                         permissionControl = if (!canChoosePermission) null else {{
                             androidx.compose.runtime.key(selectedDevice?.id, homeTaskGeneration) {
-                                SessionPermissionControl(initialPermission, remoteHomeSubmitting, ::t, creating = true) {
-                                    initialPermission = it.ifEmpty { null }
+                                SessionPermissionControl(initialPermission ?: desktopDefault, remoteHomeSubmitting, ::t) {
+                                    initialPermission = it
                                 }
                             }
                         }},

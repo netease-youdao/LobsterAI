@@ -20,9 +20,9 @@ import androidx.compose.ui.unit.sp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SessionPermissionControl(
-    selected: String?, busy: Boolean, t: (String) -> String, creating: Boolean = false, submit: (String) -> Unit,
+    selected: String?, busy: Boolean, t: (String) -> String, submit: (String) -> Unit,
 ) {
-    val label = sessionPermissionLabels[selected] ?: if (creating) "跟随桌面" else return
+    val label = sessionPermissionLabels[selected] ?: return
     val colors = MaterialTheme.colorScheme
     val danger = if (isLobsterInDarkTheme()) LobsterColors.DarkAccountDeletionDanger else LobsterColors.AccountDeletionDanger
     val focus = LocalFocusManager.current
@@ -30,7 +30,7 @@ internal fun SessionPermissionControl(
     var confirm by remember(selected) { mutableStateOf(false) }
     val icon = when (selected) {
         "read-only" -> LobsterIconName.PermissionEye
-        "workspace-write", null -> LobsterIconName.PermissionShieldCheck
+        "workspace-write" -> LobsterIconName.PermissionShieldCheck
         else -> LobsterIconName.PermissionShieldExclamation
     }
     val warning = if (isLobsterInDarkTheme()) LobsterColors.DarkCatalogWarning else LobsterColors.CatalogWarning
@@ -63,16 +63,8 @@ internal fun SessionPermissionControl(
                     Text(t("这会带来敏感数据丢失或泄露、提示注入等风险。仅建议在你信任当前任务时使用，随时可在权限模式中切回。"), Modifier.background(danger.copy(alpha = .08f),
                         RoundedCornerShape(14.dp)).padding(12.dp), color = danger, fontSize = 14.sp, lineHeight = 20.sp)
                 } else {
-                    if (creating) {
-                        PermissionRow(LobsterIconName.PermissionShieldCheck, t("跟随桌面"), "", selected == null) {
-                            open = false
-                            submit("")
-                        }
-                        HorizontalDivider(Modifier.padding(horizontal = 20.dp), color = colors.onSurface.copy(alpha = .16f))
-                    }
                     sessionPermissionLabels.entries.forEachIndexed { index, (preset, name) ->
-                        if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 20.dp),
-                            thickness = 1.dp, color = colors.onSurface.copy(alpha = .16f))
+                        if (index > 0) PermissionDivider()
                         val (rowIcon, detail) = when (preset) {
                             "read-only" -> LobsterIconName.PermissionEye to "仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认"
                             "workspace-write" -> LobsterIconName.PermissionShieldCheck to "工作区内自动读写和执行常规命令；越界或敏感操作时再确认"
@@ -97,6 +89,11 @@ internal fun SessionPermissionControl(
                 colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = modalSurfaceColor())) { Text(t("启用完全权限")) }
         }
     }
+}
+
+@Composable
+private fun PermissionDivider() {
+    HorizontalDivider(Modifier.padding(horizontal = 20.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable

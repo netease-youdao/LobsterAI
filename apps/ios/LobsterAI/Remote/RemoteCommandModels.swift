@@ -15,6 +15,13 @@ enum RemotePermissionPreset: String, Codable, CaseIterable, Identifiable {
     case workspaceWrite = "workspace-write"
     case fullAccess = "danger-full-access"
 
+    static func desktopDefault(_ capabilities: [String]) -> Self? {
+        let prefix = "permission.default."
+        let markers = capabilities.filter { $0.hasPrefix(prefix) }
+        guard markers.count == 1, let marker = markers.first else { return nil }
+        return Self(rawValue: String(marker.dropFirst(prefix.count)))
+    }
+
     var id: String { rawValue }
 
     var displayName: String {
