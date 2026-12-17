@@ -2331,7 +2331,8 @@ class MainActivity : AdaptiveOrientationActivity() {
             if (destination == inputDestination) importAlbum(uris)
         }
         val (importingDocument, importDocument) = rememberDesktopDocumentImport(
-            inputDestination, "new_task", ::sameInput, add = { attachments.add(it) },
+            inputDestination, "new_task", ::sameInput, maxFileBytes = metadata?.input?.maxFileBytes,
+            add = { attachments.add(it) },
             report = { showHomeAlert(t("无法添加附件"), it) },
         )
         var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
@@ -3716,7 +3717,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @Composable
     private fun rememberDesktopDocumentImport(
-        destination: String, page: String, isCurrent: () -> Boolean,
+        destination: String, page: String, isCurrent: () -> Boolean, maxFileBytes: Int?,
         add: (HomeAttachment) -> Unit, report: (String) -> Unit,
     ): Pair<Boolean, (Uri) -> Unit> {
         val scope = rememberCoroutineScope()
@@ -3742,7 +3743,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         val item = kotlinx.coroutines.withTimeoutOrNull(120_000) {
                             val signal = android.os.CancellationSignal()
                             AlbumReadOperation.read(onCancel = { signal.cancel() }) {
-                                fileAttachment(uri, draft, signal)
+                                fileAttachment(uri, draft, signal, maxFileBytes)
                             }
                         } ?: error("Document import timed out")
                         ensureActive()
@@ -3769,7 +3770,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun fileAttachment(uri: Uri, draft: RemoteDraftFile? = null,
-        signal: android.os.CancellationSignal? = null): HomeAttachment {
+        signal: android.os.CancellationSignal? = null, maxFileBytes: Int? = null): HomeAttachment {
         val metadata = runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null, signal)?.use { cursor ->
                 if (!cursor.moveToFirst()) return@use null
@@ -3787,7 +3788,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             val mime = video?.let(DownloadedVideo::mime) ?: runCatching { contentResolver.getType(uri) }.getOrNull()
                 ?: mimeTypeForName(name)
             val asset = checkNotNull(contentResolver.openAssetFileDescriptor(uri, "r", signal))
-            asset.use { it.createInputStream().use { input -> draft.importDocument(name, mime, input) } }
+            asset.use { it.createInputStream().use { input -> draft.importDocument(name, mime, input, maxFileBytes) } }
             return HomeAttachment(UUID.randomUUID().toString(), video ?: name.take(80), false, draftFile = draft)
         }
         if (video != null) return HomeAttachment(UUID.randomUUID().toString(), video, false, uri,
@@ -5174,27 +5175,29 @@ class MainActivity : AdaptiveOrientationActivity() {
         lifecycleScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    val uploadInputs = submittedAttachments.map(::stageHomeAttachment)
-                    check(isCurrentHomeSubmission(submissionGeneration, owner.userId)) { "任务提交已取消。" }
-                    withContext(Dispatchers.Main) {
-                        check(homeExecutionDevice?.id == device.id) { t("电脑未连接，请确认电脑在线并重新连接后重试。") }
-                    }
-                    if (submittedAttachments.isNotEmpty()) withContext(Dispatchers.Main) {
-                        if (isCurrentHomeSubmission(submissionGeneration, owner.userId)) {
-                            showOptimisticHomeSession(device, agent, text, submittedAttachments.size)
-                            remoteHomeSubmissionStatus = "上传附件 0%"
-                        }
-                    }
                     val draftId = UUID.randomUUID().toString().lowercase()
-                    val uploaded = if (usesV2) client.uploadInputs(
-                        device.id, draftId, uploadInputs, purpose = "create_session", fixedText = text,
-                    ) { completed, total ->
-                        if (total > 0) runOnUiThread {
-                            if (isCurrentHomeSubmission(submissionGeneration, owner.userId) && remoteOptimisticCreate != null) {
-                                remoteHomeSubmissionStatus = "上传附件 ${minOf(100, (completed * 100 / total).toInt())}%"
+                    val uploaded = RemoteDraftFile.withUploadFiles(submittedAttachments.mapNotNull { it.draftFile }) {
+                        val uploadInputs = submittedAttachments.map(::stageHomeAttachment)
+                        check(isCurrentHomeSubmission(submissionGeneration, owner.userId)) { "任务提交已取消。" }
+                        withContext(Dispatchers.Main) {
+                            check(homeExecutionDevice?.id == device.id) { t("电脑未连接，请确认电脑在线并重新连接后重试。") }
+                        }
+                        if (submittedAttachments.isNotEmpty()) withContext(Dispatchers.Main) {
+                            if (isCurrentHomeSubmission(submissionGeneration, owner.userId)) {
+                                showOptimisticHomeSession(device, agent, text, submittedAttachments.size)
+                                remoteHomeSubmissionStatus = "上传附件 0%"
                             }
                         }
-                    } else emptyList()
+                        if (usesV2) client.uploadInputs(
+                            device.id, draftId, uploadInputs, purpose = "create_session", fixedText = text,
+                        ) { completed, total ->
+                            if (total > 0) runOnUiThread {
+                                if (isCurrentHomeSubmission(submissionGeneration, owner.userId) && remoteOptimisticCreate != null) {
+                                    remoteHomeSubmissionStatus = "上传附件 ${minOf(100, (completed * 100 / total).toInt())}%"
+                                }
+                            }
+                        } else emptyList()
+                    }
                     check(isCurrentHomeSubmission(submissionGeneration, owner.userId)) { "任务提交已取消。" }
                     val request = if (usesV2) {
                         preparationWait.start()
@@ -7503,7 +7506,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         fun currentDocumentDestination() = "detail:${user?.ownerId}:${selectedSession?.id}:$screen:${AppConfiguration.environment.name}:$remoteDetailEpoch"
         val documentDestination = currentDocumentDestination()
         val (importingDocument, importDocument) = rememberDesktopDocumentImport(
-            documentDestination, "conversation",
+            documentDestination, "conversation", maxFileBytes = detailInput?.maxFileBytes,
             isCurrent = { screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id &&
                 currentDocumentDestination() == documentDestination },
             add = { remoteDetailAttachments.add(it) }, report = { attachmentFailure(it) },
@@ -10952,15 +10955,17 @@ class MainActivity : AdaptiveOrientationActivity() {
             val result = runCatching { withContext(Dispatchers.IO) {
                 val body = if (usesV2) {
                     val draftId = UUID.randomUUID().toString().lowercase()
-                    val uploads = submittedAttachments.map(::stageHomeAttachment)
-                    val uploaded = client.uploadInputs(
-                        session.deviceId, draftId, uploads, purpose = "send_message",
-                        sessionId = session.id, fixedText = text,
-                    ) { completed, total ->
-                        if (total > 0) runOnUiThread {
-                            if (commandGeneration == remoteCommandGeneration &&
-                                epoch == remoteDetailEpoch && selectedSession?.id == session.id) {
-                                remoteDetailSubmissionStatus = "上传附件 ${minOf(100, (completed * 100 / total).toInt())}%"
+                    val uploaded = RemoteDraftFile.withUploadFiles(submittedAttachments.mapNotNull { it.draftFile }) {
+                        val uploads = submittedAttachments.map(::stageHomeAttachment)
+                        client.uploadInputs(
+                            session.deviceId, draftId, uploads, purpose = "send_message",
+                            sessionId = session.id, fixedText = text,
+                        ) { completed, total ->
+                            if (total > 0) runOnUiThread {
+                                if (commandGeneration == remoteCommandGeneration &&
+                                    epoch == remoteDetailEpoch && selectedSession?.id == session.id) {
+                                    remoteDetailSubmissionStatus = "上传附件 ${minOf(100, (completed * 100 / total).toInt())}%"
+                                }
                             }
                         }
                     }

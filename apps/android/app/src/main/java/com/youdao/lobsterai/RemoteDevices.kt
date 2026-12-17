@@ -560,17 +560,12 @@ internal data class RemoteInputCapabilities(
     val models: List<RemoteModelCatalogItem>,
     val sendSupported: Boolean = false,
     val sendAvailable: Boolean = false,
+    val maxFileBytes: Int? = null,
 )
 internal data class RemoteHomeMetadata(
     val agents: RemoteAgentCatalog?,
     val input: RemoteInputCapabilities?,
     val models: List<RemoteModelCatalogItem>,
-)
-internal data class RemoteUploadInput(
-    val fileName: String,
-    val mimeType: String,
-    val bytes: ByteArray,
-    val image: Boolean,
 )
 internal data class RemoteUploadedInput(val assetId: String, val version: String, val image: Boolean)
 internal data class RemotePreparationReceipt(
@@ -2113,22 +2108,35 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         check(maxCount > 0 && inputs.size <= maxCount) { "附件数量超过当前电脑允许的上限。" }
         val maxTotal = limits.requiredLongString("maxInputBytes")
         val remaining = policy.optJSONObject("usage")?.requiredLongString("uploadRemainingBytes") ?: 0L
-        val total = inputs.sumOf { it.bytes.size.toLong() }
+        val total = inputs.sumOf { it.size.toLong() }
         check(total <= maxTotal && total <= remaining) { "附件总大小或上传额度超过当前限制。" }
-        val imageBytes = inputs.filter { it.image }.sumOf { it.bytes.size.toLong() }
-        val imageFrameBytes = inputs.filter { it.image }.sumOf { 4L * ((it.bytes.size.toLong() + 2L) / 3L) }
+        val imageBytes = inputs.filter { it.image }.sumOf { it.size.toLong() }
+        val imageFrameBytes = inputs.filter { it.image }.sumOf { 4L * ((it.size.toLong() + 2L) / 3L) }
         check(imageBytes <= limits.requiredLongString("maxImageBytes") &&
             imageFrameBytes <= limits.requiredLongString("maxImageFrameBytes")) {
             "图片总大小超过当前电脑允许的上限。"
         }
         val types = policy.optJSONArray("types")
+        inputs.forEach { input ->
+            val extension = input.fileName.substringAfterLast('.', "").lowercase()
+            val rule = (0 until (types?.length() ?: 0)).mapNotNull { types?.optJSONObject(it) }
+                .firstOrNull { item -> item.optBoolean("inputAllowed") &&
+                    (0 until (item.optJSONArray("extensions")?.length() ?: 0)).any {
+                        item.optJSONArray("extensions")?.optString(it)?.lowercase() == extension
+                    }
+                } ?: error("所选附件类型暂不支持。")
+            check(input.size > 0 && input.size.toLong() <= rule.requiredLongString("maxFileBytes")) {
+                "单个附件大小超过当前电脑允许的上限。"
+            }
+            if (input.image) check(rule.optString("category") == "image") { "所选图片格式不受当前电脑支持。" }
+        }
         val uploaded = mutableListOf<RemoteUploadedInput>()
         val owner = checkNotNull(activeOwner) { "远程登录已失效，请刷新电脑列表" }
         val existingRecovery = inputRecoveryStore.load(owner, draftId)?.takeIf { existing ->
             existing.deviceId == deviceId && existing.purpose == purpose && existing.sessionId == sessionId &&
                 existing.fixedText == fixedText && existing.attachments.size == inputs.size &&
                 existing.attachments.zip(inputs).all { (saved, input) ->
-                    saved.sizeBytes == input.bytes.size.toLong() && saved.sha256 == sha256(input.bytes)
+                    saved.sizeBytes == input.size.toLong() && saved.sha256 == input.sha256
                 }
         }
         var recovery = existingRecovery ?: RemoteInputRecoveryReducer.staged(owner, deviceId, draftId, purpose, sessionId, fixedText, inputs).also {
@@ -2139,17 +2147,6 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             "resource_source" to "input_attachment", "attachment_count" to inputs.size) {
             var completedBefore = 0L
             inputs.forEachIndexed { inputIndex, input ->
-                val extension = input.fileName.substringAfterLast('.', "").lowercase()
-                val rule = (0 until (types?.length() ?: 0)).mapNotNull { types?.optJSONObject(it) }
-                    .firstOrNull { item -> item.optBoolean("inputAllowed") &&
-                        (0 until (item.optJSONArray("extensions")?.length() ?: 0)).any {
-                            item.optJSONArray("extensions")?.optString(it)?.lowercase() == extension
-                        }
-                    } ?: error("所选附件类型暂不支持。")
-                check(input.bytes.isNotEmpty() && input.bytes.size.toLong() <= rule.requiredLongString("maxFileBytes")) {
-                    "单个附件大小超过当前电脑允许的上限。"
-                }
-                if (input.image) check(rule.optString("category") == "image") { "所选图片格式不受当前电脑支持。" }
                 uploaded += uploadOneInput(
                     deviceId, draftId, input, policyVersion, token, credential,
                     completedBefore, total, recovery.attachments[inputIndex].uploadRequestId, progress,
@@ -2160,7 +2157,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                     }
                     inputRecoveryStore.save(recovery)
                 }
-                completedBefore += input.bytes.size
+                completedBefore += input.size
                 progress(completedBefore, total)
             }
             uploaded
@@ -2174,34 +2171,35 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         progress: (Long, Long) -> Unit,
         checkpoint: (assetId: String, version: String?, partCount: Int, completedPart: Int?) -> Unit,
     ): RemoteUploadedInput {
-        val fileHash = sha256(input.bytes)
+        val fileHash = input.sha256
         val create = post("/api/remote/v1/devices/${encode(deviceId)}/input-assets", JSONObject().apply {
             put("uploadRequestId", uploadRequestId)
             put("source", "mobile_draft")
             put("draftId", draftId)
             put("fileName", input.fileName)
             put("mimeType", input.mimeType)
-            put("sizeBytes", input.bytes.size.toString())
+            put("sizeBytes", input.size.toString())
             put("sha256", fileHash)
         }, token, credential, headers = mapOf("X-Remote-File-Policy-Version" to policyVersion))
         val assetId = create.requiredString("assetId")
         val partBytes = create.requiredLongString("partBytes").toInt()
         check(partBytes in 1..16 * 1024 * 1024) { "附件上传状态异常，请重新选择后重试。" }
         val partCount = create.optInt("partCount")
-        check(partCount == (input.bytes.size + partBytes - 1) / partBytes) { "附件上传状态异常，请重新选择后重试。" }
+        check(partCount == 1 + (input.size - 1) / partBytes) { "附件上传状态异常，请重新选择后重试。" }
         val completed = create.optJSONArray("completedParts")
         val completedParts = (0 until (completed?.length() ?: 0)).map { completed?.optInt(it) }.toSet()
         checkpoint(assetId, create.nullableString("version"), partCount, null)
         var uploadedForInput = 0L
         for (partNo in 1..partCount) {
             val start = (partNo - 1) * partBytes
-            val part = input.bytes.copyOfRange(start, minOf(input.bytes.size, start + partBytes))
+            val count = minOf(partBytes, input.size - start)
             if (partNo !in completedParts) {
+                val part = input.part(start, count)
                 putBytes("/api/remote/v1/input-assets/${encode(assetId)}/parts/$partNo", part, token, credential,
                     mapOf("X-Content-SHA256" to sha256(part), "X-Remote-File-Policy-Version" to policyVersion))
             }
             checkpoint(assetId, create.nullableString("version"), partCount, partNo)
-            uploadedForInput += part.size
+            uploadedForInput += count
             progress(completedBefore + uploadedForInput, totalBytes)
         }
         val ready = post("/api/remote/v1/input-assets/${encode(assetId)}/complete",
@@ -2517,6 +2515,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             modelSelection = features?.optBoolean("modelSelection") == true,
             maxTextBytes = limits?.optInt("maxTextBytes") ?: 0,
             maxAttachments = limits?.optInt("maxAttachments") ?: 0,
+            maxFileBytes = limits?.optJSONObject("attachments")?.optString("maxFileBytes")
+                ?.toIntOrNull()?.takeIf { it > 0 },
             models = parseModelArray(data.optJSONArray("models")),
             sendSupported = send?.optBoolean("supported") == true,
             sendAvailable = send?.optBoolean("available") == true,
