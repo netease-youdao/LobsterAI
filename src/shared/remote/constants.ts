@@ -47,7 +47,7 @@ export const RemoteCommandKind = {
   SetPermissionPreset: 'set_permission_preset',
 } as const;
 export type RemoteCommandKind = typeof RemoteCommandKind[keyof typeof RemoteCommandKind];
-export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SessionPermissionPreset: 'session.permission_preset', CreatePermissionPreset: 'session.create_permission_preset', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
+export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SessionPermissionPreset: 'session.permission_preset', CreatePermissionPreset: 'session.create_permission_preset', PermissionDefault: 'device.permission_default', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
 export const RemoteConnectionStatus = { Online: 'online', Offline: 'offline' } as const;
 export const RemoteConnectionReason = {
   QuotaBlocked: 'quota_blocked', Removed: 'removed',

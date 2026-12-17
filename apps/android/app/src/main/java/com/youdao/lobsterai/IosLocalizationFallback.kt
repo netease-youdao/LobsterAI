@@ -3,7 +3,6 @@ package com.youdao.lobsterai
 // Kept in source-string form while Android screens migrate to semantic keys. This mirrors the
 // iOS Localizable.strings catalog so the two clients use the same English product language.
 internal val IOS_ENGLISH_SOURCE: Map<String, String> = mapOf(
-    "跟随桌面" to "Follow desktop",
     "权限模式" to "Permission mode",
     "仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认" to "Read and analyze only; modifying files or running commands requires confirmation",
     "工作区内自动读写和执行常规命令；越界或敏感操作时再确认" to "Read, write, and run normal commands in workspace; confirm sensitive or external actions",

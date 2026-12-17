@@ -266,7 +266,11 @@ export class RemoteStore {
   setPermissionDefault(preset: string): void {
     if (this.permissionDefault === preset) return;
     this.permissionDefault = preset;
-    if (this.permissionSupported) this.setPermissionProjectionSupported(true);
+    if (this.permissionSupported) {
+      this.setPermissionProjectionSupported(true);
+      // There may be no inherited sessions to dirty on a new desktop.
+      this.afterCommit(() => this.wake(true));
+    }
   }
 
   permissionChanged(sessionId: string): void {

@@ -7,7 +7,6 @@ import { permissionValues, permissionNames } from '../model/SessionPermission';
 @Component
 export struct PermissionSheet {
   @StorageProp('appLanguage') language:string = 'zh-Hans';
-  @Prop creating:boolean = false;
   @Prop selected:string = '';
   @Prop viewport:number = 720;
   @State private confirming:boolean = false;
@@ -22,6 +21,11 @@ export struct PermissionSheet {
     if (value === this.selected) this.close();
     else if (value === 'danger-full-access') this.confirming = true;
     else this.choose(value);
+  }
+
+  @Builder
+  private permissionDivider() {
+    Divider().strokeWidth(0.5).color($r('app.color.border')).margin({left:12,right:12})
   }
 
   @Builder
@@ -79,21 +83,10 @@ export struct PermissionSheet {
           }.width('100%').padding({left:14,right:14,top:8})
         } else {
           Column() {
-            if (this.creating) {
-              Row({space:10}) {
-                Image($r('app.media.permission_shield_check')).width(22).height(22).colorFilter(iconTint($r('app.color.ink')))
-                Text(this.tr('跟随桌面')).layoutWeight(1).fontSize(16).fontColor($r('app.color.ink'))
-                if (!this.selected) {
-                  Image($r('app.media.permission_check')).width(20).height(20).colorFilter(iconTint($r('app.color.ink')))
-                }
-              }.width('100%').height(52).padding({left:12,right:12}).accessibilitySelected(!this.selected)
-                .onClick(() => { playTapFeedback(); this.choose(''); })
-              Divider().strokeWidth(1).margin({left:12,right:12})
-            }
             this.option(0,$r('app.media.permission_eye'),'仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认')
-            Divider().strokeWidth(1).margin({left:12,right:12})
+            this.permissionDivider()
             this.option(1,$r('app.media.permission_shield_check'),'工作区内自动读写和执行常规命令；越界或敏感操作时再确认')
-            Divider().strokeWidth(1).margin({left:12,right:12})
+            this.permissionDivider()
             this.option(2,$r('app.media.permission_shield_exclamation'),'自动执行所有操作，不再反复弹窗确认（仅建议在信任任务时开启）')
           }.width('100%')
         }
