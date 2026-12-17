@@ -13,11 +13,12 @@
  * - `passthrough` (or bridge absent): delegate to `next()`
  */
 
+import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
 import { evaluateOfficeGuiGuard } from './office-gui-guard-helpers.mjs';
 import { planToolDenial } from './plan-execution.mjs';
 import { pluginApprovalProof, requiresPluginApproval } from './plugin-tool-groups.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
-import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
+import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId, resolveSessionWorkspaceDir } from './shared-state.mjs';
 import { evaluateWebAccessGuard } from './web-access-guard-helpers.mjs';
 import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
 import { workspaceDeletion } from './workspace-deletion.mjs';
@@ -169,6 +170,8 @@ export function apply(ctx) {
           effectiveWorkdir = cwd;
         }
       } catch { /* Relative file paths will rely on session cwd or remain local-only. */ }
+    } else if (exec.name === DELIVER_FILE_TOOL) {
+      effectiveWorkdir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);
     }
     const bashArgumentsAttested = exec.name === 'bash'
       && exec.definition?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;

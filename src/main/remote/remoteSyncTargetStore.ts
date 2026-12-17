@@ -8,6 +8,7 @@ import { payloadHash, sameOwner, stableJson } from './canonical';
 import { prunePristineExcludedRemoteSyncRows } from './remoteCloudSyncPolicy';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { FILE_DELIVERY_PREFIX } from './remoteDeliveredFiles';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import { type AdmissionStateRow, hasPristineSyncRowHeader, stateIdentitySql } from './remoteDisplayHealthAdmission';
 import { migrateVerifiedRemoteTargetCatalogRouting, migrateVerifiedRemoteTargetFileRouting } from './remoteEnvironmentMigration';
 import { materializeRemotePreparedInputSources } from './remotePreparedInputSnapshots';
@@ -237,7 +238,7 @@ export class RemoteSyncTargetStore {
   private transportState(row: StateRow, ids: Set<string>): boolean {
     if ([...ids].some(id => sessionKeys.some(prefix => row.key === `${prefix}:${id}`)
       || sessionPrefixes.some(prefix => row.key.startsWith(`${prefix}${id}:`)))) return true;
-    if (row.key.startsWith('desktopAsset:') || row.key.startsWith('fileOutput:')) {
+    if (row.key.startsWith('desktopAsset:') || row.key.startsWith('fileOutput:') || row.key.startsWith(FILE_DELIVERY_OUTCOME_PREFIX)) {
       const value = JSON.parse(row.value);
       return ids.has(value.localSessionId);
     }

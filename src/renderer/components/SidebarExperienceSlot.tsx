@@ -19,10 +19,14 @@ import {
 } from './sidebarAdBannerState';
 import {
   getAdjacentSidebarCarouselKey,
+  resolveSidebarCarouselDirection,
   resolveSidebarCarouselIndex,
+  resolveSidebarCarouselJumpDirection,
   resolveSidebarCarouselSwipeOffset,
   resolveSidebarCarouselWheelOffset,
   shouldShowSidebarCarouselControls,
+  shouldUseSidebarCarouselDots,
+  type SidebarCarouselDirection,
 } from './sidebarExperienceCarouselState';
 import { useSidebarAdBanners } from './useSidebarAdBanners';
 
@@ -51,6 +55,13 @@ interface DragGestureState {
   dragging: boolean;
 }
 
+const isFocusVisibleTarget = (target: EventTarget | null): boolean => (
+  typeof HTMLElement !== 'undefined'
+  && target instanceof HTMLElement
+  && typeof target.matches === 'function'
+  && target.matches(':focus-visible')
+);
+
 const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
   hidden = false,
   onVisibleChange,
@@ -61,7 +72,10 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
     dismissGroup,
   } = useSidebarAdBanners();
   const [activeItemKey, setActiveItemKey] = useState<string | null>(null);
-  const [isPaused, setIsPaused] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const [isKeyboardFocused, setIsKeyboardFocused] = useState(false);
+  const [isManualPausedSelection, setIsManualPausedSelection] = useState(false);
+  const [enterDirection, setEnterDirection] = useState<SidebarCarouselDirection | null>(null);
   const [dragOffsetPx, setDragOffsetPx] = useState(0);
   const cardSurfaceRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragGestureState | null>(null);
@@ -69,6 +83,11 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
   const wheelDeltaXRef = useRef(0);
   const wheelResetTimerRef = useRef<number | null>(null);
   const wheelCooldownUntilRef = useRef(0);
+  const remainingMsRef = useRef(SIDEBAR_BANNER_ROTATION_MS);
+  const cycleStartedAtRef = useRef<number | null>(null);
+  const isPaused = isHovered || isKeyboardFocused;
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
 
   const items = useMemo<BannerExperienceItem[]>(
     () => visibleBanners.map(banner => ({
@@ -85,6 +104,7 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
   const activeItem = activeIndex >= 0 ? items[activeIndex] : null;
   const resolvedActiveItemKey = activeItem?.key ?? null;
   const showCarouselControls = shouldShowSidebarCarouselControls(items.length);
+  const usePaginationDots = shouldUseSidebarCarouselDots(items.length);
   const displayed = Boolean(!hidden && !loading && activeItem);
 
   useEffect(() => {
@@ -100,7 +120,11 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
     return () => onVisibleChange?.(false);
   }, [displayed, onVisibleChange]);
 
-  const changeActiveItem = useCallback((offset: number) => {
+  const changeActiveItem = useCallback((offset: number, manual = true) => {
+    setEnterDirection(resolveSidebarCarouselDirection(offset));
+    if (manual && isPausedRef.current) {
+      setIsManualPausedSelection(true);
+    }
     setActiveItemKey(currentKey => getAdjacentSidebarCarouselKey(
       itemKeys,
       currentKey,
@@ -108,12 +132,45 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
     ));
   }, [itemKeys]);
 
+  const selectActiveIndex = useCallback((targetIndex: number) => {
+    const nextKey = itemKeys[targetIndex];
+    const direction = resolveSidebarCarouselJumpDirection(activeIndex, targetIndex);
+    if (!nextKey || !direction) return;
+    setEnterDirection(direction);
+    if (isPausedRef.current) {
+      setIsManualPausedSelection(true);
+    }
+    setActiveItemKey(nextKey);
+  }, [activeIndex, itemKeys]);
+
+  useEffect(() => {
+    remainingMsRef.current = SIDEBAR_BANNER_ROTATION_MS;
+    cycleStartedAtRef.current = null;
+    if (hidden || items.length <= 1) {
+      setEnterDirection(null);
+      setIsManualPausedSelection(false);
+      setIsHovered(false);
+      setIsKeyboardFocused(false);
+    }
+  }, [hidden, items.length, resolvedActiveItemKey]);
+
   useEffect(() => {
     if (hidden || isPaused || items.length <= 1) return undefined;
-    const timer = window.setInterval(() => {
-      changeActiveItem(1);
-    }, SIDEBAR_BANNER_ROTATION_MS);
-    return () => window.clearInterval(timer);
+    const delay = Math.max(0, remainingMsRef.current);
+    cycleStartedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      cycleStartedAtRef.current = null;
+      remainingMsRef.current = SIDEBAR_BANNER_ROTATION_MS;
+      changeActiveItem(1, false);
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+      if (cycleStartedAtRef.current !== null) {
+        const elapsed = Date.now() - cycleStartedAtRef.current;
+        remainingMsRef.current = Math.max(0, remainingMsRef.current - elapsed);
+        cycleStartedAtRef.current = null;
+      }
+    };
   }, [changeActiveItem, hidden, isPaused, items.length, resolvedActiveItemKey]);
 
   // Support two-finger trackpad horizontal swipe on the banner card.
@@ -233,13 +290,20 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
 
   const arrowVisibilityClass = hidden
     ? 'pointer-events-none opacity-0'
-    : 'pointer-events-none opacity-0 group-hover/card:pointer-events-auto group-hover/card:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100';
-  const arrowButtonClass = `${arrowVisibilityClass} absolute top-1/2 z-30 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-neutral-600 shadow-sm ring-1 ring-black/10 backdrop-blur-sm transition-all duration-150 hover:bg-white hover:text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lobster-primary)]/40 dark:bg-neutral-800/90 dark:text-neutral-300 dark:ring-white/15 dark:hover:bg-neutral-700 dark:hover:text-white`;
+    : 'pointer-events-none opacity-0 group-hover/card:pointer-events-auto group-hover/card:opacity-100 group-has-[:focus-visible]/card:pointer-events-auto group-has-[:focus-visible]/card:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100';
+  const arrowButtonClass = `${arrowVisibilityClass} flex h-5 w-5 items-center justify-center rounded-md text-foreground/45 transition-[opacity,color,background-color] duration-150 hover:bg-foreground/[0.07] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lobster-primary)]/40`;
+  const closeLabel = showCarouselControls
+    ? i18nService.t('sidebarCarouselCloseAll')
+    : i18nService.t('close');
+  const previousLabel = i18nService.t('sidebarCarouselPrevious');
+  const nextLabel = i18nService.t('sidebarCarouselNext');
 
   return (
     <div
       aria-hidden={hidden || undefined}
-      className={`pointer-events-none absolute inset-x-0 bottom-0 z-40 px-2.5 pb-1 transition-[opacity,transform] motion-reduce:transition-none ${
+      className={`pointer-events-none absolute inset-x-0 bottom-0 z-40 px-2.5 ${
+        showCarouselControls ? 'pb-1' : 'pb-2'
+      } transition-[opacity,transform] motion-reduce:transition-none ${
         hidden
           ? 'translate-y-2 opacity-0 duration-0'
           : 'translate-y-0 opacity-100 duration-200 ease-out'
@@ -247,12 +311,20 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
     >
       <div
         className={`group/card relative ${hidden ? 'pointer-events-none' : 'pointer-events-auto'}`}
-        onMouseEnter={() => setIsPaused(true)}
-        onMouseLeave={() => setIsPaused(false)}
-        onFocus={() => setIsPaused(true)}
+        onMouseEnter={() => setIsHovered(true)}
+        onMouseLeave={() => {
+          setIsHovered(false);
+          if (!isKeyboardFocused) setIsManualPausedSelection(false);
+        }}
+        onFocus={(event) => {
+          if (isFocusVisibleTarget(event.target)) {
+            setIsKeyboardFocused(true);
+          }
+        }}
         onBlur={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-            setIsPaused(false);
+            setIsKeyboardFocused(false);
+            if (!isHovered) setIsManualPausedSelection(false);
           }
         }}
         onKeyDown={handleKeyDown}
@@ -273,7 +345,7 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
               <div
                 key={item.key}
                 aria-hidden={!isActive || undefined}
-                className={`col-start-1 row-start-1 flex min-w-0 items-stretch transition-opacity duration-150 motion-reduce:transition-none ${
+                className={`col-start-1 row-start-1 flex min-w-0 items-stretch ${
                   isActive
                     ? 'z-10 opacity-100'
                     : 'pointer-events-none invisible z-0 opacity-0'
@@ -283,6 +355,8 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
                   banner={item.banner}
                   hidden={hidden || !isActive}
                   fillHeight={showCarouselControls}
+                  closeLabel={closeLabel}
+                  enterDirection={isActive ? enterDirection : null}
                   onDismiss={() => void dismissGroup()}
                 />
               </div>
@@ -290,11 +364,12 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
           })}
         </div>
         {showCarouselControls && (
-          <>
+          <div className="flex items-center justify-center gap-1 pt-1">
             <button
               type="button"
               tabIndex={hidden ? -1 : 0}
-              aria-label={i18nService.t('sidebarCarouselPrevious')}
+              aria-label={previousLabel}
+              title={previousLabel}
               onClick={(event) => {
                 event.stopPropagation();
                 if (event.detail > 0) {
@@ -302,14 +377,69 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
                 }
                 changeActiveItem(-1);
               }}
-              className={`${arrowButtonClass} -left-2`}
+              className={arrowButtonClass}
             >
-              <ChevronLeftIcon className="h-3 w-3 stroke-[2.2]" />
+              <ChevronLeftIcon className="h-3 w-3 stroke-[2.2]" aria-hidden="true" />
             </button>
+            {usePaginationDots ? (
+              <div className="inline-flex items-center">
+                {items.map((item, index) => {
+                  const isActive = index === activeIndex;
+                  const showSolidActive = isActive && isManualPausedSelection && isPaused;
+                  const dotLabel = i18nService
+                    .t('sidebarCarouselGoTo')
+                    .replace('{index}', String(index + 1));
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      tabIndex={hidden ? -1 : 0}
+                      aria-label={dotLabel}
+                      aria-current={isActive ? 'true' : undefined}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (event.detail > 0) {
+                          event.currentTarget.blur();
+                        }
+                        selectActiveIndex(index);
+                      }}
+                      className="inline-flex h-5 cursor-pointer items-center justify-center rounded px-[3px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lobster-primary)]/40"
+                    >
+                      <span
+                        className={`relative block h-1 overflow-hidden rounded-full transition-[width,background-color] duration-200 ${
+                          isActive
+                            ? (showSolidActive ? 'w-4 bg-foreground/60' : 'w-4 bg-foreground/[0.18]')
+                            : 'w-1 bg-foreground/25'
+                        }`}
+                      >
+                        {isActive && !showSolidActive && !hidden && (
+                          <span
+                            key={resolvedActiveItemKey}
+                            className="sidebar-carousel-progress-fill absolute inset-0 rounded-full bg-foreground/65"
+                            style={{
+                              '--sidebar-carousel-duration': `${SIDEBAR_BANNER_ROTATION_MS}ms`,
+                              animationPlayState: isPaused ? 'paused' : 'running',
+                            } as React.CSSProperties}
+                          />
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <span
+                className="px-1 text-[length:var(--lobster-text-sidebarMeta)] font-medium leading-none tabular-nums text-muted"
+                aria-live="polite"
+              >
+                {activeIndex + 1} / {items.length}
+              </span>
+            )}
             <button
               type="button"
               tabIndex={hidden ? -1 : 0}
-              aria-label={i18nService.t('sidebarCarouselNext')}
+              aria-label={nextLabel}
+              title={nextLabel}
               onClick={(event) => {
                 event.stopPropagation();
                 if (event.detail > 0) {
@@ -317,11 +447,11 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
                 }
                 changeActiveItem(1);
               }}
-              className={`${arrowButtonClass} -right-2`}
+              className={arrowButtonClass}
             >
-              <ChevronRightIcon className="h-3 w-3 stroke-[2.2]" />
+              <ChevronRightIcon className="h-3 w-3 stroke-[2.2]" aria-hidden="true" />
             </button>
-          </>
+          </div>
         )}
       </div>
     </div>

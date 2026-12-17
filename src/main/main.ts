@@ -404,7 +404,7 @@ import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { hasUnsafeMarkdownEdits, registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
-import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment } from './ipcHandlers/mcp';
+import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment, syncTdxEnvironment } from './ipcHandlers/mcp';
 import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
 import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
 import { registerOwnershipHandlers } from './ipcHandlers/ownership';
@@ -570,6 +570,10 @@ import {
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
+import {
+  createDshDeliverFileProvider,
+  createDshDeliveryWitnessHandler,
+} from './libs/dsh/dshDeliverFileTool';
 import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
 import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
 import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
@@ -2440,6 +2444,7 @@ let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
 let mainLogReporter: MainLogReporter | null = null;
 let libraryIndexService: LibraryIndexService | null = null;
 let prepareRemoteFileRun: ((sessionId: string, cwd: string) => Promise<void>) | null = null;
+let captureRemoteDeliveryFileAccess: ((filePath: string) => { assertAllowed(): void }) | null = null;
 let unsubscribeLibrarySessionChanges: (() => void) | null = null;
 let resolvedAuthAccessPolicy: AuthAccessPolicy = AuthAccessPolicy.LoginRequired;
 let resolvedCloudSyncDefaultPolicy: CloudSyncDefaultPolicy = CloudSyncDefaultPolicy.LegacyDefaultOff;
@@ -2593,7 +2598,28 @@ const getDshBootstrap = (): DshBootstrap => {
           },
           render: (jobs, signal) => renderHtmlFilesOffscreen(jobs, signal),
         }),
+        createDshDeliverFileProvider({
+          remote: storeInstance.remote,
+          getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+          getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+          getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
+          isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          access: filePath => {
+            if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+            return captureRemoteDeliveryFileAccess(filePath);
+          },
+        }),
       ],
+      deliveryWitnessHandler: createDshDeliveryWitnessHandler({
+        remote: storeInstance.remote,
+        getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+        getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+        isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+        access: filePath => {
+          if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+          return captureRemoteDeliveryFileAccess(filePath);
+        },
+      }),
       webSearchHandler: ({ query, maxResults, signal }) => (
         getWebSearchHost().search({ query, maxResults }, signal)
       ),
@@ -2872,6 +2898,7 @@ const getDshBootstrap = (): DshBootstrap => {
       },
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
+    syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
     // A legacy OAuth App token has broader repository access than a GitHub App installation.
     for (const server of getMcpRuntime().getStore().listServers()) {
       if (server.registryId !== 'connector-github') continue;
@@ -5630,6 +5657,7 @@ if (!gotTheLock) {
       refreshEndpointsTestMode(getStore());
       if (dshBootstrap && previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) {
         syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
+        syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
       }
       if (isAuthGateBlocked()) {
         return;
@@ -5925,6 +5953,7 @@ if (!gotTheLock) {
     if (!libraryFileAccess) throw new Error(t('libraryFileUnavailable'));
     return libraryFileAccess.capture(filePath, access);
   };
+  captureRemoteDeliveryFileAccess = filePath => captureLibraryFileAccess(filePath);
   const revalidateArtifactPreviews = (): void => {
     revalidatePreviewSessions();
     revalidateLocalFileProtocolStreams();

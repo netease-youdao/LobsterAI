@@ -23,6 +23,8 @@ import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, initializeRemoteDeletionSync, isRemoteDeletionSettled, reconcileRemoteDeletionSync, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
+import { initializeDeliveryReceipts } from './remoteDeliveryLedger';
+import { matchesProjectedArtifact } from './remoteDeliveryOutcome';
 import { ensureRecentDesktopInputJobs } from './remoteDesktopInputJobs';
 import { samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { RemoteHistoryStore } from './remoteHistoryStore';
@@ -345,6 +347,7 @@ export class RemoteStore {
     }
     initializeAvailabilitySource(db);
     initializeRemoteDeletionSync(db);
+    initializeDeliveryReceipts(db);
     // Upgrade old triggers before any local mutation; optional projections must never own core writes.
     db.transaction(() => {
       for (const table of ['cowork_sessions', 'cowork_messages']) {
@@ -2116,7 +2119,7 @@ export class RemoteStore {
       }
       const remoteArtifacts = this.fileProjectionSupported ? this.artifactProjection?.(sessionId, m.id) || [] : [];
       for (const artifact of artifacts.filter(a => a.last_message_id === m.id && isConversationArtifactFileName(a.file_name)
-        && !remoteArtifacts.some(value => value.localArtifactId === a.id))) blocks.push({ type: 'artifact', artifactId: artifact.id,
+        && !matchesProjectedArtifact(remoteArtifacts, a))) blocks.push({ type: 'artifact', artifactId: artifact.id,
         name: String(artifact.file_name).split(/[\\/]/).pop()!.slice(0, 128),
         mimeType: ({ pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', csv: 'text/csv', html: 'text/html' } as Record<string, string>)[String(artifact.extension).replace(/^\./, '').toLowerCase()] || 'application/octet-stream',
         sizeBytes: Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0 ? String(artifact.size_bytes) : null,

@@ -22,6 +22,7 @@ import { createInterface } from 'readline';
 import type { SubagentCollaborationMode } from '../../../shared/agent/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
+  DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
   DSH_PROFILE_DIR_NAME,
@@ -248,6 +249,7 @@ export interface DshHostSessionContext {
   goalToolsEnabled?: boolean;
   agentId?: string;
   coworkSessionId?: string;
+  activeRunId?: string | null;
   traceId?: string;
   requestId?: string;
   workspaceDir?: string;
@@ -297,6 +299,7 @@ export interface DshBridgeApprovalEvaluateRequest {
   sessionId?: string;
   agentId: string;
   coworkSessionId?: string;
+  effectiveWorkdir?: string;
   executionMode?: string;
   permissionPreset?: DshPermissionPreset;
 }
@@ -362,6 +365,25 @@ export interface DshBridgeWebSearchResult {
 export type DshBridgeWebSearchHandler = (
   request: DshBridgeWebSearchRequest,
 ) => Promise<DshBridgeWebSearchResult> | DshBridgeWebSearchResult;
+
+export interface DshBridgeDeliveryWitnessPathEntry {
+  filePath: string;
+  existedBefore: boolean;
+}
+
+export interface DshBridgeDeliveryWitnessRequest {
+  remoteRequestId?: string;
+  coworkSessionId?: string;
+  sessionId?: string;
+  agentId: string;
+  callId?: string;
+  toolName: string;
+  paths: DshBridgeDeliveryWitnessPathEntry[];
+}
+
+export type DshBridgeDeliveryWitnessHandler = (
+  request: DshBridgeDeliveryWitnessRequest,
+) => Promise<unknown> | unknown;
 
 export interface DshHostStatus {
   phase: DshHostPhase;
@@ -700,6 +722,7 @@ export class DshHostManager extends EventEmitter {
   private channelEventHandler: DshBridgeChannelEventHandler | null = null;
   private subagentBindingHandler: DshBridgeSubagentBindingHandler | null = null;
   private webSearchHandler: DshBridgeWebSearchHandler | null = null;
+  private deliveryWitnessHandler: DshBridgeDeliveryWitnessHandler | null = null;
 
   // Cached sync payloads replayed automatically after any restart.
   private lastProvidersPayload: {
@@ -860,6 +883,10 @@ export class DshHostManager extends EventEmitter {
 
   setWebSearchHandler(handler: DshBridgeWebSearchHandler | null): void {
     this.webSearchHandler = handler;
+  }
+
+  setDeliveryWitnessHandler(handler: DshBridgeDeliveryWitnessHandler | null): void {
+    this.deliveryWitnessHandler = handler;
   }
 
   /**
@@ -1820,7 +1847,9 @@ export class DshHostManager extends EventEmitter {
 
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     try {
-      if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute' || pathname === '/dsh-bridge/approval-evaluate')) {
+      if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute'
+        || pathname === '/dsh-bridge/approval-evaluate'
+        || pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH)) {
         if (!this.remoteToolGuard || !body.coworkSessionId || !body.agentId) throw new Error('Remote tool authorization unavailable');
         this.remoteToolGuard(String(body.coworkSessionId), body.remoteRequestId, String(body.agentId), typeof body.sessionId === 'string' ? body.sessionId : undefined);
       }
@@ -1927,6 +1956,7 @@ export class DshHostManager extends EventEmitter {
           sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
           agentId: typeof body.agentId === 'string' && body.agentId ? body.agentId : 'main',
           coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,
+          effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
           executionMode: typeof body.executionMode === 'string' ? body.executionMode : undefined,
           permissionPreset,
         });
@@ -1979,6 +2009,36 @@ export class DshHostManager extends EventEmitter {
         this.lastSubagentBindings.set(childSessionId, binding);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH) {
+        if (!this.deliveryWitnessHandler) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, skipped: true }));
+          return;
+        }
+        const rawPaths = Array.isArray(body.paths) ? body.paths : [];
+        const paths: DshBridgeDeliveryWitnessPathEntry[] = [];
+        for (const item of rawPaths.slice(0, 16)) {
+          if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).filePath === 'string') {
+            paths.push({
+              filePath: String((item as Record<string, unknown>).filePath),
+              existedBefore: (item as Record<string, unknown>).existedBefore === true,
+            });
+          }
+        }
+        const result = await this.deliveryWitnessHandler({
+          remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
+          coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+          agentId: typeof body.agentId === 'string' && body.agentId ? body.agentId : 'main',
+          callId: typeof body.callId === 'string' ? body.callId : undefined,
+          toolName: typeof body.toolName === 'string' ? body.toolName : '',
+          paths,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result ?? { ok: true }));
         return;
       }
 

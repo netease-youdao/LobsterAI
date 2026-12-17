@@ -1035,6 +1035,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private externalSessionSync: DshExternalSessionSync | null = null;
   private readonly sessionAllowedScopes = new Map<string, Set<string>>();
   private readonly permissionUpdates = new DshSessionPermissionUpdate(() => this.store);
+  private readonly boundActiveRunIds = new Map<string, string>();
   private readonly sessionPermissionPresets = new Map<string, DshPermissionPreset>();
   private readonly sessionUnlockedCapabilities = new Map<string, Set<DshProgressiveCapability>>();
   private readonly sessionThinkingLevels = new Map<string, string>();
@@ -1263,6 +1264,21 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (session?.title && !session.imPlatform && !session.scheduledTaskId
       && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop) {
       context.sessionTitle ??= { desktopTitle: dshSessionTitle(session.title) || t('coworkDefaultSessionTitle') };
+    }
+    if (context.activeRunId === undefined && this.store.remote) {
+      const currentRun = this.store.remote.run(coworkId);
+      const isTerminal = !currentRun
+        || currentRun.status === 'succeeded'
+        || currentRun.status === 'failed'
+        || currentRun.status === 'cancelled'
+        || currentRun.status === 'interrupted';
+      if (!isTerminal && currentRun.runId) {
+        context.activeRunId = currentRun.runId;
+        this.boundActiveRunIds.set(coworkId, currentRun.runId);
+      } else if (this.boundActiveRunIds.has(coworkId)) {
+        context.activeRunId = null;
+        this.boundActiveRunIds.delete(coworkId);
+      }
     }
     const result = await this.hostManager.bindSessionContext(context);
     check?.();

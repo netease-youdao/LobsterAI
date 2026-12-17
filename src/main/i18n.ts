@@ -367,6 +367,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     skillChatReadOnly: '只读会话无法安装技能。',
     agentRulesChatSavePermission: '将对话中确认的角色与规则保存到当前智能体专属的 SOUL.md，不会影响工作目录或其他智能体。',
     agentRulesChatReadOnly: '只读会话无法修改当前智能体的角色与规则。',
+    deliverFileReadOnly: '只读会话无法写入或交付文件。',
+    deliverFileOutsideWorkspace: '将文件交付到当前工作目录之外的位置（例如桌面）。',
     skillErrInvalidSource:
       '无效的技能来源。支持 owner/repo、仓库链接、npm 包名、ClawHub 链接或 GitHub tree/blob 链接。',
     skillErrClawhubNotFound: '在 ClawHub 上未找到该技能，请检查链接是否正确。',
@@ -1014,6 +1016,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     skillChatReadOnly: 'Skill installation requires a writable session.',
     agentRulesChatSavePermission: 'Save the confirmed role and rules to this agent\'s private SOUL.md without touching the working folder or other agents.',
     agentRulesChatReadOnly: 'Updating this agent\'s role and rules requires a writable session.',
+    deliverFileReadOnly: 'Delivering files requires a writable session.',
+    deliverFileOutsideWorkspace: 'Deliver a file to a location outside the current working folder (such as Desktop).',
     skillErrInvalidSource:
       'Invalid skill source. Use owner/repo, repo URL, npm package spec, ClawHub URL, or a GitHub tree/blob URL.',
     skillErrClawhubNotFound: 'Skill not found on ClawHub. Please check the URL.',

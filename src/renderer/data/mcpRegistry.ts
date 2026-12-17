@@ -1,5 +1,5 @@
 import { McpAuthMode } from '../../shared/mcp/auth';
-import { McpManagedProvider } from '../../shared/mcp/constants';
+import { getTdxMcpUrl, McpManagedProvider } from '../../shared/mcp/constants';
 import { NeteaseMail, NeteaseMailReadTools } from '../../shared/neteaseMail/constants';
 import { convertMarketplaceToRegistry } from '../services/mcpMarketplaceInstall';
 import { getRegistryEntryDisplayName, getRegistryEntryLocalizedDescription, type McpLanguage } from '../services/mcpRegistryPresentation';
@@ -89,8 +89,19 @@ function featuredSortOrder(server: McpFeaturedConnector): number {
     ? server.sortOrder : Infinity;
 }
 
+function normalizeConnectorForEnvironment(entry: McpRegistryEntry, testMode: boolean): McpRegistryEntry {
+  if (entry.id !== McpManagedProvider.Tdx || !entry.connector) return entry;
+  return {
+    ...entry,
+    connector: {
+      ...entry.connector,
+      url: getTdxMcpUrl(testMode),
+    },
+  };
+}
+
 export function selectMarketplaceRegistry(featured?: McpFeaturedConnector[], testMode = false): McpRegistryEntry[] {
-  let entries = bundledRegistry;
+  let entries = bundledRegistry.map(entry => normalizeConnectorForEnvironment(entry, testMode));
   if (Array.isArray(featured)) {
     const selected = new Map<string, McpRegistryEntry>();
     const providers = featured.filter(server => server && typeof server.id === 'string');
@@ -98,7 +109,7 @@ export function selectMarketplaceRegistry(featured?: McpFeaturedConnector[], tes
     for (const server of sorted) {
       if (server.enabled === false || selected.has(server.id)) continue;
       const entry = resolveFeaturedConnector(server);
-      if (entry) selected.set(entry.id, entry);
+      if (entry) selected.set(entry.id, normalizeConnectorForEnvironment(entry, testMode));
     }
     entries = [...selected.values()];
     // Catalogs published before listing controls implicitly pinned both managed providers.
