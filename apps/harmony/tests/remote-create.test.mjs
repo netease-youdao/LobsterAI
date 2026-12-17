@@ -10,19 +10,31 @@ const server={enabled:true,protocolVersions:[1],projectionVersions:[4],capabilit
 const agent={agentId:'writer',version:'a2',enabled:true,workspaceAvailable:true,defaultWorkspaceId:'w',defaultInput:{modelRef:'m',modelVersion:'v'}};
 const selection={selected:'writer',catalog:{defaultAgentId:'main',syncStatus:'ready',items:[agent]}};
 const model={modelRef:'m',version:'v',available:true,thinking:{options:['high']}};
-async function create({home=selection,desktop=device,models=[model],beforePreparation=()=>{},isCurrent=()=>true}={}) {
+async function create({home=selection,desktop=device,service=server,models=[model],beforePreparation=()=>{},isCurrent=()=>true}={}) {
   const calls=[];let seq=0;
   const pending=await prepareText(async(path,body)=>{
     calls.push([path,body]);
     if(path.endsWith('/input-capabilities'))return JSON.stringify({inputSchemaVersions:[2],features:{textInput:true,modelSelection:true},
       purposes:{create_session:{supported:true,available:true}},limits:{maxTextBytes:64}});
-    if(path.endsWith('/capabilities'))return JSON.stringify(server);
+    if(path.endsWith('/capabilities'))return JSON.stringify(service);
     if(path.endsWith('/models'))return JSON.stringify({items:models});
     const prep=JSON.parse(body);beforePreparation();
     return JSON.stringify({preparationId:prep.preparationId,status:'ready',inputDigest:'hash'});
   },{session:'',device:'d',run:'',status:''},desktop,' 首条消息 ',()=>String(++seq),isCurrent,()=>0,async()=>{},home);
   return {command:JSON.parse(pending.body),prep:calls.find(([p])=>p.endsWith('/input-preparations'))?.[1],pending};
 }
+test('only explicit creation overrides use the negotiated permission field',async()=>{
+  const cap='session.create_permission_preset';
+  const desktop={...device,capabilities:[...device.capabilities,cap]};
+  const service={...server,capabilities:[...server.capabilities,cap]};
+  const home={...selection,initialPermissionPreset:'read-only'};
+  assert.equal('initialPermissionPreset' in (await create()).command,false);
+  await assert.rejects(create({desktop,home}));
+  await assert.rejects(create({service,home}));
+  const result=await create({desktop,service,home});
+  assert.equal(result.command.initialPermissionPreset,'read-only');
+  assert.equal(JSON.parse(result.pending.body).initialPermissionPreset,'read-only');
+});
 test('create with inherited Agent model uses the create purpose, selected Agent version and no session revisions',async()=>{
   const {command,prep,pending}=await create();
   assert.equal(command.type,'create_session');

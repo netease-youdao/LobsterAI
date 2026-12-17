@@ -2,6 +2,26 @@ import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testPermissionReceiptWaitsForMatchingNewerSession() throws {
+        var session = try Self.snapshot().session
+        let command = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .workspaceWrite
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .readOnly
+        XCTAssertTrue(command.isPermissionReflected(in: session))
+        let sameVersion = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(sameVersion.isPermissionReflected(in: session))
+        let other = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: "another", controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(other.isPermissionReflected(in: session))
+    }
+
     func testPermissionPresetRoundTripAndCommand() throws {
         var session = try Self.snapshot().session
         XCTAssertNil(session.permissionPreset)

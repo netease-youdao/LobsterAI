@@ -3274,6 +3274,12 @@ internal fun reconcileDisconnectedDevices(
     }
 }
 
+internal fun RemoteSessionSummary.reflectsPermissionChange(target: RemoteSessionSummary, preset: String): Boolean {
+    val before = target.controlVersion?.toLongOrNull() ?: return false
+    val after = controlVersion?.toLongOrNull() ?: return false
+    return id == target.id && deviceId == target.deviceId && after > before && permissionPreset == preset
+}
+
 internal val sessionPermissionLabels = mapOf(
     "read-only" to "仅可查看",
     "workspace-write" to "工作区内修改",

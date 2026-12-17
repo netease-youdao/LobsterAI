@@ -26,6 +26,16 @@ enum RemotePermissionPreset: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+// The desktop can acknowledge a change before the read model has caught up.
+extension RemoteCommandRequest {
+    func isPermissionReflected(in session: RemoteSessionSummary) -> Bool {
+        guard type == .setPermissionPreset, sessionId == session.sessionId, deviceId == session.deviceId,
+              case .setPermissionPreset(let preset) = payload, preset == session.permissionPreset,
+              let expectedControlVersion else { return false }
+        return RemoteDecimalString.compare(session.controlVersion, expectedControlVersion) == .orderedDescending
+    }
+}
+
 enum RemoteApprovalDecision: String, Codable {
     case approve
     case deny
@@ -150,11 +160,12 @@ struct RemoteCommandRequest: Codable, Equatable {
     let expectedInputVersion: String?
     let inputSchemaVersion: Int?
     let expiresAt: String
+    var initialPermissionPreset: RemotePermissionPreset? = nil
     let payload: RemoteCommandPayload
 
     private enum CodingKeys: String, CodingKey {
         case commandId, type, deviceId, sessionId, expectedControlVersion, expectedInputVersion
-        case inputSchemaVersion, expiresAt, payload
+        case inputSchemaVersion, expiresAt, payload, initialPermissionPreset
     }
 
     init(
@@ -184,6 +195,7 @@ struct RemoteCommandRequest: Codable, Equatable {
         expectedInputVersion = try values.decodeIfPresent(String.self, forKey: .expectedInputVersion)
         inputSchemaVersion = try values.decodeIfPresent(Int.self, forKey: .inputSchemaVersion)
         expiresAt = try values.decode(String.self, forKey: .expiresAt)
+        initialPermissionPreset = try values.decodeIfPresent(RemotePermissionPreset.self, forKey: .initialPermissionPreset)
         let decoded = try values.decode(RemoteCommandPayload.self, forKey: .payload)
         if type == .createSession, case .sendMessage(let text) = decoded {
             payload = .createSession(text: text, workspaceId: nil, agentId: nil, expectedAgentVersion: nil)

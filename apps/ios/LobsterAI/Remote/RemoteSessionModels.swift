@@ -2676,6 +2676,7 @@ struct RemoteInputRecoveryRecord: Codable, Equatable, Identifiable {
     var attachments: [RemoteInputRecoveryAttachment]
     var preparation: RemoteInputPreparationReceipt?
     var command: RemoteCommandRequest?
+    var initialPermissionPreset: RemotePermissionPreset? = nil
     var updatedAt: Date
 
     var id: String { draftId }

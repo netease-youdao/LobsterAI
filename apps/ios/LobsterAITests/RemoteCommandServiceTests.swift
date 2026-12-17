@@ -14,6 +14,20 @@ final class RemoteCommandServiceTests: XCTestCase {
         super.tearDown()
     }
 
+    func testInitialPermissionOmittedByDefaultAndPreservedOnRetry() throws {
+        let expiry = RemoteCommandDate.string(Date().addingTimeInterval(30))
+        for var request in [
+            RemoteCommandRequest.createSession(deviceId: "desktop", text: "test", expiresAt: expiry),
+            RemoteCommandRequest.preparedCreateSession(deviceId: "desktop", preparationId: "prep", inputDigest: "hash", expiresAt: expiry)
+        ] {
+            let original = try JSONEncoder().encode(request)
+            XCTAssertFalse(String(decoding: original, as: UTF8.self).contains("initialPermissionPreset"))
+            request.initialPermissionPreset = .readOnly
+            let encoded = try JSONEncoder().encode(request)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: encoded), request)
+        }
+    }
+
     func testPermissionChangePostsSessionOnlyAndAcceptsRunlessReceipt() throws {
         let request = RemoteCommandRequest.setPermissionPreset(deviceId: "desktop", sessionId: "session",
             controlVersion: "7", preset: .readOnly, expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(30)))

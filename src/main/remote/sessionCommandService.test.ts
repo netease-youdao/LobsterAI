@@ -124,7 +124,8 @@ afterEach(() => {
   for (const db of databases.splice(0)) if (db.open) db.close();
   for (const directory of approvalDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
-function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
+function fixture(agentId = 'main', explicit = false, workingPath = tmpdir(), initialPermissionPreset?: string) {
+  let createdPreset: string | undefined;
   let version = '1';
   let enabled = true;
   let persistedAgent = agentId;
@@ -135,6 +136,7 @@ function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
   const store = { remote, getConfig: () => ({ systemPrompt: '' }), getSession: () => ({ cwd: workingPath, agentId: persistedAgent }),
     assertAgentAccess: vi.fn(), getAgent: () => ({ enabled }), agentOwnership: { get: () => ({ version, ownerKind: agentId === 'main' ? 'default' : 'owned', deletedAt: null }) },
     createSession: (_title: string, _cwd: string, _prompt: string, _mode: string, _skills: string[], _agent: string, _model: string, options: any) => {
+      createdPreset = options.permissionPreset;
       persistedAgent = _agent; db.prepare("INSERT INTO cowork_sessions VALUES ('local','new',1,1,'idle')").run(); remote.assignNew('local', options.owner, options.ownershipSource); return { id: 'local' };
     },
   };
@@ -145,12 +147,17 @@ function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
     reconcileApprovalSubmission: vi.fn(async (..._args: any[]): Promise<any> => null), getApprovalSubmission: vi.fn((): any => null) });
   const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
   service.configure(async () => ({ success: true }), async () => ({ success: true }));
-  const request = { commandId: 'cmd', type: 'create_session', payload: { text: 'hello', ...(explicit ? { agentId, expectedAgentVersion: version, workspaceId: 'fixed-workspace' } : {}) } };
+  const request = { commandId: 'cmd', type: 'create_session', ...(initialPermissionPreset ? { initialPermissionPreset } : {}), payload: { text: 'hello', ...(explicit ? { agentId, expectedAgentVersion: version, workspaceId: 'fixed-workspace' } : {}) } };
   const command = { commandId: 'cmd', type: 'create_session', sessionId: 'server-session', runId: 'server-run', status: 'claimed', statusVersion: '2', expiresAt: new Date(Date.now() + 60000).toISOString(), request, requestHash: 'hash' };
   const prepared = remote.transaction(() => service.prepare(command, owner, workingPath));
   const entry = { command, owner, ...prepared, state: 'executing' as const, result: null };
-  return { service, runtime, remote, prepared, entry, changeAgent: () => { version = String(Number(version) + 1); }, disableAgent: () => { enabled = false; } };
+  return { service, runtime, remote, prepared, entry, createdPreset, changeAgent: () => { version = String(Number(version) + 1); }, disableAgent: () => { enabled = false; } };
 }
+it('applies only the explicit permission override at creation', () => {
+  expect(fixture().createdPreset).toBeUndefined();
+  expect(fixture('main', false, tmpdir(), DshPermissionPreset.ReadOnly).createdPreset).toBe(DshPermissionPreset.ReadOnly);
+  expect(() => fixture('main', false, tmpdir(), 'unsupported')).toThrow();
+});
 it('uses immutable server session/run mappings and the exact started outcome contract', async () => {
   const { service, remote, prepared, entry } = fixture();
   expect(prepared.remoteSessionId).toBe('server-session'); expect(prepared.runId).toBe('server-run');

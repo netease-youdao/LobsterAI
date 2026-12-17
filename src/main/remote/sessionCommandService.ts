@@ -971,7 +971,11 @@ export class SessionCommandService {
       && (isGoalCommandPrompt(payload.text) || isPlanCommandPrompt(payload.text))) throw new RemoteInputError(RemoteInputReason.Invalid);
     if (preparedInput) this.input!.preparations.validate(preparedInput, owner, preparedInput.deviceId, true);
     let localId: string;
-    if (command.type === 'create_session') {
+    const permissionPreset = parseDshPermissionPreset(request.initialPermissionPreset);
+    if (request.initialPermissionPreset !== undefined && (!permissionPreset || command.type !== RemoteCommandKind.CreateSession)) {
+      throw new RemoteInputError(RemoteInputReason.Invalid);
+    }
+    if (command.type === RemoteCommandKind.CreateSession) {
       if (!workspace) throw new Error('Workspace unavailable');
       const explicit = payload.agentId !== undefined || payload.expectedAgentVersion !== undefined;
       if (explicit && (typeof payload.agentId !== 'string' || typeof payload.expectedAgentVersion !== 'string'
@@ -979,7 +983,7 @@ export class SessionCommandService {
       const agentId = explicit ? payload.agentId : AgentId.Main;
       this.validateAgent(agentId, owner, explicit && !preparedInput ? payload.expectedAgentVersion : undefined, explicit);
       const config = this.store.getConfig();
-      const session = this.store.createSession((payload.text.trim() || payload.attachments?.[0]?.fileName || t('coworkDefaultSessionTitle')).slice(0, 100), workspace, config.systemPrompt, 'local', [], agentId, preparedInput?.runtimeRef || '', { owner, syncEnabled: true, ownershipSource: 'remote_command', ...(preparedInput ? { thinkingLevel: parseModelThinkingLevel(preparedThinkingLevel(preparedInput)) || '' } : {}) });
+      const session = this.store.createSession((payload.text.trim() || payload.attachments?.[0]?.fileName || t('coworkDefaultSessionTitle')).slice(0, 100), workspace, config.systemPrompt, 'local', [], agentId, preparedInput?.runtimeRef || '', { owner, syncEnabled: true, ownershipSource: 'remote_command', ...(permissionPreset ? { permissionPreset } : {}), ...(preparedInput ? { thinkingLevel: parseModelThinkingLevel(preparedThinkingLevel(preparedInput)) || '' } : {}) });
       localId = session.id;
       this.store.remote.put(`agentExecution:${command.commandId}`, { agentId, version: explicit ? payload.expectedAgentVersion : null,
         workspaceId: payload.workspaceId || null, cwd: resolve(workspace) });

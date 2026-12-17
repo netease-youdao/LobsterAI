@@ -14,8 +14,17 @@ export function permissionAvailable(target:StopTarget,device?:Desktop,server?:Pe
     device.grant?.status === 'active' && device.grant.permissions.includes('sessions:control');
 }
 
+export function reflectsPermissionChange(current:StopTarget|undefined,target:StopTarget,preset:string):boolean {
+  if (!current || current.session !== target.session || current.device !== target.device ||
+      current.permissionPreset !== preset || !current.version || !target.version ||
+      !/^\d+$/.test(current.version) || !/^\d+$/.test(target.version)) return false;
+  const before = target.version.replace(/^0+/, '');
+  const after = current.version.replace(/^0+/, '');
+  return after.length > before.length || (after.length === before.length && after > before);
+}
+
 export async function changePermission(request:CommandRequest,target:StopTarget,device:Desktop,preset:string,
-  commandId:string,current:()=>boolean,wait:(ms:number)=>Promise<void>):Promise<boolean> {
+  commandId:string,current:()=>boolean,wait:(ms:number)=>Promise<void>,expired?:()=>void):Promise<boolean> {
   const server = JSON.parse(await request('/api/remote/v1/capabilities')) as PermissionServer;
   const now = Date.parse(server.serverTime || '');
   if (!current() || !permissionAvailable(target,device,server) || !Number.isFinite(now) ||
@@ -27,7 +36,8 @@ export async function changePermission(request:CommandRequest,target:StopTarget,
   for (let i=0;i<=30 && current();i++) {
     if (result.commandId !== commandId || result.sessionId !== target.session || result.runId) return false;
     if (result.status === 'applied') return true;
-    if (i === 30 || result.status === 'rejected' || result.status === 'expired') return false;
+    if (result.status === 'rejected') return false;
+    if (i === 30 || result.status === 'expired') { expired?.(); return false; }
     await wait(1000);
     if (!current()) return false;
     result = JSON.parse(await request(path+'/'+commandId)) as StopReceipt;
