@@ -61,6 +61,10 @@ type ModelBridgeHelpers = {
     catalogModel?: Record<string, unknown>,
   ) => Record<string, string | null> | undefined;
   omitSyntheticDisabledThinking: (payload: Record<string, unknown>, modelApi: unknown) => void;
+  normalizeDeepSeekDisabledThinkingPayload: (
+    payload: Record<string, unknown>,
+    model?: Record<string, unknown>,
+  ) => boolean;
   resolveDefaultRequestMaxTokens: (
     rawDefaultMaxTokens: unknown,
     rawMaxTokens: unknown,
@@ -780,7 +784,7 @@ describe('model-bridge-helpers', () => {
       (await runPayload(geminiModel, { model: geminiModel.id, config: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } } })).config,
     ).toEqual({ thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } });
 
-    // OpenAI Completions: omits synthetic `reasoning_effort: 'none'` and `reasoning: { effort: 'none' }`.
+    // OpenAI Completions: omits synthetic `reasoning_effort: 'none'` / `'off'` and `reasoning: { effort: 'none' | 'off' }`.
     const completionsModel = { id: 'custom-reasoner', provider: 'custom_0', api: 'openai-completions' };
     const completionsResult = await runPayload(completionsModel, {
       model: completionsModel.id,
@@ -790,6 +794,180 @@ describe('model-bridge-helpers', () => {
     });
     expect(completionsResult.reasoning_effort).toBeUndefined();
     expect(completionsResult.reasoning).toBeUndefined();
+
+    const completionsOffResult = await runPayload(completionsModel, {
+      model: completionsModel.id,
+      reasoning_effort: 'off',
+      reasoning: { effort: 'off' },
+      messages: [],
+    });
+    expect(completionsOffResult.reasoning_effort).toBeUndefined();
+    expect(completionsOffResult.reasoning).toBeUndefined();
+  });
+
+  test('normalizes DeepSeek disabled reasoning_effort across plan, BYOK official/Zhiyun, and custom models without affecting non-DeepSeek routes', async () => {
+    const { invokeModelApiStream, resolveModelCompat } = await loadHelpers();
+
+    // 1. Youdao Zhiyun BYOK / custom DeepSeek models automatically inherit DeepSeek compat defaults.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://openapi.youdao.com/llmgateway/api/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        undefined,
+        { provider: 'youdaozhiyun', model: 'deepseek-flash' },
+      ),
+    ).toEqual({
+      maxTokensField: 'max_tokens',
+      requiresReasoningContentOnAssistantMessages: true,
+      thinkingFormat: 'deepseek',
+      supportsDeveloperRole: false,
+      supportsStore: false,
+    });
+
+    // Non-DeepSeek models on Zhiyun do not receive DeepSeek thinkingFormat.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://openapi.youdao.com/llmgateway/api/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        undefined,
+        { provider: 'youdaozhiyun', model: 'gpt-6.1-sol-hc' },
+      ),
+    ).toEqual({
+      supportsDeveloperRole: false,
+      supportsStore: false,
+    });
+
+    // Explicit modelCompat overrides Zhiyun DeepSeek defaults cleanly.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://openapi-idc.youdao.com/llmgateway/api/v1',
+        undefined,
+        { maxTokensField: 'max_completion_tokens', thinkingFormat: 'openai' },
+        'openai-completions',
+        undefined,
+        { provider: 'custom_0', model: 'deepseek-v4-flash' },
+      ),
+    ).toEqual({
+      maxTokensField: 'max_completion_tokens',
+      requiresReasoningContentOnAssistantMessages: true,
+      thinkingFormat: 'openai',
+      supportsDeveloperRole: false,
+      supportsStore: false,
+    });
+
+    const runPostHooks = async (
+      model: Record<string, unknown>,
+      payload: Record<string, unknown>,
+      extra: {
+        options?: Record<string, unknown>;
+        modelMeta?: Record<string, unknown>;
+        requestContext?: Record<string, unknown>;
+      } = {},
+    ) => {
+      let capturedOptions: Record<string, unknown> | undefined;
+      const apiImpl = {
+        stream: vi.fn(),
+        streamSimple: vi.fn((_m: unknown, _c: unknown, opts: Record<string, unknown>) => {
+          capturedOptions = opts;
+          return 'ok';
+        }),
+      };
+      invokeModelApiStream({
+        method: 'streamSimple',
+        apiImpl,
+        model,
+        context: {},
+        options: extra.options ?? {},
+        modelMeta: extra.modelMeta,
+        requestContext: extra.requestContext,
+      });
+      const onPayload = capturedOptions?.onPayload as ((p: Record<string, unknown>, m: unknown) => unknown) | undefined;
+      if (onPayload) {
+        await onPayload(payload, model);
+      }
+      return payload;
+    };
+
+    // 2. Plan model with lobsterai_options v1 strips stale/custom reasoning_effort when thinking is off.
+    const planThinkingConfig = {
+      options: [
+        { level: 'off', openclawLevel: 'off' },
+        { level: 'high', openclawLevel: 'high' },
+      ],
+      defaultLevel: 'high',
+    };
+    const planOff = await runPostHooks(
+      { id: 'deepseek-flash', provider: 'lobsterai-server', api: 'openai-completions', baseUrl: 'http://127.0.0.1:43019/v1/lobsterai-server' },
+      { model: 'deepseek-flash', messages: [] },
+      {
+        modelMeta: {
+          requestOptionsVersion: 1,
+          thinkingConfig: planThinkingConfig,
+          customParams: { reasoning_effort: 'off' },
+        },
+        requestContext: { reasoningEffort: 'off' },
+      },
+    );
+    expect(planOff.lobsterai_options).toEqual({ version: 1, thinking: { level: 'off' } });
+    expect(planOff.reasoning_effort).toBeUndefined();
+
+    // 3. BYOK Zhiyun & Official DeepSeek convert customParams reasoning_effort: 'off' | 'none' -> thinking: { type: 'disabled' }.
+    for (const baseUrl of ['https://openapi.youdao.com/llmgateway/api/v1', 'https://api.deepseek.com/v1']) {
+      for (const effort of ['off', 'none', 'OFF']) {
+        const result = await runPostHooks(
+          { id: 'deepseek-flash', provider: 'youdaozhiyun', api: 'openai-completions', baseUrl },
+          {
+            model: 'deepseek-flash',
+            messages: [
+              { role: 'assistant', content: 'prev', reasoning_content: 'stale thought' },
+              { role: 'user', content: 'Reply exactly: OK' },
+            ],
+          },
+          {
+            modelMeta: { customParams: { reasoning_effort: effort } },
+            requestContext: { reasoningEffort: 'off' },
+          },
+        );
+        expect(result.thinking).toEqual({ type: 'disabled' });
+        expect(result.reasoning_effort).toBeUndefined();
+        expect((result.messages as Array<Record<string, unknown>>)[0].reasoning_content).toBeUndefined();
+      }
+    }
+
+    // 4. Custom third-party DeepSeek model converts 'off' to DeepSeek disabled thinking,
+    //    and DashScope custom DeepSeek converts 'off' to enable_thinking: false.
+    const customDeepSeek = await runPostHooks(
+      { id: 'deepseek/deepseek-v4-flash', provider: 'custom_0', api: 'openai-completions', baseUrl: 'https://my-gateway.example.com/v1' },
+      { model: 'deepseek/deepseek-v4-flash', messages: [] },
+      { modelMeta: { customParams: { reasoning_effort: 'off' } } },
+    );
+    expect(customDeepSeek.thinking).toEqual({ type: 'disabled' });
+    expect(customDeepSeek.reasoning_effort).toBeUndefined();
+
+    const bailianDeepSeek = await runPostHooks(
+      { id: 'deepseek-v4.1-flash', provider: 'custom_0', api: 'openai-completions', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+      { model: 'deepseek-v4.1-flash', messages: [] },
+      { modelMeta: { customParams: { reasoning_effort: 'off' } } },
+    );
+    expect(bailianDeepSeek.enable_thinking).toBe(false);
+    expect(bailianDeepSeek.reasoning_effort).toBeUndefined();
+    expect(bailianDeepSeek.thinking).toBeUndefined();
+
+    // 5. Non-DeepSeek model on Zhiyun preserves explicit customParams reasoning_effort: 'none'.
+    const zhiyunGpt = await runPostHooks(
+      { id: 'gpt-6.1-sol-hc', provider: 'youdaozhiyun', api: 'openai-completions', baseUrl: 'https://openapi.youdao.com/llmgateway/api/v1' },
+      { model: 'gpt-6.1-sol-hc', messages: [] },
+      { modelMeta: { customParams: { reasoning_effort: 'none' } } },
+    );
+    expect(zhiyunGpt.reasoning_effort).toBe('none');
+    expect(zhiyunGpt.thinking).toBeUndefined();
   });
 
   test('injects customParams and flattens text-only content arrays when requiresStringContent is enabled', async () => {
