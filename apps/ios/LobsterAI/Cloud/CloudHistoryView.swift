@@ -391,6 +391,8 @@ struct CloudTaskDetailView: View {
     let usesDrawer: Bool
     let leadingAction: () -> Void
     var scheduleTarget: String?
+    var scheduleVisible = true
+    var showSchedule: ((String) -> Void)?
     @State private var viewingLatest = false
     @State private var searchStopped = false
     @State private var searchBudget = 3
@@ -1385,6 +1387,7 @@ struct CloudTaskDetailView: View {
             if case .response = $0 { return true }
             return false
         })?.id
+        let cards = ScheduleCardReference.grouped(in: snapshot)
         ForEach(Array(entries.enumerated()), id: \.element.id) { entryIndex, entry in
             Group {
                 switch entry {
@@ -1471,6 +1474,15 @@ struct CloudTaskDetailView: View {
                 }
             }
             .id(entry.id)
+            if let run = entry.runId, let receipts = cards[run],
+               entryIndex + 1 == entries.count || entries[entryIndex + 1].runId != run {
+                ForEach(receipts) { card in
+                    ScheduleAgentCard(cloud: cloud, reference: card,
+                                      visible: scheduleVisible && applicationActive && isActive && !readingEarlierRun,
+                                      showSchedule: showSchedule)
+                        .remoteConversationRow()
+                }
+            }
             if let id = entry.runId, id != snapshot.run?.id,
                (entryIndex + 1 == entries.count || entries[entryIndex + 1].runId != id),
                let run = cloud.previousRuns[id] {
@@ -1678,7 +1690,7 @@ struct CloudTaskDetailView: View {
     }
 
     private func copyUserMessage(_ row: CloudTaskSnapshot.Row) {
-        let text = row.item.displayText
+        let text = ScheduleAgentDraft.untag(row.item.displayText) ?? row.item.displayText
         guard !text.isEmpty else { return }
         UIPasteboard.general.string = text
         AppAnalytics.record(.conversation, [.operation: "copy_user_message", .page: "cloud_conversation"])
@@ -1842,7 +1854,13 @@ struct CloudTaskDetailView: View {
                 .foregroundColor(LobsterTheme.Colors.accent)
                 .frame(minHeight: 44).disabled(cloud.detailLoading)
         } else if !item.displayText.isEmpty {
-            if item.role == "user" { ConversationUserMessageText(source: item.displayText) }
+            if item.role == "user", let text = ScheduleAgentDraft.untag(item.displayText) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(L10n.text("cloud.schedule.title"), systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ConversationUserMessageText(source: text)
+                }
+            } else if item.role == "user" { ConversationUserMessageText(source: item.displayText) }
             else {
                 RemoteMarkdownView(
                     source: item.displayText,

@@ -12,6 +12,16 @@ struct CloudAvailability: Decodable {
 struct CloudCapabilities: Decodable {
     struct Features: Decodable { let turnSelection, fileUpload, inputAttachmentHistory, activityTaskList, mainAgent, turnCredits, uploadTargetPolicy, activityNotifications: Bool?; var imageGeneration, scheduledTasks: Bool? }
     var schedulePolicy: CloudSchedulePolicy?
+    var supportsScheduleAgent: Bool {
+        features.scheduledTasks == true && schedulePolicy?.supportsAgentTools == true
+    }
+
+    func scheduleTimeZone(_ zone: TimeZone = .current) -> String? {
+        guard supportsScheduleAgent else { return nil }
+        if zone.identifier == "GMT" || zone.identifier == "UTC" { return "UTC" }
+        // Never send an offset-only identifier the server cannot schedule against.
+        return zone.identifier.contains("/") ? zone.identifier : nil
+    }
     var errorContractVersions: [Int]?
     var messageProjectionVersions: [Int]?
     let protocolVersions: [Int]
@@ -482,6 +492,7 @@ struct CloudTaskSnapshot: Decodable {
         }
         var text: String?
         var mediaOperationId: String?
+        var schedule: ScheduleAgentEnvelope?
         var modelLabel: String?
         let role, name, summary, status, fileName, prompt, outcome: String?
         let inputSummary, outputSummary, reason: String?
@@ -541,6 +552,7 @@ struct CloudInput: Codable {
     let text: String
     let assets: [Asset]
     let preferredSkills: [CloudCatalog.Skill]?
+    var scheduleTimeZone: String?
 }
 
 struct CloudTurnRequest: Codable {
@@ -1096,6 +1108,32 @@ final class CloudWorkspace: ObservableObject {
         id.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil
     }
 
+    func decideSchedule(_ reference: ScheduleCardReference, approve: Bool,
+                        completion: @escaping (Result<ScheduleAgentResult,RemoteAPIError>) -> Void) {
+        struct Decision: Encodable { let approve: Bool; let revision: String }
+        guard capabilities?.supportsScheduleAgent == true,
+              openedTask?.id == reference.task, snapshot?.task.id == reference.task,
+              snapshot?.run?.id == reference.run, snapshot?.run?.status == "succeeded",
+              snapshot?.tools.items.contains(where: { reference.matches($0) }) == true,
+              !sending, !hasPendingTurn, pendingControl == nil else {
+            completion(.failure(.invalidConfiguration))
+            return
+        }
+        let path = "/api/cloud/v1/tasks/\(reference.task)/runs/\(reference.run)/tools/\(reference.call)/schedule-confirm"
+        authorized({ api, token, headers, reply in
+            api.post(path: path, body: Decision(approve: approve, revision: reference.revision),
+                     accessToken: token, additionalHeaders: headers, completion: reply)
+        }, completion: { [weak self] (result: Result<ScheduleAgentResult,RemoteAPIError>) in
+            if case .success(let receipt) = result, let self,
+               self.snapshot?.task.id == reference.task,
+               let index = self.snapshot?.tools.items.firstIndex(where: reference.matches) {
+                // Stream/snapshot reconciliation advances the revision and event cursor together.
+                self.snapshot?.tools.items[index].schedule = ScheduleAgentEnvelope(receipt)
+            }
+            completion(result)
+        })
+    }
+
     func wasRestoredFromMemoryCache(_ taskID: String) -> Bool {
         restoredCachedTaskID == taskID
     }
@@ -1580,7 +1618,8 @@ final class CloudWorkspace: ObservableObject {
         let selected = capabilities?.features.turnSelection == true ? skills.sorted { $0.id < $1.id } : []
         let request = CloudTurnRequest(requestId: UUID().uuidString.lowercased(), catalogVersion: catalog.catalogVersion,
             executionMode: creationMode == "file_processing" ? creationMode : nil, expert: nil, model: .init(modelRef: model.modelRef, version: model.version),
-            expectedVersion: nil, input: .init(text: text, assets: assets, preferredSkills: selected.isEmpty ? nil : selected))
+            expectedVersion: nil, input: .init(text: text, assets: assets, preferredSkills: selected.isEmpty ? nil : selected,
+                scheduleTimeZone: creationMode == "standard" ? capabilities?.scheduleTimeZone() : nil))
         return submit(CloudPendingTurn(supportsImageGeneration: capabilities?.features.imageGeneration == true && creationOptions?.imageGeneration?.available == true, taskID: nil, request: request), analytics: analytics)
     }
 

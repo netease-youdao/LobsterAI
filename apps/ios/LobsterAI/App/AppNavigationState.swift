@@ -1,9 +1,42 @@
 import Combine
 import Foundation
 
+/// Keep the tagged text separate from the ordinary draft and its attachments.
+/// Never submit a retained tag under another account or cloud environment.
+struct ScheduleAgentDraft: Identifiable, Equatable {
+    let id = UUID()
+    let identity: UUID
+    var text: String
+    let prefix: String
+
+    init(identity: UUID, text: String, prefix: String = L10n.text("cloud.schedule.agentTag.prefix")) {
+        self.identity = identity
+        self.text = text
+        self.prefix = prefix
+    }
+
+    static func untag(_ text: String) -> String? {
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            let prefix = L10n.localizedValue(for: "cloud.schedule.agentTag.prefix", language: language)
+            if text.hasPrefix(prefix), text.count > prefix.count { return String(text.dropFirst(prefix.count)) }
+        }
+        return nil
+    }
+
+    func request(for currentIdentity: UUID) -> String? {
+        guard identity == currentIdentity, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return prefix + text
+    }
+}
+
 /// Business navigation is independent of account/purchase overlays and of the
 /// remote session's network lifecycle. Keeping a session alive is not a route.
 struct AppNavigationState: Equatable {
+    struct ScheduleLink: Equatable {
+        let id: String
+        let identity: UUID
+    }
+    var pendingScheduleDetail: ScheduleLink?
     struct ScheduleReturn: Equatable {
         let occurrenceID: String
         let runID: String
@@ -86,6 +119,7 @@ struct AppNavigationState: Equatable {
         }
     }
     mutating func select(_ destination: Destination) {
+        pendingScheduleDetail = nil
         if destination == .history && !showsHistory {
             hasOpenedHistoryDetail = false
             // A history selection may replace the retained conversation. Do not
@@ -105,6 +139,11 @@ struct AppNavigationState: Equatable {
         if !showsAgentSpace { hasOpenedAgentSpaceDetail = false }
         if destination == .history { hasVisitedHistory = true }
         if destination == .devices { hasVisitedDevices = true }
+    }
+
+    mutating func showScheduleDetail(_ id: String, identity: UUID) {
+        select(.schedules)
+        pendingScheduleDetail = ScheduleLink(id: id, identity: identity)
     }
 
     mutating func searchSourceUnavailable() {

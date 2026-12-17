@@ -1,13 +1,5 @@
 import SwiftUI
 
-struct ScheduleEditorRoute: Identifiable {
-    let id = UUID()
-    let draft: ScheduleDraft
-    var editing: CloudSchedule?
-    var seed: String?
-    var changed: CloudSchedule?
-}
-
 struct CloudScheduleEditor: View {
     @ObservedObject var store: CloudScheduleStore
     @ObservedObject var cloud: CloudWorkspace
@@ -19,6 +11,8 @@ struct CloudScheduleEditor: View {
     @State private var dialog: Bool
     @State private var phrase: String
     @State private var replacing = false
+    @StateObject private var chat: ScheduleChat
+    @State private var didSubmitSeed = false
     @State private var preview: SchedulePreview?
     @State private var previewRule: ScheduleRule?
     @State private var previewClock: ScheduleClock?
@@ -38,6 +32,7 @@ struct CloudScheduleEditor: View {
         self.cloud = cloud
         self.route = route
         self.close = close
+        _chat = StateObject(wrappedValue: ScheduleChat(store: store))
         _draft = State(initialValue: route.draft)
         _editing = State(initialValue: route.editing)
         _conflict = State(initialValue: route.changed)
@@ -70,7 +65,8 @@ struct CloudScheduleEditor: View {
         VStack(spacing: 0) {
             topBar
             if dialog {
-                ScheduleDialog(text: $phrase, canGenerate: store.clock != nil, cancel: exitDialog, generate: parse)
+                ScheduleDialog(text: $phrase, chat: chat, cloud: cloud, replacing: replacing,
+                               canGenerate: store.clock != nil && !chat.busy, cancel: exitDialog, generate: submitPhrase)
             } else {
                 ScrollView {
                     VStack(spacing: 12) {
@@ -102,13 +98,20 @@ struct CloudScheduleEditor: View {
         }
         .onChange(of: cloud.catalog?.catalogVersion) { _ in refreshPreview() }
         .onAppear {
-            if UIApplication.shared.applicationState == .active { store.enter(cloud) }
+            guard UIApplication.shared.applicationState == .active else { return }
+            if !store.visible { store.enter(cloud) }
+            if route.autoSubmit && !didSubmitSeed {
+                didSubmitSeed = true
+                submitPhrase(phrase)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             store.enter(cloud)
             refreshPreview()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            didSubmitSeed = true
+            chat.leave()
             store.suspend(privacy: true)
             confirmation = nil
         }
@@ -518,23 +521,26 @@ struct CloudScheduleEditor: View {
         let initial = replacing ? (draft.original ?? draft.prompt) : (route.seed ?? "")
         let leave = {
             if replacing { dialog = false }
-            else { close(nil) }
+            else { chat.leave(); close(nil) }
         }
         if phrase != initial && !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             confirmDiscard(leave)
         } else { leave() }
     }
 
-    private func parse(_ text: String) {
+    private func submitPhrase(_ text: String) {
+        if !replacing {
+            phrase = ""
+            chat.submit(text, cloud: cloud)
+            return
+        }
         guard let now = store.clock?.now else { return }
         var parsed = draft
         parsed.parse(text, now: now)
         let apply = { draft = parsed; dialog = false }
-        if replacing {
-            var message = (parsed.rule?.summary ?? parsed.timeIssue ?? "") + "\n" + parsed.prompt
-            if parsed.frequency == .once && draft.startDate != nil { message += "\n" + L10n.text("cloud.schedule.removeRange") }
-            confirmation = ScheduleConfirmation(title: L10n.text("cloud.schedule.replace"), message: message, action: L10n.text("cloud.schedule.useDraft"), confirm: apply)
-        } else { apply() }
+        var message = (parsed.rule?.summary ?? parsed.timeIssue ?? "") + "\n" + parsed.prompt
+        if parsed.frequency == .once && draft.startDate != nil { message += "\n" + L10n.text("cloud.schedule.removeRange") }
+        confirmation = ScheduleConfirmation(title: L10n.text("cloud.schedule.replace"), message: message, action: L10n.text("cloud.schedule.useDraft"), confirm: apply)
     }
 
     private func refreshPreview() { Task { await requestPreview() } }
@@ -595,6 +601,9 @@ struct CloudScheduleEditor: View {
 
 private struct ScheduleDialog: View {
     @Binding var text: String
+    @ObservedObject var chat: ScheduleChat
+    @ObservedObject var cloud: CloudWorkspace
+    let replacing: Bool
     let canGenerate: Bool
     let cancel: () -> Void
     let generate: (String) -> Void
@@ -605,20 +614,33 @@ private struct ScheduleDialog: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            suggestions
+            if chat.active && !replacing {
+                GeometryReader { geometry in
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            ScheduleChatTranscript(chat: chat, cloud: cloud)
+                                .frame(minHeight: max(0, geometry.size.height - 32), alignment: .bottom)
+                                .padding(.horizontal, 16).padding(.top, 12)
+                            Color.clear.frame(height: 1).id("schedule.chat.end")
+                        }
+                        .onChange(of: chat.revision) { _ in proxy.scrollTo("schedule.chat.end", anchor: .bottom) }
+                        .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { _ in dismissConversationKeyboard() })
+                    }
+                }
+            } else { suggestions }
             TaskComposer(
                 draft: $text, placeholder: L10n.text("cloud.schedule.dialogPlaceholder"),
                 voiceInput: voice, attachments: $attachments, canSend: canGenerate, canStartVoiceInput: true,
                 onEditingEnded: {}, toggleAttachmentMenu: {}, submitRemoteTask: { _,_,_ in false }, stopControl: nil,
-                draftAction: .init(tag: AnyView(tag), title: L10n.text("cloud.schedule.generate")) { value in
-                    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                draftAction: .init(tag: AnyView(tag), title: L10n.text(replacing ? "cloud.schedule.generate" : "cloud.schedule.chat.send")) { value in
+                    guard canGenerate, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
                     voice.cancel()
                     generate(value)
                     return true
                 },
                 showsAttachmentButton: false, focusRequestToken: focusRequest
             )
-            Text(L10n.text(canGenerate ? "cloud.schedule.draftHint" : "cloud.schedule.clockUnavailable"))
+            Text(L10n.text(replacing ? "cloud.schedule.draftHint" : "cloud.schedule.chat.hint"))
                 .lobsterFont(size: 12)
                 .foregroundColor(LobsterTheme.Colors.secondaryText)
                 .multilineTextAlignment(.center)
@@ -942,5 +964,135 @@ private struct ScheduleValidity: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(editing == boundary ? .isSelected : [])
         .accessibilityIdentifier(boundary == .start ? "schedule.validity.start" : "schedule.validity.end")
+    }
+}
+
+/// Both the dedicated composer and an existing cloud conversation render the
+/// same native controls. Only the most recent card is actionable.
+struct ScheduleChatTranscript: View {
+    @ObservedObject var chat: ScheduleChat
+    @ObservedObject var cloud: CloudWorkspace
+    @Environment(\.sizeCategory) private var sizeCategory
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(chat.lines) { line in
+                if line.user {
+                    Text(line.text)
+                        .lobsterFont(size: 16)
+                        .padding(.horizontal, 14).padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(LobsterTheme.Colors.accent.opacity(0.12)))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.leading, 32)
+                } else {
+                    Text(line.text).lobsterFont(size: 16).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if chat.busy {
+                ProgressView().frame(minHeight: 36).accessibilityIdentifier("schedule.chat.busy")
+            } else if chat.suggestsTimes {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(["08:00", "09:00", "18:00"], id: \.self) { value in
+                            Button { chat.submit(value, cloud: cloud) } label: {
+                                Label(value, systemImage: "clock").lobsterFont(size: 16, weight: .medium)
+                                    .padding(.horizontal, 13).frame(minHeight: 44)
+                                    .background(Capsule().fill(LobsterTheme.Colors.elevatedSurface))
+                            }
+                            .accessibilityIdentifier("schedule.chat.time." + value)
+                        }
+                    }
+                }
+            } else if let review = chat.review, let rule = review.draft.rule {
+                VStack(alignment: .leading, spacing: 10) {
+                    heading(review.draft.effectiveTitle)
+                    if review.draft.prompt != review.draft.effectiveTitle {
+                        Text(review.draft.prompt).lobsterFont(size: 15).fixedSize(horizontal: false, vertical: true)
+                    }
+                    timing(rule, next: review.first, model: review.draft.model?.displayName)
+                    if review.warnings.contains("MISSING_MONTH_DAY") { Text(L10n.text("cloud.schedule.missingDay")) }
+                    if review.warnings.contains("DST_GAP") { Text(L10n.text("cloud.schedule.dstGap")) }
+                    if review.warnings.contains("DST_OVERLAP") { Text(L10n.text("cloud.schedule.dstOverlap")) }
+                    Button { chat.confirm() } label: { Text(L10n.text("cloud.schedule.create")).schedulePrimary() }
+                        .accessibilityIdentifier("schedule.chat.confirm")
+                    HStack {
+                        Button(L10n.text("common.cancel")) { chat.cancelReview() }.frame(minHeight: 44)
+                        Spacer()
+                        Button(L10n.text("cloud.schedule.edit")) { chat.openForm(review.draft) }.frame(minHeight: 44)
+                    }
+                }.scheduleCard()
+            } else if let fallback = chat.fallback {
+                Button { chat.openForm(fallback) } label: {
+                    Label(L10n.text("cloud.schedule.custom"), systemImage: "slider.horizontal.3").frame(minHeight: 44)
+                }.accessibilityIdentifier("schedule.chat.custom")
+            }
+            ForEach(chat.cards) { card in
+                VStack(alignment: .leading, spacing: 10) {
+                    heading(card.title)
+                    timing(card.rule, next: card.next, model: card.model)
+                    Divider()
+                    if sizeCategory.isAccessibilityCategory {
+                        VStack(alignment: .leading) { actions(card) }
+                    } else {
+                        HStack(spacing: 14) { actions(card) }
+                    }
+                }
+                .scheduleCard()
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("schedule.chat.card." + card.id)
+                .disabled(chat.busy)
+            }
+            if !chat.busy { ScheduleChatPending(store: chat.store, resolved: chat.checked) }
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fullScreenCover(item: $chat.editor) { route in
+            CloudScheduleEditor(store: chat.store, cloud: cloud, route: route, close: chat.editorClosed)
+        }
+    }
+
+    private func heading(_ title: String) -> some View {
+        Label(title, systemImage: "clock")
+            .lobsterFont(size: 17, weight: .semibold).accessibilityAddTraits(.isHeader)
+    }
+
+    private func timing(_ rule: ScheduleRule, next: String?, model: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text((rule.frequency == .weekly ? rule.frequency.label + " · " : "") + rule.summary)
+                .lobsterFont(size: 16, weight: .medium)
+            if let next {
+                Text(L10n.text("cloud.schedule.next", ScheduleClock.display(next, zone: rule.timeZone)))
+            }
+            Text([chat.store.space, model].compactMap { $0 }.joined(separator: " · "))
+        }
+        .lobsterFont(size: 14)
+        .foregroundColor(.secondary)
+    }
+
+    @ViewBuilder private func actions(_ card: ScheduleChat.Card) -> some View {
+        Text(card.status.label).lobsterFont(size: 14, weight: .medium)
+            .foregroundColor(card.status == .active ? LobsterTheme.Colors.accent : .secondary)
+        Spacer(minLength: 0)
+        if card.status != .finished {
+            Button(L10n.text("cloud.schedule.edit")) { chat.act(.edit, on: card) }
+                .frame(minHeight: 44).accessibilityIdentifier("schedule.chat.edit")
+        }
+        if card.status == .active || card.status == .paused {
+            Button(L10n.text(card.status == .active ? "cloud.schedule.pause" : "cloud.schedule.resume")) {
+                chat.act(card.status == .active ? .pause : .resume, on: card)
+            }
+            .padding(.horizontal, 14).frame(minHeight: 44)
+            .background(Capsule().fill(Color.secondary.opacity(0.1)))
+            .accessibilityIdentifier("schedule.chat.toggle")
+        }
+    }
+}
+
+private struct ScheduleChatPending: View {
+    @ObservedObject var store: CloudScheduleStore
+    let resolved: (ScheduleResolution) -> Void
+    var body: some View {
+        ForEach(store.pending) { intent in SchedulePendingView(store: store, intent: intent, resolved: resolved) }
     }
 }

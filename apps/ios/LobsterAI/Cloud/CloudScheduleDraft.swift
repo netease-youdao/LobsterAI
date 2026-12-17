@@ -53,7 +53,7 @@ struct ScheduleDraft: Equatable {
         date = Self.format("yyyy-MM-dd", zone: zone).string(from: next)
         model = mode?.scheduleModel(for: mode?.defaultModelRef)
     }
-    private init?(rule: ScheduleRule, now: Date, copying: Bool) {
+    init?(rule: ScheduleRule, now: Date, copying: Bool) {
         // Never substitute the new-task defaults for missing saved calendar fields.
         guard rule.frequency != .unknown, rule.frequency != .weekly || rule.weekdays != nil,
               rule.frequency != .monthly || rule.dayOfMonth != nil,
@@ -251,5 +251,130 @@ struct ScheduleDraft: Equatable {
         localTime = String(format: "%02d:%02d", hour, minute)
         timeIssue = nil
         prompt = String(remaining.drop(while: { $0.isWhitespace || "，,、:：".contains($0) }))
+    }
+}
+
+/// Recognize a narrow set of direct user requests. Only the user's own input
+/// can opt an ordinary message into the scheduling flow.
+enum ScheduleChatInput {
+    private static let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
+    private static let create = #"^(?:(?:创建|新建|添加|设置|安排|建|设)(?:一个|一条|个)?(?:定时任务|定时提醒|定时计划)(?!的|时|后|功能|流程|需要|失败|有什么)|(?:create|add|set up) (?:a )?(?:scheduled|recurring) (?:task|reminder)\b)[\s,，:：]*"#
+    private static let period = #"^(?:每天|每日|今天|明天|后天|每周[一二三四五六日天](?:\s*[至到\-]\s*周?[一二三四五六日天])?|每月\s*[0-9０-９一二两三四五六七八九十零]{1,3}\s*[日号]|(?:today|tomorrow|every\s+(?:day|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b)"#
+    private static let clock = #"(?:[0-9０-９]{1,2}\s*[:：]\s*[0-9０-９]{2}|[0-9０-９一二两三四五六七八九十零]{1,3}\s*[点时](?!间|区))"#
+    private static let timePrefix = #"^(?:at\s+|早上|上午|清晨|下午|中午|晚上)?\s*"# + clock
+    private static let directed = #"^(?:都|自动|请)*(?:帮我|给我|为我|替我|发我|提醒我|通知我|(?:send me|remind me|notify me)\b)"#
+    private static let instruction = #"^(?:都|自动|请)*(?:整理|汇总|生成|推送|播报|发送|总结|收集|推荐|检查|列出|(?:send|remind|summari[sz]e|generate|suggest|outline|check|prepare|report|notify|collect|compile|draft)\b)"#
+    private static let ambiguous = [
+        #"[?？「」『』“”"‘’`]|吗|么[。！]?$|如何|怎么|能否|可不可以|能不能|是否|为什么|什么意思|好不好|可行|考虑|也许|例如|比如|示例|假设|假如|这句话"#,
+        #"不想|不要|不用|无需|不必|别再|请勿|取消|暂停|改为|改成|修改定时|停掉|停止|不再"#,
+        #"\b(?:no|not|never|don['’]t|cancel|pause|instead|example|explain|would|could|should|how|whether|suppose)\b"#
+    ].joined(separator: "|")
+    private static let sensitive = [
+        #"发(?:送)?(?:给|到|至)(?!我(?:[一份个条，。]|$))|(?:给|向)(?!我)[^，。！？\n]{1,20}(?:发|推送|投递)|群发|推送(?:给|到|至)|转发|邮件|邮箱|短信|微信|群里|通知(?!我)|发布|分享|上传|提交"#,
+        #"发(?:信|消息|通知|公告|一封信)|钉钉|飞书|企业微信|\b(?:message|text|sms|slack|telegram|webhook)\b"#,
+        #"修改|删除|清空|覆盖|下单|购买|支付|转账|汇款|付款|交易|密码|密钥|验证码|身份证|银行卡|隐私|保密|客户资料|执行脚本|运行命令|如果|除非|法定|节假日|调休|工作日除外|时区|https?://|@"#,
+        #"\b(?:e-?mail|post|publish|share|forward|send (?!me\b)|upload|submit|modify|delete|erase|overwrite|order|buy|pay|transfer|password|token|secret|private|script|command|if|unless|except|holidays?)\b"#
+    ].joined(separator: "|")
+    // A trailing calendar exception changes the trigger, even after a valid time prefix.
+    private static let calendarException = #"除外|除[^，。\n]{1,12}以外|法定工作日|节假日|调休|跳过周|仅在周|周末不|\b(?:except|excluding|skip weekends|holidays?)\b"#
+
+    private static func stripping(_ pattern: String, from input: String) -> String {
+        input.replacingOccurrences(of: pattern, with: "", options: options).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func request(_ text: String) -> String {
+        stripping(#"^(?:请你?|麻烦你?|please\b)?\s*(?:帮我|替我|给我|为我)?\s*"#,
+                  from: text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func normalized(_ text: String) -> String {
+        let body = stripping(create, from: request(text))
+        return stripping(#"^(?:以后|今后|从现在起|从今天起)[\s，,]*"#, from: body)
+            .replacingOccurrences(of: #"^(?:每个?)?工作日"#, with: "每周一至周五", options: options)
+    }
+
+    static func matches(_ text: String) -> Bool {
+        guard text.utf8.count <= 8_000, text.range(of: ambiguous, options: options) == nil else { return false }
+        let input = request(text)
+        if input.range(of: create, options: options) != nil { return true }
+        if input.range(of: #"^(?:remind|notify|send) me\b.+\b(?:every|daily|weekly|monthly|tomorrow)\b"#, options: options) != nil { return true }
+        let body = normalized(text)
+        guard let range = body.range(of: period, options: options) else { return false }
+        let tail = String(body[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if tail.range(of: timePrefix, options: options) == nil {
+            if tail.range(of: #"^(?:提醒我|通知我|remind me\b|notify me\b)"#, options: options) != nil { return true }
+            return body.range(of: #"^(?:今天|明天|后天|today|tomorrow)"#, options: options) == nil &&
+                tail.range(of: directed, options: options) != nil
+        }
+        let action = stripping(timePrefix + #"(?:半|[0-9０-９一二三四五六七八九十零]{1,3}分?)?[\s，,：:]*"#, from: tail)
+        return action.range(of: directed, options: options) != nil ||
+            action.range(of: instruction, options: options) != nil || refersToContext(action)
+    }
+
+    static func refersToContext(_ text: String) -> Bool {
+        text.range(of: #"按(?:照)?(?:这个|这种|这样|上[面述文]|刚才|之前|上次)|(?:这个|这种|上面|刚才|上次|之前)(?:的)?(?:格式|模板|报告|内容|结果|回答)|上文|照旧|跟刚才一样|\b(?:this|that|same|previous|above) (?:format|template|report|answer|summary|style)\b|\bdo (?:this|that|the same)\b"#, options: options) != nil
+    }
+
+    static func requiresConfirmation(_ text: String) -> Bool {
+        refersToContext(text) || text.range(of: ambiguous, options: options) != nil ||
+            text.range(of: sensitive, options: options) != nil
+    }
+
+    static func parse(_ text: String, now: Date, base: ScheduleDraft) -> ScheduleDraft {
+        let source = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = normalized(source)
+        var draft = base
+        draft.parse(body, now: now)
+        draft.original = source
+        // Never promote a bare number ("每天 3 条新闻") to an execution time.
+        let prefix = stripping(period, from: body)
+        if draft.rule == nil || prefix.range(of: timePrefix, options: options) == nil
+            || body.range(of: ambiguous, options: options) != nil
+            || body.range(of: calendarException, options: options) != nil {
+            draft.localTime = ""
+            draft.timeIssue = draft.timeIssue ?? L10n.text("cloud.schedule.chooseTime")
+            draft.prompt = source
+        }
+        return draft
+    }
+
+    static func addingTime(_ time: String, to request: String) -> String? {
+        let body = normalized(request)
+        guard let range = body.range(of: period, options: options) else { return nil }
+        let rest = String(body[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rest.isEmpty, rest.range(of: clock, options: options) == nil,
+              rest.range(of: #"早上|上午|下午|中午|晚上|之前|以后|上班|下班|左右|法定|节假日|调休|每周|每月|每天|^\d|\b(?:at|before|after|morning|night|am|pm)\b"#, options: options) == nil,
+              let value = timeOnly(time) else { return nil }
+        return "\(body[range]) \(value) \(rest)"
+    }
+
+    /// Parse the whole reply. Appending another instruction to a time must
+    /// never silently discard that instruction or replace the previous one.
+    private static func timeOnly(_ text: String) -> String? {
+        let value = stripping(#"(?:吧|钟)?[。.!！]?$"#, from: text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard value.range(of: clock, options: options) != nil else { return nil }
+        let instant = Date(timeIntervalSinceReferenceDate: 0)
+        var draft = ScheduleDraft(now: instant, zone: ScheduleDraft.gmt)
+        draft.parse("每天 " + value, now: instant)
+        return draft.prompt.isEmpty ? draft.rule?.localTime : nil
+    }
+
+    static func changingTime(_ text: String, draft: ScheduleDraft, now: Date) -> ScheduleDraft? {
+        let input = request(text)
+        let change = #"^(?:(?:把时间|时间)?(?:改成|改为|改到|调整为|调整到|换成)|(?:move|change|switch|reschedule)(?: it| the time)? to\b)"#
+        guard input.range(of: change, options: options) != nil else { return nil }
+        let value = stripping(#"吧?[。.!！]?$"#, from: stripping(change, from: input))
+        var updated = draft
+        if let time = timeOnly(value) {
+            updated.localTime = time
+            updated.timeIssue = nil
+        } else {
+            updated = parse(value, now: now, base: draft)
+            guard updated.prompt.isEmpty, updated.rule != nil,
+                  updated.frequency != .once || draft.startDate == nil else { return nil }
+            updated.original = draft.original
+            updated.prompt = draft.prompt
+        }
+        return updated.rule == nil ? nil : updated
     }
 }

@@ -26,7 +26,11 @@ final class ScheduleUITests: XCTestCase {
         app.launchEnvironment["CASE"] = scenario
         app.launchEnvironment["SCHEDULE_TEST_SEED"] = seed
         app.launch()
-        if seed == nil { XCTAssertTrue(add.waitForExistence(timeout: 15)) }
+        if scenario == "conversation" {
+            XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: 15))
+        } else if seed == nil {
+            XCTAssertTrue(add.waitForExistence(timeout: 15))
+        }
     }
 
     private func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
@@ -100,7 +104,8 @@ final class ScheduleUITests: XCTestCase {
     func testBottomSheetTimeCancelAndConfirm() {
         app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
         launch(chinese: true, seed: "每天八点三十分整理新闻")
-        button("生成草稿")
+        button("发送")
+        button("schedule.chat.edit")
         let time = app.buttons["schedule.time"]
         let confirm = app.buttons["schedule.picker.confirm"]
         for commit in [false, true] {
@@ -206,6 +211,7 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertEqual(detailCopy.label, "复制为新任务")
         tap(detailCopy)
         text("新建定时任务")
+        button("schedule.chat.custom")
         let chooseTime = app.buttons["schedule.chooseTime"]
         XCTAssertTrue(chooseTime.waitForExistence(timeout: 8))
         XCTAssertEqual(chooseTime.label, "请确认重复周期并选择执行时间。")
@@ -264,7 +270,7 @@ final class ScheduleUITests: XCTestCase {
         tap(add)
         button("对话创建")
         let tag = app.buttons["schedule.dialog.tag"]
-        let generate = app.buttons["生成草稿"]
+        let generate = app.buttons["发送"]
         let editor = app.textViews.firstMatch
         XCTAssertTrue(tag.waitForExistence(timeout: 8))
         XCTAssertLessThan(tag.frame.midX, app.frame.midX)
@@ -287,6 +293,10 @@ final class ScheduleUITests: XCTestCase {
         tap(app.alerts.buttons["替换"])
         XCTAssertEqual(editor.value as? String, second)
         tap(generate)
+        text("定时任务已创建。")
+        XCTAssertFalse(submit.exists)
+        capture("Created in conversation")
+        button("schedule.chat.edit")
         let prompt = app.textViews["schedule.prompt"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 8))
         XCTAssertEqual(prompt.value as? String, "推荐周末活动")
@@ -300,38 +310,67 @@ final class ScheduleUITests: XCTestCase {
         let editor = app.textViews.firstMatch
         XCTAssertEqual(editor.value as? String, seed)
         XCTAssertGreaterThan(editor.frame.height, 88)
-        XCTAssertTrue(app.buttons["生成草稿"].isHittable)
+        XCTAssertTrue(app.buttons["发送"].isHittable)
         capture("Dialog long text")
         tap(expand)
         button("缩小输入框")
-        XCTAssertTrue(app.buttons["生成草稿"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["发送"].waitForExistence(timeout: 8))
         XCTAssertEqual(editor.value as? String, seed)
-        XCTAssertTrue(app.buttons["生成草稿"].isHittable)
+        XCTAssertTrue(app.buttons["发送"].isHittable)
         capture("Dialog long editing")
     }
 
-    func testDialogCreatesReviewableDraft() {
+    func testDialogCreatesAndPausesInPlace() {
         launch()
         tap(add)
         button("Describe a task")
-        XCTAssertTrue(app.buttons["Generate draft"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: 8))
         capture("Dialog light")
         button("Every Friday at 17:00 suggest weekend activities")
         button("Remove the schedule tag and go back")
         tap(app.alerts.buttons["Cancel"])
-        button("Generate draft")
+        button("Send")
+        text("Schedule created.")
+        XCTAssertFalse(submit.exists)
+        text("Enabled")
+        button("schedule.chat.toggle")
+        text("Paused")
+        button("schedule.chat.toggle")
+        text("Enabled")
+        button("schedule.chat.edit")
         let prompt = app.textViews["schedule.prompt"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 10))
         XCTAssertEqual(prompt.value as? String, "suggest weekend activities")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Weekly'")).firstMatch.exists)
-        button("Back")
-        tap(app.alerts.buttons["Discard"])
-        text("Let the cloud run tasks on a schedule")
+    }
+
+    func testDialogAsksForTimeBeforeCreating() {
+        launch("auto", chinese: true, seed: "每天帮我整理新闻")
+        let time = app.buttons["schedule.chat.time.09:00"]
+        XCTAssertTrue(time.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["schedule.chat.toggle"].exists)
+        capture("Ask for time")
+        tap(time)
+        text("定时任务已创建。")
+        XCTAssertTrue(app.buttons["schedule.chat.toggle"].exists)
+        capture("Scheduled at nine")
+    }
+
+    func testDialogExternalActionRequiresConfirmation() {
+        launch("auto", chinese: true, seed: "每天早上八点给客户发邮件")
+        let confirm = app.buttons["schedule.chat.confirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["schedule.chat.toggle"].exists)
+        capture("Review external action")
+        button("取消")
+        text("已取消，本次没有创建任务。")
+        XCTAssertFalse(confirm.exists)
     }
 
     func testMissingTimeAndNameErrorCanBeFixedFromFooter() {
         launch(chinese: true, seed: "每天 8 点和 18 点整理新闻")
-        button("生成草稿")
+        button("发送")
+        button("schedule.chat.custom")
         let chooseTime = app.buttons["schedule.chooseTime"]
         XCTAssertTrue(chooseTime.waitForExistence(timeout: 8))
         XCTAssertFalse(submit.isEnabled)
@@ -352,7 +391,9 @@ final class ScheduleUITests: XCTestCase {
 
     func testChineseMinutesInPrefilledDraft() {
         launch(chinese: true, seed: "每天八点三十分整理新闻")
-        button("生成草稿")
+        button("发送")
+        text("定时任务已创建。")
+        button("schedule.chat.edit")
         let prompt = app.textViews["schedule.prompt"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 10))
         XCTAssertEqual(prompt.value as? String, "整理新闻")
@@ -465,7 +506,8 @@ final class ScheduleUITests: XCTestCase {
 
     func testUnavailableDateOpensPickerInsteadOfRetryingSameRule() {
         launch("past-once", seed: "Today at 00:00 collect news")
-        button("Generate draft")
+        button("Send")
+        button("schedule.chat.custom")
         button("No future run is available. Check the date, time zone and date range.")
         XCTAssertTrue(app.pickerWheels.firstMatch.waitForExistence(timeout: 8))
         XCTAssertEqual(app.pickerWheels.count, 3)
@@ -589,5 +631,101 @@ final class ScheduleUITests: XCTestCase {
         checkContent(tasks)
         button("Results")
         checkContent(app.staticTexts[result])
+    }
+
+    private func sendInConversation(_ request: String) throws {
+        launch("conversation")
+        // A rendered reply can also expose a text view. The composer is at the bottom.
+        let editor = try XCTUnwrap(app.textViews.allElementsBoundByIndex.max { $0.frame.midY < $1.frame.midY })
+        tap(editor)
+        editor.typeText(request)
+        button("Send")
+    }
+
+    private var agentCard: XCUIElement { app.descendants(matching: .any)["schedule.agent.card"].firstMatch }
+    private var agentApplied: XCUIElement { app.descendants(matching: .any)["schedule.agent.applied"].firstMatch }
+    private var agentTag: XCUIElement { app.buttons["composer.schedule.tag"] }
+    private let example = "每天 08:30，整理三条 AI 新闻"
+
+    private func fillTaggedExample() {
+        launch("agent-tag", chinese: true)
+        tap(add)
+        button("对话创建")
+        XCTAssertTrue(agentTag.waitForExistence(timeout: 8))
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertLessThan(agentTag.frame.midX, app.frame.midX)
+        XCTAssertLessThan(agentTag.frame.midY, editor.frame.minY)
+        XCTAssertTrue(app.buttons["composer.voiceButton"].exists)
+        XCTAssertTrue(app.buttons["home.cloudModel"].exists)
+        XCTAssertFalse(app.windows.firstMatch.buttons["发送"].isEnabled)
+        capture("Cloud composer with scheduled task tag")
+        button("composer.schedule.example.0")
+        XCTAssertEqual(editor.value as? String, example)
+        XCTAssertTrue(app.windows.firstMatch.buttons["发送"].isEnabled)
+        XCTAssertFalse(agentCard.exists)
+        XCTAssertFalse(submit.exists)
+    }
+
+    func testConversationScheduleTagCanBeRemoved() {
+        fillTaggedExample()
+        tap(agentTag)
+        button("添加附件")
+        XCTAssertFalse(agentTag.exists)
+        button("composer.schedule")
+        XCTAssertTrue(agentTag.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textViews.firstMatch.value as? String, example)
+        XCTAssertFalse(agentCard.exists)
+    }
+
+    func testConversationScheduleTagCreatesInCloud() {
+        app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
+        fillTaggedExample()
+        capture("Filled scheduled task example")
+        tap(app.windows.firstMatch.buttons["发送"])
+        XCTAssertTrue(agentCard.waitForExistence(timeout: 10))
+        XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
+        XCTAssertFalse(agentTag.exists)
+        XCTAssertFalse(app.buttons["schedule.agent.confirm"].exists)
+        capture("Created from a tagged cloud request")
+    }
+
+    func testConversationCreatesScheduleInPlace() throws {
+        try sendInConversation("Every day at 08:00 summarize AI news")
+        XCTAssertTrue(agentCard.waitForExistence(timeout: 10))
+        XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["schedule.agent.confirm"].exists)
+        XCTAssertTrue(app.buttons["Send"].exists)
+        XCTAssertFalse(submit.exists)
+        capture("Schedule in cloud conversation")
+        button("schedule.agent.detail")
+        text("Schedule details")
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 8))
+        button("Back")
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Morning report'")).firstMatch.exists)
+    }
+
+    func testConversationReferencesLastExchangeAndReviewsRewrite() throws {
+        try sendInConversation("Every day at 09:00 use this format")
+        XCTAssertTrue(agentCard.waitForExistence(timeout: 10))
+        text("Summarize news with sources")
+        XCTAssertFalse(agentApplied.exists)
+        XCTAssertTrue(app.buttons["schedule.agent.cancel"].exists)
+        capture("Review schedule from context")
+        button("schedule.agent.confirm")
+        XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["schedule.agent.confirm"].exists)
+        XCTAssertTrue(app.buttons["Send"].exists)
+    }
+
+    func testConversationCancelsScheduleReview() throws {
+        try sendInConversation("Every day at 09:00 use this format")
+        XCTAssertTrue(agentCard.waitForExistence(timeout: 10))
+        button("schedule.agent.cancel")
+        XCTAssertTrue(app.descendants(matching: .any)["schedule.agent.cancelled"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(agentApplied.exists)
+        XCTAssertFalse(app.buttons["schedule.agent.confirm"].exists)
+        XCTAssertTrue(app.buttons["Send"].exists)
     }
 }

@@ -1,6 +1,8 @@
 import Foundation
 
 struct CloudSchedulePolicy: Decodable {
+    var supportsAgentTools: Bool?
+    var supportsDialogInterpretation: Bool?
     let version: Int?
     let serverNow, reason: String?
     let canActivate, dispatchEnabled, supportsDateRange, supportsResultFeed: Bool?

@@ -38,7 +38,11 @@ private enum ScheduleHTTP {
         Stub(statusCode: 200, data: Data(#"{"code":0,"data":\#(data)}"#.utf8))
     }
 
-    static func install(canActivate: Bool = true, dispatch: Bool = true,
+    static func preview(_ first: String = "2026-12-16T01:00:00Z") -> Stub {
+        ok(#"{"serverNow":"2026-12-15T01:00:00Z","fireTimes":["\#(first)"],"warnings":[]}"#)
+    }
+
+    static func install(canActivate: Bool = true, dispatch: Bool = true, interpret: Bool = false,
                         route: @escaping (String, URLRequest) throws -> Stub? = { _, _ in nil }) {
         RemoteURLProtocolStub.install { request in
             let path = try XCTUnwrap(request.url?.path)
@@ -49,7 +53,7 @@ private enum ScheduleHTTP {
             if let response = try route(key, request) { return response }
             switch key {
             case "GET capabilities":
-                return ok(#"{"protocolVersions":[1],"environmentId":"test","features":{"mainAgent":true,"scheduledTasks":true},"admission":{"available":true},"schedulePolicy":{"version":1,"canActivate":\#(canActivate),"dispatchEnabled":\#(dispatch),"supportsResultFeed":true}}"#)
+                return ok(#"{"protocolVersions":[1],"environmentId":"test","features":{"mainAgent":true,"scheduledTasks":true},"admission":{"available":true},"schedulePolicy":{"version":1,"canActivate":\#(canActivate),"dispatchEnabled":\#(dispatch),"supportsResultFeed":true,"supportsDialogInterpretation":\#(interpret)}}"#)
             case "GET main-agent":
                 return ok(#"{"catalogVersion":"v2","executionModes":[{"executionMode":"standard","defaultModelRef":"m","models":[{"modelRef":"m","version":"1","displayName":"Quick"}]}]}"#)
             case "GET schedules": return ok(list)
@@ -80,8 +84,8 @@ final class CloudScheduleStoreTests: XCTestCase {
     }
 
     @MainActor private func open(_ store: CloudScheduleStore, canActivate: Bool = true,
-                                 dispatch: Bool = true) -> CloudWorkspace {
-        ScheduleHTTP.install(canActivate: canActivate, dispatch: dispatch)
+                                 dispatch: Bool = true, interpret: Bool = false) -> CloudWorkspace {
+        ScheduleHTTP.install(canActivate: canActivate, dispatch: dispatch, interpret: interpret)
         let client = RemoteAPIClient(baseURL: URL(string: "https://remote.test")!, session: RemoteURLProtocolStub.session())
         let cloud = CloudWorkspace(auth: auth, client: client)
         cloud.configure(RemoteTestFixture.user)
@@ -91,6 +95,216 @@ final class CloudScheduleStoreTests: XCTestCase {
             store.canManage && store.plans.count == 1 && store.feed.loaded
         }
         return cloud
+    }
+
+    @MainActor func testChatTimeReplyCreatesOnceAndPausesTheReturnedCard() {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        let chat = ScheduleChat(store: store)
+        chat.submit("每天帮我整理新闻", cloud: cloud)
+        XCTAssertTrue(chat.suggestsTimes)
+        XCTAssertTrue(chat.acceptsReply("08:30"))
+        XCTAssertFalse(chat.acceptsReply("今天天气怎么样？"))
+        XCTAssertTrue(store.pending.isEmpty)
+
+        let created = expectation(description: "Exactly one creation")
+        created.assertForOverFulfill = true
+        ScheduleHTTP.install { key, request in
+            switch key {
+            case "POST schedules/preview": return ScheduleHTTP.preview()
+            case "POST schedules":
+                created.fulfill()
+                let command = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
+                XCTAssertEqual(command.rule?.localTime, "08:30")
+                XCTAssertEqual(command.prompt, "帮我整理新闻")
+                XCTAssertEqual(command.confirmedNextFireAt, "2026-12-16T01:00:00Z")
+                let id = try XCTUnwrap(command.requestId)
+                return ScheduleHTTP.ok(#"{"scheduleId":"new","requestId":"\#(id)","version":"1","status":"active","nextFireAt":"2026-12-16T01:00:00Z"}"#)
+            case "GET schedules/new":
+                return ScheduleHTTP.ok(#"{"id":"new","version":"1","status":"active","title":"News","prompt":"帮我整理新闻","model":{"modelRef":"m","version":"1","displayName":"Quick"},"rule":{"frequency":"daily","localTime":"08:30","timeZone":"UTC"}}"#)
+            case "POST schedules/new/pause":
+                let command = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
+                XCTAssertEqual(command.expectedVersion, "1")
+                let id = try XCTUnwrap(command.commandId)
+                return ScheduleHTTP.ok(#"{"scheduleId":"new","commandId":"\#(id)","version":"2","status":"paused"}"#)
+            default: return nil
+            }
+        }
+        chat.submit("08:30", cloud: cloud)
+        chat.submit("08:30", cloud: cloud)
+        wait(for: [created], timeout: 5)
+        until(chat, "Show the matching creation receipt") { !chat.busy }
+        XCTAssertEqual(chat.cards.map(\.id), ["new"])
+        XCTAssertEqual(chat.cards.first?.next, "2026-12-16T01:00:00Z")
+        XCTAssertTrue(chat.acceptsReply("暂停"))
+        XCTAssertTrue(chat.acceptsReply("把时间改到早上9点"))
+        XCTAssertFalse(chat.acceptsReply("改成表格"))
+        XCTAssertFalse(chat.acceptsReply("Change it to English"))
+        until(store, "Reload after create") { !store.loading }
+        chat.submit("暂停", cloud: cloud)
+        until(chat, "Update the same card") { !chat.busy }
+        XCTAssertEqual(chat.cards.map(\.id), ["new"])
+        XCTAssertEqual(chat.cards.first?.status, .paused)
+        XCTAssertEqual(chat.cards.first?.version, "2")
+        XCTAssertNil(chat.cards.first?.next)
+        until(store, "Reload after pause") { !store.loading }
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    @MainActor func testChatChangesTheListedPlanUsingFullInstructionsAndCurrentVersion() {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        let chat = ScheduleChat(store: store)
+        chat.submit("查看我的定时任务", cloud: cloud)
+        XCTAssertEqual(chat.cards.first?.title, "Report")
+        ScheduleHTTP.install { key, request in
+            switch key {
+            case "GET schedules/sch":
+                return ScheduleHTTP.ok(#"{"id":"sch","version":"4","status":"active","title":"Report","prompt":"Full report with sources","model":{"modelRef":"m","version":"1","displayName":"Quick"},"rule":{"frequency":"daily","localTime":"12:00","timeZone":"Asia/Shanghai"}}"#)
+            case "POST schedules/preview": return ScheduleHTTP.preview()
+            case "POST schedules/sch/update":
+                let command = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
+                XCTAssertEqual(command.expectedVersion, "4")
+                XCTAssertEqual(command.rule?.weekdays, [1, 2, 3, 4, 5])
+                XCTAssertEqual(command.rule?.localTime, "09:00")
+                XCTAssertEqual(command.prompt, "Full report with sources")
+                XCTAssertEqual(command.model?.modelRef, "m")
+                let id = try XCTUnwrap(command.commandId)
+                return ScheduleHTTP.ok(#"{"scheduleId":"sch","commandId":"\#(id)","version":"5","status":"active","nextFireAt":"2026-12-16T01:00:00Z"}"#)
+            default: return nil
+            }
+        }
+        chat.submit("改成工作日早上9点吧", cloud: cloud)
+        until(chat, "Update the listed plan") { !chat.busy }
+        XCTAssertEqual(chat.cards.first?.version, "5")
+        XCTAssertEqual(chat.cards.first?.rule.frequency, .weekly)
+        until(store, "Reload after update") { !store.loading }
+    }
+
+    @MainActor func testChatLostReceiptOnlyResolvesOriginalRequestInPlace() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        let chat = ScheduleChat(store: store)
+        let create = expectation(description: "One creation despite losing the receipt")
+        create.assertForOverFulfill = true
+        ScheduleHTTP.install { key, _ in
+            if key == "POST schedules/preview" { return ScheduleHTTP.preview() }
+            if key == "POST schedules" { create.fulfill(); throw URLError(.networkConnectionLost) }
+            return nil
+        }
+        let input = "每天 08:30 整理新闻"
+        chat.submit(input, cloud: cloud)
+        wait(for: [create], timeout: 5)
+        until(chat, "No success card until receipt verified") { !chat.busy }
+        until(store, "Finish reloading list") { !store.loading }
+        XCTAssertTrue(chat.cards.isEmpty)
+        let pending = try XCTUnwrap(store.pending.first)
+        chat.submit(input, cloud: cloud)
+        XCTAssertFalse(chat.busy)
+        XCTAssertEqual(store.pending.map(\.id), [pending.id])
+        ScheduleHTTP.install { key, _ in
+            guard key == "POST schedule-requests/" + pending.id + "/resolve" else { return nil }
+            return ScheduleHTTP.ok(#"{"resolution":"applied","receipt":{"requestId":"\#(pending.id)","scheduleId":"sch","status":"active","version":"4"}}"#)
+        }
+        store.check(pending, resolved: chat.checked)
+        until(chat, "Recover only the applied plan") { chat.cards.first?.id == "sch" }
+        until(store, "Finish updating list") { !store.loading }
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertNil(store.detailID)
+    }
+
+    @MainActor func testChatSensitiveAndDuplicateRequestsRequireCurrentPreview() {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        let chat = ScheduleChat(store: store)
+        let zone = ScheduleDraft(now: Date()).timeZone
+        ScheduleHTTP.install { key, _ in
+            if key == "GET schedules" {
+                return ScheduleHTTP.ok(ScheduleHTTP.list.replacingOccurrences(of: "Asia/Shanghai", with: zone))
+            }
+            return key == "POST schedules/preview" ? ScheduleHTTP.preview() : nil
+        }
+        store.refresh()
+        until(store, "Match the device time zone") { !store.loading }
+        chat.submit("每天 12:00 Report", cloud: cloud)
+        until(chat, "Review the matching task") { !chat.busy }
+        XCTAssertEqual(chat.review?.reason, L10n.text("cloud.schedule.chat.duplicate"))
+        chat.cancelReview()
+        chat.submit("每天 08:30 发送邮件给团队", cloud: cloud)
+        until(chat, "Review the external action") { !chat.busy }
+        XCTAssertEqual(chat.review?.first, "2026-12-16T01:00:00Z")
+        ScheduleHTTP.install { key, _ in
+            key == "POST schedules/preview" ? ScheduleHTTP.preview("2026-12-17T01:00:00Z") : nil
+        }
+        chat.confirm()
+        until(chat, "Do not submit a changed first execution without approval") { !chat.busy }
+        XCTAssertEqual(chat.review?.first, "2026-12-17T01:00:00Z")
+        XCTAssertNil(store.receipt)
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    @MainActor func testChatContextRewriteRequiresReviewAndInterpretationThrottleDoesNotBlockSchedules() {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store, interpret: true)
+        let chat = ScheduleChat(store: store)
+        let text = "以后每天 09:00 按这个格式整理"
+        let context = "user: Report\nassistant: Summary and sources"
+        ScheduleHTTP.install { key, request in
+            if key == "POST schedules/preview" { return ScheduleHTTP.preview() }
+            guard key == "POST schedules/interpret" else { return nil }
+            let data = try RemoteURLProtocolStub.bodyData(for: request)
+            let body = try JSONDecoder().decode([String: String].self, from: data)
+            XCTAssertEqual(body["context"], context)
+            let zone = try XCTUnwrap(body["timeZone"])
+            return ScheduleHTTP.ok(#"{"action":"create","title":"News","prompt":"Summarize with sources","rule":{"frequency":"daily","localTime":"09:00","timeZone":"\#(zone)"}}"#)
+        }
+        chat.submit(text, cloud: cloud, context: context)
+        until(chat, "Review model output") { !chat.busy }
+        XCTAssertEqual(chat.review?.draft.prompt, "Summarize with sources")
+        XCTAssertNil(store.receipt)
+        chat.cancelReview()
+        ScheduleHTTP.install { key, _ in
+            guard key == "POST schedules/interpret" else { return nil }
+            return .init(statusCode: 429, data: Data(#"{"code":48019,"data":{"retryAfterMs":60000}}"#.utf8))
+        }
+        chat.submit(text, cloud: cloud, context: context)
+        until(chat, "Recover after a model rate limit") { !chat.busy }
+        XCTAssertNotNil(chat.fallback)
+        XCTAssertTrue(store.canManage)
+        chat.submit("查看我的定时任务", cloud: cloud)
+        XCTAssertEqual(chat.cards.map(\.id), ["sch"])
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    @MainActor func testChatLeavingBeforePreviewReturnsCannotCreate() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store)
+        let chat = ScheduleChat(store: store)
+        let preview = expectation(description: "Deliver a valid preview after leaving")
+        let create = expectation(description: "Never submit an abandoned command")
+        create.isInverted = true
+        ScheduleHTTP.install { key, _ in
+            if key == "POST schedules" { create.fulfill() }
+            guard key == "POST schedules/preview" else { return nil }
+            preview.fulfill()
+            return ScheduleHTTP.preview()
+        }
+        auth.holdNext = true
+        chat.submit("每天 08:30 整理行业新闻", cloud: cloud)
+        let release = try XCTUnwrap(auth.release)
+        XCTAssertTrue(chat.busy)
+        chat.leave()
+        release()
+        wait(for: [preview], timeout: 5)
+        wait(for: [create], timeout: 0.25)
+        XCTAssertFalse(chat.active)
+        XCTAssertTrue(store.pending.isEmpty)
     }
 
     @MainActor func testTabChangesReuseFirstPageAndCoalesceRefreshWithACursor() throws {

@@ -15,6 +15,53 @@ final class CloudScheduleTests: XCTestCase {
         return try JSONDecoder().decode(CloudSchedule.self, from: Data(json.utf8))
     }
 
+    private func agentTool(_ action: String = "review", name: String = "schedule_create",
+                           extra: String = "") throws -> CloudTaskSnapshot.Item {
+        let json = """
+        {"runId":"run","toolCallId":"call","name":"\(name)","status":"succeeded","revision":"2",
+         "schedule":{"action":"\(action)","operation":"create","title":"Test","prompt":"Summarize",
+          "rule":{"frequency":"once","date":"2027-05-20","localTime":"10:23","timeZone":"Asia/Shanghai"},
+          "nextFireAt":"2027-05-20T02:23:00Z","expiresAt":"2026-12-15T01:51:00Z"\(extra)}}
+        """
+        return try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: Data(json.utf8))
+    }
+
+    func testScheduleReviewBindsToCallAndKeepsExactDate() throws {
+        let tool = try agentTool()
+        let ref = try XCTUnwrap(ScheduleCardReference(task: "task", item: tool))
+        XCTAssertTrue(ref.matches(tool))
+        XCTAssertTrue(ref.card.valid(at: now))
+        XCTAssertFalse(ref.card.valid(at: now.addingTimeInterval(600)))
+        XCTAssertEqual(ref.card.rule?.summary, "2027-05-20 10:23")
+        var later = tool
+        later.revision = "3"
+        XCTAssertFalse(ref.matches(later))
+        later.revision = "2"
+        later.runId = "different"
+        XCTAssertFalse(ref.matches(later))
+    }
+
+    func testOnlyMatchingToolReceiptsCanIndicateSuccessfulCreation() throws {
+        XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool("created")))
+        XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool(name: "schedule_run")))
+        XCTAssertNil(ScheduleCardReference(task: "../other", item: try agentTool()))
+        XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool("unknown_action")))
+        XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool("clarify")))
+        let success = try agentTool("created", extra: ",\"scheduleId\":\"plan\"")
+        XCTAssertEqual(ScheduleCardReference(task: "task", item: success)?.card.scheduleId, "plan")
+        let text = #"{"role":"assistant","text":"schedule_create created"}"#
+        let item = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: Data(text.utf8))
+        XCTAssertNil(ScheduleCardReference(task: "task", item: item))
+    }
+
+    func testScheduleTagPreservesMultilineTextWhenAppLanguageChanges() {
+        for locale in [AppLanguage.english, .simplifiedChinese] {
+            let prefix = L10n.localizedValue(for: "cloud.schedule.agentTag.prefix", language: locale)
+            XCTAssertEqual(ScheduleAgentDraft.untag(prefix + "A\nB"), "A\nB")
+            XCTAssertNil(ScheduleAgentDraft.untag("Plain " + prefix + "A"))
+        }
+    }
+
     func testNewScheduleUsesDeviceZoneAndNormalizesGMTForServer() {
         let local = TimeZone.current.identifier
         XCTAssertEqual(ScheduleDraft(now: now).rule?.timeZone, local == "GMT" ? "UTC" : local)
@@ -742,6 +789,104 @@ extension CloudScheduleTests {
             """
             let mode = try JSONDecoder().decode(CloudCatalog.Mode.self, from: Data(json.utf8))
             XCTAssertEqual(mode.models.first?.scheduleLabel(in: mode), "Quick · \(rate)×")
+        }
+    }
+
+    func testChatRecognizesOnlyExplicitSchedulingRequests() {
+        for text in ["每天早上8点给我整理一下AI新闻", "帮我创建一个定时任务，每周五下午5点推荐周末活动",
+                     "以后每天早上9点都按照这个格式给我生成一份", "每天帮我整理一下AI新闻", "工作日提醒我看周报",
+                     "明天 10:00，生成旅行打包清单", "每月 1 日 09:00，列出复盘提纲", "明天提醒我带伞", "Remind me tomorrow at 8 to call",
+                     "Every Friday at 17:00 suggest weekend activities", "Please create a scheduled task: summarize AI news"] {
+            XCTAssertTrue(ScheduleChatInput.matches(text), text)
+        }
+        for text in ["今天帮我整理一下AI新闻", "每天早上8点我会起床", "每天生成报告很费时间",
+                     "每天早上8点给我整理新闻可以吗", "如何设置定时任务", "帮我分析每天8点的数据", "创建定时任务时有哪些限制",
+                     "不要每天8点提醒我", "每天8点别再提醒我", "暂停每天8点的任务", "改为每周五17:00",
+                     "“每天8点给我整理新闻”", "每天8点给我整理新闻这句话怎么翻译",
+                     "Can you explain scheduled tasks?", "Every day at 09:00 I write reports", "Do not schedule a report"] {
+            XCTAssertFalse(ScheduleChatInput.matches(text), text)
+        }
+    }
+
+    func testChatCommandParsesWithoutRewritingInstructionsOrDefaultingTime() {
+        let base = ScheduleDraft(now: now, zone: shanghai)
+        let source = "请帮我创建一个定时任务，工作日早上８点半，整理过去 24 小时的新闻🗞️\n保留编号０１２３"
+        let parsed = ScheduleChatInput.parse(source, now: now, base: base)
+        XCTAssertEqual(parsed.original, source)
+        XCTAssertEqual(parsed.prompt, "整理过去 24 小时的新闻🗞️\n保留编号０１２３")
+        XCTAssertEqual(parsed.rule?.weekdays, [1, 2, 3, 4, 5])
+        XCTAssertEqual(parsed.localTime, "08:30")
+        XCTAssertEqual(parsed.timeZone, base.timeZone)
+        for text in ["每天 3 条新闻", "每天帮我整理新闻", "工作日下班前复盘", "每隔两小时提醒我",
+                     "每天8点汇总新闻，周末除外", "每天9点推送日报，节假日跳过", "Every day at 08:00 report news except Sundays",
+                     "每天 8 点和 18 点给我整理新闻", "法定工作日早上八点给我天气", "每天8点不要提醒我"] {
+            let rejected = ScheduleChatInput.parse(text, now: now, base: parsed)
+            XCTAssertNil(rejected.rule, text)
+            XCTAssertNotNil(rejected.timeIssue, text)
+            XCTAssertEqual(rejected.prompt, text)
+        }
+    }
+
+    func testChatTimeReplyOnlyFillsMissingTime() throws {
+        let base = ScheduleDraft(now: now, zone: shanghai)
+        for time in ["08:00", "早上八点", "8点吧"] {
+            let completed = try XCTUnwrap(ScheduleChatInput.addingTime(time, to: "每天帮我整理一下AI新闻"))
+            let draft = ScheduleChatInput.parse(completed, now: now, base: base)
+            XCTAssertEqual(draft.prompt, "帮我整理一下AI新闻")
+            XCTAssertEqual(draft.rule?.localTime, "08:00")
+            XCTAssertEqual(draft.rule?.frequency, .daily)
+        }
+        let request = try XCTUnwrap(ScheduleChatInput.addingTime("17:00", to: "Every Friday check the weather"))
+        XCTAssertEqual(ScheduleChatInput.parse(request, now: now, base: base).rule?.weekdays, [5])
+        for text in ["每天8点提醒我", "每天 08:30 给我新闻", "工作日下班前帮我复盘", "每周提醒我", "明天", "整理一下新闻"] {
+            XCTAssertNil(ScheduleChatInput.addingTime("09:00", to: text), text)
+        }
+        for time in ["09:00 或 10:00", "25:00", "8点以后", "8点发给他", "改为每周五 09:00"] {
+            XCTAssertNil(ScheduleChatInput.addingTime(time, to: "每天整理新闻"), time)
+        }
+    }
+
+    func testChatChangingTimePreservesExistingFieldsAndRequiresACompleteReply() throws {
+        var base = ScheduleDraft(now: now, zone: shanghai)
+        base.title = "日报"
+        base.prompt = "汇总昨天的AI新闻"
+        base.startDate = "2026-12-01"
+        base.endDate = "2026-12-31"
+        let daily = try XCTUnwrap(ScheduleChatInput.changingTime("改成工作日早上9点吧", draft: base, now: now))
+        XCTAssertEqual(daily.rule?.weekdays, [1, 2, 3, 4, 5])
+        XCTAssertEqual(daily.localTime, "09:00")
+        let friday = try XCTUnwrap(ScheduleChatInput.changingTime("改为每周五17:00", draft: daily, now: now))
+        XCTAssertEqual(friday.rule?.weekdays, [5])
+        XCTAssertEqual(friday.localTime, "17:00")
+        let morning = try XCTUnwrap(ScheduleChatInput.changingTime("改成9点", draft: friday, now: now))
+        XCTAssertEqual(morning.rule?.weekdays, [5])
+        XCTAssertEqual(morning.localTime, "09:00")
+        let edited = try XCTUnwrap(ScheduleChatInput.changingTime("Change it to 08:30", draft: morning, now: now))
+        XCTAssertEqual(edited.rule?.weekdays, [5])
+        XCTAssertEqual(edited.localTime, "08:30")
+        XCTAssertEqual(edited.title, base.title)
+        XCTAssertEqual(edited.prompt, base.prompt)
+        XCTAssertEqual(edited.timeZone, base.timeZone)
+        XCTAssertEqual(edited.startDate, base.startDate)
+        XCTAssertEqual(edited.endDate, base.endDate)
+        for text in ["9点", "改成每天9点并且发给他", "改成明天10点", "改成周末", "改为9点或10点", "不要改为8点"] {
+            XCTAssertNil(ScheduleChatInput.changingTime(text, draft: base, now: now), text)
+        }
+    }
+
+    func testChatContextAndSensitiveActionsNeedReview() {
+        for text in ["以后每天早上9点都按照这个格式给我生成一份", "每周五17点沿用上面的模板", "Every day at 09:00 do the same"] {
+            XCTAssertTrue(ScheduleChatInput.refersToContext(text), text)
+            XCTAssertTrue(ScheduleChatInput.requiresConfirmation(text), text)
+        }
+        for text in ["每周五下午5点发给客户", "把结果发到项目群", "每天汇总后发邮件给我", "删除文件", "向好友转账", "每天8点给客户发送天气",
+                     "每天8点帮我发消息给客户", "每天9点发一封信给供应商",
+                     "如果明天下雨就通知我", "Every day at 08:00 email my team"] {
+            XCTAssertTrue(ScheduleChatInput.requiresConfirmation(text), text)
+        }
+        for text in ["每天早上8点给我整理一下AI新闻", "工作日早上九点整理周报", "Every Monday at 09:00 summarize AI news"] {
+            XCTAssertFalse(ScheduleChatInput.refersToContext(text), text)
+            XCTAssertFalse(ScheduleChatInput.requiresConfirmation(text), text)
         }
     }
 }

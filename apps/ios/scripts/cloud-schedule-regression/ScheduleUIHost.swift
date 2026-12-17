@@ -7,6 +7,9 @@ struct ScheduleUIHost: View {
     @StateObject private var store = CloudScheduleStore()
     @State private var obscured = false
     @State private var active = true
+    @State private var showingComposer = false
+    @State private var scheduleAgent: ScheduleAgentDraft?
+    @State private var navigation = AppNavigationState()
     @State private var disconnected = ProcessInfo.processInfo.environment["CASE"] == "retry"
     @State private var canPublish = ProcessInfo.processInfo.environment["CASE"] == "reading"
     private let fixture: ScheduleServer
@@ -25,10 +28,26 @@ struct ScheduleUIHost: View {
 
     var body: some View {
         ZStack {
-            // The cache cases remove the page entirely while keeping the same workspace and store.
-            if cloud.capabilities?.features.scheduledTasks == true && !(fixture.checksCache && obscured) {
+            if !navigation.showsSchedules && (showingComposer ? cloud.showsTaskDetail : fixture.isConversation) {
+                CloudTaskDetailView(cloud: cloud, isActive: active, usesDrawer: false, leadingAction: {},
+                                    showSchedule: { navigation.showScheduleDetail($0, identity: cloud.identityGeneration) })
+            } else if showingComposer && !navigation.showsSchedules {
+                ScheduleComposerHost(scheduleAgent: $scheduleAgent)
+                    .environmentObject(cloud)
+            } else if cloud.capabilities?.features.scheduledTasks == true && !(fixture.checksCache && obscured) {
+                // The cache cases remove the page entirely while keeping the same workspace and store.
                 CloudScheduleView(store: store, cloud: cloud, active: active && !obscured, seed: seed,
-                                  drawer: { obscured = true }, home: {}, open: { _ in })
+                                  autoSubmit: ProcessInfo.processInfo.environment["CASE"] == "auto",
+                                  drawer: { obscured = true }, home: {}, open: { _ in },
+                                  composeSchedule: { text in
+                                      cloud.selectCloud(true)
+                                      cloud.selectCreationMode("standard")
+                                      cloud.showsTaskDetail = false
+                                      cloud.openedTask = nil
+                                      navigation.select(.home)
+                                      scheduleAgent = ScheduleAgentDraft(identity: cloud.identityGeneration, text: text)
+                                      showingComposer = true
+                                  }, requestedDetail: $navigation.pendingScheduleDetail)
                     .accessibilityHidden(obscured)
             }
             if obscured {
@@ -68,9 +87,26 @@ struct ScheduleUIHost: View {
         .onAppear {
             cloud.configure(LoginUser(userID: "fixture", ydUserID: "account", phone: nil, nickname: nil, avatarURL: nil))
         }
+        .onChange(of: cloud.discovery == .ready) { ready in
+            guard ready, fixture.isConversation, cloud.openedTask == nil else { return }
+            cloud.showsTaskDetail = true
+            cloud.open(fixture.conversationTask)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in active = true }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in active = false }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in store.suspend(privacy: true) }
+    }
+}
+
+private struct ScheduleComposerHost: View {
+    @StateObject private var home = HomeViewModel(provider: MockHomeContentProvider())
+    @StateObject private var sessions = RemoteSessionsViewModel()
+    @Binding var scheduleAgent: ScheduleAgentDraft?
+
+    var body: some View {
+        HomeView(viewModel: home, remoteSessionsViewModel: sessions, newTaskGeneration: 0,
+                 openDrawer: {}, openDevices: {}, isMascotActive: false, isLoggedIn: true,
+                 scheduleAgent: $scheduleAgent)
     }
 }
 
@@ -79,6 +115,11 @@ private final class ScheduleServer {
     private let lock = NSLock()
     private let scenario = ProcessInfo.processInfo.environment["CASE"] ?? "empty"
     var checksCache: Bool { scenario == "cached" || scenario == "cached-empty" }
+    var isConversation: Bool { scenario == "conversation" }
+    private var agentEnabled: Bool { isConversation || scenario == "agent-tag" }
+    private var sentText: String?
+    private var schedule: Object?
+    let conversationTask = CloudTaskSummary(id: "thread", title: "Research notes", version: "1", canContinue: true)
     private var initialReads = Set<String>()
     private let model: Object = ["modelRef": "quick", "version": "1", "displayName": "Quick"]
     private var currentModel: Object {
@@ -86,7 +127,7 @@ private final class ScheduleServer {
         return ["modelRef": "quick", "version": "2", "displayName": "Quick", "presetId": "balanced", "costMultiplier": 0.1]
     }
     private let now = "2030-01-01T00:01:00.000Z"
-    private let next = "2030-01-04T09:00:00.000Z"
+    private var next = "2030-01-04T09:00:00.000Z"
     private var plan: Object?
     private var version = 1
     private var reconnected = false
@@ -125,6 +166,46 @@ private final class ScheduleServer {
         }
     }
 
+    private var currentTask: Object {
+        ["id": "thread", "title": conversationTask.title, "version": sentText == nil ? "1" : "2", "canContinue": true]
+    }
+
+    private var currentRun: Object {
+        ["id": sentText == nil ? "run" : "turn", "taskId": "thread", "version": "1", "status": "succeeded",
+         "selection": ["model": model]]
+    }
+
+    private func applySchedule() {
+        schedule?["action"] = "created"
+        schedule?["scheduleId"] = "sch"
+        schedule?["status"] = "active"
+        schedule?["version"] = "1"
+        plan = schedule
+        plan?["id"] = "sch"
+        plan?["serverNow"] = now
+    }
+
+    private func snapshot() -> Object {
+        let seq = sentText == nil ? "2" : "5"
+        func page(_ items: [Object]) -> Object {
+            ["snapshotId": "fixture-" + seq, "snapshotSeq": seq, "items": items]
+        }
+        var messages: [Object] = []
+        var tools: [Object] = []
+        if isConversation {
+            messages.append(["runId": "run", "messageId": "q", "firstSeq": "1", "role": "user", "text": "Draft a report"])
+            messages.append(["runId": "run", "messageId": "a", "firstSeq": "2", "role": "assistant", "text": "Summary and sources"])
+        }
+        if let sentText, let schedule {
+            messages.append(["runId": "turn", "messageId": "q2", "firstSeq": "3", "role": "user", "text": sentText])
+            tools.append(["runId": "turn", "toolCallId": "call", "stepId": "step", "firstSeq": "4", "revision": "2",
+                          "name": "schedule_create", "status": "succeeded", "schedule": schedule])
+            messages.append(["runId": "turn", "messageId": "a2", "firstSeq": "5", "role": "assistant", "text": isConversation ? "Morning report" : "已为你安排好每日 AI 新闻早报。"])
+        }
+        return ["snapshotId": "fixture-" + seq, "snapshotSeq": seq, "task": currentTask, "run": currentRun,
+                "messages": page(messages), "tools": page(tools), "questions": page([]), "artifacts": page([])]
+    }
+
     func reply(_ request: URLRequest) throws -> RemoteURLProtocolStub.Stub {
         lock.lock()
         defer { lock.unlock() }
@@ -143,6 +224,7 @@ private final class ScheduleServer {
         switch (request.httpMethod, path) {
         case ("GET", "capabilities"):
             let policy: Object = ["version": 1, "serverNow": now, "canActivate": scenario != "readonly",
+                                  "supportsAgentTools": agentEnabled,
                                   "supportsResultFeed": true, "supportsDateRange": true,
                                   "maxSchedules": ["limit", "finished-limit"].contains(scenario) ? 1 : 20,
                                   "frequencies": ["daily", "weekly", "monthly", "once"]]
@@ -151,6 +233,46 @@ private final class ScheduleServer {
         case ("GET", "main-agent"):
             let mode: Object = ["executionMode": "standard", "defaultModelRef": "quick", "models": [currentModel]]
             return try ok(["catalogVersion": "v2", "executionModes": [mode]])
+        case ("GET", "tasks") where agentEnabled:
+            return try ok(["items": []])
+        case ("GET", "tasks/thread/snapshot") where agentEnabled:
+            return try ok(snapshot())
+        case ("GET", "tasks/thread/events") where agentEnabled:
+            return try ok(["latestSeq": sentText == nil ? "2" : "5", "items": []])
+        case ("POST", "tasks/thread/runs") where isConversation, ("POST", "tasks") where scenario == "agent-tag":
+            let body = try JSONDecoder().decode(CloudTurnRequest.self, from: RemoteURLProtocolStub.bodyData(for: request))
+            guard sentText == nil, let zone = body.input.scheduleTimeZone, TimeZone(identifier: zone) != nil,
+                  body.input.assets.isEmpty else { throw URLError(.badURL) }
+            let text = body.input.text
+            let review = text == "Every day at 09:00 use this format"
+            if isConversation {
+                guard body.expectedVersion == "1", review || text == "Every day at 08:00 summarize AI news"
+                    else { throw URLError(.badURL) }
+            } else {
+                guard body.expectedVersion == nil, body.model?.modelRef == "quick",
+                      text == "请创建云端定时任务：\n每天 08:30，整理三条 AI 新闻" else { throw URLError(.badURL) }
+            }
+            sentText = text
+            let rule: Object = ["frequency": "daily", "localTime": review ? "09:00" : (isConversation ? "08:00" : "08:30"),
+                                "timeZone": zone]
+            schedule = ["action": review ? "review" : "created", "operation": "create",
+                        "title": isConversation ? "Morning report" : "AI 新闻早报",
+                        "prompt": isConversation ? "Summarize news with sources" : "整理三条 AI 新闻",
+                        "rule": rule, "nextFireAt": review ? "2030-01-04T01:00:00Z" :
+                            (isConversation ? "2030-01-04T00:00:00Z" : "2030-01-04T00:30:00Z"), "model": model]
+            if review { schedule?["expiresAt"] = "2099-01-01T00:00:00Z" }
+            else { applySchedule() }
+            return try ok(["requestId": body.requestId, "inputMessageId": "q2", "task": currentTask, "run": currentRun],
+                          status: 201)
+        case ("POST", "tasks/thread/runs/turn/tools/call/schedule-confirm") where isConversation:
+            let data = try RemoteURLProtocolStub.bodyData(for: request)
+            guard let body = try JSONSerialization.jsonObject(with: data) as? Object,
+                  let approve = body["approve"] as? Bool, body["revision"] as? String == "2",
+                  schedule?["action"] as? String == "review" else { throw URLError(.badURL) }
+            if approve { applySchedule() }
+            else { schedule?["action"] = "cancelled" }
+            guard let schedule else { throw URLError(.badServerResponse) }
+            return try ok(schedule)
         case ("GET", "schedules"):
             if scenario == "retry", !reconnected {
                 throw URLError(.notConnectedToInternet)
@@ -215,6 +337,18 @@ private final class ScheduleServer {
             let body = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
             if scenario == "past-once", body.rule?.frequency == .once {
                 return .init(statusCode: 422, data: Data(#"{"code":48013,"message":"Invalid date","data":{"field":"rule.date"}}"#.utf8))
+            }
+            if scenario == "auto", let rule = body.rule, rule.frequency == .daily,
+               let zone = TimeZone(identifier: rule.timeZone), let start = ScheduleClock.parse(now) {
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = zone
+                let parts = rule.localTime.split(separator: ":").compactMap { Int($0) }
+                guard parts.count == 2, let date = calendar.nextDate(after: start,
+                    matching: DateComponents(hour: parts[0], minute: parts[1]), matchingPolicy: .strict) else {
+                    throw URLError(.badURL)
+                }
+                next = ScheduleClock.utc(date)
+                return try ok(["serverNow": now, "fireTimes": [next], "warnings": []])
             }
             // Jan 1, 2030 is Tuesday. Return distinct previews for the three week selections
             // so a stale weekday preview can't pass as a weekend after a quick change.

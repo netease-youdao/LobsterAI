@@ -149,6 +149,7 @@ struct ScheduleConfirmation: Identifiable {
 struct SchedulePendingView: View {
     @ObservedObject var store: CloudScheduleStore
     let intent: ScheduleIntent
+    var resolved: ((ScheduleResolution) -> Void)?
     @State private var confirming = false
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -160,7 +161,7 @@ struct SchedulePendingView: View {
                     .disabled(!store.online)
                     .frame(minHeight: 44)
                     .alert(L10n.text("cloud.schedule.check"), isPresented: $confirming) {
-                        Button(L10n.text("cloud.schedule.check")) { store.check(intent) }
+                        Button(L10n.text("cloud.schedule.check")) { store.check(intent, resolved: resolved) }
                         Button(L10n.text("common.cancel"), role: .cancel) {}
                     } message: { Text(L10n.text("cloud.schedule.checkMessage")) }
             }
@@ -173,9 +174,12 @@ struct CloudScheduleView: View {
     @ObservedObject var cloud: CloudWorkspace
     let active: Bool
     let seed: String?
+    var autoSubmit = false
     let drawer: () -> Void
     let home: () -> Void
     let open: (ScheduleOccurrence) -> Void
+    var composeSchedule: ((String) -> Void)?
+    var requestedDetail: Binding<AppNavigationState.ScheduleLink?> = .constant(nil)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
@@ -194,6 +198,13 @@ struct CloudScheduleView: View {
     private var hasResultsTab: Bool { available && cloud.capabilities?.schedulePolicy?.supportsResultFeed == true }
     // AppRootView supplies UIKit foreground state for this UIHostingController.
     private var observing: Bool { active && available }
+    private var linkedID: String? {
+        guard let link = requestedDetail.wrappedValue, link.identity == cloud.identityGeneration,
+              CloudWorkspace.validID(link.id) else { return nil }
+        return link.id
+    }
+    private var readyDetail: String? { observing && store.canShowList ? linkedID : nil }
+    private var showsDetail: Bool { store.supported && (store.detailID != nil || linkedID != nil) }
     private var full: Bool { store.plans.count >= (store.policy?.maxSchedules ?? 20) }
     private var canCreate: Bool { store.allowsActivation && !store.locked(nil) && !full }
     private var filtered: [CloudSchedule] {
@@ -222,12 +233,12 @@ struct CloudScheduleView: View {
             if duo {
                 LobsterAdaptiveColumns(split: true) {
                     catalog
-                    if store.supported && store.detailID != nil { detailPage }
+                    if showsDetail { detailPage }
                     else { Image(systemName: "clock").font(.largeTitle).foregroundColor(.secondary) }
                 }
             } else {
-                catalog.disabled(store.detailID != nil).accessibilityHidden(store.detailID != nil)
-                if store.supported && store.detailID != nil {
+                catalog.disabled(showsDetail).accessibilityHidden(showsDetail)
+                if showsDetail {
                     detailPage.transition(reduceMotion ? .opacity : .lobsterPage)
                 }
             }
@@ -258,6 +269,7 @@ struct CloudScheduleView: View {
         // The iOS 15 onChange closure captures the previous view's `active` input.
         // Always forward the new value when the drawer or foreground state changes.
         .onChange(of: observing, perform: syncSchedulePage)
+        .onChange(of: readyDetail) { id in openLinkedDetail(id) }
         .onChange(of: cloud.preferenceKey) { _ in
             if observing && !store.loaded { store.enter(cloud) }
         }
@@ -269,6 +281,7 @@ struct CloudScheduleView: View {
         .onChange(of: canCreate) { ready in
             if ready { startSeed() } else { creating = false }
         }
+        .onChange(of: store.canManage) { if $0 { startSeed() } }
         .onChange(of: available) { value in
             if !value { editor = nil; confirmation = nil; home() }
         }
@@ -293,7 +306,13 @@ struct CloudScheduleView: View {
 
     private func syncSchedulePage(_ shouldObserve: Bool) {
         DiagnosticLog.record("schedule_page active=\(shouldObserve) available=\(available) identity_ready=\(cloud.preferenceKey != nil)")
-        if shouldObserve { store.enter(cloud); startSeed() }
+        if shouldObserve {
+            // A warm list can route before enter() refreshes. On first entry
+            // wait until the account has access to the list and write journal.
+            if store.canShowList { openLinkedDetail(linkedID) }
+            store.enter(cloud)
+            startSeed()
+        }
         else {
             dismissPanel()
             request = UUID()
@@ -303,10 +322,21 @@ struct CloudScheduleView: View {
         }
     }
 
+    private func openLinkedDetail(_ id: String?) {
+        guard let id, id == linkedID, store.canShowList else { return }
+        requestedDetail.wrappedValue = nil
+        store.showDetail(id)
+    }
+
+    private func closeDetail() {
+        requestedDetail.wrappedValue = nil
+        if store.detailID != nil { store.closeDetail() }
+    }
+
     private func startSeed() {
-        guard let seed, !didStart, canCreate else { return }
+        guard let seed, !didStart, observing, store.canManage, let now = store.clock?.now else { return }
         didStart = true
-        begin(text: seed)
+        editor = ScheduleEditorRoute(draft: ScheduleDraft(now: now, mode: store.mode), seed: seed, autoSubmit: autoSubmit)
     }
 
     private func dismissPanel() {
@@ -334,13 +364,13 @@ struct CloudScheduleView: View {
 
     private var creationChoices: some View {
         choices {
-            Button { begin(text: nil) } label: {
-                Text(L10n.text("cloud.schedule.custom"))
+            Button { begin(text: "") } label: {
+                Text(L10n.text("cloud.schedule.dialog"))
                     .frame(maxWidth: .infinity, minHeight: 54).contentShape(Rectangle())
             }
             Divider().padding(.horizontal, 16)
-            Button { begin(text: "") } label: {
-                Text(L10n.text("cloud.schedule.dialog"))
+            Button { begin(text: nil) } label: {
+                Text(L10n.text("cloud.schedule.custom"))
                     .frame(maxWidth: .infinity, minHeight: 54).contentShape(Rectangle())
             }
         }
@@ -682,7 +712,7 @@ struct CloudScheduleView: View {
     private var detailPage: some View {
         VStack(spacing: 0) {
             HStack {
-                LobsterNavigationBackButton(action: store.closeDetail)
+                LobsterNavigationBackButton(action: closeDetail)
                 Spacer()
                 Text(L10n.text("cloud.schedule.detail")).lobsterFont(size: 18, weight: .semibold)
                 Spacer()
@@ -700,7 +730,7 @@ struct CloudScheduleView: View {
                             detailFields(item)
                             Text(L10n.text("cloud.schedule.history")).lobsterFont(size: 17, weight: .semibold)
                             CloudScheduleResultsView(store: store, history: true, open: open, proxy: proxy)
-                        } else if let error = store.detailFailure ?? store.history.failure {
+                        } else if let error = store.detailFailure ?? store.history.failure ?? (linkedID == nil ? nil : store.failure) {
                             retry(error, action: store.retry)
                         } else if store.online { ScheduleLoadingIndicator() }
                     }.padding(16)
@@ -729,7 +759,7 @@ struct CloudScheduleView: View {
             }
         }
         .background(LobsterTheme.Colors.groupedCanvas.ignoresSafeArea())
-        .lobsterEdgeSwipeBack(isEnabled: !duo && active && actionTarget == nil, action: store.closeDetail)
+        .lobsterEdgeSwipeBack(isEnabled: !duo && active && actionTarget == nil, action: closeDetail)
     }
 
     private func detailFields(_ item: CloudSchedule) -> some View {
@@ -791,6 +821,10 @@ struct CloudScheduleView: View {
     private func begin(text: String?) {
         creating = false
         guard canCreate, let now = store.clock?.now else { return }
+        if let text, cloud.capabilities?.supportsScheduleAgent == true, let composeSchedule {
+            composeSchedule(text)
+            return
+        }
         editor = ScheduleEditorRoute(draft: ScheduleDraft(now: now, mode: store.mode), seed: text)
     }
 

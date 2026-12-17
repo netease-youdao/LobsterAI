@@ -215,7 +215,7 @@ private val LocalCompactActivityRows = androidx.compose.runtime.staticCompositio
 class MainActivity : ComponentActivity() {
     private val accountClosureModel: AccountClosureModel by viewModels()
     private val accountClosure get() = accountClosureModel.state
-    private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL }
+    private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL, SCHEDULES }
     private data class LegalDocument(val title: String, val url: String, val returnScreen: Screen)
     private data class HomeAttachment(val id: String, val label: String, val isImage: Boolean,
         val uri: Uri? = null, val previewBitmap: Bitmap? = null, val temporary: Boolean = false,
@@ -353,11 +353,28 @@ class MainActivity : ComponentActivity() {
     private var historyCloud by mutableStateOf(false)
     private var cloudOrigin by mutableStateOf(Screen.HOME)
     private var draft by mutableStateOf("")
+    private var scheduleAfterLogin = false
     private var cloudDraft by mutableStateOf("")
+    private var cloudReply by mutableStateOf("")
+    private val scheduleTagged get() = screen == Screen.HOME && workspace?.cloud == true && workspace?.scheduleDraft != null
     private var composerDraft: String
-        get() = if (inCloud) cloudDraft else draft
-        set(value) { if (inCloud) cloudDraft = value else draft = value }
-    private val cloudFiles = mutableStateListOf<HomeAttachment>()
+        get() = when {
+            !inCloud -> draft
+            screen == Screen.CLOUD_DETAIL -> cloudReply
+            scheduleTagged -> workspace?.scheduleDraft.orEmpty()
+            else -> cloudDraft
+        }
+        set(value) {
+            when {
+                !inCloud -> draft = value
+                screen == Screen.CLOUD_DETAIL -> cloudReply = value
+                scheduleTagged -> workspace?.scheduleDraft = value
+                else -> cloudDraft = value
+            }
+        }
+    private val cloudHomeFiles = mutableStateListOf<HomeAttachment>()
+    private val cloudReplyFiles = mutableStateListOf<HomeAttachment>()
+    private val cloudFiles get() = if (screen == Screen.CLOUD_DETAIL) cloudReplyFiles else cloudHomeFiles
     private var cloudFileGeneration by mutableIntStateOf(0)
     private var cloudFileChecks by mutableIntStateOf(0)
     private val fileCheckLock = kotlinx.coroutines.sync.Mutex()
@@ -378,14 +395,20 @@ class MainActivity : ComponentActivity() {
         val ids = ws.discardUploads()
         if (ids.isNotEmpty()) lifecycleScope.launch { ws.abort(ids) }
     }
-    private fun resetCloudInput() {
+    private fun resetCloudInput(clearHome: Boolean = true) {
         discardCloudUploads()
         workspace?.rejection = null
         cloudFileGeneration++
-        cloudDraft = ""
+        cloudReply = ""
         workspace?.followSkills = emptySet()
-        cloudFiles.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
-        cloudFiles.clear()
+        cloudReplyFiles.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
+        cloudReplyFiles.clear()
+        if (clearHome) {
+            workspace?.scheduleDraft = null
+            cloudDraft = ""
+            cloudHomeFiles.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
+            cloudHomeFiles.clear()
+        }
         if (inCloud) cancelVoiceInput()
     }
     private fun cloudHistoryAction(operation: String, page: String) =
@@ -394,7 +417,7 @@ class MainActivity : ComponentActivity() {
     @JvmOverloads
     private fun openCloudTask(id: String, origin: Screen, entry: String? = null) {
         val ws = workspace ?: return
-        if (id != ws.taskId || screen != Screen.CLOUD_DETAIL) resetCloudInput()
+        if (id != ws.taskId || screen != Screen.CLOUD_DETAIL) resetCloudInput(clearHome = false)
         if (entry != null && (id != ws.taskId || screen != Screen.CLOUD_DETAIL || origin != cloudOrigin))
             recordNavigation("cloud_conversation", entry)
         ws.open(id)
@@ -898,7 +921,8 @@ class MainActivity : ComponentActivity() {
             screen = runCatching { Screen.valueOf(state.getString("screen") ?: "HOME") }.getOrDefault(Screen.HOME)
             if (screen in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK, Screen.PROFILE_ABOUT) && user == null) screen = Screen.HOME
             if (screen == Screen.ACCOUNT_CLOSURE && accountClosure.owner == null) screen = if (user == null) Screen.HOME else Screen.PROFILE
-            if (screen in setOf(Screen.DEVICES, Screen.SESSIONS, Screen.SESSION_DETAIL, Screen.CLOUD_DETAIL)) screen = Screen.HOME
+            if (screen in setOf(Screen.DEVICES, Screen.SESSIONS, Screen.SESSION_DETAIL, Screen.CLOUD_DETAIL) ||
+                screen == Screen.SCHEDULES && user == null) screen = Screen.HOME
             phone = state.getString("phone").orEmpty()
             lastCodeSentPhone = state.getString("lastCodeSentPhone")
             draft = state.getString("draft").orEmpty()
@@ -1073,6 +1097,7 @@ class MainActivity : ComponentActivity() {
         if (voicePhase != VoiceInputPhase.IDLE) cancelVoiceInput()
         if (completedUnreadSessionIDs.isNotEmpty()) Log.d("LobsterRenderer", "session_read foreground=false")
         readForeground = false
+        workspace?.schedules?.leave(privacy = true)
         // Start while still visible; Android 12+ disallows arbitrary background FGS starts.
         if (consentedStartup && remoteSyncEnabled && !isFinishing && !isChangingConfigurations) {
             remoteClient?.let {
@@ -1261,6 +1286,7 @@ class MainActivity : ComponentActivity() {
         val cloudListVisible = activityWorkspace != null && (
             drawerState.isOpenAndSettled && activityWorkspace.canSelectCloud ||
             screen == Screen.SESSIONS && historyCloud ||
+            screen == Screen.SCHEDULES && activityWorkspace.caps.offersSchedules ||
             screen == Screen.TASK_SEARCH && activityWorkspace.canSelectCloud && taskSearchState.scope != TaskSource.DESKTOP)
         LaunchedEffect(activityWorkspace, activityWorkspace?.activityScope, cloudListVisible, networkAvailable) {
             if (cloudListVisible && networkAvailable && activityWorkspace?.activityNotifications == true) {
@@ -1377,6 +1403,7 @@ class MainActivity : ComponentActivity() {
         DisposableEffect(cloudWorkspace) {
             workspace = cloudWorkspace
             onDispose {
+                cloudWorkspace?.resetSchedules()
                 cloudWorkspace?.close()
                 resetCloudInput()
                 cloudSubmitting = false
@@ -1387,6 +1414,12 @@ class MainActivity : ComponentActivity() {
             if (networkAvailable && cloudWorkspace != null) {
                 cloudWorkspace.discover(account?.let { loadPreferredRemoteDevice(it.userId) } != null)
                 if (cloudWorkspace.cloud) runCatching { cloudWorkspace.recover() }
+                snapshotFlow { cloudWorkspace.schedules.needsDiscovery && !cloudWorkspace.discovering }.collect { retry ->
+                    if (retry) {
+                        cloudWorkspace.schedules.needsDiscovery = false
+                        cloudWorkspace.discover(account?.let { loadPreferredRemoteDevice(it.userId) } != null)
+                    }
+                }
             }
         }
         val checkInState = remember(account?.ownerId, environment, sessionGeneration) {
@@ -1533,7 +1566,9 @@ class MainActivity : ComponentActivity() {
         CompositionLocalProvider(LocalSessionListDeletionActions provides deletionActions) {
         AppRevealDrawer(
             state = drawerState,
-            gesturesEnabled = hasDrawer && (screen != Screen.SESSION_DETAIL ||
+            gesturesEnabled = hasDrawer && (screen != Screen.SCHEDULES ||
+                (cloudWorkspace?.scheduleNavigation?.editing != true && cloudWorkspace?.schedules?.detailId == null)) &&
+                (screen != Screen.SESSION_DETAIL ||
                 (!showRemoteArtifactsSheet && previewRemoteAttachment == null && !showRemoteDeleteConfirmation)),
             onDragStarted = { focusManager.clearFocus(); keyboardController?.hide(); cancelVoiceInput() },
             drawerContent = {
@@ -1613,6 +1648,20 @@ class MainActivity : ComponentActivity() {
                                     } else LaunchedEffect(Unit) { agentSettingsRequest = null; screen = Screen.HOME }
                                 }
                                 Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen)
+                                Screen.SCHEDULES -> if (cloudWorkspace != null) {
+                                    CloudScheduleScreen(cloudWorkspace, readForeground, drawerState.isOpen, networkAvailable,
+                                        openDrawer, onHome = { screen = Screen.HOME },
+                                        rediscover = { cloudWorkspace.discover(selectedRemoteDeviceId != null) },
+                                        compose = { beginScheduleChat(cloudWorkspace, it) },
+                                        open = { occurrence ->
+                                            if (workspace === cloudWorkspace && screen == Screen.SCHEDULES && readForeground &&
+                                                !drawerState.isOpen && occurrence.canOpen) {
+                                                cloudWorkspace.close()
+                                                cloudWorkspace.scheduleNavigation.runTarget = occurrence.runId
+                                                openCloudTask(checkNotNull(occurrence.taskId), Screen.SCHEDULES, "schedules")
+                                            }
+                                        })
+                                } else LaunchedEffect(Unit) { screen = Screen.HOME }
                                 Screen.ACCOUNT_CLOSURE -> {
                                     LaunchedEffect(accountClosure.phase) {
                                         if (accountClosure.phase == ClosurePhase.SUCCESS && user?.ownerId == accountClosure.owner)
@@ -1864,6 +1913,18 @@ class MainActivity : ComponentActivity() {
                             startNewTaskFromDrawer()
                         } },
                     )
+                    if (workspace?.let { it.caps.offersSchedules ||
+                            it.caps == null && it.catalogProblem != CloudWorkspace.CatalogProblem.UNSUPPORTED } != false) {
+                        DrawerMenuRow(label = scheduleTitle, icon = LobsterIconName.ActivitySchedule,
+                            selected = screen == Screen.SCHEDULES,
+                            onClick = { navigateFromDrawer {
+                                if (screen != Screen.SCHEDULES) {
+                                    scheduleAfterLogin = user == null
+                                    workspace?.openScheduleList()
+                                    requireLogin(Screen.SCHEDULES)
+                                }
+                            } })
+                    }
                     DrawerMenuRow(
                         label = t("连接电脑"),
                         online = remoteSnapshot?.items?.any { it.isOnline },
@@ -2184,7 +2245,7 @@ class MainActivity : ComponentActivity() {
             bottomBar = { Composer(requestAgentPicker) },
         ) { padding ->
             HomeWorkspaceLayout(modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible,
+                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible && !scheduleTagged,
                 headline = t("我能为你做什么？"), isActive = isActive,
                 customAgent = customAgent,
                 restrictionMessage = agentGroups.firstOrNull { it.id == desktopAgent.id }?.restriction?.message,
@@ -2227,7 +2288,11 @@ class MainActivity : ComponentActivity() {
         val cloudDetail = screen == Screen.CLOUD_DETAIL
         val ws = workspace.takeIf { inCloud }
         val fileLimit = ws?.fileLimit(cloudDetail) ?: Int.MAX_VALUE
-        val canAddFiles = composerFiles.size < fileLimit
+        val tagged = scheduleTagged
+        val offerSchedule = !cloudDetail && !tagged && ws?.caps.offersSchedules
+        val canAddFiles = !tagged && composerFiles.size < fileLimit
+        val canOpenMenu = canAddFiles || offerSchedule
+        var confirmTextOnly by remember(ws, ws?.scheduleNavigation) { mutableStateOf(false) }
         val chosenModel = if (cloudDetail) ws?.selectedFollowModel ?: ws?.takeUnless { it.followModelNeedsReview }?.run?.optJSONObject("selection")?.optJSONObject("model") else ws?.model
         val selectedDevice = homeExecutionDevice
         val options = homeOptions(selectedDevice)
@@ -2464,9 +2529,12 @@ class MainActivity : ComponentActivity() {
                 // A 48dp Android hit row plus 4dp above/below matches the iOS
                 // 44pt visual row with 6pt above/below (56 total).
                 Spacer(Modifier.height(if (cloudDetail) 8.dp else 4.dp))
+                if (tagged) ScheduleSuggestions(composerDraft.isEmpty()) {
+                    if (scheduleTagged && composerDraft.isEmpty() && !composerSubmitting) composerDraft = it
+                }
                 TaskComposerField(
                         compactHomeLayout = !cloudDetail,
-                        attachmentEnabled = fileLimit > 0,
+                        attachmentEnabled = !tagged && (fileLimit > 0 || offerSchedule),
                         inputLocked = homeLocked != null && composerDraft.isEmpty() && composerFiles.isEmpty(),
                         onLockedTap = { LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged); statusHighlightToken++ },
                         stopControl = if (cloudDetail && ws?.active == true) TaskComposerStopControl(!ws.writing && ws.run?.field("status") != "cancelling", ws.run?.field("status") == "cancelling") { cloudCommand("cancel") } else null,
@@ -2477,7 +2545,14 @@ class MainActivity : ComponentActivity() {
                             composerDraft = it
                             if (ws == null) user?.let { owner -> scheduleDraftSave(owner.userId, "__new__", it, reportError = false) }
                         },
-                        contextHeader = if (cloudDetail) null else {{
+                        contextHeader = if (cloudDetail) null else if (tagged) {{
+                            ScheduleComposerHeader(!composerSubmitting) {
+                                cancelVoiceInput()
+                                if (cloudDraft.isEmpty() && cloudHomeFiles.isEmpty()) cloudDraft = ws?.scheduleDraft.orEmpty()
+                                ws?.scheduleDraft = null
+                                cloudFileGeneration++
+                            }
+                        }} else {{
                             HomeComposerContext(selectedHomeDevice, ws != null, desktopAvailability.takeIf { user != null && ws == null && !awaitingCloudInitialTarget && selectedHomeDevice != null }, canChooseAgent, desktopAgent.name,
                                 desktopAgent.icon, desktopAgent.isMain, languageStore.language, openTarget, openAgent = {
                                     focusManager.clearFocus()
@@ -2497,14 +2572,15 @@ class MainActivity : ComponentActivity() {
                                 isCustom = ws == null && iconModel?.source == RemoteModelSource.CUSTOM,
                                 enabled = !cloudDetail || canChooseFollowModel, onClick = openModel)
                         }},
-                        placeholder = homeLocked ?: if (cloudDetail) "分配一个任务或提问任何问题" else customAgent
+                        placeholder = if (tagged) scheduleText("想让云端何时做什么？", "What should run, and when?")
+                            else homeLocked ?: if (cloudDetail) "分配一个任务或提问任何问题" else customAgent
                             ?.let { t("向 %@ 发送任务…").replace("%@", it.name) }
                             ?: "分配一个任务或提问任何问题",
-                        hasAttachments = composerFiles.isNotEmpty(),
+                        hasAttachments = !tagged && composerFiles.isNotEmpty(),
                         canSend = if (ws == null) targetReady && options != null && !remoteHomeSubmitting && !customUnavailable else cloudFileChecks == 0 && !cloudSubmitting && !ws.writing && (if (cloudDetail) ws.canContinue && !ws.followModelNeedsReview else ws.canChooseCreationModel),
                         canStartVoiceInput = targetReady && !composerSubmitting && !customUnavailable,
                         onAttachment = {
-                            if (canAddFiles) {
+                            if (canOpenMenu) {
                                 focusManager.clearFocus(); keyboardController?.hide(); showAttachmentMenu = true
                             } else toast(t("附件数量或大小超过限制"))
                         },
@@ -2524,7 +2600,7 @@ class MainActivity : ComponentActivity() {
                             focusManager.clearFocus(); keyboardController?.hide()
                             submitHomeTask()
                         },
-                        attachmentPreview = if (composerFiles.isEmpty()) null else {{
+                        attachmentPreview = if (tagged || composerFiles.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 2.dp, start = 8.dp, end = 2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 composerFiles.forEach { attachment -> AttachmentPreview(attachment) {
@@ -2550,12 +2626,22 @@ class MainActivity : ComponentActivity() {
                 if (cloudDetail) ComposerGenerationNotice() else Spacer(Modifier.height(12.dp))
             }
         }
-        LaunchedEffect(inputDestination, canAddFiles) {
-            if (!canAddFiles) showAttachmentMenu = false
+        LaunchedEffect(inputDestination, canOpenMenu) {
+            if (!canOpenMenu) showAttachmentMenu = false
         }
-        if (showAttachmentMenu && canAddFiles) {
+        if (confirmTextOnly && offerSchedule && ws != null) {
+            LobsterConfirmationDialog(scheduleTitle,
+                scheduleText("定时任务只会使用文字，附件不会带入。", "Scheduled tasks use text only. Attachments will stay in your draft."),
+                scheduleText("取消", "Cancel"), scheduleText("仅使用文字", "Use text only"),
+                { confirmTextOnly = false }, { confirmTextOnly = false; beginScheduleChat(ws, cloudDraft) })
+        }
+        if (showAttachmentMenu && canOpenMenu) {
             AttachmentMenuSheet(
                 showFiles = canAddFiles,
+                onSchedule = if (offerSchedule && ws != null) ({
+                    showAttachmentMenu = false
+                    if (cloudHomeFiles.isEmpty()) beginScheduleChat(ws, cloudDraft) else confirmTextOnly = true
+                }) else null,
                 onDismiss = { showAttachmentMenu = false },
                 onCamera = {
                     showAttachmentMenu = false
@@ -3316,6 +3402,7 @@ class MainActivity : ComponentActivity() {
         onAlbum: () -> Unit,
         onFile: () -> Unit,
         showFiles: Boolean = true,
+        onSchedule: (() -> Unit)? = null,
         initialSkills: Boolean = false,
         skillOptions: List<CloudSkill> = emptyList(),
         selectedSkills: Set<CloudSkill> = emptySet(),
@@ -3368,6 +3455,7 @@ class MainActivity : ComponentActivity() {
                                     AttachmentActionRow(t("照片与视频"), LobsterIconName.AttachmentPhoto) { AppAnalytics.record(RLogAction.FILE, "operation" to "pick", "page" to RLogContract.page(screen.name), "resource_source" to "photo"); onAlbum() }
                                     AttachmentActionRow(t("文件"), LobsterIconName.Paperclip) { AppAnalytics.record(RLogAction.FILE, "operation" to "pick", "page" to RLogContract.page(screen.name), "resource_source" to "file"); onFile() }
                                 }
+                                if (onSchedule != null) AttachmentActionRow(scheduleTitle, LobsterIconName.ActivitySchedule, onClick = onSchedule)
                                 if (skillOptions.isNotEmpty()) AttachmentActionRow(t("技能"), LobsterIconName.AttachmentSkill, skillsEditable, true, selectedSkills.size) { showSkills = true }
                             }
                         }
@@ -3801,12 +3889,36 @@ class MainActivity : ComponentActivity() {
 
     private fun AnalyticsOperation.blocked(reason: String) = record("local_result", "blocked", "reason_code" to reason)
 
+    private fun beginScheduleChat(ws: CloudWorkspace, text: String) {
+        if (workspace !== ws || !readForeground || screen !in setOf(Screen.HOME, Screen.SCHEDULES)) return
+        if (cloudSubmitting || remoteHomeSubmitting || cloudFileChecks != 0 || !ws.skillSelectionEditable) {
+            toast(scheduleText("请等待当前任务发送完成", "Wait for the current message to finish sending"))
+            return
+        }
+        cancelVoiceInput()
+        if (ws.supportsScheduleAgent) {
+            if (!ws.beginScheduleChat(text)) {
+                toast(scheduleText("暂时无法新建云端任务", "Cloud task creation is unavailable"))
+                return
+            }
+            cloudFileGeneration++
+            screen = Screen.HOME
+        } else if (ws.caps.offersSchedules) {
+            ws.openScheduleList(seed = text)
+            screen = Screen.SCHEDULES
+        }
+    }
+
     private fun sendCloudInput() {
         val ws = workspace ?: return
         val origin = screen
         val id = if (origin == Screen.CLOUD_DETAIL) ws.taskId ?: return else null
+        val tagged = scheduleTagged
+        val draftText = composerDraft
+        val files = if (tagged) emptyList() else cloudFiles.toList()
         val analytics = beginSubmit(if (id == null) "cloud_new" else "cloud_followup",
-            if (id == null) "new" else "continue", cloudDraft, cloudFiles.size)
+            if (id == null) "new" else "continue", draftText, files.size)
+        if (tagged && (!ws.supportsScheduleAgent || ws.creationMode != "standard")) return analytics.blocked("unavailable")
         if (cloudFileChecks > 0 || cloudSubmitting || ws.writing) return analytics.blocked("busy")
         if (id == null && !ws.canCreate) {
             analytics.blocked("model_unavailable")
@@ -3817,9 +3929,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (id != null && !ws.canContinue) return analytics.blocked("unavailable")
-        val text = cloudDraft
-        val files = cloudFiles.toList()
-        if (text.isBlank() && files.isEmpty()) return analytics.blocked("empty_input")
+        if (draftText.isBlank() && files.isEmpty()) return analytics.blocked("empty_input")
+        val text = if (tagged) scheduleTaggedPrompt(draftText) else draftText
         val attribution = AndroidAttribution.taskAttribution(this, user?.ownerId)
         analytics.record("dispatch", "started")
         ws.rejection = null
@@ -3827,16 +3938,22 @@ class MainActivity : ComponentActivity() {
         cloudSubmitting = true
         lifecycleScope.launch {
             try {
-                if (generation != cloudFileGeneration || workspace !== ws || screen != origin) return@launch analytics.blocked("target_changed")
+                if (generation != cloudFileGeneration || workspace !== ws || screen != origin ||
+                    tagged && (ws.scheduleDraft != draftText || !ws.supportsScheduleAgent)) return@launch analytics.blocked("target_changed")
                 val byteLimit = ws.fileByteLimit(id != null)
                 val target = ws.send(text, files.size, id, analytics, attribution) { index ->
                     withContext(Dispatchers.IO) { stageCloudAttachment(files[index], byteLimit) }
                 }
                 if (workspace === ws && screen == origin && cloudFileGeneration == generation) {
-                    if (cloudDraft == text) cloudDraft = ""
+                    if (tagged) {
+                        if (ws.scheduleDraft == draftText) ws.scheduleDraft = null
+                    } else if (composerDraft == draftText) composerDraft = ""
                     for (file in files) if (cloudFiles.remove(file) && file.temporary) file.uri?.let(::deleteTemporaryAttachment)
                     if (id == null) openCloudTask(target, Screen.HOME)
-                    else ws.refresh(target)
+                    else {
+                        ws.scheduleNavigation.runTarget = null
+                        ws.refresh(target)
+                    }
                 }
                 ws.list()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -4319,7 +4436,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        var pinned by remember(id) { mutableStateOf(true) }
+        val scheduledRun = ws.scheduleNavigation.runTarget?.takeIf { cloudOrigin == Screen.SCHEDULES }
+        val readingEarlier = scheduledRun != null && activeRunId != scheduledRun
+        var pinned by remember(id) { mutableStateOf(!readingEarlier) }
+        LaunchedEffect(readingEarlier) { if (!readingEarlier) pinned = true }
         var hasScrolled by remember(id) { mutableStateOf(false) }
         var pageBusy by remember(id) { mutableStateOf(false) }
         var userScrolling by remember(id) { mutableStateOf(false) }
@@ -4347,7 +4467,16 @@ class MainActivity : ComponentActivity() {
         }
         val showCloudBottom = showConversationReturnButton(id, list, hasScrolled, pinned)
         var positionedAtBottom by remember(id) { mutableStateOf(false) }
-        LaunchedEffect(id, list) {
+        fun goToLatest() {
+            ws.scheduleNavigation.runTarget = null
+            scope.launch {
+                list.stopScroll()
+                list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+                pinned = true
+            }
+        }
+        LaunchedEffect(id, list, readingEarlier) {
+            if (readingEarlier) return@LaunchedEffect
             snapshotFlow {
                 val layout = list.layoutInfo
                 val last = layout.visibleItemsInfo.lastOrNull()
@@ -4507,8 +4636,14 @@ class MainActivity : ComponentActivity() {
                         onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
             }
         }, bottomBar = {
-            if (ws.active || ws.canContinue) Composer()
-            else if (ws.snapshot == null && error == null) {
+            Column {
+                if (readingEarlier && ws.snapshot != null) {
+                    ScheduleRunNavigation(ws, scheduledRun, list, timeline, readForeground && !drawerOpen && !pageBusy,
+                        onLocated = { pinned = false; hasScrolled = true }, onLatest = ::goToLatest)
+                }
+                if (ws.active || ws.canContinue) Composer()
+            }
+            if (!ws.active && !ws.canContinue && ws.snapshot == null && error == null) {
                 val summary = ws.tasks.firstOrNull { it.field("id") == id }
                 if (summary != null && (summary.optJSONObject("run")?.cloudActive() == true ||
                     summary.optBoolean("canContinue") && summary.field("recoveryState") in setOf(null, "ready"))) {
@@ -4525,7 +4660,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }) { padding ->
-            if (pendingQuestion != null && !drawerOpen && !deferred && !menu && !files && confirmVersion == null &&
+            if (!readingEarlier && pendingQuestion != null && !drawerOpen && !deferred && !menu && !files && confirmVersion == null &&
                 shareRequest == null && !showAttachmentMenu && !showHomeModelPicker) {
                 val choices = pendingQuestion.cloudRows("options")
                 val policy = pendingQuestion.optJSONObject("inputPolicy")
@@ -4579,6 +4714,16 @@ class MainActivity : ComponentActivity() {
                     val render: @Composable (CloudTimelineRow) -> Unit = { entry ->
                         val row = entry.item
                         when (entry.section) {
+                        SCHEDULE_CARD_SECTION -> entry.scheduleCard?.let { card ->
+                            CloudScheduleAgentCard(ws, card, visible = !drawerOpen && !menu && !files && !cloudSubmitting &&
+                                !pageBusy && readForeground && screen == Screen.CLOUD_DETAIL && ws.caps.offersSchedules &&
+                                !readingEarlier && !showAttachmentMenu && !showHomeModelPicker && confirmVersion == null && shareRequest == null) { scheduleId ->
+                                if (workspace === ws && ws.taskId == id && screen == Screen.CLOUD_DETAIL) {
+                                    ws.openScheduleList(detail = scheduleId)
+                                    screen = Screen.SCHEDULES
+                                }
+                            }
+                        }
                         "messages" -> {
                         val mid = row.getString("messageId")
                         val run = ws.run?.takeIf { it.field("id") == row.field("runId") } ?: ws.runs[row.field("runId")]
@@ -4706,13 +4851,7 @@ class MainActivity : ComponentActivity() {
             }
                 if (historySection != null) PullToRefreshDefaults.Indicator(state = pull, isRefreshing = pageBusy, modifier = Modifier.align(Alignment.TopCenter).padding(top = padding.calculateTopPadding()))
                 if (showCloudBottom) {
-                    ConversationBottomButton(Modifier.align(Alignment.BottomCenter)) {
-                        scope.launch {
-                            list.stopScroll()
-                            list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
-                            pinned = true
-                        }
-                    }
+                    ConversationBottomButton(Modifier.align(Alignment.BottomCenter)) { goToLatest() }
                 }
             }
         }
@@ -5839,7 +5978,7 @@ class MainActivity : ComponentActivity() {
             onPrivacy = { openPolicy("个人信息处理规则", BuildConfig.PRIVACY_URL) },
             onTerms = { openPolicy("服务协议", BuildConfig.TERMS_URL) },
             onContinue = { loginCodeError = null; screen = Screen.LOGIN_PHONE },
-            onClose = { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME },
+            onClose = { loginConsentPrompt.value = false; profileLoginReturn = null; scheduleAfterLogin = false; checkInLoginEnvironment = null; screen = Screen.HOME },
             consentPrompt = loginConsentPrompt, language = languageStore.language, allowsDismissal = !requiresLogin)
     }
 
@@ -7924,10 +8063,12 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun ConversationUserBubble(
-        text: String, messageId: String,
+        rawText: String, messageId: String,
         modifier: Modifier = Modifier, content: @Composable () -> Unit,
     ) {
         var menu by remember(messageId) { mutableStateOf(false) }
+        val taggedText = if (LocalCloudMessageSnapshot.current) untagSchedulePrompt(rawText) else null
+        val text = taggedText ?: rawText
         val bubble = if (isLobsterInDarkTheme()) Color(0xFF222635) else Color(0xFFF2F3F8)
         val copy = { copyConversationMessage(messageId, text, userMessage = true) }
         val actions = if (text.isEmpty()) Modifier else Modifier
@@ -7940,6 +8081,7 @@ class MainActivity : ComponentActivity() {
             Box {
                 Column(actions.background(bubble, RoundedCornerShape(20.dp)).padding(horizontal = 15.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (taggedText != null) ScheduleBubbleLabel()
                     if (text.isNotEmpty()) androidx.compose.material3.Text(text, style = LobsterTypography.Body,
                         color = conversationTextColor())
                     content()
@@ -12480,7 +12622,9 @@ class MainActivity : ComponentActivity() {
                                 analytics.loginSucceeded()
                                 feedbackState.configure(it.ownerId)
                                 FeedbackDiagnostics.configure(applicationContext, it.ownerId)
-                                screen = profileLoginReturn?.takeIf { target -> target.first == it.ownerId }?.second ?: Screen.HOME
+                                screen = if (scheduleAfterLogin) Screen.SCHEDULES
+                                    else profileLoginReturn?.takeIf { target -> target.first == it.ownerId }?.second ?: Screen.HOME
+                                scheduleAfterLogin = false
                                 profileLoginReturn = null
                                 if (checkInLoginEnvironment === AppConfiguration.capture()) checkInLoginReturnRevision++
                                 checkInLoginEnvironment = null
@@ -12493,6 +12637,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearSignedInState(logoutProvider: Boolean = true) {
+        workspace?.resetSchedules(deleted = !logoutProvider)
+        scheduleAfterLogin = false
         searchReturnSession = null
         searchReturnScreen = Screen.HOME
         taskSearchState = TaskSearchState()
@@ -12776,7 +12922,12 @@ class MainActivity : ComponentActivity() {
                     openRemoteSession(previous, searchReturnDetailOrigin, userInitiated = false)
                 else screen = searchReturnScreen.takeUnless { it == Screen.TASK_SEARCH || it == Screen.SESSION_DETAIL } ?: Screen.HOME
             }
-            Screen.CLOUD_DETAIL -> { resetCloudInput(); screen = cloudOrigin }
+            Screen.CLOUD_DETAIL -> {
+                resetCloudInput(clearHome = false)
+                workspace?.scheduleNavigation?.runTarget = null
+                screen = cloudOrigin
+            }
+            Screen.SCHEDULES -> screen = Screen.HOME
             Screen.SESSION_DETAIL -> leaveRemoteSessionDetail()
             Screen.PROFILE_PURCHASE -> screen = purchaseReturnScreen.takeUnless {
                 it == Screen.SESSION_DETAIL && selectedSession == null
@@ -12789,7 +12940,7 @@ class MainActivity : ComponentActivity() {
                 else { feedbackState.reset(); screen = Screen.PROFILE_HELP }
             }
             Screen.LEGAL_DOCUMENT -> closeLegalDocument()
-            Screen.LOGIN_METHOD -> if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME }
+            Screen.LOGIN_METHOD -> if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; scheduleAfterLogin = false; checkInLoginEnvironment = null; screen = Screen.HOME }
             Screen.LOGIN_PHONE -> screen = Screen.LOGIN_METHOD
             Screen.LOGIN_CODE -> confirmLeaveCode()
         }

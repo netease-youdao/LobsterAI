@@ -22,7 +22,11 @@ struct AppRootView: View {
              navigation.destination == .search || navigation.destination == .schedules)
     }
     @StateObject private var schedules = CloudScheduleStore()
-    @State private var scheduleSeed: String?
+    @State private var scheduleAgent: ScheduleAgentDraft?
+    @State private var scheduleEntry: (identity: UUID, text: String)?
+    private var scheduleSeed: String? {
+        scheduleEntry?.identity == cloud.identityGeneration ? scheduleEntry?.text : nil
+    }
     @StateObject private var cloud = CloudWorkspace()
     @ObservedObject private var appearance = AppAppearanceStore.shared
     @ObservedObject private var agentPinStore = DrawerAgentPinStore.shared
@@ -455,7 +459,8 @@ struct AppRootView: View {
                 == next.map { RemoteAuthService.ownerKey(for: $0) }
         }) { user in
             schedules.reset(deleted: loginClient.isClosingAccount)
-            scheduleSeed = nil
+            scheduleEntry = nil
+            scheduleAgent = nil
             cloud.configure(user)
             let owner = user.map { RemoteAuthService.ownerKey(for: $0) }
             if dailyCheckInOwner != owner {
@@ -496,7 +501,8 @@ struct AppRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: AppConfiguration.environmentWillChange)) { _ in
             schedules.reset()
-            scheduleSeed = nil
+            scheduleEntry = nil
+            scheduleAgent = nil
             cloud.configure(nil)
             remoteRealtime.stop()
             remoteCoordinator.stopAndClearAuthentication()
@@ -592,6 +598,7 @@ struct AppRootView: View {
         .onChange(of: navigation.destination) { destination in
             sessionListMenu = nil
             listDeleteConfirmation = nil
+            if !navigation.showsSchedules { scheduleEntry = nil }
             cloud.browsingTaskHistory = navigation.showsHistory && historyUsesCloud
             remoteSessionsViewModel.setHistoryCatalogVisible(destination == .history && !historyUsesCloud)
             if !navigation.showsAgentSpace && resolvedDrawerTaskFilter.scopedAgent == nil {
@@ -606,7 +613,16 @@ struct AppRootView: View {
             os_log("Business navigation changed; route=%{public}@", log: AppLog.renderer, type: .info, route)
         }
         .onChange(of: cloud.capabilities?.features.scheduledTasks) { enabled in
-            if enabled != true { schedules.suspend(privacy: true) }
+            if enabled != true {
+                scheduleEntry = nil
+                navigation.pendingScheduleDetail = nil
+                schedules.suspend(privacy: true)
+            }
+        }
+        .onChange(of: cloud.identityGeneration) { identity in
+            if scheduleEntry?.identity != identity { scheduleEntry = nil }
+            if scheduleAgent?.identity != identity { scheduleAgent = nil }
+            if navigation.pendingScheduleDetail?.identity != identity { navigation.pendingScheduleDetail = nil }
         }
         .onChange(of: cloud.capabilities?.environmentId) { environmentId in
             if environmentId != nil && loginClient.isLoggedIn && !cloud.hasLoadedTasks {
@@ -758,7 +774,7 @@ struct AppRootView: View {
                          creditsBalance: profileViewModel.content.creditsBalance,
                          openCredits: openCreditsFromHome,
                          openLogin: { loginClient.login { _ in } },
-                         drawerBadgeState: homeDrawerBadgeState)
+                         drawerBadgeState: homeDrawerBadgeState, scheduleAgent: $scheduleAgent)
                     .environment(\.scheduleCreation, { text in openSchedules(seed: text) })
                     .homeDailyCheckInFeedback(
                         isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
@@ -772,8 +788,9 @@ struct AppRootView: View {
                     CloudScheduleView(store: schedules, cloud: cloud,
                                       active: navigation.destination == .schedules && appIsActive && !overlaysCoverReadContent && !isDrawerPresented,
                                       seed: scheduleSeed, drawer: openDrawer,
-                                      home: { scheduleSeed = nil; navigation.select(.home) },
-                                      open: openScheduledResult)
+                                      home: { scheduleEntry = nil; navigation.select(.home) },
+                                      open: openScheduledResult, composeSchedule: composeSchedule,
+                                      requestedDetail: $navigation.pendingScheduleDetail)
                         .id(cloud.identityGeneration)
                         .disabled(profileCoversRoot || navigation.destination != .schedules)
                         .allowsHitTesting(!profileCoversRoot && navigation.destination == .schedules)
@@ -866,7 +883,12 @@ struct AppRootView: View {
                 if loginClient.isLoggedIn, cloud.showsTaskDetail, let task = cloud.openedTask {
                     CloudTaskDetailView(cloud: cloud, isActive: navigation.showsConversation && !isPresentingOverlay, usesDrawer: navigation.conversationUsesDrawer,
                                      leadingAction: navigation.conversationUsesDrawer ? openDrawer : closeCloudDetail,
-                                     scheduleTarget: navigation.scheduleReturn?.runID)
+                                     scheduleTarget: navigation.scheduleReturn?.runID,
+                                     scheduleVisible: appIsActive && !isDrawerPresented && !overlaysCoverReadContent &&
+                                         cloud.capabilities?.features.scheduledTasks == true,
+                                     showSchedule: { [identity = cloud.identityGeneration] id in
+                                         showSchedule(id, taskID: task.id, identity: identity)
+                                     })
                         .id(task.id)
                         .opacity(navigation.showsConversation || navigation.isSearchBackdrop(.conversation(.drawer)) ? 1 : 0)
                         .disabled(profileCoversRoot || !navigation.showsConversation)
@@ -1570,20 +1592,54 @@ struct AppRootView: View {
         return cloud.discovery != .unsupported
     }
 
+    private func composeSchedule(_ text: String) {
+        guard navigation.destination == .schedules, appIsActive, !overlaysCoverReadContent,
+              !isDrawerPresented, loginClient.isLoggedIn, cloud.capabilities?.supportsScheduleAgent == true else { return }
+        guard cloud.canSwitchLocation, !cloud.sending, !cloud.hasPendingTurn, cloud.pendingControl == nil else {
+            schedules.notice = L10n.text("cloud.schedule.agentTag.busy")
+            return
+        }
+        if !cloud.isCloud { cloud.selectCloud(true) }
+        cloud.selectCreationMode("standard")
+        guard cloud.isCloud, cloud.creationMode == "standard" else {
+            schedules.notice = L10n.text("cloud.schedule.unavailable")
+            return
+        }
+        navigationRequest = UUID()
+        homeViewModel.voiceInput.cancel()
+        scheduleAgent = ScheduleAgentDraft(identity: cloud.identityGeneration, text: text)
+        navigation.select(.home)
+    }
+
+    private func showSchedule(_ id: String, taskID: String, identity: UUID) {
+        guard navigation.showsConversation, appIsActive, !overlaysCoverReadContent, !isDrawerPresented,
+              cloud.showsTaskDetail, cloud.openedTask?.id == taskID, cloud.identityGeneration == identity,
+              loginClient.isLoggedIn, cloud.capabilities?.features.scheduledTasks == true,
+              CloudWorkspace.validID(id) else { return }
+        navigationRequest = UUID()
+        scheduleEntry = nil
+        schedules.filter = nil
+        schedules.results = false
+        if schedules.detailID != nil { schedules.closeDetail() }
+        navigation.showScheduleDetail(id, identity: identity)
+    }
+
     private func openSchedules(seed: String? = nil) {
         closeDrawer()
         let request = UUID()
         navigationRequest = request
         let revision = AppConfiguration.requestRevision
+        let identity = cloud.identityGeneration
         loginClient.checkAndLogin { result in
             guard navigationRequest == request, revision == AppConfiguration.requestRevision,
+                  seed == nil || identity == cloud.identityGeneration,
                   case .success = result, loginClient.isLoggedIn, showsScheduleEntry else { return }
             if navigation.destination != .schedules {
                 schedules.filter = nil
                 schedules.results = false
                 if schedules.detailID != nil { schedules.closeDetail() }
             }
-            scheduleSeed = seed
+            scheduleEntry = seed.map { (identity, $0) }
             navigation.select(.schedules)
         }
     }

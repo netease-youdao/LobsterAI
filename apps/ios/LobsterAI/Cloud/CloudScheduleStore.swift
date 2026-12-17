@@ -189,6 +189,7 @@ extension RemoteAPIError {
     private var detailLoading = false
     private var needsRefresh = false
     private var feedNeedsRefresh = false
+    private var prefetchResults = true
     private var monitor: NWPathMonitor?
     private var refreshWork: DispatchWorkItem?
     private var retryAfter: TimeInterval = 0
@@ -278,13 +279,14 @@ extension RemoteAPIError {
         refreshPlan = ScheduleRefreshPlan()
     }
 
-    func enter(_ cloud: CloudWorkspace) {
+    func enter(_ cloud: CloudWorkspace, prefetchResults: Bool = true) {
         guard cloud.capabilities?.features.scheduledTasks == true else { return }
         if stamp != cloud.identityGeneration {
             reset()
             stamp = cloud.identityGeneration
         }
         workspace = cloud
+        self.prefetchResults = prefetchResults
         if taskRetirement == nil {
             taskRetirement = cloud.taskRetired.sink { [weak self] id in
                 guard let self else { return }
@@ -300,7 +302,8 @@ extension RemoteAPIError {
             failure = L10n.text("cloud.auth.unavailable")
             return
         }
-        if journal == nil {
+        // The conversation and the list share the account's write journal.
+        if journal == nil || (!visible && submitting.isEmpty) {
             do {
                 journalOwner = cloud.scheduleOwner
                 let value = try ScheduleJournal(key: key, owner: journalOwner)
@@ -442,7 +445,7 @@ extension RemoteAPIError {
                 // Warm the first page only after the list confirms access. Later
                 // list refreshes defer the hidden feed until the user selects it.
                 self.feedNeedsRefresh = true
-                if self.results || (!self.feed.loaded && self.feed.failure == nil) {
+                if self.results || (self.prefetchResults && !self.feed.loaded && self.feed.failure == nil) {
                     self.loadPage(history: false)
                 }
             case .failure(let error):
@@ -615,6 +618,18 @@ extension RemoteAPIError {
         }, completion: completion)
     }
 
+    func interpret(_ request: ScheduleChatRequest, completion: @escaping (Result<ScheduleInterpretation,RemoteAPIError>) -> Void) {
+        guard visible, online, supported, uptime >= retryAfter, policy?.supportsDialogInterpretation == true else {
+            completion(.failure(.invalidConfiguration)); return
+        }
+        post("schedules/interpret", request) { (result: Result<ScheduleInterpretation,RemoteAPIError>) in
+            // Interpretation has its own quota. Exhausting it must not block pause or manual creation.
+            if case .failure(let error) = result, case .server(let status, _, _, _) = error,
+               status == 401 || status == 403 { self.failed(error) }
+            completion(result)
+        }
+    }
+
     func preview(_ rule: ScheduleRule, completion: @escaping (Result<SchedulePreview,RemoteAPIError>) -> Void) {
         guard online, uptime >= retryAfter else { completion(.failure(.invalidConfiguration)); return }
         post("schedules/preview", SchedulePreviewRequest(rule: rule)) { (result: Result<SchedulePreview,RemoteAPIError>) in
@@ -674,7 +689,7 @@ extension RemoteAPIError {
         }
     }
 
-    func check(_ intent: ScheduleIntent) {
+    func check(_ intent: ScheduleIntent, resolved: ((ScheduleResolution) -> Void)? = nil) {
         guard visible, online, supported, uptime >= retryAfter, pending.contains(where: { $0.id == intent.id }),
               submitting.insert(intent.id).inserted else { return }
         post("schedule-requests/" + intent.id + "/resolve", intent.check) { [weak self] (result: Result<ScheduleResolution,RemoteAPIError>) in
@@ -684,7 +699,8 @@ extension RemoteAPIError {
                 self.settle(intent, receipt: value.receipt)
                 if value.resolution == "closed", intent.body?.prompt != nil { self.closedDraft = intent }
                 self.notice = value.receipt == nil ? L10n.text("cloud.schedule.closed") : L10n.text("cloud.schedule.applied")
-                if self.visible, let receipt = value.receipt, receipt.resourceState != "deleted",
+                if let resolved { resolved(value) }
+                else if self.visible, let receipt = value.receipt, receipt.resourceState != "deleted",
                    intent.operation == .runNow || intent.operation == .create {
                     if intent.operation == .create && !self.results { self.filter = nil }
                     self.showDetail(receipt.scheduleId, focus: receipt.occurrenceId)

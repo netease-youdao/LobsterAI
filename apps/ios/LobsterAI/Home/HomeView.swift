@@ -145,6 +145,7 @@ struct HomeView: View {
     var openCredits: (() -> Void)? = nil
     var openLogin: (() -> Void)? = nil
     var drawerBadgeState: HomeDrawerBadgeState = .none
+    var scheduleAgent: Binding<ScheduleAgentDraft?> = .constant(nil)
 
     var body: some View {
         HomeMainContent(
@@ -160,7 +161,8 @@ struct HomeView: View {
             creditsBalance: creditsBalance,
             openCredits: openCredits,
             openLogin: openLogin,
-            drawerBadgeState: drawerBadgeState
+            drawerBadgeState: drawerBadgeState,
+            scheduleAgent: scheduleAgent
         )
         .background(LobsterTheme.Colors.surface.edgesIgnoringSafeArea(.all))
         .accentColor(LobsterTheme.Colors.accent)
@@ -192,6 +194,7 @@ private struct HomeMainContent: View {
     var openCredits: (() -> Void)? = nil
     var openLogin: (() -> Void)? = nil
     var drawerBadgeState: HomeDrawerBadgeState = .none
+    @Binding var scheduleAgent: ScheduleAgentDraft?
     @State private var attachments: [HomeAttachment] = []
     @State private var cloudDraftID = UUID()
     @State private var submittedCloudAttachments = Set<UUID>()
@@ -340,7 +343,14 @@ private struct HomeMainContent: View {
                         .frame(maxWidth: .infinity)
                         .transition(self.reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
-                    if !duo || self.dockedKeyboardFrame.isNull {
+                    if let tag = activeSchedule {
+                        ScheduleAgentSuggestions(showExamples: tag.text.isEmpty) { example in
+                            guard scheduleAgent?.id == tag.id, scheduleAgent?.text.isEmpty == true else { return }
+                            scheduleAgent?.text = example
+                            composerFocusRequest += 1
+                        }
+                        .modifier(HomeKeyboardDismissArea())
+                    } else if !duo || self.dockedKeyboardFrame.isNull {
                     HomeWorkspace(
                         content: self.viewModel.content,
                         showsRecommendations: self.dockedKeyboardFrame.isNull,
@@ -369,26 +379,29 @@ private struct HomeMainContent: View {
                     let desktopAgentReady = self.desktopAvailability.canSendTask && (customAgent?.canCreate ?? true)
                     let lockedPlaceholder = self.desktopInputLockedPlaceholder
                     TaskComposer(
-                        draft: self.$viewModel.draft,
-                        placeholder: customAgent.map { L10n.text("agentSpace.composer.placeholder", $0.name) } ?? self.viewModel.content.inputPlaceholder,
+                        draft: composerDraft,
+                        placeholder: composerPlaceholder(customAgent),
                         voiceInput: self.viewModel.voiceInput,
-                        attachments: self.$attachments,
+                        attachments: activeSchedule == nil ? self.$attachments : .constant([]),
                         canSend: cloud.isCloud ? (!cloud.waitingForFreshCatalog && !cloud.creationPaused && !cloud.sending && !cloud.hasPendingTurn && cloud.pendingControl == nil && !isPreparingAttachments && !cloud.transferring) : (desktopAgentReady && !self.isPreparingAttachments && !self.remoteSessionsViewModel.isSubmittingCommand),
                         canStartVoiceInput: (cloud.isCloud || (desktopAgentReady && lockedPlaceholder == nil)) && !self.isPreparingAttachments && !self.remoteSessionsViewModel.isSubmittingCommand,
                         onEditingEnded: {},
                         toggleAttachmentMenu: self.toggleAttachmentMenu,
                         submitRemoteTask: self.submitHomeTask,
                         stopControl: nil,
+                        scheduleTag: activeSchedule == nil ? nil : AnyView(ScheduleAgentTag(remove: removeScheduleTag)),
                         analyticsPage: cloud.isCloud ? "cloud_new" : "new_task",
+                        showsAttachmentButton: activeSchedule == nil,
                         progressLabel: cloud.isCloud && (isPreparingAttachments || cloud.hasPendingTurn) ? L10n.text("cloud.turn.sending") : nil,
-                        contextHeader: AnyView(self.composerContextHeader(desktopAgent: desktopAgent)),
+                        contextHeader: activeSchedule == nil ? AnyView(self.composerContextHeader(desktopAgent: desktopAgent)) : nil,
                         inlineModelChip: AnyView(self.homeInlineModelChip),
                         focusRequestToken: self.composerFocusRequest,
                         inputLockedPlaceholder: lockedPlaceholder,
                         onLockedTap: self.handleLockedComposerTap
                     )
+                    .id(activeSchedule?.id)
                     .disabled(isAttachmentMenuPresented)
-                    ComposerGenerationNotice(showsNotice: false)
+                    ComposerGenerationNotice(text: L10n.text("cloud.schedule.agentTag.notice"), showsNotice: activeSchedule != nil)
                         .modifier(HomeKeyboardDismissArea())
                 }
             }
@@ -405,14 +418,14 @@ private struct HomeMainContent: View {
                     schedule: cloud.isCloud && cloud.capabilities?.features.scheduledTasks == true ? {
                         dismissAttachmentMenu()
                         viewModel.voiceInput.cancel()
-                        if attachments.isEmpty { createSchedule(viewModel.draft) }
+                        if attachments.isEmpty { addScheduleTag() }
                         else { confirmTextOnly = true }
                     } : nil
                 ),
                 alignment: .bottomLeading
             )
             .alert(L10n.text("cloud.schedule.textOnly"), isPresented: $confirmTextOnly) {
-                Button(L10n.text("cloud.schedule.useText")) { createSchedule(viewModel.draft) }
+                Button(L10n.text("cloud.schedule.useText")) { addScheduleTag() }
                 Button(L10n.text("common.cancel"), role: .cancel) {}
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -495,10 +508,15 @@ private struct HomeMainContent: View {
             submittedCloudAttachments = []
             cloud.abandonUploads(cloudDraftID)
             cloudDraftID = UUID()
-            if cloud.isCloud && viewModel.draft == accepted { viewModel.draft = "" }
+            if scheduleAgent?.request(for: cloud.identityGeneration) == accepted {
+                scheduleAgent = nil
+            } else if cloud.isCloud && viewModel.draft == accepted {
+                viewModel.draft = ""
+            }
             DispatchQueue.main.async { cloud.clearAcceptedText() }
         }
         .onChange(of: newTaskGeneration) { _ in
+            scheduleAgent = nil
             cloud.rejectedTurn = nil
             if let catalog = cloud.catalog { cloud.selectCreationMode(catalog.defaultMode) }
             cloud.abandonUploads(cloudDraftID)
@@ -519,6 +537,7 @@ private struct HomeMainContent: View {
         .onChange(of: isLoggedIn) { loggedIn in
             if !loggedIn { activeConfigurationPicker = nil }
         }
+        .onChange(of: cloud.isCloud) { if !$0 { scheduleAgent = nil } }
         .onAppear { refreshHomeFallbackMetadata() }
         .onChange(of: remoteSessionsViewModel.selectedCreateDevice?.deviceId) { _ in
             refreshHomeFallbackMetadata()
@@ -803,7 +822,55 @@ private struct HomeMainContent: View {
         Keyboard.dismiss(source: .quickActionSelected)
     }
 
+    private var activeSchedule: ScheduleAgentDraft? {
+        guard isLoggedIn, cloud.isCloud, scheduleAgent?.identity == cloud.identityGeneration else { return nil }
+        return scheduleAgent
+    }
+
+    private var composerDraft: Binding<String> {
+        guard let tag = activeSchedule else { return $viewModel.draft }
+        return Binding(get: { scheduleAgent?.id == tag.id ? scheduleAgent?.text ?? "" : "" }, set: { value in
+            if scheduleAgent?.id == tag.id { scheduleAgent?.text = value }
+        })
+    }
+
+    private func composerPlaceholder(_ customAgent: HomeActiveAgentInfo?) -> String {
+        if activeSchedule != nil { return L10n.text("cloud.schedule.dialogPlaceholder") }
+        return customAgent.map { L10n.text("agentSpace.composer.placeholder", $0.name) } ?? viewModel.content.inputPlaceholder
+    }
+
+    private func addScheduleTag() {
+        guard isLoggedIn, cloud.isCloud, cloud.capabilities?.features.scheduledTasks == true else { return }
+        guard cloud.capabilities?.supportsScheduleAgent == true else {
+            createSchedule(viewModel.draft)
+            return
+        }
+        cloud.selectCreationMode("standard")
+        guard cloud.creationMode == "standard", !cloud.hasPendingTurn, !cloud.sending, !isPreparingAttachments else {
+            reportAttachmentError(title: L10n.text("cloud.schedule.title"), message: L10n.text("cloud.schedule.agentTag.busy"))
+            return
+        }
+        scheduleAgent = ScheduleAgentDraft(identity: cloud.identityGeneration, text: viewModel.draft)
+    }
+
+    private func removeScheduleTag() {
+        guard let tag = activeSchedule else { return }
+        viewModel.voiceInput.cancel()
+        if viewModel.draft.isEmpty && attachments.isEmpty { viewModel.draft = tag.text }
+        scheduleAgent = nil
+    }
+
     private func submitHomeTask(_ text: String, hasAttachments: Bool, analytics: AnalyticsOperation) -> Bool {
+        if let tag = scheduleAgent {
+            guard isLoggedIn, cloud.isCloud, !hasAttachments, cloud.creationMode == "standard",
+                  cloud.capabilities?.supportsScheduleAgent == true, text == tag.text,
+                  let message = tag.request(for: cloud.identityGeneration) else {
+                reportAttachmentError(title: L10n.text("cloud.schedule.title"), message: L10n.text("cloud.schedule.unavailable"))
+                return false
+            }
+            guard cloud.canCreate else { activeConfigurationPicker = .cloudModel; return false }
+            return cloud.create(text: message, analytics: analytics)
+        }
         if cloud.isCloud {
             guard !cloud.sending, !cloud.hasPendingTurn, cloud.pendingControl == nil else { return false }
             guard cloud.canCreate else {
@@ -2451,6 +2518,79 @@ private struct HomeKeyboardDismissArea: ViewModifier {
     }
 }
 
+private struct ScheduleAgentTag: View {
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: remove) {
+                HStack(spacing: 5) {
+                    LobsterIcon(.activitySchedule, size: 16)
+                    Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 14, weight: .medium)
+                    LobsterIcon(.close, size: 14)
+                }
+                .foregroundColor(LobsterTheme.Colors.accent)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Capsule().fill(LobsterTheme.Colors.accent.opacity(0.1)))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(LobsterScalePressStyle())
+            .accessibilityIdentifier("composer.schedule.tag")
+            .accessibilityLabel(Text(L10n.text("cloud.schedule.agentTag.remove")))
+            Spacer(minLength: 0)
+            Label(L10n.text("cloud.target.title"), systemImage: "cloud")
+                .lobsterFont(size: 13)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .lineLimit(1)
+        }
+    }
+}
+
+private struct ScheduleAgentSuggestions: View {
+    let showExamples: Bool
+    let choose: (String) -> Void
+    @Environment(\.sizeCategory) private var sizeCategory
+
+    var body: some View {
+        let examples = [L10n.text("cloud.schedule.example1"), L10n.text("cloud.schedule.example2"),
+                        L10n.text("cloud.schedule.example3")]
+        GeometryReader { proxy in
+            if showExamples {
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(examples.indices, id: \.self) { index in
+                            let example = examples[index]
+                            if index > 0 { Divider() }
+                            Button { choose(example) } label: {
+                                HStack(spacing: 12) {
+                                    Text(example).lobsterFont(size: 15)
+                                        .multilineTextAlignment(.leading)
+                                        .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "arrow.down.left").accessibilityHidden(true)
+                                }
+                                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                                .padding(.vertical, 6).frame(minHeight: 46)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(LobsterScalePressStyle())
+                            .accessibilityIdentifier("composer.schedule.example.\(index)")
+                            .accessibilityHint(Text(L10n.text("cloud.schedule.agentTag.fill")))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
+                    .padding(.horizontal, HomeVisualMetrics.horizontalPadding)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .bottom)
+                }
+            }
+        }
+    }
+}
+
 private struct HomeActiveAgentInfo: Equatable {
     let id: String
     let name: String
@@ -3630,6 +3770,8 @@ struct TaskComposer: View {
     let submitRemoteTask: (String, Bool, AnalyticsOperation) -> Bool
     let stopControl: TaskComposerStopControl?
     var draftAction: DraftAction?
+    var scheduleTag: AnyView?
+    private var composerTag: AnyView? { scheduleTag ?? draftAction?.tag }
     var analyticsPage: String = "new_task"
     var showsAttachmentButton = true
     var skillSelection: ComposerSkillSelection? = nil
@@ -3672,7 +3814,7 @@ struct TaskComposer: View {
     }
 
     private var reservedComposerHeight: CGFloat {
-        220 + (contextHeader == nil ? 0 : 38) + (draftAction == nil ? 0 : 44) + (attachments.isEmpty ? 0 : 80)
+        220 + (contextHeader == nil ? 0 : 38) + (composerTag == nil ? 0 : 44) + (attachments.isEmpty ? 0 : 80)
     }
 
     private var skillFont: UIFont { LobsterTypography.secondaryBody.uiFont(at: skillFontSize) }
@@ -3780,8 +3922,8 @@ struct TaskComposer: View {
 
     private var composerBody: some View {
         VStack(spacing: 0) {
-            if let draftAction {
-                draftAction.tag
+            if let composerTag {
+                composerTag
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -3961,7 +4103,7 @@ struct TaskComposer: View {
     }
 
     private var showsExpandedEditor: Bool {
-        composerLayout.isExpanded || ((draftAction != nil || showsVoiceDraftPreview) && !draft.isEmpty)
+        composerLayout.isExpanded || ((composerTag != nil || showsVoiceDraftPreview) && !draft.isEmpty)
     }
 
     private var inlineEditorHeight: CGFloat {
@@ -3972,7 +4114,7 @@ struct TaskComposer: View {
     }
 
     private var showsExpandButton: Bool {
-        (composerLayout.isExpanded || draftAction != nil) && editorHeight >= maximumEditorHeight
+        (composerLayout.isExpanded || composerTag != nil) && editorHeight >= maximumEditorHeight
     }
 
     private func updateEditorViewport(from notification: Notification) {
@@ -4019,7 +4161,7 @@ struct TaskComposer: View {
                         maximumHeight: maximumEditorHeight,
                         reservesResizeButton: showsExpandButton && !isVoiceDictating,
                         allowsFocus: isContentEnabled && !isBodyInputLocked && !isExpanded && !isVoiceDictating && !isPreparingVoiceInput,
-                        allowsUnfocusedScroll: (draftAction != nil || showsVoiceDraftPreview) && !draft.isEmpty && !isVoiceDictating,
+                        allowsUnfocusedScroll: (composerTag != nil || showsVoiceDraftPreview) && !draft.isEmpty && !isVoiceDictating,
                         onEditingEnded: onEditingEnded,
                         onSubmit: submit,
                         inputSession: editorInput
@@ -4135,7 +4277,8 @@ struct TaskComposer: View {
     private var expandedEditor: some View {
         VStack(spacing: 0) {
             HStack {
-                Spacer()
+                if let scheduleTag { scheduleTag }
+                else { Spacer() }
                 resizeButton(expanded: true) { isExpanded = false }
                     .offset(x: 8, y: -8)
             }
