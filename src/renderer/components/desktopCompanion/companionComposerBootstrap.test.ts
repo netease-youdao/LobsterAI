@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { agentService } from '../../services/agent';
+import { applyAppConfigToStore } from '../../services/appConfigModels';
 import { authService } from '../../services/auth';
+import { configService } from '../../services/config';
 import { THEME_APPEARANCE_STORAGE_KEY, THEME_ID_STORAGE_KEY } from '../../theme/engine/theme-manager';
 import { bootstrapCompanionComposer, refreshCompanionComposer } from './companionComposerBootstrap';
 import { observeCompanionTheme, synchronizeCompanionTheme } from './companionTheme';
@@ -8,6 +11,7 @@ import { observeCompanionTheme, synchronizeCompanionTheme } from './companionThe
 const mocks = vi.hoisted(() => ({
   config: { theme: 'light', themeId: 'classic-light', language: 'zh' },
   updateConfig: vi.fn(async () => {}),
+  accountGeneration: 0,
 }));
 
 vi.mock('../../services/config', () => ({ configService: {
@@ -17,9 +21,13 @@ vi.mock('../../services/config', () => ({ configService: {
 } }));
 vi.mock('../../services/appConfigModels', () => ({ applyAppConfigToStore: vi.fn() }));
 vi.mock('../../services/agent', () => ({ agentService: { loadAgents: vi.fn(async () => {}) } }));
-vi.mock('../../services/auth', () => ({ authService: { refreshAuthState: vi.fn(async () => {}) } }));
+vi.mock('../../services/auth', () => ({ authService: {
+  hydrateCachedSnapshot: vi.fn(async () => {}),
+  refreshAuthState: vi.fn(async () => {}),
+} }));
 vi.mock('../../services/cowork', () => ({ coworkService: { loadConfig: vi.fn(async () => {}) } }));
 vi.mock('../../services/i18n', () => ({ i18nService: { initialize: vi.fn(async () => {}), setLanguage: vi.fn() } }));
+vi.mock('../../store', () => ({ store: { getState: () => ({ auth: { accountGeneration: mocks.accountGeneration } }) } }));
 
 let root: { dataset: Record<string, string>; classList: { add: (name: string) => void; remove: (name: string) => void; toggle: (name: string, enabled: boolean) => void } };
 let values: Map<string, string>;
@@ -42,6 +50,7 @@ beforeEach(() => {
   vi.stubGlobal('window', Object.assign(new EventTarget(), {
     matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
   }));
+  mocks.accountGeneration = 0;
   vi.clearAllMocks();
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -52,10 +61,42 @@ describe('companion composer auth synchronization', () => {
     await refreshCompanionComposer();
     await refreshCompanionComposer();
 
+    expect(authService.hydrateCachedSnapshot).toHaveBeenCalledTimes(3);
     expect(authService.refreshAuthState).toHaveBeenCalledTimes(3);
     expect(authService.refreshAuthState).toHaveBeenNthCalledWith(1, { clearOnFailure: true });
     expect(authService.refreshAuthState).toHaveBeenNthCalledWith(2, { clearOnFailure: true });
     expect(authService.refreshAuthState).toHaveBeenNthCalledWith(3, { clearOnFailure: true });
+  });
+
+  test('hydrates cached auth before applying config and loading agents, and returns the pre-load generation', async () => {
+    const order: string[] = [];
+    vi.mocked(configService.init).mockImplementationOnce(async () => { order.push('config'); });
+    vi.mocked(authService.hydrateCachedSnapshot).mockImplementationOnce(async () => {
+      order.push('hydrate');
+      mocks.accountGeneration = 1;
+    });
+    vi.mocked(applyAppConfigToStore).mockImplementationOnce(() => {
+      order.push('applyConfig');
+      return [];
+    });
+    vi.mocked(agentService.loadAgents).mockImplementationOnce(async () => {
+      order.push('loadAgents');
+      // Simulate an account transition arriving mid-load so the caller reloads afterward.
+      mocks.accountGeneration = 2;
+    });
+    vi.mocked(authService.refreshAuthState).mockImplementationOnce(async () => {
+      order.push('refreshAuth');
+      return { isLoggedIn: true, user: null, quota: null, enterpriseContext: null };
+    });
+
+    const loadedGeneration = await bootstrapCompanionComposer();
+
+    expect(order).toEqual(['config', 'hydrate', 'applyConfig', 'loadAgents', 'refreshAuth']);
+    expect(loadedGeneration).toBe(1);
+    expect(mocks.accountGeneration).toBe(2);
+
+    const refreshedGeneration = await refreshCompanionComposer();
+    expect(refreshedGeneration).toBe(2);
   });
 });
 
