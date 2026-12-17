@@ -5,6 +5,7 @@ import {
   DeliveryMode,
   PayloadKind,
   RunDeliveryStatus,
+  ScheduleKind,
   SessionTarget,
   TaskStatus,
   WakeMode,
@@ -208,6 +209,9 @@ describe('LobsterScheduler', () => {
     expect(runs).toHaveLength(1);
     expect(runs[0].summary).toBe('Ran Morning Digest');
     expect(scheduler.listAllRuns()).toHaveLength(1);
+    expect(scheduler.runNotices()).toEqual([{ id: runs[0].id, taskId: created.id, status: TaskStatus.Success, deliveryFailed: false }]);
+    expect(scheduler.listAllRuns(50, 0, { runIds: [runs[0].id] })[0].id).toBe(runs[0].id);
+    expect(scheduler.runNotices([runs[0].id])).toEqual([]);
   });
 
   test('skips overdue runs on startup when skipMissedJobs is enabled', () => {
@@ -326,6 +330,27 @@ const recurringJob = {
   payload: { kind: 'agentTurn', message: 'Wait' },
 } as const;
 
+test('keeps unread results across pages, restart and subsequent success until the exact run is read', async () => {
+  const db = createMemoryDb();
+  let count = 0;
+  const scheduler = new LobsterScheduler({
+    db, executor: async () => ++count === 1 ? { error: 'failed' } : { summary: 'ok' },
+  });
+  const task = scheduler.createTask(recurringJob);
+  db.prepare('INSERT INTO lobster_scheduled_task_runs(id,task_id,status,started_at) VALUES(?,?,?,?)')
+    .run('import', task.id, TaskStatus.Success, new Date(0).toISOString());
+  expect(scheduler.runNotices()).toEqual([]);
+  const first = await scheduler.runNow(task.id);
+  for (let index = 0; index < 51; index++) await scheduler.runNow(task.id);
+  const reopened = new LobsterScheduler({ db });
+  const notices = reopened.runNotices();
+  expect(notices).toHaveLength(52);
+  const success = notices.filter(row => row.status === TaskStatus.Success).map(row => row.id);
+  expect(reopened.runNotices(success)).toEqual([expect.objectContaining({ id: first.id, status: TaskStatus.Error })]);
+  expect(reopened.runNotices([first.id])).toEqual([]);
+  expect(reopened.listAllRuns(100)).toHaveLength(53);
+});
+
 test('separates older and imported task origins without changing their schedule or enabled state', () => {
   const db = createMemoryDb();
   const seed = new LobsterScheduler({ db });
@@ -338,6 +363,60 @@ test('separates older and imported task origins without changing their schedule 
   expect(reopened.getTask(old.id)).toMatchObject({ requiresOriginReview: true, enabled: true, schedule: old.schedule });
   expect(reopened.getTask('imported')).toMatchObject({ requiresOriginReview: true, enabled: false });
   expect(reopened.listTasks().find(task => task.id === current.id)?.requiresOriginReview).toBeUndefined();
+});
+
+test('deleteAfterRun removes a one-shot task only after an automated successful delivered run', async () => {
+  const db = createMemoryDb();
+  let now = Date.parse('2026-12-16T08:00:00.000Z');
+  let mode: 'ok' | 'fail' | 'undelivered' = 'ok';
+  const scheduler = new LobsterScheduler({
+    db,
+    now: () => now,
+    skipMissedJobs: false,
+    executor: async () => {
+      if (mode === 'fail') return { error: 'boom' };
+      if (mode === 'undelivered') return { summary: 'done', deliveryStatus: RunDeliveryStatus.NotDelivered };
+      return { summary: 'done' };
+    },
+  });
+  let refreshed = 0;
+  scheduler.on('refresh', () => { refreshed += 1; });
+
+  const oneShot = (name: string) => scheduler.createTask({
+    ...recurringJob,
+    name,
+    enabled: true,
+    schedule: { kind: ScheduleKind.At, at: new Date(now + 1_000).toISOString(), deleteAfterRun: true },
+  });
+
+  // Manual run keeps the task definition.
+  const manual = oneShot('manual');
+  await scheduler.runNow(manual.id);
+  expect(scheduler.getTask(manual.id)).not.toBeNull();
+  scheduler.deleteTask(manual.id);
+
+  // Failed run keeps the task definition.
+  mode = 'fail';
+  const failed = oneShot('failed');
+  now += 2_000;
+  expect(await scheduler.tick()).toEqual([failed.id]);
+  expect(scheduler.getTask(failed.id)).not.toBeNull();
+  expect(scheduler.getTask(failed.id)?.enabled).toBe(false);
+
+  // Undelivered run keeps the task definition.
+  mode = 'undelivered';
+  const undelivered = oneShot('undelivered');
+  now += 2_000;
+  expect(await scheduler.tick()).toEqual([undelivered.id]);
+  expect(scheduler.getTask(undelivered.id)).not.toBeNull();
+
+  // Successful automated run removes the task and emits refresh.
+  mode = 'ok';
+  const ok = oneShot('ok');
+  now += 2_000;
+  expect(await scheduler.tick()).toEqual([ok.id]);
+  expect(scheduler.getTask(ok.id)).toBeNull();
+  expect(refreshed).toBe(1);
 });
 
 test('checks the selected Agent on create and update before changing the task', () => {
@@ -365,7 +444,10 @@ test('isolates owner-bound DSH tasks and run history without claiming imported t
   await scheduler.runNow(task.id);
   expect(remote.sourceOwner(`cron:${task.id}`)).toEqual(alice);
   expect(remote.sourceOwner('cron:legacy')).toBeNull();
+  const [notice] = scheduler.runNotices();
+  expect(notice.taskId).toBe(task.id);
   actor = bob;
+  expect(scheduler.runNotices([notice.id])).toEqual([]);
   expect(scheduler.listTasks().map(entry => entry.id)).toEqual(['legacy']);
   expect(scheduler.getTask(task.id)).toBeNull();
   expect(scheduler.updateTask(task.id, { name: 'changed' })).toBeNull();
@@ -374,6 +456,7 @@ test('isolates owner-bound DSH tasks and run history without claiming imported t
   expect(scheduler.countRuns(task.id)).toBe(0);
   await expect(scheduler.runNow(task.id)).rejects.toThrow();
   actor = alice;
+  expect(scheduler.runNotices()).toEqual([notice]);
   expect(scheduler.listRuns(task.id)[0]?.summary).toBe('private summary');
 });
 

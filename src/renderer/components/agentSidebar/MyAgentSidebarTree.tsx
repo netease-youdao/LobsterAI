@@ -197,7 +197,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     togglePinnedSectionCollapsed,
     expandPinnedSection,
     setPinnedTaskSortMode,
-  } = useAgentSidebarState();
+  } = useAgentSidebarState(taskFilter.showScheduled !== false);
   const isTaskFilterActive = isSidebarTaskFilterActive(taskFilter);
   const filterResults = useSidebarTaskFilterResults(taskFilter);
   const completedUnreadSessionIds = useSelector(selectCompletedUnreadSessionIds);
@@ -335,6 +335,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       onShowCowork();
     };
 
+    let cancelled = false;
     const handleOpenAgentTaskSlot = (event: Event) => {
       const slot = (event as CustomEvent<CoworkOpenAgentTaskSlotEventDetail>).detail?.slot;
       if (!Number.isInteger(slot) || slot < 1) return;
@@ -342,7 +343,8 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       void (async () => {
         expandAgent(currentAgentId);
         void expandTasks(currentAgentId);
-        const result = await coworkService.listSessionsForAgentPreview(currentAgentId, slot, 0);
+        const result = await coworkService.listSessionsForAgentPreview(currentAgentId, slot, 0, taskFilter.showScheduled !== false);
+        if (cancelled) return;
         const session = result.sessions?.[slot - 1];
         if (!result.success || !session) {
           window.dispatchEvent(new CustomEvent('app:showToast', {
@@ -371,12 +373,13 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     window.addEventListener(CoworkUiEvent.ShortcutCollapseCurrentAgentTasks, handleCollapseCurrentAgentTasks);
     window.addEventListener(CoworkUiEvent.ShortcutOpenAgentTaskSlot, handleOpenAgentTaskSlot);
     return () => {
+      cancelled = true;
       window.removeEventListener(CoworkUiEvent.ShortcutSwitchAgent, handleSwitchAgent);
       window.removeEventListener(CoworkUiEvent.ShortcutShowCurrentAgentTasks, handleShowCurrentAgentTasks);
       window.removeEventListener(CoworkUiEvent.ShortcutCollapseCurrentAgentTasks, handleCollapseCurrentAgentTasks);
       window.removeEventListener(CoworkUiEvent.ShortcutOpenAgentTaskSlot, handleOpenAgentTaskSlot);
     };
-  }, [agentNodes, collapseAgent, collapseTasks, currentAgentId, expandAgent, expandTasks, onShowCowork]);
+  }, [taskFilter.showScheduled, agentNodes, collapseAgent, collapseTasks, currentAgentId, expandAgent, expandTasks, onShowCowork]);
 
   const handleDeleteTask = async (task: AgentSidebarTaskNode) => {
     const result = await coworkService.deleteSessionWithResult(task.id);

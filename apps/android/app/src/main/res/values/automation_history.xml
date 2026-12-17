@@ -1,0 +1,30 @@
+<resources>
+    <string name="desktop_history_scheduled">电脑定时任务</string>
+    <string name="desktop_history_im">IM 历史</string>
+    <string name="desktop_history_read">只读历史</string>
+    <string name="desktop_history_failed">执行失败</string>
+    <string name="desktop_history_success">已完成</string>
+    <string name="desktop_history_skipped">已跳过</string>
+    <string name="desktop_history_stopped">已停止</string>
+    <string name="desktop_history_missed">未送达</string>
+    <string name="desktop_history_partial">正文不完整</string>
+    <string name="desktop_history_empty">暂无已同步的记录</string>
+    <string name="desktop_history_more">加载更多</string>
+    <string name="desktop_history_retry">重试</string>
+    <string name="desktop_history_close">关闭</string>
+    <string name="desktop_history_none">仅有状态记录</string>
+    <string name="desktop_history_error">暂时无法获取记录</string>
+    <string name="desktop_history_device">在电脑上执行</string>
+    <string name="desktop_history_ask">继续追问本次执行结果…</string>
+    <string name="desktop_history_open">继续对话</string>
+    <string name="desktop_history_send">发送</string>
+    <string name="desktop_history_hint">普通任务将引用本次结果，长结果可能节选。不会修改定时设置或再次推送。</string>
+    <string name="desktop_history_control">电脑仅开启了同步或尚未授权控制。请在电脑开启远控并授权后再追问。</string>
+    <string name="desktop_history_offline">当前离线，已保留草稿。上线后请手动发送。</string>
+    <string name="desktop_history_unsent">这条问题尚未发送。可复制到已有会话继续编辑。</string>
+    <string name="desktop_history_pending">暂时无法确认会话状态。请稍后重试或重新打开历史。</string>
+    <string name="desktop_history_im_create">基于这轮问答新建任务</string>
+    <string name="desktop_history_im_hint">新任务会引用这轮问答并按普通任务同步，不会向 IM 发送消息。</string>
+    <string name="desktop_history_im_ask">想基于这轮问答做什么？</string>
+    <string name="desktop_history_im_send">创建并发送</string>
+</resources>

@@ -2228,7 +2228,10 @@ interface IElectronAPI {
       task?: import('../../scheduledTask/types').ScheduledTask;
       error?: string;
     }>;
-    delete: (id: string) => Promise<{ success: boolean; error?: string }>;
+    delete: (
+      id: string,
+      options?: import('../../scheduledTask/types').DeleteScheduledTaskOptions,
+    ) => Promise<{ success: boolean; deletedSessionsCount?: number; error?: string }>;
     toggle: (
       id: string,
       enabled: boolean,
@@ -2252,6 +2255,30 @@ interface IElectronAPI {
       error?: string;
     }>;
     countRuns: (taskId: string) => Promise<{ success: boolean; count?: number; error?: string }>;
+    runFollowUp: (input: import('../../scheduledTask/types').RunFollowUpRequest) =>
+      Promise<import('../../scheduledTask/types').RunFollowUpResult | null>;
+    runNotices: (readIds?: string[]) => Promise<import('../../scheduledTask/types').RunNotice[]>;
+    getStorageSummary: () => Promise<{
+      success: boolean;
+      summary?: import('../../scheduledTask/types').ScheduledTaskStorageSummary;
+      error?: string;
+    }>;
+    cleanStorage: () => Promise<{
+      success: boolean;
+      error?: string;
+    } & Partial<import('../../scheduledTask/types').ScheduledTaskStorageCleanResult>>;
+    getRetentionPolicy: () => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
+    setRetentionPolicy: (
+      policy: import('../../scheduledTask/constants').ScheduledTaskRetentionPolicy,
+    ) => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
     listAllRuns: (
       limit?: number,
       offset?: number,

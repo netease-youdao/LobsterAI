@@ -28,6 +28,7 @@ import TaskList from './TaskList';
 import type { ScheduledTaskTemplate } from './taskTemplates';
 
 interface ScheduledTasksViewProps {
+  navigation?: { ids?: string[]; nonce: number };
   isSidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
   onNewChat?: () => void;
@@ -48,6 +49,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   onToggleSidebar,
   onNewChat,
   updateBadge,
+  navigation,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
@@ -58,7 +60,9 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   const taskListStatus = useSelector((state: RootState) => state.scheduledTask.taskListStatus);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const selectedTask = selectedTaskId ? (tasks.find(t => t.id === selectedTaskId) ?? null) : null;
-  const [activeTab, setActiveTab] = useState<TabType>('tasks');
+  const [activeTab, setActiveTab] = useState<TabType>(navigation?.ids ? 'history' : 'tasks');
+  const [historyTarget, setHistoryTarget] = useState(navigation);
+  const handledNavigation = useRef<number>();
   const [searchText, setSearchText] = useState('');
   const [createTemplate, setCreateTemplate] = useState<ScheduledTaskTemplate | null>(null);
   const [deleteTaskInfo, setDeleteTaskInfo] = useState<DeleteTaskInfo | null>(null);
@@ -82,13 +86,13 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
     setDeleteTaskInfo({ id: taskId, name: taskName, source, analyticsParams });
   }, [activeTab, availableModels, tasks, viewMode]);
 
-  const handleConfirmDelete = useCallback(async () => {
+  const handleConfirmDelete = useCallback(async (deleteSessions: boolean) => {
     if (!deleteTaskInfo) return;
     const taskId = deleteTaskInfo.id;
     const { analyticsParams, source } = deleteTaskInfo;
     setDeleteTaskInfo(null);
     try {
-      await scheduledTaskService.deleteTask(taskId);
+      await scheduledTaskService.deleteTask(taskId, { deleteSessions });
       reportScheduledTaskAction('delete_success', {
         source,
         activeTab,
@@ -147,6 +151,18 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
     }
   }, [activeTab, viewMode]);
 
+  useEffect(() => {
+    if (!navigation || navigation.nonce === handledNavigation.current) return;
+    handledNavigation.current = navigation.nonce;
+    requestLeave(() => {
+      setCreateTemplate(null);
+      setSearchText('');
+      dispatch(selectTask(null));
+      setHistoryTarget(navigation);
+      setActiveTab(navigation.ids ? 'history' : 'tasks');
+    });
+  }, [navigation, dispatch, requestLeave]);
+
   const handleBackToList = () => {
     const action = () => {
       setCreateTemplate(null);
@@ -197,6 +213,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
     });
     setActiveTab(tab);
     if (tab === 'tasks') {
+      setHistoryTarget(undefined);
       dispatch(selectTask(null));
       dispatch(setViewMode('list'));
     }
@@ -323,7 +340,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
               </div>
 
               {activeTab === 'history' ? (
-                <AllRunsHistory searchText={searchText} />
+                <AllRunsHistory key={historyTarget?.nonce} runIds={historyTarget?.ids} searchText={searchText} />
               ) : (
                 <TaskList
                   searchText={searchText}

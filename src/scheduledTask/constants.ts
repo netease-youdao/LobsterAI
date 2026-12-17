@@ -145,6 +145,12 @@ export const IpcChannel = {
   Stop: 'scheduledTask:stop',
   ListRuns: 'scheduledTask:listRuns',
   CountRuns: 'scheduledTask:countRuns',
+  RunNotices: 'scheduledTask:runNotices',
+  RunFollowUp: 'scheduledTask:runFollowUp',
+  GetStorageSummary: 'scheduledTask:getStorageSummary',
+  CleanStorage: 'scheduledTask:cleanStorage',
+  GetRetentionPolicy: 'scheduledTask:getRetentionPolicy',
+  SetRetentionPolicy: 'scheduledTask:setRetentionPolicy',
   ListAllRuns: 'scheduledTask:listAllRuns',
   ResolveSession: 'scheduledTask:resolveSession',
   ListChannels: 'scheduledTask:listChannels',
@@ -153,6 +159,18 @@ export const IpcChannel = {
   RunUpdate: 'scheduledTask:runUpdate',
   Refresh: 'scheduledTask:refresh',
 } as const;
+
+// ─── Retention Policy ───────────────────────────────────────────────────────
+export const SCHEDULED_TASK_RETENTION_KV_KEY = 'scheduledTask.retention.v1';
+
+export const ScheduledTaskRetentionPolicy = {
+  Days14: 'days_14',
+  Days30: 'days_30',
+  Days90: 'days_90',
+  Forever: 'forever',
+} as const;
+export type ScheduledTaskRetentionPolicy =
+  typeof ScheduledTaskRetentionPolicy[keyof typeof ScheduledTaskRetentionPolicy];
 
 // ─── Migration Keys ─────────────────────────────────────────────────────────
 export const MigrationKey = {

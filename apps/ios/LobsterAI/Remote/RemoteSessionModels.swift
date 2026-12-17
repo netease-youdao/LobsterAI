@@ -9259,3 +9259,79 @@ struct RemoteApprovalPresentation: Equatable {
         }
     }
 }
+
+enum DesktopHistoryKind: String, Codable, CaseIterable, Identifiable {
+    case scheduled, im
+    var id: String { rawValue }
+    var title: String {
+        self == .scheduled ? L10n.text("automationHistory.scheduled") : L10n.text("automationHistory.im")
+    }
+}
+
+struct RunQuestionDraft: Equatable {
+    let requestId: String
+    let text: String
+    var acceptedSessionId: String?
+
+    init(_ text: String) {
+        self.requestId = UUID().uuidString.lowercased()
+        self.text = text
+    }
+
+    var valid: Bool { text.utf16.count <= 4000 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
+struct RunConversation: Decodable {
+    let sessionId: String
+    let submitted: Bool
+}
+
+struct DesktopHistoryPage: Decodable {
+    struct Item: Decodable, Identifiable {
+        enum Status: String, Decodable {
+            case success, error, skipped, stopped
+            var title: String {
+                switch self {
+                case .success: return L10n.text("automationHistory.success")
+                case .error: return L10n.text("automationHistory.failed")
+                case .skipped: return L10n.text("automationHistory.skipped")
+                case .stopped: return L10n.text("automationHistory.stopped")
+                }
+            }
+        }
+        let id: String
+        let sourceId: String
+        let revision: String
+        let kind: DesktopHistoryKind
+        let title: String
+        let occurredAt: String
+        let status: Status
+        let question: String
+        let answer: String
+        let partial: Bool
+        let deliveryFailed: Bool
+        let sessionId: String?
+        let canFollowUp: Bool?
+        let canCreateTask: Bool?
+
+        var linkedSession: String? {
+            guard kind == .scheduled || canCreateTask != nil, let id = sessionId, UUID(uuidString: id) != nil else { return nil }
+            return id
+        }
+
+        var acceptsQuestion: Bool {
+            kind == .scheduled && status == .success && canFollowUp == true && sessionId == nil && !answer.isEmpty
+        }
+
+        var allowsIndependentTask: Bool {
+            kind == .im && status == .success && canCreateTask == true && sessionId == nil && !answer.isEmpty
+        }
+    }
+    let items: [Item]
+    let nextCursor: String?
+
+    func merged(with previous: [Item], kind: DesktopHistoryKind) -> [Item] {
+        var seen = Set(previous.map(\.id))
+        return previous + items.filter { $0.kind == kind && seen.insert($0.id).inserted }
+    }
+}

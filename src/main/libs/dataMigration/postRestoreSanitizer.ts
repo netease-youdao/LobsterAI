@@ -2,6 +2,8 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
+import { SCHEDULED_TASK_RETENTION_KV_KEY } from '../../../scheduledTask/constants';
+import { LEGACY_SCHEDULED_TASK_RETENTION_POLICY } from '../../../scheduledTask/retention';
 import {
   AuthAccessPolicy,
   AuthAccessPolicyStoreKey,
@@ -26,6 +28,7 @@ import {
 import { DB_FILENAME } from '../../appConstants';
 import { readInstalledProfilePlugins } from '../../ipcHandlers/dshHost/pluginOperations';
 import { TrustedWriteContext, withTrustedMigrationWrite } from '../../migration/remoteWriteContext';
+import { parseScheduledTaskRetentionSettings } from '../../scheduledTask/scheduledTaskStorage';
 import {
   detectLegacyInstallationInSqlite,
   parseAuthAccessPolicy,
@@ -168,6 +171,29 @@ const backfillLegacyCloudSyncDefaultPolicyInSqlite = (
   `).run(
     CloudSyncDefaultPolicyStoreKey.Policy,
     JSON.stringify(CloudSyncDefaultPolicy.LegacyDefaultOff),
+    Date.now(),
+  );
+};
+
+const backfillLegacyScheduledTaskRetentionPolicyInSqlite = (
+  db: Database.Database,
+): void => {
+  if (!sqliteTableExists(db, 'kv')) return;
+  const existingRow = db
+    .prepare('SELECT value FROM kv WHERE key = ?')
+    .get(SCHEDULED_TASK_RETENTION_KV_KEY) as { value: string } | undefined;
+  if (parseScheduledTaskRetentionSettings(existingRow?.value) !== null) {
+    return;
+  }
+  db.prepare(`
+    INSERT INTO kv (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(
+    SCHEDULED_TASK_RETENTION_KV_KEY,
+    JSON.stringify({ policy: LEGACY_SCHEDULED_TASK_RETENTION_POLICY, takeEffectFrom: null }),
     Date.now(),
   );
 };
@@ -426,6 +452,7 @@ export const sanitizeRestoredStateSync = (
       clearTransientStateInSqlite(db, isCrossMachine);
       backfillLegacyAuthAccessPolicyInSqlite(db, options.userDataPath);
       backfillLegacyCloudSyncDefaultPolicyInSqlite(db);
+      backfillLegacyScheduledTaskRetentionPolicyInSqlite(db);
 
       const clearedBrowserCredentialCount = sanitizeBrowserCredentials(db, options.safeStorage, isCrossMachine, 'browser_credentials')
         + sanitizeBrowserCredentials(db, options.safeStorage, isCrossMachine, 'browser_account_credentials');

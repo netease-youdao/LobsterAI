@@ -18,7 +18,7 @@ import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGat
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
-import { isCloudSyncExcludedOwnershipSource, isCloudSyncExcludedSession, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
+import { isCloudSyncExcludedOwnershipSource, isCloudSyncExcludedSession, preserveImOrigins, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
@@ -368,6 +368,7 @@ export class RemoteStore {
     this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
     this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
     this.questionEvidence = new RemoteQuestionEvidence(this);
+    preserveImOrigins(db);
     try { prunePristineExcludedRemoteSyncRows(db); }
     catch (error) { console.warn('[RemoteSync] Pristine automation sync pruning deferred', error); }
     if (!options.deferSynchronization) {

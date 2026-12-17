@@ -1228,6 +1228,7 @@ class CoworkService {
     agentId: string,
     limit: number,
     offset: number,
+    showScheduled = true,
   ): Promise<CoworkSessionListResult> {
     try {
       const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({
@@ -1235,7 +1236,7 @@ class CoworkService {
         offset,
         agentId,
         pinnedFirst: false,
-        agentSidebar: true,
+        agentSidebar: !showScheduled,
       }));
       const resolved = result ?? { success: false, error: 'Cowork IPC is unavailable' };
       if (!resolved.success) {

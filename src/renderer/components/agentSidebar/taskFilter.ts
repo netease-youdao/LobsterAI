@@ -20,12 +20,16 @@ export const SidebarTaskTimeFilter = {
 } as const;
 export type SidebarTaskTimeFilter = typeof SidebarTaskTimeFilter[keyof typeof SidebarTaskTimeFilter];
 
+export const ScheduledVisibilityKey = 'sidebar.showScheduled';
+
 export interface SidebarTaskFilter {
+  showScheduled?: boolean;
   status: SidebarTaskStatusFilter;
   time: SidebarTaskTimeFilter;
 }
 
 export const DEFAULT_SIDEBAR_TASK_FILTER: SidebarTaskFilter = {
+  showScheduled: true,
   status: SidebarTaskStatusFilter.All,
   time: SidebarTaskTimeFilter.All,
 };
@@ -141,7 +145,7 @@ export const buildSidebarTaskFilterQuery = (
   runtime: SidebarTaskRuntimeState,
   now: number = Date.now(),
 ): CoworkSessionFilterQuery | null => {
-  const query: CoworkSessionFilterQuery = {};
+  const query: CoworkSessionFilterQuery = filter.showScheduled === false ? { showScheduled: false } : {};
   const updatedSince = getSidebarTaskFilterUpdatedSince(filter.time, now);
   if (updatedSince !== undefined) query.updatedSince = updatedSince;
 
@@ -205,7 +209,7 @@ export const reconcileSidebarTaskFilterResults = (
   const liveById = new Map(live.map(session => [session.id, session]));
   return queried
     .map(session => liveById.get(session.id) ?? session)
-    .filter(session => isAgentSidebarSessionVisible(session) && matchesSidebarTaskFilter(session, filter, runtime, now))
+    .filter(session => isAgentSidebarSessionVisible(session, filter.showScheduled) && matchesSidebarTaskFilter(session, filter, runtime, now))
     .sort((left, right) => (
       (right.updatedAt || right.createdAt) - (left.updatedAt || left.createdAt)
     ));

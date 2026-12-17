@@ -855,6 +855,15 @@ import { remoteLogMessage } from './remote/remoteSyncLog';
 import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
 import { assertRemoteExecutionPermit,currentRemoteExecution, SessionCommandService } from './remote/sessionCommandService';
 import { SessionDeletionService } from './remote/sessionDeletionService';
+import {
+  cleanupScheduledTaskStorageAsync,
+  loadScheduledTaskRetentionSettings,
+  measureScheduledTaskStorage,
+  resolveAndPersistScheduledTaskRetentionPolicy,
+  runPendingSqliteVacuum,
+  saveScheduledTaskRetentionSettings,
+  ScheduledTaskCleanupMode,
+} from './scheduledTask/scheduledTaskStorage';
 import { SkillManager } from './skills/skillManager';
 import {
   notifySkinChanged,
@@ -2650,6 +2659,7 @@ const getDshBootstrap = (): DshBootstrap => {
         forkSession: options => storeInstance.forkSession(options),
         prepareScheduledTaskSession: options => storeInstance.prepareScheduledTaskSession(options),
         getScheduledRunSummary: (sessionId, runId) => storeInstance.getScheduledRunSummary(sessionId, runId),
+        evictLocalSessions: ids => storeInstance.evictLocalSessions(ids),
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
@@ -13029,6 +13039,7 @@ if (!gotTheLock) {
           statuses: Array.isArray(query?.statuses) ? query.statuses : undefined,
           sessionIds: Array.isArray(query?.sessionIds) ? query.sessionIds : undefined,
           updatedSince: typeof query?.updatedSince === 'number' ? query.updatedSince : undefined,
+          showScheduled: query?.showScheduled !== false,
           pinnedOnly: query?.pinnedOnly === true ? true : undefined,
           limit: typeof query?.limit === 'number' ? query.limit : undefined,
         }, getCurrentRemoteOwner());
@@ -13788,7 +13799,64 @@ if (!gotTheLock) {
     }),
   });
   const scheduledTaskHandlerDeps = {
+    followUp: { sender: () => mainWindow?.webContents, store: getCoworkStore, history: () => remoteBridge?.automationHistory,
+      owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, canView: canViewCoworkSession,
+      cwd: (agentId: string) => resolveSessionWorkingDirectory({ agentId }) },
     canViewSession: canViewCoworkSession,
+    findScheduledTaskSessionId: (taskId: string) => {
+      const task = getDshBootstrap().scheduler?.getTask(taskId);
+      if (!task) return null;
+      return getCoworkStore().getSessionIdByScheduledTaskId(taskId, task.agentId, getCurrentRemoteOwner());
+    },
+    findDeletableScheduledTaskSessionIds: (taskId: string) =>
+      getCoworkStore().listDeletableScheduledTaskSessionIds(taskId, getCurrentRemoteOwner()),
+    deleteScheduledTaskSessions: async (sessionIds: string[]) => {
+      const unique = [...new Set(sessionIds.filter(Boolean))];
+      if (!unique.length) return 0;
+      const owner = getCurrentRemoteOwner();
+      const storeInstance = getCoworkStore();
+      const owned = unique.filter((sessionId) => {
+        try {
+          storeInstance.remote.assertActor(sessionId, owner);
+          return canViewCoworkSession(sessionId);
+        } catch {
+          return false;
+        }
+      });
+      if (!owned.length) return 0;
+      const release = ownershipOperationGate.tryAcquire({ agentIds: [], sessionIds: owned });
+      if (!release) return 0;
+      try {
+        await getSessionDeletionService().deleteLocalBatch(owned);
+        return owned.length;
+      } finally {
+        release();
+      }
+    },
+    storage: {
+      getSummary: () => {
+        const storeInstance = getCoworkStore();
+        return measureScheduledTaskStorage(storeInstance.remote.db, {
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+        });
+      },
+      clean: () => {
+        const storeInstance = getCoworkStore();
+        return cleanupScheduledTaskStorageAsync(storeInstance.remote.db, {
+          mode: ScheduledTaskCleanupMode.Manual,
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+          evictSessions: ids => storeInstance.evictLocalSessions(ids),
+          hasRunningTasks: () => getDshBootstrap().scheduler?.hasRunningTasks() ?? false,
+        });
+      },
+      getRetentionPolicy: () => loadScheduledTaskRetentionSettings(getCoworkStore().remote.db),
+      setRetentionPolicy: (policy: Parameters<typeof saveScheduledTaskRetentionSettings>[1]) =>
+        saveScheduledTaskRetentionSettings(getCoworkStore().remote.db, policy),
+    },
     canUseImInstance: (platform: string, instanceId?: string) => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(platform, instanceId)),
     getCronJobService,
     getIMGatewayManager: () => ({
@@ -16939,6 +17007,9 @@ if (!gotTheLock) {
     await coworkStore?.remote.closeSynchronization();
     // Close the SQLite database to flush the WAL and release the file lock.
     try {
+      if (reason === 'quit' && coworkStore) {
+        runPendingSqliteVacuum(coworkStore.remote.db);
+      }
       getStore().close();
     } catch {
       // Store may not have been initialized — safe to ignore.
@@ -17143,11 +17214,17 @@ if (!gotTheLock) {
       { userDataDir: app.getPath('userData') },
     );
     resolvedAuthAccessPolicy = authAccessPolicyResult.policy;
-    resolvedCloudSyncDefaultPolicy = resolveAndPersistCloudSyncDefaultPolicy(
+    const cloudSyncDefaultPolicyResult = resolveAndPersistCloudSyncDefaultPolicy(
       store.getDatabase(),
       store,
       { userDataDir: app.getPath('userData'), authAccessPolicyResult },
-    ).policy;
+    );
+    resolvedCloudSyncDefaultPolicy = cloudSyncDefaultPolicyResult.policy;
+    resolveAndPersistScheduledTaskRetentionPolicy(store.getDatabase(), {
+      userDataDir: app.getPath('userData'),
+      authAccessPolicyResult,
+      cloudSyncDefaultPolicyResult,
+    });
     if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) {
       await recoverStartupHistory(store.getDatabase(), {
         appData: app.getPath('appData'), userData: app.getPath('userData'), cipher: safeStorage,

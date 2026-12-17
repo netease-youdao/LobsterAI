@@ -139,6 +139,8 @@ export function remoteNetworkBinaryDownload(url: string, method = 'GET'): boolea
 /** Keep the supervisor and worker on the same physical admission policy. */
 export function remoteNetworkRequestLane(url: string, method = 'GET'): RemoteNetworkLane {
   const path = new URL(url).pathname;
+  if (path === '/api/remote/v1/automation-history/follow-up') return RemoteNetworkLane.Control;
+  if (path === '/api/remote/v1/automation-history') return RemoteNetworkLane.Background;
   if (remoteNetworkBinaryDownload(url, method) || remoteNetworkUploadBytes(url, method)) return RemoteNetworkLane.Background;
   // A download must never occupy the permit needed to renew its preparation lease or report its result.
   if (method.toUpperCase() === 'POST' && /^\/api\/remote\/v1\/input-preparations\/[^/]+\/(?:renew|result)$/u.test(path)) return RemoteNetworkLane.Control;
