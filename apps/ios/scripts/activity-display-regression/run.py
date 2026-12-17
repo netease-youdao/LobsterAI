@@ -39,7 +39,9 @@ for start, end in [
     ('enum RemoteSessionLabels {', 'private struct RemoteIconText:'),
 ]:
     source += section(views, start, end).replace('private struct ', 'struct ').replace('private enum ', 'enum ')
-source += section(models, 'struct RemoteContentDisplay:', 'struct RemoteArtifactVersion:')
+source += section(models, 'struct RemoteContentDisplay:', 'struct ConversationPreparedArtifactExport:')
+source += section(models, 'struct RemoteArtifact:', 'struct RemoteArtifactPage:')
+source += section(models, 'enum ConversationArtifactIconStyle:', 'enum ConversationArtifactPartitioner')
 source += section(models, 'struct RemoteToolState:', 'enum RemoteDetailSynchronizationState')
 source += section(models, 'struct RemoteResponseBlock:', 'enum RemoteActivityPresentation {')
 avatar = (repo / 'LobsterAI/Remote/RemoteAgentActivityAvatar.swift').read_text()

@@ -1,9 +1,11 @@
+import { stepSummary, transientStep } from './ActivitySteps.ts';
 import type { CloudTimelineItem,CloudTool,RunNotice } from './CloudTasks';
+import { activityIconName } from './ToolCalls.ts';
 
 export interface ActivityRow extends CloudTimelineItem {
   sectionKey?:string;
   sectionKind?:string;
-  indent?:number;
+  activityTool?:string;
   rowTop?:number;
   rowBottom?:number;
   inlineNotice?:RunNotice;
@@ -18,32 +20,10 @@ export interface ActivityRow extends CloudTimelineItem {
   revision?:string;
 }
 interface Section { key:string; steps?:ActivityRow[]; answer?:ActivityRow }
-interface ProcessAction { action?:string }
-
 function transient(tool?:CloudTool):boolean {
-  const name = (tool?.name || '').toLowerCase().replace(/[\s_]/g,'');
-  if (['progresscard','updateplan','todowrite'].includes(name)) return true;
-  if (name !== 'process') return false;
-  try {
-    const input = JSON.parse(tool?.inputSummary || '') as ProcessAction;
-    return ['poll','log','list'].includes(input.action?.trim().toLowerCase() || '');
-  } catch { return false; }
+  return transientStep(tool?.name,tool?.inputSummary);
 }
-function groupLabel(tools:CloudTool[],single:(tool:CloudTool)=>string):string {
-  let work = tools.filter(t => !transient(t));
-  if (!work.length) work = tools.slice(-1);
-  if (work.length === 1) return single(work[0]);
-  const counts = [0,0,0,0];
-  for (const t of work) {
-    const n = (t.name || '').toLowerCase().replace(/[\s_]/g,'');
-    if (['exec','bash','shell'].includes(n)) counts[0]++;
-    else if (['read','readfile'].includes(n)) counts[1]++;
-    else if (['write','writefile','edit','editfile','multiedit'].includes(n)) counts[2]++;
-    else counts[3]++;
-  }
-  const labels = ['运行了 '+counts[0]+' 个命令','读取了 '+counts[1]+' 个文件','进行了 '+counts[2]+' 次编辑','调用了 '+counts[3]+' 次工具'];
-  return labels.filter((_,i) => counts[i]>0).join('、');
-}
+
 function processTitle(dates:number[]):string {
   let lo = Infinity, hi = -Infinity;
   for (const date of dates) { lo = Math.min(lo,date); hi = Math.max(hi,date); }
@@ -71,7 +51,10 @@ export function cloudActivityRows(timeline:CloudTimelineItem[],runId:string|unde
     const open = expanded.includes(section.key);
     if (!live) {
       if (tools.length>1) {
-        rows.push({key:section.key,header:groupLabel(tools,single),owner,open});
+        const work = tools.filter(tool => !transient(tool));
+        const names = (work.length ? work : tools).map(tool => tool.name || '');
+        const header = work.length > 1 ? stepSummary(names.map(name => ({ name }))) : single(work[0] ?? tools[tools.length-1]);
+        rows.push({key:section.key,header,activityTool:activityIconName(names),owner,open});
         if (!open) return;
       }
       rows.push(...list); return;
@@ -110,9 +93,8 @@ export function cloudActivityRows(timeline:CloudTimelineItem[],runId:string|unde
       const inProcess = fold && i<answerStart;
       if (inProcess || s.steps) {
         for (let j=start;j<rows.length;j++) {
-          const extraIndent = !tailLive && rows[start].header && j>start ? 12 : 0;
           rows[j] = Object.assign({},rows[j],{sectionKey:inProcess ? process : s.key,
-            sectionKind:inProcess ? 'process' : 'activity',indent:(inProcess ? 12 : 0)+extraIndent});
+            sectionKind:inProcess ? 'process' : 'activity'});
         }
       }
     });

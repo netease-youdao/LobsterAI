@@ -519,7 +519,7 @@ export struct ConversationShare {
       } else if (index === this.stage && this.notice) {
         Image($r('app.media.reply_alert_circle')).width(20).height(20).scale({x:1.05,y:1.05}).colorFilter(iconTint($r('app.color.drawer_failure')))
       } else if (index === this.stage) {
-        LoadingProgress().width(16).height(16).color($r('app.color.process_text'))
+        ActivityIndicator({diameter:16})
       } else {
         Row().width(23).height(23).border({width:1,radius:11.5,color:$r('app.color.supporting_icon')})
       }

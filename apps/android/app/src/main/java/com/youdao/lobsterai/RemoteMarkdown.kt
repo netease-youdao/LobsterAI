@@ -318,6 +318,12 @@ internal fun remoteMarkdownRenderer(
                     builder.headingTextSizeMultipliers(if (process) floatArrayOf(1.12f, 1.06f, 1f, 1f, 1f, 1f)
                         else floatArrayOf(1.25f, 1.15f, 1.06f, 1f, 1f, 1f))
                     builder.headingBreakHeight(0)
+                    if (tone != RemoteMarkdownTone.SettingsDocument) {
+                        val density = appContext.resources.displayMetrics.density
+                        builder.bulletWidth((textSizePx * .32f).toInt().coerceAtLeast(1))
+                        builder.blockQuoteWidth((2 * density).toInt().coerceAtLeast(1))
+                        builder.thematicBreakHeight(density.toInt().coerceAtLeast(1))
+                    }
                 }
 
                 override fun configureSpansFactory(builder: MarkwonSpansFactory.Builder) {

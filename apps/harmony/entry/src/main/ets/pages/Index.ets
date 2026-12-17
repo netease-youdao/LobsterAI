@@ -45,7 +45,8 @@ import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
-import { readGift, claimGift, Gift, GiftError } from '../model/DailyCheckIn';
+import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
+import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
 import { artifactDetailPath, resolveRemoteArtifact, remoteArtifactFile } from '../model/Artifacts';
@@ -68,7 +69,7 @@ import { HomeAgentHeader } from '../components/HomeAgentHeader';
 import { customHomeAgent, homeAgentRestriction, composerAgent,ComposerAgent,conversationAvatar } from '../model/DrawerAgents';
 import { AgentDirectory, CatalogAgent, canSelectAgent, catalogLabel, loadAgentDirectory, usableAgent } from '../model/AgentCatalog';
 import { ConversationCache, cacheGeneration } from '../model/ConversationCache';
-import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, prependHistory } from '../model/RemoteHistory';
+import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
 import { historyRequest, readDesktopHistory, SessionReadUnavailable, HistoryReadFailure, BusinessReadUnauthorized } from '../model/RemoteHistoryRequest';
 import { SnapshotRateLimit, SnapshotReadRetry } from '../model/RemoteReadRetry';
 import { downloadInputFile, InputConnection } from '../model/RemoteInputFile';
@@ -104,7 +105,7 @@ import { shouldOpenDrawer } from '../model/DrawerGesture';
 import { SessionDrawer } from '../components/SessionDrawer';
 import { KeyboardAvoidMode, router } from '@kit.ArkUI';
 import { capabilities, HomeCapability, HomeCase } from '../model/HomeCatalog';
-import { caseInset, caseLargeOnly, caseSheetWidth, caseTabsFit, largeCaseText, narrowCases } from '../model/HomeCaseLayout';
+import { caseInset, caseLargeOnly, caseSheetWidth, caseTabsFit, largeCaseText } from '../model/HomeCaseLayout';
 
 interface BackgroundReadTarget { id:string; deviceId:string; previousRun?:string; expectedRun?:string }
 
@@ -998,6 +999,7 @@ struct Index {
     this.startRealtime(); this.syncPickerMonitor();
     this.refreshUnread();
     if (this.pageVisible) {
+      this.refreshVisibleGift();
       this.syncHistory(); this.scheduleLive();
       if (this.pendingText && !this.sendingText) this.queueTextCheck();
     }
@@ -1391,6 +1393,7 @@ struct Index {
           this.showHistory(target.session,merged,false); this.beforeMessage = merged.before;
           this.refreshManifests();
           if (merged.before) { this.olderCursors.add(merged.before); }
+          if (merged === page) this.continueActivityHistory(target.session,this.activityPageLimit);
           try { this.snapshotStore?.save(this.historyScope,target.device,target.session,page,generation); } catch (_) {}
         }
         if (page.fact) this.recordFacts([page.fact],page.serverTime);
@@ -1421,14 +1424,31 @@ struct Index {
     return true;
   }
 
-  private async loadEarlier(id:string):Promise<void> {
+  // Limit background reads for unusually long responses. Manual paging is still available.
+  private readonly activityPageLimit:number = 8;
+
+  private continueActivityHistory(id:string,remaining:number):void {
+    const cursor = this.beforeMessage;
+    if (!cursor || remaining <= 0 || !needsActivityHistory(this.current()?.messages ?? [])) return;
+    const epoch = this.historyEpoch;
+    const generation = cacheGeneration();
+    const connection = AppStorage.get<InputConnection>('remoteInputConnection');
+    // Yield the shared read slot to realtime updates and manual pulls between pages.
+    setTimeout(() => {
+      if (epoch !== this.historyEpoch || cursor !== this.beforeMessage || generation !== cacheGeneration() ||
+          connection !== AppStorage.get<InputConnection>('remoteInputConnection')) return;
+      this.loadEarlier(id,remaining-1);
+    },100);
+  }
+
+  private async loadEarlier(id:string,remaining:number = 0):Promise<void> {
     if (!this.pageVisible || !this.inForeground || !this.pickerOnline || this.currentId !== id ||
         this.liveRequestEpoch === this.historyEpoch || !this.beforeMessage || !this.liveControl ||
         this.snapshotUnverified || this.partialHistory || this.snapshotError) return;
-    await this.restoreHistory(id,this.beforeMessage);
+    await this.restoreHistory(id,this.beforeMessage,remaining);
   }
 
-  private async restoreHistory(id:string, before:string = ''): Promise<void> {
+  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit): Promise<void> {
     const session = this.current();
     const connection = AppStorage.get<InputConnection>('remoteInputConnection');
     if (!connection || !session?.deviceId || !this.remoteIds.has(id) || this.readingMessages) { return; }
@@ -1486,6 +1506,9 @@ struct Index {
       if (!before && page.fact) this.recordFacts([page.fact],page.serverTime);
       this.beforeMessage = page.before;
       if (!before) { this.recoverText(); }
+      if (!before || (this.current()?.messages.length ?? 0) > session.messages.length) {
+        this.continueActivityHistory(id,remaining);
+      }
     } catch (e) {
       if (epoch === this.historyEpoch && generation === cacheGeneration() && this.currentId === id &&
         this.current()?.deviceId === session.deviceId && connection === AppStorage.get<InputConnection>('remoteInputConnection')) {
@@ -1503,7 +1526,7 @@ struct Index {
           this.historyRoute = undefined; this.beforeMessage = ''; this.liveControl = undefined;
           this.olderCursors.clear();
           this.readingMessages = false;
-          await this.restoreHistory(id);
+          await this.restoreHistory(id,'',0);
         } else {
           this.messageReadFailed = true;
           if (!before) {
@@ -2137,10 +2160,6 @@ struct Index {
   private readonly caseTabScroller:Scroller = new Scroller();
   private readonly caseContentScroller:Scroller = new Scroller();
 
-  private caseNarrow():boolean {
-    return narrowCases(this.overlayWindowWidth,this.caseFontScale);
-  }
-
   private caseTabsSegmented():boolean {
     if (largeCaseText(this.caseFontScale)) return false;
     const ui = this.getUIContext();
@@ -2192,8 +2211,84 @@ struct Index {
 
   @Builder
   caseTag(item:HomeCase) {
-    Text(this.tr(item.tag)).maxLines(1).fontSize(12).fontColor($r('app.color.secondary'))
-      .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.context'))
+    Text(this.tr(item.tag)).maxLines(1).fontSize(11.5).fontWeight(500).fontColor($r('app.color.secondary'))
+      .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.purchase_badge_neutral'))
+  }
+
+  @State private permissionBusy:string = '';
+
+  private showPermissions(target:StopTarget):boolean {
+    return this.pickerOnline && !this.snapshotUnverified && !this.liveStale && !this.messageReadFailed &&
+      this.capsLoadedFor === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      permissionAvailable(target,this.findDesktop(target.device),this.deletionCaps);
+  }
+
+  @State private initialPermission:string = '';
+  @State private permissionOpen:boolean = false;
+  @State private permissionTarget?:StopTarget = undefined;
+  private permissionBars = new SystemBarLayer();
+
+  private permissionLabel():string {
+    if (!this.currentId) {
+      const device = this.findDesktop(this.selectedDesktop);
+      if (this.cloudLocation || !this.pickerOnline || !canCreate(device) || !this.deletionCaps?.features?.sessionControl ||
+        !this.deletionCaps?.capabilities?.includes('session.create_permission_preset') ||
+        !device?.capabilities.includes('session.create_permission_preset')) return '';
+      return permissionNames[permissionValues.indexOf(this.initialPermission)] || '跟随桌面';
+    }
+    const target = this.liveControl;
+    if (!target || !this.remoteIds.has(this.currentId) || this.questionReplyFocused || (this.permissionBusy !== target.session && !this.showPermissions(target))) return '';
+    return permissionNames[permissionValues.indexOf(target.permissionPreset || '')] || '';
+  }
+
+  @Builder
+  private permissionSheet() {
+    if (this.permissionTarget) {
+      PermissionSheet({viewport:this.visibleHeight,creating:!this.permissionTarget.session,selected:this.permissionTarget.permissionPreset || '',
+        close:() => { this.permissionOpen = false; },
+        choose:(preset:string) => {
+          const target = this.permissionTarget;
+          this.permissionOpen = false;
+          if (target?.session) this.submitPermission(target,preset);
+          else if (target && !this.currentId && target.device === this.selectedDesktop && this.permissionLabel()) {
+            this.initialPermission = preset;
+          }
+        }})
+    }
+  }
+
+  private async submitPermission(target:StopTarget,preset:string):Promise<void> {
+    const conn = AppStorage.get<InputConnection>('remoteInputConnection');
+    const device = this.findDesktop(target.device);
+    if (!conn || !device || this.permissionBusy || preset === target.permissionPreset) return;
+    const epoch = this.historyEpoch;
+    const same = ():boolean => conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      this.historyEpoch === epoch && this.pageVisible && this.currentId === target.session && this.liveControl?.device === target.device;
+    const reflected = ():boolean => reflectsPermissionChange(this.liveControl,target,preset);
+    const valid = ():boolean => same() && this.liveControl?.version === target.version && this.showPermissions(target);
+    if (!valid()) return;
+    this.permissionBusy = target.session;
+    let expired = false;
+    try {
+      const applied = await changePermission(settingsRequest(conn,same),target,device,preset,util.generateRandomUUID(),
+        valid,ms=>new Promise<void>(resolve=>setTimeout(resolve,ms)),() => { expired = true; });
+      if (!same() || reflected()) return;
+      if (!applied) throw new Error('Permission change unconfirmed');
+      // Keep the toolbar slot while the read model catches up. Never retry the write.
+      for (let tick = 0; tick < 100; tick++) {
+        if (!same() || reflected()) return;
+        if (tick === 0 || tick === 10 || tick === 20 || tick === 50) this.readLive(target,epoch,1000);
+        await new Promise<void>(resolve=>setTimeout(resolve,100));
+      }
+      if (same() && !reflected()) this.getUIContext().getPromptAction().showToast({message:this.tr('权限同步超时，请刷新会话')});
+    } catch (_) {
+      if (same() && !reflected()) {
+        this.getUIContext().getPromptAction().showToast({message:this.tr(expired ? '权限切换超时，请重试' : '权限切换失败，请重试')});
+        this.readLive(target,epoch,1000);
+      }
+    } finally {
+      this.permissionBusy = '';
+    }
   }
 
   @State private permissionBusy:string = '';
@@ -2275,45 +2370,44 @@ struct Index {
   @Builder
   caseSheet() {
     Column() {
-      if (caseLargeOnly(this.overlayLandscape,this.caseFontScale)) { sheetHandle(18) }
+      if (caseLargeOnly(this.overlayLandscape,this.caseFontScale)) { sheetHandle(16) }
       Stack() {
-        Text(this.tr('场景案例')).fontSize(17).fontWeight(600)
+        Text(this.tr('场景案例')).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+          .padding({left:48,right:48}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Row() {
           SheetIconButton({label:this.tr('关闭推荐示例'),controlId:'cases-close',action:() => { this.showCases = false; }})
         }.width('100%')
-      }.width('100%').constraintSize({minHeight:48})
-      Column() { this.caseTabs() }.width('100%').padding({top:6,bottom:6})
+      }.width('100%').constraintSize({minHeight:44})
+      Column() { this.caseTabs() }.width('100%').padding({top:12,bottom:14})
       Scroll(this.caseContentScroller) {
-        Column({ space: this.caseNarrow() ? 8 : 10 }) {
+        Column({ space: 10 }) {
           Row({space:8}) {
             Text(this.tr(capabilities[this.category].subtitle)).fontSize(13).fontWeight(500)
               .fontColor($r('app.color.secondary')).layoutWeight(1)
             if (!largeCaseText(this.caseFontScale)) {
-              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.history_neutral'))
+              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.profile_menu_arrow'))
             }
           }.width('100%').padding({left:4,right:4})
           ForEach(capabilities[this.category].cases, (item: HomeCase) => {
             Button({ type: ButtonType.Normal, stateEffect: false }) {
-              Column({ space: this.caseNarrow() ? 6 : 8 }) {
+              Column({ space: 8 }) {
                 if (largeCaseText(this.caseFontScale)) {
                   Text(this.tr(item.title)).fontSize(15).fontWeight(600).fontColor($r('app.color.ink'))
                   this.caseTag(item)
                 } else {
-                  Row({ space: 8 }) {
+                  Row({ space: 10 }) {
                     Text(this.tr(item.title)).fontSize(15).layoutWeight(1).fontWeight(600).fontColor($r('app.color.ink'))
                     this.caseTag(item)
                   }.width('100%')
                 }
-                Text(this.tr(item.prompt)).fontSize(13.5).fontColor($r('app.color.secondary'))
-              }.alignItems(HorizontalAlign.Start).width('100%').padding({left:this.caseNarrow() ? 12 : 16,
-                right:this.caseNarrow() ? 12 : 16,top:this.caseNarrow() ? 11 : 14,bottom:this.caseNarrow() ? 11 : 14})
+                Text(this.tr(item.prompt)).fontSize(13.5).lineHeight('20fp').fontColor($r('app.color.secondary'))
+              }.alignItems(HorizontalAlign.Start).width('100%').padding({left:16,right:16,top:14,bottom:14})
             }.width('100%').padding(0).backgroundColor($r('app.color.surface')).border({ width: 0.5, radius: 18, color: $r('app.color.border') }).borderRadius(18)
             .onClick(() => this.chooseHomeCase(item))
           }, (item: HomeCase) => item.title)
-        }.width('100%').padding({top:this.caseNarrow() ? 6 : 12,bottom:12})
+        }.width('100%').padding({bottom:28})
       }.width('100%').layoutWeight(1).align(Alignment.Top)
-    }.height('100%').width('100%').padding({left:caseInset(this.overlayWindowWidth,this.caseFontScale),
-      right:caseInset(this.overlayWindowWidth,this.caseFontScale)})
+    }.height('100%').width('100%').padding({left:caseInset,right:caseInset})
   }
 
   @Builder
@@ -3253,12 +3347,16 @@ struct Index {
     if (!readable(d)) return 3;
     return d.connectionStatus === 'online' ? 1 : 2;
   }
+  private pickerSyncError(d:Desktop):boolean {
+    return d.connectionStatus === 'online' && readable(d) && d.remoteEnabled && !d.connectionBlockReason &&
+      d.connection?.connectionState !== 'removed' && d.syncStatus === 'error';
+  }
   private pickerStatus(d:Desktop):string {
     const removed = d.connection?.connectionState === 'removed';
     const displayed = this.pickerConnections.get(d.deviceId) ?? d.connectionStatus;
     if (!readable(d)) return removed ? '连接已断开，需在电脑端恢复' : deviceStatus(d,d.syncStatus,displayed);
     const online = d.connectionStatus === 'online';
-    if (online && d.remoteEnabled && !d.connectionBlockReason && !removed && d.syncStatus === 'error') return '在线 · 记录同步异常';
+    if (this.pickerSyncError(d)) return '在线 · 记录同步异常';
     if (canCreate(d)) return '在线';
     if (online && syncOnly(d)) return '仅云端同步 · 可查看历史';
     if (!removed && (!d.remoteEnabled || d.connectionBlockReason === 'REMOTE_DISABLED')) return '远控已关闭 · 可查看历史';
@@ -3297,7 +3395,7 @@ struct Index {
       if (!this.pickerLargeText()) {
         Stack() {
           Image($r('app.media.drawer_computer')).width(18).height(18)
-            .colorFilter(iconTint(d.connectionStatus === 'online' && readable(d) ? $r('app.color.ink') : $r('app.color.supporting_icon')))
+            .colorFilter(iconTint(canCreate(d) && !this.pickerSyncError(d) ? $r('app.color.ink') : $r('app.color.supporting_icon')))
         }.width(36).height(36).borderRadius(10).backgroundColor(selected ? $r('app.color.location_selected_icon') : $r('app.color.device_secondary_surface'))
           .border({width:0.5,color:$r('app.color.border'),radius:10})
       }
@@ -3305,9 +3403,11 @@ struct Index {
         Text(d.name?.trim() ? d.name : d.hostName || this.tr('未命名电脑')).fontSize(15).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
           .maxLines(this.pickerLargeText() ? 100 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
         Row({space:6}) {
-          Circle().width(6).height(6).foregroundColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
+          Circle().width(6).height(6).foregroundColor(this.pickerSyncError(d) ? $r('app.color.history_warning') :
+            canCreate(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
           Text(this.tr(this.pickerStatus(d))).fontSize(12.5).lineHeight('17fp')
-            .fontColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
+            .fontColor(this.pickerSyncError(d) ? $r('app.color.history_warning') :
+              canCreate(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       this.pickerSelection(selected)
@@ -3401,14 +3501,16 @@ struct Index {
                   if (!this.catalog.items.length) { Text(this.tr('用手机远程指挥电脑操作本地文件与工具')).fontSize(12.5).fontColor($r('app.color.secondary')) }
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 Image($r('app.media.reply_chevron_right')).width(11.5).height(11.5).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
-              }.id('location-manage').width('100%').constraintSize({minHeight:this.catalog.items.length ? 50 : 62}).padding(14)
+              }.id('location-manage').width('100%').constraintSize({minHeight:this.catalog.items.length ? 50 : 62})
+                .margin({top:this.catalog.items.length ? 2 : 0})
+                .padding({left:14,right:14,top:this.catalog.items.length ? 13 : 12,bottom:this.catalog.items.length ? 13 : 12})
                 .backgroundColor($r('app.color.surface')).border({width:0.5,color:$r('app.color.border'),radius:18})
                 .onClick(() => { this.locationOpen = false; this.openDevices(); })
             }
           }.width('100%')
         }.width('100%').padding({left:16,right:16,top:6,bottom:24})
       }.id('location-list').width('100%').layoutWeight(1).align(Alignment.Top)
-    }.width('100%').height('100%').backgroundColor($r('app.color.session_modal_surface'))
+    }.width('100%').height('100%').backgroundColor($r('app.color.profile_canvas'))
   }
   @Builder
   creationModelSheet() {
@@ -3662,17 +3764,30 @@ struct Index {
 
   @State accountLabel: string = '';
   @State gift?:Gift = undefined;
+  @State giftLoadFailed:boolean = false;
+  @StorageLink('homeGiftDismissals') homeGiftDismissals:string[] = [];
+
+  private homeGiftOwner():string {
+    const conn = businessFormsConnection();
+    return conn && !this.loginRequired ? JSON.stringify([conn.origin,conn.owner]) : '';
+  }
+
+  private refreshVisibleGift():void {
+    const owner = this.homeGiftOwner();
+    if (this.pageVisible && this.inForeground && (this.drawerOpen || (!this.currentId && !this.homeCloud.length &&
+      !this.editing && !this.customHeader() &&
+      !this.homeGiftDismissals.includes(owner)))) this.refreshGift();
+  }
   @State awardCredits:string = '';
   @State awardFailed:boolean = false;
   private openingGiftLogin:boolean = false;
   @State awardDays:number = 0;
   @State giftLogin:boolean = false;
   private awardTimer:number = -1;
-  private loginForGift():void {
-    if (this.openingGiftLogin || !this.pageVisible || !this.drawerOpen) return;
+  private loginForGift(entry:string):void {
+    if (this.openingGiftLogin || !this.pageVisible || (entry === 'drawer' ? !this.drawerOpen : this.drawerOpen || !!this.currentId || !!this.homeCloud.length)) return;
     if (localPreview) { this.openLogin(); return; }
-    analytics.record('check_in_action',{'operation':'login','entry':'drawer'});
-    // Keep the drawer underneath sign-in so returning refreshes the gift.
+    analytics.record('check_in_action',{'operation':'login','entry':entry});
     this.openingGiftLogin = true;
     router.pushUrl({url:'pages/LoginMethod'}).catch(() => {
       this.openingGiftLogin = false;
@@ -3696,10 +3811,12 @@ struct Index {
   private async refreshGift():Promise<void> {
     const conn = businessFormsConnection();
     if (conn !== this.giftOwner && !(this.giftOwner && currentGiftLogin(this.giftOwner))) {
+      this.giftLoadFailed = false;
       this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
       this.giftLogin = false; this.awardCredits = ''; this.awardFailed = false; this.giftOwner = conn; this.giftKey = ''; this.giftScope = '';
     }
     if (!conn || this.giftBusy || !this.pageVisible) { return; }
+    this.giftLoadFailed = false;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
     this.giftBusy = true;
@@ -3711,19 +3828,24 @@ struct Index {
         this.giftScope = scope; this.gift = next; this.giftLogin = !!next && !next.authenticated;
       }
     } catch (e) {
-      if (current()) { this.gift = undefined; this.giftLogin = e instanceof GiftError && [401,40100,40101,51102].includes(e.code); }
+      if (current()) {
+        if (!this.gift?.claimed) this.gift = undefined;
+        this.giftLogin = e instanceof GiftError && [401,40100,40101,51102].includes(e.code);
+        this.giftLoadFailed = !this.giftLogin;
+      }
     }
     finally { if (current()) { this.giftBusy = false; } }
   }
-  private async receiveGift():Promise<void> {
+  private async receiveGift(entry:string = 'drawer'):Promise<void> {
     const conn = businessFormsConnection();
     if (!this.giftOwner || !currentGiftLogin(this.giftOwner)) { await this.refreshGift(); return; }
-    if (!conn || !this.gift?.authenticated) { this.loginForGift(); return; }
+    if (this.giftLoadFailed) { this.showAward('',0); await this.refreshGift(); return; }
+    if (!conn || !this.gift?.authenticated) { this.loginForGift(entry); return; }
     if (!this.gift.claimable || this.giftBusy) { return; }
     const previous = this.gift;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
-    const claim = analytics.begin('check_in_action',{'operation':'claim','entry':'drawer'});
+    const claim = analytics.begin('check_in_action',{'operation':'claim','entry':entry});
     this.giftBusy = true; this.giftClaiming = true;
     if (!this.giftKey) { this.giftKey = util.generateRandomUUID(); }
     try {
@@ -3732,12 +3854,13 @@ struct Index {
       claim.success();
       this.gift = award.next; this.giftKey = '';
       this.showAward(award.credits,award.days);
+      return;
     } catch (e) {
       if (!current()) { return; }
       const code = e instanceof GiftError ? e.code : 0;
       const login = [401,40100,40101,51102].includes(code);
       claim.finish(login ? 'login_required' : code === 51104 ? 'already_claimed' : [51100,51101].includes(code) ? 'unavailable' : 'failed');
-      if (login) { this.gift = undefined; this.giftKey = ''; this.giftLogin = true; this.loginForGift(); return; }
+      if (login) { this.gift = undefined; this.giftKey = ''; this.giftLogin = true; this.loginForGift(entry); return; }
       else {
         if ([51100,51101,51104,51106].includes(code)) { this.gift = undefined; this.giftKey = ''; }
         if (code === 51104) { this.showAward(previous.reward,0); }
@@ -3758,7 +3881,7 @@ struct Index {
     if (this.homeCloud.some(task => task.origin !== connection?.origin || task.owner !== connection?.owner)) this.closeHomeCloud();
     if (!this.pageVisible) return;
     this.discoverLocation();
-    if (this.drawerOpen) this.refreshGift();
+    this.refreshVisibleGift();
     this.recoverHome();
   }
   private desktopReady():void {
@@ -3799,8 +3922,8 @@ struct Index {
     }
     this.host().getApplicationContext().eventHub.emit('lobsterIndexVisible');
     this.pageVisible = true; this.syncShellBars(); this.startRealtime(); this.syncPickerMonitor(); this.discoverLocation(); this.restoreAgentPicker();
-    clearInterval(this.giftTimer); if (this.drawerOpen) { this.refreshGift(); }
-    this.giftTimer = setInterval(() => { if (this.drawerOpen) { this.refreshGift(); } },60000);
+    clearInterval(this.giftTimer); this.refreshVisibleGift();
+    this.giftTimer = setInterval(() => this.refreshVisibleGift(),60000);
     if (this.displayedGeneration !== cacheGeneration()) {
       this.displayedGeneration = cacheGeneration(); this.historyEpoch++; this.clearManifests();
       this.cancelLive(); this.clearSnapshotRetry(); this.liveControl = undefined; this.liveSequence = ''; this.liveViewVersion = undefined; this.partialHistory = undefined; this.historyRoute = undefined; this.liveStale = false;
@@ -3949,11 +4072,22 @@ struct Index {
               .fontColor($r('app.color.ink')).lineHeight('34fp').letterSpacing(-0.3).textAlign(TextAlign.Center)
           }
           if (!this.editing && !this.customHeader()) {
-            GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
-              ForEach(capabilities, (item: HomeCapability, index: number) => {
-                GridCol() { this.card(item, index) }
-              }, (item: HomeCapability) => item.title)
-            }.width('100%')
+            Column({space:12}) {
+              GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
+                ForEach(capabilities, (item: HomeCapability, index: number) => {
+                  GridCol() { this.card(item, index) }
+                }, (item: HomeCapability) => item.title)
+              }.width('100%')
+              if (showsHomeGift(this.gift,this.giftBusy,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
+                HomeGiftBanner({
+                  title:this.tr('每日积分礼'),action:this.tr(this.giftClaiming ? '领取中…' : '立即领取'),closeLabel:this.tr('关闭'),
+                  large:largeCaseText(this.caseFontScale),loading:this.giftClaiming || (this.giftBusy && !this.gift),
+                  available:!this.giftBusy && (this.giftLogin || this.giftLoadFailed || this.gift?.claimable === true),
+                  claim:() => { this.receiveGift('home'); },
+                  dismiss:() => { this.homeGiftDismissals.push(this.homeGiftOwner()); }
+                })
+              }
+            }.width('100%').onAppear(() => this.refreshVisibleGift())
           }
         }.constraintSize({ maxWidth: 688 }).width('100%').padding({ top: this.customHeader() ? 0 : 20, bottom: this.customHeader() ? 0 : 20 })
       }.layoutWeight(1).width('100%').align(Alignment.Center).scrollBar(BarState.Off)
@@ -4037,7 +4171,7 @@ struct Index {
       }
     }.id('home-reading-column').padding({ left: 16, right: 16, bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12 })
       .width('100%').constraintSize({maxWidth:conversationPageMaxWidth}).height('100%')
-      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.session_modal_surface'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
+      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
   }
 
   build() {
@@ -4185,10 +4319,10 @@ struct Index {
     // The inset sheet paints its own bottom. Its exposed sides need the same
     // underlying canvas as the rest of the native mask.
     .bindSheet($$this.showCases, this.caseSheet(), { maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
-      width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,
+      width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},
       height:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? SheetSize.LARGE : '70%',
       detents:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? [SheetSize.LARGE] : ['70%',SheetSize.LARGE],
-      backgroundColor:$r('app.color.session_modal_surface'),showClose:false,onWillDisappear:() => this.casesBars.hide(),
+      backgroundColor:$r('app.color.profile_canvas'),showClose:false,onWillDisappear:() => this.casesBars.hide(),
       onDisappear:() => { if (this.focusAfterCase) { this.focusAfterCase = false; focusControl.requestFocus('home-editor'); } } })
   }
 }

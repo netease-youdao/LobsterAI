@@ -14,18 +14,16 @@ test('landscape and large type skip the partial case sheet, including during rot
   assert.equal(layout.largeCaseText(1.5),true);
 });
 
-test('case sheet uses the narrow insets below 400vp and keeps tablet side margins', () => {
-  assert.equal(layout.caseInset(399,1),12);
-  assert.equal(layout.caseInset(400,1),16);
-  assert.equal(layout.caseInset(399,1.5),16);
+test('case sheet keeps the grouped list gutter on phones and tablet side margins', () => {
+  assert.equal(layout.caseInset,16);
   assert.equal(layout.caseSheetWidth(360),344);
   assert.equal(layout.caseSheetWidth(1200),624);
   assert.equal(layout.caseSheetWidth(0),1);
 });
 
 test('tabs include the widest translated title, individual padding, gaps and track insets', () => {
-  assert.equal(layout.caseTabsFit(351,1,54,4),true);
-  assert.equal(layout.caseTabsFit(350,1,54,4),false);
+  assert.equal(layout.caseTabsFit(359,1,54,4),true);
+  assert.equal(layout.caseTabsFit(358,1,54,4),false);
   assert.equal(layout.caseTabsFit(390,1,118,4),false);
   assert.equal(layout.caseTabsFit(850,1,118,4),true);
   assert.equal(layout.caseTabsFit(850,1,125,4),false);
@@ -35,7 +33,7 @@ test('tabs include the widest translated title, individual padding, gaps and tra
 
 test('the picker measures labels in vp and repositions tabs and cases independently', () => {
   const source = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
-  const methods = source.slice(source.indexOf('  private caseNarrow('),source.indexOf('  @Builder\n  caseTab('));
+  const methods = source.slice(source.indexOf('  private caseTabsSegmented('),source.indexOf('  @Builder\n  caseTab('));
   const picker = runInNewContext(stripTypeScriptTypes('new class {\n'+methods+'}'),{playTapFeedback(){},
     ...layout,capabilities:['a','b','c','d'].map(title => ({title})),ScrollAlign:{START:'start'}
   });

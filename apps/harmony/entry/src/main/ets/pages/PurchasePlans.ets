@@ -173,14 +173,14 @@ struct PurchasePlans {
               if (row.id === this.currentId || row.tag) { this.badge(row.id === this.currentId ? this.t('当前套餐','Current plan') : row.tag,row.id !== this.currentId) }
             }.width('100%')
             Blank().height(8)
-            Text(row.title).fontSize(14).fontWeight(row.tier === this.chosen()?.tier ? 600 : 500)
+            Text(row.title).fontSize(13.5).fontWeight(row.tier === this.chosen()?.tier ? 600 : 500)
               .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
             Text() {
               Span(row.displayPrice).fontSize(23).fontWeight(700)
               Span(this.t(' / 月',' / month')).fontSize(11.5).fontColor($r('app.color.secondary'))
             }.maxLines(1)
             Text(row.monthlyPoints).fontSize(11.5).fontColor($r('app.color.secondary'))
-          }.padding(13).alignItems(HorizontalAlign.Start).width(this.cardWidth())
+          }.padding({left:13,right:13,top:12,bottom:12}).alignItems(HorizontalAlign.Start).width(this.cardWidth())
             .constraintSize({minHeight:122}).borderRadius(16)
             .backgroundColor(row.tier === this.chosen()?.tier ? $r('app.color.purchase_selected_card') : $r('app.color.surface'))
             .border({width:row.tier === this.chosen()?.tier ? 1.5 : 0.75,color:row.tier === this.chosen()?.tier ? $r('app.color.ink') : $r('app.color.border'),radius:16})
@@ -192,12 +192,21 @@ struct PurchasePlans {
       .onAreaChange((_,area) => { this.cardSpace = Number(area.width); this.centerTier(); })
   }
   @Builder
+  benefitPopover(benefit:PlanBenefit) {
+    Scroll() {
+      Column({space:10}) {
+        Text(benefit.text).width('100%').fontSize(14).lineHeight('20fp').fontWeight(500).fontColor($r('app.color.ink'))
+        Text(benefit.tooltip || '').width('100%').fontSize(14).lineHeight('20fp').fontColor($r('app.color.secondary'))
+      }.alignItems(HorizontalAlign.Start).width('100%').padding(18)
+    }.width(Math.min(280,Math.max(180,this.cardSpace-60))).constraintSize({maxHeight:'65%'})
+  }
+  @Builder
   detail(plan:PlanCard) {
     Column({space:12}) {
       Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,space:{main:LengthMetrics.vp(8)}}) {
-        Text(plan.title).fontSize(19).fontWeight(600)
+        Text(plan.title).fontSize(15).fontWeight(600)
         if (plan.validity) { this.badge(plan.validity) }
-        if (plan.bonusBadge) { this.badge(plan.bonusBadge,true) }
+        if (plan.bonusBadge) { Blank(); this.badge(plan.bonusBadge,true) }
       }
       if (this.options(plan.tier).length > 1) {
         Row({space:8}) {
@@ -218,14 +227,16 @@ struct PurchasePlans {
           if (b.tooltip) {
             Button({type:ButtonType.Circle,stateEffect:false}) {
               Image($r('app.media.profile_about_circle')).width(14).height(14).colorFilter(iconTint($r('app.color.profile_tertiary')))
-            }.width(36).height(36).padding(0).backgroundColor(Color.Transparent).accessibilityText(b.text)
+            }.width(36).height(32).padding(0).backgroundColor(Color.Transparent).accessibilityText(b.text)
               .id('benefit-tip-'+b.code).onClick(() => { playTapFeedback(); this.tipCode = b.code; })
-              .bindPopup(this.tipCode === b.code,{message:b.tooltip,placement:Placement.Top,autoCancel:true,
+              .bindPopup(this.tipCode === b.code,{builder:() => { this.benefitPopover(b); },placement:Placement.Left,autoCancel:true,
+                popupColor:$r('app.color.surface'),radius:24,enableArrow:true,targetSpace:0,
                 onStateChange:e => { if (!e.isVisible && this.tipCode === b.code) this.tipCode = ''; }})
           }
         }.constraintSize({minHeight:34}).width('100%')
       },(b:PlanBenefit) => JSON.stringify(b))
     }.padding(20).alignItems(HorizontalAlign.Start).width('100%').borderRadius(18).backgroundColor($r('app.color.surface'))
+      .border({width:0.5,color:$r('app.color.border'),radius:18})
   }
   @Builder
   priceSummary() {

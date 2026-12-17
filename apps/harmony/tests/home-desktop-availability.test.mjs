@@ -57,7 +57,7 @@ test('connected computers shares one manual refresh cooldown and reserves pull f
   view.refreshManually('devices_empty_check'); expire(); view.refreshManually('devices_sync_stale');
   assert.deepEqual(analytics.events.map(({action,fields})=>[action,fields.operation,fields.entry]),
     ['devices','devices_pull','devices_empty_check','devices_sync_stale'].map(entry=>['device_action','refresh',entry]));
-  assert.match(page,/Refresh\(\{refreshing:this\.pullRequested && this\.loading\}\)/);
+  assert.match(page,/Refresh\(\{refreshing:this\.pullRequested && this\.loading,builder:refreshIndicator\}\)/);
 });
 
 test('banner retry joins a running catalog read and reports its result once for the originally selected device', async () => {

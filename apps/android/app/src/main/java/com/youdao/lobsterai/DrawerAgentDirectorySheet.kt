@@ -32,7 +32,8 @@ internal fun DrawerAgentDirectorySheet(
     unread: Set<String>, failed: Set<String>, attention: Set<String>,
     close: () -> Unit, open: (DrawerAgent) -> Unit, settings: (DrawerAgent) -> Unit,
 ) {
-    val colors = drawerPalette()
+    val colors = drawerPalette().copy(tertiary = if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText)
+    val secondarySurface = if (isLobsterInDarkTheme()) androidx.compose.ui.graphics.Color(0xFF141720) else LobsterColors.Surface
     val searchable = groups.size >= 6
     var query by rememberSaveable(searchable) { mutableStateOf("") }
     val keyword = query.trim()
@@ -44,19 +45,20 @@ internal fun DrawerAgentDirectorySheet(
     val (history, active) = remaining.partition { it.restriction?.historyOnly == true }
     val sections = listOf("已置顶" to pinned, (if (pinned.isEmpty()) null else "其他 Agent") to active, "仅历史记录" to history)
     LobsterBottomSheet(onDismissRequest = close,
+        containerColor = MaterialTheme.colorScheme.background,
+        shape = RoundedCornerShape(topStart = 36.dp, topEnd = 36.dp),
         dragHandle = {
-            Box(Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxWidth().height(14.dp), contentAlignment = Alignment.Center) {
                 Box(Modifier.size(36.dp, 4.dp).background(colors.tertiary, CircleShape))
             }
         }) {
         Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, bottom = 6.dp),
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, bottom = if (searchable) 6.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(L10n.source("我的 Agent"), Modifier.weight(1f).semantics { heading() },
                     color = colors.primary, style = LobsterTypography.NavigationTitle)
                 IconButton(onClick = close, modifier = Modifier.size(44.dp)) {
-                    val fill = if (isLobsterInDarkTheme()) androidx.compose.ui.graphics.Color(0xFF141720) else LobsterColors.Surface
-                    Box(Modifier.size(30.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(30.dp).background(secondarySurface, CircleShape), contentAlignment = Alignment.Center) {
                         LobsterIcon(LobsterIconName.Close, 13.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             contentDescription = L10n.source("关闭"))
                     }
@@ -68,7 +70,7 @@ internal fun DrawerAgentDirectorySheet(
                     textStyle = LobsterTypography.SecondaryBody.copy(color = colors.primary),
                     cursorBrush = SolidColor(colors.primary),
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
-                        .background(colors.actionSurface, RoundedCornerShape(11.dp)).heightIn(min = 38.dp)
+                        .background(secondarySurface, HomePanelShape(11.dp)).heightIn(min = 38.dp)
                         .semantics { contentDescription = hint },
                     decorationBox = { editor ->
                         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
@@ -85,7 +87,7 @@ internal fun DrawerAgentDirectorySheet(
                     })
             }
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                .padding(start = 16.dp, end = 16.dp, top = if (searchable) 0.dp else 4.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (matches.isEmpty()) {
                     Column(Modifier.fillMaxWidth().padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -96,9 +98,9 @@ internal fun DrawerAgentDirectorySheet(
                 sections.forEach { (title, agents) ->
                     if (agents.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (title != null) Text(L10n.source(title), Modifier.padding(start = 6.dp).semantics { heading() },
-                            style = LobsterTypography.Caption, color = colors.secondary)
-                        Surface(shape = RoundedCornerShape(18.dp), color = colors.iconSurface,
-                            border = BorderStroke(.5.dp, colors.separator)) {
+                            style = LobsterTypography.Caption.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = colors.secondary)
+                        Surface(shape = HomePanelShape(18.dp), color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(.5.dp, MaterialTheme.colorScheme.outline)) {
                             Column {
                                 agents.forEachIndexed { index, agent ->
                                     key(agent.id) {
@@ -122,14 +124,14 @@ internal fun DrawerAgentDirectorySheet(
 @Composable
 private fun DirectoryAgentRow(agent: DrawerAgent, selected: Boolean, pinned: Boolean, failed: Boolean,
     attention: Boolean, unread: Boolean, open: () -> Unit, pin: () -> Unit, settings: () -> Unit) {
-    val colors = drawerPalette()
+    val colors = drawerPalette().copy(tertiary = if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText)
     val pinLabel = L10n.source(if (pinned) "取消置顶" else "置顶 Agent")
     val settingsLabel = L10n.source("Agent 设置")
     var menu by remember { mutableStateOf(false) }
     val view = LocalView.current
     val togglePin = { LobsterHaptics.play(view, LobsterHaptics.Event.SelectionChanged); pin() }
     val openSettings = { LobsterHaptics.play(view, LobsterHaptics.Event.SelectionChanged); settings() }
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             Row(Modifier.fillMaxWidth().combinedClickable(onClick = open, onLongClick = { menu = true })
                 .heightIn(min = 52.dp).padding(start = 14.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
@@ -160,10 +162,10 @@ private fun DirectoryAgentRow(agent: DrawerAgent, selected: Boolean, pinned: Boo
                 }
             }
         }
-        IconButton(togglePin, Modifier.size(40.dp, 48.dp)) {
+        IconButton(togglePin, Modifier.size(38.dp, 44.dp)) {
             DrawerPin(pinned, 15.dp, if (pinned) colors.primary else colors.tertiary, pinLabel)
         }
-        if (agent.restriction?.historyOnly != true) IconButton(openSettings, Modifier.size(40.dp, 48.dp)) {
+        if (agent.restriction?.historyOnly != true) IconButton(openSettings, Modifier.size(38.dp, 44.dp)) {
             LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, tint = colors.tertiary, contentDescription = settingsLabel)
         }
     }

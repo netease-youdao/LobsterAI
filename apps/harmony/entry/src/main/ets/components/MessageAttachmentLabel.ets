@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { interfaceText } from '../model/InterfaceText';
 import { common } from '@kit.AbilityKit';
 import { ToolBlock } from '../model/ToolCalls';
@@ -43,7 +44,7 @@ export struct MessageAttachmentLabel {
         if (this.file.availability === 'desktop_only') {
           if (!this.largeText) { this.desktopHint() }
         } else if (this.busy) {
-          LoadingProgress().width(16).height(16).accessibilityText(this.language === 'en' ? 'Downloading' : '正在下载')
+          ActivityIndicator({diameter:16}).accessibilityText(this.language === 'en' ? 'Downloading' : '正在下载')
         } else if (this.failed) {
           Text(interfaceText('重试',this.language)).fontSize(14).fontColor($r('app.color.login_error'))
         } else if (this.file.availability !== 'ready' && this.file.reason?.trim()) {

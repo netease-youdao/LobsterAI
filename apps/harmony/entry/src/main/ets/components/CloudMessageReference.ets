@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { interfaceText } from '../model/InterfaceText';
 
 @Component
@@ -22,7 +23,7 @@ export struct CloudMessageReference {
     Row() {
       Button({type:ButtonType.Normal,stateEffect:false}) {
         Row({space:6}) {
-          if (this.busy) { LoadingProgress().width(14).height(14) }
+          if (this.busy) { ActivityIndicator({diameter:14}) }
           Text(interfaceText(this.busy ? '正在加载完整内容' : this.failed ? '加载完整内容失败，点击重试' : '加载完整内容',this.language))
             .fontSize(14).fontColor($r('app.color.ink'))
         }

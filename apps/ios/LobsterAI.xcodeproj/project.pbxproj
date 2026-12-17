@@ -56,7 +56,6 @@
 		A7000000000000000000000A /* RemoteRealtimeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001A /* RemoteRealtimeModels.swift */; };
 		A7000000000000000000000B /* RemoteRealtimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */; };
 		A7000000000000000000000C /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
-		B02612100000000000000001 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		A7000000000000000000000D /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001F /* RemoteSessionsViewModel.swift */; };
 		A7000000000000000000000F /* RemoteSessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000021 /* RemoteSessionsView.swift */; };
@@ -128,6 +127,8 @@
 		AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000003 /* RemoteSessionReadStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */; };
+		B02612100000000000000001 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
+		B02612100000000000000003 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		B07E9D53C88CDFA921F48EFD /* ExpertAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99A97C59D3E62D6752BBF063 /* ExpertAvatarView.swift */; };
 		B10000000000000000000001 /* RemoteTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* RemoteTestSupport.swift */; };
 		B10000000000000000000002 /* RemoteAPIClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* RemoteAPIClientTests.swift */; };
@@ -158,7 +159,6 @@
 		C20000000000000000000010 /* RemoteRealtimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */; };
 		C20000000000000000000011 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001C /* libsqlite3.tbd */; };
 		C20000000000000000000012 /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
-		B02612100000000000000003 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		C20000000000000000000013 /* RemoteSessionModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* RemoteSessionModelsTests.swift */; };
 		C3B95A3599C5DFEC452B89CB /* RemoteAgentActivityAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4548421675696A9E119E58F /* RemoteAgentActivityAvatar.swift */; };
 		C5E1BEC63A850F1F216F7BC1 /* AccountClosureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030A5128F0229728ABD134B8 /* AccountClosureModel.swift */; };
@@ -180,12 +180,12 @@
 		EA1212000000000000000004 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EA1212000000000000000002 /* ZIPFoundation */; };
 		EA1212000000000000000005 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EA1212000000000000000003 /* ZIPFoundation */; };
 		EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
-		EA1214000000000000000006 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
-		EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
-		EA1214000000000000000007 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
-		EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA1212000000000000000009 /* AgentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51000000000000000000002 /* AgentSettingsView.swift */; };
+		EA1214000000000000000006 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1214000000000000000007 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
+		EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA945EE9441197C2234A6C2D /* ExpertAvatarHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE30AD97E295377B72A3728 /* ExpertAvatarHTTPClient.swift */; };
 		F10000000000000000000001 /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		F10000000000000000000201 /* AppleIAPModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000101 /* AppleIAPModels.swift */; };
@@ -280,7 +280,6 @@
 		A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRealtimeCoordinator.swift; sourceTree = "<group>"; };
 		A7000000000000000000001C /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		A7000000000000000000001D /* RemoteSessionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionModels.swift; sourceTree = "<group>"; };
-		B02612100000000000000002 /* WrappedVideoFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrappedVideoFile.swift; sourceTree = "<group>"; };
 		A7000000000000000000001E /* RemoteSessionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionService.swift; sourceTree = "<group>"; };
 		A7000000000000000000001F /* RemoteSessionsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsViewModel.swift; sourceTree = "<group>"; };
 		A70000000000000000000021 /* RemoteSessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsView.swift; sourceTree = "<group>"; };
@@ -333,6 +332,7 @@
 		AF2610260000000000000103 /* RLogReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RLogReporterTests.swift; sourceTree = "<group>"; };
 		AF2710000000000000000011 /* RemoteSessionReadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadState.swift; sourceTree = "<group>"; };
 		AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadStateTests.swift; sourceTree = "<group>"; };
+		B02612100000000000000002 /* WrappedVideoFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrappedVideoFile.swift; sourceTree = "<group>"; };
 		B089975D20A7426C9FA89C5E /* ModelIconCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelIconCatalog.swift; sourceTree = "<group>"; };
 		B10000000000000000000010 /* LobsterAITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LobsterAITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000011 /* RemoteTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTestSupport.swift; sourceTree = "<group>"; };

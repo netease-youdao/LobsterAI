@@ -481,7 +481,7 @@ private fun UsageSkeletonBar(width: Int, height: Int = 12) {
 @Composable private fun UsageRecordRow(title: String,subtitle: String,amount: String,expanded: Boolean?=null,source: String?=null,onClick: (() -> Unit)?=null) {
     val modifier=if(onClick!=null) Modifier.clickable(interactionSource=remember { MutableInteractionSource() },indication=null,onClick=onClick) else Modifier
     val large=LocalDensity.current.fontScale>1.3f
-    Row(modifier.fillMaxWidth().heightIn(min=58.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+    Row(modifier.fillMaxWidth().heightIn(min=58.dp).padding(vertical = 10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp)) {
             Text(title,
                 maxLines=if(large) Int.MAX_VALUE else 2,
@@ -591,7 +591,12 @@ private fun UsageSkeletonBar(width: Int, height: Int = 12) {
                 modifier=if(expanded) Modifier else Modifier.clearAndSetSemantics {}
             ) {
                 Box {
-                    Column(Modifier.fillMaxWidth().padding(top=16.dp).background(MaterialTheme.colorScheme.background,RoundedCornerShape(8.dp)).padding(12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                            .background(if (isLobsterInDarkTheme()) Color(0xFF141720) else LobsterColors.Surface, HomePanelShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         if(page==0 && hasMore && failure==null) {
                             Box(Modifier.fillMaxWidth().height(24.dp),contentAlignment=Alignment.Center) {
                                 LobsterActivityIndicator(Modifier.semantics { contentDescription=usageText("loading_more",language) },
@@ -599,16 +604,18 @@ private fun UsageSkeletonBar(width: Int, height: Int = 12) {
                             }
                         }
                         turns.forEachIndexed { index,turn ->
-                            Row(horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically) {
-                                Text(usageText("turn_number",language,index+1), color=usagePalette().secondary, style = LobsterTypography.Caption)
-                                Text(if(hidden) usageText("hidden",language) else turn.turnTitle(language),
-                                    maxLines=2,
-                                    overflow=TextOverflow.Ellipsis,
-                                    modifier=Modifier.weight(1f).offset(y=if(hidden) 3.dp else 0.dp),
-                                    style = LobsterTypography.SecondaryBody)
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Row(horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically) {
+                                    Text(usageText("turn_number",language,index+1), color=usagePalette().secondary, style = LobsterTypography.Caption)
+                                    Text(if(hidden) usageText("hidden",language) else turn.turnTitle(language),
+                                        maxLines=2,
+                                        overflow=TextOverflow.Ellipsis,
+                                        modifier=Modifier.weight(1f).offset(y=if(hidden) 3.dp else 0.dp),
+                                        style = LobsterTypography.SecondaryBody)
+                                }
+                                Text(listOf(turn.models.joinToString("、"),UsageFormat.time(turn.time),usageText("calls",language,turn.calls)).filter { it.isNotEmpty() }.joinToString(" · "), color=usagePalette().secondary, style = LobsterTypography.Caption)
+                                Text(UsageFormat.credits(turn.credits)+" "+usageText("credits",language), modifier=Modifier.align(Alignment.End), style = LobsterTypography.SecondaryBody)
                             }
-                            Text(listOf(turn.models.joinToString("、"),UsageFormat.time(turn.time),usageText("calls",language,turn.calls)).filter { it.isNotEmpty() }.joinToString(" · "), color=usagePalette().secondary, style = LobsterTypography.Caption)
-                            Text(UsageFormat.credits(turn.credits)+" "+usageText("credits",language), modifier=Modifier.align(Alignment.End), style = LobsterTypography.SecondaryBody)
                             if(index<turns.lastIndex) HorizontalDivider(color=usagePalette().separator)
                         }
                     }

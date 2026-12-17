@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { playTapFeedback } from './CopyFeedback';
 import { iconTint } from './IconTint';
 import { common } from '@kit.AbilityKit';
@@ -103,7 +104,7 @@ export struct CloudImagePanel {
   }
   build() {
     Column({space:8}) {
-      if (!this.error && !this.items.some(i=>visibleImageOperation(i,this.now)) && (!this.loaded || this.active && !this.items.length)) { LoadingProgress().width(20).height(20) }
+      if (!this.error && !this.items.some(i=>visibleImageOperation(i,this.now)) && (!this.loaded || this.active && !this.items.length)) { ActivityIndicator() }
       ForEach(this.items.filter(i=>visibleImageOperation(i,this.now)),(item:ImageOperation)=>{
         Column({space:6}) {
           Row({space:6}) {

@@ -14,7 +14,7 @@ export struct TaskSyncNotice {
         .fontColor($r('app.color.secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       Button({ type: ButtonType.Normal, stateEffect: false }) {
         if (this.busy) {
-          Stack() { ActivityIndicator().scale({x:0.6,y:0.6}) }.width(12).height(12)
+          ActivityIndicator({diameter:12})
         } else {
           Text(interfaceText('重试', this.language)).fontSize(12).lineHeight('17fp').fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.drawer_account_accent'))

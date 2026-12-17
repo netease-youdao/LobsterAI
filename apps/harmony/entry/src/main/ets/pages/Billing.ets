@@ -1,7 +1,7 @@
 import { navigationPadding } from '../components/GlassSurface';
 import { SheetIconButton } from '../components/SheetIconButton';
 import { analytics } from '../model/AppAnalytics';
-import { ActivityIndicator } from '../components/ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from '../components/ActivityIndicator';
 import { ProfileRetryAction } from '../components/ProfileRetryAction';
 import { tapOutsideEditors } from '../model/KeyboardDismiss';
 import { SystemBarLayer } from '../model/AppTheme';
@@ -613,7 +613,7 @@ struct Billing {
         Text(this.tr('账单与发票')).fontSize(17).fontWeight(FontWeight.Medium).width('100%').textAlign(TextAlign.Center)
         ProfileNavigationButton({label:this.tr('返回'), action:() => this.back()})
       }.height(56).width('100%').padding(navigationPadding())
-      Refresh({refreshing:$$this.refreshing}) {
+      Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
         Scroll() {
           Column({space:12}) {
             this.listing()
