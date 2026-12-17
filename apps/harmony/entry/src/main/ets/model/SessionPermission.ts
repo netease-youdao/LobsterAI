@@ -1,5 +1,5 @@
 import type { Desktop } from './DesktopCatalog';
-import type { CommandRequest, StopTarget, StopReceipt } from './RemoteStop';
+import type { CommandRequest, StopReceipt, StopTarget } from './RemoteStop';
 
 export const permissionValues:string[] = ['read-only','workspace-write','danger-full-access'];
 export const permissionNames:string[] = ['仅可查看','工作区内修改','完全权限'];
