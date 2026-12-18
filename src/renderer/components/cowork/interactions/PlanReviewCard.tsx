@@ -7,6 +7,7 @@ import { i18nService } from '../../../services/i18n';
 import type { CoworkPermissionResult } from '../../../types/cowork';
 import PlanModeIcon from '../../icons/PlanModeIcon';
 import ProposedPlanBlock from '../ProposedPlanBlock';
+import { readInteractionDraft, saveInteractionDraft } from './interactionDraft';
 import type { DockQuestion, DockRequest } from './questionDockModel';
 
 const noopImageClick = () => undefined;
@@ -28,7 +29,11 @@ export default function PlanReviewCard({
   onMinimize,
   hidden = false,
 }: PlanReviewCardProps) {
-  const [feedback, setFeedback] = useState('');
+  const storageKey = `plan-review:${request.key}`;
+  const [feedback, setFeedback] = useState(() => {
+    const draft = readInteractionDraft<{ feedback: string }>(storageKey);
+    return typeof draft?.feedback === 'string' ? draft.feedback : '';
+  });
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -48,7 +53,8 @@ export default function PlanReviewCard({
     try {
       const respond = onRespond ?? ((payload: CoworkPermissionResult) => coworkService.respondToPermission(request.requestId, payload));
       const ok = await respond(result) !== false;
-      if (!ok) setFailed(true);
+      if (ok) saveInteractionDraft(storageKey, null);
+      else setFailed(true);
     } catch {
       setFailed(true);
     } finally {
@@ -162,7 +168,11 @@ export default function PlanReviewCard({
           rows={2}
           value={feedback}
           disabled={busy}
-          onChange={(event) => setFeedback(event.target.value)}
+          onChange={(event) => {
+            const value = event.target.value;
+            setFeedback(value);
+            saveInteractionDraft(storageKey, value ? { feedback: value } : null);
+          }}
           placeholder={i18nService.t('coworkPlanReviewFeedbackPlaceholder')}
           aria-label={i18nService.t('coworkPlanReviewFeedbackPlaceholder')}
           className="w-full resize-none rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60"
