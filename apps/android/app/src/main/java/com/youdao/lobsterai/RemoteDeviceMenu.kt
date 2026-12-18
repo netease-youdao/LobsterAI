@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import android.graphics.Rect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -19,6 +20,7 @@ internal class DeviceMenuPosition(
     private val circleInset: Int,
     private val margin: Int,
     private val anchorGap: Int? = null,
+    private val trailingInset: Int = 0,
     private val visibleBoundsInWindow: (() -> IntRect?)? = null,
 ) : PopupPositionProvider {
     var opensAbove by mutableStateOf(false)
@@ -29,7 +31,8 @@ internal class DeviceMenuPosition(
         val visible = visibleBoundsInWindow?.invoke() ?: IntRect(IntOffset.Zero, windowSize)
         val width = popupContentSize.width
         val height = popupContentSize.height
-        val x = if (layoutDirection == LayoutDirection.Ltr) anchorBounds.right - width else anchorBounds.left
+        val x = if (layoutDirection == LayoutDirection.Ltr) anchorBounds.right - trailingInset - width
+            else anchorBounds.left + trailingInset
         val below = anchorGap?.let { anchorBounds.bottom + it } ?: (anchorBounds.top + circleInset)
         val above = anchorGap?.let { anchorBounds.top - it - height } ?: (anchorBounds.bottom - circleInset - height)
         val availableBelow = visible.bottom - margin - below
@@ -49,16 +52,17 @@ internal class DeviceMenuPosition(
 }
 
 @Composable
-internal fun deviceMenuPosition(outsideAnchor: Boolean = false): DeviceMenuPosition {
+internal fun deviceMenuPosition(outsideAnchor: Boolean = false, trailingInset: Dp = 0.dp): DeviceMenuPosition {
     val density = LocalDensity.current
     val host = LocalView.current
-    return remember(density, host, outsideAnchor) {
+    return remember(density, host, outsideAnchor, trailingInset) {
         val frame = Rect()
         val screen = IntArray(2)
         val window = IntArray(2)
         with(density) {
             DeviceMenuPosition(5.dp.roundToPx(), (if (outsideAnchor) 12.dp else 16.dp).roundToPx(),
-                anchorGap = if (outsideAnchor) 6.dp.roundToPx() else null) {
+                anchorGap = if (outsideAnchor) 6.dp.roundToPx() else null,
+                trailingInset = trailingInset.roundToPx()) {
                 // Popup passes the visible frame's size, but its anchor is relative to the
                 // whole window. Keep the frame origin for edge-to-edge and split-screen hosts.
                 host.getWindowVisibleDisplayFrame(frame)

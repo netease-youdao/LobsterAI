@@ -3170,6 +3170,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         models.firstOrNull { it.key == parameterKey && it.available }?.let { model ->
             var level by remember(model.key, model.thinkingOptions) { mutableStateOf(model.effectiveThinkingLevel(draftThinkingLevels[model.key])) }
             var lastEnabled by remember(model.key) { mutableStateOf(level?.takeUnless { it == "off" } ?: model.preferredEnabledThinkingLevel) }
+            var effortOpen by remember(model.key, model.thinkingOptions) { mutableStateOf(false) }
             LobsterBottomSheet(
                 onDismissRequest = { parameterKey = null },
                 shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
@@ -3204,10 +3205,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (model.enabledThinkingOptions.isNotEmpty() &&
                         (model.enabledThinkingOptions.size > 1 || !model.supportsThinkingToggle)) {
                         if (model.supportsThinkingToggle) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                        ThinkingLevelControl(model, model.effectiveThinkingLevel(level)) {
-                            level = it
-                            lastEnabled = it
-                        }
+                        ThinkingLevelControl(model.effectiveThinkingLevel(level)) { effortOpen = true }
                     }
                     if (agentSettings && model.key == activeKey) {
                         HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
@@ -3216,6 +3214,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                             lastEnabled = model.preferredEnabledThinkingLevel
                         }, contentAlignment = Alignment.CenterStart) { Text(t("恢复默认")) }
                     }
+                }
+                // Anchor to the sheet, outside the scrolling rows, so opening options keeps both sheets in place.
+                ThinkingLevelMenu(model, model.effectiveThinkingLevel(level), effortOpen, { effortOpen = false }) {
+                    level = it
+                    lastEnabled = it
                 }
             }
         }
@@ -3361,37 +3364,43 @@ class MainActivity : AdaptiveOrientationActivity() {
     )
 
     @Composable
-    private fun ThinkingLevelControl(model: RemoteModelCatalogItem, current: String?, onSelect: (String) -> Unit) {
-        var expanded by remember(model.key) { mutableStateOf(false) }
+    private fun ThinkingLevelControl(current: String?, onOpen: () -> Unit) {
         val title = L10n.text("modelPicker.params.effort", languageStore.language)
         val value = t(remoteThinkingLevelLabel(current ?: "off"))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) { expanded = true }
-                .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(title, Modifier.weight(1f), style = LobsterTypography.Body)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(value, style = LobsterTypography.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
-                }
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onOpen)
+            .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, Modifier.weight(1f), style = LobsterTypography.Body)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(value, style = LobsterTypography.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
             }
-            val menuPosition = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) {
-                deviceMenuPosition(outsideAnchor = true)
-            } else null
-            LobsterActionMenu(expanded, { expanded = false }, positionProvider = menuPosition) {
-                model.enabledThinkingOptions.forEach { option ->
-                    val name = t(remoteThinkingLevelLabel(option))
-                    val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
-                    DropdownMenuItem(text = {
-                        Column {
-                            Text(label, style = LobsterTypography.Body)
-                            thinkingOptionDescriptions[option]?.let { Text(t(it), style = LobsterTypography.Caption,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                    }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
-                        modifier = Modifier.semantics { selected = current == option },
-                        onClick = { onSelect(option); expanded = false })
-                }
+        }
+    }
+
+    @Composable
+    private fun ThinkingLevelMenu(
+        model: RemoteModelCatalogItem,
+        current: String?,
+        expanded: Boolean,
+        onDismiss: () -> Unit,
+        onSelect: (String) -> Unit,
+    ) {
+        val width = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) 250.dp else 240.dp
+        LobsterActionMenu(expanded, onDismiss, Modifier.width(width),
+            positionProvider = deviceMenuPosition(outsideAnchor = true, trailingInset = 20.dp)) {
+            model.enabledThinkingOptions.forEach { option ->
+                val name = t(remoteThinkingLevelLabel(option))
+                val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
+                DropdownMenuItem(text = {
+                    Column {
+                        Text(label, style = LobsterTypography.Body)
+                        thinkingOptionDescriptions[option]?.let { Text(t(it), style = LobsterTypography.Caption,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
+                    modifier = Modifier.semantics { selected = current == option },
+                    onClick = { onSelect(option); onDismiss() })
             }
         }
     }
