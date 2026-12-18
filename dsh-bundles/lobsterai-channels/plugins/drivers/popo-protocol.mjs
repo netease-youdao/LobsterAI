@@ -1,9 +1,26 @@
 import { createDecipheriv, createHash } from 'node:crypto';
 import { extname } from 'node:path';
 
-import { fetchBinaryWithLimit, validateMediaDownloadUrl } from './media-utils.mjs';
+import { fetchBinaryWithLimit, normalizeMediaUrl, validateMediaDownloadUrl } from './media-utils.mjs';
 
 const API_ROOT = 'https://open.popo.netease.com/open-apis/robots/v1';
+const PopoMsgType = Object.freeze({
+  Audio: 141,
+  Quote: 211,
+});
+const VOICE_PLACEHOLDERS = new Set(['[语音]', '[语音消息]']);
+
+function parsePopoAudioInfo(raw) {
+  let info = raw;
+  if (typeof info === 'string') {
+    try { info = JSON.parse(info); } catch { return null; }
+  }
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return null;
+  const rawVoice = typeof info.voiceContent === 'string' ? info.voiceContent.trim() : '';
+  const voiceContent = rawVoice && !VOICE_PLACEHOLDERS.has(rawVoice) ? rawVoice : '';
+  const url = normalizeMediaUrl(info.url);
+  return { voiceContent, url };
+}
 
 export class PopoApi {
   constructor(config, signal) {
@@ -116,25 +133,62 @@ export function popoMessage(event, robotUid) {
   const files = [];
   if (data.fileInfo?.fileId) files.push(data.fileInfo);
   let quote = data.quoteInfo;
-  if (!quote && data.msgType === 211 && typeof data.externParam === 'string') {
+  if (typeof quote === 'string') {
+    try { quote = JSON.parse(quote); } catch { quote = null; }
+  }
+  if (!quote && Number(data.msgType) === PopoMsgType.Quote && typeof data.externParam === 'string') {
     try { quote = JSON.parse(data.externParam); } catch { /* Ignore incomplete quote metadata. */ }
   }
   const quotedFile = quote?.fileInfo || (quote?.fileId && { fileId: quote.fileId, name: quote.fileName });
   if (quotedFile?.fileId && quotedFile.fileId !== data.fileInfo?.fileId) files.push(quotedFile);
-  const notify = typeof data.notify === 'string' ? data.notify : '';
+  const notify = typeof data.notify === 'string' && data.notify.trim()
+    ? data.notify
+    : (typeof quote?.replyText === 'string' ? quote.replyText : '');
   // POPO can concatenate native mentions without a space. Remove only the
   // addressed bot so other selected recipients survive in the model input.
   const self = robotUid || data.to;
+  // robotIds contains subscription AppIDs; atList contains the selected accounts.
+  const mentionUids = group ? [...new Set(atList.filter(uid => typeof uid === 'string' && uid !== self))] : [];
   let text = notify.trim();
   if (group) {
     const afterSelf = self && text.startsWith('@' + self) ? text.slice(self.length + 1) : null;
     text = afterSelf !== null && /^(?:\s|@|$)/.test(afterSelf)
-      ? afterSelf.trimStart() : text.replace(/^@[^\s@]+\s+/, '');
+      ? afterSelf.trimStart()
+      : text.replace(mentionUids.length ? /^@[^\s@]+\s+/ : /^@[^\s@]+(?:\s+|$)/, '');
   }
-  // robotIds contains subscription AppIDs; atList contains the selected accounts.
-  const mentionUids = group ? [...new Set(atList.filter(uid => typeof uid === 'string' && uid !== self))] : [];
-  if (!text && !files.length) return null;
-  return { chatType: group ? 'group' : 'direct', chatId, senderId, text, ...(files.length ? { files } : {}),
+  let audio;
+  const audioInfo = parsePopoAudioInfo(data.audioInfo);
+  const isAudio = Number(data.msgType) === PopoMsgType.Audio || Boolean(audioInfo?.voiceContent || audioInfo?.url);
+  if (isAudio) {
+    // Replace POPO's notify placeholder (e.g. "[语音]") with server-side ASR text,
+    // or clear it so LobsterAI's voice transcription pipeline processes the audio URL.
+    if (audioInfo?.voiceContent) {
+      text = audioInfo.voiceContent;
+    } else if (audioInfo?.url) {
+      text = '';
+      audio = { url: audioInfo.url };
+    } else {
+      text = '';
+      audio = { error: 'POPO audio message missing voiceContent and url' };
+    }
+  } else if (quote) {
+    const quotedAudio = parsePopoAudioInfo(quote.audioInfo);
+    const isQuotedAudio = Number(quote.msgType) === PopoMsgType.Audio
+      || Boolean(quotedAudio?.voiceContent || quotedAudio?.url);
+    if (isQuotedAudio) {
+      if (quotedAudio?.voiceContent) {
+        text = text ? `[引用: ${quotedAudio.voiceContent}]\n${text}` : quotedAudio.voiceContent;
+      } else if (!text && quotedAudio?.url) {
+        audio = { url: quotedAudio.url };
+      } else if (!text && !files.length) {
+        audio = { error: 'POPO audio message missing voiceContent and url' };
+      }
+    }
+  }
+  if (!text && !files.length && !audio) return null;
+  return { chatType: group ? 'group' : 'direct', chatId, senderId, text,
+    ...(files.length ? { files } : {}),
+    ...(audio ? { audio } : {}),
     ...(mentionUids.length ? { mentionUids } : {}),
     senderName: data.fromNick || senderId, messageId: String(data.uuid || event.envelopeId || '') };
 }
