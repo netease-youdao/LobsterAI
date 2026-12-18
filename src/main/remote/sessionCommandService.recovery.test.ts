@@ -6,7 +6,7 @@ import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshSes
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
-import type { CoworkModelOperationProof, CoworkRuntime, CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
+import { type CoworkModelOperationProof, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import type { RemoteModelCatalog } from './remoteModelCatalog';
@@ -902,4 +902,32 @@ it('forwards unknownReason diagnostics through DshRemoteTurnEvidence into blocke
   } finally {
     warnSpy.mockRestore();
   }
+});
+
+it('bounds rapid running-reconciling observation loss loops until a real gateway readiness event arrives', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.pendingRun();
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'running', hasActiveRun: true }));
+  // Simulate an observation stream that opens and immediately loses connectivity on every attempt.
+  f.runtime.restoreSessionObservation.mockImplementation(async (sessionId: string) => {
+    setTimeout(() => {
+      f.runtime.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, 'gateway-run');
+    }, 50);
+    return true;
+  });
+
+  f.runtime.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, 'task', 'gateway-run');
+  await vi.advanceTimersByTimeAsync(180_000);
+
+  // Backoff stops after the 6 bounded attempts instead of oscillating 180 times in 3 minutes.
+  expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(6);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  // A genuine gatewayReady resets flap backoff and restores observation cleanly.
+  f.runtime.restoreSessionObservation.mockResolvedValue(true);
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(7);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Running);
 });

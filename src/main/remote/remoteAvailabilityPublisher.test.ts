@@ -2340,4 +2340,40 @@ describe('control retry, wire budget, privacy loop breaker, and stale live run r
     await f2.live();
     expect(f2.publisher.displayTransientHealth(f2.context.scope).liveBackoff).toBe(false);
   });
+
+  it('does not republish unchanged historical runs when a later run bumps controlVersion', async () => {
+    const f = fixture();
+    for (let index = 0; index < 12; index++) {
+      f.store.beginRun('local', `hist-run-${index}`);
+      f.store.updateRun('local', 'succeeded');
+    }
+    for (let turn = 0; turn < 12; turn++) await f.controls();
+    const stateBefore = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(stateBefore.phase).toBe('active');
+
+    f.request.mockClear();
+    f.store.beginRun('local', 'fresh-run');
+    f.store.updateRun('local', 'running');
+    for (let turn = 0; turn < 12; turn++) await f.controls();
+
+    const sentFacts = f.request.mock.calls
+      .filter(call => call[0] === '/control/facts/batches')
+      .flatMap(call => call[2].facts as Array<{ eventType: string; payload: Record<string, any> }>);
+    const sentRunIds = sentFacts
+      .filter(fact => fact.eventType === 'run.updated')
+      .map(fact => fact.payload.run.runId);
+    expect(sentRunIds).toEqual(['fresh-run']);
+    expect(sentFacts.some(fact => fact.eventType === 'session.upsert')).toBe(true);
+
+    // An actual state change on a run still publishes immediately.
+    f.request.mockClear();
+    f.store.updateRun('local', 'succeeded');
+    for (let turn = 0; turn < 6; turn++) await f.controls();
+    const terminalRunIds = f.request.mock.calls
+      .filter(call => call[0] === '/control/facts/batches')
+      .flatMap(call => call[2].facts as Array<{ eventType: string; payload: Record<string, any> }>)
+      .filter(fact => fact.eventType === 'run.updated')
+      .map(fact => `${fact.payload.run.runId}:${fact.payload.run.status}`);
+    expect(terminalRunIds).toEqual(['fresh-run:succeeded']);
+  });
 });

@@ -125,22 +125,32 @@ export class RemoteLiveRecovery {
       return count;
     })();
   }
-  recordToolSource(core: Database.Database, scope: string, localId: string, evidence: LiveToolSource): void {
+  recordToolSource(
+    core: Database.Database,
+    scope: string,
+    localId: string,
+    evidence: LiveToolSource,
+    options?: { queueRefresh?: boolean },
+  ): boolean {
     assertRemoteSidecarHeadroom(this.ledger.db.name, 512, 0);
-    core.transaction(() => {
+    const changed = core.transaction(() => {
       const source = prepare(core, `SELECT r.revision,r.deleted,m.type FROM remote_live_revisions r
         JOIN cowork_messages m ON m.session_id=r.session_id AND m.id=r.object_id WHERE r.session_id=? AND r.object_id=?`)
         .get(localId, evidence.messageId) as { revision: number; deleted: number; type: string } | undefined;
       if (!source || source.deleted || !['tool_use','tool_result'].includes(source.type) || String(source.revision) !== evidence.sourceRevision || !/^[A-Za-z0-9_-]{1,64}$/u.test(evidence.toolId))
         throw new Error('REMOTE_LIVE_ENCODER_CONTEXT_CHANGED');
       // Pre-upgrade tool rows may have no revision yet, especially with metadata too large for a header scan.
-      prepare(core, 'INSERT INTO remote_live_tools VALUES(?,?,1) ON CONFLICT(session_id,tool_id) DO NOTHING')
-        .run(localId, evidence.toolId);
+      const toolInserted = prepare(core, 'INSERT INTO remote_live_tools VALUES(?,?,1) ON CONFLICT(session_id,tool_id) DO NOTHING')
+        .run(localId, evidence.toolId).changes;
       // This runs before sealing the message publication. A crash before queuing leaves the message
       // unacknowledged, so encoding repeats; a queued tool must always see its repaired source index.
-      prepare(core, `INSERT INTO remote_live_tool_sources VALUES(?,?,?) ON CONFLICT(session_id,message_id)
-        DO UPDATE SET tool_id=excluded.tool_id WHERE tool_id<>excluded.tool_id`).run(localId, evidence.messageId, evidence.toolId);
+      const mappingChanged = prepare(core, `INSERT INTO remote_live_tool_sources VALUES(?,?,?) ON CONFLICT(session_id,message_id)
+        DO UPDATE SET tool_id=excluded.tool_id WHERE tool_id<>excluded.tool_id`).run(localId, evidence.messageId, evidence.toolId).changes;
+      return toolInserted > 0 || mappingChanged > 0;
     })();
-    prepare(this.ledger.db, 'INSERT OR IGNORE INTO availability_tool_refresh VALUES(?,?,?)').run(scope, localId, evidence.toolId);
+    if (changed && options?.queueRefresh !== false) {
+      prepare(this.ledger.db, 'INSERT OR IGNORE INTO availability_tool_refresh VALUES(?,?,?)').run(scope, localId, evidence.toolId);
+    }
+    return changed;
   }
 }
