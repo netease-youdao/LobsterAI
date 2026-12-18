@@ -6,6 +6,7 @@ import path from 'path';
 import { isWorkspaceEnvFileName } from '../../shared/artifactPreview/textFormats';
 import {
   type RemoteOwner,
+  RemoteRunStatus,
   type RemoteSyncFileIssue,
   RemoteSyncFileIssueKind,
   RemoteSyncFileIssueReason,
@@ -68,7 +69,7 @@ interface InputJob extends DesktopMessageAssetJob {
   preparedSource?: RemotePreparedInputSource;
 }
 interface Connection { owner: RemoteOwner; environment: string; deviceId: string; generation: string; routeEpoch?: number }
-interface TerminalBoundary { owner: RemoteOwner; environment: string; deviceId: string; ordinal: string; finishedAt: string }
+interface TerminalBoundary { owner: RemoteOwner; environment: string; deviceId: string; ordinal: string; finishedAt: string; userStopped?: boolean }
 export interface RemoteFileSyncDependencies {
   store: RemoteStore; cacheRoot: string; owner(): RemoteOwner | null; environment(): string; enabled(): boolean;
   access(filePath: string): { assertAllowed(): void };
@@ -502,7 +503,7 @@ export class RemoteFileSync {
       () => !!this.connection && this.current(this.connection),
       () => this.wake());
     deps.store.setArtifactProjectionResolver((sessionId, messageId) => this.projection(sessionId, messageId));
-    deps.store.setFileTerminalBoundary((sessionId, runId) => this.captureTerminal(sessionId, runId));
+    deps.store.setFileTerminalBoundary((sessionId, runId, userStopped) => this.captureTerminal(sessionId, runId, userStopped));
   }
   configure(enabled: boolean): void { this.enabled = enabled; if (!enabled) this.pause(); }
   // Capture sealed send-time bytes before the asynchronous file policy arrives. Upload still waits for policy admission.
@@ -1276,7 +1277,9 @@ export class RemoteFileSync {
                   && boundary.deviceId === connection.deviceId && boundary.finishedAt === latestRun.finishedAt && boundary.ordinal === ordinal
                   && ordinal === this.deps.store.get<string>(`fileRunOrdinal:${row.local_id}:${latestRun.runId}`)
                   && stat.mtimeMs <= Date.parse(boundary.finishedAt) + 1 && stat.birthtimeMs <= Date.parse(boundary.finishedAt) + 1;
-                if (admitted) {
+                // A library relation can point to unfinished bytes. For a manual stop
+                // only the verified delivery collector may seal a new file.
+                if (admitted && !boundary.userStopped) {
                   try {
                     if (!this.captureProducerVersion(connection, source, job)) {
                       if (!job.queue.length) {
@@ -1320,20 +1323,23 @@ export class RemoteFileSync {
       } catch (error) { if (!this.current(connection)) return; if (onDegraded) onDegraded(); else this.fileHealth.degraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.Discovery, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); }
     }
   }
-  private captureTerminal(sessionId: string, runId: string): void {
+  private captureTerminal(sessionId: string, runId: string, userStopped?: boolean): void {
     const connection = this.connection;
     this.coldObservationAt.delete(sessionId);
     if (!connection || !this.current(connection, sessionId) || !this.policy?.features.artifactPublish) return;
     const run = this.deps.store.run(sessionId), ordinal = this.deps.store.get<string>(`fileRunOrdinal:${sessionId}:${runId}`);
     if (!ordinal || run?.runId !== runId || !run.finishedAt || !terminal.has(run.status)) return;
-    this.deps.store.put(`fileTerminalBoundary:${sessionId}:${runId}`, { owner: connection.owner, environment: connection.environment,
-      deviceId: connection.deviceId, ordinal, finishedAt: run.finishedAt } satisfies TerminalBoundary);
-    if (this.delivered.checkpoint(sessionId, runId, connection)) {
+    const key = `fileTerminalBoundary:${sessionId}:${runId}`;
+    // Asynchronous baseline preparation can call this again after the stop intent has been cleared.
+    const stopped = run.status === RemoteRunStatus.Cancelled && (userStopped ?? this.deps.store.get<TerminalBoundary>(key)?.userStopped) === true;
+    this.deps.store.put(key, { owner: connection.owner, environment: connection.environment,
+      deviceId: connection.deviceId, ordinal, finishedAt: run.finishedAt, ...(stopped ? { userStopped: true } : {}) } satisfies TerminalBoundary);
+    if (this.delivered.checkpoint(sessionId, runId, connection, stopped) || stopped) {
       queueMicrotask(() => { if (this.connection === connection) this.wake(); });
     }
     // In the independent protocol, the control commit records only the trustworthy boundary.
     // Optional producer snapshots are observed later; old clients retain their original final-capture behavior.
-    if (this.deps.store.isIndependentControlReady(sessionId) || this.deps.store.hasIndependentHistoryFence(sessionId)) return;
+    if (stopped || this.deps.store.isIndependentControlReady(sessionId) || this.deps.store.hasIndependentHistoryFence(sessionId)) return;
     for (const source of this.sources(sessionId, runId).slice(0, this.policy.limits.maxTaskArtifactCount)) {
       const { key, job } = this.getJob(connection, source);
       if (job.terminalRuns.includes(runId)) continue;

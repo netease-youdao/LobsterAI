@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { LibraryRelationKind } from '../../shared/library/constants';
 import type { LibraryArtifactCandidate } from '../../shared/library/types';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { RemoteFilePolicy } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { initializeLibraryTables } from '../library/libraryMigrations';
@@ -247,6 +247,23 @@ describe('delivered files require live preparation and current successful-run ev
     await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
     expect(f.accept.mock.calls.map(call => call[3])).toEqual(turns === 8 ? [deck] : []);
   });
+
+  test.each([RemoteRunStatus.Failed, RemoteRunStatus.Interrupted, RemoteRunStatus.Cancelled])(
+    'does not recover a write whose only failure signal is status=%s', async status => {
+      const f = fixture();
+      await f.prepare();
+      f.write('draft');
+      f.message('call', 'tool_use', '', { toolName: 'write', toolUseId: 'w', toolInput: { file_path: f.source, content: 'draft' } });
+      f.message('result', 'tool_result', '', { toolUseId: 'w', isFinal: true, status });
+      f.store.updateRun('s', RemoteRunStatus.Cancelled);
+      await f.collect();
+      f.store.beginRun('s', 'next');
+      await f.prepare();
+      f.message('reply', 'assistant', '[report](report.md)', { remoteRunId: 'next' });
+      f.store.updateRun('s', RemoteRunStatus.Succeeded);
+      await f.collect();
+      expect(f.accept).not.toHaveBeenCalled();
+    });
 
   test('a damaged previous run cannot interrupt ordinary current-run deliveries', async () => {
     const f = fixture();
