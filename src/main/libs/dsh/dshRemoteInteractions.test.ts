@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 
-import { expect, test, vi } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { type RemoteStore } from '../../remote/remoteStore';
 import { type PermissionRequest } from '../agentEngine/types';
@@ -43,11 +43,16 @@ test.each([false, true])('command approval registration follows its own capabili
   expect(Boolean(decisions.approvals.getState('req'))).toBe(enabled);
 });
 
-test('a phone only wins the original approved operation after the actual owner receipt', async () => {
+test.each([0, 59])('mobile approval after %i minutes requires the original owner receipt and applies once', async minutes => {
   const { decisions, live, delivery, resolve } = setup();
   expect(decisions.register(live, 'approval', 'nativeRequest')).toBe(true);
   const state = decisions.approvals.getState('req')!;
   expect(state.remoteAllowed).toBe(true);
+  if (minutes > 0) {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + minutes * 60_000);
+    onTestFinished(() => clock.mockRestore());
+    decisions.expire();
+  }
   const phone = decisions.submitApproval('req', { behavior: 'allow' }, { submissionId: 'phone',
     source: 'mobile', expectedVersion: state.approvalVersion, operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
   expect((await decisions.submitApproval('req', { behavior: 'deny', message: 'Denied' })).kind).toBe('known_not_applied');
@@ -343,6 +348,38 @@ test.each([
   const nativeApproval = { ...live.nativeApproval, effectiveWorkdir, args: { command: '/bin/pwd' } };
   expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
   expect(live.request.approval?.remoteAllowed).toBe(allowed);
+});
+
+test('mobile approval lasts one hour while questions still expire after 15 minutes', () => {
+  const start = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    const approval = setup();
+    const question = setup();
+    question.live.request.toolInput = { questions: [{ id: 'choice', question: 'Pick one?' }] };
+    expect(approval.decisions.register(approval.live, 'approval', 'turn')).toBe(true);
+    expect(question.decisions.register(question.live, 'user-questions', 'turn')).toBe(true);
+    const questionDeadline = start + 15 * 60_000;
+    const approvalDeadline = start + 60 * 60_000;
+    expect(Date.parse(question.decisions.questions.getState('req')!.expiresAt)).toBe(questionDeadline);
+    expect(Date.parse(approval.decisions.approvals.getState('req')!.expiresAt!)).toBe(approvalDeadline);
+
+    clock.mockReturnValue(questionDeadline);
+    question.decisions.expire();
+    approval.decisions.expire();
+    expect(question.decisions.questions.getState('req')?.requiresLocalAction).toBe(true);
+    expect(approval.decisions.approvals.getState('req')?.remoteAllowed).toBe(true);
+    clock.mockReturnValue(approvalDeadline - 1);
+    approval.decisions.expire();
+    expect(approval.decisions.approvals.getState('req')?.remoteAllowed).toBe(true);
+    clock.mockReturnValue(approvalDeadline);
+    approval.decisions.expire();
+    expect(approval.decisions.approvals.getState('req')).toMatchObject({
+      status: 'pending', remoteAllowed: false, requiresLocalAction: true,
+    });
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test('expiring a live remote-safe DSH approval revokes mobile access without dismissing desktop or stalling DSH', async () => {
