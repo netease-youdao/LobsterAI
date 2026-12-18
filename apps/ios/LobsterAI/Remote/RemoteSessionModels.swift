@@ -2838,6 +2838,29 @@ enum RemoteGeneratedImagePresentation {
 }
 
 enum RemoteConversationArtifacts {
+    static func cards(
+        _ blocks: [RemoteContentBlock], sessionId: String, messageIDs: Set<String>, manifests: [RemoteArtifact]
+    ) -> [RemoteContentBlock] {
+        guard blocks.count > 1, !manifests.isEmpty else { return blocks }
+        let published = Dictionary(
+            blocks.filter { $0.availability == "ready" }.map { ($0.artifactId ?? $0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        // Replace a promotable placeholder in place so a late publication keeps the image order.
+        var seen = Set<String>()
+        return blocks.compactMap { block in
+            var card = block
+            if block.availability != "ready",
+               let manifest = RemoteArtifact.matchingManifest(for: block, sessionId: sessionId, in: manifests),
+               manifest.canPromotePlaceholder(block, inMessageIDs: messageIDs),
+               let direct = published[manifest.artifactId],
+               direct.referenceMode != "pinned" || direct.artifactVersion == manifest.latest?.artifactVersion {
+                card = direct
+            }
+            return seen.insert(card.artifactId ?? card.id).inserted ? card : nil
+        }
+    }
+
     static func blocks(in items: [RemoteMessageItem]) -> [RemoteContentBlock] {
         var seen = Set<String>()
         return items.flatMap { item -> [RemoteContentBlock] in
