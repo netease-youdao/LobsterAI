@@ -17272,9 +17272,13 @@ if (!gotTheLock) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);
       }
     };
+    const excludedLibraryDirs: string[] = [];
+    try { excludedLibraryDirs.push(app.getPath('logs')); } catch { /* Optional logs directory. */ }
+    try { excludedLibraryDirs.push(path.dirname(getLogFilePath())); } catch { /* Optional logger path. */ }
     libraryIndexService = new LibraryIndexService({
       store: libraryLocalStore,
       userDataPath: app.getPath('userData'),
+      excludedDirs: excludedLibraryDirs,
       onChanged: emitLibraryChanged,
       getMetadata: key => store?.get(key),
       setMetadata: (key, value) => store?.set(key, value),

@@ -57,6 +57,15 @@ const LIVE_MAX_ENCODED_PER_TURN = 4;
 const LIVE_BACKLOG_RESCHEDULE_MS = 150;
 const recordKey = (record: { eventType: string; payload: Record<string, any> }): string => `${record.eventType}:${record.payload.run?.runId
   || record.payload.messageId || record.payload.approval?.approvalId || record.payload.question?.questionId || record.payload.session?.sessionId || ''}`;
+// Session-wide controlVersion increments on unrelated control edits; excluding it from local
+// dedupe hashes prevents O(N^2) re-publication of unchanged historical runs and decisions.
+const recordHash = (record: { eventType: string; payload: Record<string, any> }): string => {
+  if (record.eventType === 'run.updated' || record.eventType === 'approval.updated' || record.eventType === 'question.updated') {
+    const { controlVersion: _controlVersion, ...payload } = record.payload;
+    return payloadHash({ eventType: record.eventType, payload });
+  }
+  return payloadHash(record);
+};
 const CONTROL_TURN_YIELDED = 'REMOTE_CONTROL_TURN_YIELDED';
 const SEALED_HISTORY_RUN_MISSING = 'REMOTE_SEALED_HISTORY_RUN_MISSING';
 const BOOTSTRAP_RUN_SET_STALE = 'REMOTE_BOOTSTRAP_RUN_SET_STALE';
@@ -1084,7 +1093,7 @@ export class RemoteAvailabilityPublisher {
           { controlEpoch: state.controlEpoch, ...parts[partNo] }, 1, null, 1, 'PUT');
         return this.save(context, state, checkpointKey, 'control', '', { revision: snapshot.revision,
         throughFactSeq: through, ...(privacyCoverage ? { privacyCoverage } : {}), extra: options?.extra || {},
-        recordHashes: Object.fromEntries(snapshot.records.map(record => [recordKey(record), payloadHash(record)])),
+        recordHashes: Object.fromEntries(snapshot.records.map(record => [recordKey(record), recordHash(record)])),
         ...(paged ? { partCount: parts.length, pagedManifest } : { parts }),
         manifestHash: payloadHash(pagedManifest || descriptors), kindCounts }, 1, null);
       })();
@@ -1237,13 +1246,13 @@ export class RemoteAvailabilityPublisher {
       const snapshot = availabilityControlSnapshot(this.deps.store, state.localId, reconciliation?.runIds || [], true,
         { approvalIds: reconciliation?.approvalIds, questionIds: reconciliation?.questionIds, deletedMessageIds: reconciliation?.deletedMessageIds }, { incremental: true });
       this.reconciliation.pruneForeignPending(this.deps.store, state.localId, snapshot.revision);
-      const changed = snapshot.records.filter(record => state.records[recordKey(record)] !== payloadHash(record)
+      const changed = snapshot.records.filter(record => state.records[recordKey(record)] !== recordHash(record)
         // Message preview changes belong to the live lane; a scan alone must not invent a new control revision.
         && (record.eventType !== 'session.upsert' || snapshot.revision !== state.controlRevision));
       // Identical objects already have durable server receipts. Clear only the captured revisions,
       // including when this bounded page contains no new facts, so later dirty objects can progress.
       this.deps.store.db.transaction(() => {
-        for (const record of snapshot.records) if (state.records[recordKey(record)] === payloadHash(record))
+        for (const record of snapshot.records) if (state.records[recordKey(record)] === recordHash(record))
           this.deps.store.db.prepare('DELETE FROM remote_control_pending WHERE session_id=? AND object_key=? AND revision<=?')
             .run(state.localId, recordKey(record), snapshot.revision);
       })();
@@ -1299,7 +1308,7 @@ export class RemoteAvailabilityPublisher {
       state.factSeq = String([current.factSeq,result.lastFactSeq,request!.body.lastFactSeq].map(value => BigInt(value)).reduce((a,b) => a > b ? a : b));
       if (!newerCheckpoint) {
         state.controlRevision = request!.body.coreRevision;
-        for (const fact of request!.body.facts) state.records[recordKey(fact)] = payloadHash({ eventType: fact.eventType, payload: fact.payload });
+        for (const fact of request!.body.facts) state.records[recordKey(fact)] = recordHash({ eventType: fact.eventType, payload: fact.payload });
         if (request!.body.controlReconciliation && this.reconciliation.advance(this.deps.store, state, request!.body.controlReconciliation as ControlReconciliationPage))
           state.controlRevision = request!.body.controlReconciliation.revision;
       }
@@ -1933,7 +1942,9 @@ export class RemoteAvailabilityPublisher {
             if (projection?.toolSource) {
               if (candidate.kind !== 'message' || projection.toolSource.messageId !== candidate.object_id
                 || projection.toolSource.sourceRevision !== String(candidate.revision)) throw new Error('REMOTE_LIVE_ENCODER_CONTEXT_CHANGED');
-              this.liveRecovery.recordToolSource(this.deps.store.db, context.scope, row.local_id, projection.toolSource);
+              this.liveRecovery.recordToolSource(this.deps.store.db, context.scope, row.local_id, projection.toolSource, {
+                queueRefresh: !candidate.inventoryOnly && !candidate.history,
+              });
             }
             if (this.liveScan.size >= 1024) this.liveScan.delete(this.liveScan.keys().next().value!);
             this.liveScan.set(key, Date.now() + 1000);
