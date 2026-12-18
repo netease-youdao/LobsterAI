@@ -1,4 +1,5 @@
 import { SettingsModel, thinkingLabel } from '../model/AgentSettings';
+import { MenuViewport } from '../model/AttachmentMenuLayout';
 import { interfaceText } from '../model/InterfaceText';
 import { glassControl } from './GlassSurface';
 import { SheetIconButton } from './SheetIconButton';
@@ -34,6 +35,10 @@ export struct ModelThinkingSheet {
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @State level:string = '';
   @State effortOpen:boolean = false;
+  @State effortRow:MenuViewport = {x:0,y:0,width:0,height:0};
+  @State viewport:MenuViewport = {x:0,y:0,width:0,height:0};
+  @State menuHeight:number = 0;
+  @State selectedCenter:number = 0;
   private lastEnabled:string = '';
   private tr(value:string):string { return interfaceText(value,this.language); }
   private options():string[] { return thinkingOptions(this.model); }
@@ -65,6 +70,18 @@ export struct ModelThinkingSheet {
     this.level = '';
     this.lastEnabled = this.preferred();
   }
+  private menuLeft():number {
+    const width = Math.min(240,this.viewport.width-24);
+    const right = this.effortRow.x + this.effortRow.width - this.viewport.x;
+    return Math.max(12,Math.min(right,this.viewport.width-12)-width);
+  }
+  private menuTop():number {
+    const center = this.effortRow.y - this.viewport.y + this.effortRow.height/2;
+    return Math.max(12,Math.min(center-this.selectedCenter,this.viewport.height-12-this.menuHeight));
+  }
+  private bounds(area:Area):MenuViewport {
+    return {x:Number(area.globalPosition.x),y:Number(area.globalPosition.y),width:Number(area.width),height:Number(area.height)};
+  }
   @Builder
   efforts() {
     Scroll() {
@@ -78,11 +95,29 @@ export struct ModelThinkingSheet {
             if (this.effective(this.level) === option) { Image($r('app.media.device_check')).width(16.8).height(16.8).colorFilter(iconTint($r('app.color.ink'))) }
           }.width('100%').constraintSize({minHeight:48}).padding({left:16,right:16,top:6,bottom:6})
             .id('effort-'+option).accessibilityRole(AccessibilityRoleType.BUTTON)
+            .onAreaChange((_,area) => {
+              const current = this.effective(this.level);
+              if (option === (current === 'off' ? this.enabledLevels()[0] : current)) {
+                this.selectedCenter = Number(area.position.y) + Number(area.height)/2;
+              }
+            })
             .accessibilitySelected(this.effective(this.level) === option).onClick(() => this.chooseLevel(option))
         },(option:string) => option)
       }.width('100%').padding({top:8,bottom:8})
-    }.width(240).constraintSize({maxWidth:'calc(100% - 24vp)',maxHeight:360})
+    }.width(240).constraintSize({maxWidth:'calc(100% - 24vp)',maxHeight:Math.min(360,this.viewport.height-24)})
+      .backgroundBlurStyle(BlurStyle.Thin).backgroundColor($r('app.color.action_menu_fill'))
       .border({width:0.75,color:$r('app.color.action_menu_border'),radius:26}).borderRadius(26).clip(true)
+      .onAreaChange((_,area) => { this.menuHeight = Number(area.height); })
+      .position({x:this.menuLeft(),y:this.menuTop()})
+      .opacity(this.menuHeight > 0 && this.selectedCenter > 0 ? 1 : 0)
+  }
+  @Builder
+  effortOverlay() {
+    Stack({alignContent:Alignment.TopStart}) {
+      Column().width('100%').height('100%').backgroundColor(Color.Transparent)
+        .accessibilityText(this.tr('关闭')).onClick(() => { this.effortOpen = false; })
+      if (this.viewport.height > 24) { this.efforts() }
+    }.width('100%').height('100%').onAreaChange((_,area) => { this.viewport = this.bounds(area); })
   }
   build() {
     Column() {
@@ -120,7 +155,11 @@ export struct ModelThinkingSheet {
                 Image($r('app.media.profile_chevrons')).width(12).height(12).colorFilter(iconTint($r('app.color.supporting_icon')))
               }
             }.padding({top:8,bottom:8}).id('effort-options').width('100%').constraintSize({minHeight:56})
-              .accessibilityRole(AccessibilityRoleType.BUTTON).onClick(() => { this.effortOpen = true; })
+              .onAreaChange((_,area) => { this.effortRow = this.bounds(area); })
+              .accessibilityRole(AccessibilityRoleType.BUTTON).onClick(() => {
+                this.selectedCenter = 0;
+                this.effortOpen = true;
+              })
           }
           if (this.allowReset) {
             Divider().strokeWidth(0.5)
@@ -130,11 +169,6 @@ export struct ModelThinkingSheet {
         }.width('100%').padding({left:20,right:20,top:4,bottom:64})
       }.width('100%').layoutWeight(1).align(Alignment.Top)
     }.width('100%').height('100%')
-      .bindPopup(this.effortOpen,{
-        builder:this.efforts,placement:Placement.TopRight,offset:{x:-20,y:0},targetSpace:6,
-        enableArrow:false,mask:true,autoCancel:true,showInSubWindow:false,radius:26,
-        popupColor:$r('app.color.action_menu_fill'),backgroundBlurStyle:BlurStyle.Thin,
-        onStateChange:event => { this.effortOpen = event.isVisible; }
-      })
+      .bindContentCover($$this.effortOpen,this.effortOverlay(),{modalTransition:ModalTransition.NONE,backgroundColor:Color.Transparent})
   }
 }

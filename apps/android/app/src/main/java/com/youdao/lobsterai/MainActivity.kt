@@ -181,6 +181,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
@@ -3222,7 +3223,18 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (model.enabledThinkingOptions.isNotEmpty() &&
                         (model.enabledThinkingOptions.size > 1 || !model.supportsThinkingToggle)) {
                         if (model.supportsThinkingToggle) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                        ThinkingLevelControl(model.effectiveThinkingLevel(level)) { effortOpen = true }
+                        Box {
+                            val current = model.effectiveThinkingLevel(level)
+                            var openingLevel by remember { mutableStateOf(current) }
+                            ThinkingLevelControl(current) {
+                                openingLevel = current
+                                effortOpen = true
+                            }
+                            ThinkingLevelMenu(model, openingLevel, effortOpen, { effortOpen = false }) {
+                                level = it
+                                lastEnabled = it
+                            }
+                        }
                     }
                     if (agentSettings && model.key == activeKey) {
                         HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
@@ -3231,11 +3243,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                             lastEnabled = model.preferredEnabledThinkingLevel
                         }, contentAlignment = Alignment.CenterStart) { Text(t("恢复默认")) }
                     }
-                }
-                // Anchor to the sheet, outside the scrolling rows, so opening options keeps both sheets in place.
-                ThinkingLevelMenu(model, model.effectiveThinkingLevel(level), effortOpen, { effortOpen = false }) {
-                    level = it
-                    lastEnabled = it
                 }
             }
         }
@@ -3417,9 +3424,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         onSelect: (String) -> Unit,
     ) {
         val width = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) 250.dp else 240.dp
+        val options = model.enabledThinkingOptions
+        val heights = remember(options) { mutableStateMapOf<String, Int>() }
+        val selectedIndex = options.indexOf(current).coerceAtLeast(0)
+        val center = with(LocalDensity.current) {
+            fun height(index: Int) = heights[options[index]] ?: 48.dp.roundToPx()
+            8.dp.roundToPx() + (0 until selectedIndex).sumOf { height(it) } + height(selectedIndex) / 2
+        }
         LobsterActionMenu(expanded, onDismiss, Modifier.width(width),
-            positionProvider = deviceMenuPosition(outsideAnchor = true, trailingInset = 20.dp)) {
-            model.enabledThinkingOptions.forEach { option ->
+            positionProvider = deviceMenuPosition(selectionCenter = center)) {
+            options.forEach { option ->
                 val name = t(remoteThinkingLevelLabel(option))
                 val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
                 DropdownMenuItem(text = {
@@ -3429,7 +3443,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                 }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
-                    modifier = Modifier.semantics { selected = current == option },
+                    modifier = Modifier.onSizeChanged { heights[option] = it.height }
+                        .semantics { selected = current == option },
                     onClick = { onSelect(option); onDismiss() })
             }
         }
