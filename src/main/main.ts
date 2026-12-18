@@ -15265,16 +15265,21 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(
-    'dialog:selectFile',
+    DialogIpc.SelectFile,
     async (
       event,
-      options?: { title?: string; filters?: { name: string; extensions: string[] }[] },
+      options?: {
+        title?: string;
+        filters?: { name: string; extensions: string[] }[];
+        defaultPath?: string;
+      },
     ) => {
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
       const dialogOptions = {
         properties: ['openFile'] as 'openFile'[],
         title: options?.title,
         filters: options?.filters,
+        defaultPath: options?.defaultPath,
       };
       const result = ownerWindow
         ? await dialog.showOpenDialog(ownerWindow, dialogOptions)
@@ -15287,16 +15292,21 @@ if (!gotTheLock) {
   );
 
   ipcMain.handle(
-    'dialog:selectFiles',
+    DialogIpc.SelectFiles,
     async (
       event,
-      options?: { title?: string; filters?: { name: string; extensions: string[] }[] },
+      options?: {
+        title?: string;
+        filters?: { name: string; extensions: string[] }[];
+        defaultPath?: string;
+      },
     ) => {
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
       const dialogOptions = {
         properties: ['openFile', 'multiSelections'] as ('openFile' | 'multiSelections')[],
         title: options?.title,
         filters: options?.filters,
+        defaultPath: options?.defaultPath,
       };
       const result = ownerWindow
         ? await dialog.showOpenDialog(ownerWindow, dialogOptions)

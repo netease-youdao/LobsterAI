@@ -417,6 +417,7 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
     try {
       const result = await window.electron.dialog.selectFiles({
         title: i18nService.t('coworkAddFile'),
+        defaultPath: parentSession?.cwd,
       });
       if (!result.success || result.paths.length === 0) return;
       const intake = await intakeNativePaths({

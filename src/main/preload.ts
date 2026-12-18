@@ -1378,11 +1378,13 @@ contextBridge.exposeInMainWorld('electron', {
     selectFile: (options?: {
       title?: string;
       filters?: { name: string; extensions: string[] }[];
-    }) => ipcRenderer.invoke('dialog:selectFile', options),
+      defaultPath?: string;
+    }) => ipcRenderer.invoke(DialogIpc.SelectFile, options),
     selectFiles: (options?: {
       title?: string;
       filters?: { name: string; extensions: string[] }[];
-    }) => ipcRenderer.invoke('dialog:selectFiles', options),
+      defaultPath?: string;
+    }) => ipcRenderer.invoke(DialogIpc.SelectFiles, options),
     getPathForFile: (file: File) => webUtils.getPathForFile(file),
     saveInlineFile: (options: {
       dataBase64: string;

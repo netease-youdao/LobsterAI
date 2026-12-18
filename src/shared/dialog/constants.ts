@@ -1,4 +1,6 @@
 export const DialogIpc = {
+  SelectFile: 'dialog:selectFile',
+  SelectFiles: 'dialog:selectFiles',
   ReadFileAsDataUrl: 'dialog:readFileAsDataUrl',
   StatFile: 'dialog:statFile',
   ReadTextFile: 'dialog:readTextFile',

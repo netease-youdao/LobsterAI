@@ -2630,6 +2630,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     try {
       const result = await window.electron.dialog.selectFiles({
         title: i18nService.t('coworkAddFile'),
+        defaultPath: workingDirectory || undefined,
       });
       if (!result.success || result.paths.length === 0) {
         reportPromptControl('attachment_add_cancelled', {
