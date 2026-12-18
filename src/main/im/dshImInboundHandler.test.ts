@@ -20,6 +20,7 @@ import {
   parseDshImInboundEvent,
 } from './dshImInboundHandler';
 import { ImModelEntryKind, ImModelSourceKind } from './imModelCatalog';
+import { ImReplyMessageType } from './imReplyGuard';
 import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
@@ -207,6 +208,98 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
+  test.each([
+    [RetainedImPlatform.Popo, 'deepseek/deepseek-chat'],
+    [RetainedImPlatform.Popo, 'lobsterai-server/kimi-k2-inhouse'],
+    [RetainedImPlatform.Feishu, 'deepseek/deepseek-v4.1-flash-inhouse'],
+  ] as const)('%s keeps streaming and multi-part replies for %s', async (platform, ref) => {
+    const replyFeedback = vi.fn().mockResolvedValue({ messageId: 'card' });
+    const { handler, runtime, pushMessage } = createFixture({
+      replyFeedback,
+      commandDeps: { resolveEffectiveModel: () => ({ ref, label: ref, source: ImModelSourceKind.Default }) },
+    });
+    const { Assistant, ToolUse } = ImReplyMessageType;
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      const first = { id: 'first', type: Assistant, content: '第一段<think>hidden</think>' };
+      pushMessage(id, first);
+      vi.useFakeTimers();
+      try {
+        runtime.emit('message', id, first);
+        await vi.advanceTimersByTimeAsync(2000);
+      } finally {
+        vi.useRealTimers();
+      }
+      pushMessage(id, { id: 'call', type: ToolUse, content: 'lookup' });
+      pushMessage(id, { id: 'second', type: Assistant, content: '第二段' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, chatId: 'room', text: '查询', replyContext: {} });
+    expect(replyFeedback.mock.calls.slice(1).map(([r]) => [r.phase, r.text])).toEqual([
+      [ImReplyFeedbackPhase.Update, '第一段'],
+      [ImReplyFeedbackPhase.Finish, '第一段\n\n第二段'],
+    ]);
+    handler.dispose();
+  });
+
+  test.each([
+    [undefined, t('taskThinkingOnly')],
+    ['<think>MEDIA:./private.txt</think>MEDIA:./report.txt', 'MEDIA:./report.txt'],
+  ])('POPO static delivery filters plans before delivering %s', async (answer, expected) => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture({
+      commandDeps: {
+        resolveEffectiveModel: () => ({ ref: 'ds-inhouse', label: 'DS', source: ImModelSourceKind.Default }),
+      },
+    });
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { id: 'plan', type: ImReplyMessageType.Assistant, content: 'internal plan' });
+      pushMessage(id, { id: 'call', type: ImReplyMessageType.ToolUse, content: 'lookup' });
+      if (answer) pushMessage(id, { id: 'answer', type: ImReplyMessageType.Assistant, content: answer });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform: RetainedImPlatform.Popo, chatId: 'room', text: '查询' });
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: expected, ...(answer ? { workspaceRoot: '/tmp/workspace' } : {}),
+    }));
+    handler.dispose();
+  });
+
+  test.each([true, false])('POPO only sends the answer after tools with in-house models (card=%s)', async card => {
+    const replyFeedback = vi.fn().mockResolvedValue(card ? { messageId: 'card' } : {});
+    const { handler, runtime, sendReply, pushMessage } = createFixture({
+      replyFeedback,
+      commandDeps: {
+        resolveEffectiveModel: () => ({
+          ref: 'deepseek/deepseek-v4.1-flash-inhouse', label: 'DS', source: ImModelSourceKind.Agent,
+        }),
+      },
+    });
+    const { Assistant, ToolUse, ToolResult } = ImReplyMessageType;
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      const plan = { id: 'plan', type: Assistant, content: 'internal plan', metadata: { isFinal: true } };
+      pushMessage(id, plan);
+      vi.useFakeTimers();
+      try {
+        runtime.emit('message', id, plan);
+        await vi.advanceTimersByTimeAsync(800);
+      } finally {
+        vi.useRealTimers();
+      }
+      pushMessage(id, { id: 'call', type: ToolUse, content: 'lookup' });
+      pushMessage(id, { id: 'output', type: ToolResult, content: 'raw data' });
+      pushMessage(id, { id: 'thought', type: Assistant, content: 'private', metadata: { isThinking: true } });
+      pushMessage(id, { id: 'first', type: Assistant, content: '<think>private</think>结论' });
+      pushMessage(id, { id: 'second', type: Assistant, content: '详情<THINKING>unfinished' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform: RetainedImPlatform.Popo, chatId: 'room', text: '查询', replyContext: {} });
+    expect(replyFeedback.mock.calls.map(([r]) => r.phase)).toEqual(card
+      ? [ImReplyFeedbackPhase.Start, ImReplyFeedbackPhase.Finish] : [ImReplyFeedbackPhase.Start]);
+    const delivery = card ? replyFeedback : sendReply;
+    expect(delivery).toHaveBeenLastCalledWith(expect.objectContaining({ text: '结论\n\n详情' }));
+    if (card) expect(sendReply).not.toHaveBeenCalled();
+    handler.dispose();
+  });
+
   test.each(Object.values(RetainedImPlatform))('%s prepares media for new and reset conversations', async platform => {
     const media = { bindMediaTurn: vi.fn() };
     const prepareMediaTurn = vi.fn(async () => media);

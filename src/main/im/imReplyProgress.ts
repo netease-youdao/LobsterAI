@@ -3,7 +3,7 @@ import { ImReplyFeedbackPhase, type ImReplyFeedbackRequest, type ImReplyFeedback
 import type { CoworkMessage } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
-import { stripThinkingBlocks } from './imReplyGuard';
+import { ImReplyMessageType, stripThinkingBlocks } from './imReplyGuard';
 import { canDeliverImFiles } from './outboundFile';
 
 type Feedback = (request: ImReplyFeedbackRequest) => Promise<ImReplyFeedbackState>;
@@ -21,6 +21,7 @@ export function beginImReply(
   sessionId: string,
   route: Pick<ImReplyFeedbackRequest, 'platform' | 'chatId' | 'instanceId' | 'replyContext'>,
   feedback: Feedback,
+  options?: { finalOnly: boolean },
 ) {
   const parts = new Map<string, string>();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -81,15 +82,17 @@ export function beginImReply(
     else queueUpdate();
   };
   const onMessage = (id: string, message: CoworkMessage) => {
-    if (id === sessionId && message.type === 'assistant' && !message.metadata?.isThinking) {
+    if (id === sessionId && message.type === ImReplyMessageType.Assistant && !message.metadata?.isThinking) {
       remember(message.id, message.content, message.metadata?.isStreaming);
     }
   };
   const onUpdate = (id: string, messageId: string, content: string, metadata?: Record<string, unknown>) => {
     if (id === sessionId && parts.has(messageId) && !metadata?.isThinking) remember(messageId, content, metadata?.isStreaming);
   };
-  runtime.on('message', onMessage);
-  runtime.on('messageUpdate', onUpdate);
+  if (!options?.finalOnly) {
+    runtime.on('message', onMessage);
+    runtime.on('messageUpdate', onUpdate);
+  }
   function stopUpdates() {
     clearTimeout(timer);
     runtime.off('message', onMessage);
