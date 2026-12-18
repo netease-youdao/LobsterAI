@@ -44,6 +44,21 @@ function fixture() {
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 describe('durable incremental admission', () => {
+  test('checks ownership by session ID without listing all confirmed sessions for the account', () => {
+    const f = fixture();
+    f.add();
+    const target = f.activate();
+    const prepare = vi.spyOn(f.db, 'prepare');
+    const admitted = () => f.targets.isAdmitted(owner, target.deviceId, target.targetId, 's');
+    expect(admitted()).toBe(true);
+    const query = prepare.mock.calls.find(([sql]) => sql.includes('cowork_session_ownership') && sql.includes('remote_sync'));
+    expect(query).toBeDefined();
+    const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${query![0]}`).all('s', owner.userId, owner.scopeKey) as Array<{ detail: string }>;
+    expect(plan.map(row => row.detail).join(' ')).not.toMatch(/LIST SUBQUERY|SCAN /u);
+    f.db.prepare("UPDATE cowork_session_ownership SET owner_scope_key='other' WHERE session_id='s'").run();
+    expect(admitted()).toBe(false);
+  });
+
   test('resumes after reconstruction and covers new task IDs before the saved cursor', () => {
     const f = fixture(); f.add('z');
     const target = remoteSyncTargetId(spaceA, owner);

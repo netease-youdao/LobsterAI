@@ -729,17 +729,18 @@ export class RemoteAvailabilityPublisher {
     }
     return false;
   }
-  private candidates(context: AvailabilityContext, lane: string): CoreRemoteBinding[] {
+  private candidates(context: AvailabilityContext, lane: AvailabilityRecoveryLane): CoreRemoteBinding[] {
     this.assertCurrent(context);
     const key = `${context.scope}:${lane}`,offset = this.scanOffsets.get(key) || 0;
     const rows = this.deps.store.controlBindings(context.owner,32,offset,'recent');
     this.scanOffsets.set(key,rows.length < 32 ? 0 : offset + rows.length);
     const turnKey = `${key}:turn`, turn = this.scanOffsets.get(turnKey) || 0; this.scanOffsets.set(turnKey,turn+1);
     const ordered = rows.length ? [...rows.slice(turn % rows.length),...rows.slice(0,turn % rows.length)] : rows;
-    const recent = lane === 'history' ? [] : this.deps.store.controlBindings(context.owner,8,0,'recent');
-    const priority = lane !== 'history' ? recent.slice(turn % Math.max(1,recent.length), turn % Math.max(1,recent.length) + 1) : recent;
+    const recent = lane === AvailabilityRecoveryLane.History ? []
+      : offset === 0 ? rows.slice(0, 8) : this.deps.store.controlBindings(context.owner, 8, 0, 'recent');
+    const priority = recent.length ? [recent[turn % recent.length]] : [];
     const background: CoreRemoteBinding[] = [];
-    if (lane === 'live') {
+    if (lane === AvailabilityRecoveryLane.Live) {
       const key = context.scope + ':discovery';
       if (this.eligible(key)) try {
         const reserved = this.backfill.nextSession(context.scope);
@@ -751,18 +752,32 @@ export class RemoteAvailabilityPublisher {
         }
       } catch (error) { this.fail(key, error, context, undefined, 'history'); }
     }
-    return [...new Map([...background, ...priority, ...ordered].map(row => [row.local_id,row])).values()].filter(row => {
-      try { return !row.migration_frozen && !shouldSuppressRemoteUpload(this.deps.store.db, row.local_id) && this.deps.admitted(row.local_id)
-        && (!row.device_id || row.device_id === context.deviceId) && this.deletionCandidate(context, row, lane); }
-      catch (error) { this.fail(`${context.scope}:${lane}:${row.local_id}`, error, context, row.local_id, undefined, 'local_classification'); return false; }
-    });
+    return [...new Map([...background, ...priority, ...ordered].map(row => [row.local_id, row])).values()]
+      .filter(row => !row.migration_frozen && (!row.device_id || row.device_id === context.deviceId));
+  }
+  // A page can outlive a yield, an HTTP request or a change of session ownership.
+  private bindingCurrent(context: AvailabilityContext, row: CoreRemoteBinding): boolean {
+    const binding = this.deps.store.controlBinding(row.local_id);
+    return !!binding && !binding.migration_frozen && binding.session_id === row.session_id
+      && binding.device_id === row.device_id && binding.sync_environment === row.sync_environment
+      && sameOwner(this.deps.store.owner(row.local_id), context.owner)
+      && !shouldSuppressRemoteUpload(this.deps.store.db, row.local_id) && this.deps.admitted(row.local_id);
+  }
+  // Admission reads several SQLite tables. Charge even rejected rows to the lane's cooperative turn.
+  private admitCandidate(context: AvailabilityContext, row: CoreRemoteBinding, lane: AvailabilityRecoveryLane): boolean {
+    try {
+      return this.bindingCurrent(context, row) && this.deletionCandidate(context, row, lane);
+    } catch (error) {
+      this.fail(`${context.scope}:${lane}:${row.local_id}`, error, context, row.local_id, undefined, 'local_classification');
+      return false;
+    }
   }
   private async controls(context: AvailabilityContext): Promise<void> {
     context = this.capture(context);
     if (!this.current(context)) return;
     if (!this.eligible(`${context.scope}:control`)) return;
-    const roundDeadline = Date.now() + 2000, rows = this.candidates(context, 'control');
     let cursor = 0, scanned = 0, turnStarted = performance.now();
+    const roundDeadline = Date.now() + 2000, rows = this.candidates(context, AvailabilityRecoveryLane.Control);
     const yieldIfNeeded = (): Promise<void> | null => {
       if (scanned < 8 && performance.now() - turnStarted < 8) return null;
       return new Promise(resolve => setImmediate(() => { scanned = 0; turnStarted = performance.now(); resolve(); }));
@@ -775,6 +790,7 @@ export class RemoteAvailabilityPublisher {
         if (!this.current(context) || Date.now() >= roundDeadline || cursor >= rows.length) return;
         const row = rows[cursor++], key = `${context.scope}:control:${row.local_id}`;
         scanned++;
+        if (!this.admitCandidate(context, row, AvailabilityRecoveryLane.Control)) continue;
         if (!this.eligible(key) || this.controlDeadlines.has(key)) continue;
         const deadline = { until: Date.now() + 1000 };
         this.controlDeadlines.set(key, deadline);
@@ -1312,11 +1328,12 @@ export class RemoteAvailabilityPublisher {
       if (scanned < 8 && performance.now() - turnStarted < 8) return null;
       return new Promise(resolve => setImmediate(() => { scanned = 0; turnStarted = performance.now(); resolve(); }));
     };
-    for (const row of this.candidates(context, 'history')) {
+    for (const row of this.candidates(context, AvailabilityRecoveryLane.History)) {
       const pause = yieldIfNeeded();
       if (pause) await pause;
       if (!this.current(context)) return;
       scanned++;
+      if (!this.admitCandidate(context, row, AvailabilityRecoveryLane.History)) continue;
       if (this.deps.store.hasStateKey(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
       if (!this.current(context)) return;
       const key = `${context.scope}:${row.local_id}`;
@@ -1686,23 +1703,23 @@ export class RemoteAvailabilityPublisher {
       return new Promise(resolve => setImmediate(() => { scanned = 0; turnStarted = performance.now(); resolve(); }));
     };
     // A cooperative turn can interleave a deletion, admission change or writer replacement.
-    const resumed = (row: CoreRemoteBinding, state?: AvailabilitySession): boolean => {
-      const binding = this.deps.store.controlBinding(row.local_id);
-      if (!binding || binding.session_id !== row.session_id || binding.device_id !== row.device_id
-        || shouldSuppressRemoteUpload(this.deps.store.db, row.local_id) || binding.sync_environment !== row.sync_environment || binding.migration_frozen
-        || !sameOwner(this.deps.store.owner(row.local_id), context.owner) || !this.deps.admitted(row.local_id)
-        || this.deps.store.isSyncClosed(row.local_id) || this.deps.store.get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) return false;
+    const resumed = (row: CoreRemoteBinding, state: AvailabilitySession): boolean => {
+      if (!this.bindingCurrent(context, row) || this.deps.store.isSyncClosed(row.local_id)
+        || this.deps.store.get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) return false;
       if (this.deps.store.hasStateKey(`${RemoteDeletion.Fence}${row.local_id}`)) return false;
-      if (!state) return true;
       const next = this.ledger.session(context.scope, row.local_id);
       return next?.phase === 'active' && next.sessionId === state.sessionId && next.sessionId === row.session_id
         && next.writerGeneration === state.writerGeneration && next.controlEpoch === state.controlEpoch;
     };
     let sent = 0, encoded = 0, hasBacklog = false, waitingForEncoder = false;
-    sessions: for (const row of this.candidates(context, 'live')) {
+    sessions: for (const row of this.candidates(context, AvailabilityRecoveryLane.Live)) {
       const pause = yieldIfNeeded();
       if (pause) await pause;
       if (!current()) return;
+      if (!this.admitCandidate(context, row, AvailabilityRecoveryLane.Live)) {
+        scanned++;
+        continue;
+      }
       if (this.deps.store.hasStateKey(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
       if (!current()) return;
       if (sent >= LIVE_MAX_SENT_PER_TURN || encoded >= LIVE_MAX_ENCODED_PER_TURN) { hasBacklog = true; break; }
@@ -1712,7 +1729,7 @@ export class RemoteAvailabilityPublisher {
         operationKind: SyncTelemetry.Kind.Live });
       if (!this.eligible(taskKey)) continue;
       try {
-        if (!resumed(row)) continue;
+        if (this.deps.store.hasStateKey(`${RemoteDeletion.Fence}${row.local_id}`)) continue;
         const state = this.ledger.session(context.scope, row.local_id);
         if (!state || state.phase !== 'active' || state.sessionId !== row.session_id) {
           telemetry.emit(SyncTelemetry.Event.Stage, { stage: SyncTelemetry.Stage.ProjectionQueue,
