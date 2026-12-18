@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { EventEmitter } from 'node:events';
 import vm from 'node:vm';
-import { audioPreview, previewKind } from '../entry/src/main/ets/model/Artifacts.ts';
+import { audioPreview, officePreviewName, previewKind } from '../entry/src/main/ets/model/Artifacts.ts';
 import { previewFullLimit, previewPageBytes, textPreviewPage } from '../entry/src/main/ets/model/TextPreviewPage.ts';
 
 test('Office, CSV, explicit text hints and audio use Android preview routes', () => {
@@ -22,6 +22,18 @@ test('Office, CSV, explicit text hints and audio use Android preview routes', ()
   assert.equal(audioPreview({name:'audio.Opus'}),true);
   assert.equal(audioPreview({name:'audio',mimeType:' Audio/flac'}),true);
   assert.equal(audioPreview({name:'video.mp4'}),false);
+});
+
+test('Preview Kit gets a safe Office filename while restricted copies and dedicated readers stay in-app', () => {
+  for (const ext of ['doc','DOCX','ppt','PPTX','xls','xlsx']) {
+    assert.equal(officePreviewName({name:'../报告.'+ext}),'报告.'+ext);
+  }
+  assert.equal(officePreviewName({name:'deck',mimeType:' Application/Vnd.Ms-Powerpoint; version=1'}),'deck.ppt');
+  assert.equal(officePreviewName({name:'deck',mimeType:'application/vnd.openxmlformats-officedocument.presentationml.presentation'}),'deck.pptx');
+  for (const file of [{name:'deck.pptx',originalAvailable:false,previewOnly:{}},
+    {name:'test.docx',mimeType:'text/plain',previewKind:'code'},{name:'test.csv'},{name:'test.pdf'},{name:'test.xlsm'}]) {
+    assert.equal(officePreviewName(file),'');
+  }
 });
 
 function load(buffer,index,kind = 'text') {

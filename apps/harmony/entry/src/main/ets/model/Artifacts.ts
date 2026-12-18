@@ -57,6 +57,18 @@ export function artifactKind(file: Artifact): string {
     case 'image': return '图片'; case 'audio': return '音频'; case 'video': return '视频'; case 'text': return '文本'; default: return '文件';
   }
 }
+
+const openXmlFormats: string[][] = [
+  ['pptx','application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  ['docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
+];
+const systemOfficeFormats = openXmlFormats.concat([
+  ['ppt','application/vnd.ms-powerpoint'],
+  ['doc','application/msword'],
+  ['xls','application/vnd.ms-excel']
+]);
+
 export function previewKind(file: Artifact): string {
   const e = ext(file);
   const mime = (file.mimeType ?? '').split(';')[0].trim().toLowerCase();
@@ -76,12 +88,19 @@ export function previewKind(file: Artifact): string {
     ['text/plain','application/json','application/xml'].includes(mime)) { return 'text'; }
   if (['mp3','m4a','aac','wav','ogg','opus','mp4','m4v','mov','webm','3gp'].includes(e) ||
     mime.startsWith('audio/') || mime.startsWith('video/')) { return 'media'; }
-  if (['docx','xlsx','pptx'].includes(e) || [
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-  ].includes(mime)) return 'office';
+  if (openXmlFormats.some(pair => pair[0] === e || pair[1] === mime)) return 'office';
   return 'external';
+}
+
+export function officePreviewName(file: Artifact): string {
+  // Preview-only copies need the in-app disclosure and export restrictions.
+  if (file.originalAvailable === false || !['office','external'].includes(previewKind(file))) return '';
+  const name = safeName(file.name);
+  const extension = ext({name});
+  if (systemOfficeFormats.some(pair => pair[0] === extension)) return name;
+  const mime = (file.mimeType ?? '').split(';')[0].trim().toLowerCase();
+  const format = systemOfficeFormats.find(pair => pair[1] === mime);
+  return format ? name + '.' + format[0] : '';
 }
 
 export function audioPreview(file:Artifact):boolean {
