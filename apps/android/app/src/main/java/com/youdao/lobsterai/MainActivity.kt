@@ -3036,8 +3036,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         LaunchedEffect(models) {
             if (models.none { it.key == parameterKey && it.available }) parameterKey = null
         }
-        val largeModelText = LocalConfiguration.current.fontScale >= 1.5f
+        val configuration = LocalConfiguration.current
+        val largeModelText = configuration.fontScale >= 1.5f
         val visibleModels = models.filter { it.isVisibleInPicker }
+        val showsSearch = visibleModels.size >= 4 || search.isNotEmpty()
         val hasCustomModels = visibleModels.any { it.source == RemoteModelSource.CUSTOM }
         val tokens = search.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
         val sourceModels = visibleModels.filter { it.source == (if (hasCustomModels) selectedSource else RemoteModelSource.SUBSCRIPTION) }
@@ -3063,7 +3065,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                     Spacer(Modifier.size(40.dp, 4.dp).background(modalBorderColor(), CircleShape))
                 }
             }) {
-            Column(Modifier.fillMaxWidth().fillMaxHeight(.94f)) {
+            // Read the sheet window's IME insets. Material already subtracts them from its height.
+            val compactSearch = showsSearch && !largeModelText && configuration.screenWidthDp >= 600 &&
+                configuration.screenWidthDp > configuration.screenHeightDp &&
+                WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            Column(Modifier.fillMaxWidth().fillMaxHeight(if (compactSearch) 1f else .94f)) {
                 if (agentSettings) {
                     val changed = draftModelKey != initialModelKey ||
                         draftThinkingLevels[draftModelKey] != initialThinking || (allowsInheritedOverride && confirmedModel)
@@ -3071,19 +3077,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                         changed && canCommit, onDismiss, iconCancel = true) {
                         if (canCommit) onCommit(draftModelKey, draftThinkingLevels[draftModelKey])
                     }
-                } else {
+                } else if (!compactSearch) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(48.dp),
                         contentAlignment = Alignment.Center) {
                         Text(t("模型"), style = LobsterTypography.NavigationTitle)
                         LobsterSheetCloseButton(t("关闭"), onDismiss, Modifier.align(Alignment.CenterStart))
                     }
                 }
-                if (!largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
-                if (hasCustomModels) {
+                val sourceTabs: @Composable (Modifier) -> Unit = { modifier ->
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-                            .background(tabTrack, CircleShape)
-                            .padding(horizontal = 3.dp),
+                        modifier.background(tabTrack, CircleShape).padding(horizontal = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ModelSourceTab("套餐模型", RemoteModelSource.SUBSCRIPTION, selectedSource,
@@ -3092,12 +3095,25 @@ class MainActivity : AdaptiveOrientationActivity() {
                             Modifier.weight(1f)) { selectedSource = it }
                     }
                 }
+                if (showsSearch && !largeModelText) {
+                    // Keep the text field in the same composition slot as the keyboard opens.
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (compactSearch && !agentSettings) {
+                            LobsterSheetCloseButton(t("关闭"), onDismiss, Modifier.padding(start = 8.dp))
+                        }
+                        Box(Modifier.weight(1f)) { ModelSearchField(search, { search = it }) }
+                        if (compactSearch && hasCustomModels) sourceTabs(Modifier.weight(1f).padding(end = 16.dp))
+                    }
+                }
+                if (!compactSearch && hasCustomModels) {
+                    sourceTabs(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp))
+                }
                 Column(
                     Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
                         .padding(top = if (hasCustomModels) 4.dp else 16.dp,
                             bottom = 24.dp),
                 ) {
-                    if (largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
+                    if (largeModelText && showsSearch) ModelSearchField(search, { search = it })
                     if (tokens.isNotEmpty() && displayedModels.isEmpty()) ModelSearchEmpty { search = "" }
                     else if (tokens.isNotEmpty()) Text(t("搜索结果"), Modifier.padding(horizontal = 20.dp).semantics { heading() },
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
