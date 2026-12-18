@@ -2,7 +2,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, test, vi } from 'vitest';
 
+import { PlanReviewProtocol } from '../../../../shared/cowork/constants';
+import { DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../../shared/dshEngine/hostConstants';
 import type { CoworkPermissionRequest } from '../../../types/cowork';
+import { saveInteractionDraft } from './interactionDraft';
 import QuestionDock, { QuestionDockCard } from './QuestionDock';
 import { permissionDockRequest } from './questionDockModel';
 
@@ -26,6 +29,35 @@ const renderCard = (permission: CoworkPermissionRequest, props: Record<string, u
   renderToStaticMarkup(createElement(QuestionDockCard, { request: permissionDockRequest(permission)!, ...props }));
 
 describe('QuestionDockCard', () => {
+  test('restores plan feedback only for the same session and review request on remount', () => {
+    const review = {
+      ...plugin,
+      requestId: `${DSH_QUESTION_REQUEST_ID_PREFIX}plan-1`,
+      toolInput: { questions: [{
+        id: PlanReviewProtocol.QuestionId,
+        question: 'Approve this plan?',
+        intent: { kind: PlanReviewProtocol.IntentKind },
+        options: [{ label: PlanReviewProtocol.ApproveLabel }, { label: PlanReviewProtocol.KeepPlanningLabel }],
+      }] },
+    };
+    const storage = new Map<string, string>();
+    vi.stubGlobal('window', { localStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    } });
+    try {
+      const feedback = '  Revise step 2\nKeep step 3  ';
+      saveInteractionDraft(`plan-review:${permissionDockRequest(review)!.key}`, { feedback });
+      expect(renderCard({ ...review, sessionId: 'other' })).not.toContain(feedback);
+      expect(renderCard({ ...review, requestId: `${DSH_QUESTION_REQUEST_ID_PREFIX}plan-2` })).not.toContain(feedback);
+      const html = renderCard(review);
+      expect(html).toContain(`${feedback}</textarea>`);
+      expect(html).toContain('coworkPlanReviewSendFeedback');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test('keeps the heading and controls fixed while long subtitles and the full request scroll', () => {
     const html = renderCard({ ...plugin, toolInput: { questions: [{
       title: 'Generate?', question: 'Full scene description', subtitle: '200 credits', options,
