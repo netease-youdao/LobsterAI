@@ -15,6 +15,8 @@ internal object RemoteActivityLayout {
         val result = mutableListOf<RemoteResponseSection>()
         for (message in messages) {
             if (message.isReference || message.contentState == "desktop_only" || message.blocks.isEmpty()) {
+                // Older desktop versions sent raw tool output in the preview.
+                if (!message.isReference && message.role == "tool") continue
                 if (message.isReference || message.contentState == "desktop_only" || message.preview.isNotBlank() || message.status == "error")
                     result += RemoteResponseSection(message, emptyList())
                 continue
