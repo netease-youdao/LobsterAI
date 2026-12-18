@@ -281,6 +281,17 @@ class UnifiedTaskSourcesUiTest {
             click("Desktop fixture")
             assertEquals("cloud/same", routes.poll(5, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals("desktop/same", routes.poll(5, java.util.concurrent.TimeUnit.SECONDS))
+            val root = inst.uiAutomation.rootInActiveWindow
+            fun bounds(label: String) = android.graphics.Rect().also(requireNotNull(find(root, label)) { label }::getBoundsInScreen)
+            val firstFilter = bounds("Filter tasks · All")
+            val task = bounds("Desktop fixture")
+            val input = bounds("Search tasks")
+            val density = activity.resources.displayMetrics.density
+            val tablet = activity.resources.configuration.smallestScreenWidthDp >= 600
+            val filterOffset = if (tablet) 0f else 4f
+            assertEquals("Filter inset relative to task", filterOffset, (task.left - firstFilter.left) / density, 1f)
+            // The empty field ends with an 8 dp gap and a 12 dp spacer.
+            assertEquals("Search input end inset", 20f - filterOffset, (task.right - input.right) / density, 1f)
             click("Filter tasks · Cloud")
             click("Cloud fixture")
             assertRowHidden("Desktop fixture")

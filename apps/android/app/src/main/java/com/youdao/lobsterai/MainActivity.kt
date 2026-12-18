@@ -3375,7 +3375,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                     LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
                 }
             }
-            LobsterActionMenu(expanded, { expanded = false }) {
+            val menuPosition = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) {
+                deviceMenuPosition(outsideAnchor = true)
+            } else null
+            LobsterActionMenu(expanded, { expanded = false }, positionProvider = menuPosition) {
                 model.enabledThinkingOptions.forEach { option ->
                     val name = t(remoteThinkingLevelLabel(option))
                     val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
