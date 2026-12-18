@@ -6424,13 +6424,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         }
                                     }
-                                    RemoteDeviceRows(devices, ::remoteDevicePresentation) { device, presentation ->
+                                    RemoteDeviceRows(
+                                        devices = devices,
+                                        currentDeviceId = if (workspace?.cloud == true) null else selectedRemoteDeviceId,
+                                        presentationFor = ::remoteDevicePresentation,
+                                    ) { (device, presentation, isCurrentSelected) ->
                                         val connection = remoteConnectionSnapshot?.connections?.firstOrNull {
                                             it.deviceId == device.id
                                         }
                                         val presentationColor = remoteDeviceStatusColor(presentation)
                                         val isOnlineConnected = presentation.isOnlineConnected
-                                        val isCurrentSelected = workspace?.cloud != true && device.id == selectedRemoteDeviceId && device.hasReadAccess
                                         val managementPosition = deviceMenuPosition()
                                         var managementExpanded by remember(device.id) { mutableStateOf(false) }
                                         val removed = presentation == RemoteDesktopVisualState.REMOVED

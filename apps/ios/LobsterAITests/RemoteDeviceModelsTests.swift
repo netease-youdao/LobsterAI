@@ -175,6 +175,27 @@ final class RemoteDeviceModelsTests: XCTestCase {
                        ["ready-b", "ready-a", "viewer", "waiting", "new", "offline", "locked"])
     }
 
+    func testDeviceListPinsOnlyTheCurrentReadableComputer() {
+        let mac = Self.device(id: "mac", readable: true, control: true, capabilities: ["session.create"])
+        let pc = Self.device(id: "pc", readable: true, control: true, capabilities: ["session.create"])
+        let offline = Self.device(id: "offline", readable: true, connectionStatus: "offline")
+        let locked = Self.device(id: "locked", readable: false)
+
+        func orderedIDs(_ activeID: String?) -> [String] {
+            RemoteDeviceListItem.ordered([
+                .init(device: offline, state: .offline, activeDeviceID: activeID),
+                .init(device: mac, state: .available, activeDeviceID: activeID),
+                .init(device: locked, state: .needsAccess, activeDeviceID: activeID),
+                .init(device: pc, state: .available, activeDeviceID: activeID)
+            ]).map(\.id)
+        }
+
+        XCTAssertEqual(orderedIDs("pc"), ["pc", "mac", "locked", "offline"])
+        XCTAssertEqual(orderedIDs("mac"), ["mac", "pc", "locked", "offline"])
+        XCTAssertEqual(orderedIDs("offline"), ["offline", "mac", "pc", "locked"])
+        XCTAssertEqual(orderedIDs("locked"), orderedIDs(nil))
+    }
+
     func testDeviceListUsesDisplayedPresenceUntilOfflineIsConfirmed() {
         let pending = Self.device(id: "pending", readable: true, connectionStatus: "offline")
         let newDevice = RemoteDeviceListItem(device: Self.device(id: "new", readable: false), state: .needsAccess)
