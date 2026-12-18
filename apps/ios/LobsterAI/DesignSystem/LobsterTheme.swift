@@ -1125,6 +1125,7 @@ struct LobsterAlert {
     var usesCompactLayout = false
     var openLink: ((URL) -> Void)?
     var compactMessageLines: [Text]?
+    var checkbox: (label: Text, isOn: Binding<Bool>)?
 
     init(title: Text?, message: Text? = nil, dismissButton: Action, dismissesOnBackdrop: Bool = false) {
         self.title = title
@@ -1303,6 +1304,21 @@ private struct LobsterAlertView: View {
                                     else { inheritedOpenURL(url) }
                                     return .handled
                                 })
+                        }
+                        if let checkbox = alert.checkbox {
+                            Button { checkbox.isOn.wrappedValue.toggle() } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: checkbox.isOn.wrappedValue ? "checkmark.square.fill" : "square")
+                                    checkbox.label.lobsterFont(.secondaryBody)
+                                }
+                                .foregroundColor(LobsterTheme.Colors.primaryText)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityRepresentation {
+                                Toggle(isOn: checkbox.isOn) { checkbox.label }
+                            }
                         }
                         if alert.usesCompactLayout && alert.actions.count <= 2 && !sizeCategory.isAccessibilityCategory && region.width >= 350 {
                             HStack(spacing: 12) { actionButtons }

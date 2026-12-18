@@ -3,7 +3,10 @@ package com.youdao.lobsterai
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -21,10 +24,47 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+internal const val SKIP_MODEL_SWITCH_CONFIRM = "lobsterai.skip-model-switch-confirm"
+
+internal data class PendingModelSwitch(
+    val cachedName: String, val target: RemoteModelCatalogItem, val thinking: String?,
+)
+
+@Composable
+internal fun RemoteModelSwitchDialog(
+    change: PendingModelSwitch, onCancel: () -> Unit, onConfirm: (Boolean) -> Unit,
+) {
+    var skip by remember(change) { mutableStateOf(false) }
+    LobsterCompactConfirmationDialog(
+        title = L10n.source("切换模型？"), titleAlignment = TextAlign.Start,
+        cancelTitle = L10n.source("取消"), confirmTitle = L10n.source("切换模型"),
+        onCancel = onCancel, onConfirm = { onConfirm(skip) }, dismissOnClickOutside = false,
+    ) {
+        Text(
+            L10n.source("此会话已为 %1\$s 缓存。切换到 %2\$s 后，LobsterAI 会在您发送下一条消息时重新读取整个会话，这会消耗更多用量。")
+                .format(change.cachedName, change.target.displayName),
+            Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 13.sp, lineHeight = 20.sp,
+        )
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 44.dp).toggleable(skip, role = Role.Checkbox) { skip = it },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Checkbox(checked = skip, onCheckedChange = null, colors = CheckboxDefaults.colors(
+                checkedColor = MaterialTheme.colorScheme.onSurface,
+                checkmarkColor = MaterialTheme.colorScheme.surface,
+            ))
+            Text(L10n.source("不再询问"), style = LobsterTypography.SecondaryBody)
+        }
+    }
+}
 
 /** Inline tip and divider, matching iOS. Visibility belongs to the screen, not a recycled row. */
 @Composable

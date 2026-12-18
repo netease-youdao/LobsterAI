@@ -10,6 +10,20 @@ class RemoteLocalModelChangesTest {
     private fun message(id: String, ordinal: String, role: String) =
         RemoteMessageItem(id, ordinal, "1", role, "text", false)
 
+    @Test fun confirmationTracksTheCachedModelUntilAnotherTurnStarts() {
+        val state = RemoteLocalModelChanges()
+        assertNull(state.cachedModelRequiringConfirmation(a, b, null, false))
+        assertEquals(a, state.cachedModelRequiringConfirmation(a, b, null, true))
+        assertEquals(a, state.cachedModelRequiringConfirmation(a, b, "u1", false))
+        assertTrue(state.notices.isEmpty())
+        val pending = state.record(a, b, "10", "u1")
+        assertNull(pending.cachedModelRequiringConfirmation(b, b, "u1", false))
+        assertNull(pending.cachedModelRequiringConfirmation(b, a, "u1", false))
+        assertEquals(a, pending.cachedModelRequiringConfirmation(b, b.copy(source = "custom"), "u1", false))
+        assertEquals(b, pending.cachedModelRequiringConfirmation(b, a, "u2", false))
+        assertEquals(b, pending.seal().cachedModelRequiringConfirmation(b, a, "u1", false))
+    }
+
     @Test fun consecutiveSelectionsMergeAtOriginalAnchorAndRevertingRemovesNotice() {
         val first = RemoteLocalModelChanges().record(a, b, "10", "u1")
         val merged = first.record(b, c, "12", "u1")

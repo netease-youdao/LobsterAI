@@ -2861,6 +2861,31 @@ final class RemoteSessionModelsTests: XCTestCase {
               thinking: .init(options: options, default: options.first))
     }
 
+    func testModelSwitchConfirmationUsesCachedModelUntilNextTurn() {
+        var state = RemoteLocalModelChanges()
+        let fast = RemoteLocalModelChanges.Selection(modelRef: "fast", source: "subscription", name: "快速")
+        let flash = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "subscription", name: "DeepSeek-Flash")
+        let custom = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "custom", name: "DeepSeek-Flash")
+        func cached(_ current: RemoteLocalModelChanges.Selection, _ next: RemoteLocalModelChanges.Selection,
+                    user: String? = "u1", earlier: Bool = false) -> RemoteLocalModelChanges.Selection? {
+            state.cachedModelRequiringConfirmation(previous: current, next: next, latestUserID: user, hasEarlierMessages: earlier)
+        }
+
+        XCTAssertNil(cached(fast, flash, user: nil))
+        XCTAssertEqual(cached(fast, flash, user: nil, earlier: true), fast)
+        XCTAssertNil(cached(fast, fast))
+        XCTAssertEqual(cached(fast, flash), fast)
+        XCTAssertTrue(state.notices.isEmpty)
+
+        _ = state.record(previous: fast, next: flash, afterOrdinal: "1", latestUserID: "u1")
+        XCTAssertNil(cached(flash, fast))
+        XCTAssertNil(cached(flash, flash))
+        XCTAssertEqual(cached(flash, custom), fast)
+        XCTAssertEqual(cached(flash, fast, user: "u2"), flash)
+        state.seal()
+        XCTAssertEqual(cached(flash, fast), flash)
+    }
+
     func testLocalModelChangesMergeUntilNextMessageAndCancelWhenReverted() {
         var state = RemoteLocalModelChanges()
         let a = RemoteLocalModelChanges.Selection(modelRef: "a", source: "subscription", name: "A")
