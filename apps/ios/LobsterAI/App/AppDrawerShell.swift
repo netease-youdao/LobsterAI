@@ -912,11 +912,8 @@ struct AppDrawer: View {
             } else if showsStandaloneHeader {
                 standaloneFilterHeaderRow
             }
-            timelineSection(
-                minHeight: (!showsAgents && !showsStandaloneHeader) ? minHeight : 0,
-                showsInlineFilterSummary: showsAgents && activeFilterDisplayName != nil
-            )
-            .padding(.horizontal, 10)
+            timelineSection(minHeight: showsAgents || showsStandaloneHeader ? 0 : minHeight)
+                .padding(.horizontal, 10)
         }
     }
 
@@ -1137,7 +1134,7 @@ struct AppDrawer: View {
                     },
                     action: {
                         dismissFilterMenu()
-                        selectDrawerFilter(.allDesktops)
+                        selectDrawerFilter(.all)
                     }
                 )
             }
@@ -1623,17 +1620,13 @@ struct AppDrawer: View {
         effectiveFilter.showsSourceIconInTimeline && hasCloud && !readableDevices.isEmpty
     }
 
-    @ViewBuilder private func timelineSection(minHeight: CGFloat, showsInlineFilterSummary: Bool) -> some View {
+    @ViewBuilder private func timelineSection(minHeight: CGFloat) -> some View {
         let items = unifiedTimelineItems
         let scoped = activeScopedGroup
         let hasMore = activeHasMore
         let showSourceIcon = showsSourceIconInTimeline
 
         VStack(alignment: .leading, spacing: 6) {
-            if showsInlineFilterSummary, let summary = activeFilterDisplayName {
-                activeFilterSummaryBanner(summary)
-            }
-
             if effectiveFilter == .all && !items.isEmpty {
                 if hasCloud, cloudTasksError != nil {
                     partialSyncErrorBanner(
@@ -1768,41 +1761,6 @@ struct AppDrawer: View {
                 }
             }
         }
-    }
-
-    /// Desktop-aligned active filter summary bar (`AgentSidebarFilteredView.tsx`):
-    /// `已筛选：<summary>` on the left, lightweight `清除` action on the right.
-    private func activeFilterSummaryBanner(_ summary: String) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 0) {
-                Text(L10n.text("drawer.filter.activePrefix"))
-                    .lobsterFont(size: 12, weight: .regular)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                Text(verbatim: summary)
-                    .lobsterFont(size: 12, weight: .medium)
-                    .foregroundColor(LobsterTheme.Colors.titleText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("drawer.filter.activeSummary")
-
-            Spacer(minLength: 4)
-
-            Button {
-                clearDrawerFilter()
-            } label: {
-                Text(L10n.text("drawer.filter.clearShort"))
-                    .lobsterFont(size: 12, weight: .medium)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(HomeRecentTaskButtonStyle())
-            .accessibilityIdentifier("drawer.filter.clear")
-        }
-        .padding(.horizontal, 10)
     }
 
     private func partialSyncErrorBanner(
