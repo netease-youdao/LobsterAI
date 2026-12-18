@@ -81,8 +81,12 @@ const normalizeSnippet = (value: unknown): CoworkSelectedTextSnippet | null => {
     return null;
   }
 
-  const startOffset = normalizeOptionalOffset(value.startOffset);
-  const endOffset = normalizeOptionalOffset(value.endOffset);
+  const rawStartOffset = normalizeOptionalOffset(value.startOffset);
+  const rawEndOffset = normalizeOptionalOffset(value.endOffset);
+  const offsetsReversed = rawStartOffset !== undefined
+    && rawEndOffset !== undefined && rawEndOffset < rawStartOffset;
+  const startOffset = offsetsReversed ? undefined : rawStartOffset;
+  const endOffset = offsetsReversed ? undefined : rawEndOffset;
   const sourceTitle = normalizeOptionalText(value.sourceTitle);
   const sourcePath = normalizeOptionalText(value.sourcePath, 2048);
   const artifactId = normalizeOptionalText(value.artifactId);
@@ -144,6 +148,7 @@ export const normalizeCoworkSelectedTextSnippets = (
 
   const snippets: CoworkSelectedTextSnippet[] = [];
   const seen = new Set<string>();
+  const seenIds = new Set<string>();
   let totalChars = 0;
   for (const rawSnippet of value) {
     const snippet = normalizeSnippet(rawSnippet);
@@ -157,6 +162,10 @@ export const normalizeCoworkSelectedTextSnippets = (
     if (totalChars > COWORK_SELECTED_TEXT_MAX_TOTAL_CHARS) {
       return { success: false, error: CoworkSelectedTextValidationError.TotalTooLong };
     }
+    if (seenIds.has(snippet.id)) {
+      return { success: false, error: CoworkSelectedTextValidationError.Duplicate };
+    }
+    seenIds.add(snippet.id);
     const duplicateKey = `${snippet.sourceType ?? snippet.sourceMessageType}\x1f${snippet.sourceId ?? snippet.sourceMessageId ?? ''}\x1f${snippet.text}`;
     if (seen.has(duplicateKey)) {
       return { success: false, error: CoworkSelectedTextValidationError.Duplicate };

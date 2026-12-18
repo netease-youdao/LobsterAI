@@ -239,3 +239,21 @@ test('keeps presentation snippets and points the agent at ppt_read', () => {
   expect(prompt).toContain('[Excerpt 1 from presentation 季度汇报.pptx · 第 2 张幻灯片 · 内容占位符 2 #3 (ppt_read gives its slides and shape ids)]');
   expect(prompt).toContain('> 测试覆盖率 85%');
 });
+
+test('rejects snippets that reuse an id and drops reversed offsets', () => {
+  expect(normalizeCoworkSelectedTextSnippets([
+    createSnippet('first', { id: 'same-id' }),
+    createSnippet('second', { id: 'same-id', sourceMessageId: 'assistant-2' }),
+  ])).toEqual({
+    success: false,
+    error: CoworkSelectedTextValidationError.Duplicate,
+  });
+  const reversed = normalizeCoworkSelectedTextSnippets([
+    createSnippet('text', { id: 'reversed', startOffset: 10, endOffset: 3 }),
+  ]);
+  expect(reversed.success).toBe(true);
+  if (reversed.success) {
+    expect(reversed.snippets[0].startOffset).toBeUndefined();
+    expect(reversed.snippets[0].endOffset).toBeUndefined();
+  }
+});
