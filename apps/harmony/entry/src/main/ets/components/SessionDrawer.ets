@@ -364,7 +364,9 @@ export struct SessionDrawer {
     if (choice && choice.label!==this.filter.label) this.filter = choice;
     this.rebuild();
   }
-  private selectFilter(choice:DrawerFilter):void {
+  private selectFilter(option:DrawerFilter):void {
+    const choice:DrawerFilter = !this.available && option.source === 'desktop' && !option.deviceId
+      ? {source:'all',deviceId:'',label:'全部'} : option;
     if (!this.browsingAgent && this.filter.source===choice.source && this.filter.deviceId===choice.deviceId) return;
     // Returning to all sources keeps the last computer's Agent directory.
     if (choice.deviceId) this.agentDeviceId = choice.deviceId;
@@ -475,15 +477,11 @@ export struct SessionDrawer {
             }.width(28).height(28).borderRadius(7)
               .backgroundColor(this.filter.source!=='all' || this.filterMenuOpen ? $r('app.color.drawer_selected') : Color.Transparent)
           }.id('drawer-source-filter').width(32).height(28).padding({left:4}).backgroundColor(Color.Transparent)
-            .accessibilityText(this.tr('筛选任务')).bindMenu(this.filterMenu(),{placement:Placement.BottomRight,targetSpace:LengthMetrics.vp(6),showInSubWindow:false})
+            .accessibilityText(this.tr('筛选任务'))
+            .accessibilityDescription(openDirectory && this.filter.source !== 'all' ? this.filterLabel(true) : '')
+            .bindMenu(this.filterMenu(),{placement:Placement.BottomRight,targetSpace:LengthMetrics.vp(6),showInSubWindow:false})
         }
       }.width('100%').padding({left:10,right:10})
-      if (openDirectory && this.filter.source!=='all') {
-        Row() {
-          Text(this.filterLabel(true)).layoutWeight(1).fontSize(12.5).lineHeight('17fp').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-          this.clearFilter()
-        }.width('100%').padding({left:10,right:10})
-      }
     }
   }
   @Builder
