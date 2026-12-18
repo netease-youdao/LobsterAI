@@ -1326,12 +1326,20 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [loaded], timeout: 15)
         observer.invalidate()
         let interaction = expectation(description: "relative CSS and JS, CSP and DOM interaction")
-        web.evaluateJavaScript("""
-            (()=>{let b=document.querySelector('button');let before=document.title;b.click();
-            return [before,document.title,getComputedStyle(b).color,document.body.dataset.blocked || ''];})()
-            """) { value, error in
-                XCTAssertNil(error)
-                XCTAssertEqual(value as? [String], ["周报", "已展开", "rgb(12, 34, 56)", "yes"])
+        web.callAsyncJavaScript("""
+            // WebKit can deliver the CSP event after the page finishes loading.
+            if (!document.body.dataset.blocked) {
+                await new Promise(resolve => document.addEventListener('securitypolicyviolation', resolve, {once:true}));
+            }
+            const button = document.querySelector('button');
+            const before = document.title;
+            button.click();
+            return [before, document.title, getComputedStyle(button).color, document.body.dataset.blocked];
+            """, arguments: [:], in: nil, in: .page) { result in
+                switch result {
+                case .success(let value): XCTAssertEqual(value as? [String], ["周报", "已展开", "rgb(12, 34, 56)", "yes"])
+                case .failure(let error): XCTFail(error.localizedDescription)
+                }
                 interaction.fulfill()
             }
         wait(for: [interaction], timeout: 5)
@@ -1357,6 +1365,42 @@ final class RemoteAPIClientTests: XCTestCase {
             json.fulfill()
         }
         wait(for: [json], timeout: 5)
+    }
+
+    func testHTMLPreviewResolvesLocalBaseAndRejectsRemoteBase() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (base, local) in [("./assets/", true), ("https://invalid.invalid/", false), ("//invalid.invalid/", false)] {
+            let html = Data("<base href='\(base)'><link rel='stylesheet' href='theme.css'><p>Preview</p>".utf8)
+            let zip = try makePreviewZip(in: root, files: [
+                ("index.html", html), ("assets/theme.css", Data("p{color:rgb(12,34,56)}".utf8)),
+                ("theme.css", Data("p{color:rgb(65,43,21)}".utf8))
+            ])
+            let entry = try RemoteHTMLPreview.unpack(zip, entryName: "index.html", size: Int64(html.count),
+                                                     sha256: RemoteCommandCodec.hash(html))
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let origin = RemoteHTMLPreviewOrigin(entry: entry)
+            origin.register(in: config)
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            let loaded = expectation(description: "WebKit resolved the base URL")
+            let observer = web.observe(\.isLoading, options: [.new]) { _, change in
+                if change.newValue == false { loaded.fulfill() }
+            }
+            web.load(URLRequest(url: origin.entryURL))
+            wait(for: [loaded], timeout: 15)
+            observer.invalidate()
+            guard !web.isLoading else { return }
+            let checked = expectation(description: "only local stylesheets resolve")
+            web.evaluateJavaScript("[document.baseURI, getComputedStyle(document.querySelector('p')).color]") { value, error in
+                XCTAssertNil(error)
+                XCTAssertEqual(value as? [String], [local ? "lobster-preview://artifact/assets/" : origin.entryURL.absoluteString,
+                                                    local ? "rgb(12, 34, 56)" : "rgb(65, 43, 21)"])
+                checked.fulfill()
+            }
+            wait(for: [checked], timeout: 5)
+        }
     }
 
     func testHTMLPreviewCachesResourceOnlyUpdatesPerVersionAndOwner() throws {
