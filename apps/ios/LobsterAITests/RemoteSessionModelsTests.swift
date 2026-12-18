@@ -5843,6 +5843,33 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
     }
 
+    func testPPTXPreviewRequiresMatchingLocalPresentation() {
+        let url = URL(fileURLWithPath: "/tmp/content.PPTX")
+        XCTAssertTrue(PPTXPreview.supports(url, fileExtension: "pptx"))
+        XCTAssertFalse(PPTXPreview.supports(URL(string: "https://example.org/content.pptx")!, fileExtension: "pptx"))
+        for ext in ["ppt", "docx", "xlsx", "csv", "pdf", "key"] {
+            let other = URL(fileURLWithPath: "/tmp/content.\(ext)")
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: ext))
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: "pptx"))
+            XCTAssertFalse(PPTXPreview.supports(url, fileExtension: ext))
+        }
+    }
+
+    @MainActor
+    func testPPTXPreviewOnlyServesBundledReaderAndSelectedDeck() throws {
+        let deck = URL(fileURLWithPath: "/tmp/content.pptx")
+        let reader = PPTXPreview.Coordinator(url: deck) { XCTFail("Unexpected failure") }
+        let root = PPTXPreview.Coordinator.entry.deletingLastPathComponent()
+        XCTAssertEqual(reader.resource(for: root.appendingPathComponent("deck.pptx"))?.file, deck)
+        for name in ["index.html", "viewer.js", "pptx-renderer.min.js"] {
+            let resource = try XCTUnwrap(reader.resource(for: root.appendingPathComponent(name)))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: resource.file.path))
+        }
+        XCTAssertNil(reader.resource(for: root.appendingPathComponent("another.pptx")))
+        XCTAssertNil(reader.resource(for: deck))
+        XCTAssertNil(reader.resource(for: URL(string: "https://preview/deck.pptx")!))
+    }
+
     func testSpreadsheetPreviewOnlyUsesMatchingLocalRepresentations() {
         typealias Format = SpreadsheetPreview.Format
         let file = URL(fileURLWithPath: "/tmp/content.XLSX")

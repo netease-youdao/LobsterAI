@@ -1454,6 +1454,7 @@ private struct ConversationArtifactReader: View {
 
     @State private var showsSource = false
     @State private var spreadsheetFailed = false
+    @State private var presentationFailed = false
     @State private var textPage: TextPreviewPage?
     @State private var pageIndex = 0
     @State private var textLoadFailed = false
@@ -1646,6 +1647,8 @@ private struct ConversationArtifactReader: View {
                 textPreview
             } else if let spreadsheet, !spreadsheetFailed {
                 SpreadsheetPreview(url: item.url, format: spreadsheet) { spreadsheetFailed = true }
+            } else if !presentationFailed, PPTXPreview.supports(item.url, fileExtension: descriptor.fileExtension) {
+                PPTXPreview(url: item.url) { presentationFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
                 RemoteQuickLookPreview(url: item.url)
             } else {
