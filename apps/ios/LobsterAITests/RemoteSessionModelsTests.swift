@@ -1,4 +1,5 @@
 import AVFoundation
+import QuickLook
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
@@ -573,6 +574,23 @@ final class RemoteSessionModelsTests: XCTestCase {
         let layout = RemoteResponseLayout.processPresentation(in: [section], isInProgress: false, tools: [])
         XCTAssertTrue(layout.folded.isEmpty)
         XCTAssertEqual(layout.visible.count, 1)
+    }
+
+    func testToolPreviewsNeverSplitActivityOrBecomeTheAnswer() throws {
+        let items = try JSONDecoder().decode([RemoteMessageItem].self, from: Data("""
+        [
+          {"messageId":"read","ordinal":"1","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[{"type":"tool_input","toolCallId":"read"}],"contentState":"complete","preview":""},
+          {"messageId":"output","ordinal":"2","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[],"contentState":"desktop_only","preview":"<path>filler.txt</path>"},
+          {"messageId":"empty","ordinal":"3","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[],"contentState":"complete","preview":"raw output"},
+          {"messageId":"answer","ordinal":"4","revision":"1","role":"assistant","status":"complete","createdAt":"","blocks":[],"contentState":"desktop_only","preview":"Final answer"}
+        ]
+        """.utf8))
+        let sections = RemoteResponseLayout.sections(items)
+        XCTAssertEqual(sections.count, 2)
+        XCTAssertEqual(sections.first?.blocks.first?.messageId, "read")
+        let layout = RemoteResponseLayout.processPresentation(in: sections, isInProgress: false, tools: [])
+        XCTAssertEqual(layout.folded.count, 1)
+        XCTAssertEqual(layout.visible.compactMap { $0.message?.id }, ["answer"])
     }
 
     func testFailedTurnEndingAtToolFoldsPreviewAndCommentaryBeforeStatusNotice() throws {
@@ -5841,6 +5859,16 @@ final class RemoteSessionModelsTests: XCTestCase {
         let splitEntries = split.conversationEntries
         XCTAssertEqual(splitEntries.count, 4)
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
+    }
+
+    @MainActor
+    func testQuickLookUsesArtifactTitle() {
+        let url = URL(fileURLWithPath: "/tmp/content.pptx")
+        let title = "AI发展：三次跃迁与下一个十年.pptx"
+        let source = RemoteQuickLookPreview(url: url, title: title).makeCoordinator()
+        let item = source.previewController(QLPreviewController(), previewItemAt: 0)
+        XCTAssertEqual(item.previewItemURL, url)
+        XCTAssertEqual(item.previewItemTitle ?? nil, title)
     }
 
     func testPPTXPreviewRequiresMatchingLocalPresentation() {

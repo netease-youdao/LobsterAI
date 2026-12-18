@@ -239,10 +239,11 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       ...(modelLabel ? { modelLabel } : {}),
       messageId: row.id, ordinal: String(Math.max(1, row.sequence || 1)), runId,
       commandId: runId ? metadata.remoteCommandId || null : null,
-      role: row.type.startsWith('tool_') ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming ? 'streaming' : 'complete',
+      role: isToolMessage ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming ? 'streaming' : 'complete',
       createdAt: new Date(row.created_at).toISOString(), projectionVersion: 4,
       displayOrdinal: String(Math.max(1, row.sequence || 1)), contentState: omitted ? 'desktop_only' : 'complete',
-      preview: truncateRedactedBytes(content, 1000),
+      // Only structured blocks identify tool activity when clients render a reply.
+      preview: isToolMessage ? '' : truncateRedactedBytes(content, 1000),
       originalContentBytes: String(originalBytes),
       blocks: omitted ? [] : blocks,
       ...(usageVisible ? { turnUsage: metadata.turnUsage } : {}),

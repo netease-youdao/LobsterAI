@@ -3805,6 +3805,8 @@ enum RemoteResponseLayout {
                message.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             guard case .message(let message) = item, !message.blocks.isEmpty,
                   message.contentState != "desktop_only" else {
+                // Older desktop versions sent raw tool output in the preview.
+                if case .message(let fallback) = item, fallback.role == "tool" { continue }
                 result.append(RemoteResponseSection(message: item, blocks: []))
                 continue
             }

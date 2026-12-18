@@ -44,7 +44,7 @@ import {
   resolveImQueueIdentity,
   syncFeishuTopicMappingsAndTitle,
 } from './imConversationRoute';
-import { stripThinkingBlocks } from './imReplyGuard';
+import { ImReplyMessageType, isDeepSeekInhouse, stripInhouseThinking, stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply, withImReplyFooter } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
@@ -220,16 +220,24 @@ function sameGroupTurn(first: DshImInboundEvent, next: DshImInboundEvent): boole
 function extractTurnReplyText(
   messages: CoworkMessage[],
   beforeMessageIds: ReadonlySet<string>,
+  finalOnly: boolean,
 ): string {
   const parts: string[] = [];
   for (const msg of messages) {
     if (beforeMessageIds.has(msg.id)) continue;
-    if (msg.type !== 'assistant') continue;
+    // Tool planning can arrive as ordinary assistant text, even with isFinal=true.
+    if (finalOnly
+      && (msg.type === ImReplyMessageType.ToolUse || msg.type === ImReplyMessageType.ToolResult)) {
+      parts.length = 0;
+      continue;
+    }
+    if (msg.type !== ImReplyMessageType.Assistant) continue;
     if (msg.metadata?.isThinking === true) continue;
-    const cleaned = stripThinkingBlocks(msg.content || '').trim();
+    const cleaned = finalOnly ? msg.content?.trim() : stripThinkingBlocks(msg.content || '');
     if (cleaned) parts.push(cleaned);
   }
-  return parts.join('\n\n').trim();
+  const text = parts.join('\n\n');
+  return finalOnly ? stripInhouseThinking(text) : text;
 }
 
 function parseAttachments(raw: unknown): DshImInboundAttachment[] {
@@ -1045,6 +1053,14 @@ export class DshImInboundHandler {
       `[DshImInbound] Dispatching platform=${platform} session=${sessionId} existing=${isExistingSession} events=${batch.length} images=${resolvedImageAttachments.length} persistedLocalMedia=${localMediaAttachments.length}`,
     );
 
+    // In-house models can emit untagged plans before we know a tool call follows.
+    // A later card replacement cannot retract text already seen by the recipient.
+    let finalOnly = false;
+    if (platform === RetainedImPlatform.Popo) {
+      const model = await this.commandRouter.safeResolveEffectiveModel(session, agentId);
+      if (run.interrupted || !isCurrentAccount()) return;
+      finalOnly = isDeepSeekInhouse(model?.ref);
+    }
     if (!canUseAutomationSource(store, sourceId)) return;
     const checkClaim = canResumeClaim ? () => {
       if (!canResumeClaim()) throw new Error('IM session ownership changed');
@@ -1075,7 +1091,7 @@ export class DshImInboundHandler {
     const feedback = this.deps.replyFeedback;
     const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext
       ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
-        canResumeClaim?.() === false ? {} : feedback(request))
+        canResumeClaim?.() === false ? {} : feedback(request), { finalOnly })
       : undefined;
     let outcome: ImTurnOutcome;
     const instructions = [imDeliveryInstruction(platform)];
@@ -1143,7 +1159,7 @@ export class DshImInboundHandler {
     }
 
     const updatedSession = this.deps.coworkStore.getSession(sessionId);
-    const assistantReply = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds);
+    const assistantReply = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds, finalOnly);
     if (updatedSession && remote?.db && !route.restored && isCurrentAccount()) {
       try {
         // A shared group can resume a session first opened by another bot. Attribute
@@ -1173,6 +1189,7 @@ export class DshImInboundHandler {
       }
     }
     if (canResumeClaim?.() === false) return;
+    if (finalOnly && !replyText) replyText = t('taskThinkingOnly');
     const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? workspace : undefined;
     const feishu = platform === RetainedImPlatform.Feishu ? this.deps.imStore.getFeishuInstanceConfig(instanceId) : null;
     const replyFooter = feishu?.streaming ? [

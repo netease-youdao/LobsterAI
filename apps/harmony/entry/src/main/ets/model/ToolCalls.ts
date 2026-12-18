@@ -348,6 +348,9 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       finishFiles(source); seenFiles.clear(); currentRun = undefined;
     }
     if (message.runId) { currentRun = message.runId; }
+    // Older desktop versions sent raw tool output in the preview.
+    const desktopOnly = message.contentState === 'desktop_only';
+    if (message.role === 'tool' && (desktopOnly || blocks.length === 0)) { return; }
     if (message.role === 'assistant') {
       replyText += '\n' + (message.text || blocks.filter((b: ToolBlock) => b.type === 'text' || b.type === 'markdown').map((b: ToolBlock) => b.text ?? '').join('\n'));
     }
@@ -356,7 +359,7 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
     const streaming = message.status === 'streaming' && source >= lastUser && !run?.awaitingInput &&
       (!run?.id || !message.runId || message.runId === run.id) && !terminalRunStatuses.includes(run?.status || '');
     const base = 'message:' + message.messageId;
-    if (message.role !== 'user' && message.contentState === 'desktop_only') {
+    if (message.role !== 'user' && desktopOnly) {
       const body = message.text?.trim() ? message.text : blocks.map(b => b.text ?? '').filter(Boolean).join('\n');
       rows.push({key:base + ':desktop',source,showActivity:streaming,desktopOnly:true,
         plainText:message.preview?.trim() ? message.preview : body.trim() ? body : translate('暂无可显示的内容'),desktopHint:translate('完整内容请在电脑查看')});
