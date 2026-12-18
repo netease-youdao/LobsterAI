@@ -256,6 +256,23 @@ import XCTest
         XCTAssertFalse(login.isSessionExpired)
         XCTAssertEqual(provider.invalidations, 0)
     }
+    func testLogoutDetachesImmediatelyAndIgnoresRefreshAndRepeatedTapsDuringCleanup() {
+        let provider = RecoveryLoginProvider(user: user)
+        provider.holdLogout = true
+        let login = LoginClient(provider: provider)
+        login.logout { _ in }
+        login.refreshLoginState()
+        login.logout { _ in }
+        XCTAssertTrue(login.requiresMandatoryLogin)
+        XCTAssertNil(login.currentUser)
+        XCTAssertTrue(login.isLoggingOut)
+        XCTAssertEqual(provider.logouts, 1)
+        provider.currentUser = nil
+        provider.pendingLogout?(true)
+        XCTAssertFalse(login.isLoggingOut)
+        XCTAssertTrue(login.requiresMandatoryLogin)
+    }
+
     func testLateLogoutCannotClearNewLoginEvenForTheSameOwner() {
         let provider = RecoveryLoginProvider(user: user)
         provider.holdLogout = true

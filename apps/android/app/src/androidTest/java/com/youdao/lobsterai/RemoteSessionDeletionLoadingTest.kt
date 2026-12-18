@@ -37,7 +37,7 @@ class RemoteSessionDeletionLoadingTest {
                         CompositionLocalProvider(LocalConfiguration provides configuration, LocalDensity provides density) {
                             LobsterTheme {
                                 Text("会话详情")
-                                RemoteSessionDeletionLoadingDialog("任务正在删除")
+                                ModalLoadingDialog("任务正在删除")
                             }
                         }
                     }

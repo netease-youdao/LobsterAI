@@ -123,6 +123,7 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
 
     @Published var isAccountClosurePresented = false
     @Published private(set) var isClosingAccount = false
+    @Published private(set) var isLoggingOut = false
     @Published private(set) var currentUser: LoginUser? {
         willSet {
             AppAnalytics.selectUser(newValue)
@@ -216,12 +217,18 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
 
     func logout(completion: @escaping (Result<Void, LoginError>) -> Void) {
         performOnMain { [self] in
+            guard !isLoggingOut else { completion(.failure(.cancelledOrFailed)); return }
             sessionGeneration += 1
             let stamp = sessionGeneration
             isSessionExpired = false
             let analytics = AppAnalytics.begin(.auth, [.operation: "logout"])
             DiagnosticLog.record("logout_started")
             os_log("Logout requested", log: AppLog.account, type: .info)
+            // Detach business observers immediately. Account closure owns its own completion page.
+            if !isClosingAccount {
+                isLoggingOut = true
+                currentUser = nil
+            }
             provider.logout { [weak self] success in
                 self?.performOnMain {
                     guard let self = self else { return }
@@ -231,9 +238,10 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
                         return
                     }
                     analytics.record(stage: "end", outcome: success ? "success" : "failed")
+                    self.isLoggingOut = false
                     DiagnosticLog.record("logout_completed success=\(success)")
                     if success {
-                        self.currentUser = nil
+                        if self.currentUser != nil { self.currentUser = nil }
                         self.errorMessage = nil
                         NotificationCenter.default.post(name: Self.loginStateDidChangeNotification, object: self)
                         os_log("Logout completed", log: AppLog.account, type: .info)
@@ -340,6 +348,7 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     }
 
     private func beginLogin(completion: @escaping (Result<Void, LoginError>) -> Void) {
+        isLoggingOut = false
         sessionGeneration += 1
         isSessionExpired = false
         loginCompletions.append(completion)
@@ -409,6 +418,7 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     }
 
     private func synchronizeCurrentUser() {
+        guard !isLoggingOut else { return }
         let wasLoggedIn = currentUser != nil
         currentUser = provider.currentUser
         if currentUser != nil {

@@ -178,17 +178,32 @@ struct Profile {
     if (this.signingOut || !accountService.signOut) return;
     this.signingOut = true;
     const operation = analytics.begin('auth_action',{operation:'logout'});
+    AppStorage.setOrCreate('mandatoryLogin',true);
+    AppStorage.setOrCreate('logoutPending',true);
+    const progress = setTimeout(() => AppStorage.setOrCreate('logoutProgress',true),300);
+    // Keep a return route only until local identity removal succeeds.
+    const navigation = router.pushUrl({url:'pages/LoginMethod'}).then(() => true,() => false);
     try {
-      await accountService.signOut();
+      const cleared = await accountService.signOut().then(() => true,(error:Error) => {
+        operation.failure(error);
+        return false;
+      });
+      const opened = await navigation;
+      if (!cleared) {
+        AppStorage.setOrCreate('mandatoryLogin',false);
+        if (opened) router.back();
+        this.getUIContext().getPromptAction().showToast({message:this.tr('退出失败，请重试')});
+        return;
+      }
       operation.success();
-      AppStorage.setOrCreate('mandatoryLogin',true);
       router.clear();
-      await router.replaceUrl({url:'pages/LoginMethod'});
-    } catch (e) {
-      operation.failure(e as Error);
-      this.getUIContext().getPromptAction().showToast({message:this.tr('退出失败，请重试')});
+      if (!opened) await router.replaceUrl({url:'pages/LoginMethod'});
+    } finally {
+      clearTimeout(progress);
+      AppStorage.setOrCreate('logoutProgress',false);
+      AppStorage.setOrCreate('logoutPending',false);
+      this.signingOut = false;
     }
-    finally { this.signingOut = false; }
   }
   private openVersion():void {
     openUpdatePage(this.ctx(),() => {
@@ -233,7 +248,7 @@ struct Profile {
     else if (this.page !== '我的') { this.page = '我的'; }
     else { router.back(); }
   }
-  onBackPress(): boolean { this.back(); return true; }
+  onBackPress(): boolean { if (!this.signingOut) this.back(); return true; }
 
   private openPolicy(item:PolicyDocument):void {
     this.resetGesture();

@@ -156,6 +156,7 @@ internal object L10n {
     private val placeholder = Regex("%(?:lld|@)")
 
     private val chinese = mapOf(
+        "profile.logout.progress" to "正在退出...",
         "login.method.other" to "其他登录方式",
         "login.method.employee" to "网易员工登录",
         "login.employee.cancel" to "取消等待登录",
@@ -195,6 +196,7 @@ internal object L10n {
     )
 
     private val english = mapOf(
+        "profile.logout.progress" to "Logging Out...",
         "login.method.other" to "Other sign-in options",
         "login.method.employee" to "NetEase Employee Sign In",
         "login.employee.cancel" to "Cancel Pending Sign-In",

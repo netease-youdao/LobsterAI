@@ -377,6 +377,7 @@ const english:Record<string,string> = {
   "退出失败，请重试": "Could not log out. Try again.",
   "退出后需要重新登录才能同步任务和设备。": "You will need to sign in again to sync tasks and devices.",
   "退出登录": "Log Out",
+  "正在退出...": "Logging Out...",
   "分支会话": "Branched conversation",
   "当前版本": "Current Version",
   "消息未发送": "Message not sent",
