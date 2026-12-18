@@ -1,6 +1,50 @@
 import fs from 'fs';
 import path from 'path';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
+
+import type { ArtifactFileAccess } from '../shared/artifactPreview/types';
+
+type CaptureFileAccess = (
+  filePath: string,
+  access?: ArtifactFileAccess,
+) => { assertAllowed: (filePath?: string) => void };
+
+const activeStreams = new Map<Transform, () => void>();
+
+export function revalidateLocalFileProtocolStreams(): void {
+  for (const [stream, assertAllowed] of activeStreams) {
+    try {
+      assertAllowed();
+    } catch {
+      stream.destroy(new Error('Not found'));
+    }
+  }
+}
+
+function createCheckedFileStream(filePath: string, range: ByteRange | null, assertAllowed: () => void): BodyInit {
+  const stream = fs.createReadStream(filePath, range ?? undefined);
+  const checkedStream = new Transform({
+    transform(chunk, _encoding, callback) {
+      try {
+        assertAllowed();
+        callback(null, chunk);
+      } catch {
+        callback(new Error('Not found'));
+      }
+    },
+  });
+  activeStreams.set(checkedStream, assertAllowed);
+  stream.on('error', error => checkedStream.destroy(error));
+  checkedStream.once('close', () => {
+    activeStreams.delete(checkedStream);
+    stream.destroy();
+  });
+  return Readable.toWeb(stream.pipe(checkedStream)) as BodyInit;
+}
+
+function notFoundResponse(): Response {
+  return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+}
 
 import { ArtifactPreviewHost } from '../shared/artifactPreview/constants';
 import {
@@ -9,7 +53,10 @@ import {
   type LocalFileThumbnailFit,
   parseLocalFileThumbnailFit,
 } from '../shared/artifactPreview/localFileThumbnail';
+import { sniffImageMimeType } from '../shared/cowork/imageAttachments';
 
+// Only media files, which is all the app displays through this scheme (conversation images, media
+// artifacts, the image editor). Any other type is refused, documents included.
 const LOCAL_FILE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -26,11 +73,15 @@ const LOCAL_FILE_MIME_BY_EXT: Record<string, string> = {
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.html': 'text/html; charset=utf-8',
 };
+
+// The scheme serves files from anywhere on disk, and a page with its origin could fetch every one
+// of them. A served file can still be framed or opened as a page (an SVG runs script that way), so
+// `sandbox` gives it an opaque origin with scripts off. <img>, <video> and <audio> ignore it.
+const LOCAL_FILE_SECURITY_HEADERS = {
+  'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+  'X-Content-Type-Options': 'nosniff',
+} as const;
 
 export type ByteRange = {
   start: number;
@@ -69,8 +120,43 @@ export function getLocalFileProtocolPath(requestUrl: string): string {
   return filePath;
 }
 
-export function getLocalFileMimeType(filePath: string): string {
-  return LOCAL_FILE_MIME_BY_EXT[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+/** The served type for a file, or null when the scheme does not serve that kind of file. */
+export function getLocalFileMimeType(filePath: string): string | null {
+  return LOCAL_FILE_MIME_BY_EXT[path.extname(filePath).toLowerCase()] ?? null;
+}
+
+const IMAGE_SNIFF_HEADER_BYTES = 16;
+
+/**
+ * Sniffs raster image magic bytes for extensionless files (such as DSH
+ * content-addressed attachment objects under `attachments/v1/objects/`).
+ * Files with an explicit non-media extension are never sniffed.
+ */
+async function sniffExtensionlessLocalImageMimeType(filePath: string): Promise<string | null> {
+  if (path.extname(filePath) !== '') return null;
+  const handle = await fs.promises.open(filePath, 'r');
+  try {
+    const header = Buffer.alloc(IMAGE_SNIFF_HEADER_BYTES);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead <= 0) return null;
+    return sniffImageMimeType(header.subarray(0, bytesRead)) ?? null;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The absolute path on a local disk that a request names, or null. On Windows only drive-letter
+ * paths pass: UNC (`\\host\share`, `//host/share`) and device (`\\?\`, `\\.\`) paths would make
+ * the main process open a network share, sending the user's credentials to it.
+ */
+export function resolveServableLocalPath(filePath: string): string | null {
+  if (!filePath || filePath.includes('\0')) return null;
+  if (process.platform === 'win32') {
+    const resolved = path.win32.resolve(filePath);
+    return /^[A-Za-z]:\\/.test(resolved) ? resolved : null;
+  }
+  return filePath.startsWith('/') ? path.posix.resolve(filePath) : null;
 }
 
 function parseSingleByteRange(rangeText: string, fileSize: number): ByteRange | null {
@@ -127,8 +213,8 @@ export function parseByteRange(rangeHeader: string | null, fileSize: number): By
 function buildLocalFileBaseHeaders(filePath: string, size: number, mimeType: string): Record<string, string> {
   const filename = encodeURIComponent(path.basename(filePath));
   return {
+    ...LOCAL_FILE_SECURITY_HEADERS,
     'Accept-Ranges': 'bytes',
-    'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
     'Content-Disposition': `inline; filename*=UTF-8''${filename}`,
     'Content-Length': String(size),
@@ -137,6 +223,7 @@ function buildLocalFileBaseHeaders(filePath: string, size: number, mimeType: str
 }
 
 export interface LocalFileProtocolOptions {
+  captureAccess?: CaptureFileAccess;
   /** A downscaled copy to serve for a `thumb` request, or null to serve the file itself. */
   resolveThumbnail?: (filePath: string, stat: fs.Stats, edge: number, fit: LocalFileThumbnailFit) => Promise<string | null>;
 }
@@ -167,14 +254,36 @@ export async function createLocalFileProtocolResponse(
   options?: LocalFileProtocolOptions,
 ): Promise<Response> {
   try {
-    const sourcePath = getLocalFileProtocolPath(request.url);
+    const sourcePath = resolveServableLocalPath(getLocalFileProtocolPath(request.url));
+    const extensionMime = sourcePath ? getLocalFileMimeType(sourcePath) : null;
+    if (!sourcePath || (!extensionMime && path.extname(sourcePath) !== '')) {
+      console.warn('[ArtifactPreview] refused local file request: not a served media file on a local disk');
+      return new Response('Forbidden', { status: 403 });
+    }
+    const serialized = new URL(request.url).searchParams.get('access');
+    const access = serialized === null ? undefined : JSON.parse(serialized) as ArtifactFileAccess;
+    const captured = options?.captureAccess?.(sourcePath, access);
+    const assertAllowed = (): void => { captured?.assertAllowed(sourcePath); };
+    assertAllowed();
     const sourceStat = await fs.promises.stat(sourcePath);
+    assertAllowed();
     if (!sourceStat.isFile()) {
-      return new Response('Not found', { status: 404 });
+      return notFoundResponse();
+    }
+    const sourceMime = extensionMime ?? await sniffExtensionlessLocalImageMimeType(sourcePath);
+    if (!sourceMime) {
+      console.warn('[ArtifactPreview] refused local file request: not a served media file on a local disk');
+      return new Response('Forbidden', { status: 403 });
     }
     const { filePath, stat } = await resolveThumbnailFile(request.url, sourcePath, sourceStat, options);
+    // Thumbnails inherit the original file grant, including revocation during generation or streaming.
+    assertAllowed();
 
-    const mimeType = getLocalFileMimeType(filePath);
+    const mimeType = getLocalFileMimeType(filePath)
+      ?? (filePath === sourcePath ? sourceMime : await sniffExtensionlessLocalImageMimeType(filePath));
+    if (!mimeType) {
+      return new Response('Forbidden', { status: 403 });
+    }
     const baseHeaders = buildLocalFileBaseHeaders(filePath, stat.size, mimeType);
     const rangeHeader = request.headers.get('range');
     const range = parseByteRange(rangeHeader, stat.size);
@@ -195,7 +304,7 @@ export async function createLocalFileProtocolResponse(
       return new Response(
         request.method === 'HEAD'
           ? null
-          : Readable.toWeb(fs.createReadStream(filePath, { start: range.start, end: range.end })) as BodyInit,
+          : createCheckedFileStream(filePath, range, assertAllowed),
         {
           status: 206,
           headers: {
@@ -210,7 +319,7 @@ export async function createLocalFileProtocolResponse(
     return new Response(
       request.method === 'HEAD'
         ? null
-        : Readable.toWeb(fs.createReadStream(filePath)) as BodyInit,
+        : createCheckedFileStream(filePath, null, assertAllowed),
       {
         status: 200,
         headers: baseHeaders,
@@ -218,6 +327,6 @@ export async function createLocalFileProtocolResponse(
     );
   } catch (error) {
     console.warn('[ArtifactPreview] local file request failed:', error);
-    return new Response('Not found', { status: 404 });
+    return notFoundResponse();
   }
 }

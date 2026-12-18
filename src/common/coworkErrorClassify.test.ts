@@ -181,6 +181,33 @@ test('input: max_tokens', () => {
   expect(classifyError('max_tokens exceeded')).toBe('coworkErrorInputTooLong');
 });
 
+test('input: DSH pi-ai silent context overflow and preflight overflow classify cleanly', () => {
+  expect(classifyError('pi-ai detected context overflow for model "deepseek-flash"'))
+    .toBe(CoworkErrorI18nKey.InputTooLong);
+  expect(classifyError('[CONTEXT_WINDOW_EXCEEDED] pi-ai detected context overflow for model "deepseek-flash"'))
+    .toBe(CoworkErrorI18nKey.InputTooLong);
+  expect(classifyError('LobsterAI context preflight: estimated request (426604 input + 8192 reserved output tokens) exceeds context window (400000) for model "deepseek-flash"'))
+    .toBe(CoworkErrorI18nKey.InputTooLong);
+  expect(classifyError('lobster-preflight-context-overflow: estimated request exceeds context window (400000)'))
+    .toBe(CoworkErrorI18nKey.InputTooLong);
+});
+
+test('input: DSH structured context overflow distinguishes compaction failure from oversized turn input', () => {
+  const upstream = '400: {"message":"This model\'s maximum context length is 400000 tokens. Please reduce the length of the messages.","type":"invalid_request_error","code":"context_length_exceeded"}';
+  expect(classifyError(upstream)).toBe(CoworkErrorI18nKey.InputTooLong);
+  expect(classifyError(`[CONTEXT_WINDOW_EXCEEDED] ${upstream}`)).toBe(CoworkErrorI18nKey.InputTooLong);
+  expect(classifyError(`[CONTEXT_WINDOW_EXCEEDED:compaction_failed] ${upstream}`))
+    .toBe(CoworkErrorI18nKey.ContextOverflowCompactionFailed);
+  expect(classifyError(`[CONTEXT_WINDOW_EXCEEDED:still_too_large] ${upstream}`))
+    .toBe(CoworkErrorI18nKey.ContextOverflowStillTooLarge);
+  expect(classifyError('access_token_expired')).toBe(CoworkErrorI18nKey.OAuthInvalid);
+  expect(classifyError('invalid refresh token')).toBe(CoworkErrorI18nKey.OAuthInvalid);
+  expect(classifyError('[CONTEXT_WINDOW_EXCEEDED:compaction_failed] pi-ai detected context overflow for model "deepseek-flash"'))
+    .toBe(CoworkErrorI18nKey.ContextOverflowCompactionFailed);
+  expect(classifyError('[CONTEXT_WINDOW_EXCEEDED:still_too_large] lobster-preflight-context-overflow: estimated request exceeds context window'))
+    .toBe(CoworkErrorI18nKey.ContextOverflowStillTooLarge);
+});
+
 // ==================== PDF ====================
 
 test('pdf: could not process pdf', () => {
@@ -356,6 +383,16 @@ test('network: provider network request failed', () => {
 
 test('network: socket hang up', () => {
   expect(classifyError('request failed: socket hang up')).toBe('coworkErrorNetworkError');
+});
+
+test.each([
+  'terminated',
+  'terminated: other side closed',
+  'Premature close',
+  'Stream ended without finish_reason',
+  'Anthropic stream ended before message_stop',
+])('network: truncated stream transport error maps to network error (%s)', (error) => {
+  expect(classifyError(error)).toBe(CoworkErrorI18nKey.NetworkError);
 });
 
 test('network: Chromium net error relayed by the token proxy as HTTP 502', () => {

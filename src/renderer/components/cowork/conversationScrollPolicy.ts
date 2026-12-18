@@ -19,16 +19,28 @@ export const canScrollElementInWheelDirection = (
   return false;
 };
 
+export interface ConversationScrollPosition {
+  top: number;
+  distanceToBottom: number;
+}
+
+export const isMovingTowardConversationBottom = (
+  previous: ConversationScrollPosition | null,
+  current: ConversationScrollPosition,
+): boolean => previous !== null && current.top > previous.top && current.distanceToBottom < previous.distanceToBottom;
+
 export const shouldAutoScrollForPosition = (
   distanceToBottom: number,
   userDetachedFromBottom: boolean,
   autoScrollLocked = false,
+  movingTowardBottom = false,
 ): boolean => {
   if (autoScrollLocked) return false;
-  const threshold = userDetachedFromBottom
-    ? CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD
-    : CONVERSATION_AUTO_SCROLL_THRESHOLD;
-  return distanceToBottom <= threshold;
+  if (userDetachedFromBottom) {
+    // The first few trackpad deltas can still be inside the bottom tolerance.
+    return movingTowardBottom && distanceToBottom <= CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD;
+  }
+  return distanceToBottom <= CONVERSATION_AUTO_SCROLL_THRESHOLD;
 };
 
 // The viewport can shrink under a reader without any scroll from them (the

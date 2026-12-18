@@ -1,6 +1,7 @@
 import { configureStore } from '@reduxjs/toolkit';
 import { AgentSource } from '@shared/agent/constants';
 import { AuthSessionStatus } from '@shared/auth/constants';
+import { DSH_SESSION_ID_PREFIX } from '@shared/dshEngine/hostConstants';
 import { ModelPresetId } from '@shared/modelPresets/constants';
 import { ProviderName } from '@shared/providers';
 import React from 'react';
@@ -19,6 +20,8 @@ import type { Agent } from '../../types/agent';
 import { type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork';
 import ModelSelector, { ModelSelectorGroup } from '../ModelSelector';
 import CoworkPromptInput from './CoworkPromptInput';
+import { MODEL_SWITCH_CONFIRM_SKIP_STORAGE_KEY } from './modelSwitchConfirm';
+import * as agentModelPersistence from './usePersistAgentModelSelection';
 
 vi.hoisted(() => {
   vi.stubGlobal('navigator', { platform: 'MacIntel' });
@@ -86,14 +89,14 @@ function setup(options: { session?: CoworkSession; models?: Model[]; loadStatus?
       defaultSelectedModel: custom, selectedModelByAgent: {},
       serverModelLoadStatus: options.loadStatus ?? ServerModelLoadStatus.Ready },
     cowork: { ...base.cowork, currentSession: session, currentSessionId: session.id,
-      draftPrompts: { [session.id]: 'Continue' } },
+      draftPrompts: { [session.id]: 'Continue', __home__: 'New task' } },
   };
   const store = configureStore({ reducer: (state = initialState, action) => ({
     ...state, cowork: coworkReducer(state.cowork, action),
   }) });
-  const render = () => renderToStaticMarkup(React.createElement(Provider, {
+  const render = (props: Partial<React.ComponentProps<typeof CoworkPromptInput>> = {}) => renderToStaticMarkup(React.createElement(Provider, {
     store, children: React.createElement(CoworkPromptInput, {
-      sessionId: session.id, size: 'large', showModelSelector: true, onSubmit: vi.fn(),
+      sessionId: session.id, size: 'large', showModelSelector: true, onSubmit: vi.fn(), ...props,
     }),
   }));
   vi.mocked(coworkService.selectSessionModelPreset).mockImplementation(async (_id, presetId) => {
@@ -111,6 +114,34 @@ function setup(options: { session?: CoworkSession; models?: Model[]; loadStatus?
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+describe('model switching while work is pending', () => {
+  test('keeps the home draft and blocks sending until the agent model is saved', () => {
+    const { render } = setup();
+    const props = { sessionId: undefined };
+    expect(sendButton(render(props))).not.toContain('disabled');
+    const pending = vi.spyOn(agentModelPersistence, 'usePersistAgentModelSelection').mockReturnValue({
+      isPersistingAgentModel: true, persistAgentModelSelection: vi.fn(),
+    });
+    try {
+      const html = render(props);
+      expect(html).toContain('New task');
+      expect(sendButton(html)).toContain('disabled');
+    } finally {
+      pending.mockRestore();
+    }
+  });
+
+  test('blocks session model changes during a turn and keeps the home picker available', async () => {
+    const { render } = setup({ session: { ...oldSession, status: CoworkSessionStatusValue.Running } });
+    render();
+    expect(selectorProps.disabled).toBe(true);
+    await selectorProps.onChange!(custom, { group: ModelSelectorGroup.User });
+    expect(coworkService.patchSession).not.toHaveBeenCalled();
+    render({ sessionId: undefined });
+    expect(selectorProps.disabled).toBe(false);
+  });
+});
 
 describe('old chat model recovery', () => {
   test('reselects Fast directly when its concrete model disappeared, without changing the agent default', async () => {
@@ -201,5 +232,79 @@ describe('old chat model recovery', () => {
     expect(coworkService.selectSessionModelPreset).toHaveBeenCalledTimes(2);
     expect(store.getState().cowork.currentSession?.modelOverride).toBe('lobsterai-server/deepseek-flash-YoudaoInner');
     expect(agentService.updateAgent).not.toHaveBeenCalled();
+  });
+
+  test('keeps model presets enabled for both DSH desktop and IM sessions while keeping manual context windows desktop-only', async () => {
+    const dshPresetSession: CoworkSession = {
+      ...oldSession,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}session-fast-1`,
+      modelPresetId: ModelPresetId.Balanced,
+      imPlatform: null,
+    };
+    setup({ session: dshPresetSession }).render();
+    expect(selectorProps.allowPresets).toBe(true);
+    expect(selectorProps.allowContextWindowSelection).toBe(true);
+
+    const dshConcreteSession: CoworkSession = {
+      ...oldSession,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}session-concrete-1`,
+      modelPresetId: null,
+      modelOverride: `${ProviderName.LobsteraiServer}/${currentFlash.id}`,
+      imPlatform: null,
+    };
+    setup({ session: dshConcreteSession }).render();
+    expect(selectorProps.allowPresets).toBe(true);
+    expect(selectorProps.allowContextWindowSelection).toBe(true);
+
+    const dshImSession: CoworkSession = {
+      ...dshConcreteSession,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}session-im-1`,
+      imPlatform: 'feishu',
+      messages: [],
+      totalMessages: 0,
+    };
+    setup({ session: dshImSession }).render();
+    expect(selectorProps.allowPresets).toBe(true);
+    expect(selectorProps.allowContextWindowSelection).toBe(false);
+    await selectorProps.onChange!(fast, { group: ModelSelectorGroup.Server });
+    expect(coworkService.selectSessionModelPreset).toHaveBeenCalledExactlyOnceWith(
+      dshImSession.id,
+      ModelPresetId.Balanced,
+      undefined,
+    );
+  });
+
+  test('defers switching a valid active session model until confirmed unless dont-ask-again is stored', async () => {
+    const validSession: CoworkSession = {
+      ...oldSession,
+      modelPresetId: null,
+      modelOverride: `${ProviderName.LobsteraiServer}/${currentFlash.id}`,
+    };
+    const { render } = setup({ session: validSession });
+    render();
+
+    await selectorProps.onChange!(custom, { group: ModelSelectorGroup.User });
+    expect(coworkService.patchSession).not.toHaveBeenCalled();
+
+    const storage = new Map<string, string>([[MODEL_SWITCH_CONFIRM_SKIP_STORAGE_KEY, '1']]);
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(),
+      electron: {},
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => { storage.set(key, value); },
+        removeItem: (key: string) => { storage.delete(key); },
+      },
+    });
+    try {
+      render();
+      await selectorProps.onChange!(custom, { group: ModelSelectorGroup.User });
+      expect(coworkService.patchSession).toHaveBeenCalledExactlyOnceWith(validSession.id, {
+        model: 'openai/gpt-test',
+        thinkingLevel: null,
+      });
+    } finally {
+      vi.stubGlobal('window', { dispatchEvent: vi.fn(), electron: {} });
+    }
   });
 });

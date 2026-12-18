@@ -2,6 +2,7 @@ import { ArrowPathIcon, ChevronRightIcon, GiftIcon, QuestionMarkCircleIcon } fro
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,11 @@ import soccerBallIconUrl from '../assets/icons/soccer-ball.svg';
 import usageOverviewIconUrl from '../assets/icons/usage-overview.svg';
 import { EnterpriseAccountMenu } from '../features/enterpriseAccount/components/EnterpriseAccountMenu';
 import { selectEnterpriseAccountContext } from '../features/enterpriseAccount/selectors';
+import {
+  type AccountMenuMoreLink,
+  accountMenuMoreStore,
+  getAccountMenuMoreNodes,
+} from '../services/accountMenuMore';
 import { authService } from '../services/auth';
 import { BrowserLoginStatus } from '../services/browserLoginSession';
 import {
@@ -35,6 +41,7 @@ import { RootState } from '../store';
 import type { FreeCreditsReward } from '../store/slices/authSlice';
 import { AccountConnectionNotice } from './AccountConnectionNotice';
 import { AccountConnectionState, getAccountConnectionState } from './accountConnectionState';
+import { AccountMenuMoreEntry } from './AccountMenuMoreEntry';
 import {
   type AccountPlanAnalyticsContext,
   getAccountMenuDisplayName,
@@ -285,7 +292,7 @@ const AccountPlanAction: React.FC<AccountPlanActionProps> = ({
         <button
           type="button"
           onClick={() => void onUpgrade()}
-          className={`${ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME} bg-[#111111] text-white transition-colors hover:bg-[#2a2a2a] dark:bg-white dark:text-black dark:hover:bg-white/85`}
+          className={`${ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME} bg-action text-action-foreground transition-colors hover:bg-action-hover`}
         >
           {i18nService.t('authUpgradePlan')}
         </button>
@@ -344,11 +351,14 @@ const UserMenu: React.FC<UserMenuProps> = ({
   const user = useSelector((state: RootState) => state.auth.user);
   const quota = useSelector((state: RootState) => state.auth.quota);
   const profileSummary = useSelector((state: RootState) => state.auth.profileSummary);
+  const accessState = useSelector((state: RootState) => state.auth.accessState);
   const connectionState = useSelector((state: RootState) => getAccountConnectionState(state.auth));
   const isEn = i18nService.getLanguage() === 'en';
   // The menu fetches on mount, so start in the loading state to avoid a
   // one-frame "--" flash before the mount effect runs.
   const [summaryLoading, setSummaryLoading] = useState(!connectionState);
+  const [moreMenuState, setMoreMenuState] = useState(() => accountMenuMoreStore.getCached());
+  const [moreMenuLoading, setMoreMenuLoading] = useState(() => !accountMenuMoreStore.hasLoaded());
 
   const refreshProfileSummary = useCallback(async () => {
     setSummaryLoading(true);
@@ -362,6 +372,20 @@ const UserMenu: React.FC<UserMenuProps> = ({
   useEffect(() => {
     if (!connectionState) void refreshProfileSummary();
   }, [connectionState, refreshProfileSummary]);
+
+  // Every open refreshes the server-configured "More" links; the cached copy
+  // renders meanwhile so the submenu is filled at once on later opens.
+  useEffect(() => {
+    let cancelled = false;
+    void accountMenuMoreStore.load().then(state => {
+      if (cancelled) return;
+      setMoreMenuState(state);
+      setMoreMenuLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const openPortalUrl = async (url: string) => {
     await window.electron.shell.openExternal(url);
@@ -573,6 +597,41 @@ const UserMenu: React.FC<UserMenuProps> = ({
     }
   };
 
+  const handleMoreLink = async (link: AccountMenuMoreLink) => {
+    const actionType = `open_more_${link.key}`;
+    try {
+      const result = await window.electron.shell.openExternal(link.url);
+      if (!result.success) {
+        writeAccountMenuRendererLog(
+          'warn',
+          `failed to open more menu link key=${link.key}: ${result.error ?? 'unknown'}`,
+        );
+        reportAccountMenuAction(actionType, {
+          creditItemCount: creditItems.length,
+          errorCode: 'open_external_failed',
+          hasCredits,
+          result: 'failed',
+        });
+        return;
+      }
+      onClose();
+      reportAccountMenuAction(actionType, {
+        creditItemCount: creditItems.length,
+        hasCredits,
+        result: 'success',
+      });
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      writeAccountMenuRendererLog('warn', `failed to open more menu link key=${link.key}: ${errorMessage}`);
+      reportAccountMenuAction(actionType, {
+        creditItemCount: creditItems.length,
+        errorCode: 'unknown',
+        hasCredits,
+        result: 'failed',
+      });
+    }
+  };
+
   const handleFinalReward = (reward: FreeCreditsReward) => {
     reportAccountMenuAction('open_credits_final_reward', {
       creditItemCount: creditItems.length,
@@ -628,6 +687,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
       ? i18nService.t('authPromoSubscriptionAction')
       : null;
   const finalRewards = getFinalRewards(profileSummary?.creditsResetCampaign);
+  const moreMenuNodes = getAccountMenuMoreNodes(moreMenuState, isEn);
 
   return (
     <div className="absolute bottom-full left-[-0.5rem] z-50 mb-1 max-h-[calc(100vh-4rem)] w-[14.5rem] overflow-x-hidden overflow-y-auto rounded-xl border border-border bg-surface shadow-popover popover-enter">
@@ -732,6 +792,13 @@ const UserMenu: React.FC<UserMenuProps> = ({
             window.dispatchEvent(new Event(FeedbackUiEvent.Open));
           }}
         />
+        <AccountMenuMoreEntry
+          title={i18nService.t('authMoreMenu')}
+          emptyText={i18nService.t('authMoreMenuEmpty')}
+          nodes={moreMenuNodes}
+          loading={moreMenuLoading}
+          onOpenLink={handleMoreLink}
+        />
       </div>
 
       <AccountMenuSeparator />
@@ -747,6 +814,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
       {logoutConfirmOpen && (
         <LogoutConfirmDialog
           isLoggingOut={loggingOut}
+          loginRequired={Boolean(accessState?.loginRequired)}
           onCancel={() => setLogoutConfirmOpen(false)}
           onConfirm={() => void handleLogout()}
         />
@@ -761,12 +829,16 @@ const formatRewardExpiry = (expiresAt: string): string => {
 };
 
 interface LoginButtonProps {
+  onActivate?: () => void;
+  dismissMenu?: boolean;
   contentLeftOffset?: number;
   loggedOutVariant?: 'default' | 'sidebarPromo';
   loginPromoTipVisible?: boolean;
 }
 
 const LoginButton: React.FC<LoginButtonProps> = ({
+  onActivate,
+  dismissMenu = false,
   contentLeftOffset = 0,
   loggedOutVariant = 'default',
   loginPromoTipVisible = false,
@@ -818,6 +890,13 @@ const LoginButton: React.FC<LoginButtonProps> = ({
 
   authAccountScopeRef.current = authAccountScope;
 
+  useLayoutEffect(() => {
+    if (!dismissMenu) return;
+    menuOpenRequestRef.current += 1;
+    setMenuOpening(false);
+    setShowMenu(false);
+    setMenuDailyCheckInSnapshot(null);
+  }, [dismissMenu]);
   const prefetchMenuDailyCheckIn = useCallback(() => {
     if (!canLoadMenuDailyCheckIn
         || dailyCheckInSnapshotStore.isFresh(authAccountScope)) return;
@@ -826,6 +905,11 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       console.debug(`[LoginButton] daily check-in prefetch failed: ${errorMessage}`);
     });
   }, [authAccountScope, canLoadMenuDailyCheckIn]);
+
+  const prefetchMenu = useCallback(() => {
+    prefetchMenuDailyCheckIn();
+    if (isLoggedIn && !enterpriseAccountContext) accountMenuMoreStore.prefetch();
+  }, [enterpriseAccountContext, isLoggedIn, prefetchMenuDailyCheckIn]);
 
   // Warm the snapshot once the account is ready so the first open is instant.
   useEffect(() => {
@@ -845,6 +929,8 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       const target = event.target;
       const isEnterpriseAccountFlyout = target instanceof Element
         && target.closest('[data-enterprise-account-flyout="true"]') !== null;
+      const isAccountMenuFlyout = target instanceof Element
+        && target.closest('[data-account-menu-flyout="true"]') !== null;
       // Dialogs opened from the menu (e.g. the logout confirmation) are portaled
       // to <body>; clicks inside them must not dismiss the menu that owns them.
       const isInsideModal = target instanceof Element
@@ -853,6 +939,7 @@ const LoginButton: React.FC<LoginButtonProps> = ({
         containerRef.current
         && !containerRef.current.contains(target as Node)
         && !isEnterpriseAccountFlyout
+        && !isAccountMenuFlyout
         && !isInsideModal
       ) {
         setShowMenu(false);
@@ -927,6 +1014,7 @@ const LoginButton: React.FC<LoginButtonProps> = ({
 
   const handleClick = async () => {
     if (isLoading) return;
+    onActivate?.();
     if (connectionState) {
       setShowMenu(current => !current);
       return;
@@ -1085,8 +1173,8 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       <button
         type="button"
         onClick={handleClick}
-        onFocus={prefetchMenuDailyCheckIn}
-        onPointerEnter={prefetchMenuDailyCheckIn}
+        onFocus={prefetchMenu}
+        onPointerEnter={prefetchMenu}
         // Only the handoff itself blocks clicks; while waiting, a click reopens the page.
         disabled={isLoading || loginOpening}
         aria-busy={isLoading || loginInProgress}
@@ -1095,17 +1183,17 @@ const LoginButton: React.FC<LoginButtonProps> = ({
         className={
           useSidebarPromoLogin
             ? `peer sidebar-login-rainbow inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[13px] font-medium leading-none transition-[filter,transform] ${loginInProgress ? 'min-w-[5.75rem]' : 'w-[5.75rem]'}`
-            : 'inline-flex h-7 items-center justify-start gap-2 rounded-md px-1.5 text-sm font-normal text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04] cursor-pointer'
+            : 'inline-flex h-8 min-w-0 items-center justify-start gap-2 rounded-[10px] px-2 text-[length:var(--lobster-text-sidebarCompact)] font-medium text-foreground/90 transition-colors hover:bg-[var(--lobster-sidebar-item-hover)] hover:text-foreground cursor-pointer'
         }
       >
         {isLoggedIn || connectionState ? (
           <>
             {user?.avatarUrl ? (
-              <img src={user.avatarUrl} alt="" className="h-4 w-4 shrink-0 rounded-full" />
+              <img src={user.avatarUrl} alt="" className="h-5 w-5 shrink-0 rounded-full" />
             ) : (
-              <UserAvatarIcon className="h-4 w-4 shrink-0" />
+              <UserAvatarIcon className="h-5 w-5 shrink-0" />
             )}
-            <span className="truncate max-w-[80px]">{i18nService.t('myAccount')}</span>
+            <span className="truncate max-w-[120px]">{i18nService.t('myAccount')}</span>
             {connectionState === AccountConnectionState.Restoring && (
               <ArrowPathIcon className="h-3.5 w-3.5 shrink-0 animate-spin text-secondary" />
             )}

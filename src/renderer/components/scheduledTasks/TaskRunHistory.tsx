@@ -30,6 +30,7 @@ const STATUS_OPTIONS = [
   TaskStatus.Success,
   TaskStatus.Error,
   TaskStatus.Skipped,
+  TaskStatus.Stopped,
   TaskStatus.Running,
 ] as const;
 
@@ -37,6 +38,7 @@ const statusLabelKeys: Record<TaskStatus, string> = {
   [TaskStatus.Success]: 'scheduledTasksStatusSuccess',
   [TaskStatus.Error]: 'scheduledTasksStatusError',
   [TaskStatus.Skipped]: 'scheduledTasksStatusSkipped',
+  [TaskStatus.Stopped]: 'scheduledTasksStatusStopped',
   [TaskStatus.Running]: 'scheduledTasksStatusRunning',
 };
 
@@ -66,7 +68,8 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
   const hasMore = useSelector(
     (state: RootState) => state.scheduledTask.runsHasMore[taskId] ?? false,
   );
-  const [viewingRun, setViewingRun] = useState<ScheduledTaskRun | null>(null);
+  const [opened, setViewingRun] = useState<ScheduledTaskRun | null>(null);
+  const viewingRun = runs.find(item => item.id === opened?.id) ?? opened;
   const [filter, setFilter] = useState<RunFilter>(EMPTY_FILTER);
 
   const hasActiveFilter = Boolean(filter.startDate || filter.endDate || filter.status);
@@ -206,12 +209,10 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
         <div className="divide-y divide-border/50">
           {displayedRuns.map(run => {
             const deliveryFailed = hasRunDeliveryFailure(run, task.delivery);
-            const canView = Boolean(run.sessionId || run.sessionKey || run.summary || run.error || deliveryFailed);
             return (
               <button
                 key={run.id}
                 type="button"
-                disabled={!canView}
                 onClick={() => {
                   reportScheduledTaskAction('task_history_view_session', {
                     source: 'scheduled_task_history',
@@ -248,7 +249,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                       {formatDuration(run.durationMs)}
                     </span>
                   )}
-                  {canView && <ChevronRightIcon className="h-3.5 w-3.5 text-secondary/50" />}
+                  <ChevronRightIcon className="h-3.5 w-3.5 text-secondary/50" />
                 </span>
               </button>
             );

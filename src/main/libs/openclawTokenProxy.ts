@@ -19,6 +19,7 @@ import {
 } from '../../shared/cowork/llmTurnUsage';
 import { DSH_INSTANCE_HEADER } from '../../shared/dshEngine/analytics';
 import { EnterpriseApiErrorCode } from '../../shared/enterpriseAccount/constants';
+import { OpenClawProviderId, ProviderName } from '../../shared/providers/constants';
 import {
   LOBSTERAI_CLIENT_CAPABILITIES,
   LOBSTERAI_CLIENT_CAPABILITIES_HEADER,
@@ -46,6 +47,9 @@ import {
 } from './promptPrefixDiagnostics';
 
 const PROXY_BIND_HOST = '127.0.0.1';
+const DSH_EXTERNAL_SESSION_HEADER = 'x-lobsterai-dsh-session';
+const LOBSTER_SESSION_HEADER = 'x-lobsterai-session';
+const EXTERNAL_USER_MESSAGE_HEADER = 'x-lobsterai-external-user-message';
 // Header names OpenAI-, Anthropic- and Google-style clients use for the provider key.
 const INBOUND_API_KEY_HEADERS = ['x-api-key', 'x-goog-api-key', 'api-key'] as const;
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -60,6 +64,17 @@ const PROXY_UPSTREAM_NETWORK_ERROR_TYPE = 'upstream_network_error';
 const CHROMIUM_NET_ERROR_PATTERN = /\bnet::(ERR_[A-Z0-9_]+)\b/;
 // Chat-style model requests whose prompt prefix is compared for cache diagnostics.
 const PROMPT_PREFIX_PATH_PATTERN = /\/(chat\/completions|messages)$/;
+const LOBSTER_SCOPED_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  OpenClawProviderId.Lobster,
+  'lobsterai',
+  ProviderName.LobsteraiServer,
+  'youdao',
+]);
+const OAUTH_SCOPED_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  ProviderName.Copilot,
+  OpenClawProviderId.OpenAICodex,
+  'xai-oauth',
+]);
 
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
@@ -81,8 +96,16 @@ let enterpriseMembershipRevokedHandler: (
   (event: OpenClawTokenProxyMembershipRevocationEvent) => void
 ) | null = null;
 let inboundAuthTokenGetter: (() => string | null) | null = null;
+let oauthProviderUpstreamResolver: ((providerId: string) => Promise<{
+  baseUrl: string;
+  headers: Record<string, string>;
+} | null> | {
+  baseUrl: string;
+  headers: Record<string, string>;
+} | null) | null = null;
 let lastUnauthorizedWarnAt = 0;
 let requestFinishedHandler: OpenClawTokenProxyConfig['onRequestFinished'];
+let serverRequestFinishedHandler: OpenClawTokenProxyConfig['onServerRequestFinished'];
 let requestObserver: OpenClawTokenProxyConfig['observeRequest'];
 
 export interface ProxyRequestObservation {
@@ -113,6 +136,8 @@ export type OpenClawTokenProxyConfig = {
   getAccountContextHeaders?: () => Record<string, string>;
   getSessionKey?: () => string | null;
   onRequestFinished?: (origin: { traceId: string; sessionId: string; owner: string }) => void;
+  /** Lightweight notification whenever a LobsterAI server request finishes for the active account. */
+  onServerRequestFinished?: (info: { owner: string; completed: boolean; status: number | null }) => void;
   /** Optional observation, including generated traces without a Cowork turn. */
   observeRequest?: (request: ProxyRequestObservation) => ((result: ProxyRequestResult) => void) | undefined;
   getClientVersion: () => string;
@@ -124,6 +149,14 @@ export type OpenClawTokenProxyConfig = {
   preferredPort?: number | null;
   /** Shared secret that OpenClaw and dsh send as the provider API key. */
   getInboundAuthToken?: () => string | null;
+  /** Optional upstream resolver for `/v1/<providerId>/*` OAuth providers (Codex, Copilot, xAI). */
+  resolveOAuthProviderUpstream?: (providerId: string) => Promise<{
+    baseUrl: string;
+    headers: Record<string, string>;
+  } | null> | {
+    baseUrl: string;
+    headers: Record<string, string>;
+  } | null;
 };
 
 type OpenClawTokenProxyQuotaError = {
@@ -137,7 +170,11 @@ export type OpenClawTokenProxyTraceStats = {
   requests: number;
   /** Responses that ended with a terminal success packet or a 2xx body. */
   completed: number;
+  /** Completed requests expected to produce a server ledger row (excludes zero-token completions). */
+  completedBilled: number;
   failed: number;
+  /** Failed requests that never entered server billing (network errors, non-2xx HTTP, pre-header close). */
+  unbilledFailed: number;
   lastSeenAt: number;
 };
 
@@ -156,10 +193,15 @@ type ProxyRequestTrace = {
   serverTraceId: string | null;
   status: number | null;
   finished: boolean;
+  owner?: string | null;
   usageOrigin?: { traceId: string; sessionId: string; owner: string };
   /** Prompt prefix compared with the previous request of the same conversation. */
   promptPrefix?: { key: string; observation: PromptPrefixObservation };
   promptUsage?: PromptUsage;
+  /** Whether a response chunk/body reported positive token usage. */
+  sawBilledUsage: boolean;
+  /** Whether the response payload was inspected for token usage. */
+  usageInspected: boolean;
   onObservedFinish?: (result: ProxyRequestResult) => void;
 };
 
@@ -185,11 +227,13 @@ export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promi
   accountContextHeadersGetter = config.getAccountContextHeaders ?? null;
   sessionKeyGetter = config.getSessionKey ?? null;
   requestFinishedHandler = config.onRequestFinished;
+  serverRequestFinishedHandler = config.onServerRequestFinished;
   requestObserver = config.observeRequest;
   clientVersionGetter = config.getClientVersion;
   enterpriseAuthSessionSnapshotGetter = config.getEnterpriseAuthSessionSnapshot ?? null;
   enterpriseMembershipRevokedHandler = config.onEnterpriseMembershipRevoked ?? null;
   inboundAuthTokenGetter = config.getInboundAuthToken ?? null;
+  oauthProviderUpstreamResolver = config.resolveOAuthProviderUpstream ?? null;
 
   if (proxyServer && proxyPort) return Promise.resolve({ port: proxyPort });
   if (proxyStartPromise) return proxyStartPromise;
@@ -233,11 +277,13 @@ export function stopOpenClawTokenProxy(): void {
   accountContextHeadersGetter = null;
   sessionKeyGetter = null;
   requestFinishedHandler = undefined;
+  serverRequestFinishedHandler = undefined;
   requestObserver = undefined;
   clientVersionGetter = null;
   enterpriseAuthSessionSnapshotGetter = null;
   enterpriseMembershipRevokedHandler = null;
   inboundAuthTokenGetter = null;
+  oauthProviderUpstreamResolver = null;
 }
 
 export function getOpenClawTokenProxyPort(): number | null {
@@ -268,6 +314,8 @@ function createProxyRequestTrace(
     serverTraceId: null,
     status: null,
     finished: false,
+    sawBilledUsage: false,
+    usageInspected: false,
   };
 }
 
@@ -281,7 +329,14 @@ function pruneTraceStats(): void {
 
 function recordProxyRequestStarted(trace: ProxyRequestTrace, bodyBytes: number): void {
   if (!trace.generated && isValidLlmTraceId(trace.traceId)) {
-    const stats = traceStatsById.get(trace.traceId) ?? { requests: 0, completed: 0, failed: 0, lastSeenAt: 0 };
+    const stats = traceStatsById.get(trace.traceId) ?? {
+      requests: 0,
+      completed: 0,
+      completedBilled: 0,
+      failed: 0,
+      unbilledFailed: 0,
+      lastSeenAt: 0,
+    };
     stats.requests += 1;
     stats.lastSeenAt = trace.startedAt;
     traceStatsById.delete(trace.traceId);
@@ -292,6 +347,28 @@ function recordProxyRequestStarted(trace: ProxyRequestTrace, bodyBytes: number):
     `[OpenClawTokenProxy] LLM request started trace=${trace.traceId} span=${trace.spanId}`
     + `${trace.generated ? ' traceSource=generated' : ''} path=${trace.path} bytes=${bodyBytes}`,
   );
+}
+
+function isUnbilledProxyFailure(trace: ProxyRequestTrace, outcome: ProxyRequestOutcomeValue): boolean {
+  switch (outcome) {
+    case ProxyRequestOutcome.ProxyError:
+    case ProxyRequestOutcome.HttpError:
+    case ProxyRequestOutcome.AuthSessionChanged:
+    case ProxyRequestOutcome.AuthRefreshUnavailable:
+      return true;
+    case ProxyRequestOutcome.DownstreamClosed:
+      return trace.status === null && trace.serverTraceId === null;
+    default:
+      return false;
+  }
+}
+
+function isCompletedBilledRequest(trace: ProxyRequestTrace): boolean {
+  // lobsterai-server skips api_call_logs on Protocol 1 when a completion reports zero tokens.
+  if (trace.usageInspected && trace.serverTraceId !== null && !trace.sawBilledUsage) {
+    return false;
+  }
+  return true;
 }
 
 function finishProxyRequest(
@@ -307,8 +384,14 @@ function finishProxyRequest(
   if (stats) {
     if (completed) {
       stats.completed += 1;
+      if (isCompletedBilledRequest(trace)) {
+        stats.completedBilled += 1;
+      }
     } else {
       stats.failed += 1;
+      if (isUnbilledProxyFailure(trace, outcome)) {
+        stats.unbilledFailed += 1;
+      }
     }
     stats.lastSeenAt = now;
   }
@@ -339,6 +422,19 @@ function finishProxyRequest(
       console.warn('[OpenClawTokenProxy] failed to refresh completed request usage.', error);
     }
   }
+  const mayHaveChargedCredits = completed
+    || (trace.status !== null && trace.status >= 200 && trace.status < 300);
+  if (mayHaveChargedCredits && trace.owner && trace.owner === sessionKeyGetter?.()) {
+    try {
+      serverRequestFinishedHandler?.({
+        owner: trace.owner,
+        completed,
+        status: trace.status,
+      });
+    } catch (error) {
+      console.warn('[OpenClawTokenProxy] failed to notify credits activity.', error);
+    }
+  }
 }
 
 function parseJsonBody(body: Buffer): unknown {
@@ -367,10 +463,43 @@ function observePromptPrefix(trace: ProxyRequestTrace, body: unknown, bodyBytes:
   }
 }
 
+const POSITIVE_USAGE_TOKEN_FIELDS = [
+  'prompt_tokens',
+  'input_tokens',
+  'output_tokens',
+  'completion_tokens',
+  'total_tokens',
+  'cache_creation_input_tokens',
+  'cache_read_input_tokens',
+] as const;
+
+function hasPositiveTokenUsage(parsed: unknown): boolean {
+  if (!isRecord(parsed)) return false;
+  const usage = isRecord(parsed.usage)
+    ? parsed.usage
+    : isRecord(parsed.message) && isRecord(parsed.message.usage)
+      ? parsed.message.usage
+      : isRecord(parsed.response) && isRecord(parsed.response.usage)
+        ? parsed.response.usage
+        : null;
+  if (!usage) return false;
+  return POSITIVE_USAGE_TOKEN_FIELDS.some(field => {
+    const value = usage[field];
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+  });
+}
+
 function recordPromptUsageFromPayload(trace: ProxyRequestTrace | undefined, payload: string): void {
-  if (!trace?.promptPrefix || !payload.includes('"usage"')) return;
+  if (!trace) return;
+  trace.usageInspected = true;
+  if (!payload.includes('"usage"')) return;
   try {
-    const usage = extractPromptUsage(JSON.parse(payload) as unknown);
+    const parsed = JSON.parse(payload) as unknown;
+    if (hasPositiveTokenUsage(parsed)) {
+      trace.sawBilledUsage = true;
+    }
+    if (!trace.promptPrefix) return;
+    const usage = extractPromptUsage(parsed);
     if (usage) trace.promptUsage = mergePromptUsage(trace.promptUsage, usage);
   } catch {
     // Non-JSON packets carry no usage.
@@ -530,6 +659,19 @@ function rejectInboundRequest(req: http.IncomingMessage, res: http.ServerRespons
   }));
 }
 
+/**
+ * Normalize the path suffix after `/v1/<lobsterai-plan-alias>` before forwarding
+ * to `/api/proxy/*`. OpenAI clients request `/v1/<alias>/chat/completions`
+ * (`restPath = '/chat/completions'`), whereas Anthropic SDK clients append
+ * `/v1/messages` themselves (`restPath = '/v1/messages'`). Avoid doubling `/v1`.
+ */
+function normalizeScopedLobsterPlanPath(restPath: string): string {
+  if (restPath === '/v1' || restPath.startsWith('/v1/') || restPath.startsWith('/v1?')) {
+    return restPath;
+  }
+  return `/v1${restPath}`;
+}
+
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   if (!isLoopbackHostHeader(req.headers.host)) {
     rejectInboundRequest(req, res, 403, 'proxy_host_not_loopback');
@@ -543,6 +685,112 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     await handleNativeRunLlmTraceReport(req, res);
     return;
   }
+
+  // The client can time out while net.fetch is still waiting for response headers.
+  const upstreamController = new AbortController();
+  const { signal } = upstreamController;
+  res.once('close', () => {
+    if (!res.writableFinished) upstreamController.abort();
+  });
+
+  // Handle provider-scoped proxy routes `/v1/<providerId>/*` used by DSH's
+  // in-memory provider bridge and Quick Answer one-shot calls. LobsterAI Plan
+  // aliases (`lobster`, `lobsterai`, `lobsterai-server`, `youdao`) rewrite to
+  // `/v1/*` and continue through the standard LobsterAI Server path;
+  // third-party OAuth providers (`github-copilot`, `openai-codex`, `xai-oauth`)
+  // forward through `oauthProviderUpstreamResolver`.
+  let effectiveReqUrl = req.url ?? '/';
+  const scopedMatch = /^\/v1\/([^/?]+)(\/.*)?$/.exec(effectiveReqUrl);
+  if (scopedMatch) {
+    let providerId: string;
+    try {
+      providerId = decodeURIComponent(scopedMatch[1]);
+    } catch {
+      providerId = scopedMatch[1];
+    }
+    const restPath = scopedMatch[2] || '/';
+    if (LOBSTER_SCOPED_PROVIDER_IDS.has(providerId)) {
+      effectiveReqUrl = normalizeScopedLobsterPlanPath(restPath);
+    } else {
+      const upstream = oauthProviderUpstreamResolver
+        ? await oauthProviderUpstreamResolver(providerId)
+        : null;
+      if (signal.aborted) return;
+      if (upstream) {
+        try {
+          const body = await collectRequestBody(req);
+          const targetUrl = `${upstream.baseUrl.replace(/\/+$/, '')}${restPath}`;
+          const headers: Record<string, string> = {
+            'content-type': typeof req.headers['content-type'] === 'string'
+              ? req.headers['content-type']
+              : 'application/json',
+            ...(typeof req.headers.accept === 'string' ? { accept: req.headers.accept } : {}),
+            ...(typeof req.headers['openai-beta'] === 'string' ? { 'openai-beta': req.headers['openai-beta'] } : {}),
+            ...(typeof req.headers.originator === 'string' ? { originator: req.headers.originator } : {}),
+            ...upstream.headers,
+          };
+          signal.throwIfAborted();
+          const response = await net.fetch(targetUrl, {
+            redirect: 'error',
+            signal,
+            method: req.method || 'POST',
+            headers,
+            body: body.length > 0 ? new Uint8Array(body) : undefined,
+          });
+          const resHeaders: Record<string, string> = {};
+          response.headers.forEach((value, key) => {
+            const lower = key.toLowerCase();
+            if (lower !== 'content-encoding' && lower !== 'transfer-encoding' && lower !== 'content-length') {
+              resHeaders[key] = value;
+            }
+          });
+          res.writeHead(response.status, resHeaders);
+          if (response.body) {
+            const reader = response.body.getReader();
+            res.on('close', () => {
+              void reader.cancel().catch(() => {});
+            });
+            const pump = async (): Promise<void> => {
+              const { done, value } = await reader.read();
+              if (done || res.destroyed || res.writableEnded) {
+                if (!res.destroyed && !res.writableEnded) {
+                  res.end();
+                }
+                return;
+              }
+              res.write(Buffer.from(value));
+              await pump();
+            };
+            await pump();
+          } else {
+            res.end();
+          }
+        } catch (error) {
+          if (signal.aborted) return;
+          console.warn('[OpenClawTokenProxy] OAuth upstream request failed for %s:', providerId, error);
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json' });
+            res.end(buildUpstreamRequestFailureBody(error));
+          } else if (!res.destroyed && !res.writableEnded) {
+            res.destroy();
+          }
+        }
+        return;
+      }
+      if (OAUTH_SCOPED_PROVIDER_IDS.has(providerId)) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: {
+            message: `OAuth provider proxy upstream unavailable for ${providerId}`,
+            type: 'service_unavailable',
+            code: 'oauth_upstream_unavailable',
+          },
+        }));
+        return;
+      }
+    }
+  }
+
   let requestTrace: ProxyRequestTrace | undefined;
   try {
     const tokens = tokenGetter?.();
@@ -563,15 +811,26 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     const body = await collectRequestBody(req);
-    requestTrace = createProxyRequestTrace(req.headers[LLM_TRACEPARENT_HEADER], req.url?.split('?')[0] ?? '/');
+    requestTrace = createProxyRequestTrace(req.headers[LLM_TRACEPARENT_HEADER], effectiveReqUrl.split('?')[0] ?? '/');
+    requestTrace.owner = requestSessionKey;
     const usageContext = requestTrace.generated ? null : getLlmUsageContext(requestTrace.traceId, requestSessionKey);
     if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)
       || (usageContext && usageContext.owner !== undefined && usageContext.owner !== requestSessionKey)) {
       writeAuthSessionChanged(res);
       return;
     }
-    if (usageContext && requestSessionKey && !requestTrace.generated) {
-      requestTrace.usageOrigin = { traceId: requestTrace.traceId, sessionId: usageContext.sessionId, owner: requestSessionKey };
+    if (requestSessionKey && !requestTrace.generated) {
+      if (usageContext) {
+        requestTrace.usageOrigin = { traceId: requestTrace.traceId, sessionId: usageContext.sessionId, owner: requestSessionKey };
+      } else {
+        const rawCoworkSession = req.headers[LOBSTER_SESSION_HEADER];
+        const coworkSessionId = typeof rawCoworkSession === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(rawCoworkSession.trim())
+          ? rawCoworkSession.trim()
+          : '';
+        if (coworkSessionId) {
+          requestTrace.usageOrigin = { traceId: requestTrace.traceId, sessionId: coworkSessionId, owner: requestSessionKey };
+        }
+      }
     }
     recordProxyRequestStarted(requestTrace, body.length);
     const parsedBody = parseJsonBody(body);
@@ -590,15 +849,16 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       console.debug('[OpenClawTokenProxy] Request observation skipped');
     }
     observePromptPrefix(requestTrace, parsedBody, body.length, requestModel);
-    const upstreamBody = shouldHydrateGeminiChatCompletionsBody(req.url)
+    const upstreamBody = shouldHydrateGeminiChatCompletionsBody(effectiveReqUrl)
       ? hydrateGeminiChatCompletionsBody(body)
       : body;
 
     // Build upstream URL: serverBaseUrl + request path
-    // OpenClaw sends to /v1/chat/completions, upstream is /api/proxy/v1/chat/completions
+    // DSH sends to /v1/chat/completions (or /v1/lobsterai-server/chat/completions),
+    // upstream is /api/proxy/v1/chat/completions
     // Only the two virtual-model resolution routes share this authenticated loopback transport.
-    const resolutionPath = /^\/models\/(yd-fast|yd-ultra)\/resolve$/.test(req.url ?? '');
-    const upstreamPath = resolutionPath ? `/api${req.url}` : `/api/proxy${req.url || '/'}`;
+    const resolutionPath = /^\/models\/(yd-fast|yd-ultra)\/resolve$/.test(effectiveReqUrl);
+    const upstreamPath = resolutionPath ? `/api${effectiveReqUrl}` : `/api/proxy${effectiveReqUrl || '/'}`;
     const upstreamUrl = `${serverBaseUrl}${upstreamPath}`;
 
     const clientVersion = clientVersionGetter?.() ?? '';
@@ -611,6 +871,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       clientVersion,
       requestTrace.traceparent,
       requestModel,
+      signal,
     );
     if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
       cancelUpstreamResult(result);
@@ -631,6 +892,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           clientVersion,
           requestTrace.traceparent,
           requestModel,
+          signal,
         );
         if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
           cancelUpstreamResult(result);
@@ -646,6 +908,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
       console.log('[OpenClawTokenProxy] received 401, attempting token refresh');
       const refreshResult = await tokenRefresher(AuthRefreshReason.OpenClawProxy);
+      signal.throwIfAborted();
       if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
         writeAuthSessionChanged(res);
         finishProxyRequest(requestTrace, ProxyRequestOutcome.AuthSessionChanged);
@@ -661,6 +924,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           clientVersion,
           requestTrace.traceparent,
           requestModel,
+          signal,
         );
         if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
           cancelUpstreamResult(retryResult);
@@ -680,6 +944,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
     pipeResponse(result, res, inspectionContext, requestTrace);
   } catch (err) {
+    if (signal.aborted) {
+      finishProxyRequest(requestTrace, ProxyRequestOutcome.DownstreamClosed);
+      return;
+    }
     console.error('[OpenClawTokenProxy] request handling error:', err);
     finishProxyRequest(requestTrace, ProxyRequestOutcome.ProxyError);
     if (!res.headersSent) {
@@ -942,6 +1210,8 @@ type ProxySSEStreamScanState = {
   sawTerminalPacket: boolean;
   terminalKind: ProxySSETerminalKindValue | null;
   eventCount: number;
+  lastEventName: string | null;
+  lastPayloadShape: string | null;
   startedAt: number;
   downstreamClosedAt: number | null;
   downstreamCancellationRequested: boolean;
@@ -960,6 +1230,8 @@ function createProxySSEStreamScanState(
     sawTerminalPacket: false,
     terminalKind: null,
     eventCount: 0,
+    lastEventName: null,
+    lastPayloadShape: null,
     startedAt: now,
     downstreamClosedAt: null,
     downstreamCancellationRequested: false,
@@ -967,6 +1239,46 @@ function createProxySSEStreamScanState(
     inspectionContext,
     membershipRevocationNotified: false,
   };
+}
+
+function summarizeProxySSEPayloadShape(payload: string): string {
+  const trimmed = payload.trim();
+  if (!trimmed) {
+    return 'empty';
+  }
+  if (trimmed === '[DONE]') {
+    return 'done';
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!isRecord(parsed)) {
+      return Array.isArray(parsed) ? 'json-array' : typeof parsed;
+    }
+    const keys = Object.keys(parsed).sort().slice(0, 8);
+    const parts: string[] = [`keys=${keys.join(',') || 'none'}`];
+    if (typeof parsed.type === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(parsed.type)) {
+      parts.push(`type=${parsed.type}`);
+    }
+    const code = getErrorCode(parsed);
+    if (code !== undefined && /^[a-zA-Z0-9_.:-]{1,40}$/.test(String(code))) {
+      parts.push(`code=${String(code)}`);
+    }
+    const choices = toArray(parsed.choices);
+    if (choices.length > 0 && isRecord(choices[0])) {
+      const firstChoice = choices[0];
+      const delta = toOptionalRecord(firstChoice.delta);
+      if (delta) {
+        const deltaKeys = Object.keys(delta).sort().slice(0, 6);
+        parts.push(`delta=${deltaKeys.join(',') || 'empty'}`);
+      }
+      if (typeof firstChoice.finish_reason === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(firstChoice.finish_reason)) {
+        parts.push(`finish=${firstChoice.finish_reason}`);
+      }
+    }
+    return parts.join(';');
+  } catch {
+    return 'non-json';
+  }
 }
 
 function classifyTerminalProxySSEPacket(
@@ -993,7 +1305,12 @@ function classifyTerminalProxySSEPacket(
     if (!isRecord(parsed)) {
       return null;
     }
-    if (parsed.type === 'error' || parsed.error != null) {
+    const code = getErrorCode(parsed);
+    if (
+      parsed.type === 'error'
+      || parsed.error != null
+      || (!event && code !== undefined && String(code) !== '0')
+    ) {
       return ProxySSETerminalKind.Error;
     }
     if (parsed.type === 'message_stop') {
@@ -1157,6 +1474,8 @@ function inspectProxySSEPacket(
 
   if (parsed.event || parsed.payload) {
     scanState.eventCount += 1;
+    scanState.lastEventName = parsed.event || null;
+    scanState.lastPayloadShape = summarizeProxySSEPayloadShape(parsed.payload);
   }
   recordPromptUsageFromPayload(scanState.requestTrace, parsed.payload);
   const terminalKind = classifyTerminalProxySSEPacket(parsed);
@@ -1231,7 +1550,9 @@ async function forwardRequest(
   clientVersion: string,
   traceparent: string,
   requestModel: unknown,
+  signal: AbortSignal,
 ): Promise<UpstreamResult> {
+  signal.throwIfAborted();
   let accountContextHeaders: Record<string, string> = {};
   try {
     accountContextHeaders = accountContextHeadersGetter?.() ?? {};
@@ -1248,6 +1569,8 @@ async function forwardRequest(
   );
 
   const resp = await net.fetch(url, {
+    redirect: 'error',
+    signal,
     method,
     headers,
     body: body.length > 0 ? new Uint8Array(body) : undefined,
@@ -1279,6 +1602,29 @@ async function forwardRequest(
   };
 }
 
+function resolveFallbackExternalDshUsageHeaders(
+  incomingHeaders: http.IncomingHttpHeaders,
+  traceparent?: string,
+): Record<string, string> {
+  const parsed = traceparent ? parseLlmTraceparent(traceparent) : null;
+  if (!parsed) return {};
+  const rawDshSession = incomingHeaders[DSH_EXTERNAL_SESSION_HEADER];
+  const dshSessionId = typeof rawDshSession === 'string' ? rawDshSession.trim() : '';
+  if (!dshSessionId) return {};
+  const rawCoworkSession = incomingHeaders[LOBSTER_SESSION_HEADER];
+  const coworkSessionId = typeof rawCoworkSession === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(rawCoworkSession.trim())
+    ? rawCoworkSession.trim()
+    : '';
+  const sessionId = coworkSessionId || (`dsh:${dshSessionId}`).slice(0, 128);
+  const rawUserMessage = incomingHeaders[EXTERNAL_USER_MESSAGE_HEADER];
+  const encodedUserMessage = typeof rawUserMessage === 'string' ? rawUserMessage.trim() : '';
+  return {
+    [LlmUsageHeader.Session]: sessionId,
+    [LlmUsageHeader.Turn]: parsed.traceId,
+    ...(encodedUserMessage ? { [LlmUsageHeader.UserMessage]: encodedUserMessage } : {}),
+  };
+}
+
 function buildUpstreamRequestHeaders(
   accessToken: string,
   incomingHeaders: http.IncomingHttpHeaders,
@@ -1287,6 +1633,10 @@ function buildUpstreamRequestHeaders(
   traceparent?: string,
   requestModel?: unknown,
 ): Record<string, string> {
+  const registeredUsageHeaders = getLlmUsageHeaders(traceparent, requestModel, sessionKeyGetter?.());
+  const usageHeaders = Object.keys(registeredUsageHeaders).length > 0
+    ? registeredUsageHeaders
+    : resolveFallbackExternalDshUsageHeaders(incomingHeaders, traceparent);
   const headers: Record<string, string> = {
     ...accountContextHeaders,
     'Authorization': `Bearer ${accessToken}`,
@@ -1294,7 +1644,7 @@ function buildUpstreamRequestHeaders(
     [LOBSTERAI_CLIENT_CAPABILITIES_HEADER]: LOBSTERAI_CLIENT_CAPABILITIES,
     [LOBSTERAI_CLIENT_VERSION_HEADER]: clientVersion,
     ...(traceparent ? { [LLM_TRACEPARENT_HEADER]: traceparent } : {}),
-    ...getLlmUsageHeaders(traceparent, requestModel, sessionKeyGetter?.()),
+    ...usageHeaders,
   };
 
   // Forward accept header for SSE streaming
@@ -1388,12 +1738,16 @@ function formatProxySSEOutcome(
     ? 'none'
     : Math.max(0, scanState.downstreamClosedAt - scanState.startedAt);
   const trace = scanState.requestTrace;
+  const diagnosticShape = !scanState.sawTerminalPacket
+    ? ` lastEvent=${scanState.lastEventName ?? 'none'} lastShape=${scanState.lastPayloadShape ?? 'none'}`
+    : '';
   return `[OpenClawTokenProxy] upstream SSE outcome=${outcome}`
     + (trace ? ` trace=${trace.traceId} span=${trace.spanId} serverTrace=${trace.serverTraceId ?? 'none'}` : '')
     + ` terminal=${scanState.terminalKind ?? 'none'}`
     + ` events=${scanState.eventCount}`
     + ` durationMs=${durationMs}`
-    + ` downstreamClosedAfterMs=${downstreamClosedAfterMs}`;
+    + ` downstreamClosedAfterMs=${downstreamClosedAfterMs}`
+    + diagnosticShape;
 }
 
 // A client that closes after the terminal packet still received the whole answer.
@@ -1642,4 +1996,5 @@ export const __openClawTokenProxyTestUtils = {
   isTemporaryAuthRefreshFailure,
   isProxySessionKeyCurrent,
   shouldRefreshLobsterAIToken,
+  normalizeScopedLobsterPlanPath,
 };

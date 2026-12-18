@@ -14,7 +14,7 @@ import {
   parseMediaPreference,
   resolveMediaPreferences,
 } from '../shared/media/defaultPolicy';
-import { isMediaAccountScopeCurrent, type MediaAccountScope } from './mediaAccountIsolation';
+import { isMediaAccountScopeCurrent, isMediaAccountScopeSnapshotCurrent, type MediaAccountScope } from './mediaAccountIsolation';
 
 interface Dependencies {
   get: (key: string) => unknown;
@@ -52,6 +52,17 @@ export class MediaDefaultPolicyManager {
       }
     }
     return preferences;
+  }
+
+  migrateLegacyPreferences(keys: string[]): void {
+    const prefix = MediaDefaultsProtocol.LegacyKey + ':';
+    const owners = new Set(keys.filter(key => key.startsWith(prefix) && key.length > prefix.length)
+      .map(key => key.slice(prefix.length)));
+    const activeOwner = this.deps.scope()?.ownerAccountKey;
+    if (activeOwner && this.deps.get(MediaDefaultsProtocol.LegacyKey) != null) owners.add(activeOwner);
+    for (const owner of owners) {
+      if (this.deps.get(mediaPreferenceKey(owner)) == null) this.read(owner);
+    }
   }
 
   private async policy(scope: MediaAccountScope): Promise<MediaDefaultPolicy | undefined> {
@@ -120,6 +131,18 @@ export class MediaDefaultPolicyManager {
     }
     this.deps.set(`${MediaDefaultsProtocol.LegacyKey}:${owner}`, legacy);
     return this.state(owner);
+  }
+
+  async prepareImTurn(bind: (scope: MediaAccountScope | null, selection: MediaSelection) => void) {
+    const scope = this.deps.scope();
+    const mediaSelection = await this.turn({ isPlan: false });
+    return {
+      mediaSelection,
+      bindMediaTurn: () => {
+        if (!isMediaAccountScopeSnapshotCurrent(scope, this.deps.scope())) throw new Error('Media account changed');
+        bind(scope, mediaSelection);
+      },
+    };
   }
 
   async turn(input: { selection?: MediaSelection; isPlan: boolean; explicitSkillIds?: string[]; inheritedSkillIds?: string[] }): Promise<MediaSelection> {

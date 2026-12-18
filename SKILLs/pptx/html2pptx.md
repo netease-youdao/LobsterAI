@@ -220,6 +220,7 @@ await html2pptx(htmlFile, pres, options)
 - `pres` (pptxgen): PptxGenJS presentation instance with layout already set
 - `options` (object, optional):
   - `tmpDir` (string): Temporary directory for generated files (default: `process.env.TMPDIR || '/tmp'`)
+  - `browser` (Playwright Browser): Shared browser for multi-slide builds. The caller closes it in a `finally` block.
   - `slide` (object): Existing slide to reuse (default: creates new slide)
 
 #### Returns
@@ -269,27 +270,32 @@ async function createPresentation() {
     pptx.author = 'Your Name';
     pptx.title = 'My Presentation';
 
-    // Slide 1: Title
-    const { slide: slide1 } = await html2pptx('slides/title.html', pptx);
+    const browser = await html2pptx.launchHeadlessBrowser();
+    try {
+        // Slide 1: Title
+        const { slide: slide1 } = await html2pptx('slides/title.html', pptx, { browser });
 
-    // Slide 2: Content with chart
-    const { slide: slide2, placeholders } = await html2pptx('slides/data.html', pptx);
+        // Slide 2: Content with chart
+        const { slide: slide2, placeholders } = await html2pptx('slides/data.html', pptx, { browser });
 
-    const chartData = [{
-        name: 'Sales',
-        labels: ['Q1', 'Q2', 'Q3', 'Q4'],
-        values: [4500, 5500, 6200, 7100]
-    }];
+        const chartData = [{
+            name: 'Sales',
+            labels: ['Q1', 'Q2', 'Q3', 'Q4'],
+            values: [4500, 5500, 6200, 7100]
+        }];
 
-    slide2.addChart(pptx.charts.BAR, chartData, {
-        ...placeholders[0],
-        showTitle: true,
-        title: 'Quarterly Sales',
-        showCatAxisTitle: true,
-        catAxisTitle: 'Quarter',
-        showValAxisTitle: true,
-        valAxisTitle: 'Sales ($000s)'
-    });
+        slide2.addChart(pptx.charts.BAR, chartData, {
+            ...placeholders[0],
+            showTitle: true,
+            title: 'Quarterly Sales',
+            showCatAxisTitle: true,
+            catAxisTitle: 'Quarter',
+            showValAxisTitle: true,
+            valAxisTitle: 'Sales ($000s)'
+        });
+    } finally {
+        await browser.close();
+    }
 
     // Save
     await pptx.writeFile({ fileName: 'presentation.pptx' });

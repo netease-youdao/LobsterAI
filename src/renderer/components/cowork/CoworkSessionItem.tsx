@@ -2,9 +2,9 @@ import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
-import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { i18nService } from '../../services/i18n';
 import type { CoworkSessionStatus, CoworkSessionSummary } from '../../types/cowork';
+import { getGoalStatusLabel } from '../../utils/goalSummary';
 import Modal from '../common/Modal';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -39,23 +39,6 @@ const statusLabels: Record<CoworkSessionStatus, string> = {
   running: 'coworkStatusRunning',
   completed: 'coworkStatusCompleted',
   error: 'coworkStatusError',
-};
-
-const getGoalStatusLabel = (goal: CoworkGoal): string => {
-  switch (goal.status) {
-    case CoworkGoalStatus.Active:
-      return i18nService.t('coworkGoalStatusActive');
-    case CoworkGoalStatus.Paused:
-      return i18nService.t('coworkGoalStatusPaused');
-    case CoworkGoalStatus.Blocked:
-      return i18nService.t('coworkGoalStatusBlocked');
-    case CoworkGoalStatus.UsageLimited:
-      return i18nService.t('coworkGoalStatusUsageLimited');
-    case CoworkGoalStatus.BudgetLimited:
-      return i18nService.t('coworkGoalStatusBudgetLimited');
-    case CoworkGoalStatus.Complete:
-      return i18nService.t('coworkGoalStatusComplete');
-  }
 };
 
 const formatRelativeTime = (timestamp: number): { compact: string; full: string } => {
@@ -145,7 +128,7 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
       closeMenu();
       return;
     }
-    const menuHeight = showBatchOption ? 156 : 120;
+    const menuHeight = showBatchOption ? 201 : 165;
     const position = calculateMenuPosition(menuHeight);
     if (position) {
       setMenuPosition(position);
@@ -243,7 +226,7 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
 
   useEffect(() => {
     if (!menuPosition) return;
-    const menuHeight = showConfirmDelete ? 112 : (showBatchOption ? 156 : 120);
+    const menuHeight = showConfirmDelete ? 112 : (showBatchOption ? 201 : 165);
     const position = calculateMenuPosition(menuHeight);
     if (position && (position.right !== menuPosition.right || position.y !== menuPosition.y)) {
       setMenuPosition(position);
@@ -432,28 +415,30 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
       {menuPosition && (
         <div
           ref={menuRef}
-          className="fixed z-50 w-max min-w-[124px] max-w-[calc(100vw-16px)] rounded-xl border border-border bg-surface shadow-lg overflow-hidden"
+          className="fixed z-50 w-max min-w-[112px] max-w-[calc(100vw-16px)] rounded-xl border border-border bg-surface shadow-lg overflow-hidden"
           style={{ top: menuPosition.y, right: menuPosition.right }}
           role="menu"
         >
           {menuItems.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={item.onClick}
-              className="w-full flex items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised"
-            >
-              {item.key === 'batch' && <ListChecksIcon className="h-4 w-4" />}
-              {item.key === 'rename' && <PencilSquareIcon className="h-4 w-4" />}
-              {item.key === 'pin' && (
-                <PushPinIcon
-                  slashed={session.pinned}
-                  className={`h-4 w-4 ${session.pinned ? 'opacity-60' : ''}`}
-                />
-              )}
-              {item.key === 'delete' && <TrashIcon className="h-4 w-4" />}
-              {item.label}
-            </button>
+            <React.Fragment key={item.key}>
+              {item.key === 'delete' && <div role="separator" className="my-1 border-t border-border" />}
+              <button
+                type="button"
+                onClick={item.onClick}
+                className="w-full flex items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised"
+              >
+                {item.key === 'batch' && <ListChecksIcon className="h-4 w-4" />}
+                {item.key === 'rename' && <PencilSquareIcon className="h-4 w-4" />}
+                {item.key === 'pin' && (
+                  <PushPinIcon
+                    slashed={session.pinned}
+                    className={`h-4 w-4 ${session.pinned ? 'opacity-60' : ''}`}
+                  />
+                )}
+                {item.key === 'delete' && <TrashIcon className="h-4 w-4" />}
+                {item.label}
+              </button>
+            </React.Fragment>
           ))}
         </div>
       )}

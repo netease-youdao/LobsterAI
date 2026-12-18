@@ -48,6 +48,7 @@ const STALE_BUILD_OUTPUT_DIRECTORY_NAMES = [
 ] as const;
 
 export interface NodeServiceDeploymentPackageInput {
+  assertFileAccess?: (filePath: string) => void;
   projectDirectory: string;
   localServiceUrl?: string;
   installCommand?: string;
@@ -107,13 +108,15 @@ async function writeZip(entries: NodeServicePackageEntry[]): Promise<{
   };
 }
 
-async function copyPackageEntries(entries: NodeServicePackageEntry[], targetDirectory: string): Promise<void> {
+async function copyPackageEntries(entries: NodeServicePackageEntry[], targetDirectory: string, assertFileAccess?: (filePath: string) => void): Promise<void> {
   await fs.promises.mkdir(targetDirectory, { recursive: true });
   for (const entry of entries) {
     const destination = path.join(targetDirectory, entry.archiveName);
     const parent = path.dirname(destination);
     await fs.promises.mkdir(parent, { recursive: true });
+    assertFileAccess?.(entry.absolutePath);
     await fs.promises.copyFile(entry.absolutePath, destination);
+    assertFileAccess?.(entry.absolutePath);
   }
 }
 
@@ -831,7 +834,7 @@ export async function packageNodeServiceDeployment(
   const port = input.port ?? plan.analysis.port;
 
   try {
-    await copyPackageEntries(plan.entries, projectDir);
+    await copyPackageEntries(plan.entries, projectDir, input.assertFileAccess);
     const packageJson = await readPackageJson(projectDir);
     const useNextStandalonePackage = await shouldUseNextStandalonePackage(packageJson, buildCommand);
     if (buildCommand.trim()) {

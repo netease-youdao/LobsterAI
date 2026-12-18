@@ -4,15 +4,9 @@
 
 import { DshEngineErrorCode, type DshInstallProgressState } from '../../shared/dshEngine/constants';
 
-export const DSH_RUNTIME_ENTRY_RELPATH = 'lib/bin.js';
+export { DSH_NODE_EXEC_ARGV } from './dsh/dshNodeArgs';
 
-// The Cordis loader needs Node internals for its HMR/entry machinery. Its
-// preferred supply (the node-addon-require-builtin native addon) loads but
-// fails under Electron's Node build ("no compatible
-// GetAlignedPointerFromEmbedderData symbol"), so every dsh child we spawn must
-// carry this flag. dshProcessLauncher inserts it before the entry script while
-// running Electron in Node mode on every platform.
-export const DSH_NODE_EXEC_ARGV = ['--expose-internals'];
+export const DSH_RUNTIME_ENTRY_RELPATH = 'lib/bin.js';
 
 // The runtime build unpacks the pinned pnpm npm package here, outside dsh's own
 // node_modules so it never joins dsh's dependency graph. Runtimes built before
@@ -80,12 +74,15 @@ export interface DshRuntimeCandidateContext {
   joinPath: (...segments: string[]) => string;
 }
 
-// Mirrors the OpenClaw runtime resolution order: packaged apps read the
-// extraResources copy; dev builds read vendor/dsh-runtime/current.
+// Packaged apps ship dsh-runtime inside app.asar (with an unpacked fallback);
+// dev builds read vendor/dsh-runtime/current.
 export function resolveDshRuntimeCandidates(context: DshRuntimeCandidateContext): string[] {
   const { isPackaged, resourcesPath, appPath, cwd, joinPath } = context;
   if (isPackaged) {
-    return [joinPath(resourcesPath, 'dsh')];
+    return [
+      joinPath(resourcesPath, 'app.asar', 'dsh-runtime'),
+      joinPath(resourcesPath, 'dsh-runtime'),
+    ];
   }
   const candidates = [joinPath(appPath, 'vendor', 'dsh-runtime', 'current')];
   const fromCwd = joinPath(cwd, 'vendor', 'dsh-runtime', 'current');

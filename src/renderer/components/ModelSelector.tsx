@@ -5,6 +5,7 @@ import {
   ClockIcon,
   GiftIcon,
   LockClosedIcon,
+  PuzzlePieceIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import {
@@ -22,20 +23,21 @@ import { useDispatch, useSelector } from 'react-redux';
 import { ModelPresetId } from '../../shared/modelPresets/constants';
 import { getProviderIcon, ProviderIconId } from '../providers/uiRegistry';
 import { authService } from '../services/auth';
+import { dshHostService, mapDshPluginModelsToStoreModels } from '../services/dshHost';
 import { getPortalPricingUrl } from '../services/endpoints';
-import { i18nService } from '../services/i18n';
+import { i18nService, type LanguageType } from '../services/i18n';
 import { modelPresetName } from '../services/modelPresets';
 import {
   readRememberedModelThinkingLevel,
   rememberModelThinkingLevel,
 } from '../services/modelThinkingLevelMemory';
 import { RootState } from '../store';
-import type { Model } from '../store/slices/modelSlice';
-import { getModelIdentityKey, isSameModelIdentity, ServerModelLoadStatus, setSelectedModel } from '../store/slices/modelSlice';
+import type { Model, ModelCustomTag } from '../store/slices/modelSlice';
+import { getModelIdentityKey, isSameModelIdentity, ServerModelLoadStatus, setDshPluginModels, setSelectedModel } from '../store/slices/modelSlice';
 import { AccountConnectionNotice } from './AccountConnectionNotice';
 import { getAccountConnectionState, getModelConnectionState } from './accountConnectionState';
 import Modal from './common/Modal';
-import { resolvePopoverPlacement } from './cowork/popoverPlacement';
+import { POPOVER_BOUNDARY_SELECTOR, resolvePopoverPlacement } from './cowork/popoverPlacement';
 import BalancedModelIcon from './icons/BalancedModelIcon';
 import BusyModelIcon from './icons/BusyModelIcon';
 import { CustomProviderIcon } from './icons/providers';
@@ -51,6 +53,7 @@ import PurchaseOfferCountdown from './PurchaseOfferCountdown';
 import Tooltip, { TooltipPosition } from './ui/Tooltip';
 
 interface ModelSelectorProps {
+  openMenuRef?: React.Ref<() => boolean>;
   contextWindowSessionId?: string;
   allowContextWindowSelection?: boolean;
   contextWindowDisabled?: boolean;
@@ -117,8 +120,12 @@ export type CascadeSide = typeof CascadeSide[keyof typeof CascadeSide];
 export const ModelSelectorGroup = {
   Server: 'server',
   User: 'user',
+  DshPlugin: 'dsh-plugin',
 } as const;
 type ModelSelectorGroup = typeof ModelSelectorGroup[keyof typeof ModelSelectorGroup];
+
+const DSH_PLUGIN_MODELS_LAZY_REFRESH_TTL_MS = 10_000;
+let lastDshPluginModelsLazyRefreshAt = 0;
 
 export interface ModelSelectorSections {
   primaryModels: Model[];
@@ -293,7 +300,7 @@ export const ModelAccessPromptModal: React.FC<ModelAccessPromptModalProps> = ({
         type="button"
         onClick={() => { void handlePrimary(); }}
         disabled={purchaseOffer.isRefreshing}
-        className="mt-5 w-full rounded-lg bg-primary px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary/90 disabled:cursor-wait disabled:opacity-50"
+        className="mt-5 w-full rounded-lg bg-action px-3 py-2.5 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:cursor-wait disabled:opacity-50"
       >
         {i18nService.t(resolvedPrimaryButtonKey)}
       </button>
@@ -319,6 +326,52 @@ export function resolveDropdownListMaxHeight(
     + (hasGroupTabs ? DROPDOWN_TABS_BLOCK_HEIGHT : 0)
     + (hasCurrentModelFooter ? DROPDOWN_FOOTER_HEIGHT : 0);
   return Math.min(Math.max(availableSpace - chromeHeight, LIST_MIN_HEIGHT), LIST_MAX_HEIGHT);
+}
+
+export function resolvePortalDropdownPlacement(options: {
+  anchorLeft: number;
+  anchorRight: number;
+  alignToTriggerEnd: boolean;
+  viewportWidth: number;
+  preferredWidth?: number;
+  boundaryLeft?: number;
+  boundaryRight?: number;
+  margin?: number;
+}): { left: number; width: number } {
+  const {
+    anchorLeft,
+    anchorRight,
+    alignToTriggerEnd,
+    viewportWidth,
+    preferredWidth = DROPDOWN_WIDTH,
+    boundaryLeft = 0,
+    boundaryRight = viewportWidth,
+    margin = DROPDOWN_VIEWPORT_MARGIN,
+  } = options;
+  // Never cross `boundaryRight` (which separates the chat pane from native
+  // WebContentsView sidebars such as Agent Browser / Word), while allowing the
+  // portal to extend leftward past `boundaryLeft` over HTML chrome if needed.
+  const effectiveRight = Math.min(viewportWidth, boundaryRight);
+  const maxAvailableWidth = Math.max(0, effectiveRight - margin * 2);
+  const width = maxAvailableWidth > 0 ? Math.min(preferredWidth, maxAvailableWidth) : preferredWidth;
+  const maxLeft = Math.max(margin, effectiveRight - width - margin);
+  const preferredMinLeft = boundaryLeft + margin;
+  const minLeft = preferredMinLeft <= maxLeft ? preferredMinLeft : margin;
+
+  const primaryLeft = alignToTriggerEnd ? anchorRight - width : anchorLeft;
+  const fallbackLeft = alignToTriggerEnd ? anchorLeft : anchorRight - width;
+  const fitsBounds = (candidate: number): boolean => (
+    candidate >= minLeft && candidate <= maxLeft
+  );
+  const chosenLeft = fitsBounds(primaryLeft)
+    ? primaryLeft
+    : fitsBounds(fallbackLeft)
+      ? fallbackLeft
+      : primaryLeft;
+  return {
+    left: Math.min(Math.max(chosenLeft, minLeft), maxLeft),
+    width,
+  };
 }
 
 export function resolveHoverCardTop(
@@ -420,6 +473,7 @@ export function canConfigureModelThinking(
     | 'accessible'
     | 'busy'
     | 'agenticReady'
+    | 'isDshPluginModel'
     | 'isServerModel'
     | 'presetId'
     | 'requestCapabilities'
@@ -429,19 +483,46 @@ export function canConfigureModelThinking(
 ): boolean {
   return !!model?.thinkingConfig
     && !model.presetId
-    && supportsLobsterAIRequestOptionsV1(model.requestCapabilities)
+    && (model.isDshPluginModel === true || supportsLobsterAIRequestOptionsV1(model.requestCapabilities))
     && model.accessible !== false
     && model.busy !== true
     && !isModelAgenticBlocked(model);
 }
 
 export function supportsConfigurableModelThinkingProtocol(
-  model: Pick<Model, 'presetId' | 'requestCapabilities' | 'thinkingConfig'> | null | undefined,
+  model: Pick<Model, 'isDshPluginModel' | 'presetId' | 'requestCapabilities' | 'thinkingConfig'> | null | undefined,
 ): boolean {
   return !!model?.thinkingConfig
     && !model.presetId
-    && supportsLobsterAIRequestOptionsV1(model.requestCapabilities);
+    && (model.isDshPluginModel === true || supportsLobsterAIRequestOptionsV1(model.requestCapabilities));
 }
+
+/**
+ * Text shown on the custom tag chip. English uses textEn; without it an icon
+ * tag shows the icon alone (full text in the tooltip and hover card), and a
+ * text-only tag falls back to the Chinese text so the tag never disappears.
+ */
+export function resolveModelCustomTagLabel(
+  tag: ModelCustomTag,
+  language: LanguageType,
+): string | undefined {
+  if (language !== 'en') return tag.text;
+  if (tag.textEn) return tag.textEn;
+  return tag.iconUrl ? undefined : tag.text;
+}
+
+/** Hover card and tooltip text: always readable, preferring the UI language. */
+export function resolveModelCustomTagHint(tag: ModelCustomTag, language: LanguageType): string {
+  return language === 'en' && tag.textEn ? tag.textEn : tag.text;
+}
+
+// Same default as Admin and Portal when the server tag has no color.
+const MODEL_CUSTOM_TAG_DEFAULT_COLOR = '#F97316';
+
+const modelCustomTagStyle = (color?: string): React.CSSProperties => {
+  const tagColor = color ?? MODEL_CUSTOM_TAG_DEFAULT_COLOR;
+  return { color: tagColor, backgroundColor: `${tagColor}1A` };
+};
 
 /** Whether hovering a row opens the detail card (which also shows the full name). */
 export function hasModelHoverDetails(
@@ -457,12 +538,14 @@ export function hasModelHoverDetails(
     | 'supportsThinking'
     | 'thinkingConfig'
     | 'subscriptionPriority'
+    | 'customTag'
     | 'busy'
   >,
 ): boolean {
   return !!model.busy
     || !!model.contextWindowOptions?.length
     || !!model.subscriptionPriority
+    || !!model.customTag
     || !!model.description
     || !!model.costMultiplier
     || !!model.supportsImage
@@ -496,6 +579,7 @@ const MODEL_ICON_PROVIDER_HINTS: Array<{ pattern: RegExp; providerName: Provider
 ];
 
 const ModelSelector: React.FC<ModelSelectorProps> = ({
+  openMenuRef,
   contextWindowSessionId,
   allowContextWindowSelection = false,
   contextWindowDisabled = false,
@@ -568,10 +652,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     ? { ...selectedValue, busy: currentModelMetadata.busy, accessible: currentModelMetadata.accessible,
       contextWindow: currentModelMetadata.contextWindow, contextWindowOptions: currentModelMetadata.contextWindowOptions }
     : selectedValue, [selectedValue, currentModelMetadata]);
+  const isPluginModelSelected = selectedModel?.isDshPluginModel === true;
   const isCustomModelSelected = Boolean(selectedModel?.providerKey
     && !selectedModel.isServerModel
+    && !selectedModel.isDshPluginModel
     && selectedModel.providerKey !== ProviderName.LobsteraiServer);
-  const customProviderName = isCustomModelSelected
+  const customProviderName = isCustomModelSelected || isPluginModelSelected
     ? resolveCustomModelProviderName(selectedModel, currentModelMetadata)
     : '';
   const showCustomProviderName = Boolean(customProviderName) && !hideCustomProviderName;
@@ -579,7 +665,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const serverModels = availableModels.filter(m => m.isServerModel && (allowPresets || !m.presetId))
     .map(model => model.presetId && model.presetId === selectedModel?.presetId
       ? { ...selectedModel, costMultiplier: model.costMultiplier } : model);
-  const userModels = availableModels.filter(m => !m.isServerModel);
+  const userModels = availableModels.filter(m => !m.isServerModel && !m.isDshPluginModel);
+  const dshPluginModels = availableModels.filter(m => m.isDshPluginModel === true);
   const modelGroups = [
     ...(serverModels.length > 0
       ? [{ key: ModelSelectorGroup.Server, label: i18nService.t('modelGroupServer') }]
@@ -587,31 +674,45 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     ...(userModels.length > 0
       ? [{ key: ModelSelectorGroup.User, label: i18nService.t('modelGroupUser') }]
       : []),
+    ...(dshPluginModels.length > 0
+      ? [{ key: ModelSelectorGroup.DshPlugin, label: i18nService.t('modelGroupDshPlugin') }]
+      : []),
   ];
-  const shouldShowGroupTabs = serverModels.length > 0;
-  const isGroupAvailable = (group: ModelSelectorGroup): boolean => (
-    group === ModelSelectorGroup.Server ? serverModels.length > 0 : userModels.length > 0
-  );
+  const shouldShowGroupTabs = serverModels.length > 0 || modelGroups.length > 1;
+  const isGroupAvailable = (group: ModelSelectorGroup): boolean => {
+    if (group === ModelSelectorGroup.Server) return serverModels.length > 0;
+    if (group === ModelSelectorGroup.DshPlugin) return dshPluginModels.length > 0;
+    return userModels.length > 0;
+  };
   const getModelGroup = (model: Model | null): ModelSelectorGroup | null => {
     if (!model) return null;
-    return model.isServerModel ? ModelSelectorGroup.Server : ModelSelectorGroup.User;
+    if (model.isServerModel) return ModelSelectorGroup.Server;
+    if (model.isDshPluginModel) return ModelSelectorGroup.DshPlugin;
+    return ModelSelectorGroup.User;
   };
   const selectedModelGroup = getModelGroup(selectedModel);
   const showCurrentModelFooter = shouldShowGroupTabs && selectedModel !== null && selectedModelGroup !== null;
   const getPreferredGroup = (): ModelSelectorGroup => {
     const selectedGroup = getModelGroup(selectedModel);
     if (selectedGroup && isGroupAvailable(selectedGroup)) return selectedGroup;
-    return serverModels.length > 0 ? ModelSelectorGroup.Server : ModelSelectorGroup.User;
+    if (serverModels.length > 0) return ModelSelectorGroup.Server;
+    if (userModels.length > 0) return ModelSelectorGroup.User;
+    return ModelSelectorGroup.DshPlugin;
   };
   const visibleGroup = isGroupAvailable(activeGroup) ? activeGroup : getPreferredGroup();
   const visibleModels = shouldShowGroupTabs
-    ? (visibleGroup === ModelSelectorGroup.Server ? serverModels : userModels)
+    ? (visibleGroup === ModelSelectorGroup.Server
+      ? serverModels
+      : visibleGroup === ModelSelectorGroup.DshPlugin
+        ? dshPluginModels
+        : userModels)
     : availableModels;
   const visibleSections = partitionModelSelectorModels(visibleModels);
   // Keep the list height identical across tabs so switching never resizes the dropdown.
   const largestGroupRowCount = Math.max(
     countVisibleModelSelectorRows(serverModels, moreModelsExpanded),
     countVisibleModelSelectorRows(userModels, moreModelsExpanded),
+    countVisibleModelSelectorRows(dshPluginModels, moreModelsExpanded),
   ) + (defaultLabel ? 1 : 0);
   const stableListMinHeight = shouldShowGroupTabs
     ? Math.min(largestGroupRowCount * MODEL_ITEM_HEIGHT + LIST_VERTICAL_PADDING, LIST_MAX_HEIGHT)
@@ -628,13 +729,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const selectedModelUnavailableFallbackLogKeyRef = React.useRef('');
   const triggerMaxWidthClass = triggerMaxWidthClassName
     ?? (compact
-      ? (showCustomProviderName ? 'max-w-[320px]' : isCustomModelSelected ? 'max-w-[260px]' : 'max-w-[220px]')
+      ? (showCustomProviderName ? 'max-w-[320px]' : (isCustomModelSelected || isPluginModelSelected) ? 'max-w-[260px]' : 'max-w-[220px]')
       : (showCustomProviderName ? 'max-w-[340px]' : 'max-w-[280px]'));
   const triggerClassName = iconOnly
     ? 'relative h-8 w-8 shrink-0 justify-center rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30'
     : compact
-      ? `space-x-1.5 px-2 py-1 rounded-lg ${triggerMaxWidthClass}`
-      : `space-x-2 px-3 py-1.5 rounded-xl ${triggerMaxWidthClass}`;
+      ? 'max-w-full space-x-1.5 px-2 py-1 rounded-lg'
+      : 'max-w-full space-x-2 px-3 py-1.5 rounded-xl';
   const triggerLabel = selectedModel?.presetId
     ? modelPresetName(selectedModel.presetId)
     : selectedModel?.name ?? defaultLabel ?? i18nService.t('selectModel');
@@ -644,7 +745,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const triggerIconClassName = compact ? 'h-3.5 w-3.5' : 'h-4 w-4';
   const resolveModelIconProviderKey = (model: Model): string => {
     const providerKey = model.providerKey?.trim();
-    if (providerKey && providerKey !== ProviderName.LobsteraiServer) return providerKey;
+    if (providerKey && providerKey !== ProviderName.LobsteraiServer && !model.isDshPluginModel) return providerKey;
 
     const searchableText = `${model.presetId ? modelPresetName(model.presetId) : model.name} ${model.id}`;
     return MODEL_ICON_PROVIDER_HINTS.find(({ pattern }) => pattern.test(searchableText))?.providerName
@@ -671,6 +772,28 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   React.useEffect(() => {
     if (isOpen && isLoggedIn) void authService.refreshServerModels();
   }, [isOpen, isLoggedIn]);
+
+  // Lazy-refresh third-party DSH plugin models (10s TTL) when the picker opens so
+  // accounts/channels newly enabled inside a plugin panel appear without restart.
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const now = Date.now();
+    if (now - lastDshPluginModelsLazyRefreshAt < DSH_PLUGIN_MODELS_LAZY_REFRESH_TTL_MS) return;
+    lastDshPluginModelsLazyRefreshAt = now;
+    let active = true;
+    void dshHostService
+      .listPluginModels()
+      .then((res) => {
+        if (!active || !res?.ok) return;
+        dispatch(setDshPluginModels(mapDshPluginModelsToStoreModels(res.models)));
+      })
+      .catch(() => {
+        // Best-effort refresh; keep existing plugin models on transient errors.
+      });
+    return () => {
+      active = false;
+    };
+  }, [dispatch, isOpen]);
 
   // Refresh at campaign boundaries while the picker remains open.
   React.useEffect(() => {
@@ -740,20 +863,37 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     return resolveDropdownListMaxHeight(availableSpace, shouldShowGroupTabs, showCurrentModelFooter);
   }, [portal, shouldShowGroupTabs, showCurrentModelFooter]);
 
+  const resolvePortalHorizontalBounds = React.useCallback(() => {
+    const boundaryEl = containerRef.current?.closest<HTMLElement>(POPOVER_BOUNDARY_SELECTOR);
+    if (!boundaryEl) {
+      return { boundaryLeft: 0, boundaryRight: window.innerWidth, boundaryEl: null };
+    }
+    const boundaryRect = boundaryEl.getBoundingClientRect();
+    return {
+      boundaryLeft: Math.max(0, boundaryRect.left),
+      boundaryRight: Math.min(window.innerWidth, boundaryRect.right),
+      boundaryEl,
+    };
+  }, []);
+
   const updatePortalPosition = React.useCallback((direction: 'up' | 'down') => {
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-    const desiredLeft = alignDropdownToTriggerEnd
-      ? rect.right - DROPDOWN_WIDTH
-      : rect.left;
-    const left = Math.min(
-      Math.max(desiredLeft, DROPDOWN_VIEWPORT_MARGIN),
-      window.innerWidth - DROPDOWN_WIDTH - DROPDOWN_VIEWPORT_MARGIN
-    );
+    const { boundaryLeft, boundaryRight } = resolvePortalHorizontalBounds();
+    const { left, width } = resolvePortalDropdownPlacement({
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
+      alignToTriggerEnd: alignDropdownToTriggerEnd,
+      viewportWidth: window.innerWidth,
+      preferredWidth: DROPDOWN_WIDTH,
+      boundaryLeft,
+      boundaryRight,
+      margin: DROPDOWN_VIEWPORT_MARGIN,
+    });
     const nextStyle: React.CSSProperties = {
       left,
       position: 'fixed',
-      width: DROPDOWN_WIDTH,
+      width,
       zIndex: 10000,
     };
 
@@ -764,7 +904,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     }
 
     setPortalStyle(nextStyle);
-  }, [alignDropdownToTriggerEnd]);
+  }, [alignDropdownToTriggerEnd, resolvePortalHorizontalBounds]);
 
   const updateInPlacePlacement = React.useCallback(() => {
     const container = containerRef.current;
@@ -802,12 +942,20 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     };
     window.addEventListener('resize', handlePositionUpdate);
     window.addEventListener('scroll', handlePositionUpdate, true);
+    const { boundaryEl } = resolvePortalHorizontalBounds();
+    const resizeObserver = boundaryEl && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => handlePositionUpdate())
+      : null;
+    if (boundaryEl && resizeObserver) {
+      resizeObserver.observe(boundaryEl);
+    }
 
     return () => {
       window.removeEventListener('resize', handlePositionUpdate);
       window.removeEventListener('scroll', handlePositionUpdate, true);
+      resizeObserver?.disconnect();
     };
-  }, [isOpen, portal, resolvedDirection, updatePortalPosition, updateInPlacePlacement, resolveListMaxHeight]);
+  }, [isOpen, portal, resolvedDirection, updatePortalPosition, updateInPlacePlacement, resolveListMaxHeight, resolvePortalHorizontalBounds]);
 
   React.useLayoutEffect(() => {
     if (!isOpen || !selectedModelKey) return;
@@ -868,6 +1016,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       setIsOpen(false);
     }
   };
+
+  React.useImperativeHandle(openMenuRef, () => () => {
+    if (disabled || !availableModels.length) return false;
+    if (!isOpen) toggleOpen();
+    return true;
+  });
 
   const resolveThinkingLevel = (
     model: Model,
@@ -1179,14 +1333,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       );
       // Prefer the side that fits both panels before the pointer enters the
       // detail card, avoiding a jump when a setting is hovered later.
+      const { boundaryRight } = resolvePortalHorizontalBounds();
       const cascadeWidth = HOVER_CARD_WIDTH + nestedMenuWidth + HOVER_CARD_VIEWPORT_MARGIN;
-      const preferredSide = window.innerWidth - dropdownRect.right < cascadeWidth
+      const preferredSide = boundaryRight - dropdownRect.right < cascadeWidth
         && dropdownRect.left >= cascadeWidth ? CascadeSide.Left : CascadeSide.Right;
       const placement = resolveCascadePlacement({
         anchorLeft: dropdownRect.left,
         anchorRight: dropdownRect.right,
         width: HOVER_CARD_WIDTH,
-        viewportWidth: window.innerWidth,
+        viewportWidth: boundaryRight,
         preferredSide,
       });
       setHoverCardSide(placement.side);
@@ -1229,11 +1384,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const card = hoverCardRef.current;
     if (!card) return;
     const cardRect = card.getBoundingClientRect();
+    const { boundaryRight } = resolvePortalHorizontalBounds();
     const { left } = resolveNestedCascadePlacement({
       anchorLeft: cardRect.left,
       anchorRight: cardRect.right,
       width: THINKING_MENU_WIDTH,
-      viewportWidth: window.innerWidth,
+      viewportWidth: boundaryRight,
       preferredSide: hoverCardSide,
     });
     setThinkingMenuStyle({
@@ -1253,11 +1409,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     setIsThinkingMenuOpen(false);
     if (isContextWindowMenuOpen || !hoverCardRef.current) return;
     const cardRect = hoverCardRef.current.getBoundingClientRect();
+    const { boundaryRight } = resolvePortalHorizontalBounds();
     const { left } = resolveNestedCascadePlacement({
       anchorLeft: cardRect.left,
       anchorRight: cardRect.right,
       width: CONTEXT_WINDOW_MENU_WIDTH,
-      viewportWidth: window.innerWidth,
+      viewportWidth: boundaryRight,
       preferredSide: hoverCardSide,
     });
     setContextWindowMenuStyle({
@@ -1279,13 +1436,20 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const blocked = restricted || agenticBlocked || busy || accountUnavailable;
     const hasThinkingProtocol = supportsConfigurableModelThinkingProtocol(model);
 
+    // English badge labels are about twice as wide; keep their icons (with
+    // tooltips) so the custom tag and the model name keep their room.
+    const language = i18nService.getLanguage();
+    const iconOnlyBadges = language === 'en';
+    const customTagLabel = model.customTag ? resolveModelCustomTagLabel(model.customTag, language) : undefined;
+
     const showCostMultiplier = model.costMultiplier != null && (model.costMultiplier > 0 || !!model.presetId || model.limitedFreeActive === true);
     const costMultiplierLabel = showCostMultiplier
       ? `x${model.costMultiplier?.toFixed(2)}`
       : undefined;
 
-    // Keep names, tags and multipliers in fixed columns. Tags and multipliers
-    // align to their column starts so spare width cannot create leading gaps.
+    // Names truncate; tags sit side by side in an auto-width column (capped so
+    // the name keeps room), with the server-configured custom tag last.
+    // Multiplier and status keep fixed columns so they stay aligned.
     return (
       <button
         ref={selected ? selectedItemRef : undefined}
@@ -1299,7 +1463,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         onBlur={handleModelHoverEnd}
         aria-disabled={blocked}
         aria-haspopup={thinkingSelectionEnabled && hasThinkingProtocol ? 'menu' : undefined}
-        className={`grid w-full grid-cols-[20px_minmax(0,1fr)_72px_40px_16px] items-center gap-x-1 rounded-lg px-2.5 py-2 text-left text-foreground transition-colors ${
+        className={`grid w-full grid-cols-[20px_minmax(0,1fr)_auto_40px_16px] items-center gap-x-1 rounded-lg px-2.5 py-2 text-left text-foreground transition-colors ${
           accountUnavailable
             ? 'cursor-not-allowed opacity-60'
             : busy
@@ -1320,26 +1484,46 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         >
           {model.presetId ? modelPresetName(model.presetId) : model.name}
         </span>
-        <span className="flex min-w-0 flex-col items-start gap-1">
+        <span className="flex min-w-0 max-w-[168px] items-center gap-1 overflow-hidden">
           {model.presetId && restricted && model.restrictionHint && (
             <span className="max-w-full truncate text-[10px] text-secondary" title={model.restrictionHint}>{model.restrictionHint}</span>
           )}
           {!model.presetId && model.limitedFreeActive && (
-            <span className="inline-flex max-w-full items-center gap-[3px] whitespace-nowrap rounded-full bg-red-500/10 px-1.5 py-0.5 text-[10px] leading-none text-red-600 dark:text-red-400" title={i18nService.t('modelLimitedFreeBadge')}>
+            <span className="inline-flex min-w-0 max-w-full items-center gap-[3px] whitespace-nowrap rounded-full bg-red-500/10 px-1.5 py-0.5 text-[10px] leading-none text-red-600 dark:text-red-400" title={i18nService.t('modelLimitedFreeBadge')}>
               <GiftIcon className="h-3 w-3 shrink-0" strokeWidth={1.8} aria-hidden="true" />
-              <span className="truncate">{i18nService.t('modelLimitedFreeBadge')}</span>
+              {!iconOnlyBadges && <span className="truncate">{i18nService.t('modelLimitedFreeBadge')}</span>}
             </span>
           )}
           {model.subscriptionPriority && (
-            <span className="inline-flex max-w-full items-center gap-[3px] whitespace-nowrap rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] leading-none text-amber-700 dark:text-amber-300" title={i18nService.t('modelSubscriptionPriorityHint')}>
+            <span className="inline-flex min-w-0 max-w-full items-center gap-[3px] whitespace-nowrap rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] leading-none text-amber-700 dark:text-amber-300" title={i18nService.t('modelSubscriptionPriorityHint')}>
               <VipDiamondLineIcon className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{i18nService.t('modelSubscriptionPriorityBadge')}</span>
+              {!iconOnlyBadges && <span className="truncate">{i18nService.t('modelSubscriptionPriorityBadge')}</span>}
             </span>
           )}
           {!busy && agenticBlocked && (
-            <span className="flex max-w-full items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300" title={i18nService.t('modelSelectorAgenticVerifyingBadge')}>
+            <span className="flex min-w-0 max-w-full items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300" title={i18nService.t('modelSelectorAgenticVerifyingBadge')}>
               <ClockIcon className="h-3 w-3 shrink-0" />
-              <span className="truncate">{i18nService.t('modelSelectorAgenticVerifyingBadge')}</span>
+              {!iconOnlyBadges && <span className="truncate">{i18nService.t('modelSelectorAgenticVerifyingBadge')}</span>}
+            </span>
+          )}
+          {!model.presetId && model.isDshPluginModel && model.dshPluginBadge && (
+            <span
+              className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-indigo-500/10 px-1.5 py-0.5 text-[10px] leading-none text-indigo-600 dark:text-indigo-300"
+              title={model.dshPluginBadge}
+            >
+              {model.dshPluginBadge}
+            </span>
+          )}
+          {!model.presetId && model.customTag && (
+            <span
+              className="inline-flex shrink-0 items-center gap-[3px] whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] leading-none"
+              style={modelCustomTagStyle(model.customTag.color)}
+              title={resolveModelCustomTagHint(model.customTag, language)}
+            >
+              {model.customTag.iconUrl && (
+                <img src={model.customTag.iconUrl} alt="" className="h-3 w-3 shrink-0 object-contain" aria-hidden="true" />
+              )}
+              {customTagLabel && <span>{customTagLabel}</span>}
             </span>
           )}
         </span>
@@ -1360,7 +1544,35 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
 
   // The server orders models by entitlement before applying busy availability.
   // Preserve that order so a service outage cannot move a model to the bottom.
-  const renderModelRows = (models: Model[]) => models.map(renderModelItem);
+  const renderModelRows = (models: Model[]) => {
+    if (visibleGroup !== ModelSelectorGroup.DshPlugin) {
+      return models.map(renderModelItem);
+    }
+    const grouped: Array<{ providerKey: string; providerLabel: string; items: Model[] }> = [];
+    for (const model of models) {
+      const key = model.providerKey || model.provider || '';
+      const last = grouped[grouped.length - 1];
+      if (last && last.providerKey === key) {
+        last.items.push(model);
+      } else {
+        grouped.push({
+          providerKey: key,
+          providerLabel: model.provider || key,
+          items: [model],
+        });
+      }
+    }
+    return grouped.map((section, index) => (
+      <div key={section.providerKey || `plugin-group-${index}`} className={index > 0 ? 'mt-1.5' : undefined}>
+        {section.providerLabel && (
+          <div className="px-2.5 pb-1 pt-1 text-[11px] font-medium leading-4 text-secondary">
+            {section.providerLabel}
+          </div>
+        )}
+        {section.items.map(renderModelItem)}
+      </div>
+    ));
+  };
 
   const renderMoreModelsSection = () => {
     if (visibleSections.moreModels.length === 0) return null;
@@ -1394,14 +1606,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const hasThinkingProtocol = supportsConfigurableModelThinkingProtocol(hoveredModel);
     const thinkingConfigurable = thinkingSelectionEnabled && canConfigureModelThinking(hoveredModel);
     const showThinkingBadge = !!hoveredModel.presetId || hoveredModel.supportsThinking;
-    const cardLeft = typeof hoverCardStyle.left === 'number' ? hoverCardStyle.left : 0;
-    const opensLeft = (width: number) => resolveNestedCascadePlacement({
-      anchorLeft: cardLeft,
-      anchorRight: cardLeft + HOVER_CARD_WIDTH,
-      width,
-      viewportWidth: window.innerWidth,
-      preferredSide: hoverCardSide,
-    }).side === CascadeSide.Left;
     const card = (
       <div
         ref={hoverCardRef}
@@ -1423,6 +1627,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         )}
         {!hoveredModel.busy && hoveredModel.subscriptionPriority && (
           <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-300 leading-4">{i18nService.t('modelSubscriptionPriorityHint')}</div>
+        )}
+        {!hoveredModel.presetId && hoveredModel.customTag && (
+          <div className="mt-1 text-[11px] leading-4" style={{ color: modelCustomTagStyle(hoveredModel.customTag.color).color }}>
+            {resolveModelCustomTagHint(hoveredModel.customTag, i18nService.getLanguage())}
+          </div>
         )}
         {hoveredModel.presetId && hoveredModel.accessible === false && hoveredModel.restrictionHint && (
           <div className="mt-1 text-[11px] text-secondary leading-4">{hoveredModel.restrictionHint}</div>
@@ -1479,7 +1688,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             <span className="flex items-center gap-1 font-medium">
               {thinkingLabelForModel(hoveredModel)}
               {thinkingConfigurable
-                ? <ChevronRightIcon className={`h-3.5 w-3.5 text-secondary ${opensLeft(THINKING_MENU_WIDTH) ? 'rotate-180' : ''}`} />
+                ? <ChevronRightIcon className="h-3.5 w-3.5 text-secondary" />
                 : <LockClosedIcon className="h-3.5 w-3.5 text-secondary" />}
             </span>
           </button>
@@ -1489,7 +1698,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             sessionId={contextWindowSessionId} isSelected={isSelected(hoveredModel)}
             disabled={disabled || contextWindowDisabled || hoveredModel.accessible === false || hoveredModel.busy === true}
             isOpen={isContextWindowMenuOpen} menuStyle={contextWindowMenuStyle} menuRef={contextWindowMenuRef}
-            opensLeft={opensLeft(CONTEXT_WINDOW_MENU_WIDTH)}
             onOpen={openContextWindowMenu} onInteract={cancelHoverClose} onSelectModel={() => handleModelSelect(hoveredModel)} />
         )}
         {!thinkingSelectionEnabled && hasThinkingProtocol && hoveredModel.thinkingConfig && (
@@ -1633,8 +1841,18 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   ) : null;
 
   return (
-    <div ref={containerRef} className={`relative ${disabled ? 'cursor-wait' : 'cursor-pointer'}`}>
-      <Tooltip content={triggerLabel} position={TooltipPosition.Top} delay={300} multiline disabled={!iconOnly || isOpen || Boolean(restrictedPrompt)}>
+    <div
+      ref={containerRef}
+      className={`relative ${iconOnly ? 'shrink-0' : 'w-fit min-w-0 max-w-full'} ${disabled ? 'cursor-wait' : 'cursor-pointer'}`}
+    >
+      <Tooltip
+        className={iconOnly ? undefined : triggerMaxWidthClass}
+        content={triggerLabel}
+        position={TooltipPosition.Top}
+        delay={300}
+        multiline
+        disabled={!iconOnly || isOpen || Boolean(restrictedPrompt)}
+      >
         <button
           type="button"
           disabled={disabled}
@@ -1646,6 +1864,25 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           {(iconOnly || selectedModel?.isServerModel) && (
             <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center text-secondary">
               {selectedModel ? renderProviderIcon(selectedModel) : <CustomProviderIcon className={MODEL_ICON_CLASS_NAME} />}
+            </span>
+          )}
+          {!iconOnly && isPluginModelSelected && (
+            <span
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md bg-indigo-500/[0.09] px-1.5 text-[11px] font-medium leading-none text-indigo-700 ring-1 ring-inset ring-indigo-600/[0.12] dark:bg-indigo-400/[0.12] dark:text-indigo-200 dark:ring-indigo-300/[0.18]"
+              title={customProviderName
+                ? `${i18nService.t('modelGroupDshPlugin')} · ${customProviderName}`
+                : i18nService.t('modelGroupDshPlugin')}
+            >
+              <span className="flex shrink-0 items-center" aria-hidden="true">
+                <PuzzlePieceIcon className="h-3 w-3" />
+              </span>
+              <span className="shrink-0">{i18nService.t('modelSourceDshPlugin')}</span>
+              {showCustomProviderName && (
+                <>
+                  <span className="shrink-0 opacity-50" aria-hidden="true">·</span>
+                  <span className="min-w-0 max-w-[80px] truncate">{customProviderName}</span>
+                </>
+              )}
             </span>
           )}
           {!iconOnly && isCustomModelSelected && (

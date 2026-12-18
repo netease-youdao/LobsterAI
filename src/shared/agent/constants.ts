@@ -17,6 +17,28 @@ export const AgentModelSelectionMode = {
 } as const;
 export type AgentModelSelectionMode = typeof AgentModelSelectionMode[keyof typeof AgentModelSelectionMode];
 
+export const SubagentCollaborationMode = {
+  All: 'all',
+  Allowlist: 'allowlist',
+  Disabled: 'disabled',
+} as const;
+export type SubagentCollaborationMode =
+  typeof SubagentCollaborationMode[keyof typeof SubagentCollaborationMode];
+
+export function normalizeSubagentCollaborationMode(
+  raw: unknown,
+  fallback: SubagentCollaborationMode = SubagentCollaborationMode.All,
+): SubagentCollaborationMode {
+  if (
+    raw === SubagentCollaborationMode.All
+    || raw === SubagentCollaborationMode.Allowlist
+    || raw === SubagentCollaborationMode.Disabled
+  ) {
+    return raw;
+  }
+  return fallback;
+}
+
 export const AgentIpcChannel = {
   List: 'agents:list',
   Get: 'agents:get',
@@ -24,16 +46,31 @@ export const AgentIpcChannel = {
   Update: 'agents:update',
   Reorder: 'agents:reorder',
   Delete: 'agents:delete',
+  GenerateDraft: 'agents:generateDraft',
+  GenerateDraftChunk: 'agents:generateDraft:chunk',
+  CancelDraft: 'agents:generateDraft:cancel',
   CleanupLegacyIdentityBlock: 'agents:cleanupLegacyIdentityBlock',
   Presets: 'agents:presets',
   PresetTemplates: 'agents:presetTemplates',
   ExpertCatalog: 'agents:expertCatalog',
   AddPreset: 'agents:addPreset',
+  UpgradePreset: 'agents:upgradePreset',
+  DismissPresetUpdate: 'agents:dismissPresetUpdate',
+  IsExpertBusy: 'agents:isExpertBusy',
   /** Main to renderer: agents were changed by another window. */
   Changed: 'agents:changed',
 } as const;
 
 export type AgentIpcChannel = typeof AgentIpcChannel[keyof typeof AgentIpcChannel];
+
+export const AgentUiEvent = {
+  OpenImSettings: 'agent:open-im-settings',
+  OpenMemorySettings: 'agent:open-memory-settings',
+  OpenGlobalSkills: 'agent:open-global-skills',
+  OpenSkillsMarketplace: 'agent:open-skills-marketplace',
+} as const;
+
+export type AgentUiEvent = typeof AgentUiEvent[keyof typeof AgentUiEvent];
 
 export const AgentLegacyIdentityCleanupStatus = {
   Cleaned: 'cleaned',
@@ -75,3 +112,21 @@ export const LegacyAgentName = {
 export const DefaultAgentProfile = {
   Name: 'LobsterAI',
 } as const;
+
+export const AgentOwnerKind = {
+  Default: 'default',
+  Owned: 'owned',
+  Anonymous: 'anonymous',
+  Quarantined: 'quarantined',
+} as const;
+export type AgentOwnerKind = typeof AgentOwnerKind[keyof typeof AgentOwnerKind];
+
+export const AgentAccessErrorCode = {
+  Unavailable: 'agentAccessUnavailable',
+  IdentityReused: 'agentIdentityReused',
+  DefaultProtected: 'agentDefaultProtected',
+  ForeignSessions: 'agentForeignSessions',
+  Busy: 'agentDeleteBusy',
+  AccountChanged: 'agentAccountChanged',
+} as const;
+export type AgentAccessErrorCode = typeof AgentAccessErrorCode[keyof typeof AgentAccessErrorCode];

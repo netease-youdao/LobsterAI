@@ -1,0 +1,357 @@
+{
+  "source": "iOS RemoteSessionModelsTests and Localizable.strings activity labels",
+  "cases": [
+    {
+      "tool": "Edit",
+      "input": "{\"path\":\"/tmp/app.swift\"}",
+      "running": "正在修改 app.swift",
+      "done": "修改了 app.swift",
+      "runningEnglish": "Editing app.swift",
+      "doneEnglish": "Edited app.swift"
+    },
+    {
+      "tool": "MultiEdit",
+      "input": "{}",
+      "running": "正在修改文件",
+      "done": "修改了文件",
+      "runningEnglish": "Editing a file",
+      "doneEnglish": "Edited a file"
+    },
+    {
+      "tool": "web_search",
+      "input": "{\"query\":\"  北京\\n 今日天气  \"}",
+      "running": "正在搜索「北京 今日天气」",
+      "done": "搜索了「北京 今日天气」",
+      "runningEnglish": "Searching \"北京 今日天气\"",
+      "doneEnglish": "Searched \"北京 今日天气\""
+    },
+    {
+      "tool": "search_web",
+      "input": "{\"q\":\"SwiftUI\"}",
+      "running": "正在搜索「SwiftUI」",
+      "done": "搜索了「SwiftUI」",
+      "runningEnglish": "Searching \"SwiftUI\"",
+      "doneEnglish": "Searched \"SwiftUI\""
+    },
+    {
+      "tool": "tavily__tavily_search",
+      "input": "{\"keywords\":\"AI\"}",
+      "running": "正在搜索「AI」",
+      "done": "搜索了「AI」",
+      "runningEnglish": "Searching \"AI\"",
+      "doneEnglish": "Searched \"AI\""
+    },
+    {
+      "tool": "process",
+      "input": "{\"action\":\" POLL \"}",
+      "running": "正在等待命令输出",
+      "done": "查看了命令输出",
+      "runningEnglish": "Waiting for command output",
+      "doneEnglish": "Checked command output"
+    },
+    {
+      "tool": "process",
+      "input": "{\"action\":\"kill\"}",
+      "running": "正在操作后台命令",
+      "done": "操作了后台命令",
+      "runningEnglish": "Managing a background command",
+      "doneEnglish": "Managed a background command"
+    },
+    {
+      "tool": "view_image",
+      "input": "{\"paths\":[\"/tmp/cover.png\"]}",
+      "running": "正在查看图片 cover.png",
+      "done": "查看了图片 cover.png",
+      "runningEnglish": "Viewing cover.png",
+      "doneEnglish": "Viewed cover.png"
+    },
+    {
+      "tool": "image",
+      "input": "{\"paths\":[\"/tmp/a.png\",null,\"\",12,\"/tmp/b.png\"]}",
+      "running": "正在查看 2 张图片",
+      "done": "查看了 2 张图片",
+      "runningEnglish": "Viewing 2 images",
+      "doneEnglish": "Viewed 2 images"
+    },
+    {
+      "tool": "view_image",
+      "input": "{\"path\":\"C:\\\\tmp\\\\cover.png\"}",
+      "running": "正在查看图片 cover.png",
+      "done": "查看了图片 cover.png",
+      "runningEnglish": "Viewing cover.png",
+      "doneEnglish": "Viewed cover.png"
+    },
+    {
+      "tool": "view_image",
+      "input": "{}",
+      "running": "正在查看图片",
+      "done": "查看了图片",
+      "runningEnglish": "Viewing an image",
+      "doneEnglish": "Viewed an image"
+    },
+    {
+      "tool": "progress_card",
+      "input": "{\"plan\":[{\"step\":\"Research\",\"status\":\"completed\"},{\"content\":\"Build\",\"status\":\"running\"},{\"title\":\"Check\",\"status\":\"pending\"}]}",
+      "running": "正在更新任务清单",
+      "done": "更新了任务进度 1/3",
+      "runningEnglish": "Updating the task list",
+      "doneEnglish": "Updated progress 1/3"
+    },
+    {
+      "tool": "update_plan",
+      "input": "{\"explanation\":\"Planning\"}",
+      "running": "正在更新任务清单",
+      "done": "更新了任务进度",
+      "runningEnglish": "Updating the task list",
+      "doneEnglish": "Updated progress"
+    },
+    {
+      "tool": "TodoWrite",
+      "input": "{\"todos\":[{\"content\":\"A\",\"status\":\" COMPLETED \"},{\"activeForm\":\"B\",\"status\":\"pending\"}]}",
+      "running": "正在更新任务清单",
+      "done": "更新了任务进度 1/2",
+      "runningEnglish": "Updating the task list",
+      "doneEnglish": "Updated progress 1/2"
+    },
+    {
+      "tool": "sessions_spawn",
+      "input": "{}",
+      "running": "正在启动子 Agent",
+      "done": "启动了子 Agent",
+      "runningEnglish": "Starting a subagent",
+      "doneEnglish": "Started a subagent"
+    },
+    {
+      "tool": "sessions_yield",
+      "input": "{}",
+      "running": "正在等待子 Agent 完成",
+      "done": "等待子 Agent 完成",
+      "runningEnglish": "Waiting for subagents",
+      "doneEnglish": "Waiting for subagents"
+    },
+    {
+      "tool": "lobsterai_image_generate",
+      "input": "{\"action\":\"status\",\"taskId\":\"img\"}",
+      "running": "图片生成中...",
+      "done": "生成了图片",
+      "runningEnglish": "Generating image...",
+      "doneEnglish": "Generated an image"
+    },
+    {
+      "tool": "lobsterai_video_generate",
+      "input": "{\"action\":\"status\",\"taskId\":\"vid\"}",
+      "running": "视频生成中...",
+      "done": "生成了视频",
+      "runningEnglish": "Generating video...",
+      "doneEnglish": "Generated a video"
+    },
+    {
+      "tool": "cron",
+      "input": "{}",
+      "running": "正在使用 Cron",
+      "done": "使用了 Cron",
+      "runningEnglish": "Using Cron",
+      "doneEnglish": "Used Cron"
+    },
+    {
+      "tool": "lobster-excel__excel_read",
+      "input": "{}",
+      "running": "正在使用 excel read",
+      "done": "使用了 excel read",
+      "runningEnglish": "Using excel read",
+      "doneEnglish": "Used excel read"
+    },
+    {
+      "tool": "server__nested__read--file",
+      "input": "{}",
+      "running": "正在使用 read file",
+      "done": "使用了 read file",
+      "runningEnglish": "Using read file",
+      "doneEnglish": "Used read file"
+    },
+    {
+      "tool": "server__",
+      "input": "{}",
+      "running": "正在使用 server__",
+      "done": "使用了 server__",
+      "runningEnglish": "Using server__",
+      "doneEnglish": "Used server__"
+    },
+    {
+      "tool": "memory_search",
+      "input": "{\"query\":\"history\"}",
+      "running": "正在使用 memory_search",
+      "done": "使用了 memory_search",
+      "runningEnglish": "Using memory_search",
+      "doneEnglish": "Used memory_search"
+    },
+    {
+      "tool": "ask_user",
+      "input": "{}",
+      "running": "正在使用 ask_user",
+      "done": "使用了 ask_user",
+      "runningEnglish": "Using ask_user",
+      "doneEnglish": "Used ask_user"
+    },
+    {
+      "tool": "web_fetch",
+      "input": "{\"url\": \"https://wttr.in/Beijing?format=3\"}",
+      "running": "正在读取网页 wttr.in",
+      "done": "读取了网页 wttr.in",
+      "runningEnglish": "Reading wttr.in",
+      "doneEnglish": "Read wttr.in"
+    },
+    {
+      "tool": "web_fetch",
+      "input": "{\"url\": \" https://wttr.is/\\u5317\\u4eac \"}",
+      "running": "正在读取网页 wttr.is",
+      "done": "读取了网页 wttr.is",
+      "runningEnglish": "Reading wttr.is",
+      "doneEnglish": "Read wttr.is"
+    },
+    {
+      "tool": "web_fetch",
+      "input": "{\"url\": \"https://user:password@IPINFO.IO:443/json?token=secret#location\"}",
+      "running": "正在读取网页 ipinfo.io",
+      "done": "读取了网页 ipinfo.io",
+      "runningEnglish": "Reading ipinfo.io",
+      "doneEnglish": "Read ipinfo.io"
+    },
+    {
+      "tool": "web_fetch",
+      "input": "{\"url\": \"https://api.open-meteo.com:8443/v1/forecast\"}",
+      "running": "正在读取网页 api.open-meteo.com:8443",
+      "done": "读取了网页 api.open-meteo.com:8443",
+      "runningEnglish": "Reading api.open-meteo.com:8443",
+      "doneEnglish": "Read api.open-meteo.com:8443"
+    },
+    {
+      "tool": "WebFetch",
+      "input": "{\"url\": \"https://wttr.in/Beijing?format=3\"}",
+      "running": "正在读取网页 wttr.in",
+      "done": "读取了网页 wttr.in",
+      "runningEnglish": "Reading wttr.in",
+      "doneEnglish": "Read wttr.in"
+    },
+    {
+      "tool": "WebFetch",
+      "input": "{\"url\": \" https://wttr.is/\\u5317\\u4eac \"}",
+      "running": "正在读取网页 wttr.is",
+      "done": "读取了网页 wttr.is",
+      "runningEnglish": "Reading wttr.is",
+      "doneEnglish": "Read wttr.is"
+    },
+    {
+      "tool": "WebFetch",
+      "input": "{\"url\": \"https://user:password@IPINFO.IO:443/json?token=secret#location\"}",
+      "running": "正在读取网页 ipinfo.io",
+      "done": "读取了网页 ipinfo.io",
+      "runningEnglish": "Reading ipinfo.io",
+      "doneEnglish": "Read ipinfo.io"
+    },
+    {
+      "tool": "WebFetch",
+      "input": "{\"url\": \"https://api.open-meteo.com:8443/v1/forecast\"}",
+      "running": "正在读取网页 api.open-meteo.com:8443",
+      "done": "读取了网页 api.open-meteo.com:8443",
+      "runningEnglish": "Reading api.open-meteo.com:8443",
+      "doneEnglish": "Read api.open-meteo.com:8443"
+    },
+    {
+      "tool": "fetch",
+      "input": "{\"url\": \"https://wttr.in/Beijing?format=3\"}",
+      "running": "正在读取网页 wttr.in",
+      "done": "读取了网页 wttr.in",
+      "runningEnglish": "Reading wttr.in",
+      "doneEnglish": "Read wttr.in"
+    },
+    {
+      "tool": "fetch",
+      "input": "{\"url\": \" https://wttr.is/\\u5317\\u4eac \"}",
+      "running": "正在读取网页 wttr.is",
+      "done": "读取了网页 wttr.is",
+      "runningEnglish": "Reading wttr.is",
+      "doneEnglish": "Read wttr.is"
+    },
+    {
+      "tool": "fetch",
+      "input": "{\"url\": \"https://user:password@IPINFO.IO:443/json?token=secret#location\"}",
+      "running": "正在读取网页 ipinfo.io",
+      "done": "读取了网页 ipinfo.io",
+      "runningEnglish": "Reading ipinfo.io",
+      "doneEnglish": "Read ipinfo.io"
+    },
+    {
+      "tool": "fetch",
+      "input": "{\"url\": \"https://api.open-meteo.com:8443/v1/forecast\"}",
+      "running": "正在读取网页 api.open-meteo.com:8443",
+      "done": "读取了网页 api.open-meteo.com:8443",
+      "runningEnglish": "Reading api.open-meteo.com:8443",
+      "doneEnglish": "Read api.open-meteo.com:8443"
+    },
+    {
+      "tool": "fetch_url",
+      "input": "{\"url\": \"https://wttr.in/Beijing?format=3\"}",
+      "running": "正在读取网页 wttr.in",
+      "done": "读取了网页 wttr.in",
+      "runningEnglish": "Reading wttr.in",
+      "doneEnglish": "Read wttr.in"
+    },
+    {
+      "tool": "fetch_url",
+      "input": "{\"url\": \" https://wttr.is/\\u5317\\u4eac \"}",
+      "running": "正在读取网页 wttr.is",
+      "done": "读取了网页 wttr.is",
+      "runningEnglish": "Reading wttr.is",
+      "doneEnglish": "Read wttr.is"
+    },
+    {
+      "tool": "fetch_url",
+      "input": "{\"url\": \"https://user:password@IPINFO.IO:443/json?token=secret#location\"}",
+      "running": "正在读取网页 ipinfo.io",
+      "done": "读取了网页 ipinfo.io",
+      "runningEnglish": "Reading ipinfo.io",
+      "doneEnglish": "Read ipinfo.io"
+    },
+    {
+      "tool": "fetch_url",
+      "input": "{\"url\": \"https://api.open-meteo.com:8443/v1/forecast\"}",
+      "running": "正在读取网页 api.open-meteo.com:8443",
+      "done": "读取了网页 api.open-meteo.com:8443",
+      "runningEnglish": "Reading api.open-meteo.com:8443",
+      "doneEnglish": "Read api.open-meteo.com:8443"
+    },
+    {
+      "tool": "fetch_page",
+      "input": "{\"url\": \"https://wttr.in/Beijing?format=3\"}",
+      "running": "正在读取网页 wttr.in",
+      "done": "读取了网页 wttr.in",
+      "runningEnglish": "Reading wttr.in",
+      "doneEnglish": "Read wttr.in"
+    },
+    {
+      "tool": "fetch_page",
+      "input": "{\"url\": \" https://wttr.is/\\u5317\\u4eac \"}",
+      "running": "正在读取网页 wttr.is",
+      "done": "读取了网页 wttr.is",
+      "runningEnglish": "Reading wttr.is",
+      "doneEnglish": "Read wttr.is"
+    },
+    {
+      "tool": "fetch_page",
+      "input": "{\"url\": \"https://user:password@IPINFO.IO:443/json?token=secret#location\"}",
+      "running": "正在读取网页 ipinfo.io",
+      "done": "读取了网页 ipinfo.io",
+      "runningEnglish": "Reading ipinfo.io",
+      "doneEnglish": "Read ipinfo.io"
+    },
+    {
+      "tool": "fetch_page",
+      "input": "{\"url\": \"https://api.open-meteo.com:8443/v1/forecast\"}",
+      "running": "正在读取网页 api.open-meteo.com:8443",
+      "done": "读取了网页 api.open-meteo.com:8443",
+      "runningEnglish": "Reading api.open-meteo.com:8443",
+      "doneEnglish": "Read api.open-meteo.com:8443"
+    }
+  ]
+}

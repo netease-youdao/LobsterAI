@@ -1,21 +1,50 @@
-import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 import type { GenerateSessionTitleRequest } from '../common/sessionTitle';
-import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
+import {
+  IpcChannel as ScheduledTaskIpc,
+  type ScheduledTaskRetentionPolicy,
+} from '../scheduledTask/constants';
+import type {
+  DeleteScheduledTaskOptions,
+  RunFollowUpRequest,
+  ScheduledRunSessionRequest,
+} from '../scheduledTask/types';
+import { AccountMenuMoreIpc } from '../shared/accountMenuMore/constants';
 import {
   type ActivityHostExecuteActionInput,
   type ActivityHostGetContextInput,
   type ActivityHostGetSlotInput,
   ActivityIpc,
 } from '../shared/activity/constants';
-import type { AgentModelSelectionMode } from '../shared/agent/constants';
+import type { AgentModelSelectionMode, SubagentCollaborationMode } from '../shared/agent/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
+import {
+  AgentDraftErrorCode,
+  type AgentDraftStreamChunk,
+  type GenerateAgentDraftRequest,
+  type GenerateAgentDraftResult,
+} from '../shared/agent/draft';
 import type { AgentModelSelection } from '../shared/agent/modelSelection';
 import type { UsageContext } from '../shared/analytics/usage';
-import { AppIpcChannel, WindowIpcChannel } from '../shared/app/constants';
+import { AppIpcChannel, WindowIpcChannel, type WindowZoomChangedPayload } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
 import { AppUpdateIpc } from '../shared/appUpdate/constants';
-import { ArtifactPreviewIpc } from '../shared/artifactPreview/constants';
+import {
+  ArtifactWorkspaceIpc,
+  type CreateBlankDocumentRequest,
+  type CreateBlankDocumentResponse,
+  type ListWorkspaceDirectoryRequest,
+  type ListWorkspaceDirectoryResponse,
+  type ProbeGitWorkspaceRequest,
+  type ProbeGitWorkspaceResponse,
+  type RenameArtifactFileRequest,
+  type RenameArtifactFileResponse,
+} from '../shared/artifactPreview/blankDocument';
+import {
+  type ArtifactBrowserWindowOpenEvent,
+  ArtifactPreviewIpc,
+} from '../shared/artifactPreview/constants';
 import { MarkdownFileIpc, type SaveMarkdownFileRequest } from '../shared/artifactPreview/markdownEditing';
 import { ReviewIpc, type ReviewScopeRequest } from '../shared/artifactPreview/reviewScopes';
 import type { ReviewSourceRequest } from '../shared/artifactPreview/reviewSource';
@@ -23,7 +52,20 @@ import {
   AsrIpcChannel,
   type AsrRealtimeSessionRequest,
 } from '../shared/asr/constants';
+import { AttachmentIpcChannel } from '../shared/attachments/constants';
+import type {
+  CoworkStagedAttachmentInput,
+  DiscardStagedRequest,
+  DshFileAttachmentRef,
+  OpenAttachmentPermissionSettingsRequest,
+  PickAccessibleFileRequest,
+  ReadDurableImageRequest,
+  StageFromBytesRequest,
+  StageFromClipboardRequest,
+  StageFromPathRequest,
+} from '../shared/attachments/types';
 import {
+  type AuthAccessState,
   AuthIpcChannel,
   type AuthLifecycleEvent,
   type AuthSessionChangedEvent,
@@ -48,10 +90,13 @@ import {
   type AgentBrowserHostStateEvent,
   type AgentBrowserHostZoomRequest,
   BrowserIpc,
-  type BrowserRuntimeProfile,
 } from '../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
+import type { XLoginRequest, XPageFrame, XPageInput } from '../shared/browserWebAccess/xLogin';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { ContextCleanupIpcChannel } from '../shared/contextCleanup/constants';
+import type { ContextCleanupTargetItem } from '../shared/contextCleanup/types';
+import type { ApprovalState } from '../shared/cowork/approval';
 import type { CoworkBrowserAnnotationMessageBatch } from '../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortRequest,
@@ -62,12 +107,46 @@ import type {
 } from '../shared/cowork/btw';
 import {
   CoworkIpcChannel,
+  type CoworkMemoryStatus,
+  type CoworkMemoryStatusFilter,
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
+import type { CoworkGoalActionRequest } from '../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
+import type { CoworkCollaborationMode, CoworkPlanState } from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
-import { DataMigrationIpc } from '../shared/dataMigration/constants';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
+import {
+  type CoworkSideChatActionResponse,
+  type CoworkSideChatCreateRequest,
+  type CoworkSideChatCreateResponse,
+  type CoworkSideChatDeleteRequest,
+  type CoworkSideChatGetResponse,
+  CoworkSideChatIpcChannel,
+  type CoworkSideChatListResponse,
+  type CoworkSideChatPermissionRequest,
+  type CoworkSideChatPromoteRequest,
+  type CoworkSideChatPromoteResponse,
+  type CoworkSideChatRenameRequest,
+  type CoworkSideChatRenameResponse,
+  type CoworkSideChatRespondPermissionRequest,
+  type CoworkSideChatSendRequest,
+  type CoworkSideChatStopRequest,
+  type CoworkSideChatStreamMessageEvent,
+  type CoworkSideChatStreamMessageUpdateEvent,
+  type CoworkSideChatStreamMetaChangedEvent,
+  type CoworkSideChatStreamPermissionResolvedEvent,
+  type CoworkSideChatStreamStatusEvent,
+} from '../shared/cowork/sideChat';
+import type { CoworkSteerRequest } from '../shared/cowork/steer';
+import {
+  DataMigrationIpc,
+  type DataMigrationPreviewRequest,
+  type DataMigrationProgressEvent,
+  type DataMigrationReinstallPluginsRequest,
+  type DataMigrationRestoreRequest,
+} from '../shared/dataMigration/constants';
 import { type DecisionModelConfigUpdate, DecisionModelIpcChannel } from '../shared/decisionModel/constants';
 import {
   type CompanionQuickAnswerEvent,
@@ -81,7 +160,12 @@ import { CompanionPermissionGuideIpc } from '../shared/desktopCompanion/permissi
 import { CompanionResultIpc } from '../shared/desktopCompanion/results';
 import { CompanionScreenshotIpc } from '../shared/desktopCompanion/screenshot';
 import { DialogIpc } from '../shared/dialog/constants';
-import { DshIpcChannel } from '../shared/dshEngine/constants';
+import { DshHostIpc } from '../shared/dshEngine/hostConstants';
+import {
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionIpc,
+} from '../shared/dshEngine/sessionExtensions';
+import { type WorkbenchApi, WorkbenchIpc } from '../shared/dshEngine/workbench';
 import {
   EnterpriseAccountIpcChannel,
   type EnterpriseQuotaRequestType,
@@ -95,6 +179,7 @@ import {
   type HtmlShareSourceType,
   type HtmlShareStatus,
 } from '../shared/htmlShare/constants';
+import { ImIpcChannel } from '../shared/im/constants';
 import { type ImageCreationCatalog, ImageCreationIpc, type ImageExampleReference } from '../shared/imageCreation/constants';
 import {
   KitIpcChannel,
@@ -121,6 +206,7 @@ import {
   LocalWebServicesIpc,
 } from '../shared/localWebServices/constants';
 import { LogIpc } from '../shared/logExport/constants';
+import type { CliConnectProgress } from '../shared/mcp/cliConnector';
 import { McpIpcChannel } from '../shared/mcp/constants';
 import type { McpToolDiscoveryRequest } from '../shared/mcp/toolDiscovery';
 import type {
@@ -129,13 +215,38 @@ import type {
   MediaSelection,
   MediaType,
 } from '../shared/media/defaultPolicy';
+import { MigrationV2Ipc } from '../shared/migration/constants';
 import { type ModelPresetId, ModelPresetIpc } from '../shared/modelPresets/constants';
+import { NeteaseMailIpc } from '../shared/neteaseMail/constants';
+import type { NeteaseMailAuthorizationOptions, NeteaseMailBridge, NeteaseMailConfirmationReference, NeteaseMailConfirmationRequest } from '../shared/neteaseMail/types';
+import { NetworkIpcChannel, type NetworkStatus } from '../shared/network/constants';
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { OpenClawUserConfigIpc } from '../shared/openclawUserConfig/constants';
+import { OwnershipIpc } from '../shared/ownership/constants';
+import type {
+  OwnershipBatchCommitRequest,
+  OwnershipBatchPreviewRequest,
+  OwnershipBatchProgressEvent,
+  OwnershipCommitRequest,
+  OwnershipPreviewRequest,
+  OwnershipTarget,
+} from '../shared/ownership/types';
 import { PermissionIpcChannel } from '../shared/permissions/constants';
 import type { Platform } from '../shared/platform';
+import { type PptAssetRequest, type PptCatalog, PptCreationIpc, type PptPreparedFile } from '../shared/pptCreation/constants';
+import { type PptCoverExportRequest, PptCoverIpc, type PptCoverRequest } from '../shared/pptCreation/cover';
 import { ModelContextWindowIpc, type ModelContextWindowRequest } from '../shared/providers/modelContextWindow';
+import {
+  type ProviderConnectionTestRequest,
+  ProviderModelDiscoveryIpcChannel,
+  type ProviderModelDiscoveryRequest,
+} from '../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
+import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
+import { type RemoteConfigureRequest, RemoteIpc, type RemoteReadEvent, type RemoteReadRequest, type RemoteSettingsState } from '../shared/remote/constants';
+import type { DesktopDeliveryRequest } from '../shared/remote/desktopDelivery';
+import { RemoteTelemetryIpc } from '../shared/remote/telemetry';
+import type { RemoteTelemetryUiInput } from '../shared/remote/telemetryUi';
 import {
   type ShareDeploymentAnalyzeProjectInput,
   type ShareDeploymentCreateNodeInput,
@@ -156,7 +267,8 @@ import {
   type SiteUpdateAccessStatusInput,
   type SiteUpdateTitleInput,
 } from '../shared/site/constants';
-import { SkinIpc } from '../shared/skin/constants';
+import { type SetSkillEnabledRequest, SkillIpcChannel } from '../shared/skills/constants';
+import { type SkinBackdropVisibility, SkinIpc } from '../shared/skin/constants';
 import type {
   SkinApplyResponse,
   SkinBindThemeResponse,
@@ -164,15 +276,27 @@ import type {
   SkinDeleteResponse,
   SkinGetActiveResponse,
   SkinListResponse,
+  SkinSetBackdropVisibilityResponse,
 } from '../shared/skin/types';
 import { SubscriptionTrialIpc } from '../shared/subscriptionTrial/constants';
+import { type TerminalBridge, TerminalIpc } from '../shared/terminal/constants';
 import { createMessageSpeechBridge } from './conversation/messageSpeechPreload';
 import { createLanguageToolsBridge } from './desktopCompanion/languageToolsPreload';
 import { createImageEditingBridge } from './imageEditingPreload';
 import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
 import { createOfficeBridges } from './office/officePreloadBridges';
+import { createWordPanelBridge } from './office/word/wordPanelPreloadBridge';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
+
+// Apply per-window zoom only when the main process asks (after initial paint for the main window).
+// Calling webFrame.setZoomFactor() unconditionally during preload on a hidden (`show: false`)
+// window triggers Electron #51972 (40.x–43.x), suppressing `ready-to-show` permanently.
+ipcRenderer.on(WindowIpcChannel.ApplyZoom, (_event, zoomFactor: unknown) => {
+  if (typeof zoomFactor === 'number' && Number.isFinite(zoomFactor) && zoomFactor > 0) {
+    webFrame.setZoomFactor(zoomFactor);
+  }
+});
 
 // 暴露安全的 API 到渲染进程
 contextBridge.exposeInMainWorld('electron', {
@@ -231,6 +355,8 @@ contextBridge.exposeInMainWorld('electron', {
     abortQuickAnswer: requestId => ipcRenderer.invoke(DesktopCompanionIpc.QuickAnswerAbort, requestId),
     requestPermission: permission => ipcRenderer.invoke(DesktopCompanionIpc.RequestPermission, permission),
     copyText: text => ipcRenderer.invoke(DesktopCompanionIpc.CopyText, text),
+    runContextAction: request => ipcRenderer.invoke(DesktopCompanionIpc.RunContextAction, request),
+    dismissContextClipboard: fingerprint => ipcRenderer.invoke(DesktopCompanionIpc.DismissContextClipboard, fingerprint),
     onChanged: callback => {
       const handler = (_event: Electron.IpcRendererEvent, state: DesktopCompanionState) => callback(state);
       ipcRenderer.on(DesktopCompanionIpc.Changed, handler);
@@ -247,6 +373,49 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(DesktopCompanionIpc.QuickAnswerEvent, handler);
     },
   } satisfies DesktopCompanionBridge,
+  ownership: {
+    getDetail: (target: OwnershipTarget) => ipcRenderer.invoke(OwnershipIpc.GetDetail, target),
+    preview: (target: OwnershipPreviewRequest) => ipcRenderer.invoke(OwnershipIpc.Preview, target),
+    commit: (input: OwnershipCommitRequest) => ipcRenderer.invoke(OwnershipIpc.Commit, input),
+    getResult: (input: { requestId: string }) => ipcRenderer.invoke(OwnershipIpc.GetResult, input),
+    onChanged: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on(OwnershipIpc.Changed, handler);
+      return () => ipcRenderer.removeListener(OwnershipIpc.Changed, handler);
+    },
+    getLegacySummary: () => ipcRenderer.invoke(OwnershipIpc.GetLegacySummary),
+    previewBatch: (request: OwnershipBatchPreviewRequest) => ipcRenderer.invoke(OwnershipIpc.PreviewBatch, request),
+    commitBatch: (input: OwnershipBatchCommitRequest) => ipcRenderer.invoke(OwnershipIpc.CommitBatch, input),
+    getBatchResult: (input: { requestId: string }) => ipcRenderer.invoke(OwnershipIpc.GetBatchResult, input),
+    dismissLegacyPrompt: (input: { accountGeneration: string }) => ipcRenderer.invoke(OwnershipIpc.DismissLegacyPrompt, input),
+    onBatchProgress: (listener: (event: OwnershipBatchProgressEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: OwnershipBatchProgressEvent) => listener(payload);
+      ipcRenderer.on(OwnershipIpc.BatchProgress, handler);
+      return () => ipcRenderer.removeListener(OwnershipIpc.BatchProgress, handler);
+    },
+  },
+  remote: {
+    readRequest: (request: RemoteReadRequest) => ipcRenderer.send(RemoteIpc.ReadRequest, request),
+    onReadEvent: (listener: (event: RemoteReadEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: RemoteReadEvent) => listener(value);
+      ipcRenderer.on(RemoteIpc.Reads, handler);
+      return () => ipcRenderer.removeListener(RemoteIpc.Reads, handler);
+    },
+    telemetry: (input: RemoteTelemetryUiInput) => ipcRenderer.send(RemoteTelemetryIpc.Ui, input),
+    state: (details?: boolean) => ipcRenderer.invoke(RemoteIpc.State, details),
+    desktopDelivery: (input: DesktopDeliveryRequest) => ipcRenderer.invoke(RemoteIpc.DesktopDelivery, input),
+    queryConnections: (input: RemoteConnectionsRequest) => ipcRenderer.invoke(RemoteIpc.Connections, input),
+    removeConnection: (input: RemoteConnectionRemoveRequest) => ipcRenderer.invoke(RemoteIpc.RemoveConnection, input),
+    resumeCurrentConnection: (input: RemoteConnectionResumeRequest) => ipcRenderer.invoke(RemoteIpc.ResumeConnection, input),
+    queryConnectionOperation: (input: RemoteConnectionOperationRequest) => ipcRenderer.invoke(RemoteIpc.ConnectionOperation, input),
+    onChanged: (listener: (state: RemoteSettingsState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: RemoteSettingsState) => listener(state);
+      ipcRenderer.on(RemoteIpc.Changed, handler);
+      return () => ipcRenderer.removeListener(RemoteIpc.Changed, handler);
+    },
+    configure: (input: RemoteConfigureRequest) => ipcRenderer.invoke(RemoteIpc.Configure, input),
+    decide: (requestId: string, decision: 'approve' | 'deny', expectedAccountEpoch: string) => ipcRenderer.invoke(RemoteIpc.Decide, requestId, decision, expectedAccountEpoch),
+  },
   platform: process.platform,
   arch: process.arch,
   store: {
@@ -256,8 +425,8 @@ contextBridge.exposeInMainWorld('electron', {
   },
   skills: {
     list: () => ipcRenderer.invoke('skills:list'),
-    setEnabled: (options: { id: string; enabled: boolean }) =>
-      ipcRenderer.invoke('skills:setEnabled', options),
+    setEnabled: (options: SetSkillEnabledRequest) =>
+      ipcRenderer.invoke(SkillIpcChannel.SetEnabled, options),
     delete: (id: string) => ipcRenderer.invoke('skills:delete', id),
     download: (source: string) => ipcRenderer.invoke('skills:download', source),
     upgrade: (skillId: string, downloadUrl: string) =>
@@ -288,6 +457,13 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   mcp: {
+    neteaseMail: {
+      getAvailability: (reference?: NeteaseMailConfirmationReference) => ipcRenderer.invoke(NeteaseMailIpc.Availability, reference),
+      authorize: (options?: NeteaseMailAuthorizationOptions) => ipcRenderer.invoke(NeteaseMailIpc.Authorize, options),
+      cancelAuthorization: () => ipcRenderer.invoke(NeteaseMailIpc.CancelAuthorization),
+      disconnect: () => ipcRenderer.invoke(NeteaseMailIpc.Disconnect),
+      resolveConfirmation: (request: NeteaseMailConfirmationRequest) => ipcRenderer.invoke(NeteaseMailIpc.ResolveConfirmation, request),
+    } satisfies NeteaseMailBridge,
     list: () => ipcRenderer.invoke(McpIpcChannel.List),
     create: (data: any) => ipcRenderer.invoke(McpIpcChannel.Create, data),
     update: (id: string, data: any) => ipcRenderer.invoke(McpIpcChannel.Update, id, data),
@@ -299,10 +475,27 @@ contextBridge.exposeInMainWorld('electron', {
     setEnabledByRegistryId: (options: { registryId: string; enabled: boolean }) =>
       ipcRenderer.invoke(McpIpcChannel.SetEnabledByRegistryId, options),
     retryLaunchResolution: (id: string) => ipcRenderer.invoke(McpIpcChannel.RetryLaunchResolution, id),
+    getToolStatus: (id: string) => ipcRenderer.invoke(McpIpcChannel.ToolStatus, id),
+    toolsReady: (id: string) => ipcRenderer.invoke(McpIpcChannel.ToolsReady, id),
     listTools: (request: McpToolDiscoveryRequest) => ipcRenderer.invoke(McpIpcChannel.ListTools, request),
     fetchMarketplace: () => ipcRenderer.invoke(McpIpcChannel.FetchMarketplace),
     connectQichacha: () => ipcRenderer.invoke(McpIpcChannel.ConnectQichacha),
     oauthLogin: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthLogin, id),
+    getWecomRecovery: () => ipcRenderer.invoke(McpIpcChannel.WecomRecovery),
+    onWecomRecoveryChanged: (callback: () => void) => {
+      const listener = () => callback();
+      ipcRenderer.on(McpIpcChannel.WecomRecoveryChanged, listener);
+      return () => ipcRenderer.removeListener(McpIpcChannel.WecomRecoveryChanged, listener);
+    },
+    connectCli: (id: string, restartInstall?: boolean) => ipcRenderer.invoke(McpIpcChannel.ConnectCli, id, restartInstall),
+    onCliConnectProgress: (callback: (progress: CliConnectProgress) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, progress: CliConnectProgress) => callback(progress);
+      ipcRenderer.on(McpIpcChannel.CliConnectProgress, listener);
+      return () => ipcRenderer.removeListener(McpIpcChannel.CliConnectProgress, listener);
+    },
+    cliAccountConnected: (id: string) => ipcRenderer.invoke(McpIpcChannel.CliAccountConnected, id),
+    cancelCli: (id: string) => ipcRenderer.invoke(McpIpcChannel.CancelCli, id),
+    manageGitHubRepositories: (id: string) => ipcRenderer.invoke(McpIpcChannel.ManageGitHubRepositories, id),
     oauthCancel: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthCancel, id),
     oauthLogout: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthLogout, id),
     oauthStatus: () => ipcRenderer.invoke(McpIpcChannel.OAuthStatus),
@@ -334,6 +527,11 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(SkinIpc.Apply, skinId, boundThemeId),
     bindTheme: (skinId: string, themeId: string): Promise<SkinBindThemeResponse> =>
       ipcRenderer.invoke(SkinIpc.BindTheme, skinId, themeId),
+    setBackdropVisibility: (
+      skinId: string,
+      visibility: SkinBackdropVisibility,
+    ): Promise<SkinSetBackdropVisibilityResponse> =>
+      ipcRenderer.invoke(SkinIpc.SetBackdropVisibility, skinId, visibility),
     deactivate: (): Promise<SkinDeactivateResponse> => ipcRenderer.invoke(SkinIpc.Deactivate),
     delete: (skinId: string): Promise<SkinDeleteResponse> => ipcRenderer.invoke(SkinIpc.Delete, skinId),
     onChanged: (callback: () => void) => {
@@ -428,6 +626,11 @@ contextBridge.exposeInMainWorld('electron', {
     isFullscreen: () => ipcRenderer.invoke(WindowIpcChannel.IsFullscreen),
     showSystemMenu: (position: { x: number; y: number }) =>
       ipcRenderer.send('window:showSystemMenu', position),
+    onZoomChanged: (callback: (payload: WindowZoomChangedPayload) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: WindowZoomChangedPayload) => callback(payload);
+      ipcRenderer.on(WindowIpcChannel.ZoomChanged, handler);
+      return () => ipcRenderer.removeListener(WindowIpcChannel.ZoomChanged, handler);
+    },
     onStateChanged: (
       callback: (state: {
         isMaximized: boolean;
@@ -447,18 +650,25 @@ contextBridge.exposeInMainWorld('electron', {
   generateSessionTitle: (request: GenerateSessionTitleRequest) =>
     ipcRenderer.invoke(CoworkIpcChannel.GenerateSessionTitle, request),
   getRecentCwds: (limit?: number) => ipcRenderer.invoke('get-recent-cwds', limit),
-  dsh: {
-    getState: () => ipcRenderer.invoke(DshIpcChannel.GetState),
-    getConfig: () => ipcRenderer.invoke(DshIpcChannel.GetConfig),
-    setEnabled: (enabled: boolean) => ipcRenderer.invoke(DshIpcChannel.SetEnabled, enabled),
-    openWorkbench: () => ipcRenderer.invoke(DshIpcChannel.OpenWorkbench),
-    stop: () => ipcRenderer.invoke(DshIpcChannel.Stop),
-  },
   decisionModel: {
     getConfig: () => ipcRenderer.invoke(DecisionModelIpcChannel.GetConfig),
     saveConfig: (update: DecisionModelConfigUpdate) => ipcRenderer.invoke(DecisionModelIpcChannel.SaveConfig, update),
     testConnection: (draft: DecisionModelConfigUpdate) =>
       ipcRenderer.invoke(DecisionModelIpcChannel.TestConnection, draft),
+    discoverModels: (draft: DecisionModelConfigUpdate) =>
+      ipcRenderer.invoke(DecisionModelIpcChannel.DiscoverModels, draft),
+  },
+  contextCleanup: {
+    scan: (options?: { idleDays?: number }) => ipcRenderer.invoke(ContextCleanupIpcChannel.Scan, options),
+    apply: (items: ContextCleanupTargetItem[]) => ipcRenderer.invoke(ContextCleanupIpcChannel.Apply, items),
+    undo: (undoToken: string) => ipcRenderer.invoke(ContextCleanupIpcChannel.Undo, undoToken),
+    dismiss: () => ipcRenderer.invoke(ContextCleanupIpcChannel.Dismiss),
+  },
+  providerModels: {
+    discover: (request: ProviderModelDiscoveryRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.Discover, request),
+    testConnection: (request: ProviderConnectionTestRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.TestConnection, request),
   },
   openclaw: {
     engine: {
@@ -500,10 +710,6 @@ contextBridge.exposeInMainWorld('electron', {
       }) => ipcRenderer.invoke(OpenClawSessionIpc.Patch, options),
     },
     browser: {
-      getStatus: (options?: { profile?: BrowserRuntimeProfile }) => ipcRenderer.invoke(BrowserIpc.GetStatus, options),
-      listProfiles: () => ipcRenderer.invoke(BrowserIpc.ListProfiles),
-      test: (options?: { profile?: BrowserRuntimeProfile }) => ipcRenderer.invoke(BrowserIpc.Test, options),
-      resetProfile: (options?: { profile?: BrowserRuntimeProfile }) => ipcRenderer.invoke(BrowserIpc.ResetProfile, options),
       getHostState: (request?: AgentBrowserHostRequest): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.GetHostState, request),
       setHostView: (request: AgentBrowserHostSetViewRequest): Promise<AgentBrowserHostResponse> =>
@@ -542,6 +748,13 @@ contextBridge.exposeInMainWorld('electron', {
         request: AgentBrowserCredentialSavePromptRequest,
       ): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.ResolveCredentialSavePrompt, request),
+      xLogin: (request: XLoginRequest): Promise<boolean> => ipcRenderer.invoke(BrowserIpc.XLogin, request),
+      sendXInput: (input: XPageInput) => ipcRenderer.send(BrowserIpc.XInput, input),
+      onXFrame: (callback: (frame: XPageFrame) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, frame: XPageFrame) => callback(frame);
+        ipcRenderer.on(BrowserIpc.XFrame, handler);
+        return () => ipcRenderer.removeListener(BrowserIpc.XFrame, handler);
+      },
       resolvePasskey: (request: BrowserPasskeyRequest): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.ResolvePasskey, request),
       onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => {
@@ -564,9 +777,27 @@ contextBridge.exposeInMainWorld('electron', {
       },
     },
     dataMigration: {
-      backup: () => ipcRenderer.invoke(DataMigrationIpc.Backup),
-      restore: () => ipcRenderer.invoke(DataMigrationIpc.Restore),
-      getLastRestoreResult: () => ipcRenderer.invoke(DataMigrationIpc.GetLastRestoreResult),
+      backup: () =>
+        ipcRenderer.invoke(DataMigrationIpc.Backup),
+      pickRestoreArchive: () =>
+        ipcRenderer.invoke(DataMigrationIpc.PickRestoreArchive),
+      preview: (request: DataMigrationPreviewRequest) =>
+        ipcRenderer.invoke(DataMigrationIpc.Preview, request),
+      restore: (request?: DataMigrationRestoreRequest) =>
+        ipcRenderer.invoke(DataMigrationIpc.Restore, request),
+      getLastRestoreResult: () =>
+        ipcRenderer.invoke(DataMigrationIpc.GetLastRestoreResult),
+      reinstallPlugins: (request: DataMigrationReinstallPluginsRequest) =>
+        ipcRenderer.invoke(DataMigrationIpc.ReinstallPlugins, request),
+      onProgress: (callback: (event: DataMigrationProgressEvent) => void) => {
+        const listener = (_event: Electron.IpcRendererEvent, payload: DataMigrationProgressEvent) => {
+          callback(payload);
+        };
+        ipcRenderer.on(DataMigrationIpc.Progress, listener);
+        return () => {
+          ipcRenderer.removeListener(DataMigrationIpc.Progress, listener);
+        };
+      },
     },
   },
   agents: {
@@ -589,6 +820,7 @@ contextBridge.exposeInMainWorld('electron', {
       workingDirectory?: string;
       icon?: string;
       skillIds?: string[];
+      subagentCollaborationMode?: SubagentCollaborationMode;
       subagentAllowAgentIds?: string[];
       source?: string;
       presetId?: string;
@@ -609,6 +841,7 @@ contextBridge.exposeInMainWorld('electron', {
         workingDirectory?: string;
         icon?: string;
         skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
         subagentAllowAgentIds?: string[];
         enabled?: boolean;
         pinned?: boolean;
@@ -617,6 +850,35 @@ contextBridge.exposeInMainWorld('electron', {
     ) => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Update, id, updates);
       return result?.success ? result.agent : null;
+    },
+    updateWithResult: async (
+      id: string,
+      updates: {
+        name?: string;
+        description?: string;
+        systemPrompt?: string;
+        identity?: string;
+        model?: string;
+        modelSelectionMode?: AgentModelSelectionMode;
+        thinkingLevel?: string;
+        workingDirectory?: string;
+        icon?: string;
+        skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
+        subagentAllowAgentIds?: string[];
+        enabled?: boolean;
+        pinned?: boolean;
+        sortOrder?: number | null;
+      },
+    ) => {
+      const result = await ipcRenderer.invoke(AgentIpcChannel.Update, id, updates);
+      if (result?.success && result.agent) {
+        return { success: true as const, agent: result.agent };
+      }
+      return {
+        success: false as const,
+        error: typeof result?.error === 'string' && result.error.trim() ? result.error : undefined,
+      };
     },
     reorder: async (agentIds: string[]) => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Reorder, agentIds);
@@ -633,6 +895,31 @@ contextBridge.exposeInMainWorld('electron', {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Delete, id);
       return result?.success ? result.deleted : false;
     },
+    generateDraft: async (request: GenerateAgentDraftRequest): Promise<GenerateAgentDraftResult> => {
+      const result = await ipcRenderer.invoke(AgentIpcChannel.GenerateDraft, request);
+      if (result && typeof result === 'object' && 'success' in result) {
+        return result as GenerateAgentDraftResult;
+      }
+      return {
+        success: false,
+        errorCode: AgentDraftErrorCode.RequestFailed,
+        error: 'Failed to generate agent draft',
+      };
+    },
+    cancelDraft: async (requestId: string): Promise<boolean> => {
+      return Boolean(await ipcRenderer.invoke(AgentIpcChannel.CancelDraft, requestId));
+    },
+    onDraftChunk: (callback: (chunk: AgentDraftStreamChunk) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, chunk: AgentDraftStreamChunk) => {
+        if (chunk && typeof chunk.requestId === 'string') {
+          callback(chunk);
+        }
+      };
+      ipcRenderer.on(AgentIpcChannel.GenerateDraftChunk, listener);
+      return () => {
+        ipcRenderer.removeListener(AgentIpcChannel.GenerateDraftChunk, listener);
+      };
+    },
     presets: async () => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Presets);
       return result?.success ? result.presets : [];
@@ -647,13 +934,16 @@ contextBridge.exposeInMainWorld('electron', {
       if (!result?.success) throw new Error(result?.error || 'Failed to load expert catalog');
       return result.catalog;
     },
+    upgradePreset: (agentId: string, revision: number) => ipcRenderer.invoke(AgentIpcChannel.UpgradePreset, agentId, revision),
+    dismissPresetUpdate: (agentId: string, revision: number) => ipcRenderer.invoke(AgentIpcChannel.DismissPresetUpdate, agentId, revision),
+    isExpertBusy: (agentId: string) => ipcRenderer.invoke(AgentIpcChannel.IsExpertBusy, agentId),
     addPreset: async (presetId: string, modelSelection?: AgentModelSelection) => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.AddPreset, presetId, modelSelection);
       if (!result?.success) throw new Error(result?.error || 'Failed to add preset agent');
       return result.agent;
     },
-    onChanged: (callback: () => void) => {
-      const handler = () => callback();
+    onChanged: (callback: (modelChangedAgentId?: string) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, modelChangedAgentId?: string) => callback(modelChangedAgentId);
       ipcRenderer.on(AgentIpcChannel.Changed, handler);
       return () => ipcRenderer.removeListener(AgentIpcChannel.Changed, handler);
     },
@@ -661,12 +951,16 @@ contextBridge.exposeInMainWorld('electron', {
   cowork: {
     // Session management
     startSession: (options: {
+      submissionId?: string;
+      pptCover?: PptCoverRequest;
       analytics?: UsageContext;
       prompt: string;
       cwd?: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       title?: string;
       activeSkillIds?: string[];
+      exampleConnectorId?: string;
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
       kitIds?: string[];
@@ -677,8 +971,11 @@ contextBridge.exposeInMainWorld('electron', {
       agentId?: string;
       modelOverride?: string;
       modelPresetId?: ModelPresetId;
+      dshAgentPreset?: string;
       thinkingLevel?: string;
+      localInput?: import('../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection; mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
     }) => ipcRenderer.invoke(CoworkIpcChannel.SessionStart, options),
     editMessage: (request: import('../shared/cowork/messageEdit').CoworkMessageEditRequest) => ipcRenderer.invoke(CoworkIpcChannel.EditMessage, request),
@@ -687,10 +984,13 @@ contextBridge.exposeInMainWorld('electron', {
     recoverMessageEdit: (request: { sessionId: string; operationId: string }) => ipcRenderer.invoke(CoworkIpcChannel.RecoverMessageEdit, request),
     switchMessageVersion: (request: import('../shared/cowork/messageEdit').CoworkMessageVersionSwitchRequest) => ipcRenderer.invoke(CoworkIpcChannel.SwitchMessageVersion, request),
     continueSession: (options: {
+      retryMessageId?: string;
+      submissionId?: string;
       analytics?: UsageContext;
       sessionId: string;
       prompt: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       activeSkillIds?: string[];
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
@@ -699,7 +999,9 @@ contextBridge.exposeInMainWorld('electron', {
       resolvedKitCapabilities?: ResolvedKitCapabilities;
       selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+      localInput?: import('../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
       mediaReferences?: Array<{
         token: string;
@@ -717,10 +1019,66 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubmitBtw, options),
     abortBtw: (options: CoworkBtwAbortRequest): Promise<CoworkBtwAbortResponse> =>
       ipcRenderer.invoke(CoworkIpcChannel.AbortBtw, options),
-    submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) =>
+    sideChat: {
+      list: (options: { parentSessionId: string }): Promise<CoworkSideChatListResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.List, options),
+      get: (options: { sideChatId: string }): Promise<CoworkSideChatGetResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Get, options),
+      create: (options: CoworkSideChatCreateRequest): Promise<CoworkSideChatCreateResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Create, options),
+      sendMessage: (options: CoworkSideChatSendRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.SendMessage, options),
+      stop: (options: CoworkSideChatStopRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Stop, options),
+      rename: (options: CoworkSideChatRenameRequest): Promise<CoworkSideChatRenameResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Rename, options),
+      delete: (options: CoworkSideChatDeleteRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Delete, options),
+      promote: (options: CoworkSideChatPromoteRequest): Promise<CoworkSideChatPromoteResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Promote, options),
+      respondPermission: (options: CoworkSideChatRespondPermissionRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.RespondPermission, options),
+      onStreamMessage: (callback: (data: CoworkSideChatStreamMessageEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamMessageEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamMessage, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamMessage, handler);
+      },
+      onStreamMessageUpdate: (callback: (data: CoworkSideChatStreamMessageUpdateEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamMessageUpdateEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamMessageUpdate, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamMessageUpdate, handler);
+      },
+      onStreamStatus: (callback: (data: CoworkSideChatStreamStatusEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamStatusEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamStatus, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamStatus, handler);
+      },
+      onStreamMetaChanged: (callback: (data: CoworkSideChatStreamMetaChangedEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamMetaChangedEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamMetaChanged, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamMetaChanged, handler);
+      },
+      onStreamPermission: (callback: (data: CoworkSideChatPermissionRequest) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatPermissionRequest) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamPermission, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamPermission, handler);
+      },
+      onStreamPermissionResolved: (callback: (data: CoworkSideChatStreamPermissionResolvedEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamPermissionResolvedEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamPermissionResolved, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamPermissionResolved, handler);
+      },
+    },
+    submitSteer: (options: CoworkSteerRequest) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubmitSteer, options),
     runGoalCommand: (options: { sessionId: string; command: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GoalCommand, options),
+    runGoalAction: (options: CoworkGoalActionRequest) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GoalAction, options),
+    setPlanMode: (options: { sessionId: string; active: boolean }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SetPlanMode, options),
+    hydrateSessionModes: (options: { sessionId: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.HydrateSessionModes, options),
     refreshTurnUsage: (options: { sessionId: string; messageId: string }): Promise<CoworkTurnUsage | null> =>
       ipcRenderer.invoke(CoworkIpcChannel.RefreshTurnUsage, options),
     stopSession: (sessionId: string) =>
@@ -730,8 +1088,12 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.DeleteSessions, sessionIds),
     setSessionPinned: (options: { sessionId: string; pinned: boolean }) =>
       ipcRenderer.invoke('cowork:session:pin', options),
+    reorderPinnedSessions: (options: { sessionIds: string[] }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.RenameSession, options),
+    continueLegacySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.ContinueLegacySession, id, token),
+    createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -748,8 +1110,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.OpenSessionFromNotificationReady),
     remoteManaged: (sessionId: string) =>
       ipcRenderer.invoke('cowork:session:remoteManaged', sessionId),
-    listSessions: (options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string }) =>
-      ipcRenderer.invoke('cowork:session:list', options),
+    listSessions: (options?: CoworkSessionListOptions) => ipcRenderer.invoke(CoworkIpcChannel.ListSessions, options),
     getSessionMessages: (options: { sessionId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke('cowork:session:getMessages', options),
     getSessionSearchMessages: (options: {
@@ -768,8 +1129,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.GetSessionMessageRailIndex, sessionId),
     getContextUsage: (sessionId: string) =>
       ipcRenderer.invoke('cowork:session:contextUsage', sessionId),
-    compactContext: (sessionId: string) =>
-      ipcRenderer.invoke('cowork:session:compactContext', sessionId),
+    compactContext: (sessionId: string, startedAt?: number) =>
+      ipcRenderer.invoke(CoworkIpcChannel.CompactSessionContext, sessionId, startedAt),
     exportResultImage: (options: {
       rect: { x: number; y: number; width: number; height: number };
       defaultFileName?: string;
@@ -805,7 +1166,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.CancelMediaTask, taskId),
 
     // Permission handling
-    respondToPermission: (options: { requestId: string; result: any }) =>
+    listPendingPermissions: () => ipcRenderer.invoke(CoworkIpcChannel.PermissionList),
+    respondToPermission: (options: { requestId: string; result: any; submissionId?: string; expectedVersion?: string; operationDigest?: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.PermissionRespond, options),
 
     // Configuration
@@ -813,7 +1175,7 @@ contextBridge.exposeInMainWorld('electron', {
     setConfig: (config: {
       workingDirectory?: string;
       executionMode?: 'auto' | 'local' | 'sandbox';
-      agentEngine?: 'openclaw';
+      agentEngine?: 'dsh';
       memoryEnabled?: boolean;
       memoryImplicitUpdateEnabled?: boolean;
       memoryLlmJudgeEnabled?: boolean;
@@ -836,30 +1198,39 @@ contextBridge.exposeInMainWorld('electron', {
     getTempStorageUsage: () => ipcRenderer.invoke(CoworkIpcChannel.TempStorageUsage),
     cleanTempStorage: (options?: { cwds?: string[] }) =>
       ipcRenderer.invoke(CoworkIpcChannel.TempStorageClean, options),
-    listMemoryEntries: (input: {
+    listMemoryEntries: (input?: {
+      agentId?: string;
       query?: string;
-      status?: 'created' | 'stale' | 'deleted' | 'all';
+      status?: CoworkMemoryStatusFilter;
       includeDeleted?: boolean;
       limit?: number;
       offset?: number;
-    }) => ipcRenderer.invoke('cowork:memory:listEntries', input),
-    createMemoryEntry: (input: { text: string; confidence?: number; isExplicit?: boolean }) =>
-      ipcRenderer.invoke('cowork:memory:createEntry', input),
+    }) => ipcRenderer.invoke(CoworkIpcChannel.MemoryListEntries, input),
+    createMemoryEntry: (input: {
+      agentId?: string;
+      text: string;
+      section?: string;
+      confidence?: number;
+      isExplicit?: boolean;
+    }) => ipcRenderer.invoke(CoworkIpcChannel.MemoryCreateEntry, input),
     updateMemoryEntry: (input: {
+      agentId?: string;
       id: string;
       text?: string;
       confidence?: number;
-      status?: 'created' | 'stale' | 'deleted';
+      status?: CoworkMemoryStatus;
       isExplicit?: boolean;
-    }) => ipcRenderer.invoke('cowork:memory:updateEntry', input),
-    deleteMemoryEntry: (input: { id: string }) =>
-      ipcRenderer.invoke('cowork:memory:deleteEntry', input),
-    getMemoryStats: () => ipcRenderer.invoke('cowork:memory:getStats'),
-    readMemoryFileRaw: () => ipcRenderer.invoke(CoworkIpcChannel.MemoryReadRaw),
-    writeMemoryFileRaw: (input: { content: string }) =>
+    }) => ipcRenderer.invoke(CoworkIpcChannel.MemoryUpdateEntry, input),
+    deleteMemoryEntry: (input: { agentId?: string; id: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MemoryDeleteEntry, input),
+    deleteMemoryEntries: (input: { agentId?: string; ids: string[] }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MemoryDeleteEntries, input),
+    getMemoryStats: (options?: { agentId?: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MemoryGetStats, options),
+    readMemoryFileRaw: (options?: { agentId?: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MemoryReadRaw, options),
+    writeMemoryFileRaw: (input: { agentId?: string; content: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.MemoryWriteRaw, input),
-    getDreamingStatus: () => ipcRenderer.invoke('cowork:dreaming:status'),
-    getDreamDiary: () => ipcRenderer.invoke('cowork:dreaming:diary'),
     readBootstrapFile: (filename: string, options?: { agentId?: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.BootstrapRead, filename, options),
     writeBootstrapFile: (filename: string, content: string, options?: { agentId?: string }) =>
@@ -895,6 +1266,13 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(CoworkIpcChannel.MediaStatusPollUpdate, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.MediaStatusPollUpdate, handler);
     },
+    getSubmissionReceipt: (sessionId: string, submissionId: string) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GetSubmissionReceipt, sessionId, submissionId),
+    onStreamSubmissionAccepted: (callback: (data: { sessionId: string; requestId: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; requestId: string }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+    },
     onStreamSessionStatus: (callback: (data: { sessionId: string; status: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; status: string }) => callback(data);
       ipcRenderer.on('cowork:stream:sessionStatus', handler);
@@ -910,12 +1288,17 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(CoworkIpcChannel.StreamGoal, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamGoal, handler);
     },
+    onStreamPlan: (callback: (data: { sessionId: string; plan: CoworkPlanState }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; plan: CoworkPlanState }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamPlan, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPlan, handler);
+    },
     onStreamTurnUsage: (
-      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage }) => void,
+      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
     ) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
-        data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage },
+        data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null },
       ) => callback(data);
       ipcRenderer.on(CoworkIpcChannel.StreamTurnUsage, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamTurnUsage, handler);
@@ -931,16 +1314,21 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamBtwResult, handler);
     },
     onStreamContextMaintenance: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => {
-      const handler = (_event: any, data: { sessionId: string; active: boolean }) => callback(data);
-      ipcRenderer.on('cowork:stream:contextMaintenance', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:contextMaintenance', handler);
+      const handler = (_event: Electron.IpcRendererEvent, data: ContextMaintenanceEvent) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamContextMaintenance, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamContextMaintenance, handler);
     },
     onStreamPermission: (callback: (data: { sessionId: string; request: any }) => void) => {
       const handler = (_event: any, data: { sessionId: string; request: any }) => callback(data);
-      ipcRenderer.on('cowork:stream:permission', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:permission', handler);
+      ipcRenderer.on(CoworkIpcChannel.StreamPermission, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPermission, handler);
+    },
+    onStreamPermissionState: (callback: (data: { sessionId: string; state: ApprovalState }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; state: ApprovalState }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamPermissionState, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPermissionState, handler);
     },
     getPendingQuestions: () => ipcRenderer.invoke(CoworkIpcChannel.GetPendingQuestions),
     mediaConfirmation: (command: import('../shared/media/confirmation').MediaConfirmationCommand) =>
@@ -951,12 +1339,12 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPermissionDismiss, handler);
     },
     onStreamComplete: (
-      callback: (data: { sessionId: string; claudeSessionId: string | null }) => void,
+      callback: (data: { sessionId: string; claudeSessionId: string | null; remoteRunId?: string }) => void,
     ) => {
-      const handler = (_event: any, data: { sessionId: string; claudeSessionId: string | null }) =>
+      const handler = (_event: any, data: { sessionId: string; claudeSessionId: string | null; remoteRunId?: string }) =>
         callback(data);
-      ipcRenderer.on('cowork:stream:complete', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:complete', handler);
+      ipcRenderer.on(CoworkIpcChannel.StreamComplete, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamComplete, handler);
     },
     onStreamError: (callback: (data: { sessionId: string; error: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; error: string }) => callback(data);
@@ -1006,8 +1394,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke('dialog:readFileAsDataUrl', filePath),
     statFile: (filePath: string) =>
       ipcRenderer.invoke(DialogIpc.StatFile, filePath),
-    readTextFile: (filePath: string) =>
-      ipcRenderer.invoke(DialogIpc.ReadTextFile, filePath),
+    readTextFile: (filePath: string, validateText?: boolean) =>
+      ipcRenderer.invoke(DialogIpc.ReadTextFile, filePath, undefined, validateText),
     saveFileCopy: (filePath: string) =>
       ipcRenderer.invoke(DialogIpc.SaveFileCopy, filePath),
     generateThumbnail: (request: import('../shared/library/thumbnail').LibraryThumbnailGenerateRequest) =>
@@ -1043,6 +1431,24 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(ClipboardIpc.WriteImageFromFile, filePath),
     writeImageFromDataUrl: (dataUrl: string) =>
       ipcRenderer.invoke(ClipboardIpc.WriteImageFromDataUrl, dataUrl),
+  },
+  attachments: {
+    stageFromPath: (request: StageFromPathRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromPath, request),
+    stageFromClipboard: (request?: StageFromClipboardRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromClipboard, request),
+    stageFromBytes: (request: StageFromBytesRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromBytes, request),
+    discardStaged: (request: DiscardStagedRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.DiscardStaged, request),
+    readDurableImage: (request: ReadDurableImageRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.ReadDurableImage, request),
+    resolveDurableFilePath: (ref: DshFileAttachmentRef) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.ResolveDurableFilePath, ref),
+    openPermissionSettings: (request: OpenAttachmentPermissionSettingsRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.OpenPermissionSettings, request),
+    pickAccessibleFile: (request?: PickAccessibleFileRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.PickAccessibleFile, request),
   },
   htmlShare: {
     createFromHtmlFile: (options: {
@@ -1198,6 +1604,7 @@ contextBridge.exposeInMainWorld('electron', {
   artifact: {
     imageEditing: createImageEditingBridge(ipcRenderer),
     office: createOfficeBridges(ipcRenderer),
+    wordPanel: createWordPanelBridge(ipcRenderer),
     markdown: {
       read: (filePath: string) => ipcRenderer.invoke(MarkdownFileIpc.Read, filePath),
       save: (request: SaveMarkdownFileRequest) => ipcRenderer.invoke(MarkdownFileIpc.Save, request),
@@ -1211,6 +1618,14 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(ArtifactPreviewIpc.FileChanged, handler);
       return () => {
         ipcRenderer.removeListener(ArtifactPreviewIpc.FileChanged, handler);
+      };
+    },
+    onBrowserWindowOpen: (callback: (data: ArtifactBrowserWindowOpenEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: ArtifactBrowserWindowOpenEvent) =>
+        callback(data);
+      ipcRenderer.on(ArtifactPreviewIpc.BrowserWindowOpen, handler);
+      return () => {
+        ipcRenderer.removeListener(ArtifactPreviewIpc.BrowserWindowOpen, handler);
       };
     },
     createPreviewSession: (filePath: string) =>
@@ -1243,6 +1658,14 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(ArtifactPreviewIpc.DeleteBrowserAnnotationBatchAssets, input),
     listLocalWebServices: (options?: ListLocalWebServicesOptions) =>
       ipcRenderer.invoke(LocalWebServicesIpc.List, options) as Promise<LocalWebService[]>,
+    createBlankDocument: (request: CreateBlankDocumentRequest) =>
+      ipcRenderer.invoke(ArtifactWorkspaceIpc.CreateBlankDocument, request) as Promise<CreateBlankDocumentResponse>,
+    probeGitWorkspace: (request?: ProbeGitWorkspaceRequest) =>
+      ipcRenderer.invoke(ArtifactWorkspaceIpc.ProbeGitWorkspace, request ?? {}) as Promise<ProbeGitWorkspaceResponse>,
+    renameFile: (request: RenameArtifactFileRequest) =>
+      ipcRenderer.invoke(ArtifactWorkspaceIpc.RenameFile, request) as Promise<RenameArtifactFileResponse>,
+    listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) =>
+      ipcRenderer.invoke(ArtifactWorkspaceIpc.ListDirectory, request ?? {}) as Promise<ListWorkspaceDirectoryResponse>,
   },
   autoLaunch: {
     get: () => ipcRenderer.invoke(AppSettingsIpc.GetAutoLaunch),
@@ -1278,6 +1701,9 @@ contextBridge.exposeInMainWorld('electron', {
   subscriptionTrial: {
     status: () => ipcRenderer.invoke(SubscriptionTrialIpc.Status),
   },
+  accountMenuMore: {
+    get: () => ipcRenderer.invoke(AccountMenuMoreIpc.Get),
+  },
   activity: {
     getSlot: (input: ActivityHostGetSlotInput) =>
       ipcRenderer.invoke(ActivityIpc.HostGetSlot, input),
@@ -1300,35 +1726,6 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(AppUpdateIpc.StateChanged, handler);
     },
   },
-  plugins: {
-    list: () => ipcRenderer.invoke('plugins:list'),
-    detect: () => ipcRenderer.invoke('plugins:detect'),
-    sync: () => ipcRenderer.invoke('plugins:sync'),
-    install: (params: {
-      source: 'npm' | 'clawhub' | 'git' | 'local';
-      spec: string;
-      registry?: string;
-      version?: string;
-    }) => ipcRenderer.invoke('plugins:install', params),
-    uninstall: (pluginId: string) => ipcRenderer.invoke('plugins:uninstall', pluginId),
-    setEnabled: (pluginId: string, enabled: boolean) =>
-      ipcRenderer.invoke('plugins:set-enabled', pluginId, enabled),
-    getConfigSchema: (pluginId: string) =>
-      ipcRenderer.invoke('plugins:get-config-schema', pluginId),
-    saveConfig: (pluginId: string, config: Record<string, unknown>) =>
-      ipcRenderer.invoke('plugins:save-config', pluginId, config),
-    batchSave: (changes: {
-      toggles?: Array<{ pluginId: string; enabled: boolean }>;
-      configs?: Array<{ pluginId: string; config: Record<string, unknown> }>;
-    }) => ipcRenderer.invoke('plugins:batch-save', changes),
-    checkUpdates: (pluginIds?: string[]) => ipcRenderer.invoke('plugins:check-updates', pluginIds),
-    update: (pluginId: string) => ipcRenderer.invoke('plugins:update', pluginId),
-    onInstallLog: (callback: (line: string) => void) => {
-      const handler = (_event: any, line: string) => callback(line);
-      ipcRenderer.on('plugins:install-log', handler);
-      return () => ipcRenderer.removeListener('plugins:install-log', handler);
-    },
-  },
   log: {
     getPath: () => ipcRenderer.invoke('log:getPath'),
     openFolder: () => ipcRenderer.invoke('log:openFolder'),
@@ -1338,141 +1735,141 @@ contextBridge.exposeInMainWorld('electron', {
   },
   im: {
     // Configuration
-    getConfig: () => ipcRenderer.invoke('im:config:get'),
+    getConfig: () => ipcRenderer.invoke(ImIpcChannel.ConfigGet),
     setConfig: (
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:config:set', config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.ConfigSet, config, options),
     syncConfig: () => ipcRenderer.invoke('im:config:sync'),
 
     // Gateway control
-    startGateway: (platform: Platform) => ipcRenderer.invoke('im:gateway:start', platform),
-    stopGateway: (platform: Platform) => ipcRenderer.invoke('im:gateway:stop', platform),
+    startGateway: (platform: Platform) => ipcRenderer.invoke(ImIpcChannel.GatewayStart, platform),
+    stopGateway: (platform: Platform) => ipcRenderer.invoke(ImIpcChannel.GatewayStop, platform),
     testGateway: (platform: Platform, configOverride?: any) =>
-      ipcRenderer.invoke('im:gateway:test', platform, configOverride),
+      ipcRenderer.invoke(ImIpcChannel.GatewayTest, platform, configOverride),
 
     // Status
-    getStatus: () => ipcRenderer.invoke('im:status:get'),
+    getStatus: () => ipcRenderer.invoke(ImIpcChannel.StatusGet),
     getLocalIp: () => ipcRenderer.invoke('im:getLocalIp') as Promise<string>,
     // OpenClaw config schema
     getOpenClawConfigSchema: () => ipcRenderer.invoke('im:openclaw:config-schema'),
 
     // Weixin QR login
-    weixinQrLoginStart: () => ipcRenderer.invoke('im:weixin:qr-login-start'),
+    weixinQrLoginStart: () => ipcRenderer.invoke(ImIpcChannel.WeixinQrLoginStart),
     weixinQrLoginWait: (sessionKey?: string) =>
-      ipcRenderer.invoke('im:weixin:qr-login-wait', sessionKey),
+      ipcRenderer.invoke(ImIpcChannel.WeixinQrLoginWait, sessionKey),
 
     // POPO QR login
-    popoQrLoginStart: () => ipcRenderer.invoke('im:popo:qr-login-start'),
-    popoQrLoginPoll: (taskToken: string) => ipcRenderer.invoke('im:popo:qr-login-poll', taskToken),
+    popoQrLoginStart: () => ipcRenderer.invoke(ImIpcChannel.PopoQrLoginStart),
+    popoQrLoginPoll: (taskToken: string) => ipcRenderer.invoke(ImIpcChannel.PopoQrLoginPoll, taskToken),
 
     // POPO Multi-Instance
-    addPopoInstance: (name: string) => ipcRenderer.invoke('im:popo:instance:add', name),
+    addPopoInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.PopoInstanceAdd, name),
     deletePopoInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:popo:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.PopoInstanceDelete, instanceId),
     setPopoInstanceConfig: (
       instanceId: string,
       config: Record<string, unknown>,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:popo:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.PopoInstanceConfigSet, instanceId, config, options),
 
     // Pairing
-    listPairingRequests: (platform: string) => ipcRenderer.invoke('im:pairing:list', platform),
+    listPairingRequests: (platform: string) => ipcRenderer.invoke(ImIpcChannel.PairingList, platform),
     approvePairingCode: (platform: string, code: string) =>
-      ipcRenderer.invoke('im:pairing:approve', platform, code),
+      ipcRenderer.invoke(ImIpcChannel.PairingApprove, platform, code),
     rejectPairingRequest: (platform: string, code: string) =>
-      ipcRenderer.invoke('im:pairing:reject', platform, code),
+      ipcRenderer.invoke(ImIpcChannel.PairingReject, platform, code),
 
     // DingTalk Multi-Instance
-    addDingTalkInstance: (name: string) => ipcRenderer.invoke('im:dingtalk:instance:add', name),
+    addDingTalkInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.DingTalkInstanceAdd, name),
     deleteDingTalkInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:dingtalk:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.DingTalkInstanceDelete, instanceId),
     setDingTalkInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:dingtalk:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.DingTalkInstanceConfigSet, instanceId, config, options),
 
     // NIM Multi-Instance
-    addNimInstance: (name: string) => ipcRenderer.invoke('im:nim:instance:add', name),
+    addNimInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.NimInstanceAdd, name),
     deleteNimInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:nim:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.NimInstanceDelete, instanceId),
     setNimInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
     ) =>
-      ipcRenderer.invoke('im:nim:instance:config:set', instanceId, config, options),
+      ipcRenderer.invoke(ImIpcChannel.NimInstanceConfigSet, instanceId, config, options),
     nimQrLoginStart: () => ipcRenderer.invoke(NimQrLoginIpc.Start),
     nimQrLoginPoll: (uuid: string) => ipcRenderer.invoke(NimQrLoginIpc.Poll, uuid),
 
     // QQ Multi-Instance
-    addQQInstance: (name: string) => ipcRenderer.invoke('im:qq:instance:add', name),
+    addQQInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.QQInstanceAdd, name),
     deleteQQInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:qq:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.QQInstanceDelete, instanceId),
     setQQInstanceConfig: (instanceId: string, config: any, options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean }) =>
-      ipcRenderer.invoke('im:qq:instance:config:set', instanceId, config, options),
+      ipcRenderer.invoke(ImIpcChannel.QQInstanceConfigSet, instanceId, config, options),
 
     // Feishu Multi-Instance
-    addFeishuInstance: (name: string) => ipcRenderer.invoke('im:feishu:instance:add', name),
+    addFeishuInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.FeishuInstanceAdd, name),
     deleteFeishuInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:feishu:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.FeishuInstanceDelete, instanceId),
     setFeishuInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:feishu:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.FeishuInstanceConfigSet, instanceId, config, options),
 
     // Email Multi-Instance
-    addEmailInstance: (name: string) => ipcRenderer.invoke('im:email:instance:add', name),
+    addEmailInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.EmailInstanceAdd, name),
     deleteEmailInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:email:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.EmailInstanceDelete, instanceId),
     setEmailInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:email:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.EmailInstanceConfigSet, instanceId, config, options),
 
     // WeCom Multi-Instance
-    addWecomInstance: (name: string) => ipcRenderer.invoke('im:wecom:instance:add', name),
+    addWecomInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.WecomInstanceAdd, name),
     deleteWecomInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:wecom:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.WecomInstanceDelete, instanceId),
     setWecomInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:wecom:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.WecomInstanceConfigSet, instanceId, config, options),
 
     // Telegram Multi-Instance
-    addTelegramInstance: (name: string) => ipcRenderer.invoke('im:telegram:instance:add', name),
+    addTelegramInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.TelegramInstanceAdd, name),
     deleteTelegramInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:telegram:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.TelegramInstanceDelete, instanceId),
     setTelegramInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:telegram:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.TelegramInstanceConfigSet, instanceId, config, options),
 
     // Discord Multi-Instance
-    addDiscordInstance: (name: string) => ipcRenderer.invoke('im:discord:instance:add', name),
+    addDiscordInstance: (name: string) => ipcRenderer.invoke(ImIpcChannel.DiscordInstanceAdd, name),
     deleteDiscordInstance: (instanceId: string) =>
-      ipcRenderer.invoke('im:discord:instance:delete', instanceId),
+      ipcRenderer.invoke(ImIpcChannel.DiscordInstanceDelete, instanceId),
     setDiscordInstanceConfig: (
       instanceId: string,
       config: any,
       options?: { syncGateway?: boolean; restartGatewayIfRunning?: boolean; markRestartOnSave?: boolean },
-    ) => ipcRenderer.invoke('im:discord:instance:config:set', instanceId, config, options),
+    ) => ipcRenderer.invoke(ImIpcChannel.DiscordInstanceConfigSet, instanceId, config, options),
 
     // Event listeners
     onStatusChange: (callback: (status: any) => void) => {
       const handler = (_event: any, status: any) => callback(status);
-      ipcRenderer.on('im:status:change', handler);
-      return () => ipcRenderer.removeListener('im:status:change', handler);
+      ipcRenderer.on(ImIpcChannel.StatusChange, handler);
+      return () => ipcRenderer.removeListener(ImIpcChannel.StatusChange, handler);
     },
     onMessageReceived: (callback: (message: any) => void) => {
       const handler = (_event: any, message: any) => callback(message);
-      ipcRenderer.on('im:message:received', handler);
-      return () => ipcRenderer.removeListener('im:message:received', handler);
+      ipcRenderer.on(ImIpcChannel.MessageReceived, handler);
+      return () => ipcRenderer.removeListener(ImIpcChannel.MessageReceived, handler);
     },
   },
   scheduledTasks: {
@@ -1481,7 +1878,8 @@ contextBridge.exposeInMainWorld('electron', {
     get: (id: string) => ipcRenderer.invoke(ScheduledTaskIpc.Get, id),
     create: (input: any) => ipcRenderer.invoke(ScheduledTaskIpc.Create, input),
     update: (id: string, input: any) => ipcRenderer.invoke(ScheduledTaskIpc.Update, id, input),
-    delete: (id: string) => ipcRenderer.invoke(ScheduledTaskIpc.Delete, id),
+    delete: (id: string, options?: DeleteScheduledTaskOptions) =>
+      ipcRenderer.invoke(ScheduledTaskIpc.Delete, id, options),
     toggle: (id: string, enabled: boolean) =>
       ipcRenderer.invoke(ScheduledTaskIpc.Toggle, id, enabled),
 
@@ -1495,9 +1893,16 @@ contextBridge.exposeInMainWorld('electron', {
     listRuns: (taskId: string, limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListRuns, taskId, limit, offset, filter),
     countRuns: (taskId: string) => ipcRenderer.invoke(ScheduledTaskIpc.CountRuns, taskId),
+    runFollowUp: (input: RunFollowUpRequest) => ipcRenderer.invoke(ScheduledTaskIpc.RunFollowUp, input),
+    runNotices: (readIds?: string[]) => ipcRenderer.invoke(ScheduledTaskIpc.RunNotices, readIds),
+    getStorageSummary: () => ipcRenderer.invoke(ScheduledTaskIpc.GetStorageSummary),
+    cleanStorage: () => ipcRenderer.invoke(ScheduledTaskIpc.CleanStorage),
+    getRetentionPolicy: () => ipcRenderer.invoke(ScheduledTaskIpc.GetRetentionPolicy),
+    setRetentionPolicy: (policy: ScheduledTaskRetentionPolicy) =>
+      ipcRenderer.invoke(ScheduledTaskIpc.SetRetentionPolicy, policy),
     listAllRuns: (limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListAllRuns, limit, offset, filter),
-    resolveSession: (input: string | { sessionId?: string | null; sessionKey?: string | null }) =>
+    resolveSession: (input: string | ScheduledRunSessionRequest) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ResolveSession, input),
 
     // Delivery channels
@@ -1528,7 +1933,7 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   networkStatus: {
-    send: (status: 'online' | 'offline') => ipcRenderer.send('network:status-change', status),
+    send: (status: NetworkStatus) => ipcRenderer.send(NetworkIpcChannel.StatusChange, status),
   },
   modelContextWindows: {
     get: (request: ModelContextWindowRequest) => ipcRenderer.invoke(ModelContextWindowIpc.Get, request),
@@ -1541,10 +1946,12 @@ contextBridge.exposeInMainWorld('electron', {
     selectSession: (sessionId: string, presetId: ModelPresetId, thinkingLevel?: ModelThinkingLevel) => ipcRenderer.invoke(ModelPresetIpc.SelectSession, sessionId, presetId, thinkingLevel),
   },
   auth: {
+    getAccessState: (): Promise<AuthAccessState> => ipcRenderer.invoke(AuthIpcChannel.GetAccessState),
     login: (loginUrl?: string) => ipcRenderer.invoke(AuthIpcChannel.Login, { loginUrl }),
     cancelLogin: () => ipcRenderer.invoke(AuthIpcChannel.CancelLogin),
     exchange: (code: string) => ipcRenderer.invoke(AuthIpcChannel.Exchange, { code }),
     getUser: () => ipcRenderer.invoke(AuthIpcChannel.GetUser),
+    getCachedSnapshot: () => ipcRenderer.invoke(AuthIpcChannel.GetCachedSnapshot),
     getQuota: () => ipcRenderer.invoke(AuthIpcChannel.GetQuota),
     logout: () => ipcRenderer.invoke(AuthIpcChannel.Logout),
     refreshToken: () => ipcRenderer.invoke(AuthIpcChannel.RefreshToken),
@@ -1568,6 +1975,11 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(AuthIpcChannel.QuotaChanged, handler);
       return () => ipcRenderer.removeListener(AuthIpcChannel.QuotaChanged, handler);
     },
+    onCreditsActivity: (callback: () => void) => {
+      const handler = () => callback();
+      ipcRenderer.on(AuthIpcChannel.CreditsActivity, handler);
+      return () => ipcRenderer.removeListener(AuthIpcChannel.CreditsActivity, handler);
+    },
     onSessionChanged: (callback: (event: AuthSessionChangedEvent) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, data: AuthSessionChangedEvent) => callback(data);
       ipcRenderer.on(AuthIpcChannel.SessionChanged, handler);
@@ -1578,10 +1990,23 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(AuthIpcChannel.LifecycleEvent, handler);
       return () => ipcRenderer.removeListener(AuthIpcChannel.LifecycleEvent, handler);
     },
+    onAccessStateChanged: (callback: (state: AuthAccessState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: AuthAccessState) => callback(data);
+      ipcRenderer.on(AuthIpcChannel.AccessStateChanged, handler);
+      return () => ipcRenderer.removeListener(AuthIpcChannel.AccessStateChanged, handler);
+    },
   },
   imageCreation: {
     getCatalog: () => ipcRenderer.invoke(ImageCreationIpc.GetCatalog) as Promise<ImageCreationCatalog>,
     getReference: (exampleId: string) => ipcRenderer.invoke(ImageCreationIpc.GetReference, exampleId) as Promise<ImageExampleReference>,
+  },
+  pptCreation: {
+    library: (request: import('../shared/pptCreation/library').TemplateRequest) =>
+      ipcRenderer.invoke(PptCreationIpc.Library, request) as Promise<import('../shared/pptCreation/library').TemplateSnapshot>,
+    getCatalog: () => ipcRenderer.invoke(PptCreationIpc.GetCatalog) as Promise<PptCatalog>,
+    getAsset: (request: PptAssetRequest) => ipcRenderer.invoke(PptCreationIpc.GetAsset, request) as Promise<PptPreparedFile>,
+    getCoverTemplate: (request: PptCoverRequest) => ipcRenderer.invoke(PptCoverIpc.Template, request) as Promise<{ imageBase64: string }>,
+    exportCover: (request: PptCoverExportRequest) => ipcRenderer.invoke(PptCoverIpc.Export, request) as Promise<PptPreparedFile>,
   },
   media: {
     getPreferences: (owner: string) =>
@@ -1725,5 +2150,168 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('xai-oauth:device-code', handler);
       return () => ipcRenderer.removeListener('xai-oauth:device-code', handler);
     },
+  },
+  terminal: {
+    list: session => ipcRenderer.invoke(TerminalIpc.List, session),
+    shells: session => ipcRenderer.invoke(TerminalIpc.Shells, session),
+    create: (session, shell, preferred) => ipcRenderer.invoke(TerminalIpc.Create, session, shell, preferred),
+    rename: (session, id, title) => ipcRenderer.invoke(TerminalIpc.Rename, session, id, title),
+    close: (session, id) => ipcRenderer.invoke(TerminalIpc.Close, session, id),
+    attach: (session, id, view) => ipcRenderer.send(TerminalIpc.Attach, session, id, view),
+    detach: view => ipcRenderer.send(TerminalIpc.Detach, view),
+    input: (view, input) => ipcRenderer.send(TerminalIpc.Input, view, input),
+    rendered: (view, sequence) => ipcRenderer.send(TerminalIpc.Rendered, view, sequence),
+    onFrame: callback => {
+      const handler = (_event: unknown, ...args: Parameters<typeof callback>) => callback(...args);
+      ipcRenderer.on(TerminalIpc.Frame, handler);
+      return () => ipcRenderer.removeListener(TerminalIpc.Frame, handler);
+    },
+  } satisfies TerminalBridge,
+  dshHost: {
+    workbench: {
+      open: request => ipcRenderer.invoke(WorkbenchIpc.Open, request),
+      resize: (id, top) => ipcRenderer.send(WorkbenchIpc.Resize, id, top),
+      hide: id => ipcRenderer.send(WorkbenchIpc.Hide, id),
+      detach: id => ipcRenderer.invoke(WorkbenchIpc.Detach, id),
+      commands: id => ipcRenderer.invoke(WorkbenchIpc.Commands, id),
+      modelSource: viewId => ipcRenderer.invoke(WorkbenchIpc.ModelSource, viewId),
+      toolGroups: (viewId, id, mode) => ipcRenderer.invoke(WorkbenchIpc.ToolGroups, viewId, id, mode),
+      onClosed: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, id: string) => listener(id);
+        ipcRenderer.on(WorkbenchIpc.Closed, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.Closed, handler); };
+      },
+    } satisfies WorkbenchApi,
+    getStatus: () => ipcRenderer.invoke(DshHostIpc.GetStatus),
+    getSessionRecovery: (sessionId: string) => ipcRenderer.invoke(DshHostIpc.GetSessionRecovery, sessionId),
+    onConnectionChanged: (listener: () => void) => {
+      const notify = () => listener();
+      ipcRenderer.on(DshHostIpc.ConnectionChanged, notify);
+      return () => { ipcRenderer.removeListener(DshHostIpc.ConnectionChanged, notify); };
+    },
+    restart: () => ipcRenderer.invoke(DshHostIpc.Restart),
+    getWebUrl: () => ipcRenderer.invoke(DshHostIpc.GetWebUrl),
+    openEcosystemView: () => ipcRenderer.invoke(DshHostIpc.OpenEcosystemView),
+    closeEcosystemView: () => ipcRenderer.invoke(DshHostIpc.CloseEcosystemView),
+    pluginRecovery: (action: import('../shared/dshEngine/pluginRecovery').RecoveryAction) =>
+      ipcRenderer.invoke(DshHostIpc.PluginRecovery, action),
+    listPlugins: () => ipcRenderer.invoke(DshHostIpc.ListPlugins),
+    listDesktopPlugins: () => ipcRenderer.invoke(DshHostIpc.ListDesktopPlugins),
+    listPluginModels: (options?: { forceRefresh?: boolean }) =>
+      ipcRenderer.invoke(DshHostIpc.ListPluginModels, options),
+    listAgentPresets: () => ipcRenderer.invoke(DshHostIpc.ListAgentPresets),
+    listPluginSkills: (options?: { cwd?: string }) =>
+      ipcRenderer.invoke(DshHostIpc.ListPluginSkills, options),
+    inspectPlugin: (request: string | { spec: string; registry?: string | null }) =>
+      ipcRenderer.invoke(DshHostIpc.InspectPlugin, request),
+    installPlugin: (
+      request: string | {
+        spec: string;
+        registry?: string | null;
+        approvedBuilds?: string[];
+        desktopPluginName?: string;
+        enabled?: boolean;
+        requestId?: string;
+      },
+    ) => ipcRenderer.invoke(DshHostIpc.InstallPlugin, request),
+    cancelPluginInstall: (requestId: string) =>
+      ipcRenderer.invoke(DshHostIpc.CancelPluginInstall, requestId),
+    onPluginInstallState: (
+      listener: (progress: {
+        requestId: string;
+        phase: string;
+        attempt?: { registry: string | null; index: number; total: number };
+      }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        progress: {
+          requestId: string;
+          phase: string;
+          attempt?: { registry: string | null; index: number; total: number };
+        },
+      ) => listener(progress);
+      ipcRenderer.on(DshHostIpc.PluginInstallState, handler);
+      return () => {
+        ipcRenderer.removeListener(DshHostIpc.PluginInstallState, handler);
+      };
+    },
+    onPluginInstallLog: (
+      listener: (chunk: {
+        requestId?: string;
+        jobId: string;
+        argv: string[];
+        cwd: string;
+        stream: 'stdout' | 'stderr';
+        text: string;
+        exitCode?: number | null;
+      }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        chunk: {
+          requestId?: string;
+          jobId: string;
+          argv: string[];
+          cwd: string;
+          stream: 'stdout' | 'stderr';
+          text: string;
+          exitCode?: number | null;
+        },
+      ) => listener(chunk);
+      ipcRenderer.on(DshHostIpc.PluginInstallLog, handler);
+      return () => {
+        ipcRenderer.removeListener(DshHostIpc.PluginInstallLog, handler);
+      };
+    },
+    removePlugin: (packageName: string) => ipcRenderer.invoke(DshHostIpc.RemovePlugin, packageName),
+    setPluginEnabled: (packageName: string, enabled: boolean) =>
+      ipcRenderer.invoke(DshHostIpc.SetPluginEnabled, packageName, enabled),
+    checkPluginVersions: (request: string | { name: string; registry?: string | null }) =>
+      ipcRenderer.invoke(DshHostIpc.CheckPluginVersions, request),
+    updatePlugin: (request: {
+      name: string;
+      version: string;
+      registry?: string | null;
+      spec?: string;
+      requestId?: string;
+    }) => ipcRenderer.invoke(DshHostIpc.UpdatePlugin, request),
+    onPluginUpdateState: (listener: (progress: { requestId: string; step: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, progress: { requestId: string; step: string }) =>
+        listener(progress);
+      ipcRenderer.on(DshHostIpc.PluginUpdateState, handler);
+      return () => {
+        ipcRenderer.removeListener(DshHostIpc.PluginUpdateState, handler);
+      };
+    },
+    onPluginsChanged: (listener: (change: { reason?: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, change: { reason?: string }) =>
+        listener(change ?? {});
+      ipcRenderer.on(DshHostIpc.PluginsChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(DshHostIpc.PluginsChanged, handler);
+      };
+    },
+    listSessionExtensions: () => ipcRenderer.invoke(SessionExtensionIpc.List),
+    onSessionExtensionsChanged: (listener: (catalog: SessionExtensionCatalogSnapshot) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, catalog: SessionExtensionCatalogSnapshot) =>
+        listener(catalog);
+      ipcRenderer.on(SessionExtensionIpc.Changed, handler);
+      return () => {
+        ipcRenderer.removeListener(SessionExtensionIpc.Changed, handler);
+      };
+    },
+    getPluginRegistries: () => ipcRenderer.invoke(DshHostIpc.GetPluginRegistries),
+    pickLocalPluginDir: () => ipcRenderer.invoke(DshHostIpc.PickLocalPluginDir),
+    openProfileDir: () => ipcRenderer.invoke(DshHostIpc.OpenProfileDir),
+    copyCliShimCommand: () => ipcRenderer.invoke(DshHostIpc.CopyCliShimCommand),
+    getPermissionPreset: (sessionId?: string) => ipcRenderer.invoke(DshHostIpc.GetPermissionPreset, sessionId),
+    setPermissionPreset: (preset: string, sessionId?: string) =>
+      ipcRenderer.invoke(DshHostIpc.SetPermissionPreset, { preset, ...(sessionId ? { sessionId } : {}) }),
+  },
+  migrationV2: {
+    getReport: () => ipcRenderer.invoke(MigrationV2Ipc.GetReport),
+    dismissReport: () => ipcRenderer.invoke(MigrationV2Ipc.DismissReport),
+    openBackupDir: () => ipcRenderer.invoke(MigrationV2Ipc.OpenBackupDir),
   },
 });

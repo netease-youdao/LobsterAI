@@ -1,3 +1,8 @@
+import { DshPersistedAttachmentKind } from '../../shared/attachments/constants';
+import type { DshFileAttachmentRef } from '../../shared/attachments/types';
+import { expandPastedTextBlocks } from '../../shared/cowork/pastedText';
+import type { CoworkMessage } from '../types/cowork';
+import { appendCopiedMessageFiles } from '../utils/userMessageFileAttachments';
 import { copyTextAndHtmlToClipboard, copyTextToClipboard } from './clipboard';
 
 /**
@@ -24,9 +29,10 @@ export interface MessageImageSource {
   /** Stored image data; for previews this is the downscaled preview. */
   mimeType: string;
   base64Data: string;
-  /** Present on previews: the type of the original file at `localPath`. */
+  /** Present on previews: the type of the original file at `localPath` or `retainedOriginalPath`. */
   originalMimeType?: string;
   localPath?: string;
+  retainedOriginalPath?: string;
 }
 
 type ReadFileAsDataUrl = (filePath: string) => Promise<{ success: boolean; dataUrl?: string }>;
@@ -114,9 +120,10 @@ export const resolveMessageImagesForCopy = async (
   const resolved: CopiedMessageImage[] = [];
   for (const [index, image] of images.entries()) {
     const name = image.name?.trim() || fallbackImageName(index);
-    if (image.localPath && readFileAsDataUrl) {
+    const originalPath = image.localPath?.trim() || image.retainedOriginalPath?.trim();
+    if (originalPath && readFileAsDataUrl) {
       try {
-        const result = await readFileAsDataUrl(image.localPath);
+        const result = await readFileAsDataUrl(originalPath);
         const dataUrl = result.success ? result.dataUrl : undefined;
         const base64Index = dataUrl?.indexOf(';base64,') ?? -1;
         const base64Data = dataUrl && base64Index >= 0
@@ -145,6 +152,34 @@ export const resolveMessageImagesForCopy = async (
   }
   return resolved;
 };
+
+/** Path references already live in the prompt. Staged files only live in metadata. */
+export async function resolveMessageCopyText(
+  message: Pick<CoworkMessage, 'content' | 'metadata'>,
+  fileLabel: string,
+  resolveDurablePath: (ref: DshFileAttachmentRef) => Promise<string | null> =
+    ref => window.electron.attachments.resolveDurableFilePath(ref),
+): Promise<string> {
+  const text = expandPastedTextBlocks(message.content || '');
+  const refs = message.metadata?.dshAttachments;
+  if (!Array.isArray(refs) || !refs.length) return text;
+
+  const files: { path?: string; name: string }[] = [];
+  for (const ref of refs) {
+    if (ref.kind !== DshPersistedAttachmentKind.File || ref.originalIsImage) continue;
+    let path = ref.sourceLocalPath;
+    // A macOS filename may contain line breaks, which cannot fit a single path line.
+    if (!path || /[\r\n]/.test(path)) {
+      try {
+        path = await resolveDurablePath(ref) ?? undefined;
+      } catch {
+        path = undefined;
+      }
+    }
+    files.push({ path, name: ref.name });
+  }
+  return appendCopiedMessageFiles(text, files, fileLabel);
+}
 
 /** Copies a message's text, plus its images when it has any. */
 export const copyMessageToClipboard = async (

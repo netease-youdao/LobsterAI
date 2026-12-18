@@ -4,7 +4,7 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
 } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import { showToast } from '../../utils/localFileActions';
@@ -21,11 +21,13 @@ import { MessageActionButton, MessageCopyButton } from './MessageActionButton';
 interface ProposedPlanBlockProps {
   content: string;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
-  onImageClick: (image: ImagePreviewSource) => void;
+  onImageClick: (image: ImagePreviewSource, element?: HTMLImageElement) => void;
   showConfirmationActions?: boolean;
   onConfirmExecution?: () => void;
   onAdjustPlan?: () => void;
   forceExpanded?: boolean;
+  isStreaming?: boolean;
+  statusLabel?: string;
 }
 
 const ACTION_FEEDBACK_DURATION_MS = 1500;
@@ -45,7 +47,7 @@ const getPlanAnalyticsParams = (content: string) => ({
   planLineCount: getMessageLineCount(content),
 });
 
-const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
+const ProposedPlanBlockImpl: React.FC<ProposedPlanBlockProps> = ({
   content,
   resolveLocalFilePath,
   onImageClick,
@@ -53,6 +55,8 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
   onConfirmExecution,
   onAdjustPlan,
   forceExpanded = false,
+  isStreaming = false,
+  statusLabel,
 }) => {
   const [isExpanded, setIsExpanded] = useState(true);
   const [isDownloaded, setIsDownloaded] = useState(false);
@@ -166,6 +170,11 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
         <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
           <PlanModeIcon className="h-4 w-4 shrink-0 text-secondary" />
           <span className="truncate">{i18nService.t('coworkProposedPlanTitle')}</span>
+          {statusLabel && (
+            <span className="shrink-0 rounded-full bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-secondary">
+              {statusLabel}
+            </span>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
           <MessageActionButton
@@ -212,6 +221,7 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
             className={PLAN_MARKDOWN_CLASS}
             resolveLocalFilePath={resolveLocalFilePath}
             forceExpanded={forceExpanded}
+            isStreaming={isStreaming}
             onImageClick={onImageClick}
           />
         </div>
@@ -235,7 +245,7 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
             <button
               type="button"
               onClick={handleConfirmExecution}
-              className="inline-flex h-8 items-center justify-center rounded-lg bg-primary px-3.5 text-sm font-medium text-white transition-colors hover:bg-primary-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.98]"
+              className="inline-flex h-8 items-center justify-center rounded-lg bg-action px-3.5 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.98]"
             >
               {i18nService.t('coworkPlanConfirmExecute')}
             </button>
@@ -245,5 +255,8 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
     </section>
   );
 };
+
+const ProposedPlanBlock = memo(ProposedPlanBlockImpl);
+ProposedPlanBlock.displayName = 'ProposedPlanBlock';
 
 export default ProposedPlanBlock;

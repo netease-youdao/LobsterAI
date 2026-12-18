@@ -114,12 +114,21 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
   const [guildIdInput, setGuildIdInput] = useState('');
   const [editingName, setEditingName] = useState(false);
   const [nameValue, setNameValue] = useState(instance.instanceName);
+  const [advancedOpen, setAdvancedOpen] = useState(
+    () => instance.dmPolicy === 'allowlist' && instance.allowFrom.length === 0,
+  );
 
   // Sync nameValue when instance changes
   React.useEffect(() => {
     setNameValue(instance.instanceName);
     setEditingName(false);
   }, [instance.instanceId, instance.instanceName]);
+
+  React.useEffect(() => {
+    if (instance.dmPolicy === 'allowlist' && instance.allowFrom.length === 0) {
+      setAdvancedOpen(true);
+    }
+  }, [instance.instanceId, instance.dmPolicy, instance.allowFrom.length]);
 
   const handleNameBlur = () => {
     setEditingName(false);
@@ -162,11 +171,11 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
                 if (e.key === 'Escape') { setNameValue(instance.instanceName); setEditingName(false); }
               }}
               autoFocus
-              className="text-sm font-medium text-foreground bg-transparent border-b border-primary focus:outline-none px-0 py-0"
+              className="text-sm font-medium text-foreground bg-transparent border-b border-foreground/40 focus:outline-none px-0 py-0"
             />
           ) : (
             <span
-              className="text-sm font-medium text-foreground cursor-pointer hover:text-primary transition-colors truncate border-b border-dashed border-gray-400 dark:border-secondary/50 hover:border-primary pb-px"
+              className="text-sm font-medium text-foreground cursor-pointer hover:text-foreground transition-colors truncate border-b border-dashed border-gray-400 dark:border-secondary/50 hover:border-primary pb-px"
               onClick={() => setEditingName(true)}
               title={i18nService.t('imDiscordClickToRename')}
             >
@@ -205,7 +214,7 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
                 console.error('[IM] Failed to open guide URL:', err);
               });
             }}
-            className="mt-2 text-xs font-medium text-primary dark:text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
+            className="mt-2 text-xs font-medium text-secondary hover:text-foreground underline underline-offset-2 transition-colors"
           >
             {i18nService.t('imViewGuide')}
           </button>
@@ -231,7 +240,7 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
               <button
                 type="button"
                 onClick={() => { onConfigChange({ botToken: '' }); void onSave({ botToken: '' }); }}
-                className="p-0.5 rounded text-secondary hover:text-primary transition-colors"
+                className="p-0.5 rounded text-secondary hover:text-foreground transition-colors"
                 title={i18nService.t('clear') || 'Clear'}
               >
                 <XCircleIconSolid className="h-4 w-4" />
@@ -240,7 +249,7 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
             <button
               type="button"
               onClick={() => setShowSecrets(prev => ({ ...prev, 'botToken': !prev['botToken'] }))}
-              className="p-0.5 rounded text-secondary hover:text-primary transition-colors"
+              className="p-0.5 rounded text-secondary hover:text-foreground transition-colors"
               title={showSecrets['botToken'] ? (i18nService.t('hide') || 'Hide') : (i18nService.t('show') || 'Show')}
             >
               {showSecrets['botToken'] ? <EyeIcon className="h-4 w-4" /> : <EyeSlashIcon className="h-4 w-4" />}
@@ -252,9 +261,25 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
         </p>
       </div>
 
+      {/* Security / Allowlist Guidance */}
+      {instance.dmPolicy === 'allowlist' && instance.allowFrom.length === 0 && (
+        <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+          {i18nService.t('imDiscordAllowlistEmptyHint')}
+        </div>
+      )}
+      {instance.dmPolicy === 'open' && instance.allowFrom.length === 0 && (
+        <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+          {i18nService.t('imPublicBotOpenPolicyWarning')}
+        </div>
+      )}
+
       {/* Advanced Settings (collapsible) */}
-      <details className="group">
-        <summary className="cursor-pointer text-xs font-medium text-secondary hover:text-primary transition-colors">
+      <details
+        className="group"
+        open={advancedOpen}
+        onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+      >
+        <summary className="cursor-pointer text-xs font-medium text-secondary hover:text-foreground transition-colors">
           {i18nService.t('imAdvancedSettings')}
         </summary>
         <div className="mt-2 space-y-3 pl-2 border-l-2 border-border-subtle">
@@ -272,10 +297,10 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
               }}
               className="block w-full rounded-lg bg-surface border-border-subtle border focus:border-primary focus:ring-1 focus:ring-primary/30 text-foreground px-3 py-2 text-sm transition-colors"
             >
-              <option value="pairing">{i18nService.t('imDmPolicyPairing')}</option>
               <option value="allowlist">{i18nService.t('imDmPolicyAllowlist')}</option>
-              <option value="open">{i18nService.t('imDmPolicyOpen')}</option>
               <option value="disabled">{i18nService.t('imDmPolicyDisabled')}</option>
+              <option value="pairing">{i18nService.t('imDmPolicyPairing')}</option>
+              <option value="open">{i18nService.t('imDmPolicyOpen')}</option>
             </select>
           </div>
 
@@ -320,7 +345,7 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
                     void onSave({ allowFrom: newIds });
                   }
                 }}
-                className="px-3 py-2 rounded-lg text-xs font-medium bg-primary/10 text-primary hover:bg-primary/20 transition-colors"
+                className="px-3 py-2 rounded-lg text-xs font-medium border border-border bg-surface text-foreground hover:bg-surface-raised transition-colors"
               >
                 {i18nService.t('add') || '添加'}
               </button>
@@ -407,7 +432,7 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
                       void onSave({ groupAllowFrom: newIds });
                     }
                   }}
-                  className="px-3 py-2 rounded-lg text-xs font-medium bg-primary/10 text-primary hover:bg-primary/20 transition-colors"
+                  className="px-3 py-2 rounded-lg text-xs font-medium border border-border bg-surface text-foreground hover:bg-surface-raised transition-colors"
                 >
                   {i18nService.t('add') || '添加'}
                 </button>
@@ -474,7 +499,7 @@ const DiscordInstanceSettings: React.FC<DiscordInstanceSettingsProps> = ({
                     void onSave({ guilds: newGuilds });
                   }
                 }}
-                className="px-3 py-2 rounded-lg text-xs font-medium bg-primary/10 text-primary hover:bg-primary/20 transition-colors"
+                className="px-3 py-2 rounded-lg text-xs font-medium border border-border bg-surface text-foreground hover:bg-surface-raised transition-colors"
               >
                 {i18nService.t('add') || '添加'}
               </button>

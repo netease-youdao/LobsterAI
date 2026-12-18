@@ -2,8 +2,17 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, test, vi } from 'vitest';
 
+import { DshHostPhase } from '../../../shared/dshEngine/hostConstants';
+import {
+  DshProfileRecoveryState as State,
+  isAutomaticBaseMode,
+  type PluginRecoveryStatus,
+  RecoveryError,
+} from '../../../shared/dshEngine/pluginRecovery';
 import { OpenClawEngineErrorCode, OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import type { OpenClawEngineStatus } from '../../types/cowork';
+import { PluginProfileRecoveryBanner, PluginRecoveryBanner } from '../dsh/PluginRecoveryPanel';
+import { resolvePluginRecoveryBanner, shouldShowProfileBackupAction } from '../dsh/pluginRecoveryViewModel';
 import EngineFailureOverlay from './EngineFailureOverlay';
 
 const snapshot = vi.hoisted(() => ({ status: null as OpenClawEngineStatus | null }));
@@ -14,7 +23,98 @@ vi.mock('../../services/cowork', () => ({
 vi.mock('../../services/i18n', () => ({ i18nService: { t: (key: string) => key } }));
 vi.mock('../../services/logReporter', () => ({ LogReporterAction: {}, reportYdAnalyzer: vi.fn() }));
 
+test('plugin settings keep repair reachable without reopening the retired engine settings tab', () => {
+  const view = (status: PluginRecoveryStatus) => renderToStaticMarkup(React.createElement(
+    React.Fragment,
+    null,
+    React.createElement(PluginProfileRecoveryBanner, {
+      state: status.profileRecovery,
+      hasBackup: shouldShowProfileBackupAction(status),
+      blocked: false,
+      repairing: false,
+      onRepair: vi.fn(),
+      onRevealBackup: vi.fn(),
+    }),
+    React.createElement(PluginRecoveryBanner, {
+      banner: resolvePluginRecoveryBanner({
+        hostPhase: DshHostPhase.Ready,
+        recovery: status,
+        restartRequired: false,
+        dismissedRecoveryKey: null,
+      }),
+      pluginTitle: '',
+      isSafeMode: status.safe,
+      hideSafeModeToggle: isAutomaticBaseMode(status.profileRecovery),
+      restarting: false,
+      blocked: false,
+      onRestart: vi.fn(),
+      onRefresh: vi.fn(),
+      onRequestAction: vi.fn(),
+      onClearStale: vi.fn(),
+      onDismissRestored: vi.fn(),
+    }),
+  ));
+  const damaged = view({ safe: true, profileRecovery: State.BaseConfig });
+  expect(damaged).toContain('dshProfileRepair');
+  expect(damaged).not.toContain('dshRecoveryExitAndRestart');
+  expect(damaged).not.toContain('dshRecoveryAction_normal');
+  expect(view({ safe: true })).toContain('dshRecoveryExitAndRestart');
+  expect(view({ safe: true, profileRecovery: State.BasePlugin })).not.toContain('dshProfileRepair');
+  const damagedWithError = view({ safe: true, profileRecovery: State.BaseConfig, error: RecoveryError.Failed });
+  expect(damagedWithError).toContain('dshProfileRepair');
+  expect(damagedWithError).toContain('dshRecoveryError_failed');
+  expect(damagedWithError).not.toContain('dshRecoveryAction_normal');
+  const backup = { safe: false, backupPath: 'private-backup-location' };
+  expect(view(backup)).toBe('');
+  expect(shouldShowProfileBackupAction(backup)).toBe(true);
+  expect(shouldShowProfileBackupAction({ safe: false })).toBe(false);
+  const repaired = view({ ...backup, profileRecovery: State.Defaults });
+  expect(repaired).toContain('openClawRepairViewBackup');
+  expect(repaired).not.toContain(backup.backupPath);
+});
+
 describe('EngineFailureOverlay', () => {
+  test.each([
+    [State.Restored, 'dshProfileRestored'],
+    [State.Defaults, 'dshProfileDefaults'],
+    [State.BaseConfig, 'dshProfileBaseConfig'],
+    [State.BasePlugin, 'dshProfileBasePlugin'],
+    [State.BaseBlocked, 'dshProfileBaseBlocked'],
+  ] as const)('shows a nonblocking notice for %s and only offers reset for damaged settings', (profileRecovery, key) => {
+    snapshot.status = { phase: OpenClawEnginePhase.Running, profileRecovery, version: '1', canRetry: true };
+    const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+    expect(html).toContain('role="status"');
+    expect(html).toContain(key);
+    expect(html).not.toContain('role="dialog"');
+    expect(html.includes('dshProfileRepair')).toBe(profileRecovery === State.BaseConfig);
+    expect(renderToStaticMarkup(React.createElement(EngineFailureOverlay, { suspended: true }))).toBe('');
+  });
+
+  test('does not expose private configuration text if base startup also fails', () => {
+    snapshot.status = {
+      phase: OpenClawEnginePhase.Error, version: '1', profileRecovery: State.BaseConfig, canRetry: true,
+      message: 'failed to parse patches C:\\private\\cordis.patch.yml',
+    };
+    const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+    expect(html).toContain('dshProfileBootFailed');
+    expect(html).not.toContain('private');
+    expect(html).not.toContain('dshProfileBaseTitle');
+  });
+
+  test('explains a credential lock failure without displaying a private profile path', () => {
+    snapshot.status = {
+      phase: OpenClawEnginePhase.Error,
+      version: '0.2.2-rc.5',
+      message: 'DSH host exited before ready\nError: atomic-write: timed out waiting for the writer lock at C:\\private\\.credentials.yaml.lock',
+      canRetry: true,
+    };
+    const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+    expect(html).toContain('dshCredentialLockHint');
+    expect(html).toContain('coworkOpenClawQuickRepair');
+    expect(html).not.toContain('coworkOpenClawErrorRepairHint');
+    expect(html).not.toContain('private');
+  });
+
   test('shows the initial startup cause without requiring a repair attempt', () => {
     snapshot.status = {
       phase: OpenClawEnginePhase.Error,

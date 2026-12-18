@@ -1,33 +1,33 @@
 import { PhotoIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 
 import { hasGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
+import { DshPersistedAttachmentKind } from '../../../shared/attachments/constants';
 import {
   type CoworkImageAttachmentPreview,
   isBrowserAnnotationTransportImage,
 } from '../../../shared/cowork/imageAttachments';
-import { expandPastedTextBlocks, extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { InstalledKitRecord, KitReference } from '../../../shared/kit/constants';
+import { getImConnectorChatChip, matchesBundledConnectorExample } from '../../data/mcpRegistry';
+import { readDurableImageDataUrl } from '../../services/attachmentIntake';
 import { i18nService } from '../../services/i18n';
 import { useImageEditSnapshots } from '../../services/imageEditSnapshots';
 import { buildKitReferences } from '../../services/kitCapability';
-import { copyMessageToClipboard, type MessageImageSource } from '../../services/messageClipboard';
+import { copyMessageToClipboard, type MessageImageSource, resolveMessageCopyText } from '../../services/messageClipboard';
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import type { CoworkImageAttachment, CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { fitImageSize, readBase64ImageSize } from '../../utils/imageDisplaySize';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
-import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
-import { extractUserMessageFileAttachments } from '../../utils/userMessageFileAttachments';
+import { getUserMessageDisplayParts } from '../../utils/userMessageFileAttachments';
 import { ImageEditMessageCard } from '../artifacts/imageEditor/ImageEditMessageCard';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
 import MessageCopyIcon from '../icons/MessageCopyIcon';
 import SidebarKitsIcon from '../icons/SidebarKitsIcon';
-import SkillIcon from '../icons/SkillIcon';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
 import BrowserAnnotationMessageAttachments, {
   type BrowserAnnotationAttachmentOpenPayload,
@@ -39,6 +39,10 @@ import {
 } from './ContextChipDetails';
 import { reportConversationMessageAction } from './conversationAnalytics';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
+import {
+  collectMarkdownPreviewGallery,
+  type ImagePreviewGalleryState,
+} from './imagePreviewNavigation';
 import { resolveKitDetailSkills } from './kitDetailSkills';
 import {
   COWORK_DETAIL_CONTENT_CLASS,
@@ -52,27 +56,29 @@ import { useKitDetailCatalog } from './useKitDetailCatalog';
 import UserMessageCollapsible from './UserMessageCollapsible';
 import UserMessageContent from './UserMessageContent';
 import UserMessageFileAttachments from './UserMessageFileAttachments';
+import { resolveUserMessageImagePreviewSource } from './userMessageImagePreview';
 
 // ── CopyButton (local) ──────────────────────────────────────────────────────
 
 const CopyButton: React.FC<{
-  content: string;
+  message: CoworkMessage;
   images: MessageImageSource[];
-  onCopy?: (result: 'success' | 'failed') => void;
+  onCopy?: (result: 'success' | 'failed', copiedLength: number) => void;
   visible: boolean;
-}> = ({ content, images, onCopy, visible }) => {
+}> = ({ message, images, onCopy, visible }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    const content = await resolveMessageCopyText(message, i18nService.t('inputFileLabel'));
     const copiedToClipboard = await copyMessageToClipboard(content, images);
     if (copiedToClipboard) {
-      onCopy?.('success');
+      onCopy?.('success', content.length);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
       return;
     }
-    onCopy?.('failed');
+    onCopy?.('failed', content.length);
     window.electron?.log?.fromRenderer?.(
       'warn',
       'UserMessageItem',
@@ -202,17 +208,16 @@ const buildKitDetail = (
 // Same chips, order and inline placement as the composer, so a sent message
 // reads the way it was typed; clicking one shows what the skill or kit does.
 const renderCapabilityChips = (
-  skills: Skill[],
+  skills: { id: string; detail: ContextChipDetail }[],
   kitReferences: KitReference[],
   kitSources: KitDetailSources,
   onOpenKit: (kitId: string) => void,
 ): React.ReactNode[] => [
-  ...skills.map(skill => (
+  ...skills.map(({ id, detail }) => (
     <ContextChipWithDetails
-      key={`skill:${skill.id}`}
-      icon={SkillIcon}
-      label={skill.name}
-      detail={buildSkillDetail(skill)}
+      key={`skill:${id}`}
+      label={detail.identifier ?? detail.name}
+      detail={detail}
       className="mr-1.5 align-top"
     />
   )),
@@ -239,7 +244,7 @@ const MESSAGE_IMAGE_THUMBNAIL_MAX_HEIGHT = 192;
 
 const MessageImageThumbnail: React.FC<{
   image: CoworkImageAttachment | CoworkImageAttachmentPreview;
-  onOpen: (image: ImagePreviewSource) => void;
+  onOpen: () => void;
 }> = React.memo(({ image, onOpen }) => {
   const src = `data:${image.mimeType};base64,${image.base64Data}`;
   // Size the box from the image header up front, so the message does not grow
@@ -256,14 +261,10 @@ const MessageImageThumbnail: React.FC<{
       <img
         src={src}
         alt={image.name}
-        className="max-h-48 max-w-[16rem] rounded-lg object-contain cursor-pointer border border-border hover:border-primary transition-colors"
+        className="max-h-48 max-w-[16rem] rounded-lg object-contain cursor-zoom-in border border-border hover:border-primary transition-colors"
         style={reservedSize ?? undefined}
         title={image.name}
-        onClick={() => onOpen({
-          src,
-          alt: image.name,
-          name: image.name,
-        })}
+        onClick={onOpen}
       />
       <div className="absolute bottom-1 left-1 right-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/50 text-white text-[10px] opacity-0 group-hover:opacity-100 transition-opacity truncate pointer-events-none">
         <PhotoIcon className="h-3 w-3 flex-shrink-0" />
@@ -277,6 +278,8 @@ const MessageImageThumbnail: React.FC<{
 
 const UserMessageItem: React.FC<{
   message: CoworkMessage;
+  delivery?: React.ReactNode;
+  isSessionOpeningMessage?: boolean;
   skills: Skill[];
   marketplaceKits?: MarketplaceKit[];
   /** Session the message belongs to; used to resolve browser annotation screenshot assets. */
@@ -289,9 +292,12 @@ const UserMessageItem: React.FC<{
   onLocateSelectedText?: (sourceMessageId: string) => void;
   /** Opens the annotation restore view in the artifact panel. */
   onOpenAnnotation?: (message: CoworkMessage, payload: BrowserAnnotationAttachmentOpenPayload) => void;
-}> = React.memo(({ message, skills, marketplaceKits = [], sessionId, onReEdit, reEditDisabled, onSwitchVersion, versionSwitchDisabled, onLocateSelectedText, onOpenAnnotation }) => {
+}> = React.memo(({ message, delivery, isSessionOpeningMessage, skills, marketplaceKits = [], sessionId, onReEdit, reEditDisabled, onSwitchVersion, versionSwitchDisabled, onLocateSelectedText, onOpenAnnotation }) => {
   const [isHovered, setIsHovered] = useState(false);
-  const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
+  const [previewGallery, setPreviewGallery] = useState<ImagePreviewGalleryState | null>(null);
+  const [attachmentPreviewIndex, setAttachmentPreviewIndex] = useState<number | null>(null);
+  const [durablePreviewUrls, setDurablePreviewUrls] = useState<Record<string, string>>({});
+  const contentContainerRef = useRef<HTMLDivElement>(null);
   const handleBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     const nextTarget = event.relatedTarget;
     if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
@@ -307,25 +313,27 @@ const UserMessageItem: React.FC<{
   const metadata = message.metadata as CoworkMessageMetadata | undefined;
   const imageEdits = useImageEditSnapshots(message, sessionId);
   const isGoalSettingMessage = hasGoalSettingMessageMetadata(metadata);
-  const { text: displayContent, attachments: fileAttachments, pastedTexts } = useMemo(() => {
-    // Pasted-text blocks are kept verbatim, so split them out before the
-    // display parser normalizes IM metadata and blank lines.
-    const { text, blocks } = extractPastedTextBlocks(message.content || '');
-    return {
-      ...extractUserMessageFileAttachments(parseUserMessageForDisplay(text, {
-        localMediaAttachments: Array.isArray(metadata?.localMediaAttachments)
-          ? metadata.localMediaAttachments
-          : [],
-      })),
-      pastedTexts: blocks,
-    };
-  }, [message.content, metadata?.localMediaAttachments]);
-  const copyContent = useMemo(() => expandPastedTextBlocks(message.content || ''), [message.content]);
+  const { text: displayContent, attachments: extractedFileAttachments, pastedTexts } = useMemo(
+    () => getUserMessageDisplayParts(message.content || '', metadata),
+    [message.content, metadata],
+  );
 
   const messageSkillIds = Array.isArray(metadata?.skillIds) ? metadata.skillIds : [];
-  const messageSkills = messageSkillIds
-    .map(id => skills.find(s => s.id === id))
-    .filter((s): s is NonNullable<typeof s> => s !== undefined);
+  const messageSkills = messageSkillIds.flatMap((id): { id: string; detail: ContextChipDetail }[] => {
+    const exampleConnectorId = metadata?.exampleConnectorId;
+    if (id === exampleConnectorId || (exampleConnectorId === undefined && isSessionOpeningMessage
+      && matchesBundledConnectorExample(id, displayContent))) return [];
+    const connector = getImConnectorChatChip(id, i18nService.getLanguage());
+    if (connector) {
+      return [{ id, detail: {
+        ...connector,
+        kind: ContextChipDetailKind.Connector,
+        meta: [i18nService.t('contextChipSelectedConnector')],
+      } }];
+    }
+    const skill = skills.find(item => item.id === id);
+    return skill ? [{ id, detail: buildSkillDetail(skill) }] : [];
+  });
   const { installedKits, loading: kitCatalogLoading, ensureKitLoaded } = useKitDetailCatalog(marketplaceKits);
   const metadataKitReferences = Array.isArray(metadata?.kitReferences) ? metadata.kitReferences : [];
   const messageKitIds = Array.isArray(metadata?.kitIds) ? metadata.kitIds : [];
@@ -351,8 +359,62 @@ const UserMessageItem: React.FC<{
   const userImageAttachments = allImageAttachments.filter(image =>
     !(browserAnnotationCount > 0 && isBrowserAnnotationTransportImage(image))
   );
-  const displayImageAttachments = userImageAttachments.filter(image =>
-    !imageEdits.some(snapshot => snapshot.source.filePath === image.localPath)
+  const copyImages = useMemo<MessageImageSource[]>(() => {
+    if (userImageAttachments.length > 0) return userImageAttachments;
+    const localMedia = Array.isArray(metadata?.localMediaAttachments)
+      ? metadata.localMediaAttachments
+      : [];
+    return localMedia
+      .filter((attachment) => {
+        const mime = attachment.mimeType?.trim().toLowerCase() ?? '';
+        return Boolean(attachment.localPath?.trim())
+          && (!mime || mime.startsWith('image/') || mime === 'image/*');
+      })
+      .map((attachment, index) => ({
+        name: attachment.name?.trim() || `image-${index + 1}`,
+        mimeType: attachment.mimeType?.trim() || 'image/jpeg',
+        base64Data: '',
+        localPath: attachment.localPath,
+      }));
+  }, [metadata?.localMediaAttachments, userImageAttachments]);
+  const displayImageAttachments = useMemo(
+    () => userImageAttachments.filter(image =>
+      !imageEdits.some(snapshot => snapshot.source.filePath === image.localPath)
+    ),
+    [imageEdits, userImageAttachments],
+  );
+  const fileAttachments = useMemo(() => {
+    const dshAttachments = Array.isArray(metadata?.dshAttachments) ? metadata.dshAttachments : [];
+    const managedFiles = dshAttachments
+      .filter((item): item is Extract<typeof item, { kind: typeof DshPersistedAttachmentKind.File }> => (
+        item.kind === DshPersistedAttachmentKind.File
+        && !(item.originalIsImage && displayImageAttachments.length > 0)
+      ))
+      .map(item => ({
+        path: `dsh:${item.attachmentId}`,
+        name: item.name,
+        isDirectory: false,
+      }));
+    return managedFiles.length > 0
+      ? [...extractedFileAttachments, ...managedFiles]
+      : extractedFileAttachments;
+  }, [displayImageAttachments.length, extractedFileAttachments, metadata?.dshAttachments]);
+
+  const attachmentPreviewImages = useMemo<ImagePreviewSource[]>(
+    () => displayImageAttachments.map((image) => {
+      const base = resolveUserMessageImagePreviewSource(image, message.timestamp);
+      const dshRef = 'dshAttachmentRef' in image ? image.dshAttachmentRef : undefined;
+      const upgradedSrc = dshRef ? durablePreviewUrls[dshRef.attachmentId] : undefined;
+      if (upgradedSrc && !base.localPath) {
+        return {
+          ...base,
+          src: upgradedSrc,
+          ...(base.src && base.src !== upgradedSrc ? { fallbackSrc: base.src, thumbSrc: base.src } : {}),
+        };
+      }
+      return base;
+    }),
+    [displayImageAttachments, durablePreviewUrls, message.timestamp],
   );
   const hasCapabilityBadges = messageKitReferences.length > 0 || messageSkills.length > 0;
   const capabilityChips = hasCapabilityBadges
@@ -367,13 +429,49 @@ const UserMessageItem: React.FC<{
     : null;
   const hasDisplayText = Boolean(displayContent?.trim());
   const hasPastedTexts = pastedTexts.length > 0;
-  const handleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
+  const messageRef = useRef(message);
+  messageRef.current = message;
+  const handleSingleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
+    setAttachmentPreviewIndex(null);
+    setPreviewGallery({ images: [image], index: 0 });
+  }, []);
+  const handleMarkdownImagePreviewOpen = useCallback((image: ImagePreviewSource, element?: HTMLImageElement) => {
+    reportConversationMessageAction({
+      actionType: 'open_message_image',
+      message: messageRef.current,
+    });
+    setAttachmentPreviewIndex(null);
+    setPreviewGallery(collectMarkdownPreviewGallery(contentContainerRef.current, element, image));
+  }, []);
+  const handleAttachmentImagePreviewOpen = useCallback((index: number) => {
+    if (index < 0 || index >= attachmentPreviewImages.length) return;
     reportConversationMessageAction({
       actionType: 'open_message_image',
       message,
     });
-    setExpandedImage(image);
-  }, [message]);
+    setPreviewGallery(null);
+    setAttachmentPreviewIndex(index);
+    const target = displayImageAttachments[index];
+    const dshRef = target && 'dshAttachmentRef' in target ? target.dshAttachmentRef : undefined;
+    if (
+      sessionId
+      && dshRef
+      && !target.localPath
+      && !durablePreviewUrls[dshRef.attachmentId]
+    ) {
+      void readDurableImageDataUrl(sessionId, dshRef).then((fullDataUrl) => {
+        if (!fullDataUrl) return;
+        setDurablePreviewUrls(prev => (
+          prev[dshRef.attachmentId] === fullDataUrl
+            ? prev
+            : { ...prev, [dshRef.attachmentId]: fullDataUrl }
+        ));
+      });
+    }
+  }, [attachmentPreviewImages.length, displayImageAttachments, durablePreviewUrls, message, sessionId]);
+  const activePreviewGallery: ImagePreviewGalleryState | null = attachmentPreviewIndex !== null
+    ? { images: attachmentPreviewImages, index: attachmentPreviewIndex }
+    : previewGallery;
   const handleReEditClick = useCallback(() => {
     reportConversationMessageAction({
       actionType: 'reedit_user_message',
@@ -402,7 +500,7 @@ const UserMessageItem: React.FC<{
       onOpenAnnotation(message, payload);
       return;
     }
-    setExpandedImage({ src: payload.src, name: payload.name });
+    setPreviewGallery({ images: [{ src: payload.src, name: payload.name }], index: 0 });
   }, [message, onOpenAnnotation]);
 
   return (
@@ -433,7 +531,7 @@ const UserMessageItem: React.FC<{
                       draftKey={sessionId ?? ''}
                       batches={browserAnnotations}
                       align="right"
-                      onPreviewImage={setExpandedImage}
+                      onPreviewImage={handleSingleImagePreviewOpen}
                       onOpenAnnotation={handleOpenAnnotationAttachment}
                       readOnly
                     />
@@ -465,11 +563,11 @@ const UserMessageItem: React.FC<{
                 )}
                 {displayContent?.trim() && (
                   <UserMessageCollapsible>
-                    <div data-cowork-search-message-id={message.id}>
+                    <div ref={contentContainerRef} data-cowork-search-message-id={message.id}>
                       <UserMessageContent
                         content={displayContent}
                         className="max-w-none"
-                        onImageClick={handleImagePreviewOpen}
+                        onImageClick={handleMarkdownImagePreviewOpen}
                         leading={capabilityChips}
                       />
                     </div>
@@ -483,7 +581,7 @@ const UserMessageItem: React.FC<{
                 {displayImageAttachments.length > 0 && (
                   <div className={`flex flex-wrap gap-2 ${displayContent?.trim() ? 'mt-2' : ''}`}>
                     {displayImageAttachments.map((img, idx) => (
-                      <MessageImageThumbnail key={idx} image={img} onOpen={handleImagePreviewOpen} />
+                      <MessageImageThumbnail key={idx} image={img} onOpen={() => handleAttachmentImagePreviewOpen(idx)} />
                     ))}
                   </div>
                 )}
@@ -495,20 +593,21 @@ const UserMessageItem: React.FC<{
                   />
                 )}
               </div>
+              {delivery}
               <div className="flex w-full items-center justify-end gap-2">
                 <div className={messageMetaClassName(isHovered, 'right')} aria-hidden={!isHovered}>
                   <span>{formatMessageDateTime(message.timestamp)}</span>
                   <CopyButton
-                    content={copyContent}
-                    images={userImageAttachments}
-                    onCopy={(result) => reportConversationMessageAction({
+                    message={message}
+                    images={copyImages}
+                    onCopy={(result, copiedLength) => reportConversationMessageAction({
                       actionType: 'copy_message',
                       message,
                       params: {
                         result,
                         copySource: 'user_message',
-                        copiedLength: copyContent.length,
-                        copiedImageCount: userImageAttachments.length,
+                        copiedLength,
+                        copiedImageCount: copyImages.length,
                       },
                     })}
                     visible={isHovered}
@@ -539,7 +638,21 @@ const UserMessageItem: React.FC<{
           </div>
         </div>
       </div>
-      <ImagePreviewModal image={expandedImage} onClose={() => setExpandedImage(null)} />
+      <ImagePreviewModal
+        images={activePreviewGallery?.images}
+        currentIndex={activePreviewGallery?.index ?? null}
+        onIndexChange={(index) => {
+          if (attachmentPreviewIndex !== null) {
+            setAttachmentPreviewIndex(index);
+            return;
+          }
+          setPreviewGallery((current) => (current ? { ...current, index } : null));
+        }}
+        onClose={() => {
+          setAttachmentPreviewIndex(null);
+          setPreviewGallery(null);
+        }}
+      />
     </div>
   );
 });

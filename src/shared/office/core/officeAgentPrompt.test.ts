@@ -28,7 +28,8 @@ describe('buildOfficeAgentPrompt', () => {
     expect(prompt).toContain('use them instead of rewriting the file with scripts');
     expect(prompt).toContain('insert and delete rows and columns');
     expect(prompt).toContain('write speaker notes');
-    expect(prompt).toContain('(`.xlsx`: building charts or pivot tables; `.pptx`: pictures, charts, new designs)');
+    expect(prompt).toContain('native chart values and embedded workbook cells');
+    expect(prompt).toContain('(`.xlsx`: building charts or pivot tables; `.pptx`: pictures, chart redesigns, new designs)');
     expect(prompt).toContain('reported as read-only or an edit is refused');
   });
 

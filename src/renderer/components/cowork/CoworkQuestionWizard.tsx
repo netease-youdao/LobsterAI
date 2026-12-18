@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import type { CoworkPermissionRequest, CoworkPermissionResult } from '../../types/cowork';
+import MarkdownContent from '../MarkdownContent';
 
 interface CoworkQuestionWizardProps {
   permission: CoworkPermissionRequest;
@@ -20,6 +21,7 @@ type QuestionOption = {
 type QuestionItem = {
   question: string;
   header?: string;
+  detail?: string;
   options: QuestionOption[];
   multiSelect?: boolean;
 };
@@ -67,6 +69,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
         return {
           question: record.question,
           header: typeof record.header === 'string' ? record.header : undefined,
+          detail: typeof record.detail === 'string' && record.detail.trim() ? record.detail : undefined,
           options,
           multiSelect: Boolean(record.multiSelect),
         } as QuestionItem;
@@ -399,6 +402,11 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
 
         {/* Content */}
         <div key={stepIndex} className="px-6 pt-5 pb-6 min-h-[300px] animate-fade-in-up">
+          {currentQuestion.detail && (
+            <div className="mb-3 max-h-[38vh] overflow-y-auto rounded-xl border border-border bg-background px-4 py-3 text-sm prose dark:prose-invert max-w-none">
+              <MarkdownContent content={currentQuestion.detail} />
+            </div>
+          )}
           {(currentQuestion.header || currentQuestion.multiSelect || isCurrentSkipped) && (
             <div className="flex items-center gap-2 mb-2.5">
               {currentQuestion.header && (
@@ -511,7 +519,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                 type="button"
                 onClick={handleSubmit}
                 disabled={!allResolved}
-                className="px-5 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary-hover disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-primary"
+                className="px-5 py-2 text-sm font-medium rounded-lg bg-action text-action-foreground transition-colors hover:bg-action-hover disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-action"
                 title={!allResolved ? i18nService.t('coworkQuestionWizardAnswerRequired') : undefined}
               >
                 {i18nService.t('coworkQuestionWizardSubmit')}

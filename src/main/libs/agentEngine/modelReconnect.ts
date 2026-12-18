@@ -1,17 +1,16 @@
-import { CoworkSystemMessageKind, ModelReconnectStatus } from '../../../common/coworkSystemMessages';
+import { CoworkSystemMessageKind, gatewayRetryLabel, ModelReconnectStatus } from '../../../common/coworkSystemMessages';
 import type { CoworkMessageMetadata } from '../../coworkStore';
 import { t } from '../../i18n';
 import { ModelRetryPhase } from './constants';
 
-/**
- * One `model_retry` agent event: the runtime resumes a model call whose stream
- * dropped before any visible output (zzz-openclaw-stream-drop-reconnect.patch).
- */
+/** The runtime retries one model request within the current step. */
 export type ModelRetryEvent = {
   phase: ModelRetryPhase;
   attempt: number;
   maxAttempts: number;
   delayMs?: number;
+  step?: number;
+  httpCode?: string;
   error?: string;
   errorCode?: string;
 };
@@ -23,6 +22,8 @@ export type ModelReconnectState = {
   attempt: number;
   maxAttempts: number;
   startedAt: number;
+  step?: number;
+  httpCode?: string;
   error?: string;
   errorCode?: string;
 };
@@ -85,6 +86,8 @@ export function applyModelRetryEvent(
     attempt: event.attempt,
     maxAttempts: event.maxAttempts,
     startedAt: continuing ? current.startedAt : now,
+    ...(event.step ? { step: event.step } : {}),
+    ...(event.httpCode ? { httpCode: event.httpCode } : {}),
     ...(event.error ? { error: event.error } : {}),
     ...(event.errorCode ? { errorCode: event.errorCode } : {}),
   };
@@ -103,12 +106,16 @@ export function buildModelReconnectMetadata(
     runId,
     startedAt: state.startedAt,
     ...(state.errorCode ? { errorCode: state.errorCode } : {}),
+    ...(state.httpCode ? { httpCode: state.httpCode } : {}),
     ...(state.status !== ModelReconnectStatus.Retrying ? { completedAt: now } : {}),
   };
 }
 
 /** Persisted fallback text; the renderer labels the row from its metadata. */
 export function getModelReconnectContent(state: ModelReconnectState): string {
+  if (state.httpCode) {
+    return gatewayRetryLabel(state.status, state.httpCode, String(state.attempt), String(state.maxAttempts), t);
+  }
   switch (state.status) {
     case ModelReconnectStatus.Recovered:
       return 'Reconnected after the model connection dropped';

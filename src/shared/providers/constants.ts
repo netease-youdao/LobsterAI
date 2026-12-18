@@ -38,6 +38,9 @@ export const ProviderName = {
   StepFun: 'stepfun',
   Volcengine: 'volcengine',
   OpenRouter: 'openrouter',
+  Nvidia: 'nvidia',
+  OpenCode: 'opencode',
+  OpenCodeGo: 'opencode-go',
   Ollama: 'ollama',
   LmStudio: 'lm-studio',
   Custom: 'custom',
@@ -70,6 +73,9 @@ export const OpenClawProviderId = {
   StepFun: 'stepfun',
   Xiaomi: 'xiaomi',
   OpenRouter: 'openrouter',
+  Nvidia: 'nvidia',
+  OpenCode: 'opencode',
+  OpenCodeGo: 'opencode-go',
   Copilot: 'github-copilot',
   LobsteraiCopilot: 'lobsterai-copilot',
   Ollama: 'ollama',
@@ -77,6 +83,42 @@ export const OpenClawProviderId = {
   Lobster: 'lobster',
 } as const;
 export type OpenClawProviderId = typeof OpenClawProviderId[keyof typeof OpenClawProviderId];
+
+// ─── Canonical DSH Provider ID Alias Map ────────────────────────────────
+// Maps legacy/OpenClaw gateway provider IDs to the canonical LobsterAI/DSH
+// provider IDs registered in `dshProviderSync` (matching `ProviderName`).
+const DSH_PROVIDER_ID_ALIASES: Readonly<Record<string, string>> = {
+  [OpenClawProviderId.Zai]: ProviderName.Zhipu,
+  [OpenClawProviderId.Google]: ProviderName.Gemini,
+  [OpenClawProviderId.LobsteraiCopilot]: ProviderName.Copilot,
+  [OpenClawProviderId.MinimaxPortal]: ProviderName.Minimax,
+  [OpenClawProviderId.OpenAICodex]: ProviderName.OpenAI,
+};
+
+/**
+ * Canonicalize legacy/OpenClaw provider IDs (`zai`, `google`,
+ * `lobsterai-copilot`, `minimax-portal`, `openai-codex`) to their canonical
+ * DSH provider IDs (`zhipu`, `gemini`, `github-copilot`, `minimax`, `openai`).
+ */
+export function canonicalizeDshProviderId(providerId: string): string {
+  const trimmed = providerId.trim();
+  if (!trimmed) return trimmed;
+  return DSH_PROVIDER_ID_ALIASES[trimmed] ?? trimmed;
+}
+
+/**
+ * Canonicalize the provider prefix of a `provider/model` reference while
+ * preserving the model ID (including any nested slashes like OpenRouter IDs).
+ */
+export function canonicalizeDshModelRef(modelRef: string): string {
+  const trimmed = modelRef.trim();
+  const slashIndex = trimmed.indexOf('/');
+  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) return trimmed;
+  const providerId = trimmed.slice(0, slashIndex).trim();
+  const modelId = trimmed.slice(slashIndex + 1).trim();
+  if (!providerId || !modelId) return trimmed;
+  return `${canonicalizeDshProviderId(providerId)}/${modelId}`;
+}
 
 // ─── OpenClaw API Protocol ──────────────────────────────────────────────
 export const OpenClawApi = {
@@ -137,6 +179,13 @@ interface ProviderDefInput {
   readonly defaultBaseUrl: string;
   /** Default API format */
   readonly defaultApiFormat: ApiFormat;
+  /** Matching `@earendil-works/pi-ai` built-in catalog provider ID when backed by pi-ai metadata/runtime. */
+  readonly catalogProvider?: string;
+  /**
+   * True when the `pi-ai` catalog provider routes each model across its own
+   * wire protocol / endpoint (e.g. OpenCode Zen / Go) with no single base URL.
+   */
+  readonly catalogRouted?: boolean;
   /** Whether this provider supports codingPlan mode */
   readonly codingPlanSupported: boolean;
   /**
@@ -164,7 +213,7 @@ interface ProviderDefInput {
     readonly anthropic: string;
     readonly openai: string;
   };
-  /** Region grouping for UI visibility */
+  /** Region grouping for locale display ordering */
   readonly region: 'china' | 'global';
   /** Priority ordering for English locale display (lower = higher priority, 0 = no special priority) */
   readonly enPriority: number;
@@ -621,6 +670,67 @@ const PROVIDER_DEFINITIONS = [
       { id: 'google/gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro', supportsImage: true, supportsThinking: true },
     ],
   },
+  {
+    id: ProviderName.Nvidia,
+    label: 'NVIDIA',
+    website: 'https://build.nvidia.com',
+    apiKeyUrl: 'https://build.nvidia.com/settings/api-keys',
+    openClawProviderId: OpenClawProviderId.Nvidia,
+    defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    defaultApiFormat: ApiFormat.OpenAI,
+    catalogProvider: 'nvidia',
+    codingPlanSupported: false,
+    region: 'global',
+    enPriority: 0,
+    defaultModels: [
+      { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B A55B', supportsImage: false, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', name: 'Nemotron 3.5 Super VL 120B A12B', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+      { id: 'moonshotai/kimi-k3.1-pro', name: 'Kimi K3.1 Pro', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+      { id: 'z-ai/glm-5.3-flash', name: 'GLM-5.3-Flash', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
+    ],
+  },
+  {
+    id: ProviderName.OpenCode,
+    label: 'OpenCode Zen',
+    website: 'https://opencode.ai/zen',
+    apiKeyUrl: 'https://opencode.ai/auth',
+    openClawProviderId: OpenClawProviderId.OpenCode,
+    defaultBaseUrl: '',
+    defaultApiFormat: ApiFormat.OpenAI,
+    catalogProvider: 'opencode',
+    catalogRouted: true,
+    codingPlanSupported: false,
+    region: 'global',
+    enPriority: 0,
+    defaultModels: [
+      { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'claude-opus-4-7', name: 'Claude Opus 4.7', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'gpt-5.4', name: 'GPT-5.4', supportsImage: true, supportsThinking: true, contextWindow: 272_000 },
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+      { id: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free', supportsImage: true, supportsThinking: true, contextWindow: 200_000 },
+    ],
+  },
+  {
+    id: ProviderName.OpenCodeGo,
+    label: 'OpenCode Go',
+    website: 'https://opencode.ai/go',
+    apiKeyUrl: 'https://opencode.ai/auth',
+    openClawProviderId: OpenClawProviderId.OpenCodeGo,
+    defaultBaseUrl: '',
+    defaultApiFormat: ApiFormat.OpenAI,
+    catalogProvider: 'opencode-go',
+    catalogRouted: true,
+    codingPlanSupported: false,
+    region: 'global',
+    enPriority: 0,
+    defaultModels: [
+      { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', supportsImage: false, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'glm-5.3', name: 'GLM-5.3', supportsImage: false, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'qwen3.8-max', name: 'Qwen3.8 Max', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+    ],
+  },
 ] as const satisfies readonly ProviderDefInput[];
 
 // ═══════════════════════════════════════════════════════
@@ -640,6 +750,13 @@ export interface ProviderDef {
   readonly defaultBaseUrl: string;
   /** Default API format */
   readonly defaultApiFormat: ApiFormat;
+  /** Matching `@earendil-works/pi-ai` built-in catalog provider ID when backed by pi-ai metadata/runtime. */
+  readonly catalogProvider?: string;
+  /**
+   * True when the `pi-ai` catalog provider routes each model across its own
+   * wire protocol / endpoint (e.g. OpenCode Zen / Go) with no single base URL.
+   */
+  readonly catalogRouted?: boolean;
   /** Whether this provider supports codingPlan mode */
   readonly codingPlanSupported: boolean;
   /** Coding Plan dedicated endpoints */
@@ -654,7 +771,7 @@ export interface ProviderDef {
     readonly anthropic: string;
     readonly openai: string;
   };
-  /** Region grouping for UI visibility */
+  /** Region grouping for locale display ordering */
   readonly region: 'china' | 'global';
   /** Priority ordering for English locale display (lower = higher priority, 0 = no special priority) */
   readonly enPriority: number;
@@ -720,6 +837,11 @@ class ProviderRegistryImpl {
     const maxTokensIdx = new Map<string, number>();
     for (const def of definitions) {
       idx.set(def.id, def);
+      // Skip multi-provider catalog-routed gateways so their unprefixed model IDs
+      // (e.g. `claude-sonnet-4-6`, `deepseek-v4-pro`) never pollute cross-provider fallbacks.
+      if (def.catalogRouted) {
+        continue;
+      }
       for (const model of getKnownProviderModels(def)) {
         const existing = modelIdx.get(model.id);
         modelIdx.set(model.id, existing === true || model.supportsImage);
@@ -759,6 +881,16 @@ class ProviderRegistryImpl {
   /** Whether a provider supports codingPlan. */
   supportsCodingPlan(id: string): boolean {
     return this.idIndex.get(id)?.codingPlanSupported ?? false;
+  }
+
+  /** Built-in `pi-ai` catalog provider ID backing this provider, if any. */
+  getCatalogProvider(id: string): string | undefined {
+    return this.idIndex.get(id)?.catalogProvider;
+  }
+
+  /** Whether this provider delegates per-model protocol and endpoint routing to its `pi-ai` catalog. */
+  isCatalogRouted(id: string): boolean {
+    return this.idIndex.get(id)?.catalogRouted === true;
   }
 
   /** Providers filtered by region, preserving definition order. */
@@ -935,21 +1067,15 @@ class ProviderRegistryImpl {
     return this.defs.filter(d => d.region === region).map(d => d.id);
   }
 
-  /**
-   * Provider IDs for English locale display:
-   * EN_PRIORITY providers first (sorted by enPriority), then CHINA, then remaining GLOBAL.
-   * ollama and custom are always pushed to the end, with custom last.
-   */
-  idsForEnLocale(): readonly string[] {
-    const priority = this.defs
+  private enPriorityIds(): readonly string[] {
+    return this.defs
       .filter(d => d.enPriority > 0)
       .sort((a, b) => a.enPriority - b.enPriority)
       .map(d => d.id);
-    const china = this.idsByRegion('china');
-    const global = this.idsByRegion('global');
+  }
 
-    const orderedProviders = [...priority, ...china, ...global];
-    const unique = [...new Set(orderedProviders)];
+  private orderLocalProvidersLast(ids: readonly string[]): readonly string[] {
+    const unique = [...new Set(ids)];
 
     // Move local providers (ollama, lm-studio) to the end
     const ollamaIdx = unique.indexOf(ProviderName.Ollama);
@@ -963,6 +1089,31 @@ class ProviderRegistryImpl {
     unique.push(ProviderName.Ollama);
     unique.push(ProviderName.LmStudio);
     return unique;
+  }
+
+  /**
+   * Provider IDs for Chinese locale display:
+   * CHINA providers first, then GLOBAL providers (priority global providers in
+   * enPriority order first, followed by remaining global providers).
+   * Local providers (ollama, lm-studio) are always pushed to the end.
+   */
+  idsForZhLocale(): readonly string[] {
+    const china = this.idsByRegion('china');
+    const priority = this.enPriorityIds();
+    const global = this.idsByRegion('global');
+    return this.orderLocalProvidersLast([...china, ...priority, ...global]);
+  }
+
+  /**
+   * Provider IDs for English locale display:
+   * EN_PRIORITY providers first (sorted by enPriority), then CHINA, then remaining GLOBAL.
+   * Local providers (ollama, lm-studio) are always pushed to the end.
+   */
+  idsForEnLocale(): readonly string[] {
+    const priority = this.enPriorityIds();
+    const china = this.idsByRegion('china');
+    const global = this.idsByRegion('global');
+    return this.orderLocalProvidersLast([...priority, ...china, ...global]);
   }
 }
 

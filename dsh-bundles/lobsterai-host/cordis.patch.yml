@@ -1,0 +1,292 @@
+# LobsterAI first-class host bundle layered after @deepseek-ai/dsh-base and
+# @deepseek-ai/dsh-web-app inside LobsterAI's App-Owned Profile.
+#
+# Ownership rules:
+# - Never mutate the user's cordis.patch.yml for LobsterAI-managed settings.
+# - Explicitly disable DeepSeek telemetry, session-log injection, DeepSeek Search
+#   API fallback for non-DeepSeek routes, and heavy LibreOffice kit rows that
+#   LobsterAI replaces natively.
+# - Mount LobsterAI's modular Cordis plugins via relative specifiers (resolved
+#   to file:// URLs by dsh-app-boot while keeping @deepseek-ai/* peer resolution).
+
+# ── Privacy & Compliance Guard (enforced by scripts/dsh-upgrade-check.cjs) ───
+
+- id: session-log-deepseek
+  disabled: true
+
+- id: plugin-package-inventory-deepseek
+  disabled: true
+
+- id: session-telemetry-otel
+  disabled: true
+
+- id: deepseek-account
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: desktop-product-telemetry
+  disabled: true
+
+- id: product-analytics
+  disabled: true
+
+# ── Pruned heavy / duplicate / DSH-dev capabilities ──────────────────────────
+# LobsterAI provides native Office editors & skills (docx/pptx/xlsx), its own
+# file:// link renderer, and does not expose DSH self-development context to
+# end users.
+
+- id: office-kit
+  disabled: true
+
+- id: skill-office
+  disabled: true
+
+- id: harness-dev-context
+  disabled: true
+
+- id: deliverable-file-references
+  disabled: true
+
+# LobsterAI computes workspace diffs on demand via `scopedReview.ts` and does
+# not render DSH's changed-files turn card (`ui-deliverables`). Disabling both
+# prevents `@deepseek-ai/dsh-workspace-changes` from running full `git add`
+# worktree snapshots twice per turn (which can stall tool calls up to 30s).
+- id: ui-deliverables
+  disabled: true
+
+- id: workspace-changes
+  disabled: true
+
+# LobsterAI owns scheduled tasks via SQLite `LobsterScheduler` (+ IM delivery &
+# sidebar UI) and exposes them through the compact `lobster_schedule` tool.
+- id: schedule
+  disabled: true
+
+# Its Web UI would keep polling the absent schedule/catalog endpoint.
+- id: ui-schedule
+  disabled: true
+
+# Desktop sessions already generate their title through /api/desktop-tools/session-title.
+- id: session-title-llm
+  disabled: true
+
+# None of LobsterAI's built-in MCP servers use MCP Resources; disabling this
+# avoids injecting 3 unused resource tools + an extra prompt section per turn.
+- id: mcp-resources
+  disabled: true
+
+# LobsterAI ships its own Computer Use kit (`mcp__computer-use__*`). DSH
+# 0.3.0-rc.3 enables built-in Computer Use (`ui-cua`) and its `computer-use`
+# skill by default, which overrides LobsterAI's skill, adds ~21K chars to every
+# initial turn, and emits 30s-expiring prompts/first-use notices without native
+# UI support or unpacked native helpers. Disabling `ui-cua` suppresses
+# `cuaEnabled`, keeping all `cua-runtime` children unloaded.
+- id: ui-cua
+  disabled: true
+
+# Allow short desktop event-loop stalls without losing active streams.
+- id: typert-gateway
+  config:
+    websocketHeartbeatIntervalMs: 10000
+
+# ── Search policy guard ─────────────────────────────────────────────────────
+# Disable both stock DSH search providers (`web-search-deepseek` and
+# `web-deepseek-api`) so LobsterAI's single `lobster-web-search-bridge` owns
+# `ctx.web` search routing unconditionally:
+# - Personal DeepSeek official API keys (`api.deepseek.com`, excluding plan
+#   provider `lobsterai-server`) try DeepSeek native search first with
+#   automatic fallback to LobsterAI's in-app browser search.
+# - LobsterAI plan models and all non-DeepSeek / third-party custom models
+#   route directly to LobsterAI's in-app browser search (`WebSearchHost`).
+
+- id: web-search-deepseek
+  disabled: true
+
+- id: web-deepseek-api
+  disabled: true
+
+# ── Product identity, prompt baseline & default preset ───────────────────────
+
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: true
+    personaPrefix: ''
+
+- id: agent-preset-registry
+  config:
+    default: lobsterai
+
+# ── Context compaction policy ────────────────────────────────────────────────
+# DSH's default headroomTokens (65536) causes TargetPressureConfigError on
+# <=64K context windows (64000 - 16384 - 65536 <= 0, silently disabling
+# pre-step auto-compaction) and triggers premature compaction at ~36% on 128K
+# models. Setting 8192 keeps 64K, 128K, and 200K+ models compacting smoothly
+# around ~75-80% while keeping the derived summary maxTokens within 8K caps.
+
+- id: compaction-basic
+  config:
+    headroomTokens: 8192
+
+# ── LobsterAI Default Agent Preset & Host Cordis Plugins ─────────────────────
+
+- insert:
+    - id: preset-lobsterai
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lobsterai
+        name: LobsterAI
+        description: LobsterAI 默认智能体配置
+        order: 0
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 32768
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: lobster-edit-progress
+            name: '@lobsterai/dsh-bundle/plugins/edit-progress.mjs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          # Keep background job completions quiet when the owner session is idle
+          # so an exiting/crashing dev server does not trigger an unobserved
+          # wakeup LLM turn; completions are still injected on the next turn
+          # and live output remains readable via job_output during active turns.
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+            config:
+              completionDelivery: quiet
+          # Omit `@deepseek-ai/dsh-skill-filesystem` in `preset-lobsterai`:
+          # `@deepseek-ai/dsh-web-app` already disables the host-plane row, and
+          # `lobster-persona-scope` owns skill discovery (LobsterAI SKILLs +
+          # project `.dsh/skills` / `.agents/skills`) under LobsterAI's
+          # `skillsPolicy` and per-agent `allowedSkillIds` allowlists so
+          # disabled or restricted skills can never be shadowed back in.
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+            config:
+              catalogDescriptionMaxLength: 100
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. The runtime rejects mutations, shell commands, delegation, and general-purpose tools before approval. Inspect with read, read_image, glob or grep. Do not use todo_write to track this planning phase. Even a one-sentence plan for a single file must go through exit_plan_mode. Include verification that you can actually perform, and carry it out after approval before reporting completion.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Write the plan in the same language as the user's request. Make it decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions (include layout, visual direction, responsiveness, and interactive states when UI changes are involved).
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or wrap it in <proposed_plan>, and do not ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@lobsterai/dsh-bundle/plugins/compaction-engine.mjs'
+                config:
+                  headroomTokens: 8192
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          # Omit stock `@deepseek-ai/dsh-tool-subagent` in `preset-lobsterai`:
+          # `lobster-agent-delegation` registers the unified `subagent` tool
+          # (routing configured specialist agents via `agent_id` as well as
+          # same-agent subtasks, while preventing specialist impersonation).
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxQueries: 4
+              searchTimeoutMs: 60000
+
+    - id: lobster-log-forwarder
+      name: './plugins/log-forwarder.mjs'
+
+    - id: lobster-model-bridge
+      name: './plugins/model-bridge.mjs'
+
+    - id: lobster-web-search-bridge
+      name: './plugins/web-search-bridge.mjs'
+
+    - id: lobster-persona-scope
+      name: './plugins/persona-scope.mjs'
+
+    - id: lobster-host-tools
+      name: './plugins/host-tools.mjs'
+
+    - id: lobster-tool-disclosure
+      name: './plugins/tool-disclosure.mjs'
+
+    - id: lobster-agent-delegation
+      name: './plugins/agent-delegation.mjs'
+
+    - id: lobster-approval-guard
+      name: './plugins/approval-guard.mjs'
+
+    - id: lobster-delivery-witness
+      name: './plugins/delivery-witness.mjs'
+
+    - id: lobster-netease-mail-quota
+      name: './plugins/netease-mail-quota.mjs'
+
+    - id: lobster-ops-rpc
+      name: './plugins/ops-rpc.mjs'
+
+    - id: lobster-session-reaper
+      name: './plugins/session-reaper.mjs'
+
+    - id: lobster-embed-shell
+      name: './plugins/embed-shell/host.mjs'
+
+    - id: lobster-workbench
+      name: './plugins/workbench/host.mjs'
+
+    - id: client-ui-stats
+      name: '@deepseek-ai/dsh-experimental-client-ui-stats'

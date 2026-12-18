@@ -1,3 +1,7 @@
+// The agent can edit in the background before the lazy file editor mounts.
+// Load its layout rules before measuring the transaction's offscreen slides.
+import '../../../components/artifacts/renderers/office/slides/slidesEditor.css';
+
 import { OfficeFileError } from '../../../../shared/office/core/officeFile';
 import { SLIDES_EDITOR } from '../../../../shared/office/editors';
 import { SlidesAgentTool } from '../../../../shared/office/slides/slidesAgent';
@@ -11,6 +15,7 @@ import {
 } from './slidesAgentOperations';
 import { SlidesEditError } from './slidesDeck';
 import { acquireSlidesEditor, type SlidesEditorSession } from './slidesEditorSession';
+import { applyReviewedBatch } from './slidesReviewedBatch';
 
 const LOCKING_APPS = 'PowerPoint or WPS';
 
@@ -48,7 +53,7 @@ export const handleSlidesAgentRequest = createOfficeAgentHandler<SlidesEditorSes
   edit: async (session, args, revision) => {
     let result: ReturnType<SlidesEditorSession['applyAgentEdits']>;
     try {
-      result = session.applyAgentEdits(args.edits, revision);
+      result = applyReviewedBatch(session, args, revision);
     } catch (error) {
       if (error instanceof SlidesEditError) return agentFailure(`${error.message} Nothing was changed.`);
       throw error;
@@ -71,5 +76,5 @@ export const handleSlidesAgentRequest = createOfficeAgentHandler<SlidesEditorSes
 function editedShapeText(session: SlidesEditorSession, changed: SlidesEditResult['changed']): EditedShapes {
   const slides = editedSlideList(changed);
   if (!slides) return { shapes: [] };
-  return pickEditedShapes(session.agentRead({ slides }) as Partial<SlidesSummary>, changed);
+  return pickEditedShapes(session.agentRead({ slides, preserveLayout: false }) as Partial<SlidesSummary>, changed);
 }

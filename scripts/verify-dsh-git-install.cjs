@@ -26,12 +26,13 @@ const {
   buildDshLauncherSource,
   buildDshPackageManager,
   DSH_NODE_EXEC_ARGV,
-  DSH_PNPM_PACKAGE_RELPATH,
   DSH_RUNTIME_ENTRY_RELPATH,
-  parseDshPnpmBinRelPath,
   resolveDshBundledGitBinDir,
 } = require(path.join(rootDir, 'dist-electron', 'main', 'libs', 'dshRuntime.js'));
-const electronPath = require('electron');
+const { resolveBundledPnpmEntry } = require(
+  path.join(rootDir, 'dist-electron', 'main', 'libs', 'dsh', 'dshProfileManager.js'),
+);
+const electronPath = process.versions.electron ? process.execPath : require('electron');
 const bundledGitDir = resolveDshBundledGitBinDir(path.join(rootDir, 'resources'), process.platform, fs.existsSync, path.join);
 assert.ok(bundledGitDir, 'Bundled Git is missing; run npm run setup:mingit -- --required');
 
@@ -39,8 +40,8 @@ const tempBase = path.resolve(os.tmpdir());
 const workDir = fs.mkdtempSync(path.join(tempBase, 'dsh-git-install-'));
 assert.equal(path.dirname(workDir), tempBase);
 
-function run(command, args, env, cwd = workDir) {
-  const result = spawnSync(command, args, { cwd, env, windowsHide: true, encoding: 'utf8', timeout: 60_000 });
+function run(command, args, env, cwd = workDir, timeoutMs = 60_000) {
+  const result = spawnSync(command, args, { cwd, env, windowsHide: true, encoding: 'utf8', timeout: timeoutMs });
   if (result.error) throw result.error;
   return { status: result.status, output: `${result.stdout || ''}${result.stderr || ''}` };
 }
@@ -93,9 +94,8 @@ try {
     assert.equal(result.status, 0, result.output);
   }
 
-  const pnpmRoot = path.join(runtimeDir, ...DSH_PNPM_PACKAGE_RELPATH.split('/'));
-  const pnpmBin = parseDshPnpmBinRelPath(fs.readFileSync(path.join(pnpmRoot, 'package.json'), 'utf8'));
-  assert.ok(pnpmBin, 'Runtime must bundle pnpm');
+  const pnpmEntry = resolveBundledPnpmEntry(runtimeDir);
+  assert.ok(pnpmEntry, 'Runtime must bundle pnpm');
   const entryUrl = pathToFileURL(path.join(runtimeDir, DSH_RUNTIME_ENTRY_RELPATH)).href;
   const spec = `git+${pathToFileURL(repoDir).href}`;
 
@@ -106,9 +106,12 @@ try {
     fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({
       name: 'dsh-profile-git-probe', private: true, dsh: { profile: { bundles: [] } },
     }));
+    // This fixture installs a local Git repository. Registry retries would measure the network.
+    fs.writeFileSync(path.join(profileDir, '.npmrc'), 'registry=http://127.0.0.1:9/\n');
+    fs.writeFileSync(path.join(profileDir, 'pnpm-workspace.yaml'), 'fetchRetries: 0\nfetchTimeout: 2500\n');
     const manager = buildDshPackageManager({
       electronPath,
-      pnpmEntry: path.join(pnpmRoot, pnpmBin),
+      pnpmEntry,
       nodeShimDir: null,
       npmBinDir: null,
       gitBinDir: withGit ? gitBinDir : null,
@@ -120,7 +123,7 @@ try {
     const result = run(electronPath, [
       ...DSH_NODE_EXEC_ARGV, launcherPath, 'plugin', '--profile', 'git-probe', 'add', spec,
       '--ignore-scripts', '--store-dir', path.join(dshHome, 'pnpm-store'),
-    ], { ...bareEnv, DSH_HOME: dshHome });
+    ], { ...bareEnv, DSH_HOME: dshHome }, workDir, 180_000); // Includes a cold pnpm store and Git checkout.
     if (!withGit) {
       assert.notEqual(result.status, 0, 'Negative control unexpectedly installed without Git');
       // cmd.exe's missing-command text is localized; pnpm's code is stable.

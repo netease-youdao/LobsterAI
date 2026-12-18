@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { TaskStatus } from '../../../scheduledTask/constants';
 import {
   COWORK_BTW_EPHEMERAL_THREAD_LIMIT,
   COWORK_BTW_THREAD_CONTENT_MAX_CHARS,
@@ -19,18 +20,22 @@ import coworkReducer, {
   addSession,
   appendBtwEntry,
   appendNewerMessages,
+  applyRemoteCompletionRead,
   clearBtwComposerIfUnchanged,
   clearCurrentSession,
   clearMediaAccountState,
   closeBtwThread,
   deleteSession,
   finishSessionNavigation,
+  getManualCompactionStartedAt,
   openBtwThread,
   prependMessages,
   setAgentSessions,
   setBtwDraft,
   setBtwSelectedTextSnippets,
   setConfig,
+  setContextCompacting,
+  setContextMaintenance,
   setCurrentSession,
   setCurrentSessionId,
   setMediaModels,
@@ -39,12 +44,14 @@ import coworkReducer, {
   setSessions,
   settleBtwEntry,
   updateCurrentSessionModelOverride,
+  updateCurrentSessionRecoveryTokens,
   updateMessageContent,
   updateSessionGoal,
   updateSessionStatus,
   updateSessionTitle,
   updateToolUseMediaStatus,
 } from './coworkSlice';
+import { addOrUpdateRun } from './scheduledTaskSlice';
 
 const makeSession = (overrides: Partial<Parameters<typeof addSession>[0]> = {}) => ({
   id: 'session-1',
@@ -181,7 +188,7 @@ test('setConfig preserves loaded OpenClaw session policy', () => {
     workingDirectory: '/tmp',
     systemPrompt: '',
     executionMode: 'local',
-    agentEngine: 'openclaw',
+    agentEngine: 'dsh',
     memoryEnabled: true,
     memoryImplicitUpdateEnabled: true,
     memoryLlmJudgeEnabled: false,
@@ -236,6 +243,71 @@ test('updateCurrentSessionModelOverride only patches the active session', () => 
   );
 
   expect(ignoredState.currentSession?.modelOverride).toBe('lobsterai-server/qwen3.6-plus-YoudaoInner');
+});
+
+test('updateCurrentSessionRecoveryTokens refreshes tokens without wiping messages and drops stale recovery errors on clear', () => {
+  const normalMessage = {
+    id: 'a-1',
+    type: 'assistant' as const,
+    content: 'Normal reply',
+    timestamp: 90,
+  };
+  const recoveryErrorMessage = {
+    id: 'err-1',
+    type: 'system' as const,
+    content: 'Recovery required',
+    timestamp: 100,
+    metadata: { isError: true, recoveryRequired: true },
+  };
+  const session = makeSession({ messages: [normalMessage, recoveryErrorMessage] });
+
+  // When no tokens existed before and still none exist, keep the fallback recovery error card.
+  const stillNoTokens = coworkReducer(
+    coworkReducer(undefined, addSession(session)),
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(stillNoTokens.currentSession?.messages).toEqual([normalMessage, recoveryErrorMessage]);
+
+  const withTokens = coworkReducer(
+    stillNoTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: 'legacy-tok',
+      historyRecoveryToken: 'history-tok',
+    }),
+  );
+
+  expect(withTokens.currentSession?.legacyContinuationToken).toBe('legacy-tok');
+  expect(withTokens.currentSession?.historyRecoveryToken).toBe('history-tok');
+  expect(withTokens.currentSession?.messages).toEqual([normalMessage, recoveryErrorMessage]);
+
+  const ignored = coworkReducer(
+    withTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'other-session',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(ignored.currentSession?.legacyContinuationToken).toBe('legacy-tok');
+  expect(ignored.currentSession?.historyRecoveryToken).toBe('history-tok');
+
+  // Once previously-present recovery tokens clear, drop transient client-only recoveryRequired cards.
+  const cleared = coworkReducer(
+    withTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(cleared.currentSession?.legacyContinuationToken).toBeUndefined();
+  expect(cleared.currentSession?.historyRecoveryToken).toBeUndefined();
+  expect(cleared.currentSession?.messages).toEqual([normalMessage]);
 });
 
 test('updateSessionTitle preserves the session updated time', () => {
@@ -899,6 +971,17 @@ test('setCurrentSession preserves the agent id when inserting a summary', () => 
   expect(state.sessions[0].agentId).toBe('agent-3');
 });
 
+test('completed scheduled session keeps its sidebar unread dot when a run succeeds', () => {
+  const session = makeSession({ status: CoworkSessionStatusValue.Running, scheduledTaskId: 'daily', pinned: true });
+  let state = coworkReducer(undefined, setSessions([session]));
+  const completed = updateSessionStatus({ sessionId: session.id, status: CoworkSessionStatusValue.Completed });
+  state = coworkReducer(state, completed);
+  const run = { id: 'r', taskId: 'daily', sessionId: session.id, sessionKey: null, status: TaskStatus.Success,
+    startedAt: new Date(0).toISOString(), finishedAt: new Date(1).toISOString(), durationMs: 1, error: null };
+  state = coworkReducer(state, addOrUpdateRun(run));
+  expect(state.completedUnreadSessionIds).toEqual([session.id]);
+});
+
 test('updateSessionStatus marks completed inactive sessions unread', () => {
   const state = coworkReducer(undefined, setSessions([{
     id: 'session-1',
@@ -921,6 +1004,15 @@ test('updateSessionStatus marks completed inactive sessions unread', () => {
 
   expect(completedState.unreadSessionIds).toEqual(['session-1']);
   expect(completedState.completedUnreadSessionIds).toEqual(['session-1']);
+});
+
+test('remote receipts clear completed unread only and leave a new running turn alone', () => {
+  const complete = coworkReducer(undefined, updateSessionStatus({ sessionId: 's', status: CoworkSessionStatusValue.Completed }));
+  const read = coworkReducer(complete, applyRemoteCompletionRead('s'));
+  expect(read.unreadSessionIds).toEqual([]);
+  expect(read.completedUnreadSessionIds).toEqual([]);
+  const running = coworkReducer(complete, updateSessionStatus({ sessionId: 's', status: CoworkSessionStatusValue.Running }));
+  expect(coworkReducer(running, applyRemoteCompletionRead('s')).unreadSessionIds).toEqual(['s']);
 });
 
 test('agent-scoped session refresh preserves unread tasks from other agents', () => {
@@ -1047,6 +1139,66 @@ test('updateSessionStatus does not mark the active completed session unread', ()
   );
 
   expect(completedState.unreadSessionIds).toEqual([]);
+});
+
+test('updateSessionStatus ignores redundant completed status on an already-completed inactive session', () => {
+  const state = coworkReducer(undefined, setSessions([{
+    id: 'session-1',
+    title: 'Already completed task',
+    scheduledTaskId: null,
+    status: CoworkSessionStatusValue.Completed,
+    pinned: false,
+    agentId: 'main',
+    createdAt: 1,
+    updatedAt: 100,
+  }]));
+
+  const nextState = coworkReducer(
+    state,
+    updateSessionStatus({
+      sessionId: 'session-1',
+      status: CoworkSessionStatusValue.Completed,
+    }),
+  );
+
+  expect(nextState.unreadSessionIds).toEqual([]);
+  expect(nextState.completedUnreadSessionIds).toEqual([]);
+  expect(nextState.sessions[0].updatedAt).toBe(100);
+});
+
+test('updateSessionStatus preserves existing unread state on redundant completed status', () => {
+  let state = coworkReducer(undefined, setSessions([{
+    id: 'session-1',
+    title: 'Unread completed task',
+    scheduledTaskId: null,
+    status: CoworkSessionStatusValue.Running,
+    pinned: false,
+    agentId: 'main',
+    createdAt: 1,
+    updatedAt: 1,
+  }]));
+  state = coworkReducer(state, updateSessionStatus({
+    sessionId: 'session-1',
+    status: CoworkSessionStatusValue.Completed,
+  }));
+
+  const nextState = coworkReducer(state, updateSessionStatus({
+    sessionId: 'session-1',
+    status: CoworkSessionStatusValue.Completed,
+  }));
+
+  expect(nextState.unreadSessionIds).toEqual(['session-1']);
+  expect(nextState.completedUnreadSessionIds).toEqual(['session-1']);
+});
+
+test('updateSessionStatus marks an unloaded completed session unread', () => {
+  const state = coworkReducer(undefined, updateSessionStatus({
+    sessionId: 'other-agent-session',
+    status: CoworkSessionStatusValue.Completed,
+  }));
+
+  expect(state.unreadSessionIds).toEqual(['other-agent-session']);
+  expect(state.completedUnreadSessionIds).toEqual(['other-agent-session']);
 });
 
 test('updateToolUseMediaStatus preserves the highest media poll count', () => {
@@ -1277,4 +1429,45 @@ test('retained media poll counts survive switching away and back', () => {
     taskId: 'task-1',
     pollCount: 12,
   });
+});
+
+test('manual maintenance keeps its click time across navigation and watchdog cleanup', () => {
+  const sessionId = 'manual';
+  const manualRequest = { requestId: 'request', startedAt: 10_000 };
+  let state = coworkReducer(undefined, setContextCompacting({ sessionId, compacting: true }));
+  state = coworkReducer(state, setContextMaintenance({ sessionId, active: true, manualRequest }));
+  state = coworkReducer(state, setCurrentSessionId('automatic'));
+  state = coworkReducer(state, setContextMaintenance({ sessionId: 'automatic', active: true }));
+  state = coworkReducer(state, setContextCompacting({ sessionId, compacting: false }));
+  state = coworkReducer(state, setCurrentSessionId(sessionId));
+  state = coworkReducer(state, setContextMaintenance({ sessionId, active: true, manualRequest }));
+  expect(getManualCompactionStartedAt(state, sessionId)).toBe(manualRequest.startedAt);
+  expect(getManualCompactionStartedAt(state, 'automatic')).toBeUndefined();
+  state = coworkReducer(state, setContextMaintenance({ sessionId, active: false, manualRequest }));
+  expect(getManualCompactionStartedAt(state, sessionId)).toBeUndefined();
+  expect(state.contextMaintenanceSessionIds).toEqual(['automatic']);
+});
+
+test('renaming or deleting a parent session updates parentSessionTitle on forked sessions', () => {
+  const parent = makeSession({ id: 'parent-1', title: '原始会话' });
+  const fork = makeSession({
+    id: 'fork-1',
+    title: '原始会话 (1)',
+    parentSessionId: 'parent-1',
+    parentSessionTitle: '原始会话',
+    parentSessionAgentId: 'main',
+  });
+
+  let state = coworkReducer(undefined, addSession(parent));
+  state = coworkReducer(state, addSession(fork));
+  expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBe('原始会话');
+
+  state = coworkReducer(state, updateSessionTitle({ sessionId: 'parent-1', title: '原始会话（重命名）' }));
+  expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBe('原始会话（重命名）');
+  expect(state.currentSession?.parentSessionTitle).toBe('原始会话（重命名）');
+
+  state = coworkReducer(state, deleteSession('parent-1'));
+  expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBeNull();
+  expect(state.currentSession?.parentSessionTitle).toBeNull();
+  expect(state.currentSession?.parentSessionAgentId).toBeNull();
 });

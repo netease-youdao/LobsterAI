@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { DeliveryMode } from '../../../scheduledTask/constants';
+import { DeliveryMode, ScheduleKind } from '../../../scheduledTask/constants';
 import type { ScheduledTask, ScheduledTaskConversationOption } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
 import {
@@ -9,15 +9,27 @@ import {
   formatDateTimeMinute,
   formatDeliveryLabel,
   formatElapsedDuration,
+  formatRunFollowUpPrompt,
+  formatScheduleLabel,
   getTaskDisplayStatus,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
 
+test('matches saved Feishu topics by exact native identity even if the reply anchor changes', () => {
+  const a = 'oc_Chat#__feishu_reply_to=om_First&__feishu_thread_id=omt_A';
+  expect(conversationOptionMatchesValue('feishu', a, 'chat:oc_Chat#__feishu_reply_to=om_Next&__feishu_thread_id=omt_A')).toBe(true);
+  expect(conversationOptionMatchesValue('feishu', a, 'group:oc_Chat:thread:om_First')).toBe(true);
+  expect(conversationOptionMatchesValue('feishu', a, 'group:oc_Chat:thread:omt_a')).toBe(false);
+  expect(conversationOptionMatchesValue('feishu', a, 'oc_Chat')).toBe(false);
+});
+
 function makeTask(overrides: {
   enabled?: boolean;
   runningAtMs?: number | null;
   lastStatus?: ScheduledTask['state']['lastStatus'];
+  lastDeliveryFailed?: boolean;
+  deliveryMode?: ScheduledTask['delivery']['mode'];
 }): ScheduledTask {
   return {
     id: 'task-1',
@@ -28,7 +40,7 @@ function makeTask(overrides: {
     sessionTarget: 'isolated',
     wakeMode: 'now',
     payload: { kind: 'agentTurn', message: 'hello' },
-    delivery: { mode: 'none' },
+    delivery: { mode: overrides.deliveryMode ?? 'none' },
     agentId: null,
     sessionKey: null,
     state: {
@@ -39,6 +51,7 @@ function makeTask(overrides: {
       lastDurationMs: null,
       runningAtMs: overrides.runningAtMs ?? null,
       consecutiveErrors: 0,
+      ...(overrides.lastDeliveryFailed ? { lastDeliveryFailed: true } : {}),
     },
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
@@ -64,6 +77,15 @@ describe('getTaskDisplayStatus', () => {
   test('enabled task reflects the last run result', () => {
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success' }))).toBe(
       TaskDisplayStatus.Success,
+    );
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success', lastDeliveryFailed: true, deliveryMode: 'announce' }))).toBe(
+      TaskDisplayStatus.DeliveryFailed,
+    );
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'success', lastDeliveryFailed: true, deliveryMode: 'none' }))).toBe(
+      TaskDisplayStatus.Success,
+    );
+    expect(getTaskDisplayStatus(makeTask({ enabled: false, lastStatus: 'success', lastDeliveryFailed: true, deliveryMode: 'announce' }))).toBe(
+      TaskDisplayStatus.Paused,
     );
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'error' }))).toBe(TaskDisplayStatus.Error);
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'skipped' }))).toBe(
@@ -142,6 +164,14 @@ describe('channelOptionMatchesSelection', () => {
     expect(channelOptionMatchesSelection(option, 'feishu', 'other')).toBe(false);
     expect(channelOptionMatchesSelection(option, 'feishu', undefined)).toBe(false);
   });
+
+  test('matches current POPO tasks to the full bot instance and existing tasks to the short ID', () => {
+    const option = { value: 'moltbot-popo', label: 'Reminders', accountId: '12345678-bot', filterAccountId: '12345678' };
+    expect(channelOptionMatchesSelection(option, option.value, '12345678-bot')).toBe(true);
+    expect(channelOptionMatchesSelection(option, option.value, '12345678')).toBe(true);
+    expect(channelOptionMatchesSelection(option, option.value, '12345678-other')).toBe(false);
+    expect(channelOptionMatchesSelection({ ...option, filterAccountId: option.accountId }, option.value, '12345678')).toBe(false);
+  });
 });
 
 describe('formatDeliveryLabel', () => {
@@ -213,5 +243,42 @@ describe('stripCronMetadataPrefix', () => {
 
   test('only strips the leading tag, not later brackets', () => {
     expect(stripCronMetadataPrefix('[cron:id name] keep [this]')).toBe('keep [this]');
+  });
+});
+
+describe('formatScheduleLabel', () => {
+  test.each([
+    '0 9 * * *',
+    '0 9 * * 1-5',
+    '15 * * * *',
+    '0 9 15 * *',
+    '0 9 * 1 *',
+  ])('includes explicit timezone suffix for %s', expr => {
+    const label = formatScheduleLabel({
+      kind: ScheduleKind.Cron,
+      expr,
+      tz: 'America/New_York',
+    });
+
+    expect(label).toContain('(America/New_York)');
+  });
+
+  test('omits timezone suffix when tz is absent or whitespace-only', () => {
+    const withoutTz = formatScheduleLabel({ kind: ScheduleKind.Cron, expr: '0 9 * * *' });
+    const blankTz = formatScheduleLabel({ kind: ScheduleKind.Cron, expr: '0 9 * * *', tz: '   ' });
+
+    expect(blankTz).toBe(withoutTz);
+    expect(blankTz).not.toContain('()');
+  });
+});
+
+describe('formatRunFollowUpPrompt', () => {
+  test('renders multiline markdown report as a blockquote without JSON escaping', () => {
+    const prompt = formatRunFollowUpPrompt(
+      '总结一下重点',
+      '以下结果仅供参考：',
+      '第一行 "引号"\r\n\r\n- [链接](https://example.com)',
+    );
+    expect(prompt).toBe('总结一下重点\n\n以下结果仅供参考：\n> 第一行 "引号"\n>\n> - [链接](https://example.com)');
   });
 });

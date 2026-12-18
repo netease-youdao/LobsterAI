@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -9,6 +10,8 @@ vi.mock('electron', () => ({
   app: {
     get isPackaged() { return electronState.isPackaged; },
     getName: () => electronState.name,
+    getPath: () => appContents,
+    getAppPath: () => hostProcess.cwd(),
   },
 }));
 vi.mock('./claudeSettings', () => ({}));
@@ -78,4 +81,38 @@ describe('getElectronNodeRuntimePath', () => {
       expect(getElectronNodeRuntimePath()).toBe(hostProcess.execPath);
     },
   );
+});
+
+test('both Windows npx shims apply the preload only to the requested connector package', async () => {
+  vi.stubGlobal('process', { ...hostProcess, platform: 'win32' });
+  const npmDir = path.join(appContents, '安装 目录', 'bin');
+  fs.mkdirSync(npmDir, { recursive: true });
+  const npx = path.join(npmDir, 'npx-cli.js');
+  fs.writeFileSync(npx, `
+    console.log(JSON.stringify({
+      argv: process.argv.slice(1),
+      nodeOptions: process.env.NODE_OPTIONS,
+      npmOptions: process.env.npm_config_node_options,
+    }));
+  `);
+  const { ensureElectronNodeShim } = await import('./coworkUtil');
+  const shim = ensureElectronNodeShim(hostProcess.execPath, npmDir)!;
+  expect(fs.readFileSync(path.join(shim, 'npx.cmd'), 'utf8')).toContain('"%~dp0npx.cjs" %*');
+  expect(fs.readFileSync(path.join(shim, 'npx'), 'utf8')).toContain('"$SCRIPT_DIR/npx.cjs" "$@"');
+  function invoke(args: string[]) {
+    const output = execFileSync(hostProcess.execPath, [path.join(shim, 'npx.cjs'), ...args], {
+      env: { ...hostProcess.env, NODE_OPTIONS: '--no-warnings', npm_config_node_options: '--trace-warnings' },
+      encoding: 'utf8',
+    });
+    return JSON.parse(output);
+  }
+  for (const pkg of ['@wecom/cli@1.3.4', '@larksuite/cli@1.0.100', 'dingtalk-workspace-cli@1.0.70']) {
+    const args = ['--yes', pkg, 'arg with spaces', '中文'];
+    const result = invoke(args);
+    expect(result.argv).toEqual([npx, ...args]);
+    expect(result.nodeOptions).toMatch(/^--no-warnings .*windows-hide\.cjs"/);
+    expect(result.npmOptions).toMatch(/^--trace-warnings .*windows-hide\.cjs"/);
+  }
+  const args = ['--yes', 'other-cli', '@wecom/cli@1.3.4'];
+  expect(invoke(args)).toEqual({ argv: [npx, ...args], nodeOptions: '--no-warnings', npmOptions: '--trace-warnings' });
 });

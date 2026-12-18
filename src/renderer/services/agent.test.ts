@@ -2,11 +2,13 @@ import {
   AgentLegacyIdentityCleanupSkipReason,
   AgentLegacyIdentityCleanupStatus,
 } from '@shared/agent';
+import { ModelPresetId, modelPresetModelId } from '@shared/modelPresets/constants';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { store } from '../store';
 import { setAgents, setCurrentAgentId } from '../store/slices/agentSlice';
 import { clearCurrentSession } from '../store/slices/coworkSlice';
+import { clearAgentSelectedModel, setSelectedModel } from '../store/slices/modelSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
 import type { Agent } from '../types/agent';
 import { agentService } from './agent';
@@ -55,6 +57,23 @@ describe('agentService.addPreset', () => {
     await expect(agentService.addPreset('image-creation-partner')).rejects.toBe(error);
     expect(store.getState().agent).toBe(before);
   });
+});
+
+test('a model saved in another window clears the cached preset for the changed agent', async () => {
+  const first = makeAgent({ model: 'custom_0/shared-chat' });
+  const second = makeAgent({ id: 'agent-2' });
+  const preset = { id: modelPresetModelId(ModelPresetId.Balanced), name: 'Fast', presetId: ModelPresetId.Balanced };
+  vi.stubGlobal('window', { electron: { agents: { list: async () => [first, second] } } });
+  try {
+    for (const agent of [first, second]) store.dispatch(setSelectedModel({ agentId: agent.id, model: preset }));
+    await agentService.loadAgents(first.id);
+    expect(store.getState().agent.agents.find(agent => agent.id === first.id)?.model).toBe(first.model);
+    expect(store.getState().model.selectedModelByAgent[first.id]).toBeUndefined();
+    expect(store.getState().model.selectedModelByAgent[second.id]).toEqual(preset);
+  } finally {
+    for (const agent of [first, second]) store.dispatch(clearAgentSelectedModel(agent.id));
+    vi.unstubAllGlobals();
+  }
 });
 
 describe('agentService.updateAgent', () => {
@@ -120,9 +139,6 @@ describe('agentService.updateAgent', () => {
             skillIds: [],
           })),
         },
-        modelPresets: {
-          setPreference: vi.fn().mockResolvedValue({ success: true }),
-        },
       },
     };
 
@@ -167,6 +183,55 @@ describe('agentService.updateAgent', () => {
     await agentService.updateAgent('agent-1', { skillIds: ['docx', 'web-search'] });
 
     expect(store.getState().skill.activeSkillIds).toEqual(['xlsx']);
+  });
+
+  test('preserves systemPrompt and identity in Redux store on loadAgents and updateAgent', async () => {
+    (globalThis as { window?: unknown }).window = {
+      electron: {
+        agents: {
+          list: vi.fn().mockResolvedValue([
+            makeAgent({
+              id: 'agent-1',
+              systemPrompt: '- 先给结论',
+              identity: '专属助手',
+            }),
+          ]),
+          update: vi.fn().mockResolvedValue(
+            makeAgent({
+              id: 'agent-1',
+              systemPrompt: '- 更新后的规则',
+              identity: '',
+            }),
+          ),
+        },
+      },
+    };
+
+    await agentService.loadAgents();
+    expect(store.getState().agent.agents[0].systemPrompt).toBe('- 先给结论');
+    expect(store.getState().agent.agents[0].identity).toBe('专属助手');
+
+    await agentService.updateAgent('agent-1', { systemPrompt: '- 更新后的规则', identity: '' });
+    expect(store.getState().agent.agents[0].systemPrompt).toBe('- 更新后的规则');
+    expect(store.getState().agent.agents[0].identity).toBe('');
+  });
+
+  test('updateAgentWithResult propagates backend error messages without mutating store', async () => {
+    store.dispatch(setAgents([makeAgent({ id: 'agent-1', name: 'Original' })]));
+    (globalThis as { window?: unknown }).window = {
+      electron: {
+        agents: {
+          updateWithResult: vi.fn().mockResolvedValue({
+            success: false,
+            error: '当前账号无权修改该智能体',
+          }),
+        },
+      },
+    };
+
+    const result = await agentService.updateAgentWithResult('agent-1', { name: 'Changed' });
+    expect(result).toEqual({ success: false, error: '当前账号无权修改该智能体' });
+    expect(store.getState().agent.agents[0].name).toBe('Original');
   });
 });
 

@@ -1,5 +1,6 @@
 import { createAccountOwnerKey } from '@shared/auth/accountOwner';
 import {
+  type AuthAccessState,
   type AuthLifecycleEvent,
   AuthLifecycleEventType,
   AuthLoginFailureReason,
@@ -31,6 +32,7 @@ import {
   invalidateAuthAccountContext,
   type LowCreditPurchaseOffer,
   type ProfileSummary,
+  setAuthAccessState,
   setAuthExpired,
   setAuthLoading,
   setAuthTemporarilyUnavailable,
@@ -43,7 +45,7 @@ import {
   type UserQuota,
 } from '../store/slices/authSlice';
 import { clearMediaAccountState } from '../store/slices/coworkSlice';
-import type { Model } from '../store/slices/modelSlice';
+import type { Model, ModelCustomTag } from '../store/slices/modelSlice';
 import {
   clearServerModels,
   ServerModelLoadStatus,
@@ -53,6 +55,10 @@ import {
 } from '../store/slices/modelSlice';
 import { AuthRecovery } from './authRecovery';
 import { browserLoginSession, BrowserLoginStatus } from './browserLoginSession';
+import {
+  CreditsRefreshReason,
+  CreditsRefreshScheduler,
+} from './creditsRefreshScheduler';
 import { i18nService } from './i18n';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 import { getCreditQuotaSnapshot } from './lowCreditPurchaseOffer';
@@ -64,6 +70,14 @@ import {
   consumePublishingSubscriptionRecoveryFocusRefresh,
   observePublishingSubscriptionRecoveryAuthSnapshot,
 } from './publishingSubscriptionRecovery';
+
+const CachedAuthHydrationResult = {
+  Unauthenticated: 'unauthenticated',
+  AuthenticatedPendingRefresh: 'authenticated-pending-refresh',
+  FallbackBlocking: 'fallback-blocking',
+  Aborted: 'aborted',
+} as const;
+type CachedAuthHydrationResult = typeof CachedAuthHydrationResult[keyof typeof CachedAuthHydrationResult];
 
 interface AuthStateRefreshResult {
   isLoggedIn: boolean;
@@ -96,6 +110,7 @@ export interface PricingCatalogTextModel extends PricingCatalogBaseModel {
   limitedFreeStartAt?: string | null;
   limitedFreeEndAt?: string | null;
   subscriptionPriority?: boolean;
+  customTag?: unknown;
   busy?: boolean;
   supportsImage?: boolean;
   supportsThinking?: boolean;
@@ -149,6 +164,7 @@ export interface AvailableServerModelEntry {
   limitedFreeStartAt?: string | null;
   limitedFreeEndAt?: string | null;
   subscriptionPriority?: boolean;
+  customTag?: unknown;
   busy?: boolean;
 }
 
@@ -161,6 +177,25 @@ const readPositiveNumber = (value: unknown): number | undefined => (
     ? value
     : undefined
 );
+
+const MODEL_CUSTOM_TAG_COLOR = /^#[0-9A-Fa-f]{6}$/;
+
+/** Server-configured tag; anything malformed is dropped rather than rendered. */
+export const parseModelCustomTag = (value: unknown): ModelCustomTag | undefined => {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const text = readString(raw.text);
+  if (!text) return undefined;
+  const textEn = readString(raw.textEn);
+  const iconUrl = readString(raw.iconUrl);
+  const color = readString(raw.color);
+  return {
+    text,
+    textEn: textEn || undefined,
+    iconUrl: /^https?:\/\//i.test(iconUrl) ? iconUrl : undefined,
+    color: MODEL_CUSTOM_TAG_COLOR.test(color) ? color : undefined,
+  };
+};
 
 type AuthRendererLogLevel = 'debug' | 'info' | 'warn';
 
@@ -259,6 +294,7 @@ export function mapPricingCatalogTextModelsToServerModels(
       limitedFreeStartAt: model.limitedFreeStartAt,
       limitedFreeEndAt: model.limitedFreeEndAt,
       subscriptionPriority: model.subscriptionPriority,
+      customTag: parseModelCustomTag(model.customTag),
       busy: model.busy === true,
       moreModel: model.moreModel === true,
       accessible: false,
@@ -309,6 +345,7 @@ export function mapAvailableServerModelsToModels(
       limitedFreeStartAt: model.limitedFreeStartAt,
       limitedFreeEndAt: model.limitedFreeEndAt,
       subscriptionPriority: model.subscriptionPriority,
+      customTag: parseModelCustomTag(model.customTag),
       busy: model.busy === true,
       moreModel: model.moreModel === true,
       accessible: model.busy !== true && (model.accessible ?? true),
@@ -356,11 +393,24 @@ class AuthService {
     onError: error => writeAuthRendererLog('warn', 'account recovery failed', error),
   });
   private unsubCallback: (() => void) | null = null;
+  private unsubAccessStateChanged: (() => void) | null = null;
   private unsubLifecycleEvent: (() => void) | null = null;
   private unsubQuotaChanged: (() => void) | null = null;
+  private unsubCreditsActivity: (() => void) | null = null;
   private unsubSessionChanged: (() => void) | null = null;
   private unsubEnterpriseContextInvalidated: (() => void) | null = null;
   private unsubWindowState: (() => void) | null = null;
+  private readonly handleDocumentVisibilityChange = () => {
+    this.creditsRefreshScheduler.handleVisibilityChange();
+  };
+  private readonly creditsRefreshScheduler = new CreditsRefreshScheduler({
+    canRefresh: () => {
+      const auth = store.getState().auth;
+      return auth.isLoggedIn && Boolean(auth.ownerAccountKey);
+    },
+    refresh: () => this.refreshCreditsBalance(),
+    onError: error => writeAuthRendererLog('warn', 'lightweight credits refresh failed', error),
+  });
   private pendingQuotaCheck: {
     requestSnapshot: AuthAccountRequestSnapshot;
     promise: Promise<AuthQuotaCheckResult>;
@@ -408,6 +458,7 @@ class AuthService {
       throw new Error('Authenticated account context is missing or inconsistent');
     }
     if (store.getState().auth.ownerAccountKey !== ownerAccountKey) {
+      this.creditsRefreshScheduler.reset();
       store.dispatch(clearMediaAccountState());
       // Only drop the current list when the account actually changed. Clearing
       // on every refresh turns a failed reload into an empty plan model group,
@@ -441,6 +492,7 @@ class AuthService {
 
   private clearAuthenticatedAccountState(): void {
     this.cancelAuthRecovery();
+    this.creditsRefreshScheduler.reset();
     this.clearEnterpriseQuotaBoundaryTimer();
     clearPendingPublishingConversionAttribution();
     observePublishingSubscriptionRecoveryAuthSnapshot({
@@ -457,6 +509,15 @@ class AuthService {
     void this.loadPublicPricingCatalogModels();
   }
 
+  async loadAccessState(): Promise<AuthAccessState | null> {
+    if (typeof window.electron?.auth?.getAccessState !== 'function') {
+      return null;
+    }
+    const state = await window.electron.auth.getAccessState();
+    store.dispatch(setAuthAccessState(state));
+    return state;
+  }
+
   /**
    * Initialize: try to restore login state from persisted token.
    */
@@ -470,6 +531,9 @@ class AuthService {
     this.unsubCallback = window.electron.auth.onCallback(async ({ code }) => {
       await this.handleCallback(code);
     });
+    this.unsubAccessStateChanged = window.electron.auth.onAccessStateChanged?.(nextState => {
+      store.dispatch(setAuthAccessState(nextState));
+    }) ?? null;
     this.unsubSessionChanged = window.electron.auth.onSessionChanged(event => {
       void this.handleSessionChanged(event);
     });
@@ -489,10 +553,18 @@ class AuthService {
         handledPendingCode = await this.handleCallback(pendingCode);
       }
       if (!handledPendingCode) {
-        await this.refreshAuthState({
-          clearOnFailure: true,
-          reportLifecycle: true,
-        });
+        const hydratedViaSnapshot = await this.tryHydrateFromCachedSnapshot();
+        if (hydratedViaSnapshot === CachedAuthHydrationResult.AuthenticatedPendingRefresh) {
+          void this.refreshAuthState({
+            clearOnFailure: true,
+            reportLifecycle: true,
+          });
+        } else if (hydratedViaSnapshot === CachedAuthHydrationResult.FallbackBlocking) {
+          await this.refreshAuthState({
+            clearOnFailure: true,
+            reportLifecycle: true,
+          });
+        }
       }
     } catch {
       store.dispatch(setAuthTemporarilyUnavailable({ hasCredentials: false }));
@@ -506,8 +578,15 @@ class AuthService {
 
     // Listen for quota changes (e.g. after cowork session using server model)
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
+      this.creditsRefreshScheduler.cancelPending();
       void this.recoverAccount();
     });
+    this.unsubCreditsActivity = window.electron.auth.onCreditsActivity?.(() => {
+      this.creditsRefreshScheduler.notifyActivity();
+    }) ?? null;
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleDocumentVisibilityChange);
+    }
 
     // Refresh quota and models when Electron window gains focus — user may have purchased on portal
     this.unsubWindowState = window.electron.window.onStateChanged((state) => {
@@ -690,7 +769,9 @@ class AuthService {
       if (result.success && result.user) {
         writeAuthRendererLog('info', 'login callback exchange succeeded');
         this.cancelAuthRecovery();
-        store.dispatch(invalidateAuthAccountContext());
+        // The first login advances the generation in setLoggedIn. Reauthorizing an
+        // already-signed-in account also invalidates responses from before the callback.
+        if (store.getState().auth.ownerAccountKey !== null) store.dispatch(invalidateAuthAccountContext());
         store.dispatch(clearMediaAccountState());
         this.applyAuthenticatedState(
           result.user,
@@ -918,6 +999,9 @@ class AuthService {
           const context = applyEnterpriseAccountContext(result.enterpriseContext);
           this.scheduleEnterpriseQuotaBoundary(context);
         }
+        if (profileSummary || result.enterpriseContext) {
+          this.creditsRefreshScheduler.markSynced();
+        }
         return true;
       }
       return false;
@@ -1001,17 +1085,24 @@ class AuthService {
   /**
    * Fetch profile summary (credits breakdown).
    */
-  async fetchProfileSummary() {
+  async fetchProfileSummary(): Promise<void> {
+    const succeeded = await this.performProfileSummaryFetch();
+    if (succeeded) {
+      this.creditsRefreshScheduler.markSynced();
+    }
+  }
+
+  private async performProfileSummaryFetch(): Promise<boolean> {
     if (store.getState().enterpriseAccount.context) {
       store.dispatch(clearProfileSummary());
-      return;
+      return false;
     }
     const authStateAtStart = store.getState().auth;
     if (
       !authStateAtStart.isLoggedIn
       || !authStateAtStart.ownerAccountKey
     ) {
-      return;
+      return false;
     }
     try {
       const result = await window.electron.auth.getProfileSummary();
@@ -1021,14 +1112,68 @@ class AuthService {
         || store.getState().enterpriseAccount.context
       ) {
         writeAuthRendererLog('debug', 'discarded stale profile summary response after auth state changed');
-        return;
+        return false;
       }
       if (result.success && result.data) {
         store.dispatch(setProfileSummary(result.data));
+        return true;
       }
+      return false;
     } catch {
-      // ignore
+      return false;
     }
+  }
+
+  /**
+   * Lightweight balance-only refresh used during active tasks and header hover,
+   * avoiding the heavier quota + purchase-offer + server-models reload chain.
+   */
+  async refreshCreditsBalance(): Promise<boolean> {
+    const authStateAtStart = store.getState().auth;
+    if (
+      !authStateAtStart.isLoggedIn
+      || !authStateAtStart.ownerAccountKey
+    ) {
+      return false;
+    }
+    const isEnterpriseAccount = (
+      store.getState().enterpriseAccount.context !== null
+      || authStateAtStart.user?.accountMode === EnterpriseAccountMode.Enterprise
+      || authStateAtStart.quota?.accountMode === EnterpriseAccountMode.Enterprise
+      || authStateAtStart.quota?.subscriptionStatus === AuthSubscriptionStatus.Enterprise
+    );
+    if (isEnterpriseAccount) {
+      const context = await refreshEnterpriseAccountContext({
+        shouldApply: () => isAuthAccountRequestCurrent(authStateAtStart, store.getState().auth),
+      });
+      if (!isAuthAccountRequestCurrent(authStateAtStart, store.getState().auth)) {
+        return false;
+      }
+      if (context) {
+        this.scheduleEnterpriseQuotaBoundary(context);
+        return true;
+      }
+      return false;
+    }
+    return this.performProfileSummaryFetch();
+  }
+
+  acquireCreditsDisplaySurface(options?: { needsInitialLoad?: boolean }): () => void {
+    return this.creditsRefreshScheduler.acquireSurface(options);
+  }
+
+  requestCreditsRefresh(
+    reason: CreditsRefreshReason = CreditsRefreshReason.Manual,
+  ): Promise<boolean> {
+    return this.creditsRefreshScheduler.requestRefresh(reason);
+  }
+
+  isCreditsRefreshing(): boolean {
+    return this.creditsRefreshScheduler.isRefreshing();
+  }
+
+  subscribeCreditsRefreshing(listener: (refreshing: boolean) => void): () => void {
+    return this.creditsRefreshScheduler.subscribeRefreshing(listener);
   }
 
   async claimCreditsFinalReward(campaignCode: string) {
@@ -1053,16 +1198,24 @@ class AuthService {
 
   destroy() {
     this.cancelAuthRecovery();
+    this.creditsRefreshScheduler.reset();
     this.pendingQuotaCheck = null;
     this.pendingServerModelLoad = null;
     this.serverModelLoadSequence += 1;
     this.clearEnterpriseQuotaBoundaryTimer();
     this.unsubCallback?.();
     this.unsubCallback = null;
+    this.unsubAccessStateChanged?.();
+    this.unsubAccessStateChanged = null;
     this.unsubLifecycleEvent?.();
     this.unsubLifecycleEvent = null;
     this.unsubQuotaChanged?.();
     this.unsubQuotaChanged = null;
+    this.unsubCreditsActivity?.();
+    this.unsubCreditsActivity = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleDocumentVisibilityChange);
+    }
     this.unsubSessionChanged?.();
     this.unsubSessionChanged = null;
     this.unsubEnterpriseContextInvalidated?.();
@@ -1101,6 +1254,7 @@ class AuthService {
 
   private async applyLoggedOutState(expired: boolean): Promise<void> {
     this.cancelAuthRecovery();
+    this.creditsRefreshScheduler.reset();
     clearPendingPublishingConversionAttribution();
     observePublishingSubscriptionRecoveryAuthSnapshot({
       ownerAccountKey: null,
@@ -1328,33 +1482,136 @@ class AuthService {
     );
   }
 
+  private async applyLoadedServerModels(
+    rawModels: Parameters<typeof mapAvailableServerModelsToModels>[0],
+    account: AuthAccountRequestSnapshot,
+  ): Promise<number | null> {
+    // A pick made while the catalog was loading may already have cleared a legacy preset.
+    const selectionsBeforeRead = store.getState().model.selectedModelByAgent;
+    const preferences = await window.electron.modelPresets?.getPreferences().catch(() => null);
+    const current = store.getState();
+    if (!isAuthAccountRequestCurrent(account, current.auth)) return null;
+    const serverModels = mapAvailableServerModelsToModels(rawModels);
+    const presetModels = serverModels.filter(model => model.presetId);
+    store.dispatch(setServerModels(serverModels));
+    if (preferences?.success) {
+      for (const [agentId, rawPreference] of Object.entries(preferences.data ?? {})) {
+        // A more recent local selection also wins if it finished during the preference IPC.
+        if (selectionsBeforeRead[agentId] !== current.model.selectedModelByAgent[agentId]) continue;
+        const preference = parseModelPresetPreference(rawPreference);
+        if (!preference) continue;
+        const model = presetModels.find(item => item.presetId === preference.presetId && item.accessible !== false);
+        if (model) {
+          store.dispatch(setSelectedModel({
+            agentId,
+            model: { ...model, presetThinkingLevel: preference.thinkingLevel },
+          }));
+        }
+      }
+    }
+    return serverModels.length;
+  }
+
+  /**
+   * Hydrate a secondary renderer window (such as the desktop companion composer)
+   * from the locally cached auth and server-model snapshot without emitting
+   * startup lifecycle analytics or waiting on remote network requests.
+   */
+  async hydrateCachedSnapshot(): Promise<void> {
+    if (store.getState().auth.ownerAccountKey !== null) return;
+    await this.tryHydrateFromCachedSnapshot({
+      reportLifecycle: false,
+      applyUnauthenticated: false,
+    });
+  }
+
+  /**
+   * Stale-While-Revalidate startup hydration: reads locally persisted user,
+   * quota, and server models in a few milliseconds so App can render the main
+   * shell immediately without waiting on remote HTTPS round trips.
+   */
+  private async tryHydrateFromCachedSnapshot(options: {
+    reportLifecycle?: boolean;
+    applyUnauthenticated?: boolean;
+  } = {}): Promise<CachedAuthHydrationResult> {
+    const { reportLifecycle = true, applyUnauthenticated = true } = options;
+    if (typeof window.electron?.auth?.getCachedSnapshot !== 'function') {
+      return CachedAuthHydrationResult.FallbackBlocking;
+    }
+    const generationAtStart = this.authRestoreGeneration;
+    const authStateAtStart = store.getState().auth;
+    try {
+      const snapshot = await window.electron.auth.getCachedSnapshot();
+      if (
+        this.authRestoreGeneration !== generationAtStart
+        || !isAuthAccountRequestCurrent(authStateAtStart, store.getState().auth)
+      ) {
+        return CachedAuthHydrationResult.Aborted;
+      }
+      if (!snapshot?.success) {
+        return CachedAuthHydrationResult.FallbackBlocking;
+      }
+      if (!snapshot.hasCredentials) {
+        if (applyUnauthenticated) {
+          await this.applyLoggedOutState(false);
+        }
+        if (reportLifecycle) {
+          reportAuthLifecycleEvent({
+            eventType: AuthLifecycleEventType.Restore,
+            outcome: AuthSessionStatus.Unauthenticated,
+          });
+        }
+        return CachedAuthHydrationResult.Unauthenticated;
+      }
+      const cachedUser = snapshot.cachedUser ?? null;
+      const cachedQuota = snapshot.cachedQuota ?? null;
+      const cachedEnterpriseContext = snapshot.cachedEnterpriseContext ?? null;
+      if (cachedUser) {
+        const isEnterpriseAccount = (
+          cachedUser.accountMode === EnterpriseAccountMode.Enterprise
+          || cachedQuota?.accountMode === EnterpriseAccountMode.Enterprise
+          || cachedQuota?.subscriptionStatus === AuthSubscriptionStatus.Enterprise
+        );
+        const canHydrate = !isEnterpriseAccount || Boolean(cachedEnterpriseContext);
+        if (canHydrate) {
+          try {
+            this.applyAuthenticatedState(
+              cachedUser,
+              cachedQuota,
+              null,
+              cachedEnterpriseContext,
+            );
+            if (Array.isArray(snapshot.cachedModels) && snapshot.cachedModels.length > 0) {
+              const count = await this.applyLoadedServerModels(snapshot.cachedModels, store.getState().auth);
+              if (count !== null) writeAuthRendererLog('debug', `hydrated ${count} cached server model(s) into renderer state`);
+            }
+          } catch (error) {
+            writeAuthRendererLog('debug', 'skipped cached auth hydration due to incomplete context', error);
+          }
+        }
+      }
+      return CachedAuthHydrationResult.AuthenticatedPendingRefresh;
+    } catch (error) {
+      writeAuthRendererLog('debug', 'failed to read cached auth snapshot, falling back to live refresh', error);
+      return CachedAuthHydrationResult.FallbackBlocking;
+    }
+  }
+
   private async requestServerModels(
     requestSnapshot: AuthAccountRequestSnapshot,
   ): Promise<ServerModelLoadOutcome> {
     try {
-      const [modelsResult, preferences] = await Promise.all([
-        window.electron.auth.getModels(),
-        window.electron.modelPresets?.getPreferences().catch(() => ({ success: false, data: {} })),
-      ]);
+      const modelsResult = await window.electron.auth.getModels();
       if (!isAuthAccountRequestCurrent(requestSnapshot, store.getState().auth)) {
         writeAuthRendererLog('debug', 'discarded stale server model response after auth state changed');
         return ServerModelLoadOutcome.Abandoned;
       }
       if (modelsResult.success && Array.isArray(modelsResult.models)) {
-        const serverModels = mapAvailableServerModelsToModels(modelsResult.models);
-        const presetModels = serverModels.filter(model => model.presetId);
-        store.dispatch(setServerModels(serverModels));
-        if (preferences?.success) {
-          for (const [agentId, rawPreference] of Object.entries(preferences.data ?? {})) {
-            const preference = parseModelPresetPreference(rawPreference);
-            if (!preference) continue;
-            const model = presetModels.find(item => item.presetId === preference.presetId && item.accessible !== false);
-            if (model) store.dispatch(setSelectedModel({ agentId, model: { ...model, presetThinkingLevel: preference.thinkingLevel } }));
-          }
-        }
+        const count = await this.applyLoadedServerModels(modelsResult.models, requestSnapshot);
+        if (count === null) return ServerModelLoadOutcome.Abandoned;
         writeAuthRendererLog(
           'debug',
-          `loaded ${serverModels.length} server model(s) into renderer state`,
+          `loaded ${count} server model(s) into renderer state`,
         );
         return ServerModelLoadOutcome.Loaded;
       }

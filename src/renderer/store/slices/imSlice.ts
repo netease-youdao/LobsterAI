@@ -42,6 +42,7 @@ import {
   DEFAULT_IM_CONFIG,
   DEFAULT_IM_STATUS,
 } from '../../types/im';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 
 export interface IMState {
   config: IMGatewayConfig;
@@ -60,6 +61,9 @@ const initialState: IMState = {
 const imSlice = createSlice({
   name: 'im',
   initialState,
+  extraReducers: builder => {
+    builder.addCase(resetAccountSessionData, () => initialState);
+  },
   reducers: {
     setConfig: (state, action: PayloadAction<IMGatewayConfig>) => {
       state.config = action.payload;

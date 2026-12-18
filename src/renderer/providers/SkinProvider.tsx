@@ -8,10 +8,11 @@ import React, {
   useState,
 } from 'react';
 
-import type { SkinAssetSlot } from '../../shared/skin/constants';
+import type { SkinAssetSlot, SkinBackdropVisibility } from '../../shared/skin/constants';
 import {
   type ActiveSkin,
   buildSkinAssetUrl,
+  observeSkinFrameDelays,
   skinService,
 } from '../services/skin';
 import { synchronizeSkinTheme } from '../services/skinThemeAppearance';
@@ -29,6 +30,7 @@ interface SkinContextValue {
   refreshVersion: number;
   refresh: () => Promise<void>;
   apply: (skinId: string) => Promise<void>;
+  setBackdropVisibility: (skinId: string, visibility: SkinBackdropVisibility) => Promise<void>;
   deactivate: () => Promise<void>;
   deleteSkin: (skinId: string) => Promise<void>;
   selectThemeMode: (mode: ThemeMode) => Promise<ThemeSelection>;
@@ -48,6 +50,9 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   const loadSequenceRef = useRef(0);
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingMutationCountRef = useRef(0);
+
+  const hasCustomSkin = Boolean(activeSkin);
+  useEffect(() => observeSkinFrameDelays(hasCustomSkin), [hasCustomSkin]);
 
   const refresh = useCallback(async () => {
     const loadSequence = loadSequenceRef.current + 1;
@@ -218,6 +223,16 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     })
   ), [enqueueAppearanceMutation, refresh]);
 
+  const setBackdropVisibility = useCallback((
+    skinId: string,
+    visibility: SkinBackdropVisibility,
+  ): Promise<void> => (
+    enqueueAppearanceMutation(async () => {
+      await skinService.setBackdropVisibility(skinId, visibility);
+      await refresh();
+    })
+  ), [enqueueAppearanceMutation, refresh]);
+
   useEffect(() => {
     void refresh();
     return skinService.subscribe(() => {
@@ -242,6 +257,7 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     refreshVersion,
     refresh,
     apply,
+    setBackdropVisibility,
     deactivate,
     deleteSkin,
     selectThemeMode,
@@ -258,6 +274,7 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
     savedSkins,
     selectThemeById,
     selectThemeMode,
+    setBackdropVisibility,
   ]);
 
   return <SkinContext.Provider value={value}>{children}</SkinContext.Provider>;

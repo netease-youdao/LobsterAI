@@ -1,5 +1,6 @@
 import cronstrue from 'cronstrue/i18n';
 
+import { DeliveryMode } from '../../../scheduledTask/constants';
 import type {
   Schedule,
   ScheduleCron,
@@ -9,6 +10,8 @@ import type {
   ScheduledTaskDelivery,
   ScheduledTaskPayload,
 } from '../../../scheduledTask/types';
+import { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
+import { parseFeishuReplyRoute } from '../../../shared/im/feishuTopicRoute';
 import {
   imConversationDisplayName,
   ImPeerKind,
@@ -78,12 +81,13 @@ function parseCommaSeparated(field: string): number[] | null {
 }
 
 /**
- * Convert a standard 5-field cron expression into a human-readable i18n string.
- * Handles common patterns; falls back to "Cron · expr" for complex expressions.
+ * Convert a standard 5-field cron expression into a human-readable i18n string
+ * (without timezone suffix). Returns null for complex expressions that should
+ * fall back to cronstrue.
  */
-function formatCronExpr(schedule: ScheduleCron): string {
+function formatCronExprBody(schedule: ScheduleCron): string | null {
   const parts = schedule.expr.trim().split(/\s+/);
-  if (parts.length !== 5) return fallbackCron(schedule);
+  if (parts.length !== 5) return null;
 
   const [minRaw, hourRaw, domRaw, monRaw, dowRaw] = parts;
   const min = parseField(minRaw);
@@ -93,7 +97,7 @@ function formatCronExpr(schedule: ScheduleCron): string {
   const dow = parseField(dowRaw);
 
   // If any core field is unparseable, fall back (dow can be null for comma-separated)
-  if (!min || !hour || !dom || !mon) return fallbackCron(schedule);
+  if (!min || !hour || !dom || !mon) return null;
 
   // --- Every N minutes: */n * * * * ---
   if (
@@ -131,7 +135,7 @@ function formatCronExpr(schedule: ScheduleCron): string {
   }
 
   // From here we need a fixed time (both minute and hour are concrete values)
-  if (min.type !== 'value' || hour.type !== 'value') return fallbackCron(schedule);
+  if (min.type !== 'value' || hour.type !== 'value') return null;
   const time = `${pad2(hour.value)}:${pad2(min.value)}`;
 
   // --- Every day: M H * * * ---
@@ -210,11 +214,18 @@ function formatCronExpr(schedule: ScheduleCron): string {
     });
   }
 
-  return fallbackCron(schedule);
+  return null;
 }
 
-function fallbackCron(schedule: ScheduleCron): string {
-  const tzLabel = schedule.tz ? ` (${schedule.tz})` : '';
+function formatCronExpr(schedule: ScheduleCron): string {
+  const tz = schedule.tz?.trim();
+  const tzLabel = tz ? ` (${tz})` : '';
+  const formatted = formatCronExprBody(schedule);
+  if (formatted) return `${formatted}${tzLabel}`;
+  return fallbackCron(schedule, tzLabel);
+}
+
+function fallbackCron(schedule: ScheduleCron, tzLabel: string): string {
   try {
     const locale = i18nService.getLanguage() === 'zh' ? 'zh_CN' : 'en';
     const desc = cronstrue.toString(schedule.expr, { locale, use24HourTimeFormat: true });
@@ -425,6 +436,20 @@ export function conversationOptionMatchesValue(
   optionConversationId: string,
   selectedValue: string,
 ): boolean {
+  const platform = PlatformRegistry.platformOfChannel(channel);
+  if (platform === RetainedImPlatform.Feishu) {
+    const option = parseFeishuReplyRoute(optionConversationId);
+    const selected = parseFeishuReplyRoute(selectedValue);
+    if (option || selected) {
+      if (!option || !selected || option.chatId !== selected.chatId) return false;
+      if (option.threadId === selected.threadId) {
+        return !!option.threadId || option.replyToMessageId === selected.replyToMessageId;
+      }
+      // A root-only event uses the root message ID as its thread key.
+      return !!option.threadId && !!selected.threadId && option.replyToMessageId === selected.replyToMessageId
+        && (option.threadId === option.replyToMessageId || selected.threadId === selected.replyToMessageId);
+    }
+  }
   // Compare case-insensitively: conversation ids derive from lowercased
   // OpenClaw session keys, while saved delivery targets are restored to the
   // channel-native casing at save time (see applyAnnounceDeliveryNormalization).
@@ -435,7 +460,6 @@ export function conversationOptionMatchesValue(
   if (parseImConversationId(optionId).peerId === value) return true;
   if (optionId.endsWith(`:${value}`)) return true;
 
-  const platform = PlatformRegistry.platformOfChannel(channel);
   if (platform === 'nim' && optionId.endsWith(`|${value}`)) return true;
 
   return false;
@@ -453,7 +477,9 @@ export function channelOptionMatchesSelection(
   accountId: string | undefined,
 ): boolean {
   if (option.value !== channelValue) return false;
-  return option.accountId ? option.accountId === accountId : true;
+  return !option.accountId || option.accountId === accountId || Boolean(
+    accountId && PlatformRegistry.platformOfChannel(channelValue) === RetainedImPlatform.Popo && option.filterAccountId === accountId,
+  );
 }
 
 /**
@@ -545,7 +571,8 @@ export function formatDeliveryLabel(
   const toLabel = delivery.to
     ? ` · ${resolveDeliveryTargetLabel(delivery.channel, delivery.to, context.conversations)}`
     : '';
-  return `${channelName}${toLabel}`;
+  const mentions = delivery.popoAtUids?.map(uid => `@${uid}`).join(' ');
+  return `${channelName}${toLabel}${mentions ? ` · ${mentions}` : ''}`;
 }
 
 export type PlanType = 'once' | 'hourly' | 'daily' | 'weekly' | 'monthly' | 'cron' | 'advanced';
@@ -603,23 +630,36 @@ export function scheduleToPlanInfo(schedule: Schedule): PlanInfo {
   const parts = schedule.expr.trim().split(/\s+/);
   if (parts.length !== 5) return { ...DEFAULT_PLAN_INFO, planType: 'advanced' };
 
-  const [minRaw, hourRaw, domRaw, , dowRaw] = parts;
+  const cronPlan: PlanInfo = {
+    ...DEFAULT_PLAN_INFO,
+    planType: 'cron',
+    cronExpr: schedule.expr,
+    cronTz: schedule.tz,
+  };
+
+  const [minRaw, hourRaw, domRaw, monthRaw, dowRaw] = parts;
+  const hasExplicitTz = Boolean(schedule.tz?.trim());
+  // Basic plans cannot represent month restrictions or an explicit timezone.
+  if (monthRaw !== '*' || hasExplicitTz) {
+    return cronPlan;
+  }
+
   const min = parseField(minRaw);
   const hour = parseField(hourRaw);
   const dom = parseField(domRaw);
   const dow = parseField(dowRaw);
 
-  if (!min || min.type !== 'value') {
-    return { ...DEFAULT_PLAN_INFO, planType: 'advanced' };
+  if (!min || min.type !== 'value' || min.value < 0 || min.value > 59) {
+    return cronPlan;
   }
 
   // Hourly: M * * * *
-  if (hour && hour.type === 'any' && dom && dom.type === 'any') {
+  if (hour?.type === 'any' && dom?.type === 'any' && dow?.type === 'any') {
     return { ...DEFAULT_PLAN_INFO, planType: 'hourly', minute: min.value };
   }
 
-  if (!hour || hour.type !== 'value') {
-    return { ...DEFAULT_PLAN_INFO, planType: 'advanced' };
+  if (!hour || hour.type !== 'value' || hour.value < 0 || hour.value > 23) {
+    return cronPlan;
   }
 
   const base: PlanInfo = {
@@ -629,44 +669,29 @@ export function scheduleToPlanInfo(schedule: Schedule): PlanInfo {
   };
 
   // Daily: M H * * *
-  if (dom && dom.type === 'any' && dow && dow.type === 'any') {
+  if (dom?.type === 'any' && dow?.type === 'any') {
     return { ...base, planType: 'daily' };
   }
 
   // Weekly: M H * * DOW (single value)
-  if (
-    dom &&
-    dom.type === 'any' &&
-    dow &&
-    dow.type === 'value' &&
-    dow.value >= 0 &&
-    dow.value <= 6
-  ) {
+  if (dom?.type === 'any' && dow?.type === 'value' && dow.value >= 0 && dow.value <= 6) {
     return { ...base, planType: 'weekly', weekday: dow.value, weekdays: [dow.value] };
   }
 
   // Weekly: M H * * DOW,DOW,... (comma-separated)
-  if (dom && dom.type === 'any' && dow && dow.type === 'list') {
+  if (dom?.type === 'any' && dow?.type === 'list') {
     const days = [...new Set(dow.values)].sort((a, b) => a - b);
     if (days.length > 0 && days.every(d => d >= 0 && d <= 6)) {
       return { ...base, planType: 'weekly', weekday: days[0], weekdays: days };
     }
   }
 
-  // Weekly: M H * * DOW,DOW,... (fallback for unsupported comma syntax)
-  if (dom && dom.type === 'any' && dow === null) {
-    const days = parseCommaSeparated(dowRaw);
-    if (days && days.length > 0 && days.every(d => d >= 0 && d <= 6)) {
-      return { ...base, planType: 'weekly', weekday: days[0], weekdays: days };
-    }
-  }
-
   // Monthly: M H DOM * *
-  if (dom && dom.type === 'value' && dow && dow.type === 'any') {
+  if (dom?.type === 'value' && dom.value >= 1 && dom.value <= 31 && dow?.type === 'any') {
     return { ...base, planType: 'monthly', monthDay: dom.value };
   }
 
-  return { ...DEFAULT_PLAN_INFO, planType: 'cron', cronExpr: schedule.expr, cronTz: schedule.tz };
+  return cronPlan;
 }
 
 export function getTaskPromptText(task: ScheduledTask): string {
@@ -681,8 +706,10 @@ export const TaskDisplayStatus = {
   Running: 'running',
   Paused: 'paused',
   Success: 'success',
+  DeliveryFailed: 'deliveryFailed',
   Error: 'error',
   Skipped: 'skipped',
+  Stopped: 'stopped',
   Never: 'never',
 } as const;
 export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDisplayStatus];
@@ -691,9 +718,14 @@ export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   const { state } = task;
   if (state.runningAtMs || state.lastStatus === 'running') return TaskDisplayStatus.Running;
   if (!task.enabled) return TaskDisplayStatus.Paused;
-  if (state.lastStatus === 'success') return TaskDisplayStatus.Success;
+  if (state.lastStatus === 'success') {
+    return task.delivery.mode !== DeliveryMode.None && state.lastDeliveryFailed
+      ? TaskDisplayStatus.DeliveryFailed
+      : TaskDisplayStatus.Success;
+  }
   if (state.lastStatus === 'error') return TaskDisplayStatus.Error;
   if (state.lastStatus === 'skipped') return TaskDisplayStatus.Skipped;
+  if (state.lastStatus === TaskDisplayStatus.Stopped) return TaskDisplayStatus.Stopped;
   return TaskDisplayStatus.Never;
 }
 
@@ -701,7 +733,19 @@ export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]: 'scheduledTasksStatusRunning',
   [TaskDisplayStatus.Paused]: 'scheduledTasksStatusPaused',
   [TaskDisplayStatus.Success]: 'scheduledTasksStatusSuccess',
+  [TaskDisplayStatus.DeliveryFailed]: 'scheduledTasksDeliveryFailed',
   [TaskDisplayStatus.Error]: 'scheduledTasksStatusError',
   [TaskDisplayStatus.Skipped]: 'scheduledTasksStatusSkipped',
+  [TaskDisplayStatus.Stopped]: 'scheduledTasksStatusStopped',
   [TaskDisplayStatus.Never]: 'scheduledTasksStatusNever',
 };
+
+/** Formats a user follow-up prompt with the scheduled run report rendered as a Markdown blockquote. */
+export function formatRunFollowUpPrompt(question: string, quoteHeader: string, report: string): string {
+  const quoted = report
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => (line ? `> ${line}` : '>'))
+    .join('\n');
+  return `${question}\n\n${quoteHeader}\n${quoted}`;
+}

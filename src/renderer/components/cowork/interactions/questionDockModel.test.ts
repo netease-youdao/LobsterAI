@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'vitest';
 
+import { DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../../shared/dshEngine/hostConstants';
 import type { CoworkPermissionRequest } from '../../../types/cowork';
 import {
   emptyQuestionDraft,
+  findPlanReviewQuestion,
   isQuestionDockRequest,
   permissionDockAnswer,
   permissionDockRequest,
@@ -54,6 +56,18 @@ describe('permissionDockRequest', () => {
     ]);
   });
 
+  test('closed consent ignores stale free-text and skipped drafts while ordinary plugin answers remain available', () => {
+    const request = permissionDockRequest(pluginPermission([
+      { question: 'Allow saved login?', options, isOther: false, allowSkip: false },
+    ]))!;
+    const question = request.questions[0];
+    expect(question).toMatchObject({ allowFreeText: false, allowSkip: false });
+    const stale = { ...emptyQuestionDraft(), freeText: { [question.id]: 'unlisted' }, skipped: [question.id] };
+    expect(questionResolved(stale, question.id, question)).toBe(false);
+    expect(permissionDockAnswer(request, { ...stale, answers: { [question.id]: ['B'] } }))
+      .toMatchObject({ updatedInput: { answers: { 'Allow saved login?': 'B' }, skippedQuestionIds: [] } });
+  });
+
   test('maps native questions and only allows typed answers where the protocol does', () => {
     const request = permissionDockRequest(nativePermission([
       { questionId: 'style', header: 'Style', question: 'Which style?', options },
@@ -88,6 +102,25 @@ describe('questionResolved', () => {
 });
 
 describe('permissionDockAnswer', () => {
+  test('dsh echoes IDs even for identical prompts and preserves selections, custom text and skips', () => {
+    const permission = pluginPermission([
+      { id: 'day', question: 'Which?', options },
+      { id: 'evening', question: 'Which?', options, multiSelect: true },
+      { id: 'optional', question: 'Other?', options },
+    ]);
+    permission.requestId = `${DSH_QUESTION_REQUEST_ID_PREFIX}1`;
+    const request = permissionDockRequest(permission)!;
+    expect(request.source).toBe(QuestionSource.Dsh);
+    expect(permissionDockAnswer(request, {
+      step: 2, answers: { day: ['B'], evening: ['B'], optional: ['B'] },
+      freeText: { day: 'new choice', evening: 'A|||B' }, skipped: ['optional'],
+    })).toEqual({ behavior: 'allow', updatedInput: { answers: [
+      { id: 'day', selected: [], custom: 'new choice' },
+      { id: 'evening', selected: ['B'], custom: 'A|||B' },
+      { id: 'optional', selected: [] },
+    ] } });
+  });
+
   const draft: QuestionDraft = {
     step: 1,
     answers: { 'question-1': ['A (Recommended)', 'B'], timing: [] },
@@ -118,5 +151,47 @@ describe('permissionDockAnswer', () => {
     expect(permissionDockAnswer(request, {
       step: 0, answers: { style: ['B'] }, freeText: { style: 'custom', name: ' Lobster ' }, skipped: [],
     })).toEqual({ behavior: 'allow', updatedInput: { answers: { style: ['B', 'custom'], name: ['Lobster'] } } });
+  });
+
+  test('dsh snake_case multi_select enables multiSelect in dock questions', () => {
+    const request = permissionDockRequest({
+      ...pluginPermission([{ id: 'prefs', question: 'Pick any', options, multi_select: true }]),
+      requestId: 'dsh-question-snake',
+    });
+    expect(request?.questions[0]?.multiSelect).toBe(true);
+  });
+
+  test('preserves detail, header, and plan-review intent on DSH exit_plan_mode questions', () => {
+    const request = permissionDockRequest({
+      ...pluginPermission([{
+        id: 'plan-review',
+        header: 'Plan review',
+        question: 'Approve this plan and leave plan mode?',
+        detail: '# Auth refactor\n\n- Step 1',
+        options: [
+          { label: 'Approve', description: 'Carry out plan' },
+          { label: 'Keep planning', description: 'Revise plan' },
+        ],
+        intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+      }]),
+      requestId: `${DSH_QUESTION_REQUEST_ID_PREFIX}plan-1`,
+    });
+    expect(request).not.toBeNull();
+    const review = findPlanReviewQuestion(request!);
+    expect(review).toMatchObject({
+      id: 'plan-review',
+      heading: 'Plan review',
+      detail: '# Auth refactor\n\n- Step 1',
+      intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+    });
+    expect(permissionDockAnswer(request!, {
+      step: 0,
+      answers: { 'plan-review': ['Approve'] },
+      freeText: {},
+      skipped: [],
+    })).toEqual({
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'plan-review', selected: ['Approve'] }] },
+    });
   });
 });

@@ -39,6 +39,8 @@ function parseCsv(content: string): string[][] {
     .map(line => line.split(',').map(cell => cell.trim()));
 }
 
+const MAX_LINE_NUMBERED_DOM_LINES = 2000;
+
 interface TextRendererProps {
   artifact: Artifact;
   selectedTextContext?: ArtifactSelectedTextContext;
@@ -47,32 +49,66 @@ interface TextRendererProps {
 const TextRenderer: React.FC<TextRendererProps> = ({ artifact, selectedTextContext }) => {
   const isDark = useIsDark();
   const [showTable, setShowTable] = useState(false);
+  const [loadedText, setLoadedText] = useState<{ key: string; content: string; truncated: boolean; error?: string } | null>(null);
+  const needsFileLoad = !artifact.content && Boolean(artifact.filePath);
+  const loadKey = `${artifact.filePath ?? ''}@${artifact.contentVersion ?? ''}`;
+
+  useEffect(() => {
+    if (!needsFileLoad || !artifact.filePath || !window.electron?.dialog?.readTextFile) return;
+    let cancelled = false;
+    void window.electron.dialog.readTextFile(artifact.filePath).then((result) => {
+      if (cancelled) return;
+      if (result?.success && typeof result.content === 'string') {
+        setLoadedText({ key: loadKey, content: result.content, truncated: Boolean(result.truncated) });
+      } else {
+        setLoadedText({ key: loadKey, content: '', truncated: false, error: result?.error || t('artifactSourceLoadFailed') });
+      }
+    }).catch((err: unknown) => {
+      if (cancelled) return;
+      setLoadedText({ key: loadKey, content: '', truncated: false, error: err instanceof Error ? err.message : t('artifactSourceLoadFailed') });
+    });
+    return () => { cancelled = true; };
+  }, [artifact.filePath, loadKey, needsFileLoad]);
+
+  const resolvedLoaded = needsFileLoad && loadedText?.key === loadKey ? loadedText : null;
+  const effectiveContent = artifact.content || resolvedLoaded?.content || '';
+  const isLoadingFile = needsFileLoad && resolvedLoaded === null;
+
   const { actionButton, containerRef, handleMouseUp } = useArtifactSelectedTextAction({
-    artifact,
+    artifact: effectiveContent !== artifact.content ? { ...artifact, content: effectiveContent } : artifact,
     sourceType: CoworkSelectedTextSource.ArtifactText,
     selectedTextContext: showTable ? undefined : selectedTextContext,
   });
 
   const isCsv = useMemo(
-    () => detectCsv(artifact.content, artifact.fileName),
-    [artifact.content, artifact.fileName]
+    () => detectCsv(effectiveContent, artifact.fileName),
+    [effectiveContent, artifact.fileName]
   );
 
   const csvData = useMemo(
-    () => (isCsv && showTable) ? parseCsv(artifact.content) : null,
-    [isCsv, showTable, artifact.content]
+    () => (isCsv && showTable) ? parseCsv(effectiveContent) : null,
+    [isCsv, showTable, effectiveContent]
   );
 
-  if (!artifact.content) {
+  if (isLoadingFile) {
     return (
       <div className="flex items-center justify-center h-full text-muted text-sm">
-        No content
+        {t('artifactDocumentLoading')}
       </div>
     );
   }
 
-  const lines = artifact.content.split('\n');
+  if (!effectiveContent) {
+    return (
+      <div className="flex items-center justify-center h-full text-muted text-sm">
+        {resolvedLoaded?.error || 'No content'}
+      </div>
+    );
+  }
+
+  const lines = effectiveContent.split('\n');
   const lineNumWidth = String(lines.length).length;
+  const usePlainPre = lines.length > MAX_LINE_NUMBERED_DOM_LINES;
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -129,7 +165,7 @@ const TextRenderer: React.FC<TextRendererProps> = ({ artifact, selectedTextConte
           <pre className={`text-code font-mono p-4 m-0 whitespace-pre-wrap break-words min-h-full ${
             isDark ? 'bg-[#282c34] text-[#abb2bf]' : 'bg-[#f0f2f5] text-[#383a42]'
           }`}>
-            {lines.map((line, i) => (
+            {usePlainPre ? effectiveContent : lines.map((line, i) => (
               <span key={i} className="flex">
                 <span className="select-none text-muted/50 pr-4 text-right inline-block" style={{ minWidth: `${lineNumWidth + 1}ch` }}>
                   {i + 1}

@@ -61,6 +61,8 @@ export interface ImageEditRequest {
   id: string;
   sourceVersionNumber?: number;
   source: ImageVersion;
+  /** Whether the frozen source image contains any non-opaque pixels (alpha < 255). */
+  sourceHasAlpha?: boolean;
   operation: ImageEditOperation;
   regions: ImageRegion[];
   guidePath?: string;

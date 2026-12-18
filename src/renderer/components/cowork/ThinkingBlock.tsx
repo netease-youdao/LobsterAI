@@ -3,14 +3,14 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import { ActivityLiveDetailLine, ActivityStepLine } from './ActivityStepLine';
+import { ActivityDetailDisclosure, ActivityLiveDetailLine, ActivityStepLine } from './ActivityStepLine';
 import { ActivityEntryVariant, ActivityStepKind } from './constants';
 import {
   bucketLength,
   getMessageLineCount,
   reportConversationBlockAction,
 } from './conversationAnalytics';
-import { getActivityLiveDetail } from './messageDisplayUtils';
+import { getActivityLiveDetail, getThinkingFirstLineSummary } from './messageDisplayUtils';
 
 // Within this distance of the bottom, streaming reasoning keeps following
 // new text; scrolling further up pauses the follow until the user returns.
@@ -110,16 +110,21 @@ const ThinkingBlock: React.FC<{
     const liveDetail = isRowLive && !isExpanded
       ? getActivityLiveDetail({ type: 'assistant', message: { ...message, content: displayContent } })
       : null;
+    const settledSummary = !isRowLive && !isExpanded
+      ? getThinkingFirstLineSummary(displayContent)
+      : null;
     return (
       <div>
         {/* The line keeps its name while the thought streams and shimmers
-            instead; the status line below the turn says "正在思考". */}
+            instead; once settled it previews its first line beside the label. */}
         <ActivityStepLine
           kind={ActivityStepKind.Thinking}
           label={i18nService.t('coworkActivityThoughtProcess')}
+          summary={settledSummary}
           isLive={isRowLive}
           isExpanded={isExpanded}
           onToggle={handleToggleExpanded}
+          trailing={<ActivityDetailDisclosure isExpanded={isExpanded} />}
         />
         {liveDetail && <ActivityLiveDetailLine detail={liveDetail} kind={ActivityStepKind.Thinking} />}
         {isExpanded && (

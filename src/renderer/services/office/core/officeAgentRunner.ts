@@ -1,4 +1,4 @@
-import type { OfficeEditorSpec } from '../../../../shared/office/core/officeEditor';
+import { OfficeEditorId, type OfficeEditorSpec } from '../../../../shared/office/core/officeEditor';
 import type { OfficeAgentRequest, OfficeAgentToolResult, OfficePackageInfo, OfficeResult } from '../../../../shared/office/core/officeFile';
 import { store } from '../../../store';
 import { openArtifactPreviewTab, selectSessionArtifacts } from '../../../store/slices/artifactSlice';
@@ -90,11 +90,11 @@ export function createOfficeAgentHandler<TSession extends OfficeEditorSession<Of
     revealInPanel(filePath);
     if (request.tool === tools.read) {
       const result = await adapter.read(session, args);
-      if (!session.document.getSnapshot().inUse) return agentReply(result);
-      return agentReply({
+      const payload = session.document.getSnapshot().inUse ? {
         ...result,
         fileInUse: `Another program locks this ${noun}, usually ${adapter.lockingApps} with the file open. Edits made here stay in the LobsterAI editor and are saved automatically once the file is free; tell the user to close it there.`,
-      });
+      } : result;
+      return agentReply(editor.id === OfficeEditorId.Slides ? JSON.stringify(payload) : payload);
     }
 
     const state = session.document.getSnapshot();

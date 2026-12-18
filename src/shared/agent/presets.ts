@@ -1,3 +1,5 @@
+import type { DshProgressiveCapability } from '../dshEngine/hostConstants';
+
 export const ExpertUiEvent = {
   OpenPlaza: 'experts:open-plaza',
   Preparing: 'experts:preparing',
@@ -28,11 +30,28 @@ export interface PresetAgent {
   systemPrompt: string;
   systemPromptEn: string;
   skillIds: string[];
+  hostCapabilities?: DshProgressiveCapability[];
   category: string;
   tags: LocalizedExpertText[];
   starterPrompts: LocalizedExpertText[];
+  isNew?: boolean;
+  revision?: number;
   installed?: boolean;
 }
+
+export function hasExpertUpdate(installed: number | undefined, published: number | undefined): boolean {
+  return typeof published === 'number' && (installed === undefined || published > installed);
+}
+
+export function expertReminderRevision(installed?: number, published?: number, dismissed?: number): number | undefined {
+  return published !== undefined && hasExpertUpdate(installed, published) && published > (dismissed ?? 0)
+    ? published : undefined;
+}
+
+export const ExpertUpgradeStatus = {
+  Updated: 'updated', Busy: 'busy', Unavailable: 'unavailable',
+} as const;
+export type ExpertUpgradeStatus = typeof ExpertUpgradeStatus[keyof typeof ExpertUpgradeStatus];
 
 export interface ExpertCategoryDefinition {
   id: string;

@@ -1,0 +1,6 @@
+"NSCameraUsageDescription" = "Use the camera to take and send photos in chats for AI image analysis and processing, text extraction from images, and content summarization.";
+"NSLocalNetworkUsageDescription" = "Used to discover and connect to services on your local network.";
+"NSMicrophoneUsageDescription" = "Use voice input to convert your spoken content into text through online speech recognition for the AI assistant to understand and process.";
+"NSPhotoLibraryUsageDescription" = "Select and send photos or videos in chats for the AI assistant to analyze and process, and attach screenshots to problem reports.";
+
+"NSPhotoLibraryAddUsageDescription" = "Save shared images to your photo library.";

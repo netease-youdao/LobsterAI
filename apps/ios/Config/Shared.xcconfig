@@ -1,0 +1,10 @@
+// Public defaults. Internal builds override these values through Local.xcconfig.
+LOBSTER_BUNDLE_IDENTIFIER = com.example.lobsterai
+LOBSTER_DEVELOPMENT_TEAM =
+LOBSTER_CODE_SIGN_ENTITLEMENTS =
+LOBSTER_INFOPLIST_FILE = LobsterAI/Info.plist
+
+LOBSTER_ANALYTICS_ENABLED = NO
+LOBSTER_ANALYTICS_CHANNEL = unknown
+
+#include? "Local.xcconfig"

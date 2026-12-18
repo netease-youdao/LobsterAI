@@ -11,10 +11,11 @@ import {
   EnterpriseQuotaReason,
 } from '../../shared/enterpriseAccount/constants';
 import type { EnterpriseAccountContext } from '../../shared/enterpriseAccount/types';
+import { ModelPresetId, modelPresetModelId } from '../../shared/modelPresets/constants';
 import { setEnterpriseAccountContext } from '../features/enterpriseAccount/enterpriseAccountSlice';
 import { store } from '../store';
 import { setLoggedIn, setLoggedOut } from '../store/slices/authSlice';
-import { clearServerModels, ServerModelLoadStatus, setServerModels } from '../store/slices/modelSlice';
+import { clearServerModels, ServerModelLoadStatus, setAvailableModels, setSelectedModel, setServerModels } from '../store/slices/modelSlice';
 import {
   authService,
   isAuthAccountRequestCurrent,
@@ -203,6 +204,27 @@ describe('authenticated server model mapping', () => {
     }]);
 
     expect(model.requestCapabilities).toEqual([LobsterAIRequestCapability.OptionsV1]);
+  });
+
+  test('maps the server custom tag and drops malformed parts', () => {
+    const [tagged, malformed, untagged] = mapAvailableServerModelsToModels([
+      {
+        modelId: 'tagged', modelName: 'Tagged', provider: 'LobsterAI', apiFormat: 'openai',
+        customTag: { text: ' 限时5折 ', textEn: ' 50% off ', iconUrl: 'https://cdn.example/tag.png', color: '#EF4444' },
+      },
+      {
+        modelId: 'malformed', modelName: 'Malformed', provider: 'LobsterAI', apiFormat: 'openai',
+        customTag: { text: '新品', iconUrl: 'javascript:alert(1)', color: 'red' },
+      },
+      {
+        modelId: 'untagged', modelName: 'Untagged', provider: 'LobsterAI', apiFormat: 'openai',
+        customTag: { text: '  ' },
+      },
+    ]);
+
+    expect(tagged.customTag).toEqual({ text: '限时5折', textEn: '50% off', iconUrl: 'https://cdn.example/tag.png', color: '#EF4444' });
+    expect(malformed.customTag).toEqual({ text: '新品', textEn: undefined, iconUrl: undefined, color: undefined });
+    expect(untagged.customTag).toBeUndefined();
   });
 });
 
@@ -791,6 +813,41 @@ describe('server model loading', () => {
   const planModelIds = (): string[] => store.getState().model.availableModels
     .filter(model => model.isServerModel)
     .map(model => model.id);
+
+  test.each(['catalog', 'preferences'] as const)('preserves a custom pick made while waiting for the %s response', async delayed => {
+    signIn();
+    const preset = { ...serverModel, modelId: modelPresetModelId(ModelPresetId.Balanced), presetId: ModelPresetId.Balanced };
+    const custom = { id: serverModel.modelId, name: 'Own API', providerKey: ProviderName.OpenAI };
+    let resume!: () => void;
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    const preferences: Record<string, string> = { main: ModelPresetId.Balanced, expert: ModelPresetId.Balanced };
+    const getPreferences = vi.fn(async () => {
+      const data = { ...preferences };
+      if (delayed === 'preferences') await pending;
+      return { success: true, data };
+    });
+    vi.stubGlobal('window', { electron: {
+      auth: { getModels: async () => {
+        if (delayed === 'catalog') await pending;
+        return { success: true, models: [preset] };
+      } },
+      modelPresets: { getPreferences },
+    } });
+    const originalModels = store.getState().model.availableModels.filter(model => !model.isServerModel && !model.isDshPluginModel);
+    try {
+      store.dispatch(setAvailableModels([custom]));
+      const refresh = authService.refreshServerModels();
+      if (delayed === 'preferences') await vi.waitFor(() => expect(getPreferences).toHaveBeenCalledOnce());
+      delete preferences.main;
+      store.dispatch(setSelectedModel({ agentId: 'main', model: custom }));
+      resume();
+      await expect(refresh).resolves.toBe(true);
+      expect(store.getState().model.selectedModelByAgent.main).toMatchObject(custom);
+      expect(store.getState().model.selectedModelByAgent.expert?.presetId).toBe(ModelPresetId.Balanced);
+    } finally {
+      store.dispatch(setAvailableModels(originalModels));
+    }
+  });
 
   test('retries in the background after a transient failure', async () => {
     vi.useFakeTimers();
@@ -1557,5 +1614,296 @@ describe('auth state restoration', () => {
     });
     expect(store.getState().enterpriseAccount.context).toBeNull();
     expect(store.getState().auth.ownerAccountKey).toBe('personal:next@example.com');
+  });
+
+  test('init hydrates personal account and cached models via SWR without blocking on live getUser', async () => {
+    const cachedUser = {
+      id: 1,
+      yid: 'cached@example.com',
+      nickname: 'Cached User',
+    };
+    const cachedQuota = {
+      subscriptionStatus: 'pro',
+      remainingCredits: 320,
+    };
+    const cachedModels = [
+      {
+        modelId: 'deepseek-v4',
+        modelName: 'DeepSeek V4',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        accessible: true,
+      },
+    ];
+    let resolveLiveGetUser!: (value: unknown) => void;
+    const getUser = vi.fn(() => new Promise((resolve) => {
+      resolveLiveGetUser = resolve;
+    }));
+    const getCachedSnapshot = vi.fn().mockResolvedValue({
+      success: true,
+      hasCredentials: true,
+      cachedUser,
+      cachedQuota,
+      cachedModels,
+      cachedEnterpriseContext: null,
+    });
+    const getModels = vi.fn().mockResolvedValue({ success: true, models: cachedModels });
+    const getPricingCatalog = vi.fn().mockResolvedValue({ success: true, textModels: [] });
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      electron: {
+        auth: {
+          getPendingCallback: vi.fn().mockResolvedValue(null),
+          getCachedSnapshot,
+          getUser,
+          getModels,
+          getPricingCatalog,
+          onCallback: vi.fn(() => () => undefined),
+          onLifecycleEvent: vi.fn(() => () => undefined),
+          onQuotaChanged: vi.fn(() => () => undefined),
+          onSessionChanged: vi.fn(() => () => undefined),
+        },
+        enterpriseAccount: {
+          onContextInvalidated: vi.fn(() => () => undefined),
+        },
+        modelPresets: {
+          getPreferences: vi.fn().mockResolvedValue({ success: true, data: {} }),
+        },
+        window: {
+          onStateChanged: vi.fn(() => () => undefined),
+        },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    // Must settle immediately even while getUser() is still pending.
+    await authService.init();
+
+    expect(getCachedSnapshot).toHaveBeenCalledOnce();
+    expect(store.getState().auth.isLoading).toBe(false);
+    expect(store.getState().auth.isLoggedIn).toBe(true);
+    expect(store.getState().auth.user?.yid).toBe('cached@example.com');
+    expect(store.getState().model.availableModels.filter(m => m.isServerModel).map(m => m.id))
+      .toEqual(['deepseek-v4']);
+    expect(getUser).toHaveBeenCalledOnce();
+
+    resolveLiveGetUser({
+      success: true,
+      user: { ...cachedUser, nickname: 'Fresh User' },
+      quota: cachedQuota,
+    });
+    await vi.waitFor(() => {
+      expect(store.getState().auth.user?.nickname).toBe('Fresh User');
+    });
+  });
+
+  test('init marks unauthenticated immediately when cached snapshot reports no credentials', async () => {
+    const getUser = vi.fn();
+    const getCachedSnapshot = vi.fn().mockResolvedValue({
+      success: true,
+      hasCredentials: false,
+      cachedUser: null,
+      cachedQuota: null,
+      cachedModels: null,
+      cachedEnterpriseContext: null,
+    });
+    const getPricingCatalog = vi.fn().mockResolvedValue({ success: true, textModels: [] });
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      electron: {
+        auth: {
+          getPendingCallback: vi.fn().mockResolvedValue(null),
+          getCachedSnapshot,
+          getUser,
+          getPricingCatalog,
+          onCallback: vi.fn(() => () => undefined),
+          onLifecycleEvent: vi.fn(() => () => undefined),
+          onQuotaChanged: vi.fn(() => () => undefined),
+          onSessionChanged: vi.fn(() => () => undefined),
+        },
+        enterpriseAccount: {
+          onContextInvalidated: vi.fn(() => () => undefined),
+        },
+        window: {
+          onStateChanged: vi.fn(() => () => undefined),
+        },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    await authService.init();
+
+    expect(getCachedSnapshot).toHaveBeenCalledOnce();
+    expect(store.getState().auth.isLoading).toBe(false);
+    expect(store.getState().auth.isLoggedIn).toBe(false);
+    expect(getUser).not.toHaveBeenCalled();
+  });
+
+  test('hydrateCachedSnapshot restores cached auth and models without remote calls and skips once signed in', async () => {
+    const getCachedSnapshot = vi.fn().mockResolvedValue({
+      success: true,
+      hasCredentials: true,
+      cachedUser: { yid: 'cached@example.com', userId: '6', nickname: 'Cached', avatarUrl: null },
+      cachedQuota: null,
+      cachedModels: [{
+        modelId: modelPresetModelId(ModelPresetId.Balanced),
+        presetId: ModelPresetId.Balanced,
+        modelName: '快速',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        accessible: true,
+      }],
+      cachedEnterpriseContext: null,
+    });
+    const getUser = vi.fn();
+    const getPricingCatalog = vi.fn();
+
+    vi.stubGlobal('window', {
+      electron: {
+        auth: { getCachedSnapshot, getUser, getPricingCatalog },
+        modelPresets: { getPreferences: vi.fn().mockResolvedValue({ success: true, data: {} }) },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    await authService.hydrateCachedSnapshot();
+
+    expect(getCachedSnapshot).toHaveBeenCalledOnce();
+    expect(store.getState().auth.isLoggedIn).toBe(true);
+    expect(store.getState().auth.ownerAccountKey).toBe('personal:6');
+    expect(store.getState().model.availableModels.some(m => m.id === modelPresetModelId(ModelPresetId.Balanced))).toBe(true);
+    expect(getUser).not.toHaveBeenCalled();
+    expect(getPricingCatalog).not.toHaveBeenCalled();
+
+    // Calling again once already hydrated must not overwrite live state with cache.
+    await authService.hydrateCachedSnapshot();
+    expect(getCachedSnapshot).toHaveBeenCalledOnce();
+  });
+
+  test('hydrateCachedSnapshot leaves unauthenticated state alone and discards stale snapshots', async () => {
+    let resolveSnapshot!: (value: unknown) => void;
+    const getCachedSnapshot = vi.fn()
+      .mockResolvedValueOnce({ success: true, hasCredentials: false })
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSnapshot = resolve; }));
+    const getPricingCatalog = vi.fn();
+
+    vi.stubGlobal('window', {
+      electron: {
+        auth: { getCachedSnapshot, getPricingCatalog },
+        modelPresets: { getPreferences: vi.fn().mockResolvedValue({ success: true, data: {} }) },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    await authService.hydrateCachedSnapshot();
+    expect(store.getState().auth.isLoggedIn).toBe(false);
+    expect(getPricingCatalog).not.toHaveBeenCalled();
+
+    const pending = authService.hydrateCachedSnapshot();
+    store.dispatch(setLoggedIn({
+      user: { yid: 'newer@example.com', userId: '99', nickname: 'Newer', avatarUrl: null },
+      quota: null,
+      ownerAccountKey: 'personal:99',
+    }));
+    resolveSnapshot({
+      success: true,
+      hasCredentials: true,
+      cachedUser: { yid: 'stale@example.com', userId: '6', nickname: 'Stale', avatarUrl: null },
+      cachedQuota: null,
+      cachedModels: [],
+      cachedEnterpriseContext: null,
+    });
+    await pending;
+
+    expect(store.getState().auth.ownerAccountKey).toBe('personal:99');
+  });
+});
+
+describe('lightweight credits activity refresh', () => {
+  test('refreshes only profile summary on credits activity when a display surface is active', async () => {
+    vi.useFakeTimers();
+    const activityListeners: Array<() => void> = [];
+    const getProfileSummary = vi.fn().mockResolvedValue({
+      success: true,
+      data: {
+        id: 6,
+        nickname: 'User',
+        avatarUrl: null,
+        totalCreditsRemaining: 420,
+        creditItems: [],
+      },
+    });
+    const getQuota = vi.fn();
+    const getModels = vi.fn().mockResolvedValue({ success: true, models: [] });
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      electron: {
+        auth: {
+          getPendingCallback: vi.fn().mockResolvedValue(null),
+          getCachedSnapshot: vi.fn().mockResolvedValue({
+            success: true,
+            hasCredentials: true,
+            cachedUser: { yid: 'user@example.com', userId: '6', nickname: 'User', avatarUrl: null },
+            cachedQuota: null,
+            cachedModels: [],
+            cachedEnterpriseContext: null,
+          }),
+          getUser: vi.fn().mockResolvedValue({
+            success: true,
+            user: { yid: 'user@example.com', userId: '6', nickname: 'User', avatarUrl: null },
+            quota: null,
+          }),
+          getQuota,
+          getModels,
+          getPricingCatalog: vi.fn().mockResolvedValue({ success: true, textModels: [] }),
+          getProfileSummary,
+          onCallback: vi.fn(() => () => undefined),
+          onLifecycleEvent: vi.fn(() => () => undefined),
+          onQuotaChanged: vi.fn(() => () => undefined),
+          onCreditsActivity: vi.fn((cb: () => void) => {
+            activityListeners.push(cb);
+            return () => {
+              const idx = activityListeners.indexOf(cb);
+              if (idx >= 0) activityListeners.splice(idx, 1);
+            };
+          }),
+          onSessionChanged: vi.fn(() => () => undefined),
+        },
+        enterpriseAccount: {
+          getContext: vi.fn().mockResolvedValue({ success: true, context: null }),
+          onContextInvalidated: vi.fn(() => () => undefined),
+        },
+        modelPresets: {
+          getPreferences: vi.fn().mockResolvedValue({ success: true, data: {} }),
+        },
+        window: {
+          onStateChanged: vi.fn(() => () => undefined),
+        },
+        log: { fromRenderer: vi.fn() },
+      },
+    });
+
+    await authService.init();
+    await vi.runAllTimersAsync();
+    getProfileSummary.mockClear();
+    getQuota.mockClear();
+    getModels.mockClear();
+
+    const releaseSurface = authService.acquireCreditsDisplaySurface();
+    activityListeners.forEach(listener => listener());
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    expect(getProfileSummary).toHaveBeenCalledTimes(1);
+    expect(getQuota).not.toHaveBeenCalled();
+    expect(getModels).not.toHaveBeenCalled();
+    expect(store.getState().auth.profileSummary?.totalCreditsRemaining).toBe(420);
+
+    releaseSurface();
   });
 });

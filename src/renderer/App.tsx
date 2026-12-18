@@ -1,7 +1,8 @@
 import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useMemo,useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch,useSelector } from 'react-redux';
 
+import { AgentUiEvent } from '../shared/agent/constants';
 import { ExpertUiEvent } from '../shared/agent/presets';
 import { AppIpcChannel, type OpenSettingsRequest, OpenSettingsTab } from '../shared/app/constants';
 import {
@@ -12,10 +13,11 @@ import {
   AppUpdateStatus,
   isManualDownloadUrl,
 } from '../shared/appUpdate/constants';
+import { AuthAccessPolicy } from '../shared/auth/constants';
 import { BrowserPasskeyUiEvent } from '../shared/browserWebAccess/passkeys';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
 import { DesktopCompanionMainPage } from '../shared/desktopCompanion/constants';
-import { ENABLE_EXPERT_PLAZA_UI } from '../shared/featureFlags';
+import { ENABLE_EXPERT_PLAZA_UI, ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
 import { FeedbackUiEvent } from '../shared/feedback/constants';
 import { ImageCreation } from '../shared/imageCreation/constants';
 import {
@@ -23,10 +25,11 @@ import {
   LibrarySourceFilter,
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
-import { OpenClawEnginePhase } from '../shared/openclawEngine/constants';
+import { isCliConnectorId } from '../shared/mcp/cliConnector';
+import { NetworkStatus } from '../shared/network/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
-import { SIDEBAR_TASK_FILTER_ENABLED } from './components/agentSidebar/SidebarTaskFilterButton';
-import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
+import { CoreSkillId } from '../shared/skills/constants';
+import { DEFAULT_SIDEBAR_TASK_FILTER, ScheduledVisibilityKey, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
 import { CoworkView } from './components/cowork';
 import {
   CoworkShortcutDirection,
@@ -42,21 +45,31 @@ import CoworkNativeQuestionModal from './components/cowork/CoworkNativeQuestionM
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
-import EngineStartupOverlay from './components/cowork/EngineStartupOverlay';
+import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
+import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
+import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
 import FeedbackDialog from './components/feedback/FeedbackDialog';
 import LaunchAdModal from './components/LaunchAdModal';
 import LibraryView from './components/library/LibraryView';
 import FirstRunLoginIntroduction from './components/login/FirstRunLoginIntroduction';
+import { MigrationReportModal } from './components/migration/MigrationReportModal';
+import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModal';
+import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
+import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
+import { SettingsTabId } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
 import SkinBackdrop, { SkinBackdropVariant } from './components/skin/SkinBackdrop';
 import SkinPresentationScope from './components/skin/SkinPresentationScope';
 import StartupCreditCampaign from './components/StartupCreditCampaign';
-import SubscriptionTrialCampaign from './components/SubscriptionTrialCampaign';
-import Toast, { type ToastEventDetail } from './components/Toast';
+import Toast, {
+  APP_SHOW_TOAST_EVENT,
+  resolveToastDurationMs,
+  type ToastEventDetail,
+} from './components/Toast';
 import AppUpdateBadge from './components/update/AppUpdateBadge';
 import AppUpdateBlockingPanel from './components/update/AppUpdateBlockingPanel';
 import AppUpdateCard from './components/update/AppUpdateCard';
@@ -69,16 +82,32 @@ import {
 } from './components/update/appUpdateInteractionState';
 import AppUpdateModal from './components/update/AppUpdateModal';
 import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeState';
+import { resolveWhatsNewInfo } from './components/update/appUpdateStageModel';
+import AppUpdateWhatsNewDialog from './components/update/AppUpdateWhatsNewDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
 import { SkinProvider } from './providers/SkinProvider';
+import { agentService } from './services/agent';
 import { apiService } from './services/api';
 import { applyAppConfigToStore } from './services/appConfigModels';
-import { AppDeepLinkEvent, type AppDeepLinkTarget, describeAppDeepLinkTarget } from './services/appDeepLink';
+import { AppDeepLinkEvent, type AppDeepLinkTarget, RemoteControlDeepLink } from './services/appDeepLink';
 import { authService } from './services/auth';
+import {
+  RendererAuthGateMode,
+  resolveRendererAuthGateState,
+} from './services/authGate';
 import { configService } from './services/config';
 import { coworkService } from './services/cowork';
+import {
+  DSH_OPEN_EMBEDDED_PLUGIN_EVENT,
+  DSH_PLUGINS_CHANGED_EVENT,
+  type DshEmbeddedPluginTarget,
+  dshHostService,
+  type DshPluginsChangedDetail,
+  mapDshPluginModelsToStoreModels,
+} from './services/dshHost';
+import { warmupSessionExtensions } from './services/dshSessionExtensions';
 import { openExpertDraft } from './services/expertOnboarding';
 import { i18nService } from './services/i18n';
 import type { PreparedImageExampleReference } from './services/imageCreationDraft';
@@ -91,9 +120,14 @@ import { LogReporterAction, reportYdAnalyzer } from './services/logReporter';
 import { installOfficeAgentBridges } from './services/office/officeFormats';
 import { reportOnboardingAction } from './services/onboardingAnalytics';
 import { resolveOpenWithAttachments } from './services/openWith';
+import { ownershipService } from './services/ownership';
+import { LegacyBatchModalMode, ownershipBatchService, resolveDefaultBatchScope } from './services/ownershipBatch';
+import { remoteSettingsService } from './services/remoteSettings';
 import { scheduledTaskService } from './services/scheduledTask';
+import { getMouseButtonHistoryDirection, sessionNavigationService } from './services/sessionNavigation';
 import { isTextEditingSafeShortcut, matchesShortcut } from './services/shortcuts';
 import { themeService } from './services/theme';
+import { watchWecomRecovery } from './services/wecomRecovery';
 import { RootState, store } from './store';
 import {
   selectCurrentSessionId,
@@ -102,6 +136,7 @@ import {
   selectPendingPermissions,
 } from './store/selectors/coworkSelectors';
 import { openArtifactPreviewTab } from './store/slices/artifactSlice';
+import { setAuthAccessState } from './store/slices/authSlice';
 import {
   addDraftAttachment,
   clearDraftAttachments,
@@ -113,7 +148,7 @@ import {
   setDraftSkillIds,
 } from './store/slices/coworkSlice';
 import { setActiveKitIds } from './store/slices/kitSlice';
-import { setAvailableModels } from './store/slices/modelSlice';
+import { setAvailableModels, setDshPluginModels } from './store/slices/modelSlice';
 import { clearSelection } from './store/slices/quickActionSlice';
 import { setActiveSkillIds } from './store/slices/skillSlice';
 import type { Agent } from './types/agent';
@@ -136,18 +171,17 @@ const SETTINGS_TAB_SHORTCUT_ACTIONS: Array<{
   action: ShortcutAction;
   initialTab: NonNullable<SettingsOpenOptions['initialTab']>;
 }> = [
-  { action: ShortcutAction.OpenSettingsGeneral, initialTab: 'general' },
-  { action: ShortcutAction.OpenSettingsAppearance, initialTab: 'appearance' },
+  { action: ShortcutAction.OpenSettingsGeneral, initialTab: SettingsTabId.General },
+  { action: ShortcutAction.OpenSettingsAppearance, initialTab: SettingsTabId.Appearance },
   { action: ShortcutAction.OpenSettingsDesktopCompanion, initialTab: OpenSettingsTab.DesktopCompanion },
-  { action: ShortcutAction.OpenSettingsAgentEngine, initialTab: 'coworkAgentEngine' },
-  { action: ShortcutAction.OpenSettingsModel, initialTab: 'model' },
-  { action: ShortcutAction.OpenSettingsIm, initialTab: 'im' },
-  { action: ShortcutAction.OpenSettingsBrowser, initialTab: 'browserWebAccess' },
-  { action: ShortcutAction.OpenSettingsEmail, initialTab: 'email' },
-  { action: ShortcutAction.OpenSettingsMemory, initialTab: 'coworkMemory' },
-  { action: ShortcutAction.OpenSettingsDreaming, initialTab: 'coworkDreaming' },
-  { action: ShortcutAction.OpenSettingsPlugins, initialTab: 'plugins' },
-  { action: ShortcutAction.OpenSettingsAbout, initialTab: 'about' },
+  { action: ShortcutAction.OpenSettingsModel, initialTab: SettingsTabId.Model },
+  { action: ShortcutAction.OpenSettingsIm, initialTab: SettingsTabId.Im },
+  { action: ShortcutAction.OpenSettingsBrowser, initialTab: SettingsTabId.BrowserWebAccess },
+  { action: ShortcutAction.OpenSettingsEmail, initialTab: SettingsTabId.Email },
+  { action: ShortcutAction.OpenSettingsMemory, initialTab: SettingsTabId.CoworkMemory },
+  { action: ShortcutAction.OpenSettingsPlugins, initialTab: SettingsTabId.Plugins },
+  { action: ShortcutAction.OpenSettingsDataPrivacy, initialTab: SettingsTabId.DataPrivacy },
+  { action: ShortcutAction.OpenSettingsAbout, initialTab: SettingsTabId.About },
 ];
 
 /** Used for config + i18n init; longer on Windows where main-process IPC can stall during cold start. */
@@ -163,6 +197,8 @@ const INIT_AUTO_RETRY_MAX = 2;
 const INIT_CONFIG_REPAIR_DELAY_MS = 15_000;
 const INIT_CONFIG_REPAIR_MAX = 4;
 const INIT_REQUIRED_GATE_MAX_ATTEMPTS = 2;
+/** Defer startup update check (which may hash cached installers) past first paint and engine boot. */
+const APP_UPDATE_STARTUP_DELAY_MS = 5_000;
 
 export const InitPassMode = {
   Startup: 'startup',
@@ -188,11 +224,26 @@ const logAppUpdateRendererLifecycle = (
 };
 
 const App: React.FC = () => {
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const [remoteControlGeneration, setRemoteControlGeneration] = useState<number | null>(null);
+  const [pendingRemoteControl, setPendingRemoteControl] = useState<number | null>(null);
+  const [sidebarBatchMode, setSidebarBatchMode] = useState(false);
+  const handleRemoteControlOpen = useCallback((open: boolean) => {
+    setRemoteControlGeneration(open ? accountGeneration : null);
+  }, [accountGeneration]);
+  useLayoutEffect(() => {
+    setRemoteControlGeneration(null);
+    setPendingRemoteControl(null);
+    remoteSettingsService.invalidate();
+    coworkService.accountChanged();
+  }, [accountGeneration]);
+
   const [showSettings, setShowSettings] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
   const [mainView, setMainView] = useState<MainView>(MainView.Cowork);
-  const [initialExpertPresetId, setInitialExpertPresetId] = useState<string | undefined>();
+  const [activePluginPanel, setActivePluginPanel] = useState<DshEmbeddedPluginTarget | null>(null);
+  const [expertRequest, setExpertRequest] = useState<{ presetId: string }>();
   const [libraryNavigationRequest, setLibraryNavigationRequest] = useState<{
     source: LibrarySourceFilter;
     requestId: number;
@@ -205,16 +256,11 @@ const App: React.FC = () => {
   const [toastMessage, setToastMessage] = useState<ToastEventDetail | null>(null);
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(DEFAULT_SIDEBAR_TASK_FILTER);
-  const [hasUnreadCompletedTasks, setHasUnreadCompletedTasks] = useState(false);
+  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(() => ({
+    ...DEFAULT_SIDEBAR_TASK_FILTER,
+    showScheduled: localStorage.getItem(ScheduledVisibilityKey) !== String(false),
+  }));
   const [sidebarWidth, setSidebarWidth] = useState(260);
-  const initialOpenClawEngineStatusRef = useRef(coworkService.getOpenClawEngineStatusSnapshot());
-  const [isEngineStartupOverlayVisible, setIsEngineStartupOverlayVisible] = useState(
-    () => initialOpenClawEngineStatusRef.current?.phase === OpenClawEnginePhase.Starting,
-  );
-  const [hasResolvedEngineStartupOverlayState, setHasResolvedEngineStartupOverlayState] = useState(
-    () => initialOpenClawEngineStatusRef.current !== null,
-  );
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
     source: null,
@@ -225,17 +271,15 @@ const App: React.FC = () => {
     errorMessage: null,
   });
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [currentAppVersion, setCurrentAppVersion] = useState<string | null>(null);
+  const [whatsNewInfo, setWhatsNewInfo] = useState<AppUpdateInfo | null>(null);
   const [showUpdateInstallConfirm, setShowUpdateInstallConfirm] = useState(false);
   const [isUpdateCardExpanded, setIsUpdateCardExpanded] = useState(false);
   const [isUserInitiatedUpdateFlowActive, setIsUserInitiatedUpdateFlowActive] = useState(false);
   const [privacyAgreed, setPrivacyAgreed] = useState<boolean | null>(null);
-  const [isLaunchAdOpen, setIsLaunchAdOpen] = useState(false);
-  // An in-app link followed while the engine startup screen still covers the app.
-  const [startupDestination, setStartupDestination] = useState<{
-    target: AppDeepLinkTarget;
-    previousView: MainView;
-  } | null>(null);
-  const [trialTaskCreatedSignal, setTrialTaskCreatedSignal] = useState(0);
+  // Start blocked on mount so secondary startup pop-ups wait until LaunchAdModal
+  // finishes its initial eligibility check (or settles via its guard timer).
+  const [isLaunchAdBlocking, setIsLaunchAdBlocking] = useState(true);
   const [isNewUserOnboardingDismissed, setIsNewUserOnboardingDismissed] = useState(false);
   const [enterpriseConfig, setEnterpriseConfig] = useState<{
     ui?: Record<string, 'hide' | 'disable' | 'readonly'>;
@@ -254,6 +298,8 @@ const App: React.FC = () => {
   const coreStartupServicesInitializedRef = useRef(false);
   const enterpriseGateRequestIdRef = useRef(0);
   const privacyGateRequestIdRef = useRef(0);
+  const authAccessGateRequestIdRef = useRef(0);
+  const workspaceServicesBootstrappedRef = useRef(false);
   const isUserInitiatedUpdateFlowActiveRef = useRef(false);
   const dispatch = useDispatch();
   const defaultSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
@@ -261,6 +307,10 @@ const App: React.FC = () => {
   const pendingPermission = useSelector(selectFirstCurrentSessionPendingPermission);
   const pendingPermissions = useSelector(selectPendingPermissions);
   const authUser = useSelector((state: RootState) => state.auth.user);
+  const authIsLoading = useSelector((state: RootState) => state.auth.isLoading);
+  const authIsLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  const authSessionStatus = useSelector((state: RootState) => state.auth.sessionStatus);
+  const authAccessState = useSelector((state: RootState) => state.auth.accessState);
   const isEnterpriseAccount = useSelector(selectIsEnterpriseAccount);
   const isWindows = window.electron.platform === 'win32';
   const [minimizedPermissionIds, setMinimizedPermissionIds] = useState<string[]>([]);
@@ -272,16 +322,40 @@ const App: React.FC = () => {
     isUserInitiatedUpdateFlowActive,
     appUpdateState.status,
   );
-  const shouldShowNewUserOnboarding =
-    privacyAgreed === false
-    && !authUser
-    && !isNewUserOnboardingDismissed
-    && hasResolvedEngineStartupOverlayState
-    && !isEngineStartupOverlayVisible
-    && !isUpdateInteractionBlocked;
+  const authGate = resolveRendererAuthGateState({
+    accessState: authAccessState,
+    authIsLoading,
+    authIsLoggedIn,
+    authHasUser: Boolean(authUser),
+    authSessionStatus,
+    enterpriseLoginHidden: enterpriseConfig?.ui?.login === 'hide',
+    privacyAgreed,
+    isNewUserOnboardingDismissed,
+    isUpdateInteractionBlocked,
+  });
+  const isForcedLoginLoading = authGate.mode === RendererAuthGateMode.Loading;
+  const isForcedLoginBlocked = authGate.mode === RendererAuthGateMode.ForcedLogin;
+  const isAuthGateRestricted = isForcedLoginLoading || isForcedLoginBlocked;
+  const shouldShowNewUserOnboarding = authGate.mode === RendererAuthGateMode.LegacyFirstRun;
+  useEffect(() => {
+    if (isInitialized && !isAuthGateRestricted) return watchWecomRecovery(accountGeneration);
+  }, [accountGeneration, isInitialized, isAuthGateRestricted]);
+
+  const loadedAccountGeneration = useRef(accountGeneration);
+  useEffect(() => {
+    if (!isInitialized || isAuthGateRestricted || loadedAccountGeneration.current === accountGeneration) return;
+    loadedAccountGeneration.current = accountGeneration;
+    void scheduledTaskService.refreshNotices();
+    void Promise.all([agentService.loadAgents(), coworkService.loadSessions()]).catch(error => {
+      console.warn('[App] Failed to load tasks after account change', error);
+    });
+  }, [accountGeneration, isAuthGateRestricted, isInitialized]);
 
   // The agent's Office tools edit the file open in the artifact panel in place.
   useEffect(() => installOfficeAgentBridges(), []);
+
+  // Back/forward history of viewed sessions, used by swipes and mouse side buttons.
+  useEffect(() => sessionNavigationService.start(), []);
 
   useEffect(() => {
     if (!shouldShowNewUserOnboarding) return;
@@ -292,35 +366,6 @@ const App: React.FC = () => {
     setMainView(MainView.Cowork);
     setIsSidebarCollapsed(false);
   }, [shouldShowNewUserOnboarding]);
-
-  useEffect(() => {
-    let isCurrent = true;
-    const resolveOverlayVisible = (phase?: string | null) =>
-      phase === OpenClawEnginePhase.Starting;
-
-    coworkService.getOpenClawEngineStatus()
-      .then((status) => {
-        if (!isCurrent) return;
-        setIsEngineStartupOverlayVisible(resolveOverlayVisible(status?.phase));
-        setHasResolvedEngineStartupOverlayState(true);
-      })
-      .catch((error) => {
-        console.debug('[App] failed to refresh OpenClaw engine status for sidebar promo timing:', error);
-        if (isCurrent) {
-          setHasResolvedEngineStartupOverlayState(true);
-        }
-      });
-
-    const unsubscribe = coworkService.onOpenClawEngineStatus((status) => {
-      setIsEngineStartupOverlayVisible(resolveOverlayVisible(status.phase));
-      setHasResolvedEngineStartupOverlayState(true);
-    });
-
-    return () => {
-      isCurrent = false;
-      unsubscribe();
-    };
-  }, []);
 
   const waitWithTimeout = useCallback(
     async <T,>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> => {
@@ -416,6 +461,7 @@ const App: React.FC = () => {
           action: LogReporterAction.AppStarted,
           providerModelCount,
           hasLoggedInUser: !!store.getState().auth.user?.yid,
+          authAccessPolicy: store.getState().auth.accessState?.policy,
         });
       }
     };
@@ -436,7 +482,7 @@ const App: React.FC = () => {
       // use fresh IPC invokes on retry to recover from an early renderer/main
       // handshake stall.
       if (!requiredStartupGatesReadyRef.current) {
-        const [enterpriseReady, privacyReady] = await Promise.all([
+        const [enterpriseReady, privacyReady, authAccessReady] = await Promise.all([
           runStep('enterprise.getConfig', async () => {
             const requestId = beginLatestAsyncRequest(enterpriseGateRequestIdRef);
             const result = await window.electron.enterprise.getConfig();
@@ -459,14 +505,30 @@ const App: React.FC = () => {
             attempts: INIT_REQUIRED_GATE_MAX_ATTEMPTS,
             firstTimeoutMs: INIT_STEP_RETRY_TIMEOUT_MS,
           }),
+          runStep('auth.getAccessState', async () => {
+            const requestId = beginLatestAsyncRequest(authAccessGateRequestIdRef);
+            const state = typeof window.electron?.auth?.getAccessState === 'function'
+              ? await window.electron.auth.getAccessState()
+              : {
+                policy: AuthAccessPolicy.LegacyOptional,
+                loginRequired: false,
+                blocked: false,
+                reason: null,
+              };
+            if (!isLatestAsyncRequest(authAccessGateRequestIdRef, requestId)) return;
+            dispatch(setAuthAccessState(state));
+          }, {
+            attempts: INIT_REQUIRED_GATE_MAX_ATTEMPTS,
+            firstTimeoutMs: INIT_STEP_RETRY_TIMEOUT_MS,
+          }),
         ]);
-        if (!enterpriseReady || !privacyReady) {
+        if (!enterpriseReady || !privacyReady || !authAccessReady) {
           throw new Error(
-            `Required startup gates unavailable (enterprise=${enterpriseReady}, privacy=${privacyReady}).`,
+            `Required startup gates unavailable (enterprise=${enterpriseReady}, privacy=${privacyReady}, authAccess=${authAccessReady}).`,
           );
         }
         requiredStartupGatesReadyRef.current = true;
-        mark('required privacy and enterprise gates done');
+        mark('required privacy, enterprise, and auth access gates done');
       }
 
       mark('configService.init begin');
@@ -511,23 +573,30 @@ const App: React.FC = () => {
         themeService.initialize();
         mark('themeService done');
 
-        mark('i18nService.initialize begin');
-        const i18nReady = await runStep('i18nService.initialize', () => i18nService.initialize(), {
-          // Keep one invocation alive after a timeout. Starting a concurrent
-          // locale initialization would let late IPC results race each other.
-          attempts: 1,
-          firstTimeoutMs: initTimeoutMs,
-        });
-        mark(i18nReady ? 'i18nService.initialize done' : 'i18nService.initialize degraded — using persisted language hint');
+        // Pre-warm Cowork session/config/engine snapshots while i18n and auth
+        // hydrate when the workspace is not blocked by the forced-login gate.
+        if (!store.getState().auth.accessState?.blocked) {
+          workspaceServicesBootstrappedRef.current = true;
+          void coworkService.init();
+        }
 
-        // Single attempt: authService.init() re-entry tears down listeners, so a
-        // concurrent retry could stack them; its in-flight run self-completes
-        // once IPC recovers.
-        mark('authService.init begin');
-        const authReady = await runStep('authService.init', () => authService.init(), {
-          attempts: 1,
-          firstTimeoutMs: INIT_STEP_RETRY_TIMEOUT_MS,
-        });
+        mark('i18nService + authService init begin');
+        const [i18nReady, authReady] = await Promise.all([
+          runStep('i18nService.initialize', () => i18nService.initialize(), {
+            // Keep one invocation alive after a timeout. Starting a concurrent
+            // locale initialization would let late IPC results race each other.
+            attempts: 1,
+            firstTimeoutMs: initTimeoutMs,
+          }),
+          // Single attempt: authService.init() re-entry tears down listeners, so a
+          // concurrent retry could stack them; its in-flight run self-completes
+          // once IPC recovers.
+          runStep('authService.init', () => authService.init(), {
+            attempts: 1,
+            firstTimeoutMs: INIT_STEP_RETRY_TIMEOUT_MS,
+          }),
+        ]);
+        mark(i18nReady ? 'i18nService.initialize done' : 'i18nService.initialize degraded — using persisted language hint');
         mark(authReady ? 'authService.init done' : 'authService.init pending (auth restore completes in background)');
         coreStartupServicesInitializedRef.current = true;
       }
@@ -540,9 +609,11 @@ const App: React.FC = () => {
         configReady ? 'shell ready' : 'shell ready (degraded: default config)',
       );
 
-      void waitWithTimeout(scheduledTaskService.init(), 5000, 'scheduledTaskService.init').catch((error) => {
-        console.error('[App] initializeApp: scheduledTaskService.init failed:', error);
-      });
+      if (!store.getState().auth.accessState?.blocked) {
+        void waitWithTimeout(scheduledTaskService.init(), 5000, 'scheduledTaskService.init').catch((error) => {
+          console.error('[App] initializeApp: scheduledTaskService.init failed:', error);
+        });
+      }
 
       if (!configReady) {
         // Schedule only after the startup pass releases its in-flight guard;
@@ -573,7 +644,7 @@ const App: React.FC = () => {
     } finally {
       initPassRunningRef.current = false;
     }
-  }, [applyConfigToApp, waitWithTimeout]);
+  }, [applyConfigToApp, dispatch, waitWithTimeout]);
 
   useEffect(() => {
     runInitPassRef.current = (mode: InitPassMode) => { void runInitPass(mode); };
@@ -613,6 +684,24 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (!isInitialized || isAuthGateRestricted) return;
+    if (workspaceServicesBootstrappedRef.current) return;
+    workspaceServicesBootstrappedRef.current = true;
+    void coworkService.init();
+    void waitWithTimeout(scheduledTaskService.init(), 5000, 'scheduledTaskService.init').catch((error) => {
+      console.error('[App] post-login scheduledTaskService.init failed:', error);
+    });
+  }, [isInitialized, isAuthGateRestricted, waitWithTimeout]);
+
+  useEffect(() => {
+    if (isForcedLoginBlocked) {
+      workspaceServicesBootstrappedRef.current = false;
+      setShowSettings(false);
+      setShowFeedback(false);
+    }
+  }, [isForcedLoginBlocked]);
+
+  useEffect(() => {
     if (authUser) {
       void authService.fetchProfileSummary();
     }
@@ -634,13 +723,13 @@ const App: React.FC = () => {
   useEffect(() => {
     const handleOnline = () => {
       console.log('[Renderer] Network online');
-      window.electron.networkStatus.send('online');
+      window.electron.networkStatus.send(NetworkStatus.Online);
       void authService.recoverAccount();
     };
 
     const handleOffline = () => {
       console.log('[Renderer] Network offline');
-      window.electron.networkStatus.send('offline');
+      window.electron.networkStatus.send(NetworkStatus.Offline);
     };
 
     window.addEventListener('online', handleOnline);
@@ -671,8 +760,11 @@ const App: React.FC = () => {
   }, [isInitialized, defaultSelectedModel?.id, defaultSelectedModel?.providerKey]);
 
   const handleShowSettings = useCallback((options?: SettingsOpenOptions) => {
+    setRemoteControlGeneration(null);
+    setPendingRemoteControl(null);
     setSettingsOptions((current) => ({
       initialTab: options?.initialTab,
+      initialMemoryAgentId: options?.initialMemoryAgentId,
       notice: options?.notice,
       noticeI18nKey: options?.noticeI18nKey,
       noticeExtra: options?.noticeExtra,
@@ -689,9 +781,16 @@ const App: React.FC = () => {
     setMainView(MainView.Cowork);
   }, []);
 
-  const handleShowScheduledTasks = useCallback(() => {
+  useEffect(() => {
+    window.addEventListener(OpenRunConversation, handleShowCowork);
+    return () => window.removeEventListener(OpenRunConversation, handleShowCowork);
+  }, [handleShowCowork]);
+
+  const [runTarget, setRunTarget] = useState<{ generation: number; ids?: string[]; nonce: number }>();
+  const handleShowScheduledTasks = useCallback((ids?: string[]) => {
+    setRunTarget(previous => ({ generation: accountGeneration, ids, nonce: (previous?.nonce ?? 0) + 1 }));
     setMainView(MainView.ScheduledTasks);
-  }, []);
+  }, [accountGeneration]);
 
   const handleShowMcp = useCallback(() => {
     setMainView(MainView.Connectors);
@@ -704,6 +803,104 @@ const App: React.FC = () => {
     }));
     setMainView(MainView.Library);
   }, []);
+
+  const handleSelectPluginPanel = useCallback((target: DshEmbeddedPluginTarget) => {
+    setActivePluginPanel(target);
+    setMainView(MainView.PluginPanel);
+  }, []);
+
+  useEffect(() => {
+    const handleOpenEmbeddedPlugin = (event: Event): void => {
+      const detail = (event as CustomEvent<DshEmbeddedPluginTarget>).detail;
+      if (!detail?.panelId) return;
+      setShowSettings(false);
+      setActivePluginPanel(detail);
+      setMainView(MainView.PluginPanel);
+    };
+    const handlePluginsChanged = (event: Event): void => {
+      const detail = (event as CustomEvent<DshPluginsChangedDetail>).detail;
+      if (!detail?.plugins) return;
+      setActivePluginPanel((current) => {
+        if (!current) return current;
+        const stillEnabled = detail.plugins!.some(
+          (entry) =>
+            !entry.managed
+            && entry.enabled
+            && !entry.isThemePlugin
+            && Boolean(entry.panelId)
+            && getDshPluginPanelKey({ panelId: entry.panelId!, panelKind: entry.panelKind })
+              === getDshPluginPanelKey(current),
+        );
+        if (!stillEnabled) {
+          setMainView((view) => (view === MainView.PluginPanel ? MainView.Cowork : view));
+          return null;
+        }
+        return current;
+      });
+    };
+    window.addEventListener(DSH_OPEN_EMBEDDED_PLUGIN_EVENT, handleOpenEmbeddedPlugin);
+    window.addEventListener(DSH_PLUGINS_CHANGED_EVENT, handlePluginsChanged);
+    return () => {
+      window.removeEventListener(DSH_OPEN_EMBEDDED_PLUGIN_EVENT, handleOpenEmbeddedPlugin);
+      window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, handlePluginsChanged);
+    };
+  }, []);
+
+  // Keep third-party DSH plugin models synchronized with Redux on startup,
+  // DSH host readiness/reconnect, and plugin install/toggle/update/remove.
+  useEffect(() => {
+    let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryCount = 0;
+    const MAX_STARTUP_RETRIES = 4;
+
+    const loadPluginModels = async (forceRefresh = false): Promise<void> => {
+      try {
+        const res = await dshHostService.listPluginModels({ forceRefresh });
+        if (!active) return;
+        if (res?.ok) {
+          dispatch(setDshPluginModels(mapDshPluginModelsToStoreModels(res.models)));
+          return;
+        }
+        if (retryCount < MAX_STARTUP_RETRIES) {
+          retryCount += 1;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (active) void loadPluginModels(false);
+          }, 2500);
+        }
+      } catch {
+        // Best-effort sync; keep existing models on transient IPC errors.
+      }
+    };
+
+    const scheduleRefresh = (): void => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        if (active) void loadPluginModels(true);
+      }, 300);
+    };
+
+    void loadPluginModels(false);
+    const unsubscribeConn = dshHostService.onConnectionChanged(scheduleRefresh);
+    const unsubscribeHostPlugins = dshHostService.onPluginsChanged(scheduleRefresh);
+    window.addEventListener(DSH_PLUGINS_CHANGED_EVENT, scheduleRefresh);
+
+    return () => {
+      active = false;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      unsubscribeConn();
+      unsubscribeHostPlugins();
+      window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, scheduleRefresh);
+    };
+  }, [dispatch]);
+
+  // Preload session header extension settings and catalog on app startup so
+  // opening a conversation renders the final view switcher on the first frame.
+  useEffect(() => warmupSessionExtensions(), []);
 
   useEffect(() => {
     const handleOpenCloudLibrary = (): void => {
@@ -737,7 +934,7 @@ const App: React.FC = () => {
   const handleShowExperts = useCallback((event?: Event) => {
     if (!ENABLE_EXPERT_PLAZA_UI) return;
     const presetId = (event as CustomEvent<{ presetId?: unknown }> | undefined)?.detail?.presetId;
-    setInitialExpertPresetId(typeof presetId === 'string' ? presetId : undefined);
+    setExpertRequest(typeof presetId === 'string' ? { presetId } : undefined);
     setMainView(MainView.Experts);
   }, []);
 
@@ -747,41 +944,6 @@ const App: React.FC = () => {
       window.removeEventListener(ExpertUiEvent.OpenPlaza, handleShowExperts);
     };
   }, [handleShowExperts]);
-
-  // In-app links from ads and other server-configured entries (lobsterai://settings/…, lobsterai://view/…).
-  useEffect(() => {
-    const handleDeepLink = (event: Event) => {
-      const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
-      if (!target) return;
-      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
-      // The page opens underneath the startup screen, which says where the user is headed.
-      if (isEngineStartupOverlayVisible) {
-        setStartupDestination(pending => ({ target, previousView: pending?.previousView ?? mainView }));
-      }
-      if (target.kind === 'settings') {
-        handleShowSettings({ initialTab: target.tab });
-        return;
-      }
-      setShowSettings(false);
-      if (target.view === MainView.Experts) handleShowExperts();
-      else if (target.view === MainView.Library) handleShowLibrary();
-      else setMainView(target.view);
-    };
-    window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-    return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [handleShowExperts, handleShowLibrary, handleShowSettings, isEngineStartupOverlayVisible, mainView]);
-
-  // Once the startup screen is gone the destination is on screen; nothing is pending any more.
-  useEffect(() => {
-    if (!isEngineStartupOverlayVisible) setStartupDestination(null);
-  }, [isEngineStartupOverlayVisible]);
-
-  const handleCancelStartupDestination = useCallback(() => {
-    if (!startupDestination) return;
-    if (startupDestination.target.kind === 'settings') setShowSettings(false);
-    else setMainView(startupDestination.previousView);
-    setStartupDestination(null);
-  }, [startupDestination]);
 
   const handleExpertSummon = useCallback((agent: Agent, prompt: string, reference?: PreparedImageExampleReference) => {
     openExpertDraft(agent, prompt);
@@ -873,7 +1035,9 @@ const App: React.FC = () => {
   }, [isSidebarCollapsed, mainView]);
 
   const handleTaskFilterChange = useCallback((nextFilter: SidebarTaskFilter) => {
-    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time) return;
+    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time
+      && (nextFilter.showScheduled !== false) === (taskFilter.showScheduled !== false)) return;
+    localStorage.setItem(ScheduledVisibilityKey, String(nextFilter.showScheduled !== false));
     const message = `task filter change requested activeView=${mainView} status=${nextFilter.status} time=${nextFilter.time} platform=${window.electron.platform}`;
     console.debug(`[TaskFilter] ${message}`);
     try {
@@ -908,7 +1072,6 @@ const App: React.FC = () => {
   }, [isSidebarCollapsed, mainView]);
 
   const handleNewChat = useCallback(() => {
-    setTrialTaskCreatedSignal(value => value + 1);
     // Only clear when already on home (no session) — preserve __home__ draft when returning from a session
     const shouldClearInput = mainView === MainView.Cowork && !currentSessionId;
     coworkService.clearSession({ restoreAgentSkills: true });
@@ -925,16 +1088,55 @@ const App: React.FC = () => {
     }, 0);
   }, [dispatch, mainView, currentSessionId]);
 
+  // In-app links from ads and other server-configured entries (lobsterai://settings/…, lobsterai://view/…).
+  useEffect(() => {
+    const handleDeepLink = (event: Event) => {
+      if (isAuthGateRestricted) return;
+      const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
+      if (!target) return;
+      if (target.kind === RemoteControlDeepLink) {
+        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
+        return;
+      }
+      setPendingRemoteControl(null);
+      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
+      if (target.kind === 'settings') {
+        handleShowSettings({ initialTab: target.tab });
+        return;
+      }
+      setShowSettings(false);
+      if (target.view === MainView.Cowork) handleNewChat();
+      else if (target.view === MainView.Experts) handleShowExperts();
+      else if (target.view === MainView.Library) handleShowLibrary();
+      else setMainView(target.view);
+    };
+    window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
+    return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
+  }, [accountGeneration, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
+
   const handleCreateSkillByChat = useCallback(() => {
     dispatch(setDraftPrompt({ sessionId: '__home__', draft: i18nService.t('skillCreatorPrompt') }));
     coworkService.clearSession();
     dispatch(clearSelection());
+    dispatch(setActiveSkillIds([CoreSkillId.SkillCreator]));
+    dispatch(setDraftSkillIds({
+      draftKey: '__home__',
+      skillIds: [CoreSkillId.SkillCreator],
+    }));
     dispatch(setDraftCollaborationMode({
       draftKey: '__home__',
       mode: CoworkCollaborationMode.Default,
     }));
     setMainView(MainView.Cowork);
   }, [dispatch]);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMessage(null);
+  }, []);
 
   const showToast = useCallback((toast: string | ToastEventDetail) => {
     const detail = typeof toast === 'string' ? { message: toast } : toast;
@@ -947,7 +1149,7 @@ const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
       toastTimerRef.current = null;
-    }, detail.actionLabel && detail.onAction ? 6000 : 2200);
+    }, resolveToastDurationMs(detail));
   }, []);
 
   const startUserInitiatedUpdateFlow = useCallback((reason: string) => {
@@ -971,6 +1173,15 @@ const App: React.FC = () => {
 
     const loadInitialUpdateState = async () => {
       try {
+        const version = await window.electron.appInfo?.getVersion?.();
+        if (mounted && typeof version === 'string' && version.trim()) {
+          setCurrentAppVersion(version.trim());
+        }
+      } catch (error) {
+        console.warn('[App] failed to read current app version:', error);
+      }
+
+      try {
         const state = await window.electron.appUpdate.getState();
         if (mounted) {
           setAppUpdateState(state);
@@ -981,10 +1192,16 @@ const App: React.FC = () => {
           }
         }
         // Silent installs relaunch the app with no visible install step, so
-        // this toast is the only confirmation the update actually happened.
+        // confirm the update happened: a one-time "what's new" dialog when the
+        // installed version carried release notes, otherwise a toast.
         const completed = await window.electron.appUpdate.getCompletedUpdate?.();
         if (mounted && completed?.version) {
-          showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+          const notesInfo = resolveWhatsNewInfo(completed, i18nService.getLanguage());
+          if (notesInfo) {
+            setWhatsNewInfo(notesInfo);
+          } else {
+            showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+          }
         }
       } catch (error) {
         console.error('[App] failed to load initial app update state:', error);
@@ -1010,8 +1227,37 @@ const App: React.FC = () => {
   }, [showToast, stopUserInitiatedUpdateFlow]);
 
   const handleShowLogin = useCallback(() => {
-    showToast(i18nService.t('featureInDevelopment'));
-  }, [showToast]);
+    setRemoteControlGeneration(null);
+    if (enterpriseConfig?.ui?.login === 'hide') {
+      showToast(i18nService.t('remoteLoginUnavailable'));
+      return;
+    }
+    const generation = store.getState().auth.accountGeneration;
+    const reportFailure = () => {
+      if (generation === store.getState().auth.accountGeneration) showToast(i18nService.t('remoteLoginFailed'));
+    };
+    void authService.login().then(result => { if (!result.success) reportFailure(); }).catch(reportFailure);
+  }, [enterpriseConfig, showToast]);
+
+  const handleOpenOwnershipTask = useCallback(async (sessionId: string) => {
+    const generation = store.getState().auth.accountGeneration;
+    const sequence = ownershipService.getSequence();
+    const isCurrent = () => generation === store.getState().auth.accountGeneration && sequence === ownershipService.getSequence();
+    const session = await coworkService.loadSession(sessionId, { isCurrent });
+    if (!session || !isCurrent()) throw new Error('OWNERSHIP_TASK_UNAVAILABLE');
+    setShowSettings(false);
+    setMainView(MainView.Cowork);
+  }, []);
+
+  const handleOpenLegacyTask = useCallback(async (sessionId: string) => {
+    const generation = store.getState().auth.accountGeneration;
+    const sequence = ownershipBatchService.getSequence();
+    const isCurrent = () => generation === store.getState().auth.accountGeneration && sequence === ownershipBatchService.getSequence();
+    const session = await coworkService.loadSession(sessionId, { isCurrent });
+    if (!session || !isCurrent()) throw new Error('OWNERSHIP_TASK_UNAVAILABLE');
+    setShowSettings(false);
+    setMainView(MainView.Cowork);
+  }, []);
 
   const runUpdateCheck = useCallback(async (): Promise<boolean> => {
     try {
@@ -1158,15 +1404,17 @@ const App: React.FC = () => {
   // Only a verified account completes browser login. Enter the existing home
   // immediately; gateway/model preparation has its own UI and lifecycle.
   useEffect(() => {
-    if (privacyAgreed !== false || !authUser) return;
+    if (privacyAgreed !== false || (!authUser && !authIsLoggedIn)) return;
     coworkService.clearSession();
     setMainView(MainView.Cowork);
     setIsNewUserOnboardingDismissed(true);
-    reportOnboardingAction('login_success_home', { source: 'first_run_gate' });
+    reportOnboardingAction('login_success_home', {
+      source: authGate.isLoginRequired ? 'forced_login_gate' : 'first_run_gate',
+    });
     void acceptPrivacyAgreement().catch((error) => {
       console.error('[Onboarding] failed to persist completion after login:', error);
     });
-  }, [privacyAgreed, authUser, acceptPrivacyAgreement]);
+  }, [privacyAgreed, authUser, authIsLoggedIn, authGate.isLoginRequired, acceptPrivacyAgreement]);
 
   const handleFirstRunGuest = useCallback(async () => {
     await acceptPrivacyAgreement();
@@ -1264,7 +1512,7 @@ const App: React.FC = () => {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || event.defaultPrevented || showFeedback || isShortcutInputActive()) return;
+      if (isAuthGateRestricted || event.repeat || event.defaultPrevented || showFeedback || isShortcutInputActive()) return;
 
       const { shortcuts } = configService.getConfig();
       const activeShortcuts = {
@@ -1470,6 +1718,7 @@ const App: React.FC = () => {
     handleShowSettings,
     handleShowSkills,
     handleToggleSidebar,
+    isAuthGateRestricted,
     isUpdateInteractionBlocked,
     mainView,
     isPermissionModalOpen,
@@ -1477,6 +1726,29 @@ const App: React.FC = () => {
     showSettings,
     showUpdateModal,
   ]);
+
+  // Mouse side buttons step back/forward through viewed sessions, as in a browser.
+  // This is the Windows counterpart of the swipe for mice; macOS mice report the same buttons.
+  useEffect(() => {
+    const handleMouseUp = (event: MouseEvent) => {
+      const direction = getMouseButtonHistoryDirection(event.button);
+      if (!direction) return;
+      // The app page has no history of its own to step through.
+      event.preventDefault();
+      if (
+        isAuthGateRestricted
+        || mainView !== MainView.Cowork
+        || showSettings
+        || showFeedback
+        || showUpdateModal
+        || isPermissionModalOpen
+        || isUpdateInteractionBlocked
+      ) return;
+      void sessionNavigationService.navigate(direction);
+    };
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => window.removeEventListener('mouseup', handleMouseUp);
+  }, [isAuthGateRestricted, isPermissionModalOpen, isUpdateInteractionBlocked, mainView, showFeedback, showSettings, showUpdateModal]);
 
   useEffect(() => {
     return () => {
@@ -1492,14 +1764,16 @@ const App: React.FC = () => {
       const detail = (e as CustomEvent<string | ToastEventDetail>).detail;
       if (detail) showToast(detail);
     };
-    window.addEventListener('app:showToast', handler);
-    return () => window.removeEventListener('app:showToast', handler);
+    window.addEventListener(APP_SHOW_TOAST_EVENT, handler);
+    return () => window.removeEventListener(APP_SHOW_TOAST_EVENT, handler);
   }, [showToast]);
 
   // Listen for ask-ai events: close settings, open a new chat, and pre-fill its input.
   useEffect(() => {
     const handler = (e: Event) => {
-      const text = (e as CustomEvent<string>).detail;
+      if (isAuthGateRestricted) return;
+      const detail = (e as CustomEvent<string | { text: string; skillId: string }>).detail;
+      const text = typeof detail === 'string' ? detail : detail?.text;
       if (typeof text !== 'string' || !text.trim()) {
         console.warn('[AskAI] ignored navigation request because the prompt was empty.');
         return;
@@ -1526,6 +1800,14 @@ const App: React.FC = () => {
         mode: CoworkCollaborationMode.Default,
       }));
       dispatch(setDraftPrompt({ sessionId: '__home__', draft: text }));
+      if (typeof detail === 'object' && typeof detail.skillId === 'string') {
+        dispatch(setActiveSkillIds([detail.skillId]));
+        dispatch(setDraftSkillIds({
+          draftKey: '__home__',
+          skillIds: [detail.skillId],
+          exampleConnectorId: isCliConnectorId(detail.skillId) ? detail.skillId : undefined,
+        }));
+      }
       dispatch(clearDraftAttachments('__home__'));
       dispatch(clearDraftSelectedTextSnippets('__home__'));
       setShowSettings(false);
@@ -1550,12 +1832,34 @@ const App: React.FC = () => {
         askAiFocusTimerRef.current = null;
       }
     };
-  }, [dispatch]);
+  }, [dispatch, isAuthGateRestricted]);
 
   useEffect(() => {
     const openBrowserSettings = () => handleShowSettings({ initialTab: 'browserWebAccess' });
+    const openImSettings = () => handleShowSettings({ initialTab: SettingsTabId.Im });
+    const openMemorySettings = (event: Event) => {
+      const detail = (event as CustomEvent<{ agentId?: string }>).detail;
+      handleShowSettings({
+        initialTab: SettingsTabId.CoworkMemory,
+        initialMemoryAgentId: detail?.agentId,
+      });
+    };
+    const openGlobalSkills = () => {
+      setShowSettings(false);
+      setMainView(MainView.Skills);
+    };
     window.addEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
-    return () => window.removeEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
+    window.addEventListener(AgentUiEvent.OpenImSettings, openImSettings);
+    window.addEventListener(AgentUiEvent.OpenMemorySettings, openMemorySettings);
+    window.addEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
+    window.addEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
+    return () => {
+      window.removeEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
+      window.removeEventListener(AgentUiEvent.OpenImSettings, openImSettings);
+      window.removeEventListener(AgentUiEvent.OpenMemorySettings, openMemorySettings);
+      window.removeEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
+      window.removeEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
+    };
   }, [handleShowSettings]);
 
   useEffect(() => {
@@ -1567,15 +1871,16 @@ const App: React.FC = () => {
   // 监听托盘菜单、桌面悬浮球打开设置的 IPC 事件
   useEffect(() => {
     const unsubscribe = window.electron.ipcRenderer.on(AppIpcChannel.OpenSettings, (request?: OpenSettingsRequest) => {
+      if (isAuthGateRestricted) return;
       const tab = request?.tab;
       handleShowSettings(tab && Object.values(OpenSettingsTab).includes(tab) ? { initialTab: tab } : undefined);
     });
     return unsubscribe;
-  }, [handleShowSettings]);
+  }, [handleShowSettings, isAuthGateRestricted]);
 
   useEffect(() => {
     const companion = window.electron.desktopCompanion;
-    if (!isInitialized || !companion?.consumeMainPage) return;
+    if (!isInitialized || isAuthGateRestricted || !companion?.consumeMainPage) return;
     const openRequestedPage = () => {
       void companion.consumeMainPage().then(page => {
         if (page === DesktopCompanionMainPage.Kits || page === DesktopCompanionMainPage.Skills) {
@@ -1587,32 +1892,34 @@ const App: React.FC = () => {
     const unsubscribe = companion.onMainPageRequested(openRequestedPage);
     openRequestedPage();
     return unsubscribe;
-  }, [isInitialized]);
+  }, [isAuthGateRestricted, isInitialized]);
 
   // 监听托盘菜单新建任务的 IPC 事件
   useEffect(() => {
     const unsubscribe = window.electron.ipcRenderer.on('app:newTask', () => {
+      if (isAuthGateRestricted) return;
       handleNewChat();
     });
     return unsubscribe;
-  }, [handleNewChat]);
+  }, [handleNewChat, isAuthGateRestricted]);
 
   useEffect(() => {
     const unsubscribe = window.electron.cowork.onOpenSessionFromNotification?.(({ sessionId }) => {
+      if (isAuthGateRestricted) return;
       setShowSettings(false);
       setMainView(MainView.Cowork);
       void coworkService.loadSession(sessionId);
     });
     void window.electron.cowork.notifyOpenSessionFromNotificationReady?.();
     return unsubscribe;
-  }, []);
+  }, [isAuthGateRestricted]);
 
   // macOS Finder "Open With" and Dock drops: start a new task with the items
   // attached, keeping whatever the home draft already holds.
   useEffect(() => {
     const openWith = window.electron.openWith;
     // A dev renderer can hot-reload ahead of an older preload.
-    if (!isInitialized || !openWith) return;
+    if (!isInitialized || isAuthGateRestricted || !openWith) return;
     const attachOpenWithPaths = async () => {
       try {
         const paths = await openWith.consumePaths();
@@ -1644,7 +1951,7 @@ const App: React.FC = () => {
     });
     void attachOpenWithPaths();
     return unsubscribe;
-  }, [dispatch, isInitialized]);
+  }, [dispatch, isAuthGateRestricted, isInitialized]);
 
   // Tell the main process which session is currently visible so desktop
   // notifications for that session can be suppressed and cleared.
@@ -1684,8 +1991,12 @@ const App: React.FC = () => {
       }
     };
 
-    // 启动时立即检查
-    void maybeCheck('startup');
+    // 启动后错峰检查更新，避免缓存安装包的 SHA-256 校验与首屏和引擎冷启动争抢 CPU/磁盘
+    const startupTimer = window.setTimeout(() => {
+      if (!cancelled) {
+        void maybeCheck('startup');
+      }
+    }, APP_UPDATE_STARTUP_DELAY_MS);
 
     // 心跳：每 30 分钟检测是否距上次检查已超过 2 小时
     const timer = window.setInterval(() => {
@@ -1709,6 +2020,7 @@ const App: React.FC = () => {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(startupTimer);
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
@@ -1763,13 +2075,77 @@ const App: React.FC = () => {
     );
   }, [pendingPermission, handlePermissionResponse, handleMinimizePermission, isPendingPermissionMinimized]);
 
+  // The post-restart notes wait for the launch ad check and any other blocking
+  // surface so they never stack on top of another dialog.
+  const isWhatsNewVisible = whatsNewInfo !== null
+    && privacyAgreed === true
+    && !isLaunchAdBlocking
+    && !showSettings
+    && !showFeedback
+    && !showUpdateModal
+    && !showUpdateInstallConfirm
+    && !isPermissionModalOpen
+    && !isUpdateInteractionBlocked
+    && !shouldShowNewUserOnboarding
+    && !isAuthGateRestricted;
   const isOverlayActive = showSettings
     || showFeedback
     || showUpdateModal
     || showUpdateInstallConfirm
     || isPermissionModalOpen
     || isUpdateInteractionBlocked
-    || shouldShowNewUserOnboarding;
+    || shouldShowNewUserOnboarding
+    || isAuthGateRestricted
+    || isWhatsNewVisible;
+  const legacySummarySnapshot = useSyncExternalStore(
+    ownershipBatchService.subscribeSummary,
+    ownershipBatchService.getSummarySnapshot,
+    ownershipBatchService.getSummarySnapshot,
+  );
+  const autoPromptedLegacyKeyRef = useRef<string | null>(null);
+  useEffect(() => ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? ownershipBatchService.start() : undefined, []);
+
+  useEffect(() => {
+    if (pendingRemoteControl === null || isOverlayActive || isLaunchAdBlocking || sidebarBatchMode || !isInitialized) return;
+    if (pendingRemoteControl === accountGeneration) {
+      setIsSidebarCollapsed(false);
+      setRemoteControlGeneration(accountGeneration);
+    }
+    setPendingRemoteControl(null);
+  }, [pendingRemoteControl, accountGeneration, isOverlayActive, isLaunchAdBlocking, sidebarBatchMode, isInitialized]);
+
+  useEffect(() => {
+    const summary = legacySummarySnapshot.summary;
+    if (
+      privacyAgreed !== true
+      || isOverlayActive
+      || isLaunchAdBlocking
+      || sidebarBatchMode
+      || !isInitialized
+      || !summary?.shouldPrompt
+      || !summary.account
+    ) {
+      return;
+    }
+    const promptKey = `${summary.account.partition}:${summary.accountGeneration}`;
+    if (autoPromptedLegacyKeyRef.current === promptKey) return;
+    if (ownershipService.getSnapshot() || ownershipBatchService.getPanelSnapshot()) return;
+    autoPromptedLegacyKeyRef.current = promptKey;
+    const initialSelection = resolveDefaultBatchScope(summary);
+    void ownershipBatchService.openBatch({
+      mode: LegacyBatchModalMode.AutoPrompt,
+      scope: initialSelection.scope,
+      customizing: initialSelection.customizing,
+    });
+  }, [
+    privacyAgreed,
+    isOverlayActive,
+    isLaunchAdBlocking,
+    sidebarBatchMode,
+    isInitialized,
+    legacySummarySnapshot.summary,
+  ]);
+
   // Downloads stay silent: the badge and sidebar card only appear once the
   // installer is ready or the update needs the user's attention.
   const shouldShowUpdateNotice = shouldShowAppUpdateNotice(appUpdateState);
@@ -1787,7 +2163,10 @@ const App: React.FC = () => {
       onExpandedChange={setIsUpdateCardExpanded}
     />
   ) : null;
-  const canUseWindowsTopBarActions = isInitialized && !initError && !isUpdateInteractionBlocked;
+  const canUseWindowsTopBarActions = isInitialized
+    && !initError
+    && !isUpdateInteractionBlocked
+    && !isAuthGateRestricted;
   const canUseWindowsCollapsedTopBarActions = canUseWindowsTopBarActions && isSidebarCollapsed;
   const collapsedHeaderUpdateBadge = isSidebarCollapsed && !isWindows ? updateBadge : null;
   const windowsStandaloneTitleBar = isWindows ? (
@@ -1795,7 +2174,7 @@ const App: React.FC = () => {
       isOverlayActive={isOverlayActive}
       isSidebarCollapsed={isSidebarCollapsed}
       sidebarWidth={sidebarWidth}
-      sidebarColumnVisible={isInitialized && !initError && !isSidebarCollapsed}
+      sidebarColumnVisible={isInitialized && !initError && !isSidebarCollapsed && !isAuthGateRestricted}
       onToggleSidebar={canUseWindowsTopBarActions ? handleToggleSidebar : undefined}
       onSearch={canUseWindowsTopBarActions && !isSidebarCollapsed
         ? handleOpenTaskSearch
@@ -1803,25 +2182,26 @@ const App: React.FC = () => {
       onNewChat={canUseWindowsCollapsedTopBarActions ? handleNewChat : undefined}
       sidebarToggleLabel={isSidebarCollapsed ? i18nService.t('expand') : i18nService.t('collapse')}
       searchLabel={i18nService.t('search')}
-      showFilterIcon={SIDEBAR_TASK_FILTER_ENABLED && canUseWindowsTopBarActions && !isSidebarCollapsed}
-      filterLabel={i18nService.t('sidebarFilter')}
-      taskFilter={taskFilter}
-      hasFilterNotice={hasUnreadCompletedTasks}
-      onTaskFilterChange={handleTaskFilterChange}
       newChatLabel={i18nService.t('newChat')}
       updateBadge={canUseWindowsCollapsedTopBarActions ? updateBadge : null}
     />
   ) : null;
 
-  if (!isInitialized) {
-    // index.html's static splash shows the same startup page until React
-    // mounts; rendering EngineStartupOverlay from the first frame keeps the
-    // whole startup on one continuous screen with no visual handoff.
+  if (!isInitialized || isForcedLoginLoading) {
+    // Matches index.html's static two-plane boot shell so startup transitions
+    // directly into the main workspace or forced-login gate with no flash.
     return (
-      <div className="h-screen overflow-hidden flex flex-col">
+      <div className="h-screen overflow-hidden flex flex-col bg-[var(--lobster-sidebar-bg)]">
         {windowsStandaloneTitleBar}
-        <div className="flex-1 bg-surface" />
-        <EngineStartupOverlay bootstrapping />
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          {!isSidebarCollapsed && (
+            <div
+              className="shrink-0 border-r border-border/80 bg-[var(--lobster-sidebar-bg)]"
+              style={{ width: sidebarWidth }}
+            />
+          )}
+          <div className="flex-1 min-w-0 bg-background" />
+        </div>
       </div>
     );
   }
@@ -1839,7 +2219,7 @@ const App: React.FC = () => {
             <div className="flex flex-wrap items-center justify-center gap-3">
               <button
                 onClick={handleInitRetry}
-                className="px-6 py-2.5 bg-primary hover:bg-primary-hover text-white rounded-xl transition-colors text-sm font-medium"
+                className="px-6 py-2.5 bg-action hover:bg-action-hover text-action-foreground rounded-xl transition-colors text-sm font-medium"
               >
                 {i18nService.t('retry')}
               </button>
@@ -1849,7 +2229,7 @@ const App: React.FC = () => {
               >
                 {i18nService.t('restartApp')}
               </button>
-              {enterpriseConfigLoaded && privacyAgreed === true && (
+              {enterpriseConfigLoaded && privacyAgreed === true && (!authGate.isLoginRequired || authIsLoggedIn) && (
                 <button
                   onClick={() => handleShowSettings()}
                   className="px-6 py-2.5 border border-border text-foreground hover:bg-surface-raised rounded-xl transition-colors text-sm font-medium"
@@ -1862,8 +2242,10 @@ const App: React.FC = () => {
           {showSettings && (
             <SkinProvider>
               <Settings
+                onShowLogin={handleShowLogin}
                 onClose={handleCloseSettings}
                 initialTab={settingsOptions.initialTab}
+                initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
                 initialTabRequestId={settingsOptions.requestId}
                 notice={settingsOptions.notice}
                 onUpdateFound={handleUpdateFound}
@@ -1876,34 +2258,87 @@ const App: React.FC = () => {
     );
   }
 
+  if (isForcedLoginBlocked) {
+    return (
+      <div className="h-screen overflow-hidden flex flex-col bg-background">
+        {toastMessage && (
+          <Toast
+            placement={toastMessage.placement}
+            message={toastMessage.message}
+            actionLabel={toastMessage.actionLabel}
+            onAction={toastMessage.onAction}
+            closeLabel={i18nService.t('close')}
+            onClose={dismissToast}
+          />
+        )}
+        {windowsStandaloneTitleBar}
+        <div
+          className="relative flex flex-1 min-h-0 overflow-hidden"
+          aria-busy={isUpdateInteractionBlocked}
+        >
+          {isUpdateInteractionBlocked ? (
+            <AppUpdateInteractionOverlay>
+              <AppUpdateBlockingPanel updateState={appUpdateState} />
+            </AppUpdateInteractionOverlay>
+          ) : (
+            <FirstRunLoginIntroduction
+              forced
+              gateReason={authGate.reason}
+            />
+          )}
+        </div>
+        {showUpdateModal && updateInfo && (
+          <AppUpdateModal
+            updateState={appUpdateState}
+            currentVersion={currentAppVersion}
+            onCancel={() => {
+              if (appUpdateState.status !== AppUpdateStatus.Installing) {
+                setShowUpdateModal(false);
+              }
+            }}
+            onConfirm={handleConfirmUpdate}
+            onRetry={handleRetryUpdate}
+          />
+        )}
+        {showUpdateInstallConfirm && (
+          <AppUpdateInstallConfirmDialog
+            onCancel={() => setShowUpdateInstallConfirm(false)}
+            onConfirm={() => void installReadyUpdate()}
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <SkinProvider>
       <SkinPresentationScope
         enabled
-        className="h-screen overflow-hidden flex flex-col bg-surface-raised"
+        className="h-screen overflow-hidden flex flex-col bg-[var(--lobster-sidebar-bg)]"
       >
       {toastMessage && (
         <Toast
+          placement={toastMessage.placement}
           message={toastMessage.message}
           actionLabel={toastMessage.actionLabel}
           onAction={toastMessage.onAction}
           closeLabel={i18nService.t('close')}
-          onClose={() => setToastMessage(null)}
+          onClose={dismissToast}
         />
       )}
-      <SubscriptionTrialCampaign
-        privacyAgreed={privacyAgreed}
-        taskCreatedSignal={trialTaskCreatedSignal}
-        enabled={privacyAgreed === true && !isOverlayActive && hasResolvedEngineStartupOverlayState && !isEngineStartupOverlayVisible}
-      />
+      {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <>
+        <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
+        <LegacyHistorySyncModal onOpenTask={handleOpenLegacyTask} />
+      </>}
       <LaunchAdModal
         enabled={privacyAgreed === true && !isOverlayActive}
-        onOpenChange={setIsLaunchAdOpen}
+        onBlockingChange={setIsLaunchAdBlocking}
       />
       <StartupCreditCampaign
         enabled={privacyAgreed === true && !isEnterpriseAccount}
-        deferred={isLaunchAdOpen}
+        deferred={isLaunchAdBlocking}
       />
+      <DailyCheckInCelebrationHost />
       {windowsStandaloneTitleBar}
       <div
         className="relative flex flex-1 min-h-0 overflow-hidden"
@@ -1912,6 +2347,11 @@ const App: React.FC = () => {
         <Sidebar
           onShowLogin={handleShowLogin}
           onShowSettings={handleShowSettings}
+          hideDeviceManagement={enterpriseConfig?.ui?.['settings.remoteDevices'] === 'hide'}
+          remoteControlOpen={remoteControlGeneration === accountGeneration}
+          onRemoteControlOpenChange={handleRemoteControlOpen}
+          onBatchModeChange={setSidebarBatchMode}
+          remoteControlBlocked={isOverlayActive || isLaunchAdBlocking}
           activeView={mainView}
           onShowCowork={handleShowCowork}
           onShowScheduledTasks={handleShowScheduledTasks}
@@ -1920,18 +2360,17 @@ const App: React.FC = () => {
           onShowConnectors={handleShowMcp}
           onShowExperts={handleShowExperts}
           onShowLibrary={handleShowLibrary}
+          activePluginPanelKey={activePluginPanel ? getDshPluginPanelKey(activePluginPanel) : null}
+          onSelectPluginPanel={handleSelectPluginPanel}
           onNewChat={handleNewChat}
           isCollapsed={isSidebarCollapsed}
           onToggleCollapse={handleToggleSidebar}
           taskFilter={taskFilter}
-          hasUnreadCompletedTasks={hasUnreadCompletedTasks}
           onTaskFilterChange={handleTaskFilterChange}
-          onTaskFilterSummaryChange={setHasUnreadCompletedTasks}
           onWidthChange={setSidebarWidth}
           updateNotice={!isSidebarCollapsed && !isUpdateInteractionBlocked ? updateCard : null}
           hideAdBanner={isUpdateCardExpanded}
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
-          isEngineStartupOverlayVisible={isEngineStartupOverlayVisible}
         />
         <div className="flex-1 min-w-0">
           {/* The main area meets the sidebar edge to edge (no inset card
@@ -1945,14 +2384,9 @@ const App: React.FC = () => {
             {mainView !== MainView.Cowork && (
               <SkinBackdrop variant={SkinBackdropVariant.Management} />
             )}
-            <EngineStartupOverlay
-              destinationLabel={startupDestination
-                ? describeAppDeepLinkTarget(startupDestination.target, key => i18nService.t(key))
-                : null}
-              onCancelDestination={handleCancelStartupDestination}
-            />
             {mainView === MainView.Skills || mainView === MainView.Connectors || mainView === MainView.Kits ? (
               <SkillsAndConnectorsView
+                onReturnToTask={handleOpenOwnershipTask}
                 activeSection={mainView === MainView.Connectors ? SkillsConnectorsSection.Connectors : mainView === MainView.Kits ? SkillsConnectorsSection.Kits : SkillsConnectorsSection.Skills}
                 onSectionChange={handleSkillsConnectorsSectionChange}
                 isSidebarCollapsed={isSidebarCollapsed}
@@ -1967,6 +2401,8 @@ const App: React.FC = () => {
               />
             ) : mainView === MainView.ScheduledTasks ? (
               <ScheduledTasksView
+                key={accountGeneration}
+                navigation={runTarget?.generation === accountGeneration ? runTarget : undefined}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
@@ -1974,7 +2410,7 @@ const App: React.FC = () => {
               />
             ) : ENABLE_EXPERT_PLAZA_UI && mainView === MainView.Experts ? (
               <ExpertPlazaView
-                initialPresetId={initialExpertPresetId}
+                initialRequest={expertRequest}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
@@ -1992,6 +2428,15 @@ const App: React.FC = () => {
                 updateBadge={collapsedHeaderUpdateBadge}
                 requestedSource={libraryNavigationRequest.source}
                 navigationRequestId={libraryNavigationRequest.requestId}
+              />
+            ) : mainView === MainView.PluginPanel && activePluginPanel ? (
+              <DshEmbeddedPluginView
+                plugin={activePluginPanel}
+                isSidebarCollapsed={isSidebarCollapsed}
+                onToggleSidebar={handleToggleSidebar}
+                onNewChat={handleNewChat}
+                onManagePlugins={() => handleShowSettings({ initialTab: SettingsTabId.Plugins })}
+                updateBadge={collapsedHeaderUpdateBadge}
               />
             ) : (
               <CoworkView
@@ -2021,15 +2466,19 @@ const App: React.FC = () => {
 
       <EngineFailureOverlay
         onRequestAppSettings={handleShowSettings}
-        suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen}
+        suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted || isWhatsNewVisible}
       />
+
+      <MigrationReportModal />
 
       {/* 设置窗口显示在所有主内容之上，但不影响主界面的交互 */}
       {showSettings && (
         <Settings
+          onShowLogin={handleShowLogin}
           onClose={handleCloseSettings}
           onStartAiSkin={handleStartAiSkinFromSettings}
           initialTab={settingsOptions.initialTab}
+          initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
           initialTabRequestId={settingsOptions.requestId}
           notice={settingsOptions.notice}
           onUpdateFound={handleUpdateFound}
@@ -2040,6 +2489,7 @@ const App: React.FC = () => {
       {showUpdateModal && updateInfo && (
         <AppUpdateModal
           updateState={appUpdateState}
+          currentVersion={currentAppVersion}
           onCancel={() => {
             if (appUpdateState.status !== AppUpdateStatus.Installing) {
               setShowUpdateModal(false);
@@ -2053,6 +2503,12 @@ const App: React.FC = () => {
         <AppUpdateInstallConfirmDialog
           onCancel={() => setShowUpdateInstallConfirm(false)}
           onConfirm={() => void installReadyUpdate()}
+        />
+      )}
+      {isWhatsNewVisible && whatsNewInfo && (
+        <AppUpdateWhatsNewDialog
+          updateInfo={whatsNewInfo}
+          onClose={() => setWhatsNewInfo(null)}
         />
       )}
       {permissionModal}

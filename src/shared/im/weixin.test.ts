@@ -7,6 +7,7 @@ import {
   parseWeixinDeliveryRet,
   WeixinDeliveryError,
   WeixinPlugin,
+  withWeixinLogin,
 } from './weixin';
 
 describe('Weixin delivery error codes', () => {
@@ -32,4 +33,13 @@ describe('isWeixinChannel', () => {
     expect(isWeixinChannel('none')).toBe(false);
     expect(isWeixinChannel(undefined)).toBe(false);
   });
+});
+
+test('adding a second QR login preserves the default, and a rotated login replaces only its owner', () => {
+  const primary = { accountId: 'primary@im.bot', botToken: 'one', userId: 'person' };
+  const work = { accountId: 'work@im.bot', botToken: 'two', userId: 'worker' };
+  const config = withWeixinLogin(primary, work);
+  expect(config).toEqual({ ...primary, accounts: [work] });
+  const rotated = { ...work, accountId: 'new@im.bot', botToken: 'replacement' };
+  expect(withWeixinLogin(config, rotated)).toEqual({ ...primary, accounts: [rotated] });
 });

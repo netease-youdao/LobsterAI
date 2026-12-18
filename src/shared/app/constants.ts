@@ -13,9 +13,31 @@ export type AppIpcChannel = (typeof AppIpcChannel)[keyof typeof AppIpcChannel];
 export const WindowIpcChannel = {
   /** Renderer asks whether the main window is in full screen (macOS hides the traffic lights then). */
   IsFullscreen: 'window:isFullscreen',
+  /** Main → preload: apply a per-window zoom factor via webFrame after the window has painted. */
+  ApplyZoom: 'window:applyZoom',
+  /** Main → renderer: the main window zoom changed after a shortcut or Ctrl/Cmd + wheel. */
+  ZoomChanged: 'window:zoomChanged',
 } as const;
 
 export type WindowIpcChannel = (typeof WindowIpcChannel)[keyof typeof WindowIpcChannel];
+
+export const MainWindowZoomAction = {
+  In: 'in',
+  Out: 'out',
+  Reset: 'reset',
+} as const;
+export type MainWindowZoomAction = typeof MainWindowZoomAction[keyof typeof MainWindowZoomAction];
+
+export const WindowZoomSource = {
+  Shortcut: 'shortcut',
+  Wheel: 'wheel',
+} as const;
+export type WindowZoomSource = typeof WindowZoomSource[keyof typeof WindowZoomSource];
+
+export interface WindowZoomChangedPayload {
+  zoomFactor: number;
+  source: WindowZoomSource;
+}
 
 /** Settings tabs the main process can open through AppIpcChannel.OpenSettings. */
 export const OpenSettingsTab = {

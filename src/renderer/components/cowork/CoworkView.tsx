@@ -5,9 +5,24 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import { buildSessionTitleFromInput, buildSessionTitleInput } from '../../../common/sessionTitle';
+import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
+import { StagedAttachmentKind } from '../../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
-import { buildCoworkImageAttachmentPreviews } from '../../../shared/cowork/imageAttachments';
+import {
+  buildCoworkImageAttachmentPreviews,
+  type CoworkImageAttachmentPreview,
+} from '../../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
+import {
+  HOME_SHOWCASE_EXPLORE_MORE_ID,
+  HomeShowcaseCategoryId,
+  type HomeShowcasePrimaryEntryId,
+} from '../../../shared/homeShowcase/constants';
+import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { isPptOutlineSystemPrompt } from '../../../shared/pptCreation/outline';
 import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.svg';
 import { EnterpriseQuotaPrompt } from '../../features/enterpriseAccount/components/EnterpriseQuotaPrompt';
 import { refreshEnterpriseAccountContext } from '../../features/enterpriseAccount/context';
@@ -16,9 +31,24 @@ import {
   selectIsEnterpriseAccount,
 } from '../../features/enterpriseAccount/selectors';
 import { agentService } from '../../services/agent';
+import { openWorkspaceDirectoryInSystem } from '../../services/artifactWorkspace';
 import { coworkService } from '../../services/cowork';
 import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
+import {
+  DEFAULT_DSH_AGENT_PRESET_SETTINGS,
+  DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT,
+  DSH_PLUGINS_CHANGED_EVENT,
+  type DshAgentPresetInfo,
+  type DshAgentPresetSettings,
+  dshHostService,
+  loadDshAgentPresetSettings,
+} from '../../services/dshHost';
 import { i18nService } from '../../services/i18n';
+import {
+  type PptHomeDraft,
+  type PptStarterPrompt,
+  preparePptHomeSubmission,
+} from '../../services/pptHomeDraft';
 import { quickActionService } from '../../services/quickAction';
 import { RootState, store } from '../../store';
 import {
@@ -26,7 +56,7 @@ import {
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionPlanState, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import { clearSelection, selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -38,16 +68,23 @@ import {
   type CoworkPermissionResult,
   type CoworkSession,
   type OpenClawEngineStatus,
+  type SubagentSessionSummary,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { isDefaultAgentId, usesManagedPresetAvatar } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
+import AgentSettingsPanel from '../agent/AgentSettingsPanel';
+import { ArtifactNewTabContent, ArtifactPanel } from '../artifacts';
+import { ArtifactFileShareProvider } from '../artifacts/ArtifactFileShareController';
+import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import { DailyCheckInHeaderEntry } from '../DailyCheckInActivity';
+import HomeCreditsBadge from '../HomeCreditsBadge';
+import HomeShowcaseHub from '../homeShowcase/HomeShowcaseHub';
 import ComposeIcon from '../icons/ComposeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
-import HomeImageCreation from '../imageCreation/HomeImageCreation';
 import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
-import { PromptPanel } from '../quick-actions';
+import PptDraftChip from '../pptCreation/PptDraftChip';
 import type { SettingsOpenOptions } from '../Settings';
 import HomeSkinEmblem from '../skin/HomeSkinEmblem';
 import SkinAmbientEffects from '../skin/SkinAmbientEffects';
@@ -56,6 +93,15 @@ import {
   openStartupCreditCampaign,
   useStartupCreditCampaignEntry,
 } from '../startupCreditCampaignBridge';
+import { MAC_TRAFFIC_LIGHT_INSET_CLASS } from '../window/windowZoom';
+import AgentHomeHero from './AgentHomeHero';
+import {
+  ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH,
+  ArtifactPanelErrorBoundary,
+  COWORK_DETAIL_MIN_WIDTH,
+  PromptInputCollapseIcon,
+  PromptInputExpandIcon,
+} from './artifactPanelChrome';
 import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
@@ -65,20 +111,23 @@ import {
   CoworkStartBlock,
   isOpenClawReadyForSession,
   resolveCoworkStartBlock,
+  shouldShowCoworkEngineNotice,
 } from './coworkStartRequest';
+import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
+import HomeArtifactPanelHeader from './HomeArtifactPanelHeader';
+import {
+  COWORK_DETAIL_CONTENT_CLASS,
+  COWORK_DETAIL_GUTTER_CLASS,
+} from './messageDisplayUtils';
 import { reportPromptTemplateAction } from './promptAnalytics';
+import SessionSwipeNavigator from './SessionSwipeNavigator';
 import { buildCoworkContinuationSystemPrompt } from './skillSystemPrompt';
+import { useHomeArtifactPanel } from './useHomeArtifactPanel';
 import { useHomeStartContext } from './useHomeStartContext';
 
-// Time-aware hero greeting: the brand mark stays as the logo, so the heading
-// can greet the user instead of repeating the product name on every visit.
-const resolveHomeGreetingKey = (date: Date = new Date()): string => {
-  const hour = date.getHours();
-  if (hour >= 5 && hour < 12) return 'coworkGreetingMorning';
-  if (hour >= 12 && hour < 18) return 'coworkGreetingAfternoon';
-  if (hour >= 18 && hour < 23) return 'coworkGreetingEvening';
-  return 'coworkGreetingLateNight';
-};
+export const HOME_HEADLINE_FONT_FAMILY = '"Lobster Home Serif", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", Georgia, Cambria, "Times New Roman", "Songti SC", "STSong", serif';
+
+const EMPTY_SUBAGENTS: SubagentSessionSummary[] = [];
 
 const logCoworkViewModel = (message: string, level: 'debug' | 'warn' = 'debug'): void => {
   if (level === 'warn') console.warn(`[CoworkView] ${message}`);
@@ -118,15 +167,75 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
   const isWindows = window.electron.platform === 'win32';
-  const [isInitialized, setIsInitialized] = useState(false);
-  const [openClawStatus, setOpenClawStatus] = useState<OpenClawEngineStatus | null>(null);
+  const [isInitialized, setIsInitialized] = useState(() => coworkService.isInitialized());
+  const [dshAgentPresetSettings, setDshAgentPresetSettings] = useState<DshAgentPresetSettings>(
+    DEFAULT_DSH_AGENT_PRESET_SETTINGS,
+  );
+  const [dshAgentPresets, setDshAgentPresets] = useState<DshAgentPresetInfo[]>([]);
+  const [draftDshAgentPresetOverride, setDraftDshAgentPresetOverride] = useState<string | null>(null);
+  const selectedDshAgentPreset = resolveEffectiveNewSessionDshAgentPresetId({
+    settings: dshAgentPresetSettings,
+    draftPresetId: draftDshAgentPresetOverride,
+    presets: dshAgentPresets,
+  });
+
+  useEffect(() => {
+    let active = true;
+    void loadDshAgentPresetSettings().then((loaded) => {
+      if (active) setDshAgentPresetSettings(loaded);
+    });
+    const onSettingsChanged = (event: Event) => {
+      const detail = (event as CustomEvent<DshAgentPresetSettings>).detail;
+      if (active && detail) {
+        setDshAgentPresetSettings(detail);
+        if (!detail.enabled) {
+          setDraftDshAgentPresetOverride(null);
+        }
+      }
+    };
+    window.addEventListener(DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => {
+      active = false;
+      window.removeEventListener(DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadPresets = async () => {
+      try {
+        const res = await dshHostService.listAgentPresets();
+        if (active && res?.ok) {
+          setDshAgentPresets(res.usablePresets);
+        }
+      } catch {
+        // Best-effort preset discovery.
+      }
+    };
+    void loadPresets();
+    const offConn = dshHostService.onConnectionChanged(() => void loadPresets());
+    const offPlugins = dshHostService.onPluginsChanged(() => void loadPresets());
+    const onLocalChange = () => void loadPresets();
+    window.addEventListener(DSH_PLUGINS_CHANGED_EVENT, onLocalChange);
+    return () => {
+      active = false;
+      offConn();
+      offPlugins();
+      window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, onLocalChange);
+    };
+  }, []);
+  const [openClawStatus, setOpenClawStatus] = useState<OpenClawEngineStatus | null>(
+    () => coworkService.getOpenClawEngineStatusSnapshot(),
+  );
   const [isRestartingGateway, setIsRestartingGateway] = useState(false);
   // Shown when a session start is blocked because no usable model config exists;
   // guides the user to plan models instead of pushing them into custom-model settings.
   const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
+  const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
+  const [agentHeroMetaRevision, setAgentHeroMetaRevision] = useState(0);
   // Track if we're starting/continuing a session to prevent duplicate submissions
   const isStartingRef = useRef(false);
-  const isContinuingRef = useRef(false);
+  const continuingSessions = useRef(new Set<string>());
   // Track pending start request so stop can cancel delayed startup.
   const pendingStartRef = useRef<{
     requestId: number;
@@ -170,6 +279,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     thinkingLevel: currentAgentThinkingLevel,
   } = useHomeStartContext();
 
+  const homePanel = useHomeArtifactPanel({
+    isActive: isHomeView,
+    workingDirectory: currentAgentWorkingDirectory,
+    promptInputRef,
+  });
+
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -177,6 +292,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
   const quickActions = useSelector((state: RootState) => state.quickAction.actions);
   const selectedActionId = useSelector((state: RootState) => state.quickAction.selectedActionId);
+  const authOwnerAccountKey = useSelector((state: RootState) => state.auth.ownerAccountKey);
+  const authAccountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const [pptHomeDraft, setPptHomeDraft] = useState<PptHomeDraft | null>(null);
+  const [pptAdvancedTrigger, setPptAdvancedTrigger] = useState(0);
   const startupCreditEntry = useStartupCreditCampaignEntry();
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
   const homeDraftCollaborationMode = useSelector((state: RootState) => (
@@ -239,17 +358,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
   const resolveEngineStatusText = (status: OpenClawEngineStatus): string => {
     switch (status.phase) {
-      case 'not_installed':
+      case OpenClawEnginePhase.NotInstalled:
         return i18nService.t('coworkOpenClawNotInstalledNotice');
-      case 'installing':
+      case OpenClawEnginePhase.Installing:
         return i18nService.t('coworkOpenClawInstalling');
-      case 'ready':
+      case OpenClawEnginePhase.Ready:
         return i18nService.t('coworkOpenClawReadyNotice');
-      case 'starting':
+      case OpenClawEnginePhase.Starting:
         return i18nService.t('coworkOpenClawStarting');
-      case 'error':
+      case OpenClawEnginePhase.Error:
         return i18nService.t('coworkOpenClawError');
-      case 'running':
+      case OpenClawEnginePhase.Running:
       default:
         return i18nService.t('coworkOpenClawRunning');
     }
@@ -269,18 +388,23 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    quickActionService.initialize();
+    void quickActionService.getLocalizedActions()
+      .then((actions) => {
+        if (!cancelled) {
+          dispatch(setActions(actions));
+        }
+      })
+      .catch((error) => {
+        console.error('[CoworkView] failed to load quick actions:', error);
+      });
+
     const init = async () => {
       try {
         await coworkService.init();
         const initialEngineStatus = coworkService.getOpenClawEngineStatusSnapshot();
         if (!cancelled && initialEngineStatus) {
           setOpenClawStatus(initialEngineStatus);
-        }
-        // Load quick actions with localization
-        quickActionService.initialize();
-        const actions = await quickActionService.getLocalizedActions();
-        if (!cancelled) {
-          dispatch(setActions(actions));
         }
       } catch (error) {
         console.error('[CoworkView] initialization failed:', error);
@@ -335,7 +459,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    localInput?: CoworkLocalInput,
     titleInput: string = buildSessionTitleInput(prompt),
+    stagedAttachments?: CoworkStagedAttachmentInput[],
   ): Promise<boolean | void> => {
     console.log('[CoworkView] handleStartSession: imageAttachments diagnosis', {
       hasImageAttachments: !!imageAttachments,
@@ -362,6 +488,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // Prevent duplicate submissions
     if (isStartingRef.current) return false;
     isStartingRef.current = true;
+    const draftExampleConnectorId = store.getState().cowork.draftExampleConnectorIds.__home__;
     const requestId = ++startRequestIdRef.current;
     pendingStartRef.current = { requestId, cancelled: false, cancellationAction: null };
     const isPendingStartCancelled = () => {
@@ -377,29 +504,59 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     };
 
     try {
-      try {
-        const apiConfig = await coworkService.checkApiConfig();
-        if (apiConfig && !apiConfig.hasConfig) {
-          // No usable model config: steer toward plan models (login/subscribe)
-          // rather than opening the custom-model settings page uninvited.
-          setModelAccessPrompt(
-            isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login,
-          );
-          isStartingRef.current = false;
+      if (!currentAgentSelectedModel?.isDshPluginModel) {
+        try {
+          const apiConfig = await coworkService.checkApiConfig();
+          if (apiConfig && !apiConfig.hasConfig) {
+            // No usable model config: steer toward plan models (login/subscribe)
+            // rather than opening the custom-model settings page uninvited.
+            setModelAccessPrompt(
+              isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login,
+            );
+            isStartingRef.current = false;
+            return false;
+          }
+        } catch (error) {
+          console.error('Failed to check cowork API config:', error);
+        }
+      }
+
+      // Prepare deferred PPT style / library template submission right before starting the session.
+      let effectivePrompt = prompt;
+      let effectiveLocalInput = localInput;
+      let effectiveTitleInput = titleInput;
+      const activePptDraft = pptHomeDraft;
+      if (activePptDraft) {
+        try {
+          const prepared = await preparePptHomeSubmission({
+            prompt,
+            draft: activePptDraft,
+            language: i18nService.getLanguage(),
+            fileLabel: i18nService.t('inputFileLabel'),
+            ownerAccountKey: authOwnerAccountKey || undefined,
+            cwd: currentAgentWorkingDirectory,
+            localInput,
+          });
+          effectivePrompt = prepared.prompt;
+          effectiveLocalInput = prepared.localInput;
+          effectiveTitleInput = prepared.titleInput || titleInput;
+        } catch (error) {
+          const key = error instanceof Error && error.message === 'pptPinMissing'
+            ? 'pptPinMissing'
+            : 'pptCreationPrepareFailed';
+          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t(key) }));
           return false;
         }
-      } catch (error) {
-        console.error('Failed to check cowork API config:', error);
       }
 
       // Create a temporary session with user message to show immediately
       const tempSessionId = `${COWORK_TEMP_SESSION_ID_PREFIX}${Date.now()}`;
       const fallbackTitle = buildSessionTitleFromInput(
-        prompt,
+        effectiveTitleInput || effectivePrompt,
         i18nService.t('coworkDefaultSessionTitle')
       );
       const now = Date.now();
-      const optimisticGoal = applyOptimisticGoalCommand(prompt, null, tempSessionId, now);
+      const optimisticGoal = applyOptimisticGoalCommand(effectivePrompt, null, tempSessionId, now);
 
       // Capture active skill IDs and kit IDs before clearing them
       const sessionSkillIds = [...activeSkillIds];
@@ -408,7 +565,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const capabilities = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
       const { kitReferences, resolvedKitCapabilities } = capabilities;
       const startPlan = buildCoworkStartPlan({
-        prompt,
+        prompt: effectivePrompt,
         title: fallbackTitle,
         skillPrompt,
         configSystemPrompt: config.systemPrompt,
@@ -422,21 +579,51 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         modelPresetId: currentAgentSelectedModel?.presetId,
         thinkingLevel: currentAgentThinkingLevel,
         imageAttachments,
+        localInput: effectiveLocalInput,
+        stagedAttachments,
         mediaSelection,
         mediaReferences,
         selectedTextSnippets,
         browserAnnotations,
       });
       const isPlanMode = startPlan.isPlanMode;
-      const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
+      const isPptOutlineStart = Boolean(skillPrompt && isPptOutlineSystemPrompt(skillPrompt));
+      const goalSettingMetadata = buildGoalSettingMessageMetadata(effectivePrompt);
       const displayDirectSkillIds = startPlan.displaySkillIds;
+      const exampleConnectorId = draftExampleConnectorId && displayDirectSkillIds.includes(draftExampleConnectorId)
+        ? draftExampleConnectorId : undefined;
       const displayKitIds = startPlan.displayKitIds;
       const effectiveRuntimeSkillIds = startPlan.runtimeSkillIds;
       if (startPlan.suppressedCapabilities) {
         logCoworkViewModel('suppressed selected capabilities for a plan-mode start turn');
       }
-      const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+      const stagedOptimisticPreviews: CoworkImageAttachmentPreview[] = (stagedAttachments ?? [])
+        .flatMap((item): CoworkImageAttachmentPreview[] => {
+          if (item.kind !== StagedAttachmentKind.Image || !item.previewDataUrl) return [];
+          const match = /^data:([^;]+);base64,(.*)$/s.exec(item.previewDataUrl.trim());
+          if (!match || !match[2]) return [];
+          return [{
+            name: item.name,
+            mimeType: match[1],
+            base64Data: match[2],
+            originalMimeType: item.mimeType || match[1],
+            originalSizeBytes: item.byteSize ?? 0,
+            ...(item.sourceLocalPath ? { localPath: item.sourceLocalPath } : {}),
+            isPreview: true,
+          }];
+        });
+      const combinedStartPreviews = [
+        ...(buildCoworkImageAttachmentPreviews(imageAttachments) ?? []),
+        ...stagedOptimisticPreviews,
+      ];
+      const imageAttachmentPreviews = combinedStartPreviews.length > 0
+        ? combinedStartPreviews
+        : undefined;
 
+      const effectiveDshAgentPreset =
+        selectedDshAgentPreset && selectedDshAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
+          ? selectedDshAgentPreset
+          : undefined;
       const tempSession: CoworkSession = {
         id: tempSessionId,
         title: fallbackTitle,
@@ -451,6 +638,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         modelOverride: currentAgentSelectedModelRef,
         thinkingLevel: currentAgentThinkingLevel ?? '',
         executionMode: config.executionMode || 'local',
+        ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
         activeSkillIds: effectiveRuntimeSkillIds,
         activeKitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         agentId: currentAgentId,
@@ -459,12 +647,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           {
             id: `msg-${now}`,
             type: 'user',
-            content: prompt,
+            content: effectivePrompt,
             timestamp: now,
             metadata: (displayDirectSkillIds.length > 0 || displayKitIds.length > 0 || imageAttachmentPreviews?.length || (selectedTextSnippets && selectedTextSnippets.length > 0) || (browserAnnotations && browserAnnotations.length > 0) || goalSettingMetadata)
               ? {
                 ...goalSettingMetadata,
-                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds } : {}),
+                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds, exampleConnectorId: exampleConnectorId ?? null } : {}),
                 ...(displayKitIds.length > 0 ? {
                   kitIds: displayKitIds,
                   kitReferences,
@@ -485,10 +673,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setCurrentSession(tempSession));
       currentSessionIdRef.current = tempSessionId;
       if (isPlanMode) {
-        dispatch(setDraftCollaborationMode({
-          draftKey: tempSessionId,
-          mode: CoworkCollaborationMode.Plan,
-        }));
+        if (isPptOutlineStart) {
+          dispatch(setDraftCollaborationMode({
+            draftKey: tempSessionId,
+            mode: CoworkCollaborationMode.Plan,
+          }));
+        } else {
+          dispatch(updateSessionPlanState({
+            sessionId: tempSessionId,
+            plan: { active: true, pending: false },
+          }));
+        }
       }
       dispatch(setStreaming(true));
 
@@ -499,12 +694,18 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
       dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
       dispatch(clearSelection());
+      setPptHomeDraft(null);
+      setDraftDshAgentPresetOverride(null);
 
       // Start the actual session immediately with fallback title
       logCoworkViewModel(
         `creating session with model ${currentAgentSelectedModelRef || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server quota model is ${homeModelUsesServerQuota}`,
       );
-      const { session: startedSession, error: startError } = await coworkService.startSession(startPlan.options);
+      const { success, session: startedSession, error: startError } = await coworkService.startSession({
+        ...startPlan.options,
+        exampleConnectorId,
+        ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
+      });
 
       if (!startedSession && startError) {
         // Show the error as a system message in the temp session
@@ -534,7 +735,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           + `current=${currentSessionIdRef.current ?? 'none'} temp=${tempSessionId}`,
         );
       }
-      if (optimisticGoal !== undefined) {
+      if (!success) {
+        if (getPendingCancellationAction() === 'delete') await coworkService.deleteSession(startedSession.id);
+        return false;
+      }
+      if (!startedSession.goal && optimisticGoal !== undefined) {
         const startedGoal = applyOptimisticGoalCommand(prompt, null, startedSession.id, Date.now());
         if (startedGoal !== undefined) {
           console.debug(`[CoworkGoal] applying optimistic goal after session start for session ${startedSession.id}.`);
@@ -542,10 +747,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }
       }
       if (isPlanMode) {
-        dispatch(setDraftCollaborationMode({
-          draftKey: startedSession.id,
-          mode: CoworkCollaborationMode.Plan,
-        }));
+        if (isPptOutlineStart) {
+          dispatch(setDraftCollaborationMode({
+            draftKey: startedSession.id,
+            mode: CoworkCollaborationMode.Plan,
+          }));
+        } else {
+          dispatch(updateSessionPlanState({
+            sessionId: startedSession.id,
+            plan: { active: true, pending: false },
+          }));
+        }
       }
 
       // Stop immediately if user cancelled while startup request was in flight.
@@ -555,7 +767,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           await coworkService.deleteSession(startedSession.id);
         }
       } else {
-        void coworkService.generateSessionTitle(startedSession.id, titleInput, startedSession.title);
+        void coworkService.generateSessionTitle(startedSession.id, effectiveTitleInput, startedSession.title);
       }
     } finally {
       if (pendingStartRef.current?.requestId === requestId) {
@@ -578,7 +790,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    localInput?: CoworkLocalInput,
     titleInput?: string,
+    stagedAttachments?: CoworkStagedAttachmentInput[],
+    submissionId?: string,
   ) => {
     if (!currentSession) return false;
     // A rejected start only exists in the optimistic UI, not in the database.
@@ -586,17 +801,19 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (currentSession.id.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
       return handleStartSession(
         prompt, skillPrompt, imageAttachments, mediaReferences,
-        selectedTextSnippets, browserAnnotations, collaborationMode, titleInput,
+        selectedTextSnippets, browserAnnotations, collaborationMode, localInput, titleInput,
+        stagedAttachments,
       );
     }
     // Prevent duplicate submissions
-    if (isContinuingRef.current) return false;
+    if (continuingSessions.current.has(currentSession.id)) return false;
     if (openClawStatus && !isOpenClawReadyForSession(openClawStatus)) {
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
       return false;
     }
 
-    isContinuingRef.current = true;
+    // Tracked composer submissions already reserve their own ID before attachment preparation.
+    if (!submissionId) continuingSessions.current.add(currentSession.id);
     try {
       console.log('[CoworkView] handleContinueSession called', {
         hasImageAttachments: !!imageAttachments,
@@ -615,12 +832,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         kitReferences,
         resolvedKitCapabilities,
       } = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
-      const isPlanMode = collaborationMode === CoworkCollaborationMode.Plan;
+      const isPptOutlineContinue = Boolean(skillPrompt && isPptOutlineSystemPrompt(skillPrompt));
+      const isNativePlanContinue = !isPptOutlineContinue && collaborationMode === CoworkCollaborationMode.Plan;
       const displayDirectSkillIds = directSkillIds;
       const displayKitIds = sessionKitIds;
-      const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
-      if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        logCoworkViewModel('suppressed selected capabilities for a plan-mode continue turn');
+      const effectiveRuntimeSkillIds = isPptOutlineContinue ? [] : runtimeSkillIds;
+      if (isPptOutlineContinue && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
+        logCoworkViewModel('suppressed selected capabilities for a PPT outline continue turn');
       }
 
       // Only send a continuation system prompt when this turn selects new skills.
@@ -629,29 +847,38 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       const sent = await coworkService.continueSession({
         sessionId: currentSession.id,
+        submissionId,
         prompt,
         systemPrompt: combinedSystemPrompt,
+        ...(isNativePlanContinue ? { collaborationMode: CoworkCollaborationMode.Plan } : {}),
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         inheritedSkillIds: store.getState().cowork.draftInheritedSkillIds[currentSession.id],
-        runtimeSkillIds: isPlanMode ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
+        runtimeSkillIds: isPptOutlineContinue ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
         imageAttachments,
+        localInput,
+        stagedAttachments,
         mediaSelection,
         mediaReferences,
         selectedTextSnippets,
         browserAnnotations,
       });
-      if (sent && (sessionSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        dispatch(clearActiveSkills());
-        dispatch(clearActiveKits());
-        dispatch(setDraftKitIds({ draftKey: currentSession.id, kitIds: [] }));
-        dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: [] }));
+      const latest = store.getState();
+      if (sent && latest.cowork.currentSession?.id === currentSession.id) {
+        if (sessionSkillIds.length && latest.skill.activeSkillIds === activeSkillIds) {
+          dispatch(clearActiveSkills());
+          dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: [] }));
+        }
+        if (sessionKitIds.length && latest.kit.activeKitIds === activeKitIds) {
+          dispatch(clearActiveKits());
+          dispatch(setDraftKitIds({ draftKey: currentSession.id, kitIds: [] }));
+        }
       }
       return sent;
     } finally {
-      isContinuingRef.current = false;
+      if (!submissionId) continuingSessions.current.delete(currentSession.id);
     }
   };
 
@@ -664,58 +891,49 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     await coworkService.stopSession(currentSession.id);
   }, [currentSession]);
 
-  // Get selected quick action
-  const selectedAction = React.useMemo(() => {
-    return quickActions.find(action => action.id === selectedActionId);
-  }, [quickActions, selectedActionId]);
-
-  // Deselect quick action: restore the chip bar and deactivate the auto-enabled skill
-  const handleQuickActionDeselect = () => {
-    const action = quickActions.find(a => a.id === selectedActionId);
-    dispatch(clearSelection());
-    if (action && activeSkillIds.includes(action.skillMapping)) {
-      dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== action.skillMapping)));
-    }
-  };
-
-  // Handle quick action button click: select action + activate skill in one batch.
-  // Clicking the selected chip again collapses the prompt panel.
-  const handleActionSelect = (actionId: string) => {
-    if (actionId === selectedActionId) {
-      handleQuickActionDeselect();
+  const handleHomeCategorySelect = (entryId: HomeShowcasePrimaryEntryId | null) => {
+    const previousAction = quickActions.find(a => a.id === selectedActionId);
+    if (!entryId || entryId === selectedActionId) {
+      dispatch(clearSelection());
+      if (previousAction && activeSkillIds.includes(previousAction.skillMapping)) {
+        dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== previousAction.skillMapping)));
+      }
       return;
     }
-    dispatch(selectAction(actionId));
-    const action = quickActions.find(a => a.id === actionId);
-    if (action) {
-      const targetSkill = skills.find(s => s.id === action.skillMapping);
-      console.debug(`[CoworkView] reporting prompt template analytics: template_card_click ${action.id}`);
-      reportPromptTemplateAction({
-        templateActionType: 'template_card_click',
-        templateId: action.id,
-        templateName: action.label,
-        templateIndex: quickActions.findIndex(item => item.id === action.id),
-        mappedSkillId: action.skillMapping,
-        mappedSkillName: targetSkill?.name,
-        hasAutoEnabledSkill: Boolean(targetSkill),
-        params: {
-          promptCount: action.prompts.length,
-          modelId: currentAgentSelectedModel?.id,
-          modelName: currentAgentSelectedModel?.name,
-          agentId: currentAgentId,
-          isMainAgent: currentAgentId === 'main',
-          isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
-        },
-      });
-      if (targetSkill) {
-        dispatch(setActiveSkillIds([targetSkill.id]));
-      }
+
+    dispatch(selectAction(entryId));
+    const action = entryId === HOME_SHOWCASE_EXPLORE_MORE_ID
+      ? undefined
+      : quickActions.find(a => a.id === entryId);
+    const targetSkill = action ? skills.find(s => s.id === action.skillMapping) : undefined;
+    console.debug(`[CoworkView] reporting prompt template analytics: template_card_click ${entryId}`);
+    reportPromptTemplateAction({
+      templateActionType: 'template_card_click',
+      templateId: entryId,
+      templateName: action?.label ?? entryId,
+      templateIndex: quickActions.findIndex(item => item.id === entryId),
+      mappedSkillId: action?.skillMapping,
+      mappedSkillName: targetSkill?.name,
+      hasAutoEnabledSkill: Boolean(targetSkill),
+      params: {
+        promptCount: action?.prompts.length ?? 0,
+        modelId: currentAgentSelectedModel?.id,
+        modelName: currentAgentSelectedModel?.name,
+        agentId: currentAgentId,
+        isMainAgent: currentAgentId === 'main',
+        isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
+      },
+    });
+    if (targetSkill) {
+      dispatch(setActiveSkillIds([targetSkill.id]));
+    } else if (previousAction && activeSkillIds.includes(previousAction.skillMapping)) {
+      dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== previousAction.skillMapping)));
     }
   };
 
-  // When the mapped skill is deactivated from input area, restore the QuickActionBar.
+  // When the mapped skill is deactivated from input area, restore the home category grid.
   // Only applies when the mapped skill exists (and thus was auto-enabled on select);
-  // otherwise a missing skill would make the prompt panel impossible to open.
+  // otherwise a missing skill would make the showcase gallery impossible to open.
   useEffect(() => {
     if (!selectedActionId) return;
     const action = quickActions.find(a => a.id === selectedActionId);
@@ -727,37 +945,39 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
   }, [activeSkillIds, dispatch, quickActions, selectedActionId, skills]);
 
-  // Handle prompt selection from QuickAction
-  const handleQuickActionPromptSelect = (prompt: string, promptId?: string) => {
-    if (selectedAction) {
-      const selectedPrompt = selectedAction.prompts.find(item => item.id === promptId);
-      const targetSkill = skills.find(skill => skill.id === selectedAction.skillMapping);
-      console.debug(`[CoworkView] reporting prompt template analytics: template_prompt_click ${selectedAction.id}/${promptId ?? 'unknown'}`);
-      reportPromptTemplateAction({
-        templateActionType: 'template_prompt_click',
-        templateId: selectedAction.id,
-        templateName: selectedAction.label,
-        templateIndex: quickActions.findIndex(item => item.id === selectedAction.id),
-        mappedSkillId: selectedAction.skillMapping,
-        mappedSkillName: targetSkill?.name,
-        promptId,
-        promptName: selectedPrompt?.label,
-        promptIndex: selectedAction.prompts.findIndex(item => item.id === promptId),
-        promptLength: prompt.length,
-        hasAutoEnabledSkill: activeSkillIds.includes(selectedAction.skillMapping),
-        params: {
-          modelId: currentAgentSelectedModel?.id,
-          modelName: currentAgentSelectedModel?.name,
-          agentId: currentAgentId,
-          isMainAgent: currentAgentId === 'main',
-          isPlanMode: homeDraftCollaborationMode === CoworkCollaborationMode.Plan,
-        },
-      });
+  const handleSelectPptDraft = useCallback((draft: PptHomeDraft, starter: PptStarterPrompt) => {
+    setPptHomeDraft(draft);
+    const pptSkill = skills.find(skill => skill.id === 'pptx');
+    if (pptSkill) {
+      dispatch(setActiveSkillIds([pptSkill.id]));
+      dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [pptSkill.id] }));
     }
-    // Fill the prompt into input
-    promptInputRef.current?.setValue(prompt, 'template');
+    dispatch(setDraftCollaborationMode({
+      draftKey: '__home__',
+      mode: draft.confirmOutline ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default,
+    }));
+    promptInputRef.current?.setValue(starter.text, 'template', {
+      start: starter.selectStart,
+      end: starter.selectEnd,
+    });
     promptInputRef.current?.focus();
-  };
+  }, [dispatch, skills]);
+
+  useEffect(() => {
+    setPptHomeDraft(null);
+  }, [authOwnerAccountKey, authAccountGeneration]);
+
+  useEffect(() => {
+    const handleFocusClear = (event: Event) => {
+      if ((event as CustomEvent<{ clear?: boolean }>).detail?.clear) {
+        setPptHomeDraft(null);
+      }
+    };
+    window.addEventListener(CoworkUiEvent.FocusInput, handleFocusClear);
+    return () => {
+      window.removeEventListener(CoworkUiEvent.FocusInput, handleFocusClear);
+    };
+  }, []);
 
   useEffect(() => {
     const handleNewSession = () => {
@@ -765,6 +985,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const shouldClear = !currentSession;
       coworkService.clearSession({ restoreAgentSkills: true });
       dispatch(clearSelection());
+      if (shouldClear) {
+        setPptHomeDraft(null);
+      }
       dispatch(setDraftCollaborationMode({
         draftKey: '__home__',
         mode: CoworkCollaborationMode.Default,
@@ -803,75 +1026,121 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, [currentSession]);
 
   if (!isInitialized) {
-    return (
-      <div className="flex-1 h-full flex flex-col bg-background">
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-secondary">
-            {i18nService.t('loading')}
-          </div>
-        </div>
-      </div>
-    );
+    return <div className="flex-1 h-full flex flex-col bg-background" />;
   }
 
-  const shouldShowEngineStatus = Boolean(openClawStatus && openClawStatus.phase !== 'running');
-  const isEngineError = openClawStatus?.phase === 'error';
-  const isEngineReady = isOpenClawReadyForSession(openClawStatus);
+  const shouldShowEngineNotice = shouldShowCoworkEngineNotice(openClawStatus);
+  const isEngineReady = openClawStatus === null || isOpenClawReadyForSession(openClawStatus);
 
   const homeHeader = (
-    <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
-      <div className="non-draggable h-8 flex items-center">
-        {isSidebarCollapsed && !isWindows && (
-          <div className={`flex items-center gap-1 mr-2 ${isMac ? 'pl-[68px]' : ''}`}>
-            <button
-              type="button"
-              onClick={onToggleSidebar}
-              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-            >
-              <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
-            </button>
-            <button
-              type="button"
-              onClick={onNewChat}
-              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-            >
-              <ComposeIcon className="h-4 w-4" />
-            </button>
-            {updateBadge}
+    <div
+      className={`draggable relative z-[45] flex h-12 shrink-0 items-center justify-between overflow-visible ${
+        homePanel.isArtifactPanelVisible ? 'border-b border-border' : ''
+      } ${
+        homePanel.isArtifactPanelExpanded ? 'bg-background pl-0 pr-4' : 'px-4'
+      }`}
+    >
+      {!homePanel.isArtifactPanelExpanded && (
+        <div
+          className={`flex h-full min-w-0 flex-1 items-center justify-between gap-2 ${
+            homePanel.isArtifactPanelVisible ? 'pr-3' : 'pr-2'
+          }`}
+        >
+          <div className="non-draggable h-8 flex shrink-0 items-center">
+            {isSidebarCollapsed && !isWindows && (
+              <div className={`flex items-center gap-1 mr-2 ${isMac ? MAC_TRAFFIC_LIGHT_INSET_CLASS : ''}`}>
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <ComposeIcon className="h-4 w-4" />
+                </button>
+                {updateBadge}
+              </div>
+            )}
           </div>
-        )}
-      </div>
-      <div className="non-draggable flex items-center">
-        {!isEnterpriseAccount && startupCreditEntry.available && (
-          <button
-            type="button"
-            onClick={() => openStartupCreditCampaign()}
-            className="mr-2 inline-flex h-8 max-w-[240px] items-center gap-2 rounded-full border border-[#F0B58E] bg-[#FFF7F0] px-3 text-xs font-medium text-[#7C351C] shadow-[0_3px_12px_rgba(235,94,40,0.16)] transition-colors hover:border-[#E89C6C] hover:bg-[#FFEBDD] dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:shadow-[0_3px_14px_rgba(0,0,0,0.32)] dark:hover:bg-[#403029]"
-          >
-            <img
-              src={startupCreditEntryGiftUrl}
-              alt=""
-              aria-hidden="true"
-              className="startup-credit-entry-gift h-5 w-5 shrink-0"
+          <div className="non-draggable flex min-w-0 items-center">
+            {!isEnterpriseAccount && startupCreditEntry.available && (
+              <button
+                type="button"
+                onClick={() => openStartupCreditCampaign()}
+                className="mr-2 inline-flex h-8 max-w-[240px] items-center gap-2 rounded-full border border-[#F0B58E] bg-[#FFF7F0] px-3 text-xs font-medium text-[#7C351C] shadow-[0_3px_12px_rgba(235,94,40,0.16)] transition-colors hover:border-[#E89C6C] hover:bg-[#FFEBDD] dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:shadow-[0_3px_14px_rgba(0,0,0,0.32)] dark:hover:bg-[#403029]"
+              >
+                <img
+                  src={startupCreditEntryGiftUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="startup-credit-entry-gift h-5 w-5 shrink-0"
+                />
+                <span className="truncate">
+                  {startupCreditEntry.label || i18nService.t('startupCreditMenuEntry')}
+                </span>
+              </button>
+            )}
+            <DailyCheckInHeaderEntry
+              enabled={!isEnterpriseAccount}
+              suppressed={!startupCreditEntry.resolved
+                || startupCreditEntry.available}
             />
-            <span className="truncate">
-              {startupCreditEntry.label || i18nService.t('startupCreditMenuEntry')}
-            </span>
-          </button>
-        )}
-        <DailyCheckInHeaderEntry
-          enabled={!isEnterpriseAccount}
-          suppressed={!startupCreditEntry.resolved
-            || startupCreditEntry.available}
-        />
-      </div>
+            <HomeCreditsBadge />
+          </div>
+        </div>
+      )}
+      <HomeArtifactPanelHeader
+        isPanelOpen={homePanel.isPanelOpen}
+        isArtifactPanelVisible={homePanel.isArtifactPanelVisible}
+        isArtifactPanelTransitioning={homePanel.isArtifactPanelTransitioning}
+        isArtifactPanelExpanded={homePanel.isArtifactPanelExpanded}
+        artifactHeaderWidth={homePanel.layout.artifactHeaderWidth}
+        needsMacTrafficLightInsetWhenExpanded={Boolean(isSidebarCollapsed && !isWindows && isMac)}
+        artifactTabsScrollRef={homePanel.artifactTabsScrollRef}
+        isFileListPreviewTabOpen={homePanel.isFileListPreviewTabOpen}
+        browserTabs={homePanel.browserTabs}
+        activeBrowserTabId={homePanel.activeBrowserTabId}
+        artifactTabsWithArtifacts={homePanel.artifactTabsWithArtifacts}
+        activeArtifactPreviewTab={homePanel.activeArtifactPreviewTab}
+        activeSpecialPreviewTab={homePanel.activeSpecialPreviewTab}
+        isNewTabPreviewTabOpen={homePanel.isNewTabPreviewTabOpen}
+        renamingArtifactTabId={homePanel.renamingArtifactTabId}
+        shouldShowArtifactAddButton={homePanel.shouldShowArtifactAddButton}
+        shouldPinArtifactAddTab={homePanel.shouldPinArtifactAddTab}
+        artifactTabsCanScrollLeft={homePanel.artifactTabsCanScrollLeft}
+        artifactTabsCanScrollRight={homePanel.artifactTabsCanScrollRight}
+        artifactTabActionTargets={homePanel.artifactTabActionTargets}
+        onActivateFileListTab={homePanel.handleActivateArtifactFileListTab}
+        onCloseFileListTab={homePanel.handleCloseArtifactFileListTab}
+        onActivateBrowserTab={homePanel.handleActivateArtifactBrowserTab}
+        onCloseBrowserTab={homePanel.handleCloseArtifactBrowserTab}
+        onStartArtifactTabRename={homePanel.handleStartArtifactTabRename}
+        onCancelArtifactTabRename={(tabId) => {
+          homePanel.setRenamingArtifactTabId(current => (current === tabId ? null : current));
+        }}
+        onCommitArtifactTabRename={homePanel.handleCommitArtifactTabRename}
+        onActivateArtifactTab={homePanel.handleActivateArtifactTab}
+        onCloseArtifactTab={homePanel.handleCloseArtifactTab}
+        onActivateNewTab={homePanel.handleActivateArtifactNewTab}
+        onCloseNewTab={homePanel.handleCloseArtifactNewTab}
+        onOpenNewTab={homePanel.handleOpenArtifactNewTab}
+        onToggleExpanded={homePanel.handleToggleArtifactPanelExpanded}
+        onTogglePanel={homePanel.handleToggleArtifactPanel}
+        onClosePanel={homePanel.handleClosePanel}
+      />
     </div>
   );
 
-  // Non-blocking engine states (ready/not_installed/installing) float below
-  // the title bar as a lightweight notice; starting and blocking startup
-  // failures render as global overlays in App.tsx.
-  const engineStatusBanner = shouldShowEngineStatus && !isEngineError && openClawStatus && openClawStatus.phase !== 'starting' ? (
+  // Cold start ('starting'), idle auto-start ('ready'), and active ('running')
+  // stay completely silent here (in-flight prompt waits surface inside the turn's
+  // ActivityIndicator), while blocking startup failures render globally via
+  // EngineFailureOverlay in App.tsx.
+  const engineStatusBanner = shouldShowEngineNotice && openClawStatus ? (
     <div className="pointer-events-none absolute inset-x-0 top-14 z-30 flex justify-center px-4">
       <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-amber-200 bg-surface p-4 shadow-lg animate-fade-in-down dark:border-amber-900/60">
         <div className="flex items-start gap-3">
@@ -892,7 +1161,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         <div className="mt-3 flex items-center justify-between gap-3">
           <button
             type="button"
-            onClick={() => onRequestAppSettings?.({ initialTab: 'coworkAgentEngine' })}
+            onClick={() => onRequestAppSettings?.({ initialTab: 'general' })}
             className="text-xs text-secondary underline-offset-2 transition-colors hover:text-foreground hover:underline"
           >
             {i18nService.t('coworkOpenClawGoToSettingsInstall')}
@@ -913,8 +1182,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     </div>
   ) : null;
 
+  const isAgentHome = !isDefaultAgentId(currentAgentId) && Boolean(currentAgent) && !selectedActionId;
+
   return (
-    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-background h-full">
+    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-background h-full overflow-hidden">
+      <SessionSwipeNavigator />
       <SkinBackdrop
         variant={shouldPresentConversation
           ? SkinBackdropVariant.Conversation
@@ -940,104 +1212,298 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           />
         </div>
       ) : (
-        <>
-          {/* Engine status banner for non-blocking states */}
-          {engineStatusBanner}
+        <ArtifactFileShareProvider sessionId={homePanel.sessionId}>
+          <div className="relative z-10 flex flex-1 flex-col h-full overflow-hidden">
+            {/* Engine status banner for non-blocking states */}
+            {engineStatusBanner}
 
-          {/* Header */}
-          {homeHeader}
+            {/* Header */}
+            {homeHeader}
 
-          {/* Main content */}
-          <div className="relative z-10 flex-1 overflow-y-auto min-h-0">
-            <div className="relative flex min-h-full w-full min-w-[320px] flex-col items-center px-4 py-8">
-              {/* Flexible spacers (2:3) keep the welcome block at the optical
-                  center on tall windows; min-h preserves breathing room before
-                  the page starts scrolling on short windows. */}
-              <div aria-hidden="true" className="w-full min-h-[56px] flex-[2_0_0px]" />
-              {/* Welcome Section - staggered entrance animation */}
-              <div data-skin-home-copy="true" className="w-full max-w-3xl text-center">
-                <HomeSkinEmblem
-                  className="mx-auto h-12 w-12 animate-fade-in-up"
-                />
-                <h2
-                  className="mt-4 text-2xl font-semibold leading-[var(--lobster-leading-2xl)] tracking-normal text-foreground animate-fade-in-up"
-                  style={{ animationDelay: '70ms', animationFillMode: 'both' }}
-                >
-                  {i18nService.t(resolveHomeGreetingKey())}
-                </h2>
-                <p
-                  className="mt-1.5 text-sm font-normal leading-[var(--lobster-leading-sm)] text-secondary animate-fade-in-up"
-                  style={{ animationDelay: '120ms', animationFillMode: 'both' }}
-                >
-                  {i18nService.t('coworkHomeTagline')}
-                </p>
-              </div>
-
-              {/* Prompt Input Area - Large version with folder selector */}
+            {/* Content row: home canvas/composer + right artifact panel */}
+            <div ref={homePanel.contentRowRef} className="relative flex-1 flex overflow-hidden">
               <div
-                className="relative z-30 mt-8 w-full max-w-3xl animate-fade-in-up"
-                style={{ animationDelay: '180ms', animationFillMode: 'both' }}
+                data-popover-boundary="true"
+                className="relative flex-1 flex flex-col h-full min-w-0"
+                style={{ minWidth: homePanel.isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
               >
-                <CoworkPromptInput
-                  ref={promptInputRef}
-                  onSubmit={handleStartSession}
-                  onStop={handleStopSession}
-                  isStreaming={isStreaming}
-                  disabled={!isEngineReady}
-                  submitDisabled={Boolean(blockingHomeQuotaReason)}
-                  placeholder={i18nService.t('coworkPlaceholder')}
-                  size="large"
-                  workingDirectory={currentAgentWorkingDirectory}
-                  onWorkingDirectoryChange={async (dir: string) => {
-                    await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
-                  }}
-                  showFolderSelector={true}
-                  showModelSelector={true}
-                  showAgentSelector={true}
-                  onManageSkills={() => onShowSkills?.()}
-                  onManageKits={() => onShowKits?.()}
-                  onGoalCommand={handleStartGoalSession}
-                />
-                <EnterpriseQuotaPrompt
-                  reason={blockingHomeQuotaReason}
-                  surface="home"
-                />
-              </div>
-
-              {/* Quick Actions. Stays `relative`: the home image examples anchor
-                  to this block and hang below it without taking part in the
-                  vertical centering. */}
-              <div
-                className="relative z-0 mt-8 flex w-full max-w-3xl flex-col items-center animate-fade-in-up"
-                style={{ animationDelay: '260ms', animationFillMode: 'both' }}
-              >
-                <HomeImageCreation
-                  actions={quickActions}
-                  selectedActionId={selectedActionId}
-                  onActionSelect={handleActionSelect}
-                  onDeselect={handleQuickActionDeselect}
-                  onDraftReady={prompt => {
-                    promptInputRef.current?.setValue(prompt, 'template');
-                    promptInputRef.current?.focus();
-                  }}
+                {/* Upper scrollable canvas: editorial headline, quick-action cards, and expanded galleries */}
+                <div
+                  data-session-swipe-area="true"
+                  className="relative z-10 min-h-0 flex-1 overflow-y-auto scrollbar-hidden"
                 >
-                  {selectedAction && (
-                    <div className="mt-4 w-full">
-                      <PromptPanel
-                        action={selectedAction}
-                        onPromptSelect={handleQuickActionPromptSelect}
-                        onClose={handleQuickActionDeselect}
-                      />
-                    </div>
+                  <div className={`relative flex min-h-full w-full min-w-[320px] flex-col items-center pb-4 pt-4 ${COWORK_DETAIL_GUTTER_CLASS}`}>
+                    {/* Flexible spacers center the agent hero vertically above the bottom-docked
+                        composer, seat the default headline/cards gently toward it, and tighten
+                        smoothly when a cover gallery opens below. */}
+                    <div
+                      aria-hidden="true"
+                      className={
+                        selectedActionId
+                          ? 'w-full min-h-[12px] flex-[0.4_0_0px]'
+                          : isAgentHome
+                            ? 'w-full min-h-[24px] flex-1'
+                            : 'w-full min-h-[28px] flex-[3_0_0px]'
+                      }
+                    />
+
+                    {isAgentHome && currentAgent ? (
+                      <div className={`${COWORK_DETAIL_CONTENT_CLASS} flex flex-col items-center`}>
+                        <AgentHomeHero
+                          agent={currentAgent}
+                          effectiveWorkingDirectory={currentAgentWorkingDirectory}
+                          metaRevision={agentHeroMetaRevision}
+                          onOpenSettings={() => setSettingsAgentId(currentAgent.id)}
+                          onChangeIcon={async icon => {
+                            if (icon === currentAgent.icon && !usesManagedPresetAvatar(currentAgent)) {
+                              return;
+                            }
+                            const updated = await agentService.updateAgent(currentAgent.id, { icon });
+                            if (!updated) {
+                              window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
+                            }
+                          }}
+                          onUsePrompt={prompt => {
+                            promptInputRef.current?.setValue(prompt, 'template');
+                            promptInputRef.current?.focus();
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <div data-skin-home-copy="true" className={`${COWORK_DETAIL_CONTENT_CLASS} text-center`}>
+                          <HomeSkinEmblem
+                            onlyWhenCustom
+                            className="mx-auto mb-4 h-12 w-12 animate-fade-in-up"
+                          />
+                          <h2
+                            className={`font-medium leading-[1.3] tracking-[-0.015em] text-foreground transition-all duration-200 animate-fade-in-up ${
+                              selectedActionId ? 'text-[22px] sm:text-[24px]' : 'text-[30px] sm:text-[32px]'
+                            }`}
+                            style={{
+                              fontFamily: HOME_HEADLINE_FONT_FAMILY,
+                              fontFeatureSettings: '"palt" 1',
+                              animationDelay: '40ms',
+                              animationFillMode: 'both',
+                            }}
+                          >
+                            {i18nService.t('coworkHomeHeadline')}
+                          </h2>
+                        </div>
+
+                        <div
+                          className={`relative z-0 flex flex-col items-center animate-fade-in-up ${selectedActionId ? 'mt-5' : 'mt-8'} ${COWORK_DETAIL_CONTENT_CLASS}`}
+                          style={{ animationDelay: '100ms', animationFillMode: 'both' }}
+                        >
+                          <HomeShowcaseHub
+                            selectedCategoryId={selectedActionId}
+                            selectedPptDraftId={pptHomeDraft?.id ?? null}
+                            pptAdvancedTrigger={pptAdvancedTrigger}
+                            onCategorySelect={handleHomeCategorySelect}
+                            onDraftReady={prompt => {
+                              setPptHomeDraft(null);
+                              promptInputRef.current?.setValue(prompt, 'template');
+                              promptInputRef.current?.focus();
+                            }}
+                            onSelectPptDraft={handleSelectPptDraft}
+                          />
+                          <CreditsResetCampaignFloat />
+                        </div>
+                      </>
+                    )}
+
+                    <div
+                      aria-hidden="true"
+                      className={
+                        selectedActionId
+                          ? 'w-full min-h-[12px] flex-[0.5_0_0px]'
+                          : isAgentHome
+                            ? 'w-full min-h-[24px] flex-1'
+                            : 'w-full min-h-[16px] flex-[1.5_0_0px]'
+                      }
+                    />
+                  </div>
+                </div>
+
+                {/* Bottom-docked unified composer (aligned with session detail composer width) */}
+                <div
+                  ref={homePanel.promptInputAreaRef}
+                  className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
+                    homePanel.isArtifactPanelExpanded
+                      ? 'z-50 bg-background pb-2 pt-1'
+                      : 'z-30 pb-6 pt-2'
+                  } ${homePanel.isArtifactPanelExpanded && homePanel.isExpandedPromptInputHidden ? 'hidden' : ''}`}
+                >
+                  {homePanel.isArtifactPanelExpanded && !homePanel.isExpandedPromptInputHidden && (
+                    <button
+                      type="button"
+                      onClick={homePanel.handleToggleExpandedPromptInput}
+                      className="absolute right-3 top-1 z-20 inline-flex h-5 w-5 items-center justify-center rounded-md border border-border bg-surface-raised text-muted shadow-sm transition-colors hover:bg-surface-hover hover:text-foreground"
+                      aria-label={i18nService.t('artifactBrowserHideInput')}
+                      title={i18nService.t('artifactBrowserHideInput')}
+                    >
+                      <PromptInputCollapseIcon className="h-3.5 w-3.5" />
+                    </button>
                   )}
-                </HomeImageCreation>
-                <CreditsResetCampaignFloat />
+                  <div className={COWORK_DETAIL_CONTENT_CLASS}>
+                    <CoworkPromptInput
+                      ref={promptInputRef}
+                      onSubmit={handleStartSession}
+                      onStop={handleStopSession}
+                      isStreaming={isStreaming}
+                      disabled={!isEngineReady}
+                      submitDisabled={Boolean(blockingHomeQuotaReason)}
+                      placeholder={i18nService.t('coworkPlaceholder')}
+                      size={homePanel.isArtifactPanelExpanded ? 'compact' : 'large'}
+                      topSlot={pptHomeDraft ? (
+                        <PptDraftChip
+                          draft={pptHomeDraft}
+                          onChange={next => {
+                            setPptHomeDraft(next);
+                            dispatch(setDraftCollaborationMode({
+                              draftKey: '__home__',
+                              mode: next.confirmOutline ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default,
+                            }));
+                          }}
+                          onRemove={() => {
+                            const hadOutline = pptHomeDraft.confirmOutline;
+                            setPptHomeDraft(null);
+                            if (hadOutline) {
+                              dispatch(setDraftCollaborationMode({
+                                draftKey: '__home__',
+                                mode: CoworkCollaborationMode.Default,
+                              }));
+                            }
+                          }}
+                          onSwapStyle={() => {
+                            if (selectedActionId !== HomeShowcaseCategoryId.Pptx) {
+                              handleHomeCategorySelect(HomeShowcaseCategoryId.Pptx);
+                            }
+                          }}
+                          onOpenAdvanced={() => {
+                            if (selectedActionId !== HomeShowcaseCategoryId.Pptx) {
+                              handleHomeCategorySelect(HomeShowcaseCategoryId.Pptx);
+                            }
+                            setPptAdvancedTrigger(count => count + 1);
+                          }}
+                        />
+                      ) : undefined}
+                      workingDirectory={currentAgentWorkingDirectory}
+                      onWorkingDirectoryChange={async (dir: string) => {
+                        if (store.getState().cowork.homeDraftDirectory?.agentId === currentAgentId) {
+                          dispatch(setHomeDraftDirectory({ agentId: currentAgentId, cwd: dir }));
+                        } else {
+                          await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
+                        }
+                      }}
+                      showFolderSelector={true}
+                      showModelSelector={true}
+                      showAgentSelector={true}
+                      dshAgentPreset={selectedDshAgentPreset}
+                      onDshAgentPresetChange={setDraftDshAgentPresetOverride}
+                      enablePageFileDrop={true}
+                      onManageSkills={() => onShowSkills?.()}
+                      onManageKits={() => onShowKits?.()}
+                      onGoalCommand={handleStartGoalSession}
+                    />
+                    <EnterpriseQuotaPrompt
+                      reason={blockingHomeQuotaReason}
+                      surface="home"
+                    />
+                  </div>
+                </div>
+                {homePanel.isArtifactPanelExpanded && homePanel.isExpandedPromptInputHidden && (
+                  <button
+                    type="button"
+                    onClick={homePanel.handleToggleExpandedPromptInput}
+                    className="absolute bottom-2 right-2 z-50 inline-flex h-5 w-5 items-center justify-center rounded-md border border-border bg-surface-raised text-muted shadow-sm transition-colors hover:bg-surface-hover hover:text-foreground"
+                    aria-label={i18nService.t('artifactBrowserShowInput')}
+                    title={i18nService.t('artifactBrowserShowInput')}
+                  >
+                    <PromptInputExpandIcon className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
 
-              <div aria-hidden="true" className="w-full min-h-[24px] flex-[3_0_0px]" />
+              {homePanel.shouldRenderArtifactPanel && (
+                <div
+                  className={`${
+                    homePanel.layout.artifactPanelIsOverlay
+                      ? 'absolute inset-x-0 top-0 z-40 overflow-hidden bg-background'
+                      : 'h-full shrink-0 overflow-hidden'
+                  } ${
+                    homePanel.isArtifactPanelTransitioning
+                      ? 'transition-[width,opacity] duration-200 ease-out motion-reduce:transition-none'
+                      : ''
+                  } ${homePanel.isArtifactPanelVisible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
+                  style={homePanel.layout.artifactPanelIsOverlay
+                    ? {
+                        bottom: homePanel.layout.artifactPanelOverlayBottom,
+                        width: 'auto',
+                        maxWidth: 'none',
+                      }
+                    : {
+                        width: homePanel.layout.artifactPanelFrameWidth,
+                        maxWidth: homePanel.artifactPanelMaxWidth + ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH,
+                      }}
+                  aria-hidden={!homePanel.isPanelOpen}
+                >
+                  <div
+                    className="flex h-full"
+                    style={{ width: homePanel.layout.artifactPanelInnerWidth }}
+                  >
+                    <ArtifactPanelErrorBoundary onClose={homePanel.handleClosePanel}>
+                      <ArtifactPanel
+                        key={homePanel.sessionId}
+                        sessionId={homePanel.sessionId}
+                        artifacts={homePanel.homeArtifacts}
+                        workingDirectory={currentAgentWorkingDirectory}
+                        activeSpecialTab={homePanel.activeSpecialPreviewTab}
+                        minPanelWidth={homePanel.layout.artifactPanelRenderMinWidth}
+                        maxPanelWidth={homePanel.layout.artifactPanelRenderMaxWidth}
+                        isPanelExpanded={homePanel.isArtifactPanelExpanded}
+                        browserTabs={homePanel.browserTabsForPanel}
+                        activeBrowserTabId={homePanel.activeBrowserTabId}
+                        onBrowserAddressChange={homePanel.handleBrowserPreviewAddressChange}
+                        onBrowserUrlChange={homePanel.handleBrowserPreviewUrlChange}
+                        onBrowserTitleChange={homePanel.handleBrowserPreviewTitleChange}
+                        onBrowserLocalServiceContextChange={homePanel.handleBrowserLocalServiceContextChange}
+                        onOpenFileListTab={homePanel.handleOpenArtifactFileListTab}
+                        onOpenBrowserTab={homePanel.handleOpenArtifactBrowserTab}
+                        onOpenLocalServiceInBrowser={homePanel.handleOpenLocalServiceArtifact}
+                        onOpenHtmlFileInBrowser={homePanel.handleOpenHtmlFileInBrowser}
+                        newTabPanel={(
+                          <ArtifactNewTabContent
+                            sessionId={homePanel.sessionId}
+                            workingDirectory={currentAgentWorkingDirectory}
+                            artifacts={homePanel.homeArtifacts}
+                            subagents={EMPTY_SUBAGENTS}
+                            onSelectArtifact={homePanel.handleNewTabSelectArtifact}
+                            onOpenLocalFilePath={homePanel.handleNewTabOpenLocalFilePath}
+                            onOpenLocalFilePicker={homePanel.handleNewTabOpenLocalFilePicker}
+                            onCreateBlankDocument={homePanel.handleNewTabCreateBlankDocument}
+                            onOpenFileList={homePanel.handleNewTabOpenFileList}
+                            onOpenBrowserUrl={homePanel.handleNewTabOpenBrowserUrl}
+                          />
+                        )}
+                        onOpenLocalFilePicker={() => void homePanel.handleNewTabOpenLocalFilePicker()}
+                        onOpenWorkspaceFile={homePanel.handleOpenWorkspaceFilePath}
+                        onCreateBlankDocumentFromFileList={() => void homePanel.handleNewTabCreateBlankDocument(BlankDocumentKind.Word)}
+                        onRevealWorkspaceFromFileList={currentAgentWorkingDirectory
+                          ? () => void openWorkspaceDirectoryInSystem(currentAgentWorkingDirectory)
+                          : undefined}
+                        onAnnotationSend={homePanel.handleAnnotationSendRequest}
+                        onAddSelectedText={homePanel.handleAddSelectedTextSnippet}
+                        selectedTextEnabled={true}
+                      />
+                    </ArtifactPanelErrorBoundary>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
-        </>
+          <ImageStudioHost sessionId={homePanel.sessionId} />
+        </ArtifactFileShareProvider>
       )}
       {modelAccessPrompt && (
         <ModelAccessPromptModal
@@ -1045,6 +1511,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           onClose={() => setModelAccessPrompt(null)}
         />
       )}
+      <AgentSettingsPanel
+        agentId={settingsAgentId}
+        onClose={() => {
+          setSettingsAgentId(null);
+          setAgentHeroMetaRevision(v => v + 1);
+        }}
+      />
     </div>
   );
 };

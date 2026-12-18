@@ -342,7 +342,7 @@ export class DesktopNotificationManager {
       notification.show();
       return true;
     } catch (error) {
-      console.warn(`[DesktopNotification] failed to show system notification ${params.notificationId}:`, error);
+      console.warn('[DesktopNotification] failed to show system notification:', params.notificationId, error);
       return false;
     }
   }
@@ -397,7 +397,7 @@ export class DesktopNotificationManager {
     try {
       entry.notification.close();
     } catch (error) {
-      console.warn(`[DesktopNotification] failed to close system notification ${notificationId}:`, error);
+      console.warn('[DesktopNotification] failed to close system notification:', notificationId, error);
     }
   }
 

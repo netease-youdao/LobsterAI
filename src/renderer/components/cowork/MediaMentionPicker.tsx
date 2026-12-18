@@ -2,6 +2,7 @@ import { PhotoIcon, SpeakerWaveIcon, VideoCameraIcon } from '@heroicons/react/24
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import { isStagedAttachmentPath } from '../../../shared/attachments/constants';
 import {
   filterMediaLabels,
   type MediaLabel,
@@ -131,7 +132,7 @@ const MiniPreview: React.FC<{ item: MediaLabel }> = ({ item }) => {
       setThumbUrl(item.attachment.dataUrl);
       return;
     }
-    if (!item.attachment.path || item.attachment.path.startsWith('inline:')) {
+    if (!item.attachment.path || item.attachment.path.startsWith('inline:') || isStagedAttachmentPath(item.attachment.path)) {
       setThumbUrl(null);
       return;
     }

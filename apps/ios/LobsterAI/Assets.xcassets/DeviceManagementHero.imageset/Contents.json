@@ -1,0 +1,12 @@
+{
+  "images": [
+    {
+      "filename": "device-management-hero.png",
+      "idiom": "universal"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

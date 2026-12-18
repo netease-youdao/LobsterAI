@@ -4,8 +4,12 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
+import { CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
+import { MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
+import { ModelPresetId, modelPresetModelId } from '../../../shared/modelPresets/constants';
 import type { CoworkMessage } from '../../types/cowork';
 import { ActivityStepKind } from './constants';
 import { computeDiffStats } from './DiffView';
@@ -36,6 +40,7 @@ import {
   getModelReconnectMessageLabel,
   getShellCommandDescription,
   getStreamingTextSignature,
+  getThinkingFirstLineSummary,
   getThinkingPhaseLabels,
   getToolDisplayName,
   getToolInputSummary,
@@ -43,20 +48,26 @@ import {
   getToolResultDisplay,
   getTurnActivityFingerprint,
   getTurnAnswerStartIndex,
+  getTurnContinuationMessageId,
   getTurnEndTimestamp,
   getTurnMessageIds,
   getTurnReplyMessageIds,
   getTurnStartTimestamp,
+  getVisibleAssistantItems,
   isAbandonedToolPlaceholder,
   isActivityConsolidatedItem,
   isActivityItemLive,
+  isBashLikeToolName,
+  isProcessOutputCheck,
+  isSessionResetMessage,
   isToolGroupSettled,
   isTransientActivityItem,
   parseActivityPlan,
+  resolveTurnModelMetadata,
+  shouldFoldActivityGroup,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
   turnHasSelfIndicatingActivity,
-  withTurnModelPreset,
 } from './messageDisplayUtils';
 
 const createToolResultMessage = (content: string): CoworkMessage => ({
@@ -122,6 +133,21 @@ test('orphan turn IDs stay unique across paged windows', () => {
   expect(firstWindow[0].id).toBe('orphan-assistant-window-one');
   expect(secondWindow[0].id).toBe('orphan-assistant-window-two');
   expect(secondWindow[0].id).not.toBe(firstWindow[0].id);
+});
+
+test('a leading partial turn keeps the same presentation identity when its user arrives', () => {
+  const user: CoworkMessage = { id: 'user', type: 'user', content: 'question', timestamp: 1 };
+  const tool: CoworkMessage = { id: 'tool', type: 'tool_use', content: 'read', timestamp: 2 };
+  const answer: CoworkMessage = { id: 'answer', type: 'assistant', content: 'done', timestamp: 3 };
+  const context = { leadingTurnUsage: { userMessageId: user.id, turnUsage: null } };
+  for (const window of [[tool], [answer], [tool, answer], [user, tool, answer]]) {
+    const [turn] = buildConversationTurns(buildDisplayItems(window), context);
+    expect(turn.presentationId ?? turn.id).toBe(user.id);
+  }
+  const notice: CoworkMessage = { id: 'compact', type: 'system', content: '', timestamp: 4,
+    metadata: { kind: CoworkSystemMessageKind.ContextCompaction, mode: ContextCompactionMode.Manual } };
+  const split = buildConversationTurns(buildDisplayItems([answer, notice, { ...answer, id: 'after' }]), context);
+  expect(split.map(turn => turn.presentationId ?? turn.id)).toEqual([user.id, 'orphan-compact']);
 });
 
 test('tool result display still formats small JSON output', () => {
@@ -312,7 +338,7 @@ test('a turn that began before the loaded message window keeps its real start', 
   expect(getTurnStartTimestamp(userTurn)).toBe(5000);
 });
 
-test('a context compaction split keeps timing the work it continues', () => {
+test('a manual context compaction split keeps timing the work it continues', () => {
   const turns = buildConversationTurns(buildDisplayItems([{
     id: 'user-1', type: 'user', content: 'long task', timestamp: 1000,
   }, {
@@ -330,12 +356,12 @@ test('a context compaction split keeps timing the work it continues', () => {
   }, {
     id: 'compaction-1',
     type: 'system',
-    content: 'Context compaction completed, continuing task',
+    content: 'Context compacted manually',
     timestamp: 3000,
     metadata: {
       kind: CoworkSystemMessageKind.ContextCompaction,
-      mode: ContextCompactionMode.Auto,
-      status: ContextCompactionStatus.Retrying,
+      mode: ContextCompactionMode.Manual,
+      status: ContextCompactionStatus.Completed,
     },
   }, {
     id: 'assistant-1', type: 'assistant', content: 'finished', timestamp: 4000,
@@ -345,6 +371,50 @@ test('a context compaction split keeps timing the work it continues', () => {
   expect(turns[1].userMessage).toBeNull();
   expect(getTurnStartTimestamp(turns[1])).toBe(1000);
   expect(getTurnEndTimestamp(turns[1])).toBe(4000);
+});
+
+test('mid-turn auto context compaction stays in one turn and folds into the process', () => {
+  const turns = buildConversationTurns(buildDisplayItems([{
+    id: 'user-1', type: 'user', content: 'audit scheduled tasks', timestamp: 1000,
+  }, {
+    id: 'assistant-pre', type: 'assistant', content: 'Let me unpack the archive first.', timestamp: 1500,
+  }, {
+    id: 'tool-1',
+    type: 'tool_use',
+    content: '',
+    timestamp: 2000,
+    metadata: { toolUseId: 'tool-use-1', toolName: 'exec' },
+  }, {
+    id: 'tool-result-1',
+    type: 'tool_result',
+    content: 'done',
+    timestamp: 2500,
+    metadata: { toolUseId: 'tool-use-1' },
+  }, {
+    id: 'compaction-auto-1',
+    type: 'system',
+    content: '',
+    timestamp: 3000,
+    metadata: {
+      kind: CoworkSystemMessageKind.ContextCompaction,
+      mode: ContextCompactionMode.Auto,
+      status: ContextCompactionStatus.Completed,
+    },
+  }, {
+    id: 'assistant-final', type: 'assistant', content: 'Full audit report.', timestamp: 4000,
+  }]));
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0].userMessage?.id).toBe('user-1');
+  const visible = getVisibleAssistantItems(turns[0].assistantItems);
+  expect(visible.some(item => item.type === 'system' && item.message.id === 'compaction-auto-1')).toBe(true);
+  const chunks = chunkConsolidatedItemsForDisplay(visible);
+  const answerStart = getTurnAnswerStartIndex(chunks);
+  expect(answerStart).toBe(chunks.length - 1);
+  expect(chunks[answerStart]).toMatchObject({
+    kind: 'item',
+    item: { type: 'assistant', message: { id: 'assistant-final' } },
+  });
 });
 
 test('turn end timestamp is the latest message time and duration formats in locale units', () => {
@@ -434,6 +504,60 @@ const reconnectMessage = (status: ModelReconnectStatus, attempt = 2): CoworkMess
   content: 'Reconnecting',
   timestamp: 0,
   metadata: { kind: CoworkSystemMessageKind.ModelReconnect, status, attempt, maxAttempts: 5 },
+});
+
+test('an output limit remains visible after thinking and only offers continuation at the session tail', () => {
+  const notice: CoworkMessage = {
+    id: 'limit', type: 'system', content: 'Output limit reached', timestamp: 1,
+    metadata: { kind: CoworkSystemMessageKind.OutputLimit },
+  };
+  const chunks = chunkConsolidatedItemsForDisplay([
+    activityThinkingItem('thinking'), { type: 'system', message: notice },
+  ]);
+  expect(chunks[getTurnAnswerStartIndex(chunks)]).toMatchObject({ kind: 'item', index: 1 });
+  expect(getTurnContinuationMessageId({ messages: [notice] })).toBe(notice.id);
+  expect(getTurnContinuationMessageId({ messages: [notice], totalMessages: 2 })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [notice], messagesOffset: 1, totalMessages: 2 })).toBe(notice.id);
+  expect(getTurnContinuationMessageId({ messages: [notice, { ...notice, id: 'next', type: 'user' }] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [reconnectMessage(ModelReconnectStatus.Failed)] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [
+    { ...notice, id: 'dropped', metadata: { [MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY]: true } },
+  ] })).toBe('dropped');
+});
+
+test('gateway actions stay available through a model switch only for the last fully loaded error', () => {
+  const failure: CoworkMessage = {
+    id: 'gateway', type: 'system', content: '', timestamp: 1,
+    metadata: { error: 'Unavailable', errorDetail: { providerErrorType: MODEL_SERVER_ERROR, httpCode: '502' } },
+  };
+  const change: CoworkMessage = {
+    id: 'change', type: 'system', content: '', timestamp: 2,
+    metadata: {
+      kind: CoworkSystemMessageKind.ModelChanged,
+      modelChange: { previousModelRef: 'custom_5/a', nextModelRef: 'custom_5/b' },
+    },
+  };
+  const legacy = { ...failure, metadata: { error: '502 <html>', errorDetail: { providerErrorType: MODEL_SERVER_ERROR } } };
+  expect(getTurnContinuationMessageId({ messages: [legacy] })).toBe(failure.id);
+  expect(getTurnContinuationMessageId({ messages: [failure, change] })).toBe(failure.id);
+  expect(getTurnContinuationMessageId({ messages: [failure, change], totalMessages: 3 })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [failure, change, { ...failure, type: 'user' }] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [
+    { ...legacy, metadata: { ...legacy.metadata, error: '500 body mentions 502' } },
+  ] })).toBeNull();
+});
+
+test('gateway retry labels distinguish recovery, cancellation and exhaustion from transport errors', () => {
+  const label = (status: ModelReconnectStatus) => {
+    const row = reconnectMessage(status, 4);
+    return getModelReconnectMessageLabel({
+      ...row, metadata: { ...row.metadata, errorCode: MODEL_SERVER_ERROR, httpCode: '503' },
+    });
+  };
+  expect(label(ModelReconnectStatus.Retrying)).toBe('模型服务暂时不可用（HTTP 503），正在重试 4/5');
+  expect(label(ModelReconnectStatus.Recovered)).toBe('模型服务已恢复，已继续执行');
+  expect(label(ModelReconnectStatus.Failed)).toBe('模型服务未恢复，已重试 4 次');
+  expect(label(ModelReconnectStatus.Stopped)).toBe('已停止重试模型请求');
 });
 
 test('a reconnect row folds into the process instead of the answer', () => {
@@ -606,6 +730,39 @@ test('activity summary counts steps', () => {
   expect(getActivityGroupSummary(items).stepCount).toBe(4);
 });
 
+test('settled activity runs fold only when they contain multiple tool steps', () => {
+  expect(shouldFoldActivityGroup([activityThinkingItem('think-1')])).toBe(false);
+  expect(shouldFoldActivityGroup([activityThinkingItem('think-1'), activityThinkingItem('think-2')])).toBe(false);
+  expect(shouldFoldActivityGroup([activityToolItem('tool-1', 'read')])).toBe(false);
+  expect(shouldFoldActivityGroup([
+    activityThinkingItem('think-1'),
+    activityToolItem('tool-1', 'read'),
+  ])).toBe(false);
+  expect(shouldFoldActivityGroup([
+    activityThinkingItem('think-1'),
+    activityToolItem('tool-1', 'read'),
+    activityThinkingItem('think-2'),
+  ])).toBe(false);
+  expect(shouldFoldActivityGroup([
+    activityToolItem('tool-1', 'exec'),
+    activityToolItem('tool-2', 'exec'),
+  ])).toBe(true);
+  expect(shouldFoldActivityGroup([
+    activityThinkingItem('think-1'),
+    activityToolItem('tool-1', 'exec'),
+    activityToolItem('poll-1', 'process', { result: 1 }, { action: 'poll', sessionId: 's' }),
+  ])).toBe(true);
+});
+
+test('thinking first-line summary strips signatures, bold markers, and heading prefixes', () => {
+  expect(getThinkingFirstLineSummary('\n\n**Inspect runtime**\nSecond line')).toBe('Inspect runtime');
+  expect(getThinkingFirstLineSummary('### Step 1: check config\nMore details')).toBe('Step 1: check config');
+  expect(getThinkingFirstLineSummary('<signature>abc123</signature>\nCheck DSH env\nLine 2')).toBe('Check DSH env');
+  expect(getThinkingFirstLineSummary('<signature>unclosed')).toBeNull();
+  expect(getThinkingFirstLineSummary('   \n\t  ')).toBeNull();
+  expect(getThinkingFirstLineSummary('x'.repeat(200))).toHaveLength(160);
+});
+
 test('activity header label summarizes commands, reads, and edits in natural language', () => {
   expect(getActivityGroupHeaderLabel([
     activityThinkingItem('think-1'),
@@ -617,7 +774,7 @@ test('activity header label summarizes commands, reads, and edits in natural lan
   ])).toBe('运行了 3 个命令、读取了 2 个文件');
 
   expect(getActivityGroupHeaderLabel([
-    activityToolItem('tool-1', 'Edit'),
+    activityToolItem('tool-1', 'Edit', { result: 1 }),
     activityToolItem('tool-2', 'web_fetch'),
   ])).toBe('进行了 1 次编辑、调用了 1 次工具');
 
@@ -641,7 +798,43 @@ test('activity header label summarizes commands, reads, and edits in natural lan
   expect(getActivityGroupHeaderLabel([
     activityToolItem('tool-1', 'tavily__tavily_search', undefined, { query: 'youdao' }),
   ])).toBe('搜索了「youdao」');
-  expect(getActivityGroupHeaderLabel([activityToolItem('tool-1', 'write')])).toBe('写入了文件');
+  expect(getActivityGroupHeaderLabel([activityToolItem('tool-1', 'write', { result: 1 })])).toBe('已写入文件');
+});
+
+test('file summaries count distinct successful files, including repeated write and edit calls', () => {
+  expect(getActivityGroupHeaderLabel([
+    activityToolItem('write', 'write', { result: 1 }, { path: '/notes/week.md' }),
+    activityToolItem('edit', 'edit', { result: 2 }, { file_path: '/notes/week.md' }),
+    activityToolItem('other', 'edit', { result: 3 }, { path: '/archive/week.md' }),
+  ])).toBe('已修改 2 个文件');
+});
+
+test('failed and incomplete file edits never count as successfully modified files', () => {
+  const failed = activityToolItem('failed', 'edit', { result: 2 }, { path: '/notes/failed.md' });
+  if (failed.type === 'tool_group' && failed.group.toolResult) {
+    failed.group.toolResult.metadata = { isError: true };
+  }
+  const streaming = activityToolItem('streaming', 'write', { result: 3 }, { path: '/notes/streaming.md' });
+  if (streaming.type === 'tool_group' && streaming.group.toolResult) {
+    streaming.group.toolResult.metadata = { isStreaming: true };
+  }
+  expect(getActivityGroupHeaderLabel([
+    activityToolItem('success', 'edit', { result: 1 }, { path: '/notes/success.md' }),
+    failed,
+    streaming,
+    activityToolItem('stopped', 'write', undefined, { path: '/notes/stopped.md' }),
+  ])).toBe('已修改 1 个文件、有 1 次修改失败、有文件修改未完成');
+  expect(getActivityStepDoneLabel(failed)).toBe('修改失败：failed.md');
+  expect(getActivityStepDoneLabel(streaming)).toBe('尚未完成修改 streaming.md');
+});
+
+test('file errors carried in the error field are failures, and final streaming results are successful', () => {
+  const item = activityToolItem('file', 'edit', { result: 1 }, { path: '/notes/week.md' });
+  if (item.type !== 'tool_group' || !item.group.toolResult) throw new Error('Missing tool fixture');
+  item.group.toolResult.metadata = { error: 'Permission denied' };
+  expect(getActivityStepDoneLabel(item)).toBe('修改失败：week.md');
+  item.group.toolResult.metadata = { isStreaming: true, isFinal: true };
+  expect(getActivityStepDoneLabel(item)).toBe('已修改 week.md');
 });
 
 test('a folded run with one real step names that step, not a count', () => {
@@ -1009,8 +1202,8 @@ test('a file step whose tool never started is an abandoned placeholder', () => {
 
 const windowEntry = (index: number, item: ConsolidatedItem) => ({ index, item });
 
-test('thoughts, waits on command output, and plan updates are transient; real work is not', () => {
-  expect(isTransientActivityItem(activityThinkingItem('think-1'))).toBe(true);
+test('waits on command output and plan updates are transient; thoughts and real work are not', () => {
+  expect(isTransientActivityItem(activityThinkingItem('think-1'))).toBe(false);
   expect(isTransientActivityItem(activityToolItem('p-1', 'process', undefined, { action: 'poll', sessionId: 'vivid-lobster' }))).toBe(true);
   expect(isTransientActivityItem(activityToolItem('p-2', 'process', undefined, { action: 'log', sessionId: 'vivid-lobster' }))).toBe(true);
   expect(isTransientActivityItem(activityToolItem('p-3', 'process', undefined, { action: 'kill', sessionId: 'vivid-lobster' }))).toBe(false);
@@ -1020,7 +1213,7 @@ test('thoughts, waits on command output, and plan updates are transient; real wo
   expect(isTransientActivityItem(activityTextItem('text-1'))).toBe(false);
 });
 
-test('a live run keeps its latest five steps and counts the older ones', () => {
+test('a live run keeps its latest five steps along with their thoughts and counts the older work steps', () => {
   const entries = [
     windowEntry(0, activityThinkingItem('think-0')),
     windowEntry(1, activityToolItem('read-1', 'read', { result: 1 })),
@@ -1036,12 +1229,12 @@ test('a live run keeps its latest five steps and counts the older ones', () => {
   ];
   const liveWindow = getLiveActivityWindow(entries);
   expect(liveWindow.earlierStepCount).toBe(2);
-  expect(liveWindow.earlier.map((entry) => entry.index)).toEqual([0, 1, 2, 3]);
-  // The finished thought and output check inside the window drop out.
-  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([4, 6, 8, 9, 10]);
+  expect(liveWindow.earlier.map((entry) => entry.index)).toEqual([0, 1, 2]);
+  // Settled output checks drop out, while thoughts leading into and inside the window stay visible.
+  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([3, 4, 6, 7, 8, 9, 10]);
 });
 
-test('a live run keeps its tail on screen even when the tail is a thought', () => {
+test('a live run keeps both earlier settled thoughts and the tail thought in a short run', () => {
   const entries = [
     windowEntry(0, activityThinkingItem('think-0')),
     windowEntry(1, activityToolItem('exec-1', 'exec', { result: 1 })),
@@ -1050,7 +1243,7 @@ test('a live run keeps its tail on screen even when the tail is a thought', () =
   const liveWindow = getLiveActivityWindow(entries);
   expect(liveWindow.earlierStepCount).toBe(0);
   expect(liveWindow.earlier).toEqual([]);
-  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([1, 2]);
+  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([0, 1, 2]);
 });
 
 test('a short live run folds nothing', () => {
@@ -1063,6 +1256,8 @@ test('a short live run folds nothing', () => {
 test('web searches name their query, built-in or MCP', () => {
   expect(getActivityStepDoneLabel(activityToolItem('s-1', 'web_search', { result: 1 }, { query: 'Anthropic 2026 valuation' })))
     .toBe('搜索了「Anthropic 2026 valuation」');
+  expect(getActivityStepDoneLabel(activityToolItem('s-1b', 'web_search', { result: 1 }, { queries: ['Node 24', 'Vitest'] })))
+    .toBe('搜索了「Node 24 / Vitest」');
   expect(getActivityCurrentActionText(activityToolItem('s-2', 'tavily__tavily_search', undefined, { query: 'Claude Cowork' })))
     .toBe('正在搜索「Claude Cowork」');
   expect(getActivityLiveStatusText(activityToolItem('s-3', 'tavily__tavily_search', undefined, { query: 'x' })))
@@ -1170,15 +1365,163 @@ test('IM/cron replies take the preset recorded on their user message', () => {
   const desktopLabel = getMessageModelLabel({ modelPresetId: 'balanced', resolvedModelId: 'deepseek-flash-YoudaoInner' });
   const user = { modelPresetId: 'balanced' as const, resolvedModelId: 'deepseek-flash-YoudaoInner' };
 
-  expect(getMessageModelLabel(withTurnModelPreset({ model: 'deepseek-flash-YoudaoInner' }, user))).toBe(desktopLabel);
-  expect(getMessageModelLabel(withTurnModelPreset({}, user))).toBe(desktopLabel);
+  expect(getMessageModelLabel(resolveTurnModelMetadata({ model: 'deepseek-flash-YoudaoInner' }, user))).toBe(desktopLabel);
+  expect(getMessageModelLabel(resolveTurnModelMetadata({}, user))).toBe(desktopLabel);
   expect(desktopLabel).not.toBe(getMessageModelLabel({ model: 'deepseek-flash-YoudaoInner' }));
 });
 
-test('a reply keeps its own preset and gets none without one on the user message', () => {
-  const assistant = { modelPresetId: 'ultimate' as const, resolvedModelId: 'glm-5' };
+test('a reply prefers its own model and can inherit the named model from the turn', () => {
+  const assistant = { modelPresetId: ModelPresetId.Ultimate, resolvedModelId: 'glm-5' };
 
-  expect(withTurnModelPreset(assistant, { modelPresetId: 'balanced' })).toBe(assistant);
-  expect(withTurnModelPreset({ model: 'glm-5' }, {})).toEqual({ model: 'glm-5' });
-  expect(withTurnModelPreset(undefined, { modelPresetId: 'balanced' })).toBeUndefined();
+  expect(resolveTurnModelMetadata(assistant, { modelPresetId: ModelPresetId.Balanced })).toEqual(assistant);
+  expect(getMessageModelLabel(resolveTurnModelMetadata({ model: 'glm-5' }, { resolvedModelId: 'qwen4-max' }))).toBe('glm-5');
+  expect(getMessageModelLabel(resolveTurnModelMetadata({}, { resolvedModelId: 'lobsterai-server/glm-5' }))).toBe('glm-5');
+  expect(resolveTurnModelMetadata(undefined, {})).toBeUndefined();
+});
+
+test('an unresolved preset uses the sole settled text model beside credits', () => {
+  const presetId = ModelPresetId.Ultimate;
+  const assistant = { modelPresetId: presetId, resolvedModelId: modelPresetModelId(presetId) };
+  const billedModel = 'qwen4-max';
+  const counts = { count: 1, creditsUsed: 10, uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+  const usage = {
+    status: CoworkTurnUsageStatus.Settled,
+    models: [billedModel, 'image-model'],
+    modelUsage: [
+      { type: TurnUsageModelType.Image, model: 'image-model', ...counts },
+      { type: TurnUsageModelType.Text, model: billedModel, ...counts },
+    ],
+  };
+  expect(resolveTurnModelMetadata(assistant, undefined, usage)).toEqual({ modelPresetId: presetId, resolvedModelId: billedModel });
+  expect(resolveTurnModelMetadata(assistant, undefined, {
+    ...usage, modelUsage: [...usage.modelUsage, { type: TurnUsageModelType.Text, model: 'glm-5', ...counts }],
+  })).toEqual({ modelPresetId: presetId, resolvedModelId: undefined });
+  expect(resolveTurnModelMetadata(undefined, undefined, { status: usage.status, models: [billedModel] }))
+    .toEqual({ modelPresetId: undefined, resolvedModelId: billedModel });
+});
+
+test('recognizes pwsh as a bash-like command tool with PowerShell display name and command card semantics', () => {
+  expect(isBashLikeToolName('pwsh')).toBe(true);
+  expect(isBashLikeToolName('PWSH')).toBe(true);
+  expect(getToolDisplayName('pwsh')).toBe('PowerShell');
+  expect(getToolInputSummary('pwsh', { command: 'npm run dev', description: 'Start dev server' }))
+    .toBe('npm run dev');
+  expect(getShellCommandDescription('pwsh', { command: 'npm run dev', description: 'Start dev server' }))
+    .toBe('Start dev server');
+  expect(getActivityStepKind(activityToolItem('pwsh-1', 'pwsh'))).toBe(ActivityStepKind.Command);
+  expect(getActivityStepDisplay(activityToolItem(
+    'pwsh-2',
+    'pwsh',
+    undefined,
+    { command: 'Get-ChildItem' },
+  ))).toEqual({ name: 'PowerShell', summary: 'Get-ChildItem' });
+  expect(getActivityStepDisplay(activityToolItem(
+    'pwsh-3',
+    'pwsh',
+    undefined,
+    { command: 'npm run dev', description: '启动本地开发服务' },
+  ))).toEqual({ name: '启动本地开发服务', summary: null });
+  expect(getActivityCurrentActionText(activityToolItem(
+    'pwsh-4',
+    'pwsh',
+    undefined,
+    { command: 'npm run dev', description: '启动本地开发服务' },
+  ))).toBe('启动本地开发服务');
+  expect(getActivityCurrentActionText(activityToolItem(
+    'pwsh-5',
+    'pwsh',
+    undefined,
+    { command: 'npm run dev' },
+  ))).toBe('正在运行命令');
+  expect(getActivityStepDoneLabel(activityToolItem(
+    'pwsh-6',
+    'pwsh',
+    { result: 1 },
+    { command: 'npm run dev', description: '启动本地开发服务' },
+  ))).toBe('启动本地开发服务');
+  expect(getActivityLiveStatusText(runningToolItem('pwsh', { command: 'npm run dev' }))).toBe('正在运行命令');
+  expect(getActivityLiveDetail(runningToolItem(
+    'pwsh',
+    { command: 'npm run dev' },
+    { content: 'VITE v6.0.0\n  Local: http://localhost:5173/\n', isFinal: false },
+  ))).toEqual({ kind: 'output', text: 'Local: http://localhost:5173/' });
+});
+
+test('recognizes DSH job_output, job_list, and job_kill tools alongside legacy process', () => {
+  expect(getToolDisplayName('job_output')).toBe('Process');
+  expect(getToolDisplayName('job_list')).toBe('Process');
+  expect(getToolDisplayName('job_kill')).toBe('Process');
+
+  expect(getToolInputSummary('job_output', { job_id: 'job-42', wait: true })).toBe('output · job-42');
+  expect(getToolInputSummary('job_list', {})).toBe('list');
+  expect(getToolInputSummary('job_kill', { job_id: 'job-42', reason: 'done' })).toBe('kill · job-42');
+
+  const jobOutputItem = activityToolItem('j-1', 'job_output', { result: 1 }, { job_id: 'job-42' });
+  const jobListItem = activityToolItem('j-2', 'job_list', { result: 1 }, {});
+  const jobKillItem = activityToolItem('j-3', 'job_kill', { result: 1 }, { job_id: 'job-42' });
+
+  expect(getActivityStepKind(jobOutputItem)).toBe(ActivityStepKind.Command);
+  expect(getActivityStepKind(jobListItem)).toBe(ActivityStepKind.Command);
+  expect(getActivityStepKind(jobKillItem)).toBe(ActivityStepKind.Command);
+
+  expect(isProcessOutputCheck((jobOutputItem as Extract<ConsolidatedItem, { type: 'tool_group' }>).group)).toBe(true);
+  expect(isProcessOutputCheck((jobListItem as Extract<ConsolidatedItem, { type: 'tool_group' }>).group)).toBe(true);
+  expect(isProcessOutputCheck((jobKillItem as Extract<ConsolidatedItem, { type: 'tool_group' }>).group)).toBe(false);
+
+  expect(isTransientActivityItem(jobOutputItem)).toBe(true);
+  expect(isTransientActivityItem(jobListItem)).toBe(true);
+  expect(isTransientActivityItem(jobKillItem)).toBe(false);
+
+  expect(getActivityCurrentActionText(activityToolItem('j-4', 'job_output', undefined, { job_id: 'job-42', wait: true })))
+    .toBe('正在等待命令输出');
+  expect(getActivityStepDoneLabel(jobOutputItem)).toBe('查看了命令输出');
+  expect(getActivityCurrentActionText(activityToolItem('j-5', 'job_list', undefined, {})))
+    .toBe('正在等待命令输出');
+  expect(getActivityStepDoneLabel(jobListItem)).toBe('查看了命令输出');
+  expect(getActivityCurrentActionText(activityToolItem('j-6', 'job_kill', undefined, { job_id: 'job-42' })))
+    .toBe('正在操作后台命令');
+  expect(getActivityStepDoneLabel(jobKillItem)).toBe('操作了后台命令');
+
+  expect(getActivityLiveStatusText(runningToolItem('job_output', { job_id: 'job-42', wait: true }))).toBe('正在等待命令输出');
+  expect(getActivityLiveStatusText(runningToolItem('job_list', {}))).toBe('正在等待命令输出');
+  expect(getActivityLiveStatusText(runningToolItem('job_kill', { job_id: 'job-42' }))).toBe('正在操作后台命令');
+
+  expect(getActivityGroupHeaderLabel([
+    activityToolItem('pwsh-start', 'pwsh', { result: 1 }, { command: 'npm run dev', description: '启动本地开发服务' }),
+    jobOutputItem,
+    jobListItem,
+  ])).toBe('启动本地开发服务');
+
+  const liveWindow = getLiveActivityWindow([
+    windowEntry(0, activityToolItem('pwsh-1', 'pwsh', { result: 1 }, { command: 'npm run dev' })),
+    windowEntry(1, jobOutputItem),
+    windowEntry(2, jobListItem),
+    windowEntry(3, activityToolItem('pwsh-2', 'pwsh', undefined, { command: 'curl http://localhost:5173' })),
+  ]);
+  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([0, 3]);
+});
+
+test('SessionReset system message renders as its own standalone divider turn', () => {
+  const resetMessage: CoworkMessage = {
+    id: 'sys-reset-1',
+    type: 'system',
+    content: '',
+    timestamp: 3,
+    metadata: { kind: CoworkSystemMessageKind.SessionReset },
+  };
+  expect(isSessionResetMessage(resetMessage)).toBe(true);
+
+  const turns = buildConversationTurns(buildDisplayItems([
+    { id: 'u1', type: 'user', content: 'before', timestamp: 1 },
+    { id: 'a1', type: 'assistant', content: 'reply before', timestamp: 2 },
+    resetMessage,
+    { id: 'u2', type: 'user', content: 'after', timestamp: 4 },
+    { id: 'a2', type: 'assistant', content: 'reply after', timestamp: 5 },
+  ]));
+
+  expect(turns).toHaveLength(3);
+  expect(turns[1].userMessage).toBeNull();
+  expect(getVisibleAssistantItems(turns[1].assistantItems)).toEqual([
+    { type: 'system', message: resetMessage },
+  ]);
 });

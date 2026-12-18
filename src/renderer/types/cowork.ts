@@ -1,10 +1,18 @@
 import type { UsageContext } from '../../shared/analytics/usage';
+import type { ApprovalState } from '../../shared/cowork/approval';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../shared/cowork/browserAnnotations';
 import type {
   CoworkContextUsageFailureReason,
   CoworkContextUsageSource,
   CoworkForkMode,
+  CoworkMemoryStats as SharedCoworkMemoryStats,
+  CoworkMemoryStatus as SharedCoworkMemoryStatus,
+  CoworkMemoryStatusFilter as SharedCoworkMemoryStatusFilter,
+  CoworkSessionSource,
   CoworkSessionStatus,
+  CoworkTempDirKind,
+  CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
+  CoworkUserMemorySourceSummary as SharedCoworkUserMemorySourceSummary,
 } from '../../shared/cowork/constants';
 import type { CoworkErrorDetail } from '../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../shared/cowork/goal';
@@ -12,15 +20,22 @@ import type {
   CoworkImageAttachmentPayload,
   CoworkImageAttachmentPreview,
 } from '../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../shared/cowork/inputAttachments';
 import type {
   CoworkLlmTrace,
   CoworkTurnUsage,
   CoworkTurnUsageAnchor,
 } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkModelChange } from '../../shared/cowork/modelChange';
+import {
+  CoworkCollaborationMode,
+  type CoworkPlanState,
+} from '../../shared/cowork/planMode';
 import type { CoworkSessionContentMatch } from '../../shared/cowork/search';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import type { CoworkTurnOutcome } from '../../shared/cowork/turnOutcome';
+import type { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import type { DshProfileRecoveryState } from '../../shared/dshEngine/pluginRecovery';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -42,22 +57,20 @@ import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
 // Cowork image attachment for vision-capable models
 export type CoworkImageAttachment = CoworkImageAttachmentPayload;
 
-export { type CoworkSessionStatus,CoworkSessionStatusValue } from '../../shared/cowork/constants';
+export {
+  CoworkSessionSource,
+  type CoworkSessionStatus,
+  CoworkSessionStatusValue,
+} from '../../shared/cowork/constants';
 
 // Cowork message types
 export type CoworkMessageType = 'user' | 'assistant' | 'tool_use' | 'tool_result' | 'system';
 
 // Cowork execution mode
 export type CoworkExecutionMode = 'auto' | 'local' | 'sandbox';
-export type CoworkAgentEngine = 'openclaw';
+export type CoworkAgentEngine = 'dsh';
 
-export const CoworkCollaborationMode = {
-  Default: 'default',
-  Plan: 'plan',
-} as const;
-
-export type CoworkCollaborationMode =
-  typeof CoworkCollaborationMode[keyof typeof CoworkCollaborationMode];
+export { CoworkCollaborationMode, type CoworkPlanState };
 
 export const OpenClawSessionKeepAlive = {
   OneDay: '1d',
@@ -81,6 +94,7 @@ export interface CoworkLiveEditDiff {
 }
 
 export interface CoworkMessageMetadata {
+  dshDelivery?: import('../../shared/dshEngine/hostConstants').DshDeliveryOutcome | null;
   turnOutcome?: CoworkTurnOutcome;
   imageEdits?: import('../../shared/imageEditing/types').ImageEditMessageSnapshot[];
   messageVersion?: import('../../shared/cowork/messageEdit').CoworkMessageVersionInfo;
@@ -94,6 +108,7 @@ export interface CoworkMessageMetadata {
   error?: string;
   errorDetail?: CoworkErrorDetail;
   isError?: boolean;
+  recoveryRequired?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
   isThinking?: boolean;
@@ -101,11 +116,14 @@ export interface CoworkMessageMetadata {
   isGenerating?: boolean;
   liveEditDiff?: CoworkLiveEditDiff;
   skillIds?: string[];
+  /** null records an explicit selection; older messages may omit the source. */
+  exampleConnectorId?: string | null;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
   imageAttachmentPreviews?: CoworkImageAttachmentPreview[];
+  dshAttachments?: import('../../shared/attachments/types').DshPersistedAttachmentRef[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -135,12 +153,39 @@ export interface CoworkMessageMetadata {
   [key: string]: unknown;
 }
 
+export interface CoworkContextUsageBreakdown {
+  systemTokens: number;
+  toolsTokens: number;
+  messageTokens: number;
+}
+
+export interface CoworkSessionTokenUsage {
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+}
+
+export interface CoworkSessionStats {
+  turns: number;
+  steps: number;
+  llmMs: number;
+  toolMs: number;
+  ttftMs: number;
+  ttftSteps: number;
+  decodeMs: number;
+  decodeTokens: number;
+}
+
 export interface CoworkContextUsage {
   sessionId: string;
   sessionKey?: string;
   usedTokens?: number;
   contextTokens?: number;
   percent?: number;
+  breakdown?: CoworkContextUsageBreakdown;
+  tokenUsage?: CoworkSessionTokenUsage;
+  sessionStats?: CoworkSessionStats;
   compactionCount?: number;
   status: 'unknown' | 'normal' | 'warning' | 'danger' | 'compacting';
   latestCompactionCheckpointId?: string;
@@ -173,6 +218,8 @@ export interface CoworkMessage {
 
 // Cowork session
 export interface CoworkSession {
+  legacyContinuationToken?: string;
+  historyRecoveryToken?: string;
   id: string;
   title: string;
   claudeSessionId: string | null;
@@ -187,9 +234,13 @@ export interface CoworkSession {
   contextWindowOverride?: number | null;
   thinkingLevel?: ModelThinkingLevel | '';
   executionMode: CoworkExecutionMode;
+  permissionPreset?: DshPermissionPreset | null;
+  dshAgentPreset?: string | null;
   activeSkillIds: string[];
   activeKitIds?: string[];
   agentId: string;
+  imPlatform?: Platform | null;
+  source?: CoworkSessionSource | null;
   messages: CoworkMessage[];
   /** Offset of the first loaded message in the full message history. 0 means loaded from the beginning. */
   messagesOffset: number;
@@ -202,6 +253,8 @@ export interface CoworkSession {
   leadingTurnStartTimestamp?: number | null;
   leadingTurnUsage?: CoworkTurnUsageAnchor | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  parentSessionAgentId?: string | null;
   forkedFromMessageId?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkMode;
@@ -246,6 +299,7 @@ export interface CoworkConfig {
 export interface CoworkTempDirPreview {
   cwd: string;
   tempDir: string;
+  kind?: CoworkTempDirKind;
   totalBytes: number;
   totalFiles: number;
   cleanableBytes: number;
@@ -284,6 +338,7 @@ export type CoworkConfigUpdate = Partial<Pick<
 export type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 export interface OpenClawEngineStatus {
+  profileRecovery?: DshProfileRecoveryState;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -329,23 +384,17 @@ export interface OpenClawGatewayRepairResult {
   failurePath?: string;
 }
 
-export interface CoworkUserMemoryEntry {
-  id: string;
-  text: string;
-  section?: string;
-}
-
-export interface CoworkMemoryStats {
-  total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
-}
+export type CoworkMemoryStatus = SharedCoworkMemoryStatus;
+export type CoworkMemoryStatusFilter = SharedCoworkMemoryStatusFilter;
+export type CoworkUserMemorySourceSummary = SharedCoworkUserMemorySourceSummary;
+export type CoworkUserMemoryEntry = SharedCoworkUserMemoryEntry;
+export type CoworkMemoryStats = SharedCoworkMemoryStats;
 
 // Cowork pending permission request
 export interface CoworkPermissionRequest {
+  approval?: ApprovalState;
+  submissionState?: 'submitting' | 'unknown';
+  submissionError?: string;
   sessionId: string;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -381,11 +430,15 @@ export interface CoworkSessionSummary {
   status: CoworkSessionStatus;
   pinned: boolean;
   pinOrder?: number | null;
+  cwd?: string;
   agentId?: string;
   imPlatform?: Platform | null;
+  source?: CoworkSessionSource | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkMode;
+  forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
   createdAt: number;
   updatedAt: number;
@@ -423,12 +476,15 @@ export interface SubagentSessionSummary {
 
 // Start session options
 export interface CoworkStartOptions {
+  localInput?: CoworkLocalInput;
   analytics?: UsageContext;
   prompt: string;
   cwd?: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   title?: string;
   activeSkillIds?: string[];
+  exampleConnectorId?: string;
   inheritedSkillIds?: string[];
   runtimeSkillIds?: string[];
   kitIds?: string[];
@@ -437,8 +493,10 @@ export interface CoworkStartOptions {
   agentId?: string;
   modelOverride?: string;
   modelPresetId?: ModelPresetId;
+  dshAgentPreset?: string;
   thinkingLevel?: ModelThinkingLevel;
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: import('../../shared/attachments/types').CoworkStagedAttachmentInput[];
   mediaSelection?: MediaSelection;
   mediaReferences?: import('./mediaGeneration').MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -447,10 +505,14 @@ export interface CoworkStartOptions {
 
 // Continue session options
 export interface CoworkContinueOptions {
+  submissionId?: string;
+  localInput?: CoworkLocalInput;
+  retryMessageId?: string;
   analytics?: UsageContext;
   sessionId: string;
   prompt: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   activeSkillIds?: string[];
   inheritedSkillIds?: string[];
   runtimeSkillIds?: string[];
@@ -458,6 +520,7 @@ export interface CoworkContinueOptions {
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: import('../../shared/attachments/types').CoworkStagedAttachmentInput[];
   mediaSelection?: MediaSelection;
   mediaReferences?: import('./mediaGeneration').MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -504,55 +567,6 @@ export interface CoworkConfigResult {
   success: boolean;
   config?: CoworkConfig;
   error?: string;
-}
-
-// ── Dreaming content display types ──────────────────────────────────
-
-export interface DreamingPhaseInfo {
-  enabled: boolean;
-  cron: string;
-  nextRunAtMs?: number;
-}
-
-export interface DreamingEntry {
-  key: string;
-  path: string;
-  startLine: number;
-  endLine: number;
-  snippet: string;
-  recallCount: number;
-  dailyCount: number;
-  groundedCount: number;
-  totalSignalCount: number;
-  lightHits: number;
-  remHits: number;
-  phaseHitCount: number;
-  promotedAt?: string;
-  lastRecalledAt?: string;
-}
-
-export interface DreamingStatusData {
-  enabled: boolean;
-  timezone?: string;
-  shortTermCount: number;
-  groundedSignalCount: number;
-  totalSignalCount: number;
-  promotedToday: number;
-  promotedTotal: number;
-  shortTermEntries: DreamingEntry[];
-  promotedEntries: DreamingEntry[];
-  phases?: {
-    light: DreamingPhaseInfo;
-    deep: DreamingPhaseInfo;
-    rem: DreamingPhaseInfo;
-  };
-}
-
-export interface DreamDiaryData {
-  found: boolean;
-  path: string;
-  content?: string;
-  updatedAtMs?: number;
 }
 
 // Stream event types for IPC communication

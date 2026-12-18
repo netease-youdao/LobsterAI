@@ -18,12 +18,14 @@ import {
   type AgentBrowserHostState,
   AgentBrowserPageUrl,
 } from '@shared/browserWebAccess/constants';
+import { XLoginPhase } from '@shared/browserWebAccess/xLogin';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
 import AgentBrowserPasskeyNotice from './AgentBrowserPasskeyNotice';
 import AgentBrowserTabStrip from './AgentBrowserTabStrip';
+import { AgentBrowserXLogin, ConnectedXPage } from './AgentBrowserXLogin';
 
 interface AgentBrowserInAppPanelProps {
   sessionId: string;
@@ -353,6 +355,8 @@ const AgentBrowserInAppPanel: React.FC<AgentBrowserInAppPanelProps> = ({
         </div>
       ) : null}
 
+      {state?.xLogin && <AgentBrowserXLogin key={state.xLogin.pageId} {...state.xLogin} />}
+
       {state?.passkey ? (
         <AgentBrowserPasskeyNotice
           key={`${state.passkey.pageId}:${state.passkey.requestId}`}
@@ -406,7 +410,7 @@ const AgentBrowserInAppPanel: React.FC<AgentBrowserInAppPanelProps> = ({
                 type="button"
                 disabled={resolvingCredentialSave}
                 onClick={() => void resolveCredentialSavePrompt(BrowserCredentialSaveDecision.Save)}
-                className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="rounded-md bg-action px-2.5 py-1 text-[11px] font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:opacity-50"
               >
                 {i18nService.t(state.credentialSavePrompt.updatesExisting
                   ? 'agentBrowserCredentialUpdate'
@@ -438,6 +442,9 @@ const AgentBrowserInAppPanel: React.FC<AgentBrowserInAppPanelProps> = ({
         ref={browserViewportRef}
         className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-surface"
       >
+        {state?.xLogin?.phase === XLoginPhase.Connected && (
+          <ConnectedXPage key={state.xLogin.pageId} pageId={state.xLogin.pageId} />
+        )}
         {!state?.tabs.length ? (
           <div className="flex max-w-sm flex-col items-center gap-3 px-6 text-center text-secondary">
             <ComputerDesktopIcon className="h-10 w-10 text-muted" />

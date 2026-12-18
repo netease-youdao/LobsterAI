@@ -1,3 +1,5 @@
+import { CODE_EXTENSION_TO_LANGUAGE } from '../artifactPreview/textFormats';
+
 export const LibraryItemKind = {
   LocalArtifact: 'local_artifact',
   SharedFile: 'shared_file',
@@ -170,6 +172,7 @@ export const LibraryIpc = {
   ListCloud: 'library:listCloud',
   GetLocalItems: 'library:getLocalItems',
   GetLocalDetail: 'library:getLocalDetail',
+  GetLocalAccess: 'library:getLocalAccess',
   RecordCandidates: 'library:recordCandidates',
   AddLocalFiles: 'library:addLocalFiles',
   SetFavorite: 'library:setFavorite',
@@ -203,7 +206,7 @@ export const LibraryLimits = {
   MissingRetentionMs: 7 * 24 * 60 * 60_000,
 } as const;
 
-export const LIBRARY_INDEX_POLICY_VERSION = 2;
+export const LIBRARY_INDEX_POLICY_VERSION = 3;
 
 export const LibraryFavoriteScope = {
   LocalDevice: 'device',
@@ -212,12 +215,14 @@ export const LibraryFavoriteScope = {
 
 const WEB_EXTENSIONS = new Set(['.html', '.htm']);
 const SLIDE_EXTENSIONS = new Set(['.pptx']);
-const DOCUMENT_EXTENSIONS = new Set(['.docx', '.pdf', '.md', '.txt', '.log']);
+const DOCUMENT_EXTENSIONS = new Set(['.docx', '.pdf', '.md', '.markdown', '.txt', '.log', '.srt', '.vtt']);
 const SPREADSHEET_EXTENSIONS = new Set(['.xls', '.xlsx', '.csv', '.tsv']);
 const IMAGE_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.svg',
 ]);
 const MEDIA_EXTENSIONS = new Set(['.mp4', '.webm', '.mov']);
+// Source and structured text files use the read-only code viewer, never active HTML/SVG previews.
+const CODE_EXTENSIONS = new Set(Object.keys(CODE_EXTENSION_TO_LANGUAGE));
 
 export const LIBRARY_PREVIEWABLE_EXTENSIONS = new Set([
   ...WEB_EXTENSIONS,
@@ -226,7 +231,8 @@ export const LIBRARY_PREVIEWABLE_EXTENSIONS = new Set([
   ...SPREADSHEET_EXTENSIONS,
   ...IMAGE_EXTENSIONS,
   ...MEDIA_EXTENSIONS,
-  '.mermaid', '.mmd', '.jsx', '.tsx', '.css',
+  ...CODE_EXTENSIONS,
+  '.mermaid', '.mmd',
 ]);
 
 export const getLibraryCategoryForExtension = (extension: string): LibraryCategory => {
@@ -250,8 +256,8 @@ export const getLibraryArtifactTypeForExtension = (
   if (IMAGE_EXTENSIONS.has(normalized)) return LibraryArtifactType.Image;
   if (MEDIA_EXTENSIONS.has(normalized)) return LibraryArtifactType.Video;
   if (normalized === '.mermaid' || normalized === '.mmd') return LibraryArtifactType.Mermaid;
-  if (normalized === '.md') return LibraryArtifactType.Markdown;
-  if (normalized === '.txt' || normalized === '.log') return LibraryArtifactType.Text;
+  if (normalized === '.md' || normalized === '.markdown') return LibraryArtifactType.Markdown;
+  if (['.txt', '.log', '.srt', '.vtt'].includes(normalized)) return LibraryArtifactType.Text;
   if (
     SLIDE_EXTENSIONS.has(normalized)
     || normalized === '.docx'

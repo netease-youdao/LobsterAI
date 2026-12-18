@@ -7,8 +7,10 @@ import { pipeline } from 'stream/promises';
 
 import {
   APP_UPDATE_ELEVATION_DECLINED_ERROR,
+  AppUpdateInstallStage,
   type AppUpdateSource,
 } from '../../shared/appUpdate/constants';
+import { APP_UPDATE_DOWNLOAD_DIR_NAME } from '../appConstants';
 import { quitAppWithoutConfirmation } from './appQuitConfirmation';
 import {
   AppUpdateUrlUntrustedError,
@@ -114,7 +116,7 @@ export async function downloadUpdate(
   }
 
   const ext = path.extname(parsedUrl.pathname) || (process.platform === 'darwin' ? '.dmg' : '.exe');
-  const updateDir = path.join(app.getPath('userData'), 'updates');
+  const updateDir = path.join(app.getPath('userData'), APP_UPDATE_DOWNLOAD_DIR_NAME);
   const ts = Date.now();
   const downloadPath = path.join(updateDir, `lobsterai-update-${source}-${ts}${ext}.download`);
   const finalPath = path.join(updateDir, `lobsterai-update-${source}-${ts}${ext}`);
@@ -287,6 +289,8 @@ export async function downloadUpdate(
 export interface InstallUpdateOptions {
   /** Windows only: forward /NoDefenderExclusion to the installer (enterprise opt-out). */
   noDefenderExclusion?: boolean;
+  /** Optional callback invoked as the platform installer advances through stages. */
+  onStageChange?: (stage: AppUpdateInstallStage) => void;
 }
 
 export async function installUpdate(
@@ -311,7 +315,7 @@ export async function installUpdate(
   }
 
   if (process.platform === 'darwin') {
-    return installMacDmg(filePath);
+    return installMacDmg(filePath, options?.onStageChange);
   }
   if (process.platform === 'win32') {
     return installWindowsNsis(filePath, options);
@@ -786,12 +790,16 @@ async function swapInstallMacApp(sourceApp: string, targetApp: string): Promise<
   }
 }
 
-async function installMacDmg(dmgPath: string): Promise<void> {
+async function installMacDmg(
+  dmgPath: string,
+  onStageChange?: (stage: AppUpdateInstallStage) => void,
+): Promise<void> {
   let mountPoint: string | null = null;
   let attachedDevEntries: string[] = [];
   let explicitMountDir: string | null = null;
 
   try {
+    onStageChange?.(AppUpdateInstallStage.Installing);
     console.log('[AppUpdate] Mounting DMG...');
     let attach = await attachDmg(dmgPath);
     attachedDevEntries = attach.devEntries;
@@ -809,7 +817,7 @@ async function installMacDmg(dmgPath: string): Promise<void> {
 
       explicitMountDir = path.join(
         app.getPath('userData'),
-        'updates',
+        APP_UPDATE_DOWNLOAD_DIR_NAME,
         `${MAC_UPDATE_MOUNT_DIR_PREFIX}${Date.now()}`,
       );
       await fs.promises.mkdir(explicitMountDir, { recursive: true });
@@ -855,6 +863,7 @@ async function installMacDmg(dmgPath: string): Promise<void> {
     console.log(`[AppUpdate] Target app: ${targetApp}`);
 
     await swapInstallMacApp(sourceApp, targetApp);
+    onStageChange?.(AppUpdateInstallStage.Relaunching);
 
     // Detach DMG (timeout 30s)
     try {
@@ -1022,14 +1031,13 @@ export function resolveWindowsPowerShellPath(
 }
 
 /**
- * The installer's manifest requests administrator (customHeader in
- * scripts/nsis-installer.nsh), so CreateProcess-based spawns fail with
- * ERROR_ELEVATION_REQUIRED instead of showing the UAC prompt; only
- * ShellExecute semantics can elevate, and shell.openPath cannot pass the
- * update-mode arguments. PowerShell's Start-Process goes through
- * ShellExecute and reports a declined prompt as Win32Exception 1223, which
- * this script turns into a distinct exit code — the exception *message* is
- * localized by the OS, so the native error code is the only stable signal.
+ * Launch the Windows NSIS installer via PowerShell Start-Process (ShellExecute
+ * semantics) so update-mode arguments can be passed reliably — `shell.openPath`
+ * cannot pass arguments, and if a legacy per-machine install or custom policy
+ * triggers UAC, ShellExecute handles elevation and reports a declined prompt as
+ * Win32Exception 1223, which this script turns into a distinct exit code (the
+ * exception message is localized by the OS, so the native code is the only
+ * stable signal).
  */
 export function buildWindowsInstallerLaunchScript(
   extraArgs: readonly string[] = [],
@@ -1089,13 +1097,13 @@ async function installWindowsNsis(
   exePath: string,
   options?: InstallUpdateOptions,
 ): Promise<void> {
-  // Launch the installer while the app still owns the foreground so the UAC
-  // elevation prompt (the installer requests admin) appears in front of the
-  // user. The install runs in update mode: no questions asked, existing
-  // install directory, a progress-bar-only window for the minutes-long
-  // extraction, then an automatic relaunch.
+  // Launch the installer while the app still owns the foreground so the update
+  // progress window (and any on-demand UAC prompt for legacy per-machine
+  // installs) appears in front of the user. The install runs in update mode: no
+  // questions asked, existing install directory, a progress-bar-only window,
+  // then an automatic relaunch.
   //
-  // The app quits only after the elevated process actually started: a declined
+  // The app quits only after the installer process actually started: a declined
   // prompt keeps this instance running so the coordinator returns to Ready and
   // offers a retry instead of quitting into nothing.
   //
@@ -1105,6 +1113,7 @@ async function installWindowsNsis(
   // process itself is named lobsterai-update-*, so it is not affected by that
   // kill.
   console.log(`[AppUpdate] Launching Windows installer in update mode: ${exePath}`);
+  options?.onStageChange?.(AppUpdateInstallStage.Installing);
   const extraArgs = options?.noDefenderExclusion === true
     ? [WINDOWS_NO_DEFENDER_EXCLUSION_ARG]
     : [];
@@ -1138,6 +1147,7 @@ async function installWindowsNsis(
     console.log(
       `[AppUpdate] Installer launched, invocation_source=app-update launcher_fallback=${WindowsInstallerLauncherFallback.None} updated_flag=true ui_mode=interactive`,
     );
+    options?.onStageChange?.(AppUpdateInstallStage.Relaunching);
     quitAppWithoutConfirmation('Windows update install');
     return;
   }
@@ -1170,5 +1180,6 @@ async function installWindowsNsis(
   }
 
   console.log('[AppUpdate] Installer launched interactively, quitting app');
+  options?.onStageChange?.(AppUpdateInstallStage.Relaunching);
   quitAppWithoutConfirmation('Windows update installer wizard');
 }

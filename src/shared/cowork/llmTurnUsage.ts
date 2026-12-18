@@ -1,3 +1,5 @@
+import { CoworkTurnOutcome, getCoworkTurnOutcome } from './turnOutcome';
+
 /**
  * Per-turn LLM usage (credits, tokens, request count) for LobsterAI package
  * models, and the W3C trace context that ties every model request of a turn
@@ -318,7 +320,14 @@ export const mergeLlmTraceUsageSummaries = (traceId: string, summaries: unknown[
  */
 export const buildCoworkTurnUsage = (
   summary: unknown,
-  options: { traceId: string; observedCompletedRequests?: number; observedRequests?: number; now: number },
+  options: {
+    traceId: string;
+    observedCompletedRequests?: number;
+    observedRequests?: number;
+    /** Transient request floor during stop retries; never locks final status permanently. */
+    expectedRequests?: number;
+    now: number;
+  },
 ): CoworkTurnUsage | null => {
   if (!summary || typeof summary !== 'object') return null;
   const raw = summary as Record<string, unknown>;
@@ -331,12 +340,13 @@ export const buildCoworkTurnUsage = (
   const outputTokens = toCount(raw.outputTokens);
   const displayCreditsUsed = toOptionalCredits(raw.displayCreditsUsed);
   const observed = options.observedCompletedRequests;
+  const requiredRequests = Math.max(observed ?? 0, options.expectedRequests ?? 0);
   const billingScope = raw.billingScope === CoworkTurnUsageBillingScope.Enterprise
     ? CoworkTurnUsageBillingScope.Enterprise
     : CoworkTurnUsageBillingScope.Personal;
   return {
     traceId: options.traceId,
-    status: raw.mediaPending === true || requestCount < Math.max(observed ?? 0, options.observedRequests ?? 0)
+    status: raw.mediaPending === true || requestCount < requiredRequests
       ? CoworkTurnUsageStatus.Partial
       : CoworkTurnUsageStatus.Settled,
     billingScope,
@@ -370,4 +380,63 @@ export const getCoworkTurnUsage = (metadata: unknown): CoworkTurnUsage | null =>
   const statuses = Object.values(CoworkTurnUsageStatus) as string[];
   if (typeof candidate.status !== 'string' || !statuses.includes(candidate.status)) return null;
   return usage as CoworkTurnUsage;
+};
+
+/** Grace period before reconciling a persisted stopped-turn Partial snapshot into Settled. */
+export const STALE_STOPPED_PARTIAL_GRACE_MS = 60_000;
+
+export type ReconcileStaleTurnUsageResult =
+  | { changed: false }
+  | { changed: true; turnUsage: CoworkTurnUsage | null };
+
+/**
+ * Repairs persisted turnUsage snapshots left behind by earlier releases:
+ * - Stopped turns stuck in Partial solely because `observedRequests` counted cancelled/failed
+ *   requests that personal Protocol 1 does not write to `api_call_logs`.
+ * - Zero-billing failed turns that stored an unrecoverable `status: 'failed'` placeholder
+ *   even though zero completed requests and zero media tasks occurred.
+ */
+export const reconcileStaleTurnUsage = (
+  metadata: Record<string, unknown> | null | undefined,
+  now: number,
+): ReconcileStaleTurnUsageResult => {
+  if (!metadata || typeof metadata !== 'object') return { changed: false };
+  const usage = getCoworkTurnUsage(metadata);
+  if (!usage) return { changed: false };
+
+  if (
+    usage.status === CoworkTurnUsageStatus.Partial
+    && usage.mediaPending !== true
+    && usage.requestCount > 0
+    && typeof usage.observedCompletedRequests === 'number'
+    && usage.requestCount >= usage.observedCompletedRequests
+    && typeof usage.observedRequests === 'number'
+    && usage.observedRequests > usage.observedCompletedRequests
+    && now - usage.updatedAt >= STALE_STOPPED_PARTIAL_GRACE_MS
+  ) {
+    return {
+      changed: true,
+      turnUsage: {
+        ...usage,
+        status: CoworkTurnUsageStatus.Settled,
+      },
+    };
+  }
+
+  const mediaTaskIds = Array.isArray(metadata.turnMediaTaskIds) ? metadata.turnMediaTaskIds : [];
+  const turnOutcome = getCoworkTurnOutcome(metadata);
+  if (
+    usage.status === CoworkTurnUsageStatus.Failed
+    && usage.requestCount === 0
+    && usage.creditsUsed === 0
+    && usage.totalTokens === 0
+    && !usage.modelUsage?.length
+    && usage.observedCompletedRequests === 0
+    && mediaTaskIds.length === 0
+    && (turnOutcome === CoworkTurnOutcome.Failed || usage.observedRequests === undefined)
+  ) {
+    return { changed: true, turnUsage: null };
+  }
+
+  return { changed: false };
 };

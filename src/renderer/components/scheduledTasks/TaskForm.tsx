@@ -4,6 +4,7 @@ import {
   BellSlashIcon,
   CheckIcon,
 } from '@heroicons/react/24/outline';
+import { isPopoGroupDelivery, isPopoMentionUid } from '@shared/im/popoMentions';
 import { isWeixinChannel } from '@shared/im/weixin';
 import { PlatformRegistry } from '@shared/platform';
 import React, { useEffect, useRef, useState } from 'react';
@@ -71,6 +72,33 @@ const DEFAULT_CRON_BUILDER: CronBuilder = {
   dow: '*',
 };
 
+const CRON_BUILDER_MINUTE_STEPS = ['*/5', '*/10', '*/15', '*/30'] as const;
+const CRON_BUILDER_HOUR_STEPS = ['*/2', '*/4', '*/6', '*/12'] as const;
+const CRON_BUILDER_MINUTE_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 60 }, (_, i) => String(i)),
+  ...CRON_BUILDER_MINUTE_STEPS,
+]);
+const CRON_BUILDER_HOUR_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 24 }, (_, i) => String(i)),
+  ...CRON_BUILDER_HOUR_STEPS,
+]);
+const CRON_BUILDER_DOM_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 31 }, (_, i) => String(i + 1)),
+]);
+const CRON_BUILDER_MONTH_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 12 }, (_, i) => String(i + 1)),
+]);
+const CRON_BUILDER_DOW_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 7 }, (_, i) => String(i)),
+  '1-5',
+  '0,6',
+]);
+
 function cronBuilderToExpr(b: CronBuilder): string {
   return `${b.minute} ${b.hour} ${b.dom} ${b.month} ${b.dow}`;
 }
@@ -81,6 +109,16 @@ function exprToCronBuilder(expr: string): CronBuilder | null {
   if (parts.length !== 5) return null;
   const [minute, hour, dom, month, dow] = parts;
   return { minute, hour, dom, month, dow };
+}
+
+function isBuilderCompatibleCron(builder: CronBuilder): boolean {
+  return (
+    CRON_BUILDER_MINUTE_VALUES.has(builder.minute) &&
+    CRON_BUILDER_HOUR_VALUES.has(builder.hour) &&
+    CRON_BUILDER_DOM_VALUES.has(builder.dom) &&
+    CRON_BUILDER_MONTH_VALUES.has(builder.month) &&
+    CRON_BUILDER_DOW_VALUES.has(builder.dow)
+  );
 }
 
 interface FormState {
@@ -98,10 +136,12 @@ interface FormState {
   payloadText: string;
   notifyChannel: string;
   notifyTo: string;
+  popoMentions: string;
   cronExpr: string;
   cronTz: string;
   cronMode: 'builder' | 'raw';
   cronBuilder: CronBuilder;
+  deleteAfterRun: boolean;
   notifyAccountId: string | undefined;
   modelId: string;
 }
@@ -128,10 +168,12 @@ const DEFAULT_FORM_STATE: FormState = {
   payloadText: '',
   notifyChannel: 'none',
   notifyTo: '',
+  popoMentions: '',
   cronExpr: '',
   cronTz: '',
   cronMode: 'builder',
   cronBuilder: { ...DEFAULT_CRON_BUILDER },
+  deleteAfterRun: false,
   notifyAccountId: undefined,
   modelId: '',
 };
@@ -181,9 +223,10 @@ export function createScheduledTaskFormState(
   const planInfo = scheduleToPlanInfo(task.schedule);
   const rawCronExpr =
     planInfo.cronExpr ?? (task.schedule.kind === ScheduleKind.Cron ? task.schedule.expr : '');
-  const parsedBuilder = rawCronExpr
-    ? (exprToCronBuilder(rawCronExpr) ?? { ...DEFAULT_CRON_BUILDER })
-    : { ...DEFAULT_CRON_BUILDER };
+  const parsedBuilder = rawCronExpr ? exprToCronBuilder(rawCronExpr) : null;
+  const builderCompatible = parsedBuilder !== null && isBuilderCompatibleCron(parsedBuilder);
+  const cronMode: 'builder' | 'raw' = !rawCronExpr || builderCompatible ? 'builder' : 'raw';
+  const cronBuilder = builderCompatible ? parsedBuilder : { ...DEFAULT_CRON_BUILDER };
   const taskModelRef = task.payload.kind === PayloadKind.AgentTurn
     ? (task.payload.model?.trim() || fallbackModelRef)
     : '';
@@ -203,19 +246,63 @@ export function createScheduledTaskFormState(
     payloadText: task.payload.kind === PayloadKind.SystemEvent ? task.payload.text : task.payload.message,
     notifyChannel: task.delivery.channel || 'none',
     notifyTo: task.delivery.to || '',
+    popoMentions: task.delivery.popoAtUids?.join(', ') || '',
     cronExpr: rawCronExpr,
     cronTz: planInfo.cronTz ?? (task.schedule.kind === ScheduleKind.Cron ? (task.schedule.tz ?? '') : ''),
-    cronMode: 'builder',
-    cronBuilder: parsedBuilder,
+    cronMode,
+    cronBuilder,
+    deleteAfterRun: task.schedule.kind === ScheduleKind.At ? Boolean(task.schedule.deleteAfterRun) : false,
     notifyAccountId: task.delivery.accountId,
     modelId: taskModelRef,
   };
 }
 
+export function serializeScheduleFormState(form: FormState): string {
+  return JSON.stringify({
+    planType: form.planType,
+    year: form.year,
+    month: form.month,
+    day: form.day,
+    hour: form.hour,
+    minute: form.minute,
+    second: form.second,
+    weekdays: form.weekdays,
+    monthDay: form.monthDay,
+    cronExpr: form.cronExpr,
+    cronTz: form.cronTz,
+    cronMode: form.cronMode,
+    cronBuilder: form.cronBuilder,
+    deleteAfterRun: form.deleteAfterRun,
+  });
+}
+
+export function resolveSubmittedSchedule(
+  form: FormState,
+  existingTask?: ScheduledTask,
+  initialScheduleSnapshot?: string,
+): ScheduledTaskInput['schedule'] {
+  if (existingTask) {
+    if (form.planType === 'advanced') {
+      return existingTask.schedule;
+    }
+    if (
+      initialScheduleSnapshot !== undefined &&
+      serializeScheduleFormState(form) === initialScheduleSnapshot
+    ) {
+      return existingTask.schedule;
+    }
+  }
+  return buildScheduleInput(form);
+}
+
 function buildScheduleInput(form: FormState): ScheduledTaskInput['schedule'] {
   if (form.planType === 'once') {
     const date = new Date(form.year, form.month - 1, form.day, form.hour, form.minute, form.second);
-    return { kind: ScheduleKind.At, at: date.toISOString() };
+    return {
+      kind: ScheduleKind.At,
+      at: date.toISOString(),
+      ...(form.deleteAfterRun ? { deleteAfterRun: true } : {}),
+    };
   }
 
   if (form.planType === 'cron') {
@@ -266,13 +353,21 @@ const formContentClass = 'mx-auto w-full max-w-[760px]';
 // Returns the human-readable cron description, or null if the expression is
 // syntactically invalid (wrong number of fields, parse error).
 // Distinguishes from an empty/blank expression which returns null without error.
-function previewCron(expr: string): { ok: true; label: string } | { ok: false } | null {
+function previewCron(
+  expr: string,
+  tz?: string,
+): { ok: true; label: string } | { ok: false } | null {
   const trimmed = expr.trim();
   if (!trimmed) return null;
   const parts = trimmed.split(/\s+/);
   if (parts.length !== 5) return { ok: false };
   try {
-    const label = formatScheduleLabel({ kind: ScheduleKind.Cron, expr: trimmed });
+    const trimmedTz = tz?.trim();
+    const label = formatScheduleLabel({
+      kind: ScheduleKind.Cron,
+      expr: trimmed,
+      ...(trimmedTz ? { tz: trimmedTz } : {}),
+    });
     return { ok: true, label };
   } catch {
     return { ok: false };
@@ -302,9 +397,9 @@ const TaskForm: React.FC<TaskFormProps> = ({
       mode === 'create' ? initialTemplate : null,
     )
   );
-  const initialFormRef = useRef<string>(
-    JSON.stringify(createScheduledTaskFormState(task, fallbackModelRef)),
-  );
+  const initialCleanForm = createScheduledTaskFormState(task, fallbackModelRef);
+  const initialFormRef = useRef<string>(JSON.stringify(initialCleanForm));
+  const initialScheduleRef = useRef<string>(serializeScheduleFormState(initialCleanForm));
   const [channelOptions, setChannelOptions] = useState<ScheduledTaskChannelOption[]>(() => {
     const base: ScheduledTaskChannelOption[] = [];
     const savedChannel = task?.delivery.channel;
@@ -354,6 +449,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
   const isAdvanced = form.planType === 'advanced';
   const isCron = form.planType === 'cron';
   const showConversationSelector = isIMChannel(form.notifyChannel);
+  const showPopoMentions = isPopoGroupDelivery(form.notifyChannel, form.notifyTo);
+  const popoAtUids = showPopoMentions ? [...new Set(form.popoMentions.trim().split(/[\s,，]+/).filter(Boolean))] : [];
   const isSystemEventTask = task?.payload.kind === PayloadKind.SystemEvent;
 
   useEffect(() => {
@@ -364,6 +461,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
       mode === 'create' ? initialTemplate : null,
     );
     initialFormRef.current = JSON.stringify(cleanForm);
+    initialScheduleRef.current = serializeScheduleFormState(cleanForm);
     setForm(nextForm);
     setAppliedTemplate(mode === 'create' ? initialTemplate : null);
   }, [task, fallbackModelRef, initialTemplate, mode]);
@@ -447,8 +545,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
       return;
     }
     const expr = form.cronMode === 'builder' ? cronBuilderToExpr(form.cronBuilder) : form.cronExpr;
-    setCronPreview(previewCron(expr));
-  }, [isCron, form.cronMode, form.cronExpr, form.cronBuilder]);
+    setCronPreview(previewCron(expr, form.cronTz));
+  }, [isCron, form.cronMode, form.cronExpr, form.cronBuilder, form.cronTz]);
 
   const updateForm = (patch: Partial<FormState>) => {
     setForm(current => ({ ...current, ...patch }));
@@ -594,6 +692,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
     if (isIMChannel(form.notifyChannel) && !form.notifyTo.trim()) {
       nextErrors.notifyTo = i18nService.t('scheduledTasksFormValidationNotifyTargetMissing');
     }
+    if (!popoAtUids.every(isPopoMentionUid)) nextErrors.popoMentions = i18nService.t('scheduledTasksPopoMentionInvalid');
 
     setErrors(nextErrors);
     return nextErrors;
@@ -615,7 +714,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const schedule = isAdvanced && task ? task.schedule : buildScheduleInput(form);
+      const schedule = resolveSubmittedSchedule(
+        form,
+        mode === 'edit' ? task : undefined,
+        mode === 'edit' ? initialScheduleRef.current : undefined,
+      );
       const submitActionType = mode === 'create' ? 'create_submit' : 'edit_submit';
       reportScheduledTaskAction(submitActionType, {
         source: 'scheduled_task_form',
@@ -649,6 +752,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
                 channel: form.notifyChannel,
                 ...(form.notifyTo ? { to: form.notifyTo } : {}),
                 ...(form.notifyAccountId ? { accountId: form.notifyAccountId } : {}),
+                ...(popoAtUids.length ? { popoAtUids } : {}),
               },
       };
 
@@ -670,6 +774,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
         onSaved();
       }
       initialFormRef.current = JSON.stringify(form);
+      initialScheduleRef.current = serializeScheduleFormState(form);
       onDirtyChange?.(false);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -730,12 +835,14 @@ const TaskForm: React.FC<TaskFormProps> = ({
       form.cronMode === 'builder' ? cronBuilderToExpr(form.cronBuilder) : form.cronExpr;
 
     const handleSwitchToRaw = () => {
+      if (form.cronMode === 'raw') return;
       updateForm({ cronMode: 'raw', cronExpr: cronBuilderToExpr(form.cronBuilder) });
     };
 
     const handleSwitchToBuilder = () => {
+      if (form.cronMode === 'builder') return;
       const parsed = exprToCronBuilder(form.cronExpr);
-      if (parsed) {
+      if (parsed && isBuilderCompatibleCron(parsed)) {
         updateForm({ cronMode: 'builder', cronBuilder: parsed });
       } else {
         updateForm({ cronMode: 'builder' });
@@ -804,10 +911,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
                     {String(i).padStart(2, '0')}
                   </option>
                 ))}
-                <option value="*/5">*/5</option>
-                <option value="*/10">*/10</option>
-                <option value="*/15">*/15</option>
-                <option value="*/30">*/30</option>
+                {CRON_BUILDER_MINUTE_STEPS.map(step => (
+                  <option key={step} value={step}>
+                    {step}
+                  </option>
+                ))}
               </select>
               {/* Hour */}
               <select
@@ -823,10 +931,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
                     {String(i).padStart(2, '0')}
                   </option>
                 ))}
-                <option value="*/2">*/2</option>
-                <option value="*/4">*/4</option>
-                <option value="*/6">*/6</option>
-                <option value="*/12">*/12</option>
+                {CRON_BUILDER_HOUR_STEPS.map(step => (
+                  <option key={step} value={step}>
+                    {step}
+                  </option>
+                ))}
               </select>
               {/* DOM (day of month) */}
               <select
@@ -958,7 +1067,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
                     const parsed = exprToCronBuilder(expr);
                     updateForm({
                       cronExpr: expr,
-                      cronBuilder: parsed ?? form.cronBuilder,
+                      cronBuilder:
+                        parsed && isBuilderCompatibleCron(parsed) ? parsed : form.cronBuilder,
                     });
                   }}
                   className={`px-2 py-0.5 rounded-md text-xs border transition-colors ${
@@ -1002,18 +1112,28 @@ const TaskForm: React.FC<TaskFormProps> = ({
     if (isAdvanced) {
       const existingExpr = task?.schedule.kind === ScheduleKind.Cron ? task.schedule.expr : '';
       const existingTz = task?.schedule.kind === ScheduleKind.Cron ? (task.schedule.tz ?? '') : '';
+      const canEditAsCron =
+        Boolean(existingExpr.trim()) && existingExpr.trim().split(/\s+/).length === 5;
       return (
         <div>
           <label className={labelClass}>{i18nService.t('scheduledTasksFormScheduleType')}</label>
           <div className="rounded-lg bg-surface-raised/30 p-3 border border-border/50">
             <p className="text-sm text-secondary">{formatScheduleLabel(task!.schedule)}</p>
-            {existingExpr && (
+            {canEditAsCron && (
               <div className="flex items-center justify-end mt-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    updateForm({ planType: 'cron', cronExpr: existingExpr, cronTz: existingTz })
-                  }
+                  onClick={() => {
+                    const parsed = exprToCronBuilder(existingExpr);
+                    const useBuilder = parsed !== null && isBuilderCompatibleCron(parsed);
+                    updateForm({
+                      planType: 'cron',
+                      cronExpr: existingExpr,
+                      cronTz: existingTz,
+                      cronMode: useBuilder ? 'builder' : 'raw',
+                      ...(useBuilder ? { cronBuilder: parsed } : {}),
+                    });
+                  }}
                   className="text-xs text-foreground hover:text-foreground/80 font-medium transition-colors shrink-0"
                 >
                   {i18nService.t(
@@ -1068,6 +1188,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
               className={`${inputClass} flex-1 min-w-0`}
             />
           </div>
+          <label className="mt-2 inline-flex cursor-pointer items-center gap-2 text-xs text-secondary">
+            <input
+              type="checkbox"
+              checked={form.deleteAfterRun}
+              onChange={e => updateForm({ deleteAfterRun: e.target.checked })}
+              className="h-3.5 w-3.5 accent-accent"
+            />
+            <span>{i18nService.t('scheduledTasksDeleteAfterRun')}</span>
+          </label>
         </div>
       );
     }
@@ -1352,6 +1481,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
                           updateForm({
                             notifyChannel: channel.value,
                             notifyTo: '',
+                            popoMentions: '',
                             notifyAccountId: channel.accountId,
                           });
                           setChannelDropdownOpen(false);
@@ -1439,7 +1569,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
                             }`}
                             title={conv.conversationId}
                             onClick={() => {
-                              updateForm({ notifyTo: conv.conversationId });
+                              updateForm({ notifyTo: conv.conversationId, ...(!isActive ? { popoMentions: '' } : {}) });
                               setConvDropdownOpen(false);
                               setErrors(current => {
                                 if (!current.notifyTo) return current;
@@ -1477,6 +1607,18 @@ const TaskForm: React.FC<TaskFormProps> = ({
               <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
                 {i18nService.t('scheduledTasksFormNotifyWeixinLimitHint')}
               </p>
+            )}
+            {showPopoMentions && (
+              <label className="mt-3 block text-sm text-foreground">
+                {i18nService.t('scheduledTasksPopoMentionLabel')}
+                <input
+                  className={`${inputClass} mt-1 w-full`}
+                  value={form.popoMentions}
+                  onChange={event => updateForm({ popoMentions: event.target.value })}
+                  placeholder={i18nService.t('scheduledTasksPopoMentionPlaceholder')}
+                />
+                {errors.popoMentions && <span className={errorClass}>{errors.popoMentions}</span>}
+              </label>
             )}
           </div>
         ) : (
@@ -1656,7 +1798,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
             type="button"
             onClick={() => void handleSubmit()}
             disabled={submitting}
-            className="px-4 py-1.5 text-[14px] font-semibold leading-5 bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-500 focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:cursor-not-allowed disabled:opacity-50"
+            className="px-4 py-1.5 text-[14px] font-semibold leading-5 bg-action text-action-foreground hover:bg-action-hover rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:cursor-not-allowed disabled:opacity-50"
           >
             {submitting
               ? i18nService.t('saving')
@@ -1733,7 +1875,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
           <button
             type="button"
             onClick={() => setPayloadEditorOpen(false)}
-            className="px-4 py-1.5 text-[14px] font-semibold leading-5 bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-500 focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+            className="px-4 py-1.5 text-[14px] font-semibold leading-5 bg-action text-action-foreground hover:bg-action-hover rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
           >
             {i18nService.t('scheduledTasksFormPayloadEditorDone')}
           </button>

@@ -1,6 +1,7 @@
 import { FolderIcon } from '@heroicons/react/24/solid';
 import React, { useEffect, useState } from 'react';
 
+import { isStagedAttachmentPath } from '../../../shared/attachments/constants';
 import { i18nService } from '../../services/i18n';
 import type { DraftAttachment } from '../../store/slices/coworkSlice';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
@@ -41,7 +42,7 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label 
       setLoading(false);
       return;
     }
-    if (!attachment.path || attachment.path.startsWith('inline:')) {
+    if (!attachment.path || attachment.path.startsWith('inline:') || isStagedAttachmentPath(attachment.path)) {
       setLoading(false);
       return;
     }
@@ -83,7 +84,12 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label 
           alt={attachment.name}
           className="h-full w-full cursor-pointer rounded-md border border-border object-cover shadow-subtle"
           onError={() => setImgError(true)}
-          onClick={() => setPreview({ src: thumbUrl!, name: attachment.name, alt: attachment.name })}
+          onClick={() => setPreview({
+            src: thumbUrl!,
+            ...(!attachment.path.startsWith('inline:') ? { localPath: attachment.path } : {}),
+            name: attachment.name,
+            alt: attachment.name,
+          })}
           draggable={false}
         />
       )}

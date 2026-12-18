@@ -6,10 +6,14 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  gatewayRetryLabel,
   isInternalCompactionSystemText,
+  isModelStreamInterruptedError,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
-import type { CoworkTurnUsageAnchor } from '../../../shared/cowork/llmTurnUsage';
+import { type CoworkTurnUsage, type CoworkTurnUsageAnchor, CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
+import { getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
+import { isDshSubagentSpawn, SubagentToolName } from '../../../shared/cowork/subagent';
 import { MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../../../shared/media/constants';
 import { parseModelPresetId, parseModelPresetModelId } from '../../../shared/modelPresets/constants';
 import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
@@ -51,6 +55,8 @@ export type AssistantTurnItem =
 
 export type ConversationTurn = {
   id: string;
+  /** Owner of the leading partial turn, used for its React key and measured height. */
+  presentationId?: string;
   userMessage: CoworkMessage | null;
   assistantItems: AssistantTurnItem[];
   /** Usage for a turn whose user message is outside the loaded page. */
@@ -100,6 +106,19 @@ export const getTurnReplyMessageIds = (turn: ConversationTurn): string[] => {
   return messageIds;
 };
 
+/** Assistant replies at the end of a turn after the last tool step, oldest first. */
+export const getTurnTrailingReplyMessageIds = (turn: ConversationTurn): string[] => {
+  const messageIds: string[] = [];
+  for (let index = turn.assistantItems.length - 1; index >= 0; index -= 1) {
+    const item = turn.assistantItems[index];
+    if (item.type === 'tool_group' || item.type === 'tool_result') break;
+    if (item.type === 'assistant' && !item.message.metadata?.isThinking) {
+      messageIds.push(item.message.id);
+    }
+  }
+  return messageIds.reverse();
+};
+
 // ── Constants ────────────────────────────────────────────────────────────────
 
 export const COWORK_DETAIL_CONTENT_CLASS = 'mx-auto w-full max-w-[760px]';
@@ -140,7 +159,12 @@ export const getStringArray = (value: unknown): string | null => {
   return lines.length > 0 ? lines.join('\n') : null;
 };
 
-export const normalizeToolName = (value: string): string => value.toLowerCase().replace(/[\s_]+/g, '');
+export const normalizeToolName = (value: string): string => {
+  let name = value.toLowerCase();
+  if (isDshSubagentSpawn(name)) name = SubagentToolName.Spawn;
+  if (name === SubagentToolName.DshWait) name = SubagentToolName.Yield;
+  return name.replace(/[\s_]+/g, '');
+};
 
 const MCP_TOOL_NAME_SEPARATOR = '__';
 
@@ -154,16 +178,32 @@ const getMcpToolActionName = (toolName: string): string => (
   toolName.slice(toolName.lastIndexOf(MCP_TOOL_NAME_SEPARATOR) + MCP_TOOL_NAME_SEPARATOR.length)
 );
 
+const NormalizedShellToolName = {
+  Bash: 'bash',
+  Exec: 'exec',
+  Shell: 'shell',
+  Pwsh: 'pwsh',
+} as const;
+
+const NormalizedJobToolName = {
+  Process: 'process',
+  JobOutput: 'joboutput',
+  JobList: 'joblist',
+  JobKill: 'jobkill',
+} as const;
+
 export const getToolDisplayName = (toolName: string | undefined): string => {
   if (!toolName) return 'Tool';
   const normalized = normalizeToolName(toolName);
   switch (normalized) {
     case 'cron':
       return 'Cron';
-    case 'exec':
-    case 'bash':
-    case 'shell':
+    case NormalizedShellToolName.Exec:
+    case NormalizedShellToolName.Bash:
+    case NormalizedShellToolName.Shell:
       return 'Bash';
+    case NormalizedShellToolName.Pwsh:
+      return 'PowerShell';
     case 'read':
     case 'readfile':
       return 'Read';
@@ -175,7 +215,10 @@ export const getToolDisplayName = (toolName: string | undefined): string => {
       return 'Edit';
     case 'multiedit':
       return 'MultiEdit';
-    case 'process':
+    case NormalizedJobToolName.Process:
+    case NormalizedJobToolName.JobOutput:
+    case NormalizedJobToolName.JobList:
+    case NormalizedJobToolName.JobKill:
       return 'Process';
     case 'sessionsspawn':
       return 'Subagent';
@@ -192,7 +235,10 @@ export const getToolDisplayName = (toolName: string | undefined): string => {
 export const isBashLikeToolName = (toolName: string | undefined): boolean => {
   if (!toolName) return false;
   const normalized = normalizeToolName(toolName);
-  return normalized === 'bash' || normalized === 'exec' || normalized === 'shell';
+  return normalized === NormalizedShellToolName.Bash
+    || normalized === NormalizedShellToolName.Exec
+    || normalized === NormalizedShellToolName.Shell
+    || normalized === NormalizedShellToolName.Pwsh;
 };
 
 export const getToolInputString = (
@@ -239,14 +285,28 @@ export const isPlanToolName = (toolName: string | undefined): boolean => (
 );
 
 const PROCESS_OUTPUT_ACTIONS = new Set(['poll', 'log', 'list']);
+const DSH_JOB_OUTPUT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  NormalizedJobToolName.JobOutput,
+  NormalizedJobToolName.JobList,
+]);
+const PROCESS_TOOL_NAMES: ReadonlySet<string> = new Set([
+  NormalizedJobToolName.Process,
+  NormalizedJobToolName.JobOutput,
+  NormalizedJobToolName.JobList,
+  NormalizedJobToolName.JobKill,
+]);
 
 /**
- * A `process` call that only reads what a background command printed
- * (poll/log/list): waiting on a command already on screen, not a new step.
+ * A `process` call (OpenClaw) or `job_output`/`job_list` call (DSH) that only
+ * reads what a background command printed: waiting on a command already on
+ * screen, not a new step.
  */
 export const isProcessOutputCheck = (group: ToolGroupItem): boolean => {
   const rawName = group.toolUse.metadata?.toolName;
-  if (typeof rawName !== 'string' || normalizeToolName(rawName) !== 'process') return false;
+  if (typeof rawName !== 'string') return false;
+  const normalized = normalizeToolName(rawName);
+  if (DSH_JOB_OUTPUT_TOOL_NAMES.has(normalized)) return true;
+  if (normalized !== NormalizedJobToolName.Process) return false;
   const action = getToolInputString(group.toolUse.metadata?.toolInput ?? {}, ['action']);
   return action !== null && PROCESS_OUTPUT_ACTIONS.has(action.trim().toLowerCase());
 };
@@ -411,9 +471,10 @@ export const getToolInputSummary = (
   switch (normalizedToolName) {
     case 'cron':
       return getCronToolSummary(input);
-    case 'bash':
-    case 'exec':
-    case 'shell':
+    case NormalizedShellToolName.Bash:
+    case NormalizedShellToolName.Exec:
+    case NormalizedShellToolName.Shell:
+    case NormalizedShellToolName.Pwsh:
       return getToolInputString(input, ['command', 'cmd', 'script'])
         ?? getStringArray(input.commands);
     case 'read':
@@ -443,15 +504,25 @@ export const getToolInputSummary = (
       const target = getToolInputString(input, ['url', 'name', 'selector', 'text']);
       return [action, target ? truncatePreview(target, 60) : null].filter(Boolean).join(' · ') || null;
     }
-    case 'process': {
+    case NormalizedJobToolName.Process: {
       const action = getToolInputString(input, ['action']);
       const sessionId = getToolInputString(input, ['sessionId', 'session_id']);
       if (action && sessionId) return `${action} · ${sessionId}`;
       return action ?? sessionId;
     }
+    case NormalizedJobToolName.JobOutput: {
+      const jobId = getToolInputString(input, ['job_id', 'jobId']);
+      return jobId ? `output · ${jobId}` : 'output';
+    }
+    case NormalizedJobToolName.JobList:
+      return 'list';
+    case NormalizedJobToolName.JobKill: {
+      const jobId = getToolInputString(input, ['job_id', 'jobId']);
+      return jobId ? `kill · ${jobId}` : 'kill';
+    }
     case 'sessionsspawn': {
-      const spawnAgent = getToolInputString(input, ['agentId', 'agent_id']);
-      const spawnTask = getToolInputString(input, ['task']);
+      const spawnAgent = getToolInputString(input, ['agentId', 'agent_id', 'name']);
+      const spawnTask = getToolInputString(input, ['task', 'description', 'prompt']);
       return [spawnAgent, spawnTask ? truncatePreview(spawnTask) : null].filter(Boolean).join(' · ');
     }
     default:
@@ -622,13 +693,40 @@ export const isModelReconnectMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ModelReconnect
 );
 
+/** Only a notice at the end of this session can resume generation. */
+export const getTurnContinuationMessageId = (session: {
+  messages: readonly CoworkMessage[];
+  messagesOffset?: number;
+  totalMessages?: number;
+}): string | null => {
+  const end = (session.messagesOffset ?? 0) + session.messages.length;
+  if (end < (session.totalMessages ?? end)) return null;
+  let index = session.messages.length - 1;
+  // Switching models appends a divider, but does not resume the failed turn.
+  while (index >= 0 && isModelChangeMessage(session.messages[index])) index--;
+  const last = session.messages[index];
+  if (last?.type !== 'system') return null;
+  if (getGatewayErrorCode(last.metadata)) return last.id;
+  if (index !== session.messages.length - 1) return null;
+  return isModelStreamInterruptedError(last.metadata) || last.metadata?.kind === CoworkSystemMessageKind.OutputLimit
+    ? last.id : null;
+};
+
 export const isContextCompactionMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ContextCompaction
+);
+
+export const isAutoContextCompactionMessage = (message: CoworkMessage): boolean => (
+  isContextCompactionMessage(message) && message.metadata?.mode === ContextCompactionMode.Auto
 );
 
 export const isModelChangeMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ModelChanged
   && !!message.metadata.modelChange
+);
+
+export const isSessionResetMessage = (message: CoworkMessage): boolean => (
+  message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.SessionReset
 );
 
 export const isForkCompactionSummaryMessage = (message: CoworkMessage): boolean => (
@@ -652,6 +750,8 @@ const isRenderableAssistantOrSystemMessage = (message: CoworkMessage): boolean =
     return false;
   }
   if (isModelChangeMessage(message)) return true;
+  if (isSessionResetMessage(message)) return true;
+  if (isContextCompactionMessage(message)) return true;
   if (hasText(message.content) || hasText(message.metadata?.error)) {
     return true;
   }
@@ -883,13 +983,17 @@ export const buildConversationTurns = (
     }
 
     const message = item.message;
-    if (isModelChangeMessage(message)) {
+    if (isModelChangeMessage(message) || isSessionResetMessage(message)) {
       currentTurn = null;
       ensureTurn(message.id).assistantItems.push({ type: 'system', message });
       currentTurn = null;
       continue;
     }
-    if (isContextCompactionMessage(message) && currentTurn?.assistantItems.length) {
+    if (
+      isContextCompactionMessage(message)
+      && !isAutoContextCompactionMessage(message)
+      && currentTurn?.assistantItems.length
+    ) {
       currentTurn = null;
     }
     const turn = ensureTurn(message.id);
@@ -921,6 +1025,15 @@ export const buildConversationTurns = (
   }
 
   if (options.leadingTurnUsage) {
+    const leading = turns[0];
+    const head = leading?.assistantItems[0];
+    const startsAtNotice = head?.type === 'system' && (
+      isModelChangeMessage(head.message) || isSessionResetMessage(head.message)
+      || (isContextCompactionMessage(head.message) && !isAutoContextCompactionMessage(head.message))
+    );
+    if (leading && !leading.userMessage && !startsAtNotice) {
+      leading.presentationId = options.leadingTurnUsage.userMessageId;
+    }
     let finalLeadingTurn: ConversationTurn | null = null;
     for (const turn of turns) {
       if (turn.userMessage) break;
@@ -943,22 +1056,25 @@ export interface MessageModelLabelParts {
   detail: string | null;
 }
 
+const concreteModelId = (value: unknown): string | undefined => {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return id && !parseModelPresetModelId(id) ? id : undefined;
+};
+
+const readMessageModel = (metadata?: CoworkMessageMetadata | null) => {
+  const presetId = parseModelPresetId(metadata?.modelPresetId)
+    ?? parseModelPresetModelId(metadata?.model)
+    ?? parseModelPresetModelId(metadata?.resolvedModelId);
+  const resolved = concreteModelId(metadata?.resolvedModelId);
+  const modelId = (presetId ? resolved : undefined) ?? concreteModelId(metadata?.model) ?? resolved;
+  return { presetId, modelId };
+};
+
 export const getMessageModelLabelParts = (metadata?: CoworkMessageMetadata | null): MessageModelLabelParts | null => {
-  const modelPresetId = parseModelPresetId(metadata?.modelPresetId);
-  const resolved = typeof metadata?.resolvedModelId === 'string' ? metadata.resolvedModelId.trim() : '';
-  if (modelPresetId && resolved && !parseModelPresetModelId(resolved)) {
-    return {
-      name: modelPresetName(modelPresetId),
-      detail: formatModelDisplayName(resolved.split('/').pop() || resolved),
-    };
-  }
-  const model = typeof metadata?.model === 'string' ? metadata.model.trim() : '';
-  const actualModel = model && !parseModelPresetModelId(model) ? model
-    : resolved && !parseModelPresetModelId(resolved) ? resolved : '';
-  if (!actualModel) return null;
-  const label = formatModelDisplayName(actualModel.split('/').pop() || actualModel);
-  const presetId = modelPresetId ?? parseModelPresetModelId(model);
-  return presetId ? { name: modelPresetName(presetId), detail: label } : { name: label, detail: null };
+  const { presetId, modelId } = readMessageModel(metadata);
+  const label = modelId ? formatModelDisplayName(modelId.split('/').pop() || modelId) : null;
+  if (presetId) return { name: modelPresetName(presetId), detail: label };
+  return label ? { name: label, detail: null } : null;
 };
 
 export const getMessageModelLabel = (metadata?: CoworkMessageMetadata | null): string | null => {
@@ -967,24 +1083,28 @@ export const getMessageModelLabel = (metadata?: CoworkMessageMetadata | null): s
   return parts.detail ? `${parts.name}（${parts.detail}）` : parts.name;
 };
 
-/**
- * Desktop turns stamp the selected preset on every message. IM and cron runs
- * resolve the preset inside OpenClaw, so only their user message records it.
- */
-export const withTurnModelPreset = (
+type TurnModelUsage = Pick<CoworkTurnUsage, 'status' | 'models' | 'modelUsage'>;
+
+const readSettledTextModel = (usage?: TurnModelUsage | null): string | undefined => {
+  if (usage?.status !== CoworkTurnUsageStatus.Settled) return undefined;
+  const models = usage.modelUsage?.length
+    ? usage.modelUsage.filter(row => row.type === TurnUsageModelType.Text).map(row => row.model)
+    : usage.models;
+  const concrete = [...new Set(models.map(concreteModelId).filter(id => id !== undefined))];
+  return concrete.length === 1 ? concrete[0] : undefined;
+};
+
+/** Uses the turn's recorded selection for replies that carry no model metadata. */
+export const resolveTurnModelMetadata = (
   assistant: CoworkMessageMetadata | undefined,
   user: CoworkMessageMetadata | null | undefined,
+  usage?: TurnModelUsage | null,
 ): CoworkMessageMetadata | undefined => {
-  const modelPresetId = parseModelPresetId(user?.modelPresetId);
-  if (!assistant || !modelPresetId || parseModelPresetId(assistant.modelPresetId)) return assistant;
-  const hasActualModel = [assistant.model, assistant.resolvedModelId].some(value => (
-    typeof value === 'string' && value.trim() && !parseModelPresetModelId(value)
-  ));
-  return {
-    ...assistant,
-    modelPresetId,
-    ...(hasActualModel ? {} : { resolvedModelId: user?.resolvedModelId }),
-  };
+  const reply = readMessageModel(assistant);
+  const turn = readMessageModel(user);
+  const modelPresetId = reply.presetId ?? turn.presetId ?? undefined;
+  const resolvedModelId = reply.modelId ?? turn.modelId ?? readSettledTextModel(usage);
+  return modelPresetId || resolvedModelId ? { modelPresetId, resolvedModelId } : undefined;
 };
 
 export const messageMetaClassName = (visible: boolean, align: 'left' | 'right' = 'left'): string => [
@@ -1025,6 +1145,8 @@ const readReconnectCount = (value: unknown): string => (
 export const getModelReconnectMessageLabel = (message: CoworkMessage): string => {
   const attempt = readReconnectCount(message.metadata?.attempt);
   const max = readReconnectCount(message.metadata?.maxAttempts);
+  const code = getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode);
+  if (code) return gatewayRetryLabel(message.metadata?.status, code, attempt, max, key => i18nService.t(key));
   switch (message.metadata?.status) {
     case ModelReconnectStatus.Recovered:
       return i18nService.t('coworkModelReconnectRecovered');
@@ -1488,14 +1610,19 @@ export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
   return item.type === 'assistant' && item.message.metadata?.isThinking === true;
 };
 
+const isThinkingConsolidatedItem = (item: ConsolidatedItem): boolean => (
+  item.type === 'assistant' && item.message.metadata?.isThinking === true
+);
+
 /**
- * Work items that only matter while they run: a thought, a wait on a
- * background command's output, an update of the progress card. Once
- * settled they leave a running turn's window (the next step carries on
- * from them), while the full list still has them.
+ * Work items that only matter while they run: a wait on a background
+ * command's output, or an update of the progress card. Once settled they
+ * leave a running turn's window (the next step carries on from them),
+ * while the full list still has them. Settled thoughts stay in the window
+ * as compact one-line disclosures so they never vanish when the next tool
+ * starts.
  */
 export const isTransientActivityItem = (item: ConsolidatedItem): boolean => {
-  if (item.type === 'assistant') return item.message.metadata?.isThinking === true;
   if (item.type !== 'tool_group') return false;
   const rawName = item.group.toolUse.metadata?.toolName;
   return isPlanToolName(typeof rawName === 'string' ? rawName : undefined)
@@ -1508,31 +1635,41 @@ export const ACTIVITY_LIVE_WINDOW_STEPS = 5;
 export type LiveActivityWindow = {
   /** Everything before the window, folded behind one "earlier steps" line. */
   earlier: ActivityChunkEntry[];
-  /** How many steps (not thoughts or waits) that line folds away. */
+  /** How many work steps (not thoughts or waits) that line folds away. */
   earlierStepCount: number;
-  /** The latest steps, then the tail item when it is a transient one. */
+  /** The latest work steps with their thoughts, plus the tail if it is transient. */
   recent: ActivityChunkEntry[];
 };
 
 /**
- * What a running turn's tail run shows: its latest steps, each on its own
- * line as before, with everything older behind a single line so a long run
- * no longer grows without bound. Settled transient items drop out of the
- * window; the tail item always stays, so the line for what the agent is
- * doing right now never disappears.
+ * What a running turn's tail run shows: its latest work steps together with
+ * the thoughts that drove them, while everything older folds behind a single
+ * "earlier steps" line so a long run does not grow without bound. Settled
+ * transient waits/plan updates drop out of the window, while the tail item
+ * always stays so what the agent is doing right now never disappears.
  */
 export const getLiveActivityWindow = (
   entries: ActivityChunkEntry[],
   maxSteps: number = ACTIVITY_LIVE_WINDOW_STEPS,
 ): LiveActivityWindow => {
-  const steps = entries.filter((entry) => !isTransientActivityItem(entry.item));
-  const earlierStepCount = Math.max(0, steps.length - maxSteps);
-  const recent = steps.slice(earlierStepCount);
-  const lastEntry = entries[entries.length - 1];
-  if (lastEntry && isTransientActivityItem(lastEntry.item)) {
-    recent.push(lastEntry);
+  const workSteps = entries.filter(
+    (entry) => !isTransientActivityItem(entry.item) && !isThinkingConsolidatedItem(entry.item),
+  );
+  const earlierStepCount = Math.max(0, workSteps.length - maxSteps);
+  let windowStart = 0;
+  if (earlierStepCount > 0) {
+    windowStart = entries.indexOf(workSteps[earlierStepCount]);
+    // Keep thoughts that directly led into the first visible step attached
+    // to it instead of hiding them behind "earlier steps".
+    while (windowStart > 0 && isThinkingConsolidatedItem(entries[windowStart - 1].item)) {
+      windowStart -= 1;
+    }
   }
-  const earlier = earlierStepCount > 0 ? entries.slice(0, entries.indexOf(recent[0])) : [];
+  const earlier = earlierStepCount > 0 ? entries.slice(0, windowStart) : [];
+  const lastEntry = entries[entries.length - 1];
+  const recent = entries
+    .slice(windowStart)
+    .filter((entry) => !isTransientActivityItem(entry.item) || entry === lastEntry);
   return { earlier, earlierStepCount, recent };
 };
 
@@ -1578,8 +1715,12 @@ export const getTurnAnswerStartIndex = (chunks: ConsolidatedRenderChunk[]): numb
     const chunk = chunks[index - 1];
     if (chunk.kind !== 'item') break;
     const item = chunk.item;
-    // A reconnect row is process detail and folds away with the steps around it.
-    const isAnswerItem = (item.type === 'system' && !isModelReconnectMessage(item.message))
+    // Reconnect and auto-compaction rows are mid-turn process details and fold away with the steps around them.
+    const isAnswerItem = (
+      item.type === 'system'
+      && !isModelReconnectMessage(item.message)
+      && !isAutoContextCompactionMessage(item.message)
+    )
       || (item.type === 'assistant' && item.message.metadata?.isThinking !== true);
     if (!isAnswerItem) break;
     index -= 1;
@@ -1599,6 +1740,56 @@ export const canFoldTurnProcess = (
   chunks: ConsolidatedRenderChunk[],
   answerStartIndex: number,
 ): boolean => answerStartIndex > 0 && answerStartIndex < chunks.length;
+
+/**
+ * Whether a settled activity run should fold behind a summary header.
+ * Folding requires at least two tool/non-thinking steps; runs that contain
+ * only thinking or a single tool step render directly so clicking the tool
+ * opens its detail instead of repeating the same label inside a fold.
+ */
+export const shouldFoldActivityGroup = (items: ConsolidatedItem[]): boolean => {
+  let toolStepCount = 0;
+  for (const item of items) {
+    if (item.type === 'assistant') continue;
+    toolStepCount += 1;
+    if (toolStepCount > 1) return true;
+  }
+  return false;
+};
+
+/**
+ * Strip a leading `<signature>...</signature>` block emitted by some reasoning
+ * models before extracting user-facing preview text.
+ */
+const stripLeadingThinkingSignature = (text: string): string => {
+  if (!text.startsWith('<signature>')) return text;
+  const closingTag = '</signature>';
+  const end = text.indexOf(closingTag, '<signature>'.length);
+  if (end === -1) return '';
+  return text.slice(end + closingTag.length).replace(/^(?:\r?\n)+/, '');
+};
+
+const THINKING_SUMMARY_MAX_CHARS = 160;
+
+/**
+ * Single-line preview for a settled, collapsed thinking row (DSH ReasoningRow
+ * style): the first non-empty line with bold markers and heading hashes stripped.
+ */
+export const getThinkingFirstLineSummary = (content: string): string | null => {
+  const cleaned = stripLeadingThinkingSignature(content);
+  if (!cleaned) return null;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine
+      .replace(/\*\*/g, '')
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (line) {
+      return truncatePreview(line, THINKING_SUMMARY_MAX_CHARS);
+    }
+  }
+  return null;
+};
 
 export type ActivityGroupSummary = {
   stepCount: number;
@@ -1621,7 +1812,7 @@ export const getActivityGroupSummary = (items: ConsolidatedItem[]): ActivityGrou
 
 const READ_TOOL_NAMES = new Set(['read', 'readfile']);
 const WRITE_TOOL_NAMES = new Set(['write', 'writefile']);
-const EDIT_ONLY_TOOL_NAMES = new Set(['edit', 'editfile', 'multiedit']);
+const EDIT_ONLY_TOOL_NAMES = new Set(['edit', 'editfile', 'multiedit', 'applypatch']);
 const EDIT_TOOL_NAMES = new Set([...WRITE_TOOL_NAMES, ...EDIT_ONLY_TOOL_NAMES]);
 
 const getFileBasename = (value: string): string => {
@@ -1634,6 +1825,9 @@ type ActivityCategoryCounts = {
   commands: number;
   reads: number;
   edits: number;
+  modifiedFiles: number;
+  failedEdits: number;
+  incompleteEdits: number;
   tools: number;
   thinking: number;
 };
@@ -1647,7 +1841,10 @@ const isAuxiliaryActivityStep = (item: ConsolidatedItem): boolean => (
 );
 
 const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCounts => {
-  const counts: ActivityCategoryCounts = { commands: 0, reads: 0, edits: 0, tools: 0, thinking: 0 };
+  const counts: ActivityCategoryCounts = {
+    commands: 0, reads: 0, edits: 0, modifiedFiles: 0, failedEdits: 0, incompleteEdits: 0, tools: 0, thinking: 0,
+  };
+  const modifiedFiles = new Set<string>();
   for (const item of items) {
     if (isAuxiliaryActivityStep(item)) continue;
     if (item.type === 'tool_group') {
@@ -1658,7 +1855,16 @@ const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCou
       } else if (READ_TOOL_NAMES.has(normalized)) {
         counts.reads += 1;
       } else if (EDIT_TOOL_NAMES.has(normalized)) {
-        counts.edits += 1;
+        if (item.group.toolResult?.metadata?.isError || item.group.toolResult?.metadata?.error) {
+          counts.failedEdits += 1;
+        } else if (!isToolGroupSettled(item.group)) {
+          counts.incompleteEdits += 1;
+        } else {
+          const path = getToolInputString(item.group.toolUse.metadata?.toolInput ?? {}, FILE_PATH_INPUT_KEYS);
+          if (path) modifiedFiles.add(normalizeFilePathForDedup(path));
+          // Without a path, report an operation rather than guessing a file count.
+          else counts.edits += 1;
+        }
       } else {
         counts.tools += 1;
       }
@@ -1674,6 +1880,7 @@ const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCou
     }
     counts.thinking += 1;
   }
+  counts.modifiedFiles = modifiedFiles.size;
   return counts;
 };
 
@@ -1705,6 +1912,15 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
   }
   if (counts.edits > 0) {
     segments.push(segment(counts.edits, 'coworkActivitySegmentEdit', 'coworkActivitySegmentEdits'));
+  }
+  if (counts.modifiedFiles > 0) {
+    segments.push(segment(counts.modifiedFiles, 'coworkActivitySegmentFileModified', 'coworkActivitySegmentFilesModified'));
+  }
+  if (counts.failedEdits > 0) {
+    segments.push(segment(counts.failedEdits, 'coworkActivitySegmentEditFailed', 'coworkActivitySegmentEditsFailed'));
+  }
+  if (counts.incompleteEdits > 0) {
+    segments.push(i18nService.t('coworkActivityIncompleteEditGeneric'));
   }
   if (counts.tools > 0) {
     segments.push(segment(counts.tools, 'coworkActivitySegmentTool', 'coworkActivitySegmentTools'));
@@ -1959,7 +2175,18 @@ const getWebSearchQuery = (
 ): string | null => {
   if (!toolInput || !isWebSearchToolName(toolName)) return null;
   const query = getToolInputString(toolInput, SEARCH_QUERY_INPUT_KEYS);
-  return query ? truncatePreview(query.replace(/\s+/g, ' ').trim(), ACTIVITY_TARGET_MAX_CHARS) : null;
+  if (query) {
+    return truncatePreview(query.replace(/\s+/g, ' ').trim(), ACTIVITY_TARGET_MAX_CHARS);
+  }
+  if (Array.isArray(toolInput.queries)) {
+    const queries = toolInput.queries
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map(item => item.replace(/\s+/g, ' ').trim());
+    if (queries.length > 0) {
+      return truncatePreview(queries.join(' / '), ACTIVITY_TARGET_MAX_CHARS);
+    }
+  }
+  return null;
 };
 
 const getWebFetchHost = (toolInput: Record<string, unknown> | undefined): string | null => {
@@ -2004,7 +2231,7 @@ const getDescriptiveStepLabel = (group: ToolGroupItem, isLive: boolean): string 
       .replace('{done}', String(doneCount))
       .replace('{total}', String(plan.steps.length));
   }
-  if (normalized === 'process') {
+  if (PROCESS_TOOL_NAMES.has(normalized)) {
     return isProcessOutputCheck(group)
       ? pick('coworkActivityStatusCommandOutput', 'coworkActivityDoneProcessOutput')
       : pick('coworkActivityLiveProcess', 'coworkActivityDoneProcess');
@@ -2065,13 +2292,20 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
     );
   }
   if (isBashLikeToolName(toolName)) return i18nService.t('coworkActivityStatusCommand');
-  if (normalized === 'process') return i18nService.t('coworkActivityStatusCommandOutput');
+  if (PROCESS_TOOL_NAMES.has(normalized)) {
+    return i18nService.t(
+      isProcessOutputCheck(item.group)
+        || (normalized === NormalizedJobToolName.Process && !getToolInputString(toolInput ?? {}, ['action']))
+        ? 'coworkActivityStatusCommandOutput'
+        : 'coworkActivityLiveProcess',
+    );
+  }
   if (READ_TOOL_NAMES.has(normalized)) {
     const path = toolInput ? getToolInputString(toolInput, FILE_PATH_INPUT_KEYS) : null;
     return i18nService.t(isSkillInstructionPath(path) ? 'coworkActivityStatusReadingSkill' : 'coworkActivityStatusReading');
   }
   if (WRITE_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusWriting');
-  if (EDIT_ONLY_TOOL_NAMES.has(normalized) || normalized === 'applypatch') return i18nService.t('coworkActivityStatusEditing');
+  if (EDIT_ONLY_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusEditing');
   if (FILE_SEARCH_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusSearchingFiles');
   if (isWebSearchToolName(toolName)) return i18nService.t('coworkActivityStatusSearchingWeb');
   if (WEB_FETCH_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusFetchingWeb');
@@ -2091,7 +2325,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
 const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
 const SUBAGENT_TOOL_NAMES = new Set(['sessionsspawn', 'sessionsyield', ...SUBAGENT_IO_TOOL_NAMES]);
 
-/** Which icon a step line leads with; thinking lines carry none. */
+/** Which icon a step line leads with. */
 export const getActivityStepKind = (item: ConsolidatedItem): ActivityStepKind => {
   if (item.type === 'assistant') return ActivityStepKind.Thinking;
   if (item.type === 'media_polling_group') return ActivityStepKind.Media;
@@ -2099,9 +2333,9 @@ export const getActivityStepKind = (item: ConsolidatedItem): ActivityStepKind =>
   const rawName = item.group.toolUse.metadata?.toolName;
   const toolName = typeof rawName === 'string' ? rawName : undefined;
   const normalized = toolName ? normalizeToolName(toolName) : '';
-  if (isBashLikeToolName(toolName) || normalized === 'process') return ActivityStepKind.Command;
+  if (isBashLikeToolName(toolName) || PROCESS_TOOL_NAMES.has(normalized)) return ActivityStepKind.Command;
   if (READ_TOOL_NAMES.has(normalized)) return ActivityStepKind.Read;
-  if (EDIT_TOOL_NAMES.has(normalized) || normalized === 'applypatch') return ActivityStepKind.Edit;
+  if (EDIT_TOOL_NAMES.has(normalized)) return ActivityStepKind.Edit;
   if (FILE_SEARCH_TOOL_NAMES.has(normalized) || MEMORY_TOOL_NAMES.has(normalized)) return ActivityStepKind.Search;
   if (
     isWebSearchToolName(toolName)
@@ -2170,6 +2404,14 @@ export const getActivityStepDoneLabel = (item: ConsolidatedItem): string => {
       : i18nService.t(genericKey)
   );
   if (READ_TOOL_NAMES.has(normalized)) return verb('coworkActivityDoneRead', 'coworkActivityDoneReadGeneric');
+  if (EDIT_TOOL_NAMES.has(normalized)) {
+    if (item.group.toolResult?.metadata?.isError || item.group.toolResult?.metadata?.error) {
+      return verb('coworkActivityFailedEdit', 'coworkActivityFailedEditGeneric');
+    }
+    if (!isToolGroupSettled(item.group)) {
+      return verb('coworkActivityIncompleteEdit', 'coworkActivityIncompleteEditGeneric');
+    }
+  }
   if (WRITE_TOOL_NAMES.has(normalized)) return verb('coworkActivityDoneWrite', 'coworkActivityDoneWriteGeneric');
   if (EDIT_ONLY_TOOL_NAMES.has(normalized)) return verb('coworkActivityDoneEdit', 'coworkActivityDoneEditGeneric');
   return i18nService.t('coworkActivityDoneTool').replace('{target}', getToolDisplayName(toolName));

@@ -1,6 +1,7 @@
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { app, BrowserWindow, ipcMain, session, shell } from 'electron';
+import { app, type BrowserWindow, ipcMain, session, shell } from 'electron';
 import fs from 'fs';
+import http from 'http';
 import https from 'https';
 
 import {
@@ -10,7 +11,8 @@ import {
   McpOAuthState,
   type McpOAuthStatusResult,
 } from '../../../shared/mcp/auth';
-import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { isCliConnectorId, WECOM_CONNECTOR_ID } from '../../../shared/mcp/cliConnector';
+import { McpIpcChannel, McpManagedProvider, McpMarketplaceSource, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   getStdioCommandValidationMessage,
   validateStdioCommand,
@@ -20,18 +22,24 @@ import {
   type McpToolDiscoveryResult,
 } from '../../../shared/mcp/toolDiscovery';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
-import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
-import { buildOpenClawMcpServers, safeServerKey } from '../../libs/openclawConfigSync';
+import { NeteaseMail } from '../../../shared/neteaseMail/constants';
+import { t } from '../../i18n';
+import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
+import { untilAborted } from '../../libs/dsh/dshTurnRecovery';
+import { cliAccountConnected, connectCliAccount } from '../../mcp/cliMarketplaceLogin';
 import {
-  clearMcpOAuthCredentialsBestEffort,
-  isMcpOAuthIdentityRemoved,
-  type McpOAuthCliContext,
-  McpOAuthCliError,
-  type McpOAuthCliServer,
-  readMcpOAuthStatuses,
-  runMcpOAuthLogin,
-  runMcpOAuthLogout,
-} from '../../mcp/mcpOAuthCli';
+  getTdxResourceUrl,
+  gitHubInstallationUrl,
+  marketplaceOAuthProvider,
+  PKULAW_RESOURCE,
+  runMarketplaceLogin,
+} from '../../mcp/marketplaceOAuth';
+import {
+  DEFAULT_MCP_OAUTH_CLIENT_ID,
+  type McpOAuthClientCredentials,
+  type McpOAuthManager,
+  type McpOAuthMetadata,
+} from '../../mcp/mcpOAuthManager';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData, McpServerRecord } from '../../mcp/mcpStore';
 import {
@@ -40,63 +48,86 @@ import {
   McpToolDiscoveryTimeoutMs,
   normalizeMcpToolDiscoveryRequest,
 } from '../../mcp/mcpToolDiscovery';
-import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
+import type { NeteaseMailConnection } from '../../mcp/neteaseMailConnection';
+import { NeteaseMailIntegration } from '../../mcp/neteaseMailIntegration';
+import { renderNotionOAuthCallbackPage } from '../../mcp/notionOAuthCallbackPage';
+import { authorizeQichachaBundle } from '../../mcp/qichachaAuthWindow';
+import type { WecomRecoveryStore } from '../../mcp/wecomRecovery';
+import { registerNeteaseMailHandlers } from './neteaseMail';
 
 export interface McpHandlerDeps {
+  wecomRecovery?: WecomRecoveryStore;
+  canViewSession?: (id: string) => boolean;
+  getAuthTokens?: () => { accessToken: string } | null;
+  getToolStatus?: (id: string) => Promise<McpToolStatus>;
+  getAuthSessionKey?: () => string | null;
+  getMainWindow?: () => BrowserWindow | null;
+  mail?: NeteaseMailConnection;
   getMcpRuntime: () => McpRuntime;
-  syncOpenClawConfig: (options: {
-    reason: string;
-    restartGatewayIfRunning?: boolean;
-    expectedImpact?: OpenClawConfigImpact;
-  }) => Promise<{ success: boolean; changed: boolean }>;
-  /** Paths for running `openclaw mcp …`; null when the runtime is not installed. */
-  getOAuthCliContext: () => McpOAuthCliContext | null;
+  getMcpMarketplaceUrl: () => string;
+  fetchMarketplaceText?: (url: string) => Promise<string>;
+  syncDshConfig: (options: { reason: string; waitForMcpServerId?: string }) => Promise<{ success: boolean; changed: boolean }>;
+  getMcpOAuthManager: () => McpOAuthManager | null;
+  isAuthGateBlocked?: () => boolean;
 }
 
 function isOAuthRemoteServer(server: McpServerRecord | null): server is McpServerRecord {
   return Boolean(server && server.transportType !== 'stdio' && server.auth === McpAuthMode.OAuth);
 }
 
-/**
- * The server's openclaw.json entry, built the way config sync writes it, for the
- * CLI's own config. Null when the stored URL is not valid (config sync skips it too).
- */
-function toOAuthCliServer(server: McpServerRecord): McpOAuthCliServer | null {
-  const key = safeServerKey(server.name);
-  const entry = buildOpenClawMcpServers([{
-    name: server.name,
-    transportType: server.transportType,
-    url: server.url,
-    headers: server.headers,
-    auth: McpAuthMode.OAuth,
-  }])[key];
-  return entry ? { key, entry } : null;
+function isMcpOAuthIdentityRemoved(
+  existing: McpServerRecord,
+  patch: Partial<McpServerFormData>,
+): boolean {
+  if (patch.auth !== undefined && patch.auth !== McpAuthMode.OAuth) return true;
+  if (patch.transportType !== undefined && patch.transportType === 'stdio') return true;
+  if (patch.url !== undefined && patch.url !== existing.url) return true;
+  return false;
 }
 
 const INVALID_URL_ERROR = 'MCP server URL must be an absolute HTTP or HTTPS URL.';
+const OAUTH_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
-// In-flight sign-ins by server id. Aborting one kills its `openclaw mcp login`,
-// which also frees the loopback callback port.
 const oauthLoginControllers = new Map<string, AbortController>();
+const cliLogins = new Map<string, AbortController>();
 
 function cancelMcpOAuthLogin(id: string): void {
   oauthLoginControllers.get(id)?.abort();
 }
 
-/** Called on app quit so no `openclaw mcp login` outlives the app holding 127.0.0.1:8989. */
 export function cancelAllMcpOAuthLogins(): void {
   for (const controller of oauthLoginControllers.values()) controller.abort();
+  for (const controller of cliLogins.values()) controller.abort();
 }
 
-function toOAuthFailure(error: unknown, fallback: string): McpOAuthActionResult {
-  if (error instanceof McpOAuthCliError) return { success: false, code: error.code, error: error.message };
-  return { success: false, code: McpOAuthErrorCode.Failed, error: error instanceof Error ? error.message : fallback };
+// Migrate the retired test gateway and clear credentials when switching LobsterAI environments.
+export function syncPkulawEnvironment(runtime: McpRuntime, oauth: McpOAuthManager, environmentChanged = false): void {
+  const store = runtime.getStore();
+  for (const server of store.listServers()) {
+    if (server.registryId !== McpManagedProvider.Pkulaw || (!environmentChanged && server.url === PKULAW_RESOURCE)) continue;
+    cancelMcpOAuthLogin(server.id);
+    oauth.deleteToken(server.id);
+    if (server.url !== PKULAW_RESOURCE) store.updateServer(server.id, { url: PKULAW_RESOURCE });
+  }
 }
 
-// Only http(s) authorization URLs reach the system browser.
+// Keep Tongdaxin's MCP endpoint aligned with testMode and drop cross-environment tokens.
+export function syncTdxEnvironment(runtime: McpRuntime, oauth: McpOAuthManager, environmentChanged = false): void {
+  const expectedUrl = getTdxResourceUrl();
+  const store = runtime.getStore();
+  for (const server of store.listServers()) {
+    if (server.registryId !== McpManagedProvider.Tdx || (!environmentChanged && server.url === expectedUrl)) continue;
+    cancelMcpOAuthLogin(server.id);
+    oauth.deleteToken(server.id);
+    if (server.url !== expectedUrl) store.updateServer(server.id, { url: expectedUrl });
+  }
+}
+
 async function openAuthorizationUrl(url: string): Promise<void> {
   const protocol = new URL(url).protocol;
-  if (protocol !== 'https:' && protocol !== 'http:') throw new Error(`Refusing to open ${protocol} URL`);
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    throw new Error(`Refusing to open ${protocol} URL`);
+  }
   await shell.openExternal(url);
 }
 
@@ -124,19 +155,49 @@ function fetchText(url: string): Promise<string> {
   });
 }
 
-function syncMcpConfig(
-  syncOpenClawConfig: McpHandlerDeps['syncOpenClawConfig'],
-  reason: string,
-): void {
-  syncOpenClawConfig({
-    reason,
-    expectedImpact: OpenClawConfigImpact.Sync,
-  }).catch(err =>
-    console.error('[MCP] config sync error:', err),
-  );
+const MCP_SYNC_AWAIT_TIMEOUT_MS = 5_000;
+
+/**
+ * Serialize MCP config sync calls so rapid create/update/delete/toggle actions
+ * never race and overwrite DSH with stale state. Each returned promise settles
+ * cleanly without unhandled rejections and caps UI wait time.
+ */
+export function createSerializedMcpConfigSync(
+  syncDshConfig: McpHandlerDeps['syncDshConfig'],
+  awaitTimeoutMs = MCP_SYNC_AWAIT_TIMEOUT_MS,
+): (reason: string, requireSuccess?: boolean, waitForMcpServerId?: string) => Promise<void> {
+  let tail: Promise<void> = Promise.resolve();
+  return async (reason: string, requireSuccess = false, waitForMcpServerId?: string): Promise<void> => {
+    const run = tail.then(async () => {
+      try {
+        const result = await syncDshConfig({ reason, ...(waitForMcpServerId ? { waitForMcpServerId } : {}) });
+        if (result && result.success === false) {
+          if (requireSuccess) throw new Error('Could not sync connector to DSH');
+          console.warn(`[MCP] config sync reported failure (reason=${reason})`);
+        }
+      } catch (err) {
+        if (requireSuccess) throw err;
+        console.error(`[MCP] config sync error (reason=${reason}):`, err);
+      }
+    });
+    tail = run.catch(() => {});
+    if (requireSuccess) return run;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        run,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, awaitTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
 }
 
-// Remote MCP probes follow the app's proxy settings, like other main-process fetches.
 const sessionFetch: FetchLike = (url, init) =>
   session.defaultSession.fetch(url instanceof URL ? url.href : url, init);
 
@@ -156,86 +217,205 @@ function normalizeMcpServerInput(data: Partial<McpServerFormData>): Partial<McpS
     if (!normalized.ok) {
       throw new Error(INVALID_URL_ERROR);
     }
-    return { ...data, url: normalized.url };
+    const url = data.registryId === McpManagedProvider.Pkulaw
+      ? PKULAW_RESOURCE
+      : data.registryId === McpManagedProvider.Tdx
+        ? getTdxResourceUrl()
+        : normalized.url;
+    return { ...data, url };
   }
   return data;
 }
 
-const QICHACHA_REGISTRY_ID = 'qichacha';
+/**
+ * Run a browser-based OAuth 2.1 PKCE login flow via an ephemeral loopback HTTP
+ * callback listener and exchange the authorization code through `McpOAuthManager`.
+ */
+interface NativeLoginOptions {
+  oauthManager: McpOAuthManager;
+  serverId: string;
+  serverUrl: string;
+  signal: AbortSignal;
+  openExternal?: (url: string) => Promise<void>;
+  timeoutMs?: number;
+  metadata?: McpOAuthMetadata;
+}
 
-const QICHACHA_MCP_SERVERS: Array<{
-  name: string;
-  description: string;
-  url: string;
-}> = [
-  {
-    name: 'qcc-company',
-    description: 'Qichacha company data MCP server',
-    url: 'https://agent.qcc.com/mcp/company/stream',
-  },
-  {
-    name: 'qcc-risk',
-    description: 'Qichacha risk data MCP server',
-    url: 'https://agent.qcc.com/mcp/risk/stream',
-  },
-  {
-    name: 'qcc-ipr',
-    description: 'Qichacha intellectual property data MCP server',
-    url: 'https://agent.qcc.com/mcp/ipr/stream',
-  },
-  {
-    name: 'qcc-operation',
-    description: 'Qichacha operation data MCP server',
-    url: 'https://agent.qcc.com/mcp/operation/stream',
-  },
-  {
-    name: 'qcc-executive',
-    description: 'Qichacha executive data MCP server',
-    url: 'https://agent.qcc.com/mcp/executive/stream',
-  },
-  {
-    name: 'qcc-history',
-    description: 'Qichacha historical archive data MCP server',
-    url: 'https://agent.qcc.com/mcp/history/stream',
-  },
-];
+export async function runNativeMcpOAuthLogin(options: NativeLoginOptions): Promise<void> {
+  const token = await requestNativeMcpOAuthToken(options);
+  options.signal.throwIfAborted();
+  options.oauthManager.saveToken(token);
+}
 
-function buildQichachaServerData(
-  server: typeof QICHACHA_MCP_SERVERS[number],
-  apiKey: string,
-): McpServerFormData {
-  return {
-    name: server.name,
-    description: server.description,
-    transportType: 'http',
-    url: server.url,
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-    isBuiltIn: true,
-    registryId: QICHACHA_REGISTRY_ID,
+async function requestNativeMcpOAuthToken(options: NativeLoginOptions) {
+  const { oauthManager, serverId, serverUrl } = options;
+  const openExternal = options.openExternal ?? openAuthorizationUrl;
+  const timeoutMs = options.timeoutMs ?? OAUTH_LOGIN_TIMEOUT_MS;
+
+  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]);
+  signal.throwIfAborted();
+  const receivedPage = new URL(serverUrl).origin === 'https://mcp.notion.com'
+    ? await renderNotionOAuthCallbackPage()
+    : '<html><body><h3>Authorization complete. You may close this tab and return to LobsterAI.</h3></body></html>';
+  let expectedState: string | undefined;
+  let resolveCallback!: (params: { code: string; state: string }) => void;
+  let rejectCallback!: (error: Error) => void;
+  const callbackPromise = new Promise<{ code: string; state: string }>((resolve, reject) => {
+    resolveCallback = resolve;
+    rejectCallback = reject;
+  });
+
+  // The listener can be cancelled while discovery or registration is still pending.
+  void callbackPromise.catch(() => {});
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (reqUrl.pathname !== '/oauth/callback') {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
+    const errParam = reqUrl.searchParams.get('error');
+    const code = reqUrl.searchParams.get('code');
+    const state = reqUrl.searchParams.get('state');
+    if (!expectedState || state !== expectedState) {
+      res.writeHead(400);
+      res.end('Invalid authorization state');
+      return;
+    }
+    if (errParam) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>');
+      rejectCallback(new Error(reqUrl.searchParams.get('error_description') || errParam));
+      return;
+    }
+    if (!code || !state) {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body><h3>Missing authorization code or state.</h3></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(receivedPage);
+    resolveCallback({ code, state });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const port = addr && typeof addr !== 'string' ? addr.port : 0;
+  const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
+
+  const onAbort = () => {
+    rejectCallback(new Error(options.signal.aborted ? 'CANCELLED' : 'TIMEOUT'));
   };
+  if (signal.aborted) {
+    server.close();
+    throw new Error('CANCELLED');
+  }
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const metadata = options.metadata ?? await oauthManager.discoverMetadata(serverUrl, signal);
+    if (signal.aborted) throw new Error('CANCELLED');
+
+    let clientCredentials: McpOAuthClientCredentials = { clientId: DEFAULT_MCP_OAUTH_CLIENT_ID };
+    if (metadata.registrationEndpoint) {
+      clientCredentials = await oauthManager.registerDynamicClient({
+        registrationEndpoint: metadata.registrationEndpoint,
+        signal,
+        redirectUri,
+        scope: metadata.defaultScope,
+      });
+      if (signal.aborted) throw new Error('CANCELLED');
+    }
+
+    const pkce = oauthManager.beginPkceFlow({
+      serverId,
+      metadata,
+      redirectUri,
+      clientId: clientCredentials.clientId,
+      clientSecret: clientCredentials.clientSecret,
+      tokenEndpointAuthMethod: clientCredentials.tokenEndpointAuthMethod,
+      scope: metadata.defaultScope,
+      resource: metadata.resource,
+    });
+    expectedState = pkce.state;
+    await openExternal(pkce.authorizationUrl);
+    const { code, state } = await callbackPromise;
+    return await oauthManager.exchangePkceCode(state, code, signal);
+  } finally {
+    if (expectedState) oauthManager.discardPkceFlow(expectedState);
+    signal.removeEventListener('abort', onAbort);
+    server.close();
+  }
 }
 
 export function registerMcpHandlers(deps: McpHandlerDeps): void {
-  const { getMcpRuntime, syncOpenClawConfig, getOAuthCliContext } = deps;
+  const {
+    getMcpRuntime,
+    getMcpMarketplaceUrl,
+    fetchMarketplaceText = fetchText,
+    syncDshConfig,
+    getMcpOAuthManager,
+  } = deps;
+  const syncMcpConfig = createSerializedMcpConfigSync(syncDshConfig);
 
-  /**
-   * Signs out before a server's OAuth identity goes away (delete, rename, URL or
-   * auth change), enabled or not, so its tokens neither linger in OpenClaw's
-   * state nor come back when the same server is added again.
-   */
+  if (deps.mail && deps.getMainWindow) registerNeteaseMailHandlers(deps.getMainWindow, new NeteaseMailIntegration(deps.mail));
   const clearOAuthCredentials = async (server: McpServerRecord): Promise<void> => {
+    if (server.registryId === NeteaseMail.RegistryId && deps.mail) await deps.mail.clearCredentials();
     cancelMcpOAuthLogin(server.id);
-    const context = getOAuthCliContext();
-    const cliServer = toOAuthCliServer(server);
-    if (!context || !cliServer) return;
-    await clearMcpOAuthCredentialsBestEffort({ context, server: cliServer });
+    getMcpOAuthManager()?.deleteToken(server.id);
   };
+
+  const recovery = deps.wecomRecovery;
+  ipcMain.handle(McpIpcChannel.WecomRecovery, () => {
+    const state = recovery?.snapshot();
+    return {
+      expired: state?.expired ?? false,
+      tasks: state?.tasks.filter(task => deps.canViewSession?.(task.sessionId)) ?? [],
+    };
+  });
+  ipcMain.handle(McpIpcChannel.CancelCli, (_, id: string) => cliLogins.get(id)?.abort());
+  ipcMain.handle(McpIpcChannel.CliAccountConnected, (_, id: string) =>
+    isCliConnectorId(id) && !(id === WECOM_CONNECTOR_ID && recovery?.snapshot().expired) && cliAccountConnected(id));
+  ipcMain.handle(McpIpcChannel.ConnectCli, async (event, id: string, restartInstall?: boolean) => {
+    if (!isCliConnectorId(id) || id === 'baidu-drive') throw new Error('Unknown CLI connector');
+    const scope = recovery?.scope();
+    const authSession = deps.getAuthSessionKey?.();
+    const needsScan = id === WECOM_CONNECTOR_ID && (restartInstall === true || recovery?.snapshot().expired === true);
+    const previous = cliLogins.get(id);
+    if (previous && !previous.signal.aborted) throw new Error('授权正在进行中');
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    event.sender.once('destroyed', cancel);
+    cliLogins.set(id, controller);
+    try {
+      await connectCliAccount(id, AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]), stage => {
+        if (!event.sender.isDestroyed()) event.sender.send(McpIpcChannel.CliConnectProgress, { id, stage });
+      }, needsScan);
+      controller.signal.throwIfAborted();
+      if (needsScan) {
+        if (recovery?.scope() !== scope || deps.getAuthSessionKey?.() !== authSession) throw new Error(t('authAccountChanged'));
+        recovery?.verified();
+      }
+    } finally {
+      event.sender.removeListener('destroyed', cancel);
+      if (cliLogins.get(id) === controller) cliLogins.delete(id);
+    }
+  });
+
+  const getToolStatus = (id: string) => deps.getToolStatus?.(id) ?? McpToolStatus.Unavailable;
+  ipcMain.handle(McpIpcChannel.ToolStatus, (_, id: string) => getToolStatus(id));
+  ipcMain.handle(McpIpcChannel.ToolsReady, async (_, id: string) => await getToolStatus(id) === McpToolStatus.Ready);
 
   ipcMain.handle(McpIpcChannel.List, () => {
     try {
-      const servers = getMcpRuntime().getStore().listServers();
+      const servers = getMcpRuntime().getDisplayServers();
       return { success: true, servers };
     } catch (error) {
       return {
@@ -267,15 +447,21 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       },
     ) => {
       try {
+        if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
         const mcpRuntime = getMcpRuntime();
         const normalizedData = normalizeMcpServerInput(data as McpServerFormData) as McpServerFormData;
-        const server = mcpRuntime.getStore().createServer(normalizedData);
+        // Multiple renderer windows may request the same marketplace installation.
+        const store = mcpRuntime.getStore();
+        if (marketplaceOAuthProvider(normalizedData.registryId)
+          && store.listServers().some(server => server.registryId === normalizedData.registryId)) {
+          return { success: true, servers: mcpRuntime.getDisplayServers() };
+        }
+        const server = store.createServer(normalizedData);
         if (server.enabled) {
           mcpRuntime.ensureLaunchResolution(server.id, 'mcp-server-created');
         }
-        const servers = mcpRuntime.getStore().listServers();
-        syncMcpConfig(syncOpenClawConfig, 'mcp-server-created');
-        return { success: true, servers };
+        await syncMcpConfig('mcp-server-created');
+        return { success: true, servers: mcpRuntime.getDisplayServers() };
       } catch (error) {
         return {
           success: false,
@@ -308,6 +494,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       },
     ) => {
       try {
+        if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
         const mcpRuntime = getMcpRuntime();
         const normalizedData = normalizeMcpServerInput(data as Partial<McpServerFormData>);
         const existing = mcpRuntime.getStore().getServer(id);
@@ -318,9 +505,8 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         if (server?.enabled) {
           mcpRuntime.ensureLaunchResolution(server.id, 'mcp-server-updated');
         }
-        const servers = mcpRuntime.getStore().listServers();
-        syncMcpConfig(syncOpenClawConfig, 'mcp-server-updated');
-        return { success: true, servers };
+        await syncMcpConfig('mcp-server-updated');
+        return { success: true, servers: mcpRuntime.getDisplayServers() };
       } catch (error) {
         return {
           success: false,
@@ -331,14 +517,14 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   );
 
   ipcMain.handle(McpIpcChannel.Delete, async (_event, id: string) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const mcpRuntime = getMcpRuntime();
       const existing = mcpRuntime.getStore().getServer(id);
       if (isOAuthRemoteServer(existing)) await clearOAuthCredentials(existing);
       mcpRuntime.getStore().deleteServer(id);
-      const servers = mcpRuntime.getStore().listServers();
-      syncMcpConfig(syncOpenClawConfig, 'mcp-server-deleted');
-      return { success: true, servers };
+      await syncMcpConfig('mcp-server-deleted');
+      return { success: true, servers: mcpRuntime.getDisplayServers() };
     } catch (error) {
       return {
         success: false,
@@ -348,8 +534,10 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.DeleteByRegistryId, async (_event, registryId: string) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const normalizedRegistryId = registryId.trim();
+      if (normalizedRegistryId === McpManagedProvider.Qichacha) cancelMcpOAuthLogin(normalizedRegistryId);
       if (!normalizedRegistryId) {
         throw new Error('MCP registry id is required');
       }
@@ -362,9 +550,8 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         if (isOAuthRemoteServer(server)) await clearOAuthCredentials(server);
         store.deleteServer(server.id);
       }
-      const servers = store.listServers();
-      syncMcpConfig(syncOpenClawConfig, 'mcp-registry-deleted');
-      return { success: true, servers };
+      await syncMcpConfig('mcp-registry-deleted');
+      return { success: true, servers: mcpRuntime.getDisplayServers() };
     } catch (error) {
       return {
         success: false,
@@ -374,18 +561,18 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.SetEnabled, async (_event, options: { id: string; enabled: boolean }) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const mcpRuntime = getMcpRuntime();
       mcpRuntime.getStore().setEnabled(options.id, options.enabled);
       if (options.enabled) {
         mcpRuntime.ensureLaunchResolution(options.id, 'mcp-server-enabled');
       } else {
-        // A disabled server shows no sign-in, so do not leave one waiting on the browser.
         cancelMcpOAuthLogin(options.id);
+        if (mcpRuntime.getStore().getServer(options.id)?.registryId === NeteaseMail.RegistryId) deps.mail?.invalidateConfirmations();
       }
-      const servers = mcpRuntime.getStore().listServers();
-      syncMcpConfig(syncOpenClawConfig, 'mcp-server-toggled');
-      return { success: true, servers };
+      await syncMcpConfig('mcp-server-toggled');
+      return { success: true, servers: mcpRuntime.getDisplayServers() };
     } catch (error) {
       return {
         success: false,
@@ -397,8 +584,10 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(
     McpIpcChannel.SetEnabledByRegistryId,
     async (_event, options: { registryId: string; enabled: boolean }) => {
+      if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
       try {
         const normalizedRegistryId = options.registryId.trim();
+        if (!options.enabled && normalizedRegistryId === McpManagedProvider.Qichacha) cancelMcpOAuthLogin(normalizedRegistryId);
         if (!normalizedRegistryId) {
           throw new Error('MCP registry id is required');
         }
@@ -413,11 +602,11 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
             mcpRuntime.ensureLaunchResolution(server.id, 'mcp-registry-enabled');
           } else {
             cancelMcpOAuthLogin(server.id);
+            if (normalizedRegistryId === NeteaseMail.RegistryId) deps.mail?.invalidateConfirmations();
           }
         }
-        const servers = store.listServers();
-        syncMcpConfig(syncOpenClawConfig, 'mcp-registry-toggled');
-        return { success: true, servers };
+        await syncMcpConfig('mcp-registry-toggled');
+        return { success: true, servers: mcpRuntime.getDisplayServers() };
       } catch (error) {
         return {
           success: false,
@@ -431,9 +620,8 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     try {
       const mcpRuntime = getMcpRuntime();
       await mcpRuntime.getLaunchResolverManager().retry(id);
-      const servers = mcpRuntime.getStore().listServers();
-      syncMcpConfig(syncOpenClawConfig, 'mcp-launch-manual-retry');
-      return { success: true, servers };
+      await syncMcpConfig('mcp-launch-manual-retry');
+      return { success: true, servers: mcpRuntime.getDisplayServers() };
     } catch (error) {
       return {
         success: false,
@@ -455,6 +643,23 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         : McpToolDiscoveryTimeoutMs.Remote;
       try {
         const launch = await getMcpRuntime().resolveToolDiscoveryLaunch(request);
+        if (launch.transportType !== 'stdio' && request.serverId) {
+          const saved = getMcpRuntime().getStore().getServer(request.serverId);
+          if (isOAuthRemoteServer(saved) && saved.registryId !== NeteaseMail.RegistryId) {
+            const authHeaders = await getMcpOAuthManager()
+              ?.resolveAuthorizationHeaders(saved.id)
+              .catch((): null => null);
+            if (authHeaders) {
+              const mergedHeaders: Record<string, string> = { ...(launch.headers ?? {}) };
+              for (const key of Object.keys(mergedHeaders)) {
+                if (key.toLowerCase() === 'authorization') {
+                  delete mergedHeaders[key];
+                }
+              }
+              launch.headers = { ...mergedHeaders, ...authHeaders };
+            }
+          }
+        }
         const tools = await discoverMcpTools(launch, {
           timeoutMs,
           fetch: sessionFetch,
@@ -470,7 +675,6 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
             McpToolDiscoveryErrorCode.Failed,
             error instanceof Error ? error.message : String(error),
           );
-        // First line only: the rest is the server's stderr, which may echo secrets.
         console.warn(
           `[MCP] tool discovery failed for "${request.name}" (${request.transportType}, ${failure.code}) after ${Date.now() - startedAt}ms: ${failure.message.split('\n')[0].slice(0, 300)}`,
         );
@@ -485,51 +689,55 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   );
 
   ipcMain.handle(McpIpcChannel.ConnectQichacha, async (event) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
+    const oauthManager = getMcpOAuthManager();
+    if (!oauthManager) return { success: false, error: 'MCP OAuth is unavailable' };
+    const id = McpManagedProvider.Qichacha;
+    if (oauthLoginControllers.has(id)) return { success: false, error: 'Sign-in is already in progress' };
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    oauthLoginControllers.set(id, controller);
+    event.sender.once('destroyed', cancel);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(OAUTH_LOGIN_TIMEOUT_MS)]);
     try {
-      const ownerWindow = BrowserWindow.fromWebContents(event.sender);
-      const apiKey = await startQichachaMcpApiKeyLogin(ownerWindow);
-      const mcpRuntime = getMcpRuntime();
-      const store = mcpRuntime.getStore();
-      const existingServers = store.listServers();
-
-      for (const qichachaServer of QICHACHA_MCP_SERVERS) {
-        const data = buildQichachaServerData(qichachaServer, apiKey);
-        const existing = existingServers.find(server =>
-          server.registryId === QICHACHA_REGISTRY_ID
-          && server.name === qichachaServer.name,
-        );
-        if (existing) {
-          store.updateServer(existing.id, data);
-        } else {
-          store.createServer(data);
-        }
+      const runtime = getMcpRuntime();
+      await authorizeQichachaBundle(deps.getMainWindow?.(), runtime.getStore(), oauthManager, signal);
+      const syncSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      try {
+        await untilAborted(syncMcpConfig('qichacha-mcp-connected', true), syncSignal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn('[QichachaMCP] Saved grant but runtime configuration sync did not complete');
+        return { success: false, error: t('mcpQichachaSyncFailed') };
       }
-
-      const servers = store.listServers();
-      syncMcpConfig(syncOpenClawConfig, 'qichacha-mcp-connected');
-      return { success: true, servers };
+      return { success: true, servers: runtime.getDisplayServers() };
     } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to connect Qichacha MCP',
-      };
+      console.warn('[QichachaMCP] Connection ended before completion', signal.aborted ? 'aborted' : 'failed');
+      const reason = signal.aborted ? signal.reason : error;
+      const message = reason instanceof Error && reason.name === 'TimeoutError' ? t('mcpQichachaTimeout')
+        : reason instanceof Error ? reason.message : t('mcpQichachaPageFailed');
+      return { success: false, error: message };
+    } finally {
+      event.sender.removeListener('destroyed', cancel);
+      oauthLoginControllers.delete(id);
     }
   });
 
   ipcMain.handle(McpIpcChannel.OAuthLogin, async (_event, id: string): Promise<McpOAuthActionResult> => {
     const server = getMcpRuntime().getStore().getServer(id);
-    if (!isOAuthRemoteServer(server)) {
+    if (!isOAuthRemoteServer(server) || server.registryId === NeteaseMail.RegistryId) {
       return { success: false, code: McpOAuthErrorCode.NotOAuthServer, error: 'This MCP server does not use OAuth.' };
     }
     if (!server.enabled) {
       return { success: false, code: McpOAuthErrorCode.Failed, error: 'Enable the MCP server before signing in.' };
     }
-    const context = getOAuthCliContext();
-    if (!context) {
-      return { success: false, code: McpOAuthErrorCode.RuntimeUnavailable, error: 'OpenClaw runtime is not ready.' };
+    if (!server.url) {
+      return { success: false, code: McpOAuthErrorCode.Failed, error: INVALID_URL_ERROR };
     }
-    const cliServer = toOAuthCliServer(server);
-    if (!cliServer) return { success: false, code: McpOAuthErrorCode.Failed, error: INVALID_URL_ERROR };
+    const oauthManager = getMcpOAuthManager();
+    if (!oauthManager) {
+      return { success: false, code: McpOAuthErrorCode.RuntimeUnavailable, error: 'MCP OAuth manager is not initialized.' };
+    }
     if (oauthLoginControllers.has(id)) {
       return {
         success: false,
@@ -540,19 +748,54 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     const controller = new AbortController();
     oauthLoginControllers.set(id, controller);
     try {
-      // The CLI runs against its own config, so this needs neither a configured
-      // model nor the gateway to have loaded the just-saved server yet. The token
-      // is keyed by name + URL, so the gateway uses it once its config lists the server.
-      await runMcpOAuthLogin({ context, server: cliServer, openExternal: openAuthorizationUrl, signal: controller.signal });
+      const provider = marketplaceOAuthProvider(server.registryId);
+      if (provider) {
+        if (server.url !== provider.resource) throw new Error('Invalid marketplace MCP endpoint');
+        const sessionKey = deps.getAuthSessionKey?.();
+        const getAccessToken = () => sessionKey && deps.getAuthSessionKey?.() === sessionKey
+          ? deps.getAuthTokens?.()?.accessToken : undefined;
+        if (!getAccessToken()) throw new Error(`请先登录 LobsterAI，再连接${provider.name}`);
+        await runMarketplaceLogin({
+          provider,
+          oauthManager, serverId: id, getAccessToken, signal: controller.signal, openExternal: openAuthorizationUrl,
+          fetch: sessionFetch,
+        });
+        try {
+          if (!getAccessToken() || controller.signal.aborted) throw new Error('CANCELLED');
+          await syncMcpConfig('mcp-oauth-authorized', true, provider.id === McpManagedProvider.Pkulaw ? id : undefined);
+          if (!getAccessToken() || controller.signal.aborted) throw new Error('CANCELLED');
+        } catch (error) {
+          oauthManager.deleteToken(id);
+          await syncMcpConfig('mcp-oauth-sync-failed');
+          throw error;
+        }
+      } else {
+        await runNativeMcpOAuthLogin({
+          oauthManager, serverId: id, serverUrl: server.url, signal: controller.signal,
+        });
+        await syncMcpConfig('mcp-oauth-authorized');
+      }
       return { success: true, state: McpOAuthState.Authorized };
     } catch (error) {
-      if (!(error instanceof McpOAuthCliError && error.code === McpOAuthErrorCode.Cancelled)) {
-        console.warn('[MCP] OAuth sign-in failed:', error instanceof Error ? error.message : error);
+      const msg = error instanceof Error ? error.message : String(error);
+      if (controller.signal.aborted || msg === 'CANCELLED') {
+        return { success: false, code: McpOAuthErrorCode.Cancelled, error: 'Sign-in cancelled.' };
       }
-      return toOAuthFailure(error, 'Failed to sign in to the MCP server');
+      if (msg === 'TIMEOUT') {
+        return { success: false, code: McpOAuthErrorCode.Timeout, error: 'OAuth sign-in timed out.' };
+      }
+      console.warn('[MCP] OAuth sign-in failed:', msg);
+      return { success: false, code: McpOAuthErrorCode.Failed, error: msg };
     } finally {
       oauthLoginControllers.delete(id);
     }
+  });
+
+  ipcMain.handle(McpIpcChannel.ManageGitHubRepositories, async (_event, id: string): Promise<void> => {
+    const server = getMcpRuntime().getStore().getServer(id);
+    const slug = getMcpOAuthManager()?.getToken(id)?.githubAppSlug;
+    if (server?.registryId !== 'connector-github' || !slug) throw new Error('请先连接 GitHub App');
+    await openAuthorizationUrl(gitHubInstallationUrl(slug));
   });
 
   ipcMain.handle(McpIpcChannel.OAuthCancel, (_event, id: string): boolean => {
@@ -564,80 +807,65 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
   ipcMain.handle(McpIpcChannel.OAuthLogout, async (_event, id: string): Promise<McpOAuthActionResult> => {
     const server = getMcpRuntime().getStore().getServer(id);
-    if (!isOAuthRemoteServer(server)) {
+    if (!isOAuthRemoteServer(server) || server.registryId === NeteaseMail.RegistryId) {
       return { success: false, code: McpOAuthErrorCode.NotOAuthServer, error: 'This MCP server does not use OAuth.' };
     }
-    const context = getOAuthCliContext();
-    if (!context) {
-      return { success: false, code: McpOAuthErrorCode.RuntimeUnavailable, error: 'OpenClaw runtime is not ready.' };
+    const oauthManager = getMcpOAuthManager();
+    if (!oauthManager) {
+      return { success: false, code: McpOAuthErrorCode.RuntimeUnavailable, error: 'MCP OAuth manager is not initialized.' };
     }
-    // Disabled servers show no OAuth state (see OAuthStatus), so there is nothing to sign out of.
-    if (!server.enabled) {
-      return { success: false, code: McpOAuthErrorCode.ServerNotLoaded, error: 'Enable the MCP server before signing out.' };
-    }
-    const cliServer = toOAuthCliServer(server);
-    if (!cliServer) return { success: false, code: McpOAuthErrorCode.Failed, error: INVALID_URL_ERROR };
-    try {
-      await runMcpOAuthLogout({ context, server: cliServer });
-      return { success: true, state: McpOAuthState.RequiresAuthorization };
-    } catch (error) {
-      return toOAuthFailure(error, 'Failed to sign out of the MCP server');
-    }
+    cancelMcpOAuthLogin(server.id);
+    oauthManager.deleteToken(server.id);
+    await syncMcpConfig('mcp-oauth-logout');
+    return { success: true, state: McpOAuthState.RequiresAuthorization };
   });
 
   ipcMain.handle(McpIpcChannel.OAuthStatus, async (): Promise<McpOAuthStatusResult> => {
-    const servers = getMcpRuntime().getStore().listServers().filter(isOAuthRemoteServer);
+    const servers = getMcpRuntime().getStore().listServers().filter(server => isOAuthRemoteServer(server) && server.registryId !== NeteaseMail.RegistryId);
     if (servers.length === 0) return { success: true, states: {} };
-    // Disabled servers are not loaded by OpenClaw, so they show no OAuth state.
-    const cliServers = servers
-      .filter(server => server.enabled)
-      .map(toOAuthCliServer)
-      .filter((server): server is McpOAuthCliServer => server !== null);
-    let byKey: Record<string, McpOAuthState> = {};
-    if (cliServers.length > 0) {
-      const context = getOAuthCliContext();
-      if (!context) return { success: false, error: 'OpenClaw runtime is not ready.' };
-      try {
-        byKey = await readMcpOAuthStatuses({ context, servers: cliServers });
-      } catch (error) {
-        return { success: false, error: error instanceof Error ? error.message : 'Failed to read MCP OAuth status' };
+    const oauthManager = getMcpOAuthManager();
+    const states: Record<string, McpOAuthState> = {};
+    let refreshedAny = false;
+    for (const server of servers) {
+      if (!server.enabled || !oauthManager) {
+        states[server.id] = McpOAuthState.Unknown;
+        continue;
       }
+      const status = await oauthManager.checkAuthorizationStatus(server.id);
+      if (status.refreshed) refreshedAny = true;
+      states[server.id] = status.authorized
+        ? McpOAuthState.Authorized
+        : McpOAuthState.RequiresAuthorization;
     }
-    const states = Object.fromEntries(
-      servers.map(server => [
-        server.id,
-        server.enabled ? byKey[safeServerKey(server.name)] ?? McpOAuthState.Unknown : McpOAuthState.Unknown,
-      ]),
-    );
+    if (refreshedAny) {
+      await syncMcpConfig('mcp-oauth-refreshed');
+    }
     return { success: true, states };
   });
 
   ipcMain.handle(McpIpcChannel.FetchMarketplace, async () => {
-    // Development only: preview catalog edits (e.g. new connectors) from a local
-    // file shaped like the server's data.value, before ops publishes them.
     const localCatalogPath = app.isPackaged ? '' : process.env.LOBSTERAI_MCP_MARKETPLACE_FILE?.trim();
     if (localCatalogPath) {
       try {
         const marketplace = JSON.parse(await fs.promises.readFile(localCatalogPath, 'utf8'));
-        console.log(`[MCP] using local marketplace catalog from LOBSTERAI_MCP_MARKETPLACE_FILE`);
-        return { success: true, data: marketplace };
+        console.log('[MCP] using local marketplace catalog from LOBSTERAI_MCP_MARKETPLACE_FILE');
+        return { success: true, data: marketplace, source: McpMarketplaceSource.LocalFile };
       } catch (error) {
         console.error('[MCP] failed to read LOBSTERAI_MCP_MARKETPLACE_FILE:', error);
         return { success: false, error: error instanceof Error ? error.message : 'Failed to read local marketplace' };
       }
     }
-    const url = app.isPackaged
-      ? 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/prod/mcp-marketplace'
-      : 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/test/mcp-marketplace';
+    const url = getMcpMarketplaceUrl();
+    console.log(`[MCP] fetching marketplace from: ${url}`);
     try {
-      const data = await fetchText(url);
+      const data = await fetchMarketplaceText(url);
       const json = JSON.parse(data);
       const value = json?.data?.value;
       if (!value) {
         return { success: false, error: 'Invalid response: missing data.value' };
       }
       const marketplace = typeof value === 'string' ? JSON.parse(value) : value;
-      return { success: true, data: marketplace };
+      return { success: true, data: marketplace, source: McpMarketplaceSource.Remote };
     } catch (error) {
       return {
         success: false,

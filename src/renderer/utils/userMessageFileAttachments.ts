@@ -5,8 +5,12 @@
  * appends machine-generated lines like "输入文件: /abs/path" to the prompt text.
  * This module parses those lines back out at render time so the UI can show
  * clickable attachment cards instead of raw path text.
- * DISPLAY ONLY — does not affect what was sent to the AI model.
+ * Copying a message also uses this format to keep paths together at the end.
  */
+
+import { extractPastedTextBlocks } from '../../shared/cowork/pastedText';
+import type { CoworkMessageMetadata } from '../types/cowork';
+import { parseUserMessageForDisplay } from './userMessageDisplay';
 
 // Labels ever produced by the payload builder (i18n `inputFileLabel` /
 // `inputFolderLabel`, plus the pre-i18n hardcoded value). Longest-first so
@@ -49,17 +53,7 @@ function normalizePathKey(rawPath: string): string {
     : normalized;
 }
 
-/**
- * Splits the machine-generated trailing attachment block out of a user
- * message. Attachment-looking text in the body is intentionally preserved.
- */
-export function extractUserMessageFileAttachments(
-  content: string,
-): ExtractedUserMessageFileAttachments {
-  if (!content) {
-    return { text: content, attachments: [] };
-  }
-
+function parseTrailingAttachmentLines(content: string) {
   const parsedLines: Array<{ label: string; path: string }> = [];
   const lines = content.split('\n');
   let attachmentStart = lines.length;
@@ -69,6 +63,45 @@ export function extractUserMessageFileAttachments(
     parsedLines.push({ label: match[1], path: match[2].trim() });
     attachmentStart = index;
   }
+  return { lines, attachmentStart, parsedLines };
+}
+
+/** Keep filename-only fallbacks before the path block, so all valid paths still parse on resend. */
+export function appendCopiedMessageFiles(
+  content: string,
+  files: { path?: string; name: string }[],
+  fileLabel: string,
+): string {
+  if (!files.length) return content;
+  const { lines, attachmentStart, parsedLines } = parseTrailingAttachmentLines(content);
+  const seen = new Set(parsedLines.map(item => normalizePathKey(item.path)));
+  const names: string[] = [];
+  const paths: string[] = [];
+  for (const { path, name } of files) {
+    if (!path) {
+      if (name) names.push(`${fileLabel}: ${name}`);
+      continue;
+    }
+    const key = normalizePathKey(path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    paths.push(`${fileLabel}: ${path}`);
+  }
+  if (parsedLines.length) {
+    lines.splice(attachmentStart, 0, ...names);
+    return [...lines, ...paths].join('\n');
+  }
+  return [content, names.join('\n'), paths.join('\n')].filter(Boolean).join('\n\n');
+}
+
+/**
+ * Splits the machine-generated trailing attachment block out of a user
+ * message. Attachment-looking text in the body is intentionally preserved.
+ */
+export function extractUserMessageFileAttachments(
+  content: string,
+): ExtractedUserMessageFileAttachments {
+  const { lines, attachmentStart, parsedLines } = parseTrailingAttachmentLines(content);
   if (parsedLines.length === 0) {
     return { text: content, attachments: [] };
   }
@@ -91,4 +124,56 @@ export function extractUserMessageFileAttachments(
     text: lines.slice(0, attachmentStart).join('\n').trim(),
     attachments,
   };
+}
+
+// InputPreparationService appends one JSON-quoted file reference per paragraph.
+// Parse only its trailing block and local cache paths, including in saved chats.
+const REMOTE_REFERENCE = /^\[File: ("(?:[^"\\]|\\.)*")\](?: ("(?:[^"\\]|\\.)*"))?$/u;
+const REMOTE_CACHE_FILE = /^(?:\/|[a-z]:\/).*\/remote-inputs\/[a-f0-9]{64}\/[a-f0-9-]{36}\/[a-f0-9-]{36}(?:\.[a-z0-9.]*)?$/iu;
+
+export function extractRemoteMessageFileAttachments(content: string): ExtractedUserMessageFileAttachments {
+  const attachments: UserMessageFileAttachment[] = [];
+  if (!content.includes('[File: "')) return { text: content, attachments };
+
+  const paragraphs = content.split(/\r?\n\r?\n/u);
+  const imageFallbacks: string[] = [];
+  let start = paragraphs.length;
+  while (start > 0) {
+    const paragraph = paragraphs[start - 1];
+    const reference = REMOTE_REFERENCE.exec(paragraph);
+    if (!reference) break;
+    try {
+      const name: string = JSON.parse(reference[1]);
+      if (reference[2]) {
+        const path: string = JSON.parse(reference[2]);
+        if (!REMOTE_CACHE_FILE.test(path.replace(/\\/gu, '/'))) break;
+        attachments.push({ name, path, isDirectory: false });
+      } else {
+        // An oversized image without a thumbnail still needs its visible filename.
+        imageFallbacks.push(paragraph);
+      }
+    } catch {
+      break;
+    }
+    start--;
+  }
+  if (!attachments.length) return { text: content, attachments };
+  return {
+    text: [...paragraphs.slice(0, start), ...imageFallbacks.reverse()].join('\n\n'),
+    attachments: attachments.reverse(),
+  };
+}
+
+export function getUserMessageDisplayParts(content: string, metadata?: CoworkMessageMetadata) {
+  const isRemote = Boolean(metadata?.remoteCommandId) || metadata?.isForkedRemoteUserMessage === true;
+  const remote = isRemote ? extractRemoteMessageFileAttachments(content) : { text: content, attachments: [] };
+  const { text, blocks } = extractPastedTextBlocks(remote.text);
+  const displayText = parseUserMessageForDisplay(text, {
+    localMediaAttachments: Array.isArray(metadata?.localMediaAttachments) ? metadata.localMediaAttachments : [],
+  });
+  // A remote file's caption is user-authored, even if its last line quotes a desktop file label.
+  const files = remote.attachments.length
+    ? { text: displayText, attachments: remote.attachments }
+    : extractUserMessageFileAttachments(displayText);
+  return { ...files, pastedTexts: blocks };
 }

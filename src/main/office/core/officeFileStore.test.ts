@@ -72,6 +72,21 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
   });
   afterEach(async () => { await fs.rm(directory, { recursive: true, force: true }); });
 
+  test('owner handles and pending file opens expire on account transition', async () => {
+    let epoch = 0;
+    store = new OfficeFileStore(kit.format, drafts(), () => {
+      const captured = epoch;
+      return { assertAllowed() { if (captured !== epoch) throw new Error('Account changed'); } };
+    });
+    opened = unwrap(await store.open(1, filePath));
+    const stale = store.open(1, filePath);
+    epoch++;
+    expect((await stale).success).toBe(false);
+    expect((await store.read(1, opened.sessionId)).success).toBe(false);
+    expect((await store.save(1, write(await kit.variant('换账号'), 1))).success).toBe(false);
+    expect(unwrap(await store.open(1, filePath)).sessionId).not.toBe(opened.sessionId);
+  });
+
   test('opening leaves the file alone; canonical aliases share an owner handle', async () => {
     const before = await fs.readFile(filePath);
     expect(opened.version).toBe(hash(before));
@@ -84,17 +99,16 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
     expect((await fs.readdir(directory)).sort()).toEqual([`alias${extension}`, `报告${extension}`].sort());
   });
 
-  test('atomic save keeps the mode, copies the original once and retries idempotently', async () => {
+  test('atomic save keeps the mode and retries idempotently', async () => {
     await fs.chmod(filePath, 0o640);
     const bytes = await kit.variant('已保存的编辑');
     unwrap(await store.checkpoint(1, write(bytes, 1)));
     const receipt = unwrap(await store.save(1, write(bytes, 1)));
     expect(receipt.version).toBe(hash(bytes));
-    expect(hash(await fs.readFile(receipt.originalCopyPath!))).toBe(opened.version);
     expect(await fs.readFile(filePath)).toEqual(Buffer.from(bytes));
     expect((await fs.stat(filePath)).mode & 0o777).toBe(0o640);
     expect(unwrap(await store.save(1, write(bytes, 1))).version).toBe(hash(bytes));
-    expect(await fs.readdir(drafts())).toEqual(['originals']);
+    expect(await fs.readdir(drafts())).toEqual([]);
     expect((await fs.readdir(directory)).some(name => name.endsWith('.tmp'))).toBe(false);
   });
 

@@ -1,7 +1,5 @@
-// IPC + tool wiring for the experimental Jev decision model. The API key never
-// enters openclaw.json: OpenClaw reaches the model only through the loopback
-// bridge, and main makes the provider request. Keeps all decision model wiring
-// out of main.ts except one register call.
+// IPC + tool wiring for System One decision models. Provider requests and
+// credentials stay in main; DSH reaches the model through the host tool bridge.
 
 import { ipcMain, session } from 'electron';
 
@@ -9,6 +7,8 @@ import {
   DECISION_MODEL_CONFIG_STORE_KEY,
   DecisionModelIpcChannel,
 } from '../../../shared/decisionModel/constants';
+import { canSaveDecisionModelEndpoint } from '../../../shared/decisionModel/endpoint';
+import { t } from '../../i18n';
 import { type DecisionFetch, testDecisionModelConnection } from '../../libs/decisionModelClient';
 import {
   applyDecisionModelConfigUpdate,
@@ -17,6 +17,7 @@ import {
   normalizeDecisionModelConfig,
   toDecisionModelConfigView,
 } from '../../libs/decisionModelConfig';
+import { discoverDecisionModels } from '../../libs/decisionModelDiscovery';
 import { handleDecisionToolRequest } from '../../libs/decisionModelTool';
 import type { DecisionToolHandler } from '../../libs/mcpBridgeServer';
 
@@ -57,17 +58,23 @@ export function registerDecisionModelHandlers(deps: DecisionModelHandlerDeps): v
     const store = deps.getStore();
     const previous = readDecisionModelConfig(store);
     const next = applyDecisionModelConfigUpdate(previous, update);
+    if (!canSaveDecisionModelEndpoint(next, previous.endpoint)) {
+      throw new Error(t('decisionModelErrorInvalidEndpoint'));
+    }
+    if (next.enabled && !next.model) {
+      throw new Error(t('decisionModelErrorMissingModel'));
+    }
     store.set(DECISION_MODEL_CONFIG_STORE_KEY, next);
 
     // The key and provider are read on every call, so only switching the
-    // tool on or off touches openclaw.json (and restarts the gateway once).
+    // tool on or off needs a live dynamic host-tool sync (no DSH restart).
     const active = isDecisionModelActive(next);
     if (isDecisionModelActive(previous) !== active) {
-      console.log(`[DecisionModel] decision_evaluate ${active ? 'enabled' : 'disabled'}, syncing OpenClaw config`);
+      console.log(`[DecisionModel] decision_evaluate ${active ? 'enabled' : 'disabled'}, syncing dynamic host tools`);
       try {
-        await deps.syncOpenClawConfig({ reason: 'decision-model-toggle', restartGatewayIfRunning: true });
+        await deps.syncOpenClawConfig({ reason: 'decision-model-toggle', restartGatewayIfRunning: false });
       } catch (error) {
-        console.error('[DecisionModel] failed to sync OpenClaw config after toggle:', error);
+        console.error('[DecisionModel] failed to sync dynamic host tools after toggle:', error);
       }
     }
     return toDecisionModelConfigView(next);
@@ -76,5 +83,23 @@ export function registerDecisionModelHandlers(deps: DecisionModelHandlerDeps): v
   ipcMain.handle(DecisionModelIpcChannel.TestConnection, async (_event, draft: unknown) => {
     const candidate = applyDecisionModelConfigUpdate(readDecisionModelConfig(deps.getStore()), draft);
     return testDecisionModelConnection(candidate, { fetch: sessionFetch });
+  });
+
+  ipcMain.handle(DecisionModelIpcChannel.DiscoverModels, async (_event, draft: unknown) => {
+    const candidate = applyDecisionModelConfigUpdate(readDecisionModelConfig(deps.getStore()), draft);
+    const result = await discoverDecisionModels(candidate, {
+      fetch: (url, init) => session.defaultSession.fetch(url, init),
+    });
+    if (result.ok === true) {
+      console.log(
+        `[DecisionModel] discovered ${result.models.length} model(s) via ${candidate.provider}`,
+      );
+    } else if ('code' in result) {
+      const detailSuffix = result.detail ? ` — ${result.detail}` : '';
+      console.warn(
+        `[DecisionModel] model discovery failed via ${candidate.provider}: [${result.code}] ${result.message}${detailSuffix}`,
+      );
+    }
+    return result;
   });
 }

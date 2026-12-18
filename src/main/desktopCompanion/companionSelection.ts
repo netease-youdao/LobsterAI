@@ -513,6 +513,13 @@ export class CompanionSelectionController {
     this.sendSelection();
   }
 
+  resetForAccountChange(): void {
+    this.cancelRecovery();
+    this.hide();
+    this.window?.destroy();
+    this.window = null;
+  }
+
   dispose(): void {
     clearInterval(this.permissionTimer);
     clearTimeout(this.showTimer);

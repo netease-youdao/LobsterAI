@@ -9,13 +9,16 @@ import {
   APP_UPDATE_GRAY_UNAVAILABLE_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
+  type AppUpdateCompletedUpdate,
   type AppUpdateInfo,
+  AppUpdateInstallStage,
   AppUpdateIpc,
   type AppUpdateRuntimeState,
   AppUpdateSource,
   AppUpdateStatus,
   isManualDownloadUrl,
 } from '../../shared/appUpdate/constants';
+import { APP_UPDATE_DOWNLOAD_DIR_NAME } from '../appConstants';
 import type { SqliteStore } from '../sqliteStore';
 import { AppUpdateGrayClient, canReuseUpdatePackage } from './appUpdateGrayClient';
 import {
@@ -108,18 +111,35 @@ const initialState = (): AppUpdateRuntimeState => ({
   errorMessage: null,
 });
 
+const READY_FILE_HASH_TIMEOUT_MS = 60_000;
+const READY_FILE_HASH_SLOW_WARN_MS = 5_000;
+
+export interface AppUpdateCoordinatorOptions {
+  readyFileHashTimeoutMs?: number;
+}
+
 export class AppUpdateCoordinator {
   private state: AppUpdateRuntimeState = initialState();
   private readonly store: SqliteStore;
+  private readonly readyFileHashTimeoutMs: number;
   private readyWindowsInstallerTrust: ReadyWindowsInstallerTrust | null = null;
   private autoOpenReadyModal = false;
   private completedUpdateVersion: string | null = null;
+  private completedUpdateInfo: AppUpdateInfo | null = null;
   private flowSequence = 0;
   private activeFlowId = 0;
   private activeFlowSource: AppUpdateSource | null = null;
 
-  constructor(store: SqliteStore, private readonly grayUpdates?: AppUpdateGrayClient) {
+  constructor(
+    store: SqliteStore,
+    private readonly grayUpdates?: AppUpdateGrayClient,
+    options?: AppUpdateCoordinatorOptions,
+  ) {
     this.store = store;
+    this.readyFileHashTimeoutMs =
+      typeof options?.readyFileHashTimeoutMs === 'number' && options.readyFileHashTimeoutMs > 0
+        ? options.readyFileHashTimeoutMs
+        : READY_FILE_HASH_TIMEOUT_MS;
     this.restoreStoredReadyState();
   }
 
@@ -142,14 +162,18 @@ export class AppUpdateCoordinator {
   }
 
   /**
-   * Version of an update that finished installing right before this launch
-   * (the app is now running that version), or null. Consumed once so the
-   * renderer shows its "updated" notice a single time.
+   * Update that finished installing right before this launch (the app is now
+   * running that version), with the release notes captured at download time.
+   * Consumed once so the renderer shows its "updated" notice a single time.
    */
-  consumeCompletedUpdateVersion(): string | null {
-    const version = this.completedUpdateVersion;
+  consumeCompletedUpdate(): AppUpdateCompletedUpdate {
+    const completed: AppUpdateCompletedUpdate = {
+      version: this.completedUpdateVersion,
+      info: this.completedUpdateVersion ? this.completedUpdateInfo : null,
+    };
     this.completedUpdateVersion = null;
-    return version;
+    this.completedUpdateInfo = null;
+    return completed;
   }
 
   async checkNow(options?: { manual?: boolean; userId?: string | null }): Promise<AppUpdateCheckResult> {
@@ -477,6 +501,7 @@ export class AppUpdateCoordinator {
     this.setState({
       ...this.state,
       status: AppUpdateStatus.Installing,
+      installStage: AppUpdateInstallStage.Installing,
       errorMessage: null,
     });
 
@@ -497,6 +522,14 @@ export class AppUpdateCoordinator {
     try {
       await installUpdate(filePath, {
         noDefenderExclusion: this.isDefenderExclusionDisabled(),
+        onStageChange: (stage) => {
+          if (this.state.status !== AppUpdateStatus.Installing) return;
+          if (this.state.installStage === stage) return;
+          this.setState({
+            ...this.state,
+            installStage: stage,
+          });
+        },
       });
       return { success: true, state: this.getState() };
     } catch (error) {
@@ -514,6 +547,7 @@ export class AppUpdateCoordinator {
         const state = this.setState({
           ...this.state,
           status: AppUpdateStatus.Ready,
+          installStage: null,
           errorMessage: message,
         });
         return { success: false, state, error: message };
@@ -527,6 +561,7 @@ export class AppUpdateCoordinator {
         progress: null,
         readyFilePath: null,
         readyFileHash: null,
+        installStage: null,
         errorMessage: message,
       });
       return { success: false, state, error: message };
@@ -916,7 +951,7 @@ export class AppUpdateCoordinator {
   }
 
   private getUpdateCacheDir(): string {
-    return path.join(app.getPath('userData'), 'updates');
+    return path.join(app.getPath('userData'), APP_UPDATE_DOWNLOAD_DIR_NAME);
   }
 
   private isCachedInstallerForSource(filename: string, source: AppUpdateSource | null): boolean {
@@ -1098,6 +1133,7 @@ export class AppUpdateCoordinator {
     filePath: string,
     expectedHash: string,
   ): Promise<boolean> {
+    const startedAt = Date.now();
     try {
       if (!this.isExpectedReadyInstallerPath(filePath)) {
         console.warn(
@@ -1113,31 +1149,57 @@ export class AppUpdateCoordinator {
         return false;
       }
       const actualHash = await this.computeFileHash(filePath);
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= READY_FILE_HASH_SLOW_WARN_MS) {
+        console.warn(
+          `[AppUpdate] ready file hash completed slowly: path=${filePath}, sizeBytes=${stat.size}, elapsedMs=${elapsedMs}`,
+        );
+      }
       if (actualHash !== expectedHash) {
         console.warn(
-          `[AppUpdate] ready file validation failed: hash mismatch, path=${filePath}, expectedHash=${expectedHash}, actualHash=${actualHash}`,
+          `[AppUpdate] ready file validation failed: hash mismatch, path=${filePath}, elapsedMs=${elapsedMs}, expectedHash=${expectedHash}, actualHash=${actualHash}`,
         );
       }
       return actualHash === expectedHash;
-    } catch {
+    } catch (error) {
+      const elapsedMs = Date.now() - startedAt;
       console.warn(
-        `[AppUpdate] ready file validation failed: stat/hash threw, path=${filePath}`,
+        `[AppUpdate] ready file validation failed: stat/hash threw, path=${filePath}, elapsedMs=${elapsedMs}, reason=${error instanceof Error ? error.message : String(error)}`,
       );
       return false;
     }
   }
 
   private async computeFileHash(filePath: string): Promise<string> {
+    const timeoutMs = this.readyFileHashTimeoutMs;
     return await new Promise((resolve, reject) => {
       const hash = crypto.createHash('sha256');
       const stream = fs.createReadStream(filePath);
+      let settled = false;
 
-      stream.on('error', reject);
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cb();
+      };
+
+      const timer = setTimeout(() => {
+        finish(() => {
+          stream.destroy();
+          reject(new Error(`Ready file hash timed out after ${timeoutMs}ms`));
+        });
+      }, timeoutMs);
+      timer.unref?.();
+
+      stream.on('error', err => {
+        finish(() => reject(err));
+      });
       stream.on('data', chunk => {
         hash.update(chunk);
       });
       stream.on('end', () => {
-        resolve(hash.digest('hex'));
+        finish(() => resolve(hash.digest('hex')));
       });
     });
   }
@@ -1178,6 +1240,9 @@ export class AppUpdateCoordinator {
             `[AppUpdate] detected completed update to version ${storedReadyFile.version}`,
           );
           this.completedUpdateVersion = storedReadyFile.version;
+          this.completedUpdateInfo = storedReadyFile.info?.latestVersion === storedReadyFile.version
+            ? storedReadyFile.info
+            : null;
         }
         this.clearStoredReadyFile(source);
         void this.pruneCachedInstallerFiles(source);

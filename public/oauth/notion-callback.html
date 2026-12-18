@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="{{language}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>{{title}} · {{brand}}</title>
+  <link rel="icon" href="{{brandIcon}}">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      color: #232228;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(ellipse at 8% 101%, #ffdac8 0%, transparent 52%),
+        radial-gradient(ellipse at 96% 95%, #ffe0e4 0%, transparent 49%),
+        linear-gradient(180deg, #fff 4%, #fffaf7 56%, #ffefe9 100%);
+    }
+    header {
+      width: min(1100px, calc(100% - 48px));
+      margin: 24px auto 0;
+      padding: 12px 23px 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: rgba(255, 255, 255, .92);
+      border: 1px solid #eeeaeb;
+      border-radius: 40px;
+      box-shadow: 0 5px 22px rgba(72, 42, 39, .04);
+    }
+    .brand { display: flex; gap: 8px; align-items: center; font-size: 17px; font-weight: 650; letter-spacing: -.5px; }
+    .brand img { display: block; width: 34px; height: 34px; object-fit: contain; }
+    .context { color: #64616b; font-size: 14px; }
+    main { display: grid; place-items: center; padding: 48px 20px clamp(60px, 14vh, 148px); text-align: center; }
+    .marks { display: flex; align-items: center; justify-content: center; gap: 15px; margin-bottom: 32px; }
+    .app { display: grid; place-items: center; width: 72px; height: 72px; }
+    .app img { width: 100%; height: 100%; display: block; object-fit: contain; }
+    .notion {
+      border-radius: 20px;
+      background: white;
+      border: 1px solid #ebe7e6;
+      box-shadow: 0 6px 14px -6px rgba(48, 30, 23, .12);
+    }
+    .notion img { width: 66%; height: 66%; }
+    .bridge { display: flex; gap: 4px; align-items: center; }
+    .bridge::before, .bridge::after { content: ""; width: 12px; border-top: 2px dotted #d6b7ae; }
+    .check {
+      display: grid; place-items: center; width: 23px; height: 23px;
+      border-radius: 50%; background: #ffede6; color: #b7391a;
+    }
+    .check::before {
+      content: ""; width: 8px; height: 4px; border: solid currentColor;
+      border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg);
+    }
+    h1 { margin: 0; font-size: clamp(32px, 5vw, 56px); font-weight: 700; line-height: 1.2; letter-spacing: -.045em; }
+    p { margin: 18px auto 0; max-width: 36em; color: #605d68; font-size: clamp(16px, 2vw, 19px); line-height: 1.75; text-wrap: pretty; }
+    p span { display: inline-block; }
+    @media (max-width: 520px) {
+      header { width: calc(100% - 32px); margin-top: 16px; padding: 9px 16px 9px 12px; }
+      .brand { font-size: 15px; }
+      .brand img { width: 28px; height: 28px; }
+      .context { font-size: 12px; }
+      .marks { margin-bottom: 26px; }
+      .app { width: 60px; height: 60px; }
+      .notion { border-radius: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="{{brandIcon}}" alt="">{{brand}}</div>
+    <span class="context">{{context}}</span>
+  </header>
+  <main>
+    <section aria-labelledby="status-title">
+      <div class="marks" aria-hidden="true">
+        <span class="app notion"><img src="{{notionIcon}}" alt=""></span>
+        <span class="bridge"><span class="check"></span></span>
+        <span class="app"><img src="{{brandIcon}}" alt=""></span>
+      </div>
+      <h1 id="status-title">{{title}}</h1>
+      <p><span>{{closePage}}</span>{{space}}<span>{{returnToApp}}</span></p>
+    </section>
+  </main>
+</body>
+</html>

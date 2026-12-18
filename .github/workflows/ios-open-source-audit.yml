@@ -1,0 +1,31 @@
+name: iOS open-source audit
+
+on:
+  pull_request:
+    paths:
+      - 'apps/ios/**'
+      - '.husky/pre-commit'
+      - '.github/workflows/ios-open-source-audit.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit iOS files
+        run: apps/ios/scripts/audit_open_source.sh
+      - name: Verify the hook rejects local signing configuration
+        shell: bash
+        run: |
+          set -eu
+          path=apps/ios/Config/Local.xcconfig
+          touch "$path"
+          git add -f -- "$path"
+          if output=$(apps/ios/.githooks/pre-commit 2>&1); then
+            echo "The hook accepted a staged local signing configuration."
+            exit 1
+          fi
+          grep -Fq 'Config/Local.xcconfig: internal-only path' <<< "$output"

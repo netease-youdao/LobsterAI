@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- App-owned storage drive vector; geometry shared with iOS StorageDrive. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M3 14L5.5 5.5Q5.8 4.5 7 4.5H17Q18.2 4.5 18.5 5.5L21 14 M5 12H19Q21 12 21 14V18Q21 20 19 20H5Q3 20 3 18V14Q3 12 5 12Z M7 16H7.01 M11 16H17" />
+</vector>

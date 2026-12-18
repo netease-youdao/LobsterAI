@@ -5,18 +5,28 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 
-import { AgentId, AgentModelSelectionMode, DefaultAgentAvatarIcon, DefaultAgentProfile, LegacyAgentName, normalizeAgentAvatarIcon } from '../shared/agent';
+import {
+  AgentId,
+  AgentModelSelectionMode,
+  DefaultAgentAvatarIcon,
+  DefaultAgentProfile,
+  LegacyAgentName,
+  normalizeAgentAvatarIcon,
+  SubagentCollaborationMode,
+} from '../shared/agent';
+import { CoworkSessionSource } from '../shared/cowork/constants';
 import {
   OpenClawCronRunMetadataKey,
   parseOpenClawCronSessionKey,
 } from '../shared/cowork/openclawCronSessionKey';
+import { withTrustedAgentWrite } from './agentOwnership';
 import { DB_FILENAME } from './appConstants';
 import { initializeLibraryTables } from './library/libraryMigrations';
 import { repairForkedSessionToolUseIds } from './libs/coworkForkToolUseIds';
-import {
-  openSqliteDatabaseWithRecovery,
-  SqliteBackupManager,
-} from './libs/sqliteBackup/sqliteBackupManager';
+import { ensureTranscriptPageIndexes } from './libs/dsh/dshTranscriptPageRows';
+import { ensureLocalDshSessionBindingsTable } from './libs/dsh/localDshSessionBindingStore';
+import { migrateAgentCollaboration } from './migration/agentCollaborationMigration';
+import { TrustedWriteContext, withTrustedMigrationWrite } from './migration/remoteWriteContext';
 
 type ChangePayload<T = unknown> = {
   key: string;
@@ -26,6 +36,7 @@ type ChangePayload<T = unknown> = {
 
 const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
+export const EXTERNAL_SESSION_ORDER_REPAIR_KEY = 'coworkSessions.externalOrderRepair.v1.completed';
 const SCHEDULED_TASK_SESSION_BACKFILL_KEY = 'coworkSessions.scheduledTaskIdBackfill.v1.completed';
 export const FORK_TOOL_USE_ID_REPAIR_KEY = 'coworkMessages.forkToolUseIdRepair.v1.completed';
 const EXTRACT_SCHEDULED_TASK_ID_SQL_FUNCTION = 'lobster_extract_scheduled_task_id';
@@ -47,10 +58,78 @@ const extractScheduledTaskIdFromMessageMetadata = (metadata: unknown): string | 
   }
 };
 
+const SQLITE_QUARANTINE_DIR_RELATIVE_PATH = path.join('backups', 'sqlite', 'quarantine');
+
+const applyRecommendedPragmas = (db: Database.Database): void => {
+  // Enable incremental auto-vacuum on brand-new databases before creating page 1 so
+  // future space reclamation can run in small non-blocking chunks without full VACUUM.
+  if (Number(db.pragma('page_count', { simple: true }) ?? 0) === 0) {
+    db.pragma('auto_vacuum = INCREMENTAL');
+  }
+  // A server receipt can acknowledge an operation as soon as the local commit returns.
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = FULL');
+  db.pragma('cache_size = -8000'); // 8 MB; negative value = kibibytes
+  db.pragma('wal_autocheckpoint = 1000'); // checkpoint every ~4 MB of WAL writes
+};
+
+const isSqliteCorruptionError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: string; message?: string };
+  if (candidate.code === 'SQLITE_CORRUPT' || candidate.code === 'SQLITE_NOTADB') {
+    return true;
+  }
+  const message = typeof candidate.message === 'string' ? candidate.message.toLowerCase() : '';
+  return (
+    message.includes('database disk image is malformed') ||
+    message.includes('file is not a database') ||
+    message.includes('malformed')
+  );
+};
+
+const quarantineCorruptedDatabaseFiles = (userDataPath: string, dbPath: string): string => {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const quarantineDir = path.join(userDataPath, SQLITE_QUARANTINE_DIR_RELATIVE_PATH, stamp);
+  fs.mkdirSync(quarantineDir, { recursive: true });
+  for (const filePath of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    if (!fs.existsSync(filePath)) continue;
+    fs.renameSync(filePath, path.join(quarantineDir, path.basename(filePath)));
+  }
+  return quarantineDir;
+};
+
+const openSqliteDatabase = (userDataPath: string, dbPath: string): Database.Database => {
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath);
+    applyRecommendedPragmas(db);
+    return db;
+  } catch (error) {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close failures before quarantine fallback.
+    }
+    if (!isSqliteCorruptionError(error)) {
+      throw error;
+    }
+    const quarantineDir = quarantineCorruptedDatabaseFiles(userDataPath, dbPath);
+    console.warn(
+      `[SqliteStore] Database corrupted on open; quarantined files to ${quarantineDir} and reinitializing:`,
+      error,
+    );
+    const freshDb = new Database(dbPath);
+    applyRecommendedPragmas(freshDb);
+    return freshDb;
+  }
+};
+
 export class SqliteStore {
   private db: Database.Database;
   private dbPath: string;
   private emitter = new EventEmitter();
+  private criticalEmitter = new EventEmitter();
+  private pendingKvChanges: ChangePayload[] | null = null;
   /** Listener count per key; writes to unwatched keys skip reading the previous value. */
   private watchedKeys = new Map<string, number>();
   private didRunMigration = false;
@@ -64,30 +143,10 @@ export class SqliteStore {
     const basePath = userDataPath ?? app.getPath('userData');
     const dbPath = path.join(basePath, DB_FILENAME);
 
-    let db = openSqliteDatabaseWithRecovery(basePath, dbPath);
-
-    const autoBackupEnabled = SqliteStore.readSqliteAutoBackupEnabled(db);
-    if (autoBackupEnabled) {
-      const backupManager = new SqliteBackupManager(basePath);
-      const health = backupManager.verifyDatabaseHealth(db);
-      if (!health.ok) {
-        const healthReason = 'reason' in health ? health.reason : 'unknown reason';
-        console.warn(`[SqliteBackup] Startup health check failed: ${healthReason}`);
-        try {
-          db.close();
-        } catch {
-          // Ignore close failures before restore.
-        }
-        const restoreResult = backupManager.restoreLatestBackup(dbPath);
-        if (!restoreResult.restored) {
-          console.warn('[SqliteBackup] No valid snapshot was restored; continuing with database reinitialization');
-        }
-        db = openSqliteDatabaseWithRecovery(basePath, dbPath);
-      }
-    }
-
+    const db = openSqliteDatabase(basePath, dbPath);
     const store = new SqliteStore(db, dbPath);
-    store.initializeTables(basePath);
+    withTrustedMigrationWrite(db, TrustedWriteContext.Session, () =>
+      withTrustedMigrationWrite(db, TrustedWriteContext.Agent, () => store.initializeTables(basePath)));
     return store;
   }
 
@@ -118,6 +177,7 @@ export class SqliteStore {
         context_window_owner_key TEXT,
         thinking_level TEXT NOT NULL DEFAULT '',
         execution_mode TEXT,
+        permission_preset TEXT,
         parent_session_id TEXT,
         forked_from_message_id TEXT,
         forked_at INTEGER,
@@ -126,10 +186,13 @@ export class SqliteStore {
         fork_git_branch TEXT,
         fork_git_base_ref TEXT,
         goal_json TEXT,
+        source TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
     `);
+
+    ensureLocalDshSessionBindingsTable(this.db);
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cowork_messages (
@@ -230,7 +293,9 @@ export class SqliteStore {
         icon TEXT NOT NULL DEFAULT '',
         icon_customized INTEGER,
         skill_ids TEXT NOT NULL DEFAULT '[]',
+        subagent_collaboration_mode TEXT NOT NULL DEFAULT '${SubagentCollaborationMode.All}',
         subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]',
+        subagent_allow_agent_ids_snapshot TEXT NOT NULL DEFAULT '[]',
         enabled INTEGER NOT NULL DEFAULT 1,
         pinned INTEGER NOT NULL DEFAULT 0,
         pin_order INTEGER,
@@ -238,6 +303,8 @@ export class SqliteStore {
         is_default INTEGER NOT NULL DEFAULT 0,
         source TEXT NOT NULL DEFAULT 'custom',
         preset_id TEXT NOT NULL DEFAULT '',
+        preset_revision INTEGER,
+        dismissed_preset_revision INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -330,6 +397,21 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS idx_subagent_messages_run_id
       ON subagent_messages(run_id);
     `);
+    // Durable mapping from delegated DSH child sessions to their LobsterAI target agent IDs
+    // and direct parent DSH sessions (supporting cold resume and depth-2 history reads).
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dsh_subagent_agent_bindings (
+        child_session_id TEXT PRIMARY KEY,
+        parent_dsh_session_id TEXT NOT NULL,
+        root_cowork_session_id TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_dsh_subagent_bindings_root
+      ON dsh_subagent_agent_bindings(root_cowork_session_id);
+    `);
 
     // Migration: add messages_persisted column to subagent_runs
     try {
@@ -376,8 +458,13 @@ export class SqliteStore {
         this.didRunMigration = true;
         console.log('[SqliteStore] added required cowork_sessions.thinking_level column');
       }
+      if (!sessionCols.some(column => column.name.toLowerCase() === 'permission_preset')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT;');
+        this.didRunMigration = true;
+        console.log('[SqliteStore] added required cowork_sessions.permission_preset column');
+      }
     } catch (error) {
-      console.error('[SqliteStore] failed to add cowork_sessions.thinking_level:', error);
+      console.error('[SqliteStore] failed to migrate required cowork_sessions columns:', error);
       throw error;
     }
 
@@ -451,6 +538,11 @@ export class SqliteStore {
         this.didRunMigration = true;
       }
 
+      if (!colNames.includes('source')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN source TEXT;');
+        this.didRunMigration = true;
+      }
+
       if (!colNames.includes('fork_git_branch')) {
         this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN fork_git_branch TEXT;');
         this.didRunMigration = true;
@@ -503,7 +595,10 @@ export class SqliteStore {
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_order
         ON cowork_messages(session_id, COALESCE(sequence, created_at), created_at);
+        CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_sequence
+        ON cowork_messages(session_id, sequence DESC);
       `);
+      ensureTranscriptPageIndexes(this.db);
       if (!existingIndex) {
         this.didRunMigration = true;
         console.log('[SqliteStore] created cowork message pagination index');
@@ -616,6 +711,32 @@ export class SqliteStore {
       console.warn('[SqliteStore] failed to backfill scheduled task session ids:', error);
     }
 
+    // Older DSH imports stamped creation and failed turn completion with wall-clock time.
+    // Only rewind imported rows whose entire message history predates their local creation.
+    try {
+      if (this.get<string>(EXTERNAL_SESSION_ORDER_REPAIR_KEY) !== '1'
+        && this.db.prepare("SELECT 1 FROM pragma_table_info('cowork_sessions') WHERE name='source'").get()) {
+        this.db.transaction(() => {
+          const result = this.db.prepare(`
+            WITH historical AS (
+              SELECT s.id, COALESCE(MAX(CASE WHEN m.type = 'user' THEN m.created_at END),
+                                    MIN(m.created_at)) AS activity
+              FROM cowork_sessions s JOIN cowork_messages m ON m.session_id = s.id
+              WHERE s.source = ? AND s.updated_at >= s.created_at
+              GROUP BY s.id
+              HAVING MIN(m.created_at) > 0 AND MAX(m.created_at) < s.created_at
+            )
+            UPDATE cowork_sessions SET updated_at = historical.activity
+            FROM historical WHERE cowork_sessions.id = historical.id
+          `).run(CoworkSessionSource.DshExternal);
+          this.set(EXTERNAL_SESSION_ORDER_REPAIR_KEY, '1');
+          if (result.changes) this.didRunMigration = true;
+        })();
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to restore historical external session order:', error);
+    }
+
     // Migration: forks used to drop toolUseId from copied messages, so parallel tool
     // results no longer paired with their calls. Restore the ids from the parent once.
     try {
@@ -648,9 +769,18 @@ export class SqliteStore {
       throw error;
     }
 
+    const modelColumns = this.db.pragma('table_info(agents)') as Array<{ name: string }>;
+    if (!modelColumns.some(column => column.name === 'preset_revision')) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN preset_revision INTEGER;');
+      this.didRunMigration = true;
+    }
+    if (!modelColumns.some(column => column.name === 'dismissed_preset_revision')) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN dismissed_preset_revision INTEGER;');
+      this.didRunMigration = true;
+    }
+
     // Legacy model bindings have no provenance: preserve them until the user
     // explicitly opts into inheritance. New experts opt in when installed.
-    const modelColumns = this.db.pragma('table_info(agents)') as Array<{ name: string }>;
     if (!modelColumns.some(column => column.name.toLowerCase() === 'model_selection_mode')) {
       this.db.exec(`ALTER TABLE agents ADD COLUMN model_selection_mode TEXT NOT NULL DEFAULT '${AgentModelSelectionMode.Explicit}';`);
     }
@@ -682,22 +812,20 @@ export class SqliteStore {
         this.db.exec('ALTER TABLE agents ADD COLUMN sort_order INTEGER;');
         this.didRunMigration = true;
       }
-      if (!agentColNames.includes('subagent_allow_agent_ids')) {
-        this.db.exec("ALTER TABLE agents ADD COLUMN subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]';");
-        this.didRunMigration = true;
-      }
     } catch {
       // Column already exists or migration not needed.
     }
 
+    if (migrateAgentCollaboration(this.db)) {
+      this.didRunMigration = true;
+    }
+
     try {
-      const pinnedAgentResult = this.db.prepare('UPDATE agents SET pinned = 0 WHERE pinned IS NULL;').run();
-      const pinOrderAgentResult = this.db
-        .prepare('UPDATE agents SET pin_order = updated_at WHERE pinned = 1 AND pin_order IS NULL;')
-        .run();
-      const unpinnedAgentResult = this.db
-        .prepare('UPDATE agents SET pin_order = NULL WHERE pinned = 0 AND pin_order IS NOT NULL;')
-        .run();
+      const [pinnedAgentResult, pinOrderAgentResult, unpinnedAgentResult] = withTrustedAgentWrite(this.db, () => [
+        this.db.prepare('UPDATE agents SET pinned = 0 WHERE pinned IS NULL;').run(),
+        this.db.prepare('UPDATE agents SET pin_order = updated_at WHERE pinned = 1 AND pin_order IS NULL;').run(),
+        this.db.prepare('UPDATE agents SET pin_order = NULL WHERE pinned = 0 AND pin_order IS NOT NULL;').run(),
+      ]);
       if (pinnedAgentResult.changes > 0 || pinOrderAgentResult.changes > 0 || unpinnedAgentResult.changes > 0) {
         this.didRunMigration = true;
       }
@@ -736,9 +864,9 @@ export class SqliteStore {
         const normalizedName = mainAgent.name.trim();
         const shouldUpgradeName = !normalizedName || normalizedName.toLowerCase() === LegacyAgentName.Main;
         if (shouldUpgradeName) {
-          this.db
+          withTrustedAgentWrite(this.db, () => this.db
             .prepare('UPDATE agents SET name = ?, updated_at = ? WHERE id = ?')
-            .run(DefaultAgentProfile.Name, Date.now(), AgentId.Main);
+            .run(DefaultAgentProfile.Name, Date.now(), AgentId.Main));
           this.didRunMigration = true;
         }
       }
@@ -766,7 +894,7 @@ export class SqliteStore {
             updateSortOrder.run(index + 1, agent.id);
           });
         });
-        backfillSortOrder(rows);
+        withTrustedAgentWrite(this.db, () => backfillSortOrder(rows));
         this.didRunMigration = true;
       }
     } catch (error) {
@@ -790,7 +918,7 @@ export class SqliteStore {
             updateIcon.run(agent.icon, now, agent.id);
           }
         });
-        migrateIcons(updates);
+        withTrustedAgentWrite(this.db, () => migrateIcons(updates));
         this.didRunMigration = true;
       }
     } catch (error) {
@@ -805,13 +933,13 @@ export class SqliteStore {
           .get() as { value: string } | undefined;
         const legacyWorkingDirectory = cwdRow?.value?.trim() || '';
         if (legacyWorkingDirectory) {
-          const result = this.db
+          const result = withTrustedAgentWrite(this.db, () => this.db
             .prepare(
               `UPDATE agents
                SET working_directory = ?, updated_at = ?
                WHERE TRIM(COALESCE(working_directory, '')) = ''`,
             )
-            .run(legacyWorkingDirectory, Date.now());
+            .run(legacyWorkingDirectory, Date.now()));
           if (result.changes > 0) {
             this.didRunMigration = true;
           }
@@ -861,6 +989,38 @@ export class SqliteStore {
     };
   }
 
+  /** Required account fences run before any best-effort observer sees committed credentials. */
+  onCriticalChange(key: string, callback: () => void): () => void {
+    const handler = (payload: ChangePayload) => { if (payload.key === key) callback(); };
+    this.criticalEmitter.on('change', handler);
+    return () => this.criticalEmitter.off('change', handler);
+  }
+
+  /** Account credentials and their scope must become visible to subscribers in the same commit. */
+  transactionWithChanges(write: () => void): void {
+    const parent = this.pendingKvChanges;
+    const changes: ChangePayload[] = [];
+    this.pendingKvChanges = changes;
+    try {
+      this.db.transaction(write)();
+    } finally {
+      this.pendingKvChanges = parent;
+    }
+    for (const change of changes) this.publishChange(change);
+  }
+
+  private publishChange(payload: ChangePayload): void {
+    if (this.pendingKvChanges) {
+      this.pendingKvChanges.push(payload);
+      return;
+    }
+    this.criticalEmitter.emit('change', payload);
+    for (const listener of this.emitter.listeners('change')) {
+      try { listener(payload); }
+      catch (error) { console.warn('[Store] Optional change observer failed', error); }
+    }
+  }
+
   get<T = unknown>(key: string): T | undefined {
     const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as
       | { value: string }
@@ -890,14 +1050,14 @@ export class SqliteStore {
     `,
       )
       .run(key, JSON.stringify(value), now);
-    if (watched) this.emitter.emit('change', { key, newValue: value, oldValue } as ChangePayload<T>);
+    this.publishChange({ key, newValue: value, oldValue } as ChangePayload<T>);
   }
 
   delete(key: string): void {
     const watched = this.watchedKeys.has(key);
     const oldValue = watched ? this.get(key) : undefined;
     this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
-    if (watched) this.emitter.emit('change', { key, newValue: undefined, oldValue } as ChangePayload);
+    this.publishChange({ key, newValue: undefined, oldValue } as ChangePayload);
   }
 
   getDatabase(): Database.Database {
@@ -914,19 +1074,6 @@ export class SqliteStore {
 
   close(): void {
     this.db.close();
-  }
-
-  private static readSqliteAutoBackupEnabled(db: Database.Database): boolean {
-    try {
-      const row = db.prepare("SELECT value FROM kv WHERE key = 'app_config'").get() as
-        | { value: string }
-        | undefined;
-      if (!row?.value) return false;
-      const parsed = JSON.parse(row.value) as { sqliteAutoBackupEnabled?: boolean };
-      return parsed.sqliteAutoBackupEnabled === true;
-    } catch {
-      return false;
-    }
   }
 
   private tryReadLegacyMemoryText(): string {

@@ -26,6 +26,22 @@ afterEach(async () => {
 });
 
 describe('Markdown file editing', () => {
+  test('a changed account cannot receive a pending read or commit a queued save', async () => {
+    const filePath = await fixture();
+    const expectedVersion = (await read(filePath)).version;
+    let epoch = 0;
+    const capture = () => {
+      const captured = epoch;
+      return { assertAllowed() { if (captured !== epoch) throw new Error('Account changed'); } };
+    };
+    const reading = readMarkdownFile(filePath, capture);
+    const saving = saveMarkdownFile({ filePath, expectedVersion, content: 'stale' }, capture);
+    epoch++;
+    expect(await reading).toMatchObject({ success: false });
+    expect(await saving).toMatchObject({ success: false });
+    expect((await read(filePath)).version).toBe(expectedVersion);
+  });
+
   test('writes UTF-8 atomically, preserves permissions, and supports empty content and retries', async () => {
     const filePath = await fixture('\uFEFF# 原文\r\n');
     await fs.chmod(filePath, 0o640);

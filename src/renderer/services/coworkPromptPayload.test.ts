@@ -1,5 +1,10 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import {
+  DshImageMediaType,
+  makeStagedAttachmentPath,
+  StagedAttachmentKind,
+} from '../../shared/attachments/constants';
 import { COWORK_IMAGE_ATTACHMENT_MODEL_MAX_BYTES } from '../../shared/cowork/imageAttachments';
 import { ImageEditOperation, type ImageEditRequest } from '../../shared/imageEditing/types';
 import { CoworkPromptPayloadFailureCode, prepareCoworkPromptPayload } from './coworkPromptPayload';
@@ -23,6 +28,23 @@ describe('prepareCoworkPromptPayload', () => {
     expect(result.payload.mediaReferences?.[0]).toMatchObject({ localPath: '/snapshots/frozen.png', imageEdit: edit });
     expect(result.payload.imageAttachments).toBeUndefined();
   });
+  test('the designer can reuse an attached image without a mention and respects an explicit choice', async () => {
+    const options = {
+      basePrompt: 'Create my new skin from the original artwork',
+      attachments: [
+        { path: '/old/coast.png', name: 'coast.png' },
+        { path: '/old/lamp.png', name: 'lamp.png' },
+      ],
+      selectedTextSnippets: [], modelSupportsImage: false, fileLabel: 'File', folderLabel: 'Folder',
+    };
+    const regular = await prepareCoworkPromptPayload(options);
+    const skin = await prepareCoworkPromptPayload({ ...options, useAttachedImagesAsReferences: true });
+    const choice = await prepareCoworkPromptPayload({ ...options, basePrompt: 'Use @图片2', useAttachedImagesAsReferences: true });
+    expect(regular.success && regular.payload.mediaReferences).toBeUndefined();
+    expect(skin.success && skin.payload.mediaReferences?.map(ref => ref.localPath)).toEqual(['/old/coast.png', '/old/lamp.png']);
+    expect(choice.success && choice.payload.mediaReferences?.map(ref => ref.localPath)).toEqual(['/old/lamp.png']);
+  });
+
   test('preserves file and folder labels in the final prompt', async () => {
     const result = await prepareCoworkPromptPayload({
       basePrompt: 'continue',
@@ -40,6 +62,13 @@ describe('prepareCoworkPromptPayload', () => {
       success: true,
       payload: {
         finalPrompt: 'continue\n\nFile: /tmp/file.txt\nFolder: /tmp/folder',
+        localInput: {
+          text: 'continue',
+          attachments: [
+            { path: '/tmp/file.txt', name: 'file.txt', intent: 'file' },
+            { path: '/tmp/folder', name: 'folder', intent: 'file' },
+          ],
+        },
       },
     });
   });
@@ -61,6 +90,13 @@ describe('prepareCoworkPromptPayload', () => {
       success: true,
       payload: {
         finalPrompt: 'continue\n\nFile: C:\\Users\\tester\\notes.txt\nFolder: D:\\workspace\\assets',
+        localInput: {
+          text: 'continue',
+          attachments: [
+            { path: 'C:\\Users\\tester\\notes.txt', name: 'notes.txt', intent: 'file' },
+            { path: 'D:\\workspace\\assets', name: 'assets', intent: 'file' },
+          ],
+        },
       },
     });
   });
@@ -85,6 +121,7 @@ describe('prepareCoworkPromptPayload', () => {
       success: true,
       payload: {
         finalPrompt: 'inspect',
+        localInput: { text: 'inspect', attachments: [{ path: '/tmp/image.png', name: 'image.png', intent: 'image' }] },
         imageAttachments: [{
           name: 'image.png',
           mimeType: 'image/png',
@@ -189,6 +226,7 @@ describe('prepareCoworkPromptPayload', () => {
       success: true,
       payload: {
         finalPrompt: 'inspect\n\nFile: /tmp/image.png',
+        localInput: { text: 'inspect', attachments: [{ path: '/tmp/image.png', name: 'image.png', intent: 'file' }] },
       },
     });
   });
@@ -212,6 +250,10 @@ describe('prepareCoworkPromptPayload', () => {
         finalPrompt: 'why does this fail?\n\n'
           + '<pasted_text id="p1">\nError: boom\nat main()\n</pasted_text id="p1">\n\n'
           + 'File: /tmp/app.log',
+        localInput: {
+          text: 'why does this fail?\n\n<pasted_text id="p1">\nError: boom\nat main()\n</pasted_text id="p1">',
+          attachments: [{ path: '/tmp/app.log', name: 'app.log', intent: 'file' }],
+        },
       },
     });
   });
@@ -227,5 +269,76 @@ describe('prepareCoworkPromptPayload', () => {
     });
 
     expect(result.success && result.payload.finalPrompt).toBe('<pasted_text id="p2">\nnotes\n</pasted_text id="p2">');
+    expect(result.success && result.payload.localInput).toEqual({
+      text: '<pasted_text id="p2">\nnotes\n</pasted_text id="p2">',
+      attachments: [],
+    });
+  });
+
+  test('routes staged images and virtual files into stagedAttachments without injecting staged: paths or invoking Canvas fitting', async () => {
+    const fitImageDataUrl = vi.fn();
+    const readFileAsDataUrl = vi.fn();
+    const result = await prepareCoworkPromptPayload({
+      basePrompt: 'Analyze these',
+      attachments: [
+        {
+          path: makeStagedAttachmentPath('stage-img-1'),
+          name: 'wechat.png',
+          isImage: true,
+          stageId: 'stage-img-1',
+          mimeType: DshImageMediaType.Png,
+          byteSize: 12 * 1024 * 1024,
+          dataUrl: 'data:image/jpeg;base64,dGh1bWI=',
+        },
+        {
+          path: makeStagedAttachmentPath('stage-file-1'),
+          name: 'dropped.csv',
+          isImage: false,
+          stageId: 'stage-file-1',
+          mimeType: 'text/csv',
+          byteSize: 256,
+        },
+        {
+          path: '/workspace/readme.md',
+          name: 'readme.md',
+        },
+      ],
+      selectedTextSnippets: [],
+      modelSupportsImage: false,
+      fitImageDataUrl,
+      readFileAsDataUrl,
+      fileLabel: 'File',
+      folderLabel: 'Folder',
+    });
+
+    expect(fitImageDataUrl).not.toHaveBeenCalled();
+    expect(readFileAsDataUrl).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      success: true,
+      payload: {
+        finalPrompt: 'Analyze these\n\nFile: /workspace/readme.md',
+        localInput: {
+          text: 'Analyze these',
+          attachments: [{ path: '/workspace/readme.md', name: 'readme.md', intent: 'file' }],
+        },
+        stagedAttachments: [
+          {
+            stageId: 'stage-img-1',
+            name: 'wechat.png',
+            kind: StagedAttachmentKind.Image,
+            mimeType: DshImageMediaType.Png,
+            byteSize: 12 * 1024 * 1024,
+            previewDataUrl: 'data:image/jpeg;base64,dGh1bWI=',
+          },
+          {
+            stageId: 'stage-file-1',
+            name: 'dropped.csv',
+            kind: StagedAttachmentKind.File,
+            mimeType: 'text/csv',
+            byteSize: 256,
+          },
+        ],
+      },
+    });
   });
 });

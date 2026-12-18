@@ -6,13 +6,18 @@ const electronMocks = vi.hoisted(() => {
   const createWebContents = () => {
     let currentUrl = '';
     let zoomFactor = 1;
+    let debuggerAttached = false;
     const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
     const webContents = {
       close: vi.fn(),
       debugger: {
-        attach: vi.fn(),
-        detach: vi.fn(),
-        isAttached: vi.fn(() => false),
+        attach: vi.fn(() => {
+          debuggerAttached = true;
+        }),
+        detach: vi.fn(() => {
+          debuggerAttached = false;
+        }),
+        isAttached: vi.fn(() => debuggerAttached),
         sendCommand: vi.fn(),
       },
       executeJavaScript: vi.fn(),
@@ -28,6 +33,11 @@ const electronMocks = vi.hoisted(() => {
       navigationHistory: {
         canGoBack: vi.fn(() => false),
         canGoForward: vi.fn(() => false),
+        getActiveIndex: vi.fn(() => 1),
+        getAllEntries: vi.fn<() => Electron.NavigationEntry[]>(() => []),
+        restore: vi.fn<(_options: Electron.RestoreOptions) => Promise<void>>().mockResolvedValue(undefined),
+        getEntryAtIndex: vi.fn<(index: number) => { url: string } | null>(),
+        goToOffset: vi.fn<(offset: number) => void>(),
         goBack: vi.fn(),
         goForward: vi.fn(),
       },
@@ -60,6 +70,7 @@ const electronMocks = vi.hoisted(() => {
     flushStorageData: vi.fn(),
     flushStore: vi.fn<() => Promise<void>>(),
     fromPartition: vi.fn(),
+    onBeforeSendHeaders: vi.fn(),
     getUserAgent: vi.fn<() => string>(),
     setPermissionCheckHandler: vi.fn(),
     setPermissionRequestHandler: vi.fn(),
@@ -97,17 +108,33 @@ import {
   BrowserCredentialLoginStatus,
 } from '../../shared/browserCredentials/constants';
 import {
+  AgentBrowserMcpToolPrefix,
+  AgentBrowserNavigation,
   AgentBrowserPageUrl,
   AgentBrowserPartition,
+  AgentBrowserToolPhase,
   BrowserDisplayMode,
+  defaultBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
+import { XLoginAction, XLoginPhase } from '../../shared/browserWebAccess/xLogin';
+import { XSite } from '../browserXLogin/chromeLoginWindow';
+import { XLoginSession } from '../browserXLogin/xLoginSession';
 import {
   AgentBrowserHost,
   BrowserCdpCommand,
   BrowserMcpTool,
   BrowserWindowOpenAction,
+  CHROME_USER_AGENT_URL_PATTERNS,
+  forwardDshBrowserToolStart,
+  getDshBrowserToolStart,
   toChromeUserAgent,
 } from './agentBrowserHost';
+import {
+  AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS,
+  AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS,
+  AGENT_BROWSER_MAX_PAGES,
+  AGENT_BROWSER_RECLAIM_MIN_IDLE_MS,
+} from './agentBrowserPageRetention';
 
 const ELECTRON_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) LobsterAI/2026.10.19 Chrome/150.0.7871.250 Electron/43.5.0 Safari/537.36';
@@ -117,6 +144,7 @@ const CHROME_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Apple
 const createHost = (
   overrides: Partial<ConstructorParameters<typeof AgentBrowserHost>[0]> = {},
 ): AgentBrowserHost => new AgentBrowserHost({
+  partition: AgentBrowserPartition.Default,
   getMainWindow: () => null,
   getBrowserConfig: () => ({ displayMode: BrowserDisplayMode.InApp }),
   useSystemProxy: () => false,
@@ -150,6 +178,9 @@ beforeEach(() => {
     setPermissionRequestHandler: electronMocks.setPermissionRequestHandler,
     setProxy: electronMocks.setProxy,
     setUserAgent: electronMocks.setUserAgent,
+    webRequest: {
+      onBeforeSendHeaders: electronMocks.onBeforeSendHeaders,
+    },
     on: vi.fn(),
     removeListener: vi.fn(),
   });
@@ -362,6 +393,36 @@ describe('AgentBrowserHost popup navigation', () => {
     return popup;
   };
 
+  test('binds tabs to the scoped partition and prevents late tool calls after disposal', async () => {
+    const host = createHost({ partition: 'persist:scoped-test' });
+    await host.newPage();
+    expect(electronMocks.fromPartition).toHaveBeenCalledWith('persist:scoped-test', { cache: true });
+    const popup = getPopupResponse(electronMocks.webContentsInstances[0]);
+    expect(popup.overrideBrowserWindowOptions?.webPreferences?.partition).toBe('persist:scoped-test');
+    await host.dispose();
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+    expect(result.isError).toBe(true);
+    expect(host.getState().tabs).toEqual([]);
+  });
+
+  test('offers an explicit Chrome sign-in for X without launching Chrome from a popup or replaying its URL', async () => {
+    const host = createHost({ createXLogin: deps => new XLoginSession('/fixture/isolated', deps) });
+    await host.navigate('https://x.com/i/jf/onboarding/web?mode=login');
+    const page = electronMocks.webContentsInstances[0];
+    const popup = getPopupResponse(page, { url: XSite.Google + '/gsi/select?state=private' });
+    expect(popup.action).toBe(BrowserWindowOpenAction.Deny);
+    expect(host.getState().xLogin).toEqual({ pageId: 1, phase: XLoginPhase.Requested });
+    expect(JSON.stringify(host.getState())).not.toContain('private');
+    expect(await host.handleXLogin({ pageId: 1, action: XLoginAction.Open })).toBe(false);
+    await host.newPage();
+    expect(host.getState().xLogin).toBeUndefined();
+    expect(await host.handleXLogin({ pageId: 1, action: XLoginAction.Continue })).toBe(false);
+    await host.navigate('https://example.com/');
+    expect(getPopupResponse(electronMocks.webContentsInstances[1], { url: XSite.Google }).action)
+      .toBe(BrowserWindowOpenAction.Allow);
+    await host.dispose();
+  });
+
   test('adopts the native popup without replaying its navigation', async () => {
     const host = createHost();
     await host.newPage();
@@ -460,7 +521,7 @@ describe('AgentBrowserHost popup navigation', () => {
     );
   });
 
-  test('removes a closed popup view and returns to its opener instead of an unrelated tab', async () => {
+  test.each([true, false])('returns to the opener when a popup closes (contents cleared first: %s)', async cleared => {
     const mainWindow = {
       isVisible: () => true,
       isDestroyed: () => false,
@@ -475,15 +536,122 @@ describe('AgentBrowserHost popup navigation', () => {
     const popup = adoptPopup(getPopupResponse(electronMocks.webContentsInstances[0]));
     const popupView = mainWindow.contentView.addChildView.mock.calls.at(-1)?.[0];
 
+    if (cleared) Object.defineProperty(popupView, 'webContents', { value: undefined });
     popup.emit('destroyed');
 
     expect(mainWindow.contentView.removeChildView).toHaveBeenCalledWith(popupView);
     expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([1, 2]);
     expect(host.getState().selectedPageId).toBe(1);
+    expect(popup.close).not.toHaveBeenCalled();
+    await host.dispose();
+  });
+
+  test('keeps an idle opener alive until its younger popup can hibernate', async () => {
+    vi.useFakeTimers();
+    const host = createHost();
+    try {
+      await host.newPage();
+      const [opener] = electronMocks.webContentsInstances;
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS);
+      const popup = adoptPopup(getPopupResponse(opener));
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS - AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS);
+      expect(opener.close).not.toHaveBeenCalled();
+      expect(popup.close).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(2 * AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS);
+      expect(popup.close).toHaveBeenCalledOnce();
+      expect(opener.close).toHaveBeenCalledOnce();
+      expect(popup.close.mock.invocationCallOrder[0]).toBeLessThan(opener.close.mock.invocationCallOrder[0]);
+      expect(host.getState().tabs).toHaveLength(2);
+    } finally {
+      await host.dispose();
+      vi.useRealTimers();
+    }
   });
 });
 
 describe('AgentBrowserHost OpenClaw browser baseline', () => {
+  test('stops polling a cancelled browser wait and keeps the page usable', async () => {
+    vi.useFakeTimers();
+    try {
+      const host = createHost();
+      await host.newPage();
+      const contents = electronMocks.webContentsInstances[0];
+      contents.executeJavaScript.mockResolvedValue(false);
+      const controller = new AbortController();
+      const waiting = host.handleToolRequest({
+        tool: BrowserMcpTool.WaitFor, args: { text: 'later', timeout: 30000 }, signal: controller.signal,
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      expect((await waiting).isError).toBe(true);
+      expect(contents.executeJavaScript).toHaveBeenCalledTimes(1);
+      expect((await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} })).isError).not.toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('routes built-in browser activity to its Cowork session', () => {
+    const tool = AgentBrowserMcpToolPrefix + BrowserMcpTool.TakeSnapshot;
+    expect(getDshBrowserToolStart('task-b', tool, { pageId: 7 })).toEqual({
+      sessionId: 'task-b', phase: AgentBrowserToolPhase.Start, action: BrowserMcpTool.TakeSnapshot, targetId: '7',
+    });
+    expect(getDshBrowserToolStart('task-b', 'mcp__another-browser__take_snapshot')).toBeUndefined();
+    expect(getDshBrowserToolStart('task-b', AgentBrowserMcpToolPrefix + BrowserMcpTool.TakeScreenshot, { pageId: 7 }))
+      .toMatchObject({ action: BrowserMcpTool.TakeScreenshot, targetId: undefined });
+  });
+
+  test('isolates panel failures from message delivery and ignores replayed browser calls', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const handleToolEvent = vi.fn(() => { throw new Error('view disappeared'); });
+    const host = vi.fn(() => ({ handleToolEvent }));
+    const metadata = { toolName: AgentBrowserMcpToolPrefix + BrowserMcpTool.ListPages };
+    const config = () => defaultBrowserWebAccessConfig;
+    forwardDshBrowserToolStart('task', metadata, config, host);
+    expect(handleToolEvent).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('browser panel'), expect.any(Error));
+    forwardDshBrowserToolStart('task', metadata, config, () => { throw new Error('host unavailable'); });
+    forwardDshBrowserToolStart('task', metadata, () => { throw new Error('config unavailable'); }, host);
+    expect(warn).toHaveBeenCalledTimes(3);
+
+    for (const dshSessionId of ['session-a', 'dsh:session-a']) {
+      forwardDshBrowserToolStart('task', { ...metadata, dshSessionId, isDshReplay: true }, config, host);
+    }
+    forwardDshBrowserToolStart('task', metadata, () => ({ ...config(), displayMode: BrowserDisplayMode.External }), host);
+    forwardDshBrowserToolStart('task', { toolName: 'other' }, config, host);
+    expect(host).toHaveBeenCalledOnce();
+    forwardDshBrowserToolStart('task', { ...metadata, dshSessionId: 'session-a' }, config, host);
+    expect(handleToolEvent).toHaveBeenCalledTimes(2);
+  });
+
+  test('a failed panel notification never converts successful navigation into a tool failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const host = createHost({ emitState: () => { throw new Error('window closed'); } });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NewPage, args: { url: 'https://example.com' } });
+    expect(result.isError).not.toBe(true);
+    expect(electronMocks.webContentsInstances[0].loadURL).toHaveBeenCalledOnce();
+    await host.dispose();
+  });
+
+  test('navigates the selected tab back and waits for the main frame', async () => {
+    const host = createHost();
+    await host.newPage();
+    await host.newPage();
+    const contents = electronMocks.webContentsInstances[1];
+    contents.navigationHistory.getEntryAtIndex.mockReturnValue({ url: 'https://example.com/previous' });
+    contents.navigationHistory.goToOffset.mockImplementation(() => {
+      contents.emit('did-navigate', {}, 'https://example.com/previous');
+      contents.emit('dom-ready');
+    });
+    const response = await host.handleToolRequest({
+      tool: BrowserMcpTool.NavigatePage, args: { type: AgentBrowserNavigation.Back },
+    });
+    expect(response.isError).not.toBe(true);
+    expect(contents.navigationHistory.goToOffset).toHaveBeenCalledWith(-1);
+    expect(electronMocks.webContentsInstances[0].navigationHistory.goToOffset).not.toHaveBeenCalled();
+  });
+
   test('finishes navigation when the new top-level document is ready despite a hanging resource', async () => {
     vi.useFakeTimers();
     try {
@@ -511,6 +679,65 @@ describe('AgentBrowserHost OpenClaw browser baseline', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test.each([BrowserMcpTool.NavigatePage, BrowserMcpTool.NewPage])(
+    'reports an attachment download after %s rejects the navigation',
+    async tool => {
+      const host = createHost();
+      await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+      const contents = electronMocks.webContentsInstances[0];
+      const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+      const url = 'https://example.com/attachment';
+      contents.loadURL.mockImplementationOnce(async () => {
+        const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+        setImmediate(() => listener({}, {
+          getURLChain: () => [url, 'https://cdn.example.com/document'],
+          getFilename: () => 'paper.docx',
+        }, contents));
+        throw Object.assign(new Error('Navigation failed'), { code: 'ERR_FAILED' });
+      });
+
+      const result = await host.handleToolRequest({ tool, args: { url } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent?.message).toContain('Download started for "paper.docx"');
+      expect(partition.removeListener).toHaveBeenCalledWith('will-download', expect.any(Function));
+    },
+  );
+
+  test('waits for the attachment when the previous document finishes during a new navigation', async () => {
+    const host = createHost();
+    await host.navigate('https://example.com/previous');
+    const contents = electronMocks.webContentsInstances[0];
+    const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+    const url = 'https://example.com/attachment';
+    contents.loadURL.mockImplementationOnce(async () => {
+      setImmediate(() => {
+        contents.emit('did-stop-loading');
+        const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+        listener({}, { getURLChain: () => [url], getFilename: () => 'paper.docx' }, contents);
+      });
+    });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NavigatePage, args: { url } });
+    expect(result.structuredContent?.message).toContain('Download started');
+  });
+
+  test('preserves ERR_FAILED when downloads belong to another tab or URL', async () => {
+    const host = createHost();
+    await host.newPage();
+    const contents = electronMocks.webContentsInstances[0];
+    const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+    const url = 'https://example.com/attachment';
+    contents.loadURL.mockImplementationOnce(async () => {
+      const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+      listener({}, { getURLChain: () => [url] }, electronMocks.createWebContents());
+      listener({}, { getURLChain: () => ['https://other.example/', url] }, contents);
+      listener({ defaultPrevented: true }, { getURLChain: () => [url] }, contents);
+      throw Object.assign(new Error('ERR_FAILED'), { code: 'ERR_FAILED' });
+    });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NavigatePage, args: { url } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).toContain('ERR_FAILED');
   });
 
   test('keeps a failed main-document navigation failed even if an error page becomes ready', async () => {
@@ -676,7 +903,7 @@ describe('AgentBrowserHost script evaluation', () => {
     const sendCommand = webContents.debugger.sendCommand;
     const nodes = [
       { nodeId: 'root', backendDOMNodeId: 100, childIds: ['first', 'second'], role: { value: 'RootWebArea' } },
-      { nodeId: 'first', parentId: 'root', backendDOMNodeId: 101, role: { value: 'button' } },
+      { nodeId: 'first', parentId: 'root', backendDOMNodeId: 101, role: { value: 'button' }, name: { value: 'Read details' } },
       { nodeId: 'second', parentId: 'root', backendDOMNodeId: 102, role: { value: 'button' } },
     ];
     const evaluation: { response: Record<string, unknown> } = { response: { result: { value: true } } };
@@ -700,11 +927,19 @@ describe('AgentBrowserHost script evaluation', () => {
       tool: BrowserMcpTool.EvaluateScript,
       args: { pageId: 1, function: source, args },
     });
-    return { host, webContents, sendCommand, nodes, evaluation, refs, evaluate };
+    return { host, webContents, sendCommand, nodes, evaluation, refs, snapshot, evaluate };
   };
 
   beforeEach(() => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  test('includes accessible names and usable element refs in model-facing MCP text', async () => {
+    const { snapshot, refs } = await setupPage();
+    const content = JSON.parse(String(snapshot.content[0].text));
+
+    expect(content).toEqual(snapshot.structuredContent);
+    expect(content.snapshot.children[0]).toMatchObject({ role: 'button', name: 'Read details', id: refs[0] });
   });
 
   test('passes snapshot refs as DOM objects for the OpenClaw scroll action', async () => {
@@ -883,24 +1118,116 @@ describe('AgentBrowserHost script evaluation', () => {
     expect(host.getState().error).toBeUndefined();
   });
 
-  test('honors the script evaluation setting for DOM ref arguments', async () => {
+  test('blocks apex and www hostnames plus IPv6 rules consistently with normalized blockedHostnames', async () => {
+    const host = createHost({
+      getBrowserConfig: () => ({
+        displayMode: BrowserDisplayMode.InApp,
+        blockedHostnames: ['example.com', '*.internal.local', '[::1]'],
+      }),
+    });
+    await host.newPage();
+
+    const apexResult = await host.handleToolRequest({
+      tool: BrowserMcpTool.NavigatePage,
+      args: { url: 'https://example.com/docs' },
+    });
+    const wwwResult = await host.handleToolRequest({
+      tool: BrowserMcpTool.NavigatePage,
+      args: { url: 'https://www.example.com/docs' },
+    });
+    const wildcardResult = await host.handleToolRequest({
+      tool: BrowserMcpTool.NavigatePage,
+      args: { url: 'https://app.internal.local/' },
+    });
+    const ipv6Result = await host.handleToolRequest({
+      tool: BrowserMcpTool.NavigatePage,
+      args: { url: 'http://[::1]:8080/' },
+    });
+
+    expect(apexResult.isError).toBe(true);
+    expect(wwwResult.isError).toBe(true);
+    expect(wildcardResult.isError).toBe(true);
+    expect(ipv6Result.isError).toBe(true);
+  });
+
+  test('ignores legacy evaluateEnabled=false and still evaluates scripts for DOM ref arguments', async () => {
     const { evaluate, sendCommand } = await setupPage({
-      getBrowserConfig: () => ({ displayMode: BrowserDisplayMode.InApp, evaluateEnabled: false }),
+      getBrowserConfig: () => ({
+        displayMode: BrowserDisplayMode.InApp,
+        ...({ evaluateEnabled: false } as Record<string, unknown>),
+      }),
     });
     sendCommand.mockClear();
 
-    expect((await evaluate()).isError).toBe(true);
-    expect(sendCommand).not.toHaveBeenCalled();
+    expect((await evaluate()).isError).not.toBe(true);
+    expect(sendCommand).toHaveBeenCalled();
   });
 });
 
 describe('AgentBrowserHost browsing without a visible panel', () => {
-  test('presents the plain Chrome user agent', () => {
+  test('presents the plain Chrome user agent only to Google sign-in', () => {
     createHost();
 
     expect(toChromeUserAgent(ELECTRON_USER_AGENT)).toBe(CHROME_USER_AGENT);
     expect(toChromeUserAgent(CHROME_USER_AGENT)).toBe(CHROME_USER_AGENT);
-    expect(electronMocks.setUserAgent).toHaveBeenCalledWith(CHROME_USER_AGENT);
+    // A session-wide Chrome user agent makes Cloudflare challenges loop.
+    expect(electronMocks.setUserAgent).not.toHaveBeenCalled();
+    expect(electronMocks.onBeforeSendHeaders).toHaveBeenCalledTimes(1);
+
+    const [filter, listener] = electronMocks.onBeforeSendHeaders.mock.calls[0] as [
+      Electron.WebRequestFilter,
+      (
+        details: { requestHeaders: Record<string, string> },
+        callback: (response: { requestHeaders: Record<string, string> }) => void,
+      ) => void,
+    ];
+    expect(filter.urls).toEqual([...CHROME_USER_AGENT_URL_PATTERNS]);
+    const callback = vi.fn();
+    listener({ requestHeaders: { Accept: 'text/html', 'User-Agent': ELECTRON_USER_AGENT } }, callback);
+    expect(callback).toHaveBeenCalledWith({
+      requestHeaders: { Accept: 'text/html', 'User-Agent': CHROME_USER_AGENT },
+    });
+  });
+
+  test('allows passive storage-access checks while denying hardware and interactive permissions', () => {
+    createHost();
+
+    const checkHandler = electronMocks.setPermissionCheckHandler.mock.calls[0]?.[0] as
+      | ((webContents: unknown, permission: string) => boolean)
+      | undefined;
+    const requestHandler = electronMocks.setPermissionRequestHandler.mock.calls[0]?.[0] as
+      | ((webContents: unknown, permission: string, callback: (granted: boolean) => void) => void)
+      | undefined;
+    expect(checkHandler).toBeTypeOf('function');
+    expect(requestHandler).toBeTypeOf('function');
+
+    expect(checkHandler!(null, 'storage-access')).toBe(true);
+    expect(checkHandler!(null, 'notifications')).toBe(true);
+    expect(checkHandler!(null, 'media')).toBe(false);
+    expect(checkHandler!(null, 'geolocation')).toBe(false);
+    expect(checkHandler!(null, 'clipboard-read')).toBe(false);
+    expect(checkHandler!(null, 'openExternal')).toBe(false);
+
+    const requestCallback = vi.fn();
+    requestHandler!(null, 'notifications', requestCallback);
+    expect(requestCallback).toHaveBeenCalledWith(false);
+  });
+
+  test('detaches the CDP debugger after tool operations without enabling persistent DOM or Page domains', async () => {
+    const host = createHost();
+    await host.newPage();
+    const webContents = electronMocks.webContentsInstances[0];
+    webContents.debugger.sendCommand.mockResolvedValue({
+      nodes: [{ nodeId: 'root', backendDOMNodeId: 1, role: { value: 'RootWebArea' } }],
+    });
+
+    await host.handleToolRequest({ tool: BrowserMcpTool.TakeSnapshot, args: { pageId: 1 } });
+
+    expect(webContents.debugger.attach).toHaveBeenCalledWith('1.3');
+    expect(webContents.debugger.detach).toHaveBeenCalledTimes(1);
+    expect(webContents.debugger.isAttached()).toBe(false);
+    expect(webContents.debugger.sendCommand).not.toHaveBeenCalledWith('DOM.enable');
+    expect(webContents.debugger.sendCommand).not.toHaveBeenCalledWith('Page.enable');
   });
 
   test('gives pages a desktop viewport before the panel has ever been shown', async () => {
@@ -928,6 +1255,42 @@ describe('AgentBrowserHost browsing without a visible panel', () => {
       width: 900,
       height: 600,
     });
+  });
+
+  test('captures a background tab without moving the selection or detaching a newly selected tab', async () => {
+    const contentView = { addChildView: vi.fn(), removeChildView: vi.fn() };
+    const host = createHost({
+      getMainWindow: () => ({
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ width: 800, height: 600 }),
+        contentView,
+      }) as never,
+    });
+    host.setView({ visible: true, bounds: { x: 10, y: 20, width: 700, height: 500 } });
+    await host.newPage();
+    await host.newPage();
+    const target = electronMocks.viewInstances[0];
+    const first = Promise.withResolvers<{ data: string }>();
+    const second = Promise.withResolvers<{ data: string }>();
+    electronMocks.webContentsInstances[0].debugger.sendCommand
+      .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    contentView.removeChildView.mockClear();
+    const capture = () => host.handleToolRequest({ tool: BrowserMcpTool.TakeScreenshot, args: { pageId: 1 } });
+    const a = capture();
+    const b = capture();
+    await vi.waitFor(() => expect(contentView.addChildView).toHaveBeenCalledWith(target, 0));
+    expect(target.setBounds).toHaveBeenLastCalledWith({ x: -700, y: 0, width: 700, height: 500 });
+    expect(host.getState().selectedPageId).toBe(2);
+    first.resolve({ data: 'cG5n' });
+    expect((await a).isError).not.toBe(true);
+    expect(contentView.removeChildView).not.toHaveBeenCalledWith(target);
+    host.selectPage(1);
+    second.resolve({ data: 'cG5n' });
+    expect((await b).isError).not.toBe(true);
+    expect(target.setBounds).toHaveBeenLastCalledWith({ x: 10, y: 20, width: 700, height: 500 });
+    expect(contentView.removeChildView).not.toHaveBeenCalledWith(target);
+    expect(host.getState().selectedPageId).toBe(1);
   });
 
   test('fails an Agent screenshot that Chromium never answers instead of hanging', async () => {
@@ -985,5 +1348,224 @@ describe('AgentBrowserHost browsing without a visible panel', () => {
     expect(electronMocks.webContentsInstances[1].loadURL).toHaveBeenLastCalledWith(
       'https://www.bing.com/search?q=lobster%20ai',
     );
+  });
+});
+
+describe('AgentBrowserHost background page limit', () => {
+  const openAgentPage = (host: AgentBrowserHost, index: number) => host.handleToolRequest({
+    tool: BrowserMcpTool.NewPage,
+    args: { url: `https://example.com/${index}` },
+  });
+
+  test('closes idle pages the user never saw once too many are open', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow });
+      await openAgentPage(host, 1);
+      // The user saw page 1 in the panel, e.g. to sign in by hand.
+      host.setView({ visible: true });
+      host.setView({ visible: false });
+      for (let index = 2; index <= AGENT_BROWSER_MAX_PAGES; index += 1) {
+        await openAgentPage(host, index);
+      }
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS / 2);
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NavigatePage,
+        args: { pageId: 2, url: 'https://example.com/2/next' },
+      });
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS / 2);
+
+      await openAgentPage(host, AGENT_BROWSER_MAX_PAGES + 1);
+
+      const pageIds = host.getState().tabs.map(tab => tab.pageId);
+      expect(pageIds).toHaveLength(AGENT_BROWSER_MAX_PAGES);
+      expect(pageIds).toContain(1);
+      expect(pageIds).toContain(2);
+      expect(pageIds).not.toContain(3);
+      expect(electronMocks.webContentsInstances[2].close).toHaveBeenCalledOnce();
+      expect(host.getState().selectedPageId).toBe(AGENT_BROWSER_MAX_PAGES + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('keeps recently used pages above the limit', async () => {
+    const host = createHost();
+    for (let index = 1; index <= AGENT_BROWSER_MAX_PAGES + 1; index += 1) {
+      await openAgentPage(host, index);
+    }
+
+    expect(host.getState().tabs).toHaveLength(AGENT_BROWSER_MAX_PAGES + 1);
+    expect(electronMocks.webContentsInstances.every(webContents => !webContents.close.mock.calls.length)).toBe(true);
+  });
+});
+
+describe('AgentBrowserHost idle tab hibernation', () => {
+  test('one page failing to snapshot does not block the rest of the sweep or the next sweep', async () => {
+    vi.useFakeTimers();
+    const host = createHost();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await host.newPage();
+      await host.newPage();
+      const [first, second] = electronMocks.webContentsInstances;
+      first.getTitle.mockImplementationOnce(() => { throw new Error('view unavailable'); });
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('hibernate'), 1, expect.any(Error));
+      expect(first.close).not.toHaveBeenCalled();
+      expect(second.close).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS);
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(second.close).toHaveBeenCalledOnce();
+    } finally {
+      await host.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  test('sweeps a missing WebContents without losing a healthy tab or blocking subsequent tools', async () => {
+    vi.useFakeTimers();
+    const host = createHost();
+    try {
+      await host.newPage();
+      await host.navigate('https://example.com/keep');
+      await host.newPage();
+      const [healthy, lost] = electronMocks.webContentsInstances;
+      Object.defineProperty(electronMocks.viewInstances[1], 'webContents', { value: undefined });
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS);
+      expect(healthy.close).toHaveBeenCalledOnce();
+      expect(lost.close).not.toHaveBeenCalled();
+      expect(host.getState()).toMatchObject({ selectedPageId: 1, tabs: [{ url: 'https://example.com/keep' }] });
+      const list = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+      expect(list.structuredContent).toEqual({ pages: [{ id: 1, url: 'https://example.com/keep', selected: true }] });
+      const created = await host.handleToolRequest({ tool: BrowserMcpTool.NewPage, args: { url: 'https://example.com/new' } });
+      expect(created.isError).not.toBe(true);
+      lost.emit('destroyed');
+      expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([1, 3]);
+    } finally {
+      await host.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  test('removes stale pages on read and shutdown even without a destroyed event', async () => {
+    const host = createHost();
+    await host.newPage();
+    electronMocks.webContentsInstances[0].isDestroyed.mockReturnValue(true);
+    expect(host.getState().tabs).toEqual([]);
+    await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+    Object.defineProperty(electronMocks.viewInstances[1], 'webContents', { value: undefined });
+    const list = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+    expect(list.structuredContent).toMatchObject({ pages: [{ id: 3 }] });
+    expect(() => host.selectPage(2)).toThrow(/does not exist/);
+    Object.defineProperty(electronMocks.viewInstances[2], 'webContents', { value: undefined });
+    await host.dispose();
+    expect(electronMocks.flushStore).toHaveBeenCalledOnce();
+  });
+
+  test('hibernates detached idle tabs (including retained tabs) and transparently wakes on re-attach or tool call', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const emitState = vi.fn();
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow, emitState });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/account' },
+      });
+      // Mark retained by attaching then hiding the browser panel.
+      host.setView({ visible: true });
+      host.setView({ visible: false, sessionId: 'other-session' });
+      const initialWebContents = electronMocks.webContentsInstances[0];
+      initialWebContents.navigationHistory.getAllEntries.mockReturnValue([
+        { url: 'https://example.com/previous', title: 'Previous', pageState: 'private form contents' },
+        { url: 'https://example.com/account', title: 'Account' },
+      ]);
+      expect(initialWebContents.close).not.toHaveBeenCalled();
+
+      // Advance past the idle hibernation TTL + sweep interval.
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS + 6 * 60_000);
+
+      // WebContentsView closed to release Chromium renderer memory, while tab metadata remains visible.
+      expect(initialWebContents.close).toHaveBeenCalledOnce();
+      const hibernatedState = host.getState();
+      expect(hibernatedState.tabs).toHaveLength(1);
+      expect(emitState.mock.lastCall?.[0]).not.toHaveProperty('sessionId');
+      expect(hibernatedState.tabs[0]).toMatchObject({
+        pageId: 1,
+        url: 'https://example.com/account',
+        canGoBack: true,
+      });
+      // Simulate Chromium firing 'destroyed' for the closed hibernated WebContents: tab must stay intact.
+      initialWebContents.emit('destroyed');
+      expect(host.getState().tabs).toHaveLength(1);
+
+      // Re-attaching the browser panel wakes a new WebContentsView and restores its URL.
+      host.setView({ visible: true });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(electronMocks.webContentsInstances).toHaveLength(2);
+      initialWebContents.emit('destroyed');
+      expect(host.getState().selectedPageId).toBe(1);
+      expect(electronMocks.webContentsInstances[1].navigationHistory.restore).toHaveBeenCalledWith({
+        entries: [
+          { url: 'https://example.com/previous', title: 'Previous' },
+          { url: 'https://example.com/account', title: 'Account' },
+        ],
+        index: 1,
+      });
+
+      await host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('does not hibernate currently attached visible tab and closes hibernated tab without waking it', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/tab-1' },
+      });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/tab-2' },
+      });
+      host.setView({ visible: true });
+
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS + 6 * 60_000);
+
+      // Tab 1 (detached background tab) hibernates; tab 2 (attached visible tab) stays awake.
+      expect(electronMocks.webContentsInstances[0].close).toHaveBeenCalledOnce();
+      expect(electronMocks.webContentsInstances[1].close).not.toHaveBeenCalled();
+
+      const countBeforeClose = electronMocks.webContentsInstances.length;
+      host.closePage(1);
+      expect(electronMocks.webContentsInstances).toHaveLength(countBeforeClose);
+      expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([2]);
+
+      await host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

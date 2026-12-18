@@ -1,11 +1,13 @@
-import { ArrowPathIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ArrowTopRightOnSquareIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import { TaskStatus } from '../../../scheduledTask/constants';
 import type { ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
 import { i18nService } from '../../services/i18n';
-import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
+import { scheduledTaskService } from '../../services/scheduledTask';
+import { type Artifact, isConversationPreview } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
 import { showShellFailureToast } from '../../utils/localFileActions';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
@@ -17,6 +19,7 @@ import {
 } from '../cowork/messageDisplayUtils';
 import UserMessageItem from '../cowork/UserMessageItem';
 import RunDeliveryNotice from './RunDeliveryNotice';
+import { openScheduledConversation, RunFollowUp } from './RunFollowUp';
 import { formatDateTime, stripCronMetadataPrefix } from './utils';
 
 interface RunSessionModalProps {
@@ -72,6 +75,54 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   task,
   onClose,
 }) => {
+  const running = run?.status === TaskStatus.Running;
+  const statusOnly = Boolean(run && !running && !sessionId && !sessionKey && !runSummary && !runError);
+  const [openingLiveSession, setOpeningLiveSession] = useState(false);
+  const [liveSessionUnavailable, setLiveSessionUnavailable] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    setLiveSessionUnavailable(false);
+    setOpeningLiveSession(false);
+  }, [run?.id, running, sessionId]);
+  useEffect(() => {
+    if (run?.id && !running) void scheduledTaskService.refreshNotices([run.id]);
+  }, [run?.id, running]);
+
+  const handleOpenLiveSession = useCallback(async () => {
+    if (openingLiveSession) return;
+    const taskId = run?.taskId ?? task?.id;
+    let targetSessionId = sessionId?.trim() || sessionKey?.trim() || null;
+    setOpeningLiveSession(true);
+    setLiveSessionUnavailable(false);
+    try {
+      if (!targetSessionId && taskId) {
+        const result = await window.electron?.scheduledTasks?.resolveSession({ taskId });
+        if (!mountedRef.current) return;
+        targetSessionId = result?.success && result.session?.id ? result.session.id : null;
+      }
+      if (!targetSessionId) {
+        if (mountedRef.current) setLiveSessionUnavailable(true);
+        return;
+      }
+      const opened = await openScheduledConversation(targetSessionId, {
+        isCurrent: () => mountedRef.current,
+        onClose,
+      });
+      if (!opened && mountedRef.current) {
+        setLiveSessionUnavailable(true);
+      }
+    } catch {
+      if (mountedRef.current) setLiveSessionUnavailable(true);
+    } finally {
+      if (mountedRef.current) setOpeningLiveSession(false);
+    }
+  }, [onClose, openingLiveSession, run?.taskId, sessionId, sessionKey, task?.id]);
   const [session, setSession] = useState<CoworkSession | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -92,24 +143,11 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     try {
       let loadedSession: CoworkSession | null = null;
 
-      // 1. Try loading by local session ID first
-      if (sessionId) {
-        const result = await window.electron?.cowork?.getSession(sessionId);
-        if (result?.success && result.session) {
-          const s = result.session;
-          loadedSession = {
-            ...s,
-            messagesOffset: s.messagesOffset ?? 0,
-            totalMessages: s.totalMessages ?? s.messages?.length ?? 0,
-          };
-        }
-      }
-
-      // 2. If not found locally, try resolving via OpenClaw sessionKey
-      if (!loadedSession && sessionKey) {
+      if (sessionId || sessionKey) {
         const result = await window.electron?.scheduledTasks?.resolveSession({
           sessionId,
           sessionKey,
+          runId: run?.id,
         });
         if (result?.success && result.session) {
           const s = result.session;
@@ -139,9 +177,10 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     } catch {
       return false;
     }
-  }, [runFallbackContent, sessionId, sessionKey]);
+  }, [run?.id, runFallbackContent, sessionId, sessionKey]);
 
   useEffect(() => {
+    if (running || statusOnly) return;
     cancelledRef.current = false;
 
     const run = async () => {
@@ -163,7 +202,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         retryTimerRef.current = null;
       }
     };
-  }, [loadSession]);
+  }, [loadSession, running, statusOnly]);
 
   // Polling retry effect
   useEffect(() => {
@@ -231,7 +270,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         const loaded: Artifact[] = [];
         for (const artifact of detected) {
           if (cancelled) return;
-          if (!artifact.filePath || !PREVIEWABLE_ARTIFACT_TYPES.has(artifact.type)) continue;
+          if (!artifact.filePath || !isConversationPreview(artifact)) continue;
           const hydrated = await loadDetectedFileArtifact(artifact, sessionCwd);
           if (hydrated) loaded.push(hydrated);
         }
@@ -304,7 +343,35 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         {/* Body */}
         <div className="flex-1 overflow-y-auto">
           {run && <RunDeliveryNotice key={run.id} run={run} task={task} />}
-          {loading && (
+          {running && (
+            <div className="flex flex-col items-center justify-center gap-3 py-16">
+              <span
+                aria-hidden="true"
+                className="h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent"
+              />
+              <p className="text-sm text-secondary">{i18nService.t('scheduledTasksStatusRunning')}</p>
+              {(sessionId || sessionKey || run?.taskId || task?.id) && (
+                <button
+                  type="button"
+                  disabled={openingLiveSession}
+                  onClick={() => void handleOpenLiveSession()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:opacity-50"
+                >
+                  <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                  {i18nService.t('scheduledTasksOpenInConversation')}
+                </button>
+              )}
+              {liveSessionUnavailable && (
+                <p className="text-xs text-secondary">{i18nService.t('scheduledTasksSessionNotReady')}</p>
+              )}
+            </div>
+          )}
+          {statusOnly && (
+            <p className="py-12 text-center text-sm text-secondary">
+              {i18nService.t('scheduledNoBody')}
+            </p>
+          )}
+          {loading && !running && !statusOnly && (
             <div className="flex flex-col items-center justify-center py-16 gap-3">
               <svg className="w-5 h-5 animate-spin text-secondary" viewBox="0 0 24 24" fill="none">
                 <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" className="opacity-25" />
@@ -379,6 +446,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
             </div>
           )}
         </div>
+        {run?.status === TaskStatus.Success && <RunFollowUp key={run.id} runId={run.id} onClose={onClose} />}
       </div>
     </div>
   );

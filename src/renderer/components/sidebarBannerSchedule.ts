@@ -1,4 +1,5 @@
 import { isClientVersionAtLeast } from '../../shared/clientVersion';
+import { isDisabledRemoteLink } from '../services/appDeepLink';
 import { localStore } from '../services/store';
 import {
   type ClientBanner,
@@ -51,14 +52,20 @@ const normalizeBanner = (value: unknown): ClientBanner | null => {
   if (!isRecord(value)
       || typeof value.id !== 'number'
       || !isNonEmptyString(value.activityDescription)
-      || !isNonEmptyString(value.linkUrl)
+      || (value.linkUrl !== null
+        && value.linkUrl !== undefined
+        && typeof value.linkUrl !== 'string')
       || !hasRenderableContent(value)
       || (value.minClientVersion !== null
         && value.minClientVersion !== undefined
         && typeof value.minClientVersion !== 'string')) {
     return null;
   }
-  return value as unknown as ClientBanner;
+  const normalizedLinkUrl = typeof value.linkUrl === 'string' ? value.linkUrl.trim() : '';
+  return {
+    ...(value as unknown as ClientBanner),
+    linkUrl: normalizedLinkUrl,
+  };
 };
 
 const isBannerCompatible = (
@@ -151,7 +158,7 @@ export const getActiveCachedBanners = (
     const offlineAt = parseUtcDateTime(banner.offlineAt);
     const started = !Number.isFinite(onlineAt) || onlineAt <= serverNow;
     const notEnded = !Number.isFinite(offlineAt) || serverNow < offlineAt;
-    return started && notEnded;
+    return started && notEnded && !isDisabledRemoteLink(banner.linkUrl);
   });
 };
 

@@ -1,0 +1,280 @@
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import Database from 'better-sqlite3';
+import { afterEach, expect, test, vi } from 'vitest';
+
+import { RemoteHistoryRestore, RemoteSecurityJournalFile } from '../../shared/remote/constants';
+import { identityDirectory, loadRemoteIdentity, remoteIdentityRoot } from './installationIdentity';
+import { recoverRemoteIdentity } from './remoteIdentityRecovery';
+import { profileCipher } from './remoteProfileCipher';
+import { RemoteSecurityCoordinator } from './remoteSecurityCoordinator';
+import { RemoteSecurityJournal } from './remoteSecurityJournal';
+import { recoverStartupHistory } from './remoteStartupHistoryRecovery';
+import { readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
+import { RemoteStore } from './remoteStore';
+
+const cleanup: (() => void)[] = [];
+afterEach(() => { for (const close of cleanup.splice(0)) close(); });
+
+function protection(prefix: string) {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (value: string) => Buffer.from(prefix + value),
+    decryptString: (bytes: Buffer) => {
+      const text = bytes.toString();
+      if (!text.startsWith(prefix)) throw new Error('mismatch');
+      return text.slice(prefix.length);
+    },
+  };
+}
+
+function setup() {
+  const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-recovery-'));
+  const userData = path.join(appData, 'profile');
+  fs.mkdirSync(userData);
+  const db = new Database(path.join(userData, 'lobsterai.sqlite'));
+  cleanup.push(() => { db.close(); fs.rmSync(appData, { recursive: true, force: true }); });
+  db.exec('CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT,claude_session_id TEXT);');
+  db.exec('CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);');
+  const store = new RemoteStore(db);
+  const old = protection('old:');
+  const cipher = protection('current:');
+  const original = loadRemoteIdentity(appData, userData, old);
+  const directory = identityDirectory(appData, userData);
+  const owner = { userId: 'alice', scopeKey: 'personal' };
+  const probe = vi.fn(async (_userData: string, _bytes: Buffer[]): Promise<string[] | null> => null);
+  const args = { appData, userData, store, cipher, probe, assertCurrent: vi.fn() };
+  return { ...args, db, old, owner, original, directory, recover: () => recoverRemoteIdentity(args) };
+}
+
+test('unbound database keeps history and old ciphertext, archives old work and accepts a new identity after restart', async () => {
+  const f = setup();
+  f.db.exec("INSERT INTO cowork_sessions VALUES ('old','task',1,1,'idle','dsh:old')");
+  f.store.transaction(() => f.store.assignNew('old', f.owner, 'local_create'));
+  f.store.put('inbox:old', { accepted: true });
+  const original = fs.readFileSync(path.join(f.directory, 'identity.bin'));
+  await f.recover();
+  const namespace = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  const next = loadRemoteIdentity(remoteIdentityRoot(f.appData, namespace), f.userData, f.cipher, false);
+  expect(next.databaseId).not.toBe(f.original.databaseId);
+  expect(f.store.get(RemoteHistoryRestore.NewTasksOnly)).toBe(true);
+  expect(f.store.assertHistoryReader('old', f.owner)).toBe(true);
+  expect(() => f.store.assertActor('old', f.owner)).toThrow();
+  expect(f.store.get('inbox:old')).toBeNull();
+  expect(f.db.prepare('SELECT claude_session_id FROM cowork_sessions').pluck().get()).toBe('dsh:old');
+  expect(fs.readFileSync(path.join(f.directory, 'identity.bin'))).toEqual(original);
+  const backup = new Database(path.join(f.userData, 'remote-restore-evidence', namespace + '.sqlite'), { readonly: true });
+  try { expect(backup.prepare("SELECT 1 FROM remote_state WHERE key='inbox:old'").pluck().get()).toBe(1); }
+  finally { backup.close(); }
+  const reopened = new Database(f.db.name);
+  const restarted = new RemoteStore(reopened);
+  let anchor: string | null = null;
+  const journal = new RemoteSecurityJournal(next, {
+    read: async () => ({ current: anchor, previous: null }),
+    replace: async (_expected, content) => { anchor = content; }, close: () => {},
+  }, true);
+  const coordinator = new RemoteSecurityCoordinator(restarted, journal, next, 0);
+  try {
+    await coordinator.available();
+    restarted.transaction(() => {
+      reopened.exec("INSERT INTO cowork_sessions VALUES ('new','task',2,2,'idle',null)");
+      restarted.assignNew('new', f.owner, 'local_create');
+    });
+    expect(restarted.owner('new')).toEqual(f.owner);
+    expect(restarted.get('ownershipProof:new')).toBeTruthy();
+    expect(restarted.get('ownershipProof:old')).toBeNull();
+    expect(restarted.get('inbox:old')).toBeNull();
+  } finally { coordinator.close(); reopened.close(); }
+  await f.recover();
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBe(namespace);
+});
+
+test('matched old profile rewraps the same bound identity only after checking the journal', async () => {
+  const f = setup();
+  f.store.put('databaseInstance', f.original.databaseId);
+  const folder = path.join(f.directory, 'security-v1');
+  fs.mkdirSync(folder);
+  const journal = new RemoteSecurityJournal(f.original, {
+    read: async () => ({ current: null, previous: null }),
+    replace: async (_expected, content) => fs.writeFileSync(path.join(folder, RemoteSecurityJournalFile.Current), content),
+    close: () => {},
+  }, true);
+  await journal.initialize({ restored: false, hasConflict: false, head: null, legacyCheckpointVerified: true });
+  f.probe.mockImplementation(async (_profile, bytes) => bytes.map(f.old.decryptString));
+  await f.recover();
+  expect(loadRemoteIdentity(f.appData, f.userData, profileCipher(f.directory, f.cipher), false)).toEqual(f.original);
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+});
+
+test.each(['unmatched', 'damaged journal', 'mismatched database'])('keeps existing binding on %s', async mode => {
+  const f = setup();
+  f.store.put('databaseInstance', mode === 'mismatched database' ? 'other' : f.original.databaseId);
+  if (mode !== 'unmatched') f.probe.mockImplementation(async (_profile, bytes) => bytes.map(f.old.decryptString));
+  await expect(f.recover()).rejects.toThrow();
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(fs.existsSync(path.join(f.directory, 'recovered-envelopes'))).toBe(false);
+});
+
+test('an account change during the profile check leaves the active database alone', async () => {
+  const f = setup();
+  f.probe.mockImplementation(async () => {
+    f.assertCurrent.mockImplementation(() => { throw new Error('Account changed'); });
+    return null;
+  });
+  await expect(f.recover()).rejects.toThrow('Account changed');
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+});
+
+test('a retry rolls back interrupted sidecar moves before checking the old profile again', async () => {
+  const f = setup();
+  const namespace = randomUUID();
+  const saved = path.join(f.userData, 'remote-restore-evidence', namespace);
+  fs.mkdirSync(saved, { recursive: true });
+  fs.writeFileSync(path.join(saved, 'remote-control.sqlite'), 'original sidecar');
+  fs.writeFileSync(path.join(saved, 'recovery-incomplete'), '');
+  const identityHash = createHash('sha256').update(fs.readFileSync(path.join(f.directory, 'identity.bin'))).digest('hex');
+  f.store.put(RemoteHistoryRestore.PendingDetach, { namespace, identityHash });
+  f.probe.mockRejectedValue(new Error('candidate temporarily unavailable'));
+  await expect(f.recover()).rejects.toThrow('temporarily unavailable');
+  expect(fs.readFileSync(path.join(f.userData, 'remote-control.sqlite'), 'utf8')).toBe('original sidecar');
+  expect(fs.existsSync(path.join(saved, 'recovery-incomplete'))).toBe(false);
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+});
+
+async function writeStartupJournal(f: ReturnType<typeof setup>, state: 'committed' | 'pending' | 'invalid' | 'empty') {
+  const folder = path.join(f.directory, 'security-v1');
+  fs.mkdirSync(folder);
+  const current = path.join(folder, RemoteSecurityJournalFile.Current);
+  const journal = new RemoteSecurityJournal(f.original, {
+    read: async () => ({ current: null, previous: null }),
+    replace: async (_expected, content) => {
+      if (fs.existsSync(current)) fs.copyFileSync(current, path.join(folder, RemoteSecurityJournalFile.Previous));
+      fs.writeFileSync(current, content);
+    },
+    close: () => {},
+  }, true);
+  await journal.initialize({ head: null, restored: false, hasConflict: false, legacyCheckpointVerified: true });
+  if (state === 'empty') return;
+  const commit = await journal.prepare({ operationId: 'old-command', operationDigest: 'a'.repeat(64) });
+  if (state === 'pending') return;
+  await journal.finalize(commit, () => ({ head: commit, restored: false, hasConflict: false }));
+  if (state === 'invalid') {
+    const envelope = JSON.parse(fs.readFileSync(current, 'utf8'));
+    fs.writeFileSync(current, JSON.stringify({ ...envelope, mac: '0'.repeat(64) }));
+  }
+}
+
+const startupOptions = (f: ReturnType<typeof setup>) => ({
+  appData: f.appData, userData: f.userData, cipher: f.old, owner: () => f.owner, route: () => 'https://example.com',
+});
+
+test('startup archives a committed external history with missing DB evidence and resumes sync without a click', async () => {
+  const f = setup();
+  const options = startupOptions(f);
+  saveCloudSyncStartupPreference(f.store, f.owner, options.route(), { cloudSyncEnabled: true, remoteControlEnabled: false });
+  f.db.exec("INSERT INTO cowork_sessions VALUES ('old','task',1,1,'idle','dsh:old')");
+  f.store.transaction(() => f.store.assignNew('old', f.owner, 'local_create'));
+  f.store.put('ownershipProof:old', { operationId: 'old-command' });
+  f.store.put('inbox:old', { accepted: true });
+  await writeStartupJournal(f, 'committed');
+  fs.writeFileSync(path.join(f.userData, 'remote-control.sqlite'), 'old sidecar');
+  await recoverStartupHistory(f.db, options);
+  const namespace = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  expect(namespace).toBeTruthy();
+  expect(f.store.get(RemoteHistoryRestore.NewTasksOnly)).toBe(true);
+  expect(readCloudSyncStartupPreference(f.store, f.owner, options.route())).toEqual({ cloudSyncEnabled: true, remoteControlEnabled: false });
+  expect(readCloudSyncStartupPreference(f.store, f.owner, 'https://other.example').cloudSyncEnabled).toBe(false);
+  expect(f.store.assertHistoryReader('old', f.owner)).toBe(true);
+  expect(() => f.store.assertActor('old', f.owner)).toThrow();
+  expect(f.store.get('inbox:old')).toBeNull();
+  expect(fs.readFileSync(path.join(f.userData, 'remote-restore-evidence', namespace, 'remote-control.sqlite'), 'utf8')).toBe('old sidecar');
+  const backup = new Database(path.join(f.userData, 'remote-restore-evidence', namespace + '.sqlite'), { readonly: true });
+  try { expect(backup.prepare("SELECT 1 FROM remote_state WHERE key='inbox:old'").pluck().get()).toBe(1); }
+  finally { backup.close(); }
+
+  const root = remoteIdentityRoot(f.appData, namespace);
+  const fresh = loadRemoteIdentity(root, f.userData, f.old, false);
+  expect(fresh.databaseId).not.toBe(f.original.databaseId);
+  await recoverStartupHistory(f.db, options);
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBe(namespace);
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+});
+
+test.each(['empty', 'pending', 'invalid'] as const)('startup leaves %s external history in place', async state => {
+  const f = setup();
+  await writeStartupJournal(f, state);
+  const work = recoverStartupHistory(f.db, startupOptions(f));
+  if (state === 'invalid') await expect(work).rejects.toThrow('Invalid external security evidence');
+  else await work;
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
+});
+
+test('startup rolls back interrupted file moves and preserves the disabled account preference', async () => {
+  const f = setup(), options = startupOptions(f);
+  await writeStartupJournal(f, 'committed');
+  saveCloudSyncStartupPreference(f.store, f.owner, options.route(), { cloudSyncEnabled: false, remoteControlEnabled: false });
+  const namespace = randomUUID();
+  const folder = path.join(f.userData, 'remote-restore-evidence', namespace);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, 'remote-control.sqlite'), 'old ledger');
+  const identityHash = createHash('sha256').update(fs.readFileSync(path.join(f.directory, 'identity.bin'))).digest('hex');
+  f.store.put(RemoteHistoryRestore.PendingDetach, { startupHistory: true, namespace, identityHash: 'different' });
+  await expect(recoverStartupHistory(f.db, options)).rejects.toThrow('does not match the active identity');
+  expect(fs.existsSync(path.join(folder, 'remote-control.sqlite'))).toBe(true);
+  f.store.put(RemoteHistoryRestore.PendingDetach, { startupHistory: true, namespace, identityHash });
+  await recoverStartupHistory(f.db, options);
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+  const recovered = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  expect(recovered).toBeTruthy();
+  expect(readCloudSyncStartupPreference(f.store, f.owner, options.route()).cloudSyncEnabled).toBe(false);
+  expect(fs.readFileSync(path.join(f.userData, 'remote-restore-evidence', recovered, 'remote-control.sqlite'), 'utf8')).toBe('old ledger');
+});
+
+test('startup preserves a legacy queued revocation for another account on its original device', async () => {
+  const f = setup();
+  await writeStartupJournal(f, 'committed');
+  const key = 'controlQueue:old-target:other:personal';
+  f.store.put(key, [{ id: 'disable', enabled: false }]);
+  await recoverStartupHistory(f.db, startupOptions(f));
+  expect(f.store.get(key)).toEqual([{ id: 'disable', enabled: false }]);
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+});
+
+test('a failed database detach restores sidecars, consent and the previous identity before startup continues', async () => {
+  const f = setup();
+  await writeStartupJournal(f, 'committed');
+  f.store.put('inbox:old', { accepted: true });
+  fs.writeFileSync(path.join(f.userData, 'remote-control.sqlite'), 'old ledger');
+  f.db.exec(`CREATE TRIGGER fail_recovery BEFORE INSERT ON remote_state
+    WHEN NEW.key='${RemoteHistoryRestore.NewTasksOnly}' BEGIN SELECT RAISE(ABORT,'simulated failure'); END`);
+  await expect(recoverStartupHistory(f.db, startupOptions(f))).rejects.toThrow('simulated failure');
+  expect(fs.readFileSync(path.join(f.userData, 'remote-control.sqlite'), 'utf8')).toBe('old ledger');
+  expect(f.store.get('inbox:old')).toEqual({ accepted: true });
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  f.db.exec('DROP TRIGGER fail_recovery');
+  await recoverStartupHistory(f.db, startupOptions(f));
+  expect(f.store.get(RemoteHistoryRestore.StartupHistoryRecovered)).toBe(true);
+});
+
+test('startup leaves a bound database and its active sidecars untouched', async () => {
+  const f = setup();
+  await writeStartupJournal(f, 'committed');
+  f.store.put('databaseInstance', f.original.databaseId);
+  f.store.put('inbox:old', { accepted: true });
+  const sidecar = path.join(f.userData, 'remote-control.sqlite');
+  fs.writeFileSync(sidecar, 'active ledger');
+  const options = startupOptions(f);
+  const owner = vi.fn(options.owner);
+  await recoverStartupHistory(f.db, { ...options, owner });
+  expect(owner).not.toHaveBeenCalled();
+  expect(f.store.get('inbox:old')).toEqual({ accepted: true });
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(fs.readFileSync(sidecar, 'utf8')).toBe('active ledger');
+  expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
+});

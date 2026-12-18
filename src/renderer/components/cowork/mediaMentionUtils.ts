@@ -1,3 +1,4 @@
+import { isStagedAttachmentPath } from '../../../shared/attachments/constants';
 import type { DraftAttachment } from '../../store/slices/coworkSlice';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 
@@ -191,7 +192,9 @@ export function extractMediaReferencesFromPrompt(
       fileId: item.attachment.path,
       fileName: item.attachment.name,
       mimeType: getMediaMentionMimeType(item),
-      localPath: item.attachment.path.startsWith('inline:') ? undefined : item.attachment.path,
+      localPath: (item.attachment.path.startsWith('inline:') || isStagedAttachmentPath(item.attachment.path))
+        ? item.attachment.sourceLocalPath
+        : item.attachment.path,
       dataUrl: item.attachment.dataUrl,
       role: MEDIA_ROLE_BY_TYPE[item.mediaType],
       ...(item.attachment.imageEdit ? { imageEdit: item.attachment.imageEdit } : {}),

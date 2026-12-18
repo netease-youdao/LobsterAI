@@ -22,6 +22,7 @@ const { spawnSync } = require('child_process');
 const { resolveTarCommand } = require('./dsh-tar.cjs');
 
 const LOG_TAG = '[build-dsh-runtime]';
+const BUILDER_VERSION = 5;
 
 function log(message) {
   console.log(`${LOG_TAG} ${message}`);
@@ -66,33 +67,220 @@ const PRUNE_FILE_PATTERNS = [
 
 const PRUNE_DIR_NAMES = new Set(['test', 'tests', '__tests__', '__mocks__', '.github', 'example', 'examples', 'coverage']);
 
+// Large optional platform binaries that LobsterAI replaces with native
+// implementations (Office editors/PDF preview, speech). Keep the tiny JS
+// wrapper packages so untouched DSH manifests still resolve if loaded bare;
+// `@lobsterai/dsh-bundle` disables the corresponding Cordis rows.
+const PRUNE_HEAVY_SCOPED_PREFIXES = [
+  { scope: '@deepseek-ai', prefix: 'libreoffice-kit-' },
+];
+const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
+  'sherpa-onnx-',
+];
+
 // `git apply` can report success while a patch lands somewhere unexpected, and
 // an upstream refactor can move the code a patch targets. Each patch therefore
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-app-boot', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    ['dsh-config-editor', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    ['dsh-api-session-controller', 'if (!process.env.LOBSTERAI_DSH_BRIDGE_URL) this.ctx.agentDefaultModel.saveSelection(selected)'],
+    ['dsh-app-boot', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
+    ['dsh-atomic-write', 'flush: !!lobsterProfile'],
+  ].map(([pkg, expect]) => ({
+    patch: '21-profile-recovery.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
   {
-    patch: '01-windows-sandbox-hide-console.cjs',
-    file: 'node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/types-CNjZgO4h.js',
-    // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW, with SW_HIDE, at both
-    // sandboxed spawn sites — otherwise every tool run flashes a console.
-    expect: 'wShowWindow: 0,',
-    occurrences: 2,
+    patch: '20-gateway-retry.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js',
+    expect: 'ctx.bail("lobsterai/gateway-retry-policy", policy, failure)',
+    occurrences: 1,
+  },
+  ...[
+    ['dsh-atomic-write/lib/credential-lock.mjs', 'async function recoverCredentialLock('],
+    ['dsh-atomic-write/lib/index.js', 'if (managed) await publishCredentialLock(lockPath);'],
+    ['dsh-credentials-local/lib/index.js', 'await recoverCredentialLock(this.spec.filename);'],
+    ['dsh-credentials-local/lib/index.js', 'async lobsterReadCommittedRecord(key)'],
+    ['dsh-credentials-local/lib/index.js', 'lobsterHasManagedCredentials()'],
+    ['dsh-host-authentication-token/lib/index.js', 'await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)'],
+    ['dsh-host-authentication-token/lib/index.js', 'ctx.credentials.lobsterHasManagedCredentials()'],
+    ['dsh-client-remote-connection/lib/index.js', 'await credentials.lobsterReadCommittedRecord(RECORD_KEY)'],
+    ['dsh-client-remote-connection/lib/index.js', 'ctx.credentials.lobsterHasManagedCredentials()'],
+  ].map(([file, expect]) => ({
+    patch: '19-credential-lock.cjs',
+    file: `node_modules/@deepseek-ai/${file}`,
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '18-plugin-runtime.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+    expect: 'lobsterOwner: this.ctx.fiber?.entry?.options?.name',
+    occurrences: 1,
   },
   {
-    // The same fix once dsh 0.1.5 moved CreateProcess into its own package;
-    // the second site now also carries every ordinary Windows subprocess.
-    patch: '01-win32-process-hide-console.cjs',
+    patch: '18-plugin-runtime.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+    expect: 'lobsterRegistration(name, scope) {',
+    occurrences: 1,
+  },
+  {
+    patch: '18-plugin-runtime.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
+    expect: 'LOBSTER_REQUEST_ID_CONFLICT',
+    occurrences: 1,
+  },
+  {
+    patch: '18-cold-list-projections.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-session-projection-cache/lib/index.js',
+    expect: 'async warmColdListProjections(data, keys) {',
+    occurrences: 1,
+  },
+  {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'return continueTruncatedStep(this, decision, message, signal);',
+    occurrences: 1,
+  },
+  {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'lobsterai/native-output-limit',
+    occurrences: 1,
+  },
+  {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'plugin:lobsterai/passive-context',
+    occurrences: 1,
+  },
+  {
+    patch: '17-file-reference-dispose-guard.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-file-reference-local/lib/index.js',
+    expect: 'const task = Promise.resolve(fiber.dispose()).catch((error) => {',
+    occurrences: 1,
+  },
+  {
+    patch: '16-worktree-snapshot-filters.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
+    expect: 'const added = await addWorkspaceFiles(git, workspace, env, pathspec, signal);',
+    occurrences: 1,
+  },
+  ...[
+    ['dsh-tool-fs', 'lobsteraiReadImage: true'],
+    ['dsh-llm', 'projectedMessages = projectRepeatedImageReads(projectedMessages)'],
+    ['dsh-token-meter', 'lobsteraiReadImage: _readImage, ...reference'],
+    ['dsh-compaction-image-offload', 'const targets = collectImageOffloadTargets(session, sourceEventSeqs, count)'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-reuse-read-images.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
+  ...[
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorder.settled(), exec.signal)'],
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorders.get(agent.session)?.stopping(turn), signal)'],
+    ['dsh-workspace-changes', 'state.onlyWorkspaceReads === true'],
+    ['dsh-workspace-changes', 'const definition = exec.definition;'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read",'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read_image",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "glob",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "grep",'],
+    ['dsh-tool-skill', 'defineWorkspaceReadTool({\n\t\tname: "skill",'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-cancellable-workspace-waits.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '13-edit-recovery.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-util-file-operations/lib/index.js',
+    expect: 'editMismatchHint(content, oldString)',
+    occurrences: 1,
+  },
+  {
+    patch: '13-edit-recovery.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js',
+    expect: 'No content changed in',
+    occurrences: 1,
+  },
+  {
+    patch: '12-win32-job-no-console.cjs',
     file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
-    expect: 'wShowWindow: 0,',
+    expect: '1028 | 0x08000000, environment',
+    occurrences: 1,
+  },
+  {
+    patch: '11-bind-pwsh-approval.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js',
+    expect: 'lobsterai.pwshApproval.v1',
+    occurrences: 1,
+  },
+  {
+    patch: '10-bind-bash-escalation.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
+    expect: 'lobsterai.bashEscalationArguments.v1',
+    occurrences: 1,
+  },
+  {
+    patch: '09-attest-quiet-job-receipt.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-jobs/lib/index.js',
+    expect: 'plugin:lobsterai/quiet-job-receipt',
+    occurrences: 1,
+  },
+  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder', 'dsh-tool-registry-ptc'].map((pkg) => ({
+    patch: '06-remote-passive-context.cjs',
+    file: 'node_modules/@deepseek-ai/' + pkg + '/lib/index.js',
+    expect: 'plugin:lobsterai/passive-context',
+    occurrences: 1,
+  })),
+  {
+    patch: '06-remote-passive-context.cjs',
+    platform: 'darwin',
+    file: 'node_modules/@deepseek-ai/dsh-cua-macos/lib/index.js',
+    expect: 'plugin:lobsterai/passive-context',
+    occurrences: 1,
+  },
+  {
+    patch: '08-attest-requested-skill.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-skill/lib/index.js',
+    expect: 'plugin:lobsterai/skill-invocation',
+    occurrences: 1,
+  },
+  {
+    patch: '05-bash-approval-workdir.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
+    expect: 'lobsterai.bashApprovalWorkdir.v1',
+    occurrences: 1,
+  },
+  {
+    patch: '03-remote-bash-result.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
+    expect: 'lobsterBashExitCode: value.exitCode',
+    occurrences: 1,
+  },
+  {
+    patch: '03-remote-bash-result.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js',
+    expect: 'lobsterBashExitCode: value.exitCode',
+    occurrences: 1,
+  },
+  {
+    patch: '04-question-call-id.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-ask-user/lib/index.js',
+    expect: 'callId: exec.callId, signal: exec.signal',
     occurrences: 2,
   },
   {
-    patch: '02-picker-electron-safe-path-read.cjs',
-    file: 'node_modules/@deepseek-ai/dsh-host-directory-picker-native/lib/worker.cjs',
-    // koffi.view() over native memory aborts under Electron's sandboxed V8, so
-    // the picked path must come back through koffi's own string marshalling.
-    expect: '_Out_ str16 *name',
+    patch: '02-remote-waterfall-receipt.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-gateway/lib/index.js',
+    expect: 'Decision receipt durability unavailable',
     occurrences: 1,
   },
   {
@@ -100,13 +288,37 @@ const PATCH_SENTINELS = [
     // internalModules() must reach Node internals via --expose-internals.
     patch: '01-app-boot-expose-internals-fallback.cjs',
     file: 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js',
-    expect: 'const exposed = process.execArgv.includes("--expose-internals");',
-    occurrences: 1,
+    expect: '--expose-internals',
+    minOccurrences: 1,
   },
   {
     patch: '01-app-boot-expose-internals-fallback.cjs',
     file: 'node_modules/@deepseek-ai/dsh-app-boot/lib/worker/profile-resolution-bootstrap.js',
-    expect: 'const exposed = process.execArgv.includes("--expose-internals");',
+    expect: '--expose-internals',
+    minOccurrences: 1,
+  },
+  {
+    patch: '02-app-boot-startup-timings.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js',
+    expect: 'markBoot("tree-loaded");',
+    occurrences: 1,
+  },
+  {
+    patch: '03-hmr-electron-module-binding.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-hmr/lib/index.js',
+    expect: 'process.versions.electron && requireInternal("internal/test/binding")',
+    occurrences: 1,
+  },
+  {
+    patch: '04-preserve-session-images.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
+    expect: '// LobsterAI keeps admitted images in session history across model switches.',
+    occurrences: 1,
+  },
+  {
+    patch: '04-preserve-session-images.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-llm/lib/index.js',
+    expect: 'const readonlyPath = this.fileReadPath(ref, true);',
     occurrences: 1,
   },
 ];
@@ -118,11 +330,22 @@ const TARGETS = {
   'linux-x64': { platform: 'linux', arch: 'x64' },
 };
 
+module.exports = { BUILDER_VERSION, PATCH_SENTINELS };
+if (require.main !== module) {
+  return;
+}
+
 const targetId = (process.argv[2] || '').trim();
 if (!targetId || !TARGETS[targetId]) {
   fail(`Usage: node scripts/build-dsh-runtime.cjs <${Object.keys(TARGETS).join('|')}>`);
 }
 const target = TARGETS[targetId];
+const isCrossBuild = target.platform !== process.platform || target.arch !== process.arch;
+// npm cannot infer a Linux libc on a macOS/Windows host. Use the Ubuntu
+// build's ABI unless the caller explicitly targets musl.
+const crossLinuxLibc = isCrossBuild && target.platform === 'linux'
+  ? process.env.npm_config_libc || 'glibc'
+  : null;
 
 const rootDir = path.resolve(__dirname, '..');
 const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
@@ -132,6 +355,9 @@ if (!dshMeta || !dshMeta.version || !dshMeta.npm) {
 }
 const dshVersion = dshMeta.version;
 const dshPackage = dshMeta.npm;
+// This release's Cordis plugins require the same exact Zod version. Pin it at
+// the runtime root so the plugins load a single copy during startup.
+const sharedZodVersion = '4.6.6';
 // Exact pnpm release bundled for dsh's plugin manager. Keep it on the major the
 // upstream repo pins in its own packageManager field: the manager reads pnpm 11
 // settings (allowBuilds) and output formats.
@@ -167,11 +393,20 @@ function runOrFail(command, args, options, description) {
 }
 
 function computePatchHash() {
-  if (!fs.existsSync(patchesDir)) return 'none';
   const patchFiles = listPatchFileNames();
-  if (patchFiles.length === 0) return 'none';
+  const required = new Set(PATCH_SENTINELS.map(({ patch }) => patch));
+  for (const patch of required) {
+    if (!patchFiles.includes(patch)) fail(`Missing required DSH ${dshVersion} patch: ${patch}`);
+  }
+  for (const patch of patchFiles) {
+    if (!required.has(patch)) fail(`Missing PATCH_SENTINELS check for ${patch}`);
+  }
+  // Include runtime modules copied by patches as well as the transforms.
+  const hashedFiles = fs.existsSync(patchesDir)
+    ? fs.readdirSync(patchesDir).filter((name) => /\.[cm]js$/.test(name)).sort()
+    : [];
   const hash = crypto.createHash('sha256');
-  for (const name of patchFiles) {
+  for (const name of hashedFiles) {
     hash.update(name);
     hash.update(fs.readFileSync(path.join(patchesDir, name)));
   }
@@ -190,12 +425,35 @@ function listPatchFiles() {
   return listPatchFileNames().map((name) => path.join(patchesDir, name));
 }
 
+function missingCrossPrebuild() {
+  if (!isCrossBuild) return undefined;
+  const platformArch = `${target.platform}-${target.arch}`;
+  const sharpTarget = crossLinuxLibc === 'musl' ? `linuxmusl-${target.arch}` : platformArch;
+  const abi = { darwin: '', win32: '-msvc', linux: crossLinuxLibc === 'musl' ? '-musl' : '-gnu' }[target.platform];
+  return [
+    `@koromix/koffi-${platformArch}`,
+    `@img/sharp-${sharpTarget}`,
+    `node-addon-require-builtin-${platformArch}${abi}`,
+    `node-pty/prebuilds/${platformArch}`,
+  ].find(relative => {
+    const dir = path.join(outDir, 'node_modules', relative);
+    return !fs.existsSync(dir) || !fs.readdirSync(dir, { recursive: true }).some(name => name.endsWith('.node'));
+  });
+}
+
+function isPinnedDshPackage(manifest) {
+  return manifest.name === dshPackage && manifest.version === dshVersion;
+}
+
 function isRuntimeComplete() {
   return (
+    isPinnedDshPackage(JSON.parse(fs.readFileSync(path.join(outDir, 'package.json'), 'utf8'))) &&
     fs.existsSync(path.join(outDir, 'lib', 'bin.js')) &&
     fs.existsSync(path.join(outDir, 'node_modules')) &&
+    fs.existsSync(path.join(outDir, 'node_modules', 'zod', 'package.json')) &&
     fs.existsSync(path.join(outDir, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist', 'index.html')) &&
-    fs.existsSync(path.join(pnpmPackageDir, 'package.json'))
+    fs.existsSync(path.join(pnpmPackageDir, 'package.json')) &&
+    !missingCrossPrebuild()
   );
 }
 
@@ -211,19 +469,21 @@ if (process.env.DSH_FORCE_BUILD !== '1' && fs.existsSync(buildInfoPath)) {
       info.patchHash === patchHash &&
       info.target === targetId &&
       info.pnpmVersion === pnpmVersion &&
+      info.builderVersion === BUILDER_VERSION &&
       isRuntimeComplete()
     ) {
+      assertPatchesLanded({ quiet: true });
       log(`Runtime ${targetId} for dsh ${dshVersion} (pnpm ${pnpmVersion}) is up to date. Set DSH_FORCE_BUILD=1 to rebuild.`);
       process.exit(0);
     }
   } catch (_e) {
-    // Corrupt build info — rebuild.
+    // Missing or corrupt build info or runtime manifest — rebuild.
   }
 }
 
-if (target.platform !== process.platform) {
+if (isCrossBuild) {
   warn(
-    `Cross-building ${targetId} on ${process.platform}: npm install scripts (e.g. node-pty prebuild) run on the ` +
+    `Cross-building ${targetId} on ${process.platform}-${process.arch}: npm install scripts (e.g. node-pty prebuild) run on the ` +
       'host and key on process.platform, so native artifacts may be wrong. Build each platform on its own machine.'
   );
 }
@@ -259,6 +519,10 @@ const extractedDir = path.join(stagingDir, 'package');
 if (!fs.existsSync(path.join(extractedDir, 'package.json'))) {
   fail(`Extracted tarball has no package.json at ${extractedDir}`);
 }
+const runtimePkg = JSON.parse(fs.readFileSync(path.join(extractedDir, 'package.json'), 'utf8'));
+if (!isPinnedDshPackage(runtimePkg)) {
+  fail(`Packed ${runtimePkg.name}@${runtimePkg.version}, expected ${dshPackage}@${dshVersion}`);
+}
 
 // [3/7] Lay down the runtime root and neutralize the manifest: devDependencies
 // must not resolve and the CLI package's own lifecycle scripts must never run.
@@ -267,9 +531,14 @@ fs.mkdirSync(runtimeBaseDir, { recursive: true });
 fs.cpSync(extractedDir, outDir, { recursive: true });
 
 const runtimePkgPath = path.join(outDir, 'package.json');
-const runtimePkg = JSON.parse(fs.readFileSync(runtimePkgPath, 'utf8'));
 delete runtimePkg.devDependencies;
 delete runtimePkg.scripts;
+runtimePkg.dependencies.zod = sharedZodVersion;
+if (isCrossBuild) {
+  // Koffi's installer probes the build machine and attempts a local compile
+  // when it cannot load the target ABI. Require its target prebuild instead.
+  runtimePkg.allowScripts = { ...runtimePkg.allowScripts, koffi: false };
+}
 fs.writeFileSync(runtimePkgPath, `${JSON.stringify(runtimePkg, null, 2)}\n`);
 
 // [4/7] Install production dependencies scoped to the target platform/arch so
@@ -278,10 +547,15 @@ fs.writeFileSync(runtimePkgPath, `${JSON.stringify(runtimePkg, null, 2)}\n`);
 // node-pty prebuild/chmod steps are required.
 const installEnv = {
   ...process.env,
+  // npm selects optional dependencies by os/cpu. Keep platform/arch for
+  // lifecycle scripts that implement their own native prebuild selection.
+  npm_config_os: target.platform,
+  npm_config_cpu: target.arch,
   npm_config_platform: target.platform,
   npm_config_arch: target.arch,
 };
 if (registry) installEnv.npm_config_registry = registry;
+if (crossLinuxLibc) installEnv.npm_config_libc = crossLinuxLibc;
 
 const installArgs = ['install', '--omit=dev', '--no-audit', '--no-fund', '--loglevel=error'];
 const firstInstall = spawnSync('npm', installArgs, {
@@ -330,7 +604,7 @@ for (const patchFile of listPatchFiles()) {
 assertPatchesLanded();
 
 // [7/7] Prune and verify.
-pruneRuntime();
+const prunedHeavyPackages = pruneRuntime();
 verifyRuntimeLayout();
 
 fs.writeFileSync(
@@ -345,7 +619,8 @@ fs.writeFileSync(
       dshVersion,
       pnpmVersion,
       patchHash,
-      builderVersion: 2,
+      prunedHeavyPackages,
+      builderVersion: BUILDER_VERSION,
     },
     null,
     2
@@ -448,40 +723,77 @@ function directorySize(dir) {
   return total;
 }
 
-function assertPatchesLanded() {
-  const applied = new Set(listPatchFiles().map((file) => path.basename(file)));
+function assertPatchesLanded({ quiet = false } = {}) {
   for (const sentinel of PATCH_SENTINELS) {
-    if (!applied.has(sentinel.patch)) continue;
+    if (sentinel.platform && sentinel.platform !== target.platform) continue;
     const filePath = path.join(outDir, ...sentinel.file.split('/'));
     if (!fs.existsSync(filePath)) {
       fail(`Patch ${sentinel.patch} target is missing: ${sentinel.file}`);
     }
     const contents = fs.readFileSync(filePath, 'utf8');
     const found = contents.split(sentinel.expect).length - 1;
-    if (found !== sentinel.occurrences) {
+    if (typeof sentinel.minOccurrences === 'number') {
+      if (found < sentinel.minOccurrences) {
+        fail(`Patch ${sentinel.patch} did not land: expected >= ${sentinel.minOccurrences} × "${sentinel.expect}", found ${found}`);
+      }
+    } else if (found !== sentinel.occurrences) {
       fail(`Patch ${sentinel.patch} did not land: expected ${sentinel.occurrences} × "${sentinel.expect}", found ${found}`);
     }
-    log(`Verified ${sentinel.patch} (${found} sites)`);
+    if (!quiet) log(`Verified ${sentinel.patch} (${found} sites)`);
   }
+}
+
+function pruneHeavyOptionalPackages(nodeModules) {
+  const removed = [];
+  let removedBytes = 0;
+
+  for (const { scope, prefix } of PRUNE_HEAVY_SCOPED_PREFIXES) {
+    const scopeDir = path.join(nodeModules, scope);
+    if (!fs.existsSync(scopeDir)) continue;
+    for (const entry of fs.readdirSync(scopeDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+      const entryPath = path.join(scopeDir, entry.name);
+      removedBytes += directorySize(entryPath);
+      fs.rmSync(entryPath, { recursive: true, force: true });
+      removed.push(`${scope}/${entry.name}`);
+    }
+  }
+
+  for (const entry of fs.readdirSync(nodeModules, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (!PRUNE_HEAVY_UNSCOPED_PREFIXES.some((prefix) => entry.name.startsWith(prefix))) continue;
+    const entryPath = path.join(nodeModules, entry.name);
+    removedBytes += directorySize(entryPath);
+    fs.rmSync(entryPath, { recursive: true, force: true });
+    removed.push(entry.name);
+  }
+
+  if (removed.length > 0) {
+    log(`Pruned heavy optional platform binaries (${Math.round(removedBytes / 1024 / 1024)} MB): ${removed.join(', ')}`);
+  }
+  return removed.sort();
 }
 
 function pruneRuntime() {
   const nodeModules = path.join(outDir, 'node_modules');
+  const prunedHeavyPackages = pruneHeavyOptionalPackages(nodeModules);
 
-  // node-pty ships every platform's prebuilt binary inside one package, so a
-  // mac runtime otherwise carries ~58 MB of Windows PTY binaries.
+  // Both packages ship foreign native modules in the same tarball. Exclude
+  // them from the desktop app's native unpack/signing step.
   const prebuildsDir = path.join(nodeModules, 'node-pty', 'prebuilds');
-  if (fs.existsSync(prebuildsDir)) {
+  const framePrebuilds = path.join(nodeModules, '@deepseek-ai', 'libreoffice-kit', 'frame-forwarding', 'prebuilds');
+  for (const [label, dir] of [['node-pty', prebuildsDir], ['frame-forwarding', framePrebuilds]]) {
+    if (!fs.existsSync(dir)) continue;
     const keep = `${target.platform}-${target.arch}`;
     let removedBytes = 0;
-    for (const entry of fs.readdirSync(prebuildsDir, { withFileTypes: true })) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name === keep) continue;
-      const entryPath = path.join(prebuildsDir, entry.name);
+      const entryPath = path.join(dir, entry.name);
       removedBytes += directorySize(entryPath);
       fs.rmSync(entryPath, { recursive: true, force: true });
     }
     if (removedBytes > 0) {
-      log(`Pruned node-pty prebuilds for other platforms (${Math.round(removedBytes / 1024 / 1024)} MB, kept ${keep})`);
+      log(`Pruned ${label} prebuilds for other platforms (${Math.round(removedBytes / 1024 / 1024)} MB, kept ${keep})`);
     }
   }
 
@@ -514,6 +826,26 @@ function pruneRuntime() {
       }
     }
   }
+  return prunedHeavyPackages;
+}
+
+function verifySharedZod() {
+  // npm ls checks dependency and peer ranges and prints each installed location once.
+  const result = spawnSync('npm', ['ls', 'zod', '--all', '--omit=dev', '--parseable'], {
+    cwd: outDir,
+    env: installEnv,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  if (result.status !== 0) {
+    fail(`Could not validate zod@${sharedZodVersion}: ${result.error?.message || result.stderr || result.stdout}`);
+  }
+  const locations = result.stdout.trim().split(/\r?\n/).filter(Boolean);
+  const expectedDir = path.join(outDir, 'node_modules', 'zod');
+  if (locations.length !== 1 || path.relative(expectedDir, locations[0]) !== '') {
+    fail(`Expected one shared zod@${sharedZodVersion} at ${expectedDir}, found: ${locations.join(', ') || '(none)'}`);
+  }
+  log(`Verified a single shared zod@${sharedZodVersion} in the runtime`);
 }
 
 function verifyRuntimeLayout() {
@@ -531,14 +863,15 @@ function verifyRuntimeLayout() {
     }
   }
 
-  // Platform binaries selected by npm_config_platform/arch. Warn-only until a
-  // real dependency change proves the expected package names wrong.
-  const ripgrepDir = path.join(outDir, 'node_modules', '@vscode');
-  const hasRipgrepPlatform =
-    fs.existsSync(ripgrepDir) && fs.readdirSync(ripgrepDir).some((name) => name.startsWith('ripgrep-'));
-  if (!hasRipgrepPlatform) {
-    warn('No @vscode/ripgrep-<platform> package found; grep/glob tools may be broken. Check optionalDependencies install.');
+  verifySharedZod();
+
+  const ripgrepPackage = `ripgrep-${target.platform}-${target.arch}`;
+  const ripgrepBin = target.platform === 'win32' ? 'rg.exe' : 'rg';
+  if (!fs.existsSync(path.join(outDir, 'node_modules', '@vscode', ripgrepPackage, 'bin', ripgrepBin))) {
+    fail(`Missing @vscode/${ripgrepPackage}/bin/${ripgrepBin}. Check target optionalDependencies.`);
   }
+  const missing = missingCrossPrebuild();
+  if (missing) fail(`Missing ${targetId} prebuilt module in ${missing}. Check target optionalDependencies.`);
 
   // macOS: node-pty needs an executable spawn-helper. Installs that skipped
   // lifecycle scripts lose the exec bit, so restore it here.

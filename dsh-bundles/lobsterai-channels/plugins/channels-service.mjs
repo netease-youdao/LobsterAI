@@ -1,0 +1,171 @@
+/**
+ * @lobsterai/dsh-channels — Cordis Channels Service Plugin
+ *
+ * Mounts `ChannelManager` onto DSH and exposes the owner-only authenticated
+ * Fetch route `POST /api/lobsterai/channels` via `ctx.connection.fetch.register`.
+ */
+
+import { ChannelManager, RETAINED_IM_PLATFORMS } from './channel-registry.mjs';
+import { WeixinChannelDriver } from './drivers/weixin.mjs';
+
+export const name = 'lobster-channels-service';
+export const inject = ['connection'];
+
+const CHANNELS_ROUTE_PATH = '/api/lobsterai/channels';
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+async function notifyElectronBridge(payload, signal) {
+  const bridgeUrl = (process.env.LOBSTERAI_DSH_BRIDGE_URL || '').replace(/\/+$/, '');
+  const bridgeSecret = process.env.LOBSTERAI_DSH_BRIDGE_SECRET || '';
+  if (!bridgeUrl) return null;
+  try {
+    const res = await fetch(`${bridgeUrl}/dsh-bridge/channel-event`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(bridgeSecret ? { authorization: `Bearer ${bridgeSecret}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => ({ ok: true }));
+  } catch {
+    // Best-effort telemetry/event bridge; never fail IM receive loop.
+    return null;
+  }
+}
+
+export function apply(ctx) {
+  const manager = new ChannelManager({
+    ctx,
+    bridgeNotify: notifyElectronBridge,
+  });
+
+  // Cordis can remount this service without restarting the host. Ask Electron for
+  // its current enabled instances again, including ownership and auth filtering.
+  let superseded = false;
+  let pending = Promise.resolve();
+  const ready = notifyElectronBridge({ type: 'channelsReady' }, AbortSignal.timeout(5000)).then(response => {
+    if (!superseded && Array.isArray(response?.instances)) {
+      pending = manager.syncInstances(response.instances);
+      return pending;
+    }
+  }).catch(error => {
+    ctx.logger?.warn?.('[LobsterAI:Channels] Initial instance restore failed:', error);
+  });
+
+  ctx.connection.fetch.register({
+    path: CHANNELS_ROUTE_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: 'Request body must be valid JSON' }, 400);
+      }
+
+      const action = body && typeof body === 'object' ? body.action : undefined;
+      const payload = body && typeof body === 'object' ? body.payload : undefined;
+
+      try {
+        switch (action) {
+          case 'listStatus':
+            if (!superseded) await ready;
+            return jsonResponse({
+              ok: true,
+              result: {
+                supportedPlatforms: [...RETAINED_IM_PLATFORMS],
+                statuses: manager.listStatus(),
+              },
+            });
+
+          case 'syncInstances': {
+            superseded = true;
+            const list = payload && typeof payload === 'object' && Array.isArray(payload.instances)
+              ? payload.instances
+              : [];
+            pending = pending.catch(() => {}).then(() => manager.syncInstances(list));
+            const result = await pending;
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'feishuReplyFeedback': {
+            if (!superseded) await ready;
+            const result = await manager.replyFeedback({ ...payload, platform: 'feishu', legacyInlineCard: true,
+              messageId: payload.cardMessageId });
+            return jsonResponse({ ok: true, result: { cardMessageId: result.messageId, reactionId: result.reactionId } });
+          }
+
+          case 'readFeishuHistory':
+            if (!superseded) await ready;
+            return jsonResponse({ ok: true, result: await manager.readFeishuHistory(payload, request.signal) });
+
+          case 'replyFeedback':
+            if (!superseded) await ready;
+            return jsonResponse({ ok: true, result: await manager.replyFeedback(payload) });
+
+          case 'send': {
+            if (!superseded) await ready;
+            const p = payload && typeof payload === 'object' ? payload : {};
+            const result = await manager.send({
+              platform: p.platform,
+              instanceId: p.instanceId,
+              chatId: p.chatId,
+              text: p.text,
+              file: p.file,
+              replyContext: p.replyContext,
+            });
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'weixinQrStart': {
+            const p = payload && typeof payload === 'object' ? payload : {};
+            const result = await WeixinChannelDriver.startQrLogin({
+              baseUrl: p.baseUrl,
+              botType: p.botType,
+              localTokenList: p.localTokenList,
+              timeoutMs: p.timeoutMs,
+              signal: request.signal,
+            });
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'weixinQrPoll': {
+            const p = payload && typeof payload === 'object' ? payload : {};
+            const result = await WeixinChannelDriver.pollQrLogin(p.qrcode, {
+              baseUrl: p.baseUrl,
+              timeoutMs: p.timeoutMs,
+              verifyCode: p.verifyCode,
+              signal: request.signal,
+            });
+            return jsonResponse({ ok: true, result });
+          }
+
+          default:
+            return jsonResponse({ ok: false, error: `Unknown channels action: ${String(action)}` }, 400);
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(
+          `[LobsterAI:Channels] action "${String(action)}" failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        const message = error instanceof Error ? error.message : 'Channels request failed';
+        return jsonResponse({ ok: false, error: message }, 500);
+      }
+    },
+  });
+
+  ctx.effect(() => async () => {
+    superseded = true;
+    await pending.catch(() => {});
+    await manager.dispose();
+  }, 'lobster-channels-service cleanup');
+}

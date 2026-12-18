@@ -1,20 +1,34 @@
 import { BrowserWindow, ipcMain, type WebContents } from 'electron';
 
 import {
+  AgentAccessErrorCode,
   AgentId,
   AgentIpcChannel,
   type AgentLegacyIdentityCleanupResult,
   AgentLegacyIdentityCleanupStatus,
   AgentSource,
 } from '../../../shared/agent/constants';
+import {
+  AgentDraftErrorCode,
+  type AgentDraftStreamChunk,
+  type AgentDraftStreamPreview,
+  type GenerateAgentDraftRequest,
+  type GenerateAgentDraftResult,
+} from '../../../shared/agent/draft';
 import { parseAgentModelSelection } from '../../../shared/agent/modelSelection';
+import { ExpertUpgradeStatus } from '../../../shared/agent/presets';
 import { usageFailureCode, UsageOutcome, type UsageParams } from '../../../shared/analytics/usage';
 import type { AgentManager } from '../../agentManager';
+import { AgentAccessError } from '../../agentOwnership';
 import type { Agent, CoworkStore, CreateAgentRequest, UpdateAgentRequest } from '../../coworkStore';
+import { getLanguage } from '../../i18n';
 import type { IMGatewayManager } from '../../im';
+import { createAgentDescriptionBackfiller } from '../../libs/agentDescriptionBackfill';
 import type { CoworkEngineRouter } from '../../libs/agentEngine';
 import { pickChangedAgentPersona, writeAgentPersonaFiles } from '../../libs/agentPersonaFiles';
 import { cleanupLegacyAgentsMdIdentityBlockInWorkspace } from '../../libs/openclawAgentsMdIdentityMigration';
+import { ownershipOperationGate } from '../../ownershipOperationGate';
+import { captureExpertAccess, isExpertBusy, upgradePreset } from './upgradePreset';
 
 type SyncOpenClawConfig = (options: {
   reason: string;
@@ -26,16 +40,27 @@ type SyncOpenClawConfig = (options: {
 }>;
 
 export interface AgentHandlerDeps {
+  captureAccount?: () => () => boolean;
   reportPresetPreparation?: (fields: UsageParams) => void;
   getAgentManager: () => AgentManager;
   getCoworkStore: () => CoworkStore;
+  clearLegacyModelPreference: (agentId: string) => void;
   getCoworkEngineRouter: () => CoworkEngineRouter;
+  hasPendingMediaTask?: (sessionId: string) => boolean;
   getIMGatewayManager: () => IMGatewayManager | null;
   refreshImSessionWorkingDirectoriesForAgent: (agentId: string) => number;
   resolveAgentWorkspacePath: (agentId: string) => string;
   resolveDefaultAgentModelRef: () => string;
   deleteAgentWithRuntime: (agentId: string, commitLocalDeletion: () => boolean) => Promise<boolean>;
   syncOpenClawConfig: SyncOpenClawConfig;
+  getLanguage?: () => 'zh' | 'en';
+  generateAgentDraft?: (
+    request: GenerateAgentDraftRequest,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (preview: AgentDraftStreamPreview) => void;
+    },
+  ) => Promise<GenerateAgentDraftResult>;
 }
 
 const buildLegacyIdentityCleanupFailure = (
@@ -52,15 +77,17 @@ async function cleanupLegacyIdentityBlockForAgent(
     'getAgentManager' | 'resolveAgentWorkspacePath' | 'syncOpenClawConfig'
   >,
 ): Promise<AgentLegacyIdentityCleanupResult> {
-  if (agentId !== AgentId.Main && deps.getAgentManager().getAgent(agentId) === null) {
-    return buildLegacyIdentityCleanupFailure(`Agent ${agentId} not found`);
-  }
+  const manager = deps.getAgentManager();
+  const owner = manager.captureOwner();
+  manager.assertAgentAccess(agentId);
 
   const syncResult = await deps.syncOpenClawConfig({ reason: 'agent-identity-cleanup-prereq' });
   if (!syncResult.success) {
     return buildLegacyIdentityCleanupFailure(syncResult.error || 'OpenClaw config sync failed before cleanup.');
   }
 
+  manager.assertCurrentOwner(owner);
+  manager.assertAgentAccess(agentId);
   const workspacePath = deps.resolveAgentWorkspacePath(agentId);
   const result = cleanupLegacyAgentsMdIdentityBlockInWorkspace(workspacePath);
   if (result.status === AgentLegacyIdentityCleanupStatus.Cleaned) {
@@ -91,11 +118,16 @@ function writeNewAgentPersonaFiles(
   }
 }
 
-/** Lets other windows (e.g. the desktop companion's composer) reload agents after a change. */
-function notifyAgentsChanged(sender: WebContents): void {
+/** Lets renderer windows reload agents after a change; omit excludeSender to broadcast to all windows. */
+export function notifyAgentsChanged(excludeSender?: WebContents, modelChangedAgentId?: string): void {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (win.isDestroyed() || win.webContents.id === sender.id) continue;
-    win.webContents.send(AgentIpcChannel.Changed);
+    try {
+      if (win.isDestroyed() || win.webContents.isDestroyed?.() || win.webContents.id === excludeSender?.id) continue;
+      if (modelChangedAgentId) win.webContents.send(AgentIpcChannel.Changed, modelChangedAgentId);
+      else win.webContents.send(AgentIpcChannel.Changed);
+    } catch (error) {
+      console.warn('[Agents] Failed to notify a window of agent changes:', error);
+    }
   }
 }
 
@@ -110,6 +142,14 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     resolveDefaultAgentModelRef,
     syncOpenClawConfig,
   } = deps;
+
+  const descriptionBackfiller = createAgentDescriptionBackfiller({
+    getAgentManager,
+    generateAgentDraft: deps.generateAgentDraft,
+    syncOpenClawConfig,
+    onAgentDescriptionUpdated: () => notifyAgentsChanged(),
+    getLanguage: deps.getLanguage ?? getLanguage,
+  });
 
   ipcMain.handle(AgentIpcChannel.List, async () => {
     try {
@@ -144,6 +184,7 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
         syncOpenClawConfig({ reason: 'agent-created' }).catch(err => {
           console.error('[OpenClaw] config sync after agent-created failed:', err);
         });
+        descriptionBackfiller.scheduleForCreatedAgent(agent);
         notifyAgentsChanged(event.sender);
         return { success: true, agent };
       } catch (error) {
@@ -167,7 +208,12 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
           updates.workingDirectory !== undefined
           && previousAgent !== null
           && previousWorkingDirectory !== nextWorkingDirectory;
-        const agent = getAgentManager().updateAgent(id, updates);
+        const saveAgent = () => getAgentManager().updateAgent(id, updates);
+        const agent = updates.model === undefined ? saveAgent() : getCoworkStore().agentOwnership.transaction(() => {
+          const updated = saveAgent();
+          if (updated) deps.clearLegacyModelPreference(id);
+          return updated;
+        });
         if (workingDirectoryChanged && agent) {
           refreshImSessionWorkingDirectoriesForAgent(agent.id);
         }
@@ -183,9 +229,17 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
             console.error('[OpenClaw] config sync after agent update failed:', err);
           });
         }
-        notifyAgentsChanged(event.sender);
+        if (agent) {
+          descriptionBackfiller.scheduleForUpdatedAgent({
+            previousAgent,
+            nextAgent: agent,
+            updates,
+          });
+        }
+        notifyAgentsChanged(event.sender, agent && updates.model !== undefined ? id : undefined);
         return { success: true, agent };
       } catch (error) {
+        console.error('[Agents] Failed to update agent:', id, error);
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to update agent',
@@ -218,17 +272,95 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     }
   });
 
-  ipcMain.handle(AgentIpcChannel.Delete, async (event, id: string) => {
+  const activeDraftControllers = new Map<string, AbortController>();
+
+  ipcMain.handle(AgentIpcChannel.GenerateDraft, async (event, request: GenerateAgentDraftRequest) => {
+    if (!deps.generateAgentDraft) {
+      return {
+        success: false,
+        errorCode: AgentDraftErrorCode.RequestFailed,
+        error: 'Agent draft generator is unavailable',
+      } satisfies GenerateAgentDraftResult;
+    }
+    const sender = event?.sender;
+    const senderId = sender?.id ?? 0;
+    const requestId = typeof request?.requestId === 'string' ? request.requestId.trim() : '';
+    const activeKey = requestId ? `${senderId}:${requestId}` : '';
+    const controller = new AbortController();
+    if (activeKey) {
+      activeDraftControllers.get(activeKey)?.abort();
+      activeDraftControllers.set(activeKey, controller);
+    }
+    const onSenderDestroyed = () => controller.abort();
+    sender?.once?.('destroyed', onSenderDestroyed);
+
     try {
+      const onProgress = requestId && sender
+        ? (preview: AgentDraftStreamPreview) => {
+            if (controller.signal.aborted || sender.isDestroyed()) return;
+            const payload: AgentDraftStreamChunk = {
+              requestId,
+              ...(preview.instructions !== undefined ? { instructions: preview.instructions } : {}),
+              ...(preview.description !== undefined ? { description: preview.description } : {}),
+            };
+            sender.send(AgentIpcChannel.GenerateDraftChunk, payload);
+          }
+        : undefined;
+      return await deps.generateAgentDraft(request, {
+        signal: controller.signal,
+        ...(onProgress ? { onProgress } : {}),
+      });
+    } catch (error) {
+      console.error('[Agents] Failed to generate agent draft:', error);
+      return {
+        success: false,
+        errorCode: AgentDraftErrorCode.RequestFailed,
+        error: error instanceof Error ? error.message : 'Failed to generate agent draft',
+      } satisfies GenerateAgentDraftResult;
+    } finally {
+      sender?.removeListener?.('destroyed', onSenderDestroyed);
+      if (activeKey && activeDraftControllers.get(activeKey) === controller) {
+        activeDraftControllers.delete(activeKey);
+      }
+    }
+  });
+
+  ipcMain.handle(AgentIpcChannel.CancelDraft, (event, rawRequestId: unknown) => {
+    const requestId = typeof rawRequestId === 'string' ? rawRequestId.trim() : '';
+    if (!requestId) return false;
+    const activeKey = `${event?.sender?.id ?? 0}:${requestId}`;
+    const controller = activeDraftControllers.get(activeKey);
+    if (!controller) return false;
+    controller.abort();
+    activeDraftControllers.delete(activeKey);
+    return true;
+  });
+
+  ipcMain.handle(AgentIpcChannel.Delete, async (event, id: string) => {
+    let release: (() => void) | null = null;
+    try {
+      const manager = getAgentManager();
+      const owner = manager.captureOwner();
       const agentExists = id !== AgentId.Main && getAgentManager().getAgent(id) !== null;
       if (!agentExists) return { success: true, deleted: false, deletedSessionIds: [] };
-      const deletedSessionIds = getCoworkStore().listSessionIdsByAgent(id);
+      const deletedSessionIds = agentExists ? getCoworkStore().listSessionIdsByAgent(id) : [];
+      release = ownershipOperationGate.beginOperation({ agentIds: [id], sessionIds: deletedSessionIds });
+      if (!release) throw new AgentAccessError(AgentAccessErrorCode.Busy);
+      // Runtime evidence can outlive a persisted status transition. Never stop work as part of deletion.
       const router = getCoworkEngineRouter();
-      for (const sessionId of deletedSessionIds) {
-        router.stopSession(sessionId);
+      if (deletedSessionIds.some(sessionId => router.isSessionActive(sessionId))) {
+        throw new AgentAccessError(AgentAccessErrorCode.Busy);
       }
 
-      const result = await deps.deleteAgentWithRuntime(id, () => getAgentManager().deleteAgent(id));
+      getCoworkStore().agentOwnership.assertDeletable(id, owner);
+      const result = await deps.deleteAgentWithRuntime(id, () => {
+        manager.assertCurrentOwner(owner);
+        return manager.deleteAgent(id);
+      });
+      if (!result) return { success: true, deleted: false, deletedSessionIds: [] };
+      if (result) {
+        descriptionBackfiller.cancel(id);
+      }
 
       try {
         const imStore = getIMGatewayManager()?.getIMStore();
@@ -278,7 +410,7 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to delete agent',
       };
-    }
+    } finally { release?.(); }
   });
 
   ipcMain.handle(AgentIpcChannel.Presets, async () => {
@@ -313,6 +445,47 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     }
   });
 
+  ipcMain.handle(AgentIpcChannel.IsExpertBusy, (_event, agentId: string) => {
+    if (!getAgentManager().getAgent(agentId)) return false;
+    return isExpertBusy(agentId, deps);
+  });
+  ipcMain.handle(AgentIpcChannel.DismissPresetUpdate, async (event, agentId: string, revision: number) => {
+    const manager = getAgentManager();
+    const presetId = manager.getAgent(agentId)?.presetId;
+    if (!presetId) return false;
+    const access = captureExpertAccess(agentId, deps);
+    const preset = (await manager.getExpertCatalog()).experts.find(expert => expert.id === presetId);
+    access.check();
+    if (!preset || preset.revision !== revision || manager.getAgent(agentId)?.presetId !== presetId) return false;
+    const saved = deps.getCoworkStore().dismissPresetUpdate(agentId, revision);
+    if (saved) notifyAgentsChanged(event.sender);
+    return saved;
+  });
+
+  const upgrades = new Map<string, { revision: number; check: () => void; result: Promise<ExpertUpgradeStatus> }>();
+  ipcMain.handle(AgentIpcChannel.UpgradePreset, async (event, agentId: string, revision: number) => {
+    if (!getAgentManager().getAgent(agentId)) return ExpertUpgradeStatus.Unavailable;
+    const access = captureExpertAccess(agentId, deps);
+    const pending = upgrades.get(agentId);
+    if (pending) {
+      pending.check();
+      if (pending.revision !== revision) return ExpertUpgradeStatus.Unavailable;
+      const status = await pending.result;
+      access.check();
+      return status;
+    }
+    const result = upgradePreset(agentId, revision, deps, access);
+    upgrades.set(agentId, { revision, check: access.check, result });
+    try {
+      const status = await result;
+      access.check();
+      if (status === ExpertUpgradeStatus.Updated) notifyAgentsChanged(event.sender);
+      return status;
+    } finally {
+      upgrades.delete(agentId);
+    }
+  });
+
   ipcMain.handle(AgentIpcChannel.AddPreset, async (event, presetId: string, rawModelSelection?: unknown) => {
     const startedAt = Date.now();
     let failureStage: PresetPreparationStage = PresetPreparationStage.Catalog;
@@ -335,21 +508,27 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
       };
     };
     try {
-      const existing = getAgentManager().listAgents().find(agent => agent.source === AgentSource.Preset && agent.presetId === presetId);
+      const manager = getAgentManager();
+      const owner = manager.captureOwner();
+      const existing = manager.listAgents().find(agent => agent.source === AgentSource.Preset && agent.presetId === presetId);
       prepareMode = existing ? existing.enabled ? PresetPreparationMode.Reuse : PresetPreparationMode.Reenable : PresetPreparationMode.Install;
       const modelSelection = parseAgentModelSelection(rawModelSelection);
-      const agent = await getAgentManager().addPresetAgent(
+      const agent = await manager.addPresetAgent(
         presetId,
         modelSelection ? modelSelection.model : resolveDefaultAgentModelRef(),
         modelSelection?.thinkingLevel,
       );
+      manager.assertCurrentOwner(owner);
       if (!agent) return fail(new Error(`Preset agent not found: ${presetId}`), 'preset_not_found');
       // A reused or re-enabled instance keeps the persona its workspace already has.
       if (prepareMode === PresetPreparationMode.Install) writeNewAgentPersonaFiles(agent, resolveAgentWorkspacePath);
+      manager.assertAgentAccess(agent.id);
       // The composer must not become ready before OpenClaw knows this agent.
       // If sync fails, a retry reuses the saved instance instead of duplicating it.
       failureStage = PresetPreparationStage.ConfigSync;
       const syncResult = await syncOpenClawConfig({ reason: 'agent-preset-added' });
+      manager.assertCurrentOwner(owner);
+      manager.assertAgentAccess(agent.id);
       if (!syncResult.success) {
         return fail(new Error(syncResult.error || 'Failed to sync preset agent'));
       }

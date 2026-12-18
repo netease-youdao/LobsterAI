@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="18"
+    android:viewportHeight="18">
+    <!-- Match the iOS SVG viewBox="3 3 18 18" optical crop. -->
+    <group android:translateX="-3" android:translateY="-3">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M17.75,7.75A5.75,2.5 0,1 1,6.25 7.75A5.75,2.5 0,1 1,17.75 7.75M6.25,7.75V12.25C6.25,13.63 8.82,14.75 12,14.75S17.75,13.63 17.75,12.25V7.75M6.25,12.25V16.25C6.25,17.63 8.82,18.75 12,18.75S17.75,17.63 17.75,16.25V12.25"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.75" />
+    </group>
+</vector>

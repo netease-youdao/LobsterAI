@@ -1,0 +1,6 @@
+"NSCameraUsageDescription" = "用于聊天中拍摄和发送照片，支持 AI 图片分析处理、图片文字提取和内容总结。";
+"NSLocalNetworkUsageDescription" = "用于发现和连接同一网络下的服务。";
+"NSMicrophoneUsageDescription" = "用于语音输入，将你口述的内容通过在线语音识别转换为文字，供 AI 助手理解和处理。";
+"NSPhotoLibraryUsageDescription" = "用于聊天中发送照片或视频，供 AI 助手分析处理，以及添加问题反馈截图。";
+
+"NSPhotoLibraryAddUsageDescription" = "用于将分享图片保存到照片图库。";

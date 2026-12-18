@@ -1,6 +1,8 @@
+import { readSlideChart, type SlideChartView } from './slidesCharts';
 import { layoutOf, masterOf, presentationPart, slideSize, themeOf } from './slidesDeck';
 import { isLineGeometry } from './slidesGeometry';
 import type { SlidesPackage } from './slidesPackage';
+import { displayedShape, shapeHandles } from './slidesShapeIdentity';
 import {
   colorChild, type ColorContext, type ColorMap, cssColor, readColorMap, readTheme, resolveColor, resolveTypeface, type Rgba, type ThemeView,
 } from './slidesTheme';
@@ -65,7 +67,7 @@ export interface ParagraphView {
   marginLeft: number;
   indent: number;
   /** Line height as a multiple of the font size, or in pixels. */
-  lineHeight: { factor: number } | { px: number };
+  lineHeight: { factor: number; useFontMetrics?: boolean } | { px: number };
   spaceBefore: number;
   spaceAfter: number;
   bullet?: { text: string; color?: string; fontFamily?: string; sizeFactor: number };
@@ -107,6 +109,7 @@ export const ShapeViewKind = {
   Shape: 'shape',
   Picture: 'picture',
   Table: 'table',
+  Chart: 'chart',
   Group: 'group',
   Graphic: 'graphic',
 } as const;
@@ -123,6 +126,7 @@ export interface ShapeView {
   text?: TextView;
   image?: { part: string; crop?: { l: number; t: number; r: number; b: number } };
   table?: TableView;
+  chart?: SlideChartView;
   children?: ShapeView[];
   placeholder?: { type: string; idx?: string };
   /** A shape of the slide itself (not of its layout or master): it can be selected and edited. */
@@ -146,6 +150,7 @@ const FALLBACK_FONTS = '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-s
 const ALIGN: Record<string, ParagraphView['align']> = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist: 'justify', thaiDist: 'justify', justLow: 'justify' };
 
 interface Context {
+  handles?: Map<Element, string>;
   pkg: SlidesPackage;
   /** The part whose relationships resolve pictures (the slide, layout or master holding the shape). */
   part: string;
@@ -154,6 +159,7 @@ interface Context {
   master: Document;
   layout?: Document;
   presentation: Document;
+  background?: Fill;
 }
 
 /** Placeholder type as matching uses it: an untyped placeholder is a body/content one. */
@@ -496,6 +502,7 @@ function readText(body: Element, chain: Element[], context: Context, table = fal
     }
     const endStyle = runStyle(endProps ? [...styles.defRPr, endProps] : styles.defRPr, context, defaults, styles.baseDefRPr);
     const lineSpacing = lastChild(styles.pPr, 'a:lnSpc');
+    const linePercent = num(el(lineSpacing, 'a:spcPct'), 'val') ?? 100000;
     const spacing = (name: string): number => {
       const value = lastChild(styles.pPr, name);
       const points = num(el(value, 'a:spcPts'), 'val');
@@ -532,7 +539,12 @@ function readText(body: Element, chain: Element[], context: Context, table = fal
       align: ALIGN[last(styles.pPr, 'algn') ?? 'l'] ?? 'left',
       marginLeft: pxFromEmu(Number(last(styles.pPr, 'marL') ?? 0)),
       indent: pxFromEmu(Number(last(styles.pPr, 'indent') ?? 0)),
-      lineHeight: pointsLine !== undefined ? { px: (pointsLine / 100) * PX_PER_PT } : { factor: 1.2 * ((num(el(lineSpacing, 'a:spcPct'), 'val') ?? 100000) / 100000) },
+      lineHeight: pointsLine !== undefined ? { px: (pointsLine / 100) * PX_PER_PT } : {
+        factor: 1.2 * (linePercent / 100000),
+        // An auto-sized frame hugs its font's ascent and descent. A fixed multiplier
+        // displaces large top- or bottom-aligned glyphs outside those bounds.
+        ...(linePercent === 100000 && el(own, 'a:spAutoFit') ? { useFontMetrics: true } : {}),
+      },
       spaceBefore: spacing('a:spcBef'),
       spaceAfter: spacing('a:spcAft'),
       ...(bullet ? { bullet } : {}),
@@ -668,9 +680,7 @@ function customPromptOf(chain: Element[]): string | undefined {
 function readShapes(tree: Element | undefined, context: Context, own: boolean, skipPlaceholders: boolean, groups: Element[] = []): ShapeView[] {
   const out: ShapeView[] = [];
   for (const raw of elements(tree)) {
-    const item = raw.localName === 'AlternateContent'
-      ? elements(named(raw, 'Fallback') ?? named(raw, 'Choice'))[0]
-      : raw;
+    const item = displayedShape(raw);
     if (!item) continue;
     const view = readShape(item, context, own, skipPlaceholders, groups);
     if (view) out.push(view);
@@ -683,7 +693,8 @@ function mapBox(box: Box, groups: Element[]): Box {
 }
 
 function readShape(shape: Element, context: Context, own: boolean, skipPlaceholders: boolean, groups: Element[]): ShapeView | undefined {
-  const { id, name } = nameOf(shape);
+  const { id: stored, name } = nameOf(shape);
+  const id = context.handles?.get(shape) ?? stored;
   const ph = placeholderOf(shape);
   if (skipPlaceholders && ph) return undefined;
   const base = { id, name, own, geometry: { preset: 'rect', adjust: {} }, fill: { kind: 'none' } as Fill };
@@ -720,7 +731,7 @@ function readShape(shape: Element, context: Context, own: boolean, skipPlacehold
       };
     }
     case 'graphicFrame': {
-      const box = readXfrm(named(shape, 'xfrm'));
+      const box = readXfrm(named(shape, 'xfrm')) ?? shapeBox(shape, inheritance(shape, context));
       if (!box) return undefined;
       const data = el(named(shape, 'graphic'), 'a:graphicData');
       const uri = data?.getAttribute('uri') ?? '';
@@ -728,6 +739,14 @@ function readShape(shape: Element, context: Context, own: boolean, skipPlacehold
       if (uri.endsWith('/table')) {
         const table = readTable(shape, context);
         if (table) return { ...base, kind: ShapeViewKind.Table, box: mapped, table };
+      }
+      if (uri.endsWith('/chart')) {
+        const chartElement = el(data, 'c:chart') ?? (data ? Array.from(data.getElementsByTagNameNS(NS.c, 'chart'))[0] : undefined);
+        const chartPart = context.pkg.target(context.part, relationshipId(chartElement, 'id'));
+        const chart = chartPart
+          ? readSlideChart(context.pkg, chartPart, context.colors, context.background ?? { kind: 'solid', color: '#FFFFFF' })
+          : undefined;
+        if (chart) return { ...base, kind: ShapeViewKind.Chart, box: mapped, chart };
       }
       // Embedded objects carry a picture of themselves; use it.
       const fallbackPicture = data ? Array.from(data.getElementsByTagNameNS(NS.p, 'pic'))[0] : undefined;
@@ -791,18 +810,20 @@ export function buildSlideView(pkg: SlidesPackage, slidePart: string): SlideView
   map = readColorMap(el(slide.documentElement, 'p:clrMapOvr'), map);
   const presentation = pkg.xml(presentationPart(pkg));
   const base = { pkg, theme, colors: { theme, map }, master, presentation };
-  const slideContext: Context = { ...base, part: slidePart, layout };
-  const layoutContext: Context = { ...base, part: layoutPart };
-  const masterContext: Context = { ...base, part: masterPart };
+  const slideBg = background([slide, layout, master], [slidePart, layoutPart, masterPart], { ...base, part: slidePart, layout });
+  const slideContext: Context = { ...base, part: slidePart, layout, background: slideBg };
+  const layoutContext: Context = { ...base, part: layoutPart, background: slideBg };
+  const masterContext: Context = { ...base, part: masterPart, background: slideBg };
   const shapes: ShapeView[] = [];
   if (showsMasterShapes(slide) && showsMasterShapes(layout)) shapes.push(...readShapes(spTree(master), masterContext, false, true));
   if (showsMasterShapes(slide)) shapes.push(...readShapes(spTree(layout), { ...layoutContext, layout: undefined }, false, true));
-  shapes.push(...readShapes(spTree(slide), slideContext, true, false));
+  const tree = spTree(slide);
+  if (tree) shapes.push(...readShapes(tree, { ...slideContext, handles: shapeHandles(tree) }, true, false));
   const size = slideSize(pkg);
   return {
     width: pxFromEmu(size.cx),
     height: pxFromEmu(size.cy),
-    background: background([slide, layout, master], [slidePart, layoutPart, masterPart], slideContext),
+    background: slideBg,
     shapes,
   };
 }
@@ -814,6 +835,7 @@ export function fontsOf(view: SlideView): string[] {
     for (const shape of shapes) {
       for (const paragraph of shape.text?.paragraphs ?? []) for (const run of paragraph.runs) families.add(run.style.fontFamily.split(',')[0].replace(/"/g, '').trim());
       for (const row of shape.table?.rows ?? []) for (const cell of row.cells) for (const paragraph of cell.text.paragraphs) for (const run of paragraph.runs) families.add(run.style.fontFamily.split(',')[0].replace(/"/g, '').trim());
+      for (const font of shape.chart?.fonts ?? []) families.add(font);
       if (shape.children) visit(shape.children);
     }
   };

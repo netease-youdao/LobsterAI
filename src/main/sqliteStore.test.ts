@@ -4,7 +4,17 @@ import os from 'os';
 import path from 'path';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { AgentAvatarSvg, AgentModelSelectionMode, AgentSource, DefaultAgentAvatarIcon, DefaultAgentProfile, encodeAgentAvatarIcon } from '../shared/agent';
+import {
+  AgentAvatarSvg,
+  AgentModelSelectionMode,
+  AgentOwnerKind,
+  AgentSource,
+  DefaultAgentAvatarIcon,
+  DefaultAgentProfile,
+  encodeAgentAvatarIcon,
+  SubagentCollaborationMode,
+} from '../shared/agent';
+import { CoworkSessionSource } from '../shared/cowork/constants';
 import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import { ModelThinkingLevel } from '../shared/providers/modelThinking';
 
@@ -15,10 +25,14 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { DB_FILENAME } from './appConstants';
 import { CoworkStore } from './coworkStore';
+import { buildExternalDshMessageId,DshExternalMessagePartKind } from './libs/agentEngine/dshExternalEventTranslator';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
-import { FORK_TOOL_USE_ID_REPAIR_KEY, SqliteStore } from './sqliteStore';
+import { LocalDshSessionBindingStore } from './libs/dsh/localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
+import { EXTERNAL_SESSION_ORDER_REPAIR_KEY, FORK_TOOL_USE_ID_REPAIR_KEY, SqliteStore } from './sqliteStore';
 
 let tempDirs: string[] = [];
 
@@ -87,6 +101,140 @@ const createLegacyDatabase = (userDataPath: string): void => {
 
   db.close();
 };
+
+test.each(['unbound', 'compaction-only', 'continued'] as const)(
+  'repairs legacy DSH journal rediscovery without deleting native files or user messages (%s)',
+  async (state) => {
+    const dataPath = createTempUserDataPath();
+    const sqlite = await SqliteStore.create(dataPath);
+    const db = sqlite.getDatabase();
+    const store = new CoworkStore(db);
+    const bindings = new LocalDshSessionBindingStore(db);
+    const deletions = new LocalDshSessionDeletions(db);
+    try {
+      const retiredDshId = 'retired-journal';
+      const currentDshId = 'current-journal';
+      const original = store.createSession('Existing work', dataPath);
+      const historyId = buildExternalDshMessageId(retiredDshId, 6, DshExternalMessagePartKind.User);
+      store.addMessage(original.id, { type: 'user', content: 'Retained conversation' }, 1000, { id: historyId });
+      store.updateSession(original.id, { claudeSessionId: 'dsh:' + retiredDshId });
+      expect(store.suppressLegacyDshReimport(retiredDshId, [historyId], null)).toBe(false);
+      store.updateSession(original.id, { claudeSessionId: 'dsh:' + currentDshId });
+      bindings.upsertBinding({ coworkSessionId: original.id, dshSessionId: currentDshId });
+
+      let importedId: string | null = null;
+      if (state !== 'unbound') {
+        const imported = store.createSession('Old journal', dataPath, '', 'local', [], 'main', '', {
+          source: CoworkSessionSource.DshExternal,
+        });
+        importedId = imported.id;
+        store.updateSession(importedId, { claudeSessionId: 'dsh:' + retiredDshId });
+        bindings.upsertBinding({ coworkSessionId: importedId, dshSessionId: retiredDshId });
+        store.addMessage(importedId, { type: 'system', content: '', metadata: { kind: CoworkSystemMessageKind.ContextCompaction } });
+        if (state === 'continued') store.addMessage(importedId, { type: 'user', content: 'Independent follow-up' });
+      }
+
+      expect(store.suppressLegacyDshReimport(retiredDshId, [historyId], importedId)).toBe(state !== 'continued');
+      expect(deletions.has(retiredDshId)).toBe(state !== 'continued');
+      expect(bindings.getByDshSessionId(retiredDshId)?.coworkSessionId).toBe(state === 'continued' ? importedId : undefined);
+      expect(bindings.getByDshSessionId(currentDshId)?.coworkSessionId).toBe(original.id);
+      expect(store.getMessage(original.id, historyId)?.content).toBe('Retained conversation');
+      if (importedId) {
+        if (state === 'continued') {
+          expect(store.getSession(importedId)?.messages.at(-1)?.content).toBe('Independent follow-up');
+        } else {
+          expect(store.getSession(importedId)).toBeNull();
+        }
+      }
+      const removeFiles = vi.fn();
+      await deletions.cleanFiles(removeFiles);
+      await bindings.cleanExcludedFiles(removeFiles);
+      expect(bindings.listPendingFileCleanupSessionIds()).toEqual([]);
+      expect(removeFiles).not.toHaveBeenCalled();
+    } finally {
+      sqlite.close();
+    }
+  },
+);
+
+test('restores historical external session order once and preserves later conversations and pins', async () => {
+  const dataPath = createTempUserDataPath();
+  const initial = await SqliteStore.create(dataPath);
+  const db = initial.getDatabase();
+  const store = new CoworkStore(db);
+  const create = (title: string, source: CoworkSessionSource, updatedAt?: number) =>
+    store.createSession(title, dataPath, '', 'local', [], 'main', '', { source, updatedAt });
+
+  const historical = create('Imported', CoworkSessionSource.DshExternal);
+  store.addMessage(historical.id, { type: 'user', content: 'first' }, 1000);
+  store.addMessage(historical.id, { type: 'user', content: 'second' }, 2000);
+  store.addMessage(historical.id, { type: 'assistant', content: 'reply' }, 2100);
+  store.updateSession(historical.id, { status: 'error' });
+  store.setSessionPinned(historical.id, true);
+  const pinOrder = store.getSession(historical.id)?.pinOrder;
+
+  const continued = create('Continued', CoworkSessionSource.DshExternal);
+  const later = continued.createdAt + 86_400_000;
+  store.addMessage(continued.id, { type: 'user', content: 'follow-up' }, later);
+  const desktop = create('Desktop', CoworkSessionSource.Desktop);
+  store.addMessage(desktop.id, { type: 'user', content: 'old prompt' }, 1500);
+  store.updateSession(desktop.id, { status: 'completed' });
+  const desktopTime = store.getSession(desktop.id)?.updatedAt;
+  const freshImport = create('New import', CoworkSessionSource.DshExternal, 3000);
+  expect(store.getSession(freshImport.id)?.updatedAt).toBe(3000);
+  initial.delete(EXTERNAL_SESSION_ORDER_REPAIR_KEY);
+  initial.close();
+
+  const upgraded = await SqliteStore.create(dataPath);
+  const repaired = new CoworkStore(upgraded.getDatabase());
+  expect(repaired.getSession(historical.id)).toMatchObject({
+    updatedAt: 2000, status: 'error', pinned: true, pinOrder, totalMessages: 3,
+  });
+  expect(repaired.getSession(continued.id)?.updatedAt).toBe(later);
+  expect(repaired.getSession(desktop.id)?.updatedAt).toBe(desktopTime);
+  const byActivity = repaired.listSessions(10, 0, 'main', { pinnedFirst: false }).map(row => row.id);
+  expect(byActivity).toEqual([continued.id, desktop.id, freshImport.id, historical.id]);
+  expect(repaired.listSessions()[0]?.id).toBe(historical.id);
+  expect(upgraded.get(EXTERNAL_SESSION_ORDER_REPAIR_KEY)).toBe('1');
+  repaired.updateSession(historical.id, { status: 'running' });
+  const liveTime = repaired.getSession(historical.id)?.updatedAt;
+  expect(liveTime).toBeGreaterThan(2000);
+  upgraded.close();
+
+  const reopened = await SqliteStore.create(dataPath);
+  expect(new CoworkStore(reopened.getDatabase()).getSession(historical.id)?.updatedAt).toBe(liveTime);
+  reopened.close();
+});
+
+test('keeps startup available and retries a rolled-back external order repair', async () => {
+  const dataPath = createTempUserDataPath();
+  const initial = await SqliteStore.create(dataPath);
+  const cowork = new CoworkStore(initial.getDatabase());
+  const session = cowork.createSession('Imported', dataPath, '', 'local', [], 'main', '', {
+    source: CoworkSessionSource.DshExternal,
+  });
+  cowork.addMessage(session.id, { type: 'user', content: 'history' }, 1000);
+  cowork.updateSession(session.id, { status: 'error' });
+  const previousTime = cowork.getSession(session.id)?.updatedAt;
+  initial.delete(EXTERNAL_SESSION_ORDER_REPAIR_KEY);
+  initial.getDatabase().exec(`
+    CREATE TRIGGER fail_order_marker BEFORE INSERT ON kv
+    WHEN NEW.key = '${EXTERNAL_SESSION_ORDER_REPAIR_KEY}'
+    BEGIN SELECT RAISE(ABORT, 'interrupted repair'); END
+  `);
+  initial.close();
+
+  const interrupted = await SqliteStore.create(dataPath);
+  expect(interrupted.get(EXTERNAL_SESSION_ORDER_REPAIR_KEY)).toBeUndefined();
+  expect(new CoworkStore(interrupted.getDatabase()).getSession(session.id)?.updatedAt).toBe(previousTime);
+  interrupted.getDatabase().exec('DROP TRIGGER fail_order_marker');
+  interrupted.close();
+
+  const retried = await SqliteStore.create(dataPath);
+  expect(retried.get(EXTERNAL_SESSION_ORDER_REPAIR_KEY)).toBe('1');
+  expect(new CoworkStore(retried.getDatabase()).getSession(session.id)?.updatedAt).toBe(1000);
+  retried.close();
+});
 
 test('model inheritance migration preserves legacy expert choices and survives a restart after opting in', async () => {
   const userDataPath = createTempUserDataPath();
@@ -583,6 +731,21 @@ test('adds scheduled task ids and backfills existing cron sessions from message 
   reopenedStore.close();
 });
 
+
+test('committed authentication fences precede optional observers and cannot be skipped by a broken observer', async () => {
+  const store = await SqliteStore.create(createTempUserDataPath());
+  try {
+    const events: string[] = [];
+    store.onDidChange('auth_tokens', () => { events.push('optional-failed'); throw new Error('optional'); });
+    store.onCriticalChange('auth_tokens', () => { events.push('fenced'); });
+    store.onDidChange('auth_tokens', () => { events.push('optional-next'); });
+    expect(() => store.set('auth_tokens', { test: true })).not.toThrow();
+    expect(events).toEqual(['fenced', 'optional-failed', 'optional-next']);
+    store.onCriticalChange('auth_tokens', () => { throw new Error('security failure'); });
+    expect(() => store.delete('auth_tokens')).toThrow('security failure');
+  } finally { store.close(); }
+  });
+
 test('kv change listeners keep receiving previous values for the keys they watch', async () => {
   const store = await SqliteStore.create(createTempUserDataPath());
   const changes: Array<[unknown, unknown]> = [];
@@ -612,6 +775,42 @@ test('kv delete of an unwatched key removes the value', async () => {
   store.delete('media.intentBody.v1:key');
   expect(store.get('media.intentBody.v1:key')).toBeUndefined();
   store.close();
+});
+
+
+test('startup migrations update owned Agent layout and projections without changing ownership', async () => {
+  const userDataPath = createTempUserDataPath();
+  const store = await SqliteStore.create(userDataPath);
+  const db = store.getDatabase();
+  const cowork = new CoworkStore(db);
+  const owner = { userId: 'migration-owner', scopeKey: 'personal' };
+  const agent = cowork.createAgent({ name: 'Owned' }, owner);
+  const quarantined = cowork.createAgent({ name: 'Quarantined' }, owner);
+  cowork.agentOwnership.transaction(() => {
+    db.prepare("UPDATE agents SET pinned=1,pin_order=NULL,sort_order=NULL,icon='legacy-icon',working_directory='' WHERE id=?").run(agent.id);
+    db.prepare("UPDATE agents SET icon='legacy-icon' WHERE id=?").run(quarantined.id);
+  });
+  db.prepare("UPDATE agent_ownership SET owner_kind='quarantined' WHERE agent_id=?").run(quarantined.id);
+  db.prepare("INSERT OR REPLACE INTO cowork_config(key,value,updated_at) VALUES('workingDirectory','/migration/workspace',1)").run();
+  store.delete('agents.workingDirectoryBackfill.v1.completed');
+  store.close();
+
+  const reopened = await SqliteStore.create(userDataPath);
+  try {
+    const next = new CoworkStore(reopened.getDatabase());
+    expect(next.getVisibleAgent(agent.id, owner)).toMatchObject({
+      icon: DefaultAgentAvatarIcon, workingDirectory: '/migration/workspace', pinned: true,
+    });
+    const layout = reopened.getDatabase().prepare('SELECT sort_order,pin_order FROM agents WHERE id=?').get(agent.id) as {
+      sort_order: number | null; pin_order: number | null;
+    };
+    expect(layout.sort_order).not.toBeNull();
+    expect(layout.pin_order).not.toBeNull();
+    expect(next.agentOwnership.get(agent.id)).toMatchObject({ ownerKind: AgentOwnerKind.Owned, owner });
+    expect(next.agentOwnership.get(quarantined.id)?.ownerKind).toBe(AgentOwnerKind.Quarantined);
+    expect(reopened.getDatabase().prepare('SELECT trusted FROM agent_write_context WHERE id=1').get()).toEqual({ trusted: 0 });
+    expect(() => reopened.getDatabase().prepare("UPDATE agents SET name='External' WHERE id=?").run(agent.id)).toThrow();
+  } finally { reopened.close(); }
 });
 
 test('restores tool call ids on forked messages once at startup', async () => {
@@ -658,4 +857,194 @@ test('restores tool call ids on forked messages once at startup', async () => {
   const thirdStore = await SqliteStore.create(userDataPath);
   expect(getToolUseIds(thirdStore.getDatabase())[0].tool_use_id).toBeNull();
   thirdStore.close();
+});
+
+test('migrates legacy agents to all collaboration mode unless an explicit allowlist exists', async () => {
+  const userDataPath = createTempUserDataPath();
+  const db = new Database(path.join(userDataPath, DB_FILENAME));
+  const now = Date.now();
+  db.exec(`
+    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE agents (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      system_prompt TEXT NOT NULL DEFAULT '',
+      identity TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      icon TEXT NOT NULL DEFAULT '',
+      skill_ids TEXT NOT NULL DEFAULT '[]',
+      subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'custom',
+      preset_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  const insert = db.prepare(`
+    INSERT INTO agents (
+      id, name, description, system_prompt, identity, model, icon, skill_ids,
+      subagent_allow_agent_ids, enabled, is_default, source, preset_id, created_at, updated_at
+    ) VALUES (?, ?, '', '', '', '', '', '[]', ?, 1, ?, 'custom', '', ?, ?)
+  `);
+  insert.run('main', '主 Agent', '[]', 1, now, now);
+  insert.run('translator', '翻译专家', '["translator"]', 0, now, now);
+  insert.run('curated', '精选调度', '["blog-publisher"]', 0, now, now);
+  db.close();
+
+  const migrated = await SqliteStore.create(userDataPath);
+  const coworkStore = new CoworkStore(migrated.getDatabase());
+  expect(coworkStore.getAgent('main')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  expect(coworkStore.getAgent('translator')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  expect(coworkStore.getAgent('curated')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.Allowlist);
+  expect(coworkStore.getAgent('curated')?.subagentAllowAgentIds).toEqual(['blog-publisher']);
+
+  // Verify durable subagent agent bindings table was also created.
+  const bindingsTable = migrated.getDatabase()
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dsh_subagent_agent_bindings'")
+    .get() as { name: string } | undefined;
+  expect(bindingsTable?.name).toBe('dsh_subagent_agent_bindings');
+  migrated.close();
+});
+
+test('restores legacy selections after a downgrade and preserves explicit DSH modes', async () => {
+  const userDataPath = createTempUserDataPath();
+  const beforeFix = await SqliteStore.create(userDataPath);
+  const agents = new CoworkStore(beforeFix.getDatabase());
+  agents.createAgent({ id: 'owner', name: 'Owner' });
+  agents.createAgent({ id: 'keep-all', name: 'Keep all', subagentAllowAgentIds: ['writer', 'reviewer'] });
+  beforeFix.getDatabase().exec('ALTER TABLE agents DROP COLUMN subagent_allow_agent_ids_snapshot');
+  beforeFix.close();
+
+  const firstDsh = await SqliteStore.create(userDataPath);
+  const firstAgents = new CoworkStore(firstDsh.getDatabase());
+  expect(firstAgents.getAgent('keep-all')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  firstAgents.createAgent({
+    id: 'keep-disabled',
+    name: 'Keep disabled',
+    subagentCollaborationMode: SubagentCollaborationMode.Disabled,
+    subagentAllowAgentIds: ['writer'],
+  });
+  firstAgents.createAgent({ id: 'modern-write', name: 'Modern write' });
+  firstAgents.updateAgent('modern-write', {
+    subagentCollaborationMode: SubagentCollaborationMode.All,
+    subagentAllowAgentIds: ['reviewer'],
+  });
+  firstAgents.createAgent({ id: 'self-only', name: 'Self only' });
+  firstDsh.close();
+
+  const legacy = new Database(path.join(userDataPath, DB_FILENAME));
+  const saveLegacySelection = legacy.prepare('UPDATE agents SET subagent_allow_agent_ids = ? WHERE id = ?');
+  saveLegacySelection.run('["writer"]', 'owner');
+  saveLegacySelection.run('["reviewer", "writer"]', 'keep-all');
+  saveLegacySelection.run('["reviewer"]', 'keep-disabled');
+  saveLegacySelection.run('["self-only", " "]', 'self-only');
+  legacy.prepare(`
+    INSERT INTO agents (id, name, subagent_allow_agent_ids, created_at, updated_at)
+    VALUES ('legacy-created', 'Legacy created', '["reviewer"]', 1, 1)
+  `).run();
+  legacy.close();
+
+  const upgraded = await SqliteStore.create(userDataPath);
+  const upgradedAgents = new CoworkStore(upgraded.getDatabase());
+  expect(upgradedAgents.getAgent('owner')).toMatchObject({
+    subagentCollaborationMode: SubagentCollaborationMode.Allowlist,
+    subagentAllowAgentIds: ['writer'],
+  });
+  expect(upgradedAgents.getAgent('legacy-created')).toMatchObject({
+    subagentCollaborationMode: SubagentCollaborationMode.Allowlist,
+    subagentAllowAgentIds: ['reviewer'],
+  });
+  expect(upgradedAgents.getAgent('keep-all')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  expect(upgradedAgents.getAgent('keep-disabled')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.Disabled);
+  expect(upgradedAgents.getAgent('modern-write')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  expect(upgradedAgents.getAgent('self-only')?.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  upgradedAgents.updateAgent('owner', { subagentCollaborationMode: SubagentCollaborationMode.All });
+  upgraded.close();
+
+  const reopened = await SqliteStore.create(userDataPath);
+  expect(new CoworkStore(reopened.getDatabase()).getAgent('owner')).toMatchObject({
+    subagentCollaborationMode: SubagentCollaborationMode.All,
+    subagentAllowAgentIds: ['writer'],
+  });
+  reopened.close();
+});
+
+test('adds required cowork_sessions.permission_preset column to legacy databases on open', async () => {
+  const userDataPath = createTempUserDataPath();
+  const legacyDb = new Database(path.join(userDataPath, DB_FILENAME));
+  const now = Date.now();
+  legacyDb.exec(`
+    CREATE TABLE cowork_sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      claude_session_id TEXT,
+      status TEXT NOT NULL DEFAULT 'idle',
+      cwd TEXT NOT NULL,
+      system_prompt TEXT NOT NULL DEFAULT '',
+      execution_mode TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  legacyDb
+    .prepare(
+      "INSERT INTO cowork_sessions (id, title, cwd, execution_mode, created_at, updated_at) VALUES ('legacy-1', 'Legacy', '/tmp', 'auto', ?, ?)",
+    )
+    .run(now, now);
+  legacyDb.close();
+
+  const migrated = await SqliteStore.create(userDataPath);
+  const cols = migrated.getDatabase().pragma('table_info(cowork_sessions)') as Array<{ name: string }>;
+  expect(cols.map((c) => c.name)).toContain('permission_preset');
+
+  const coworkStore = new CoworkStore(migrated.getDatabase());
+  expect(coworkStore.getSession('legacy-1')?.permissionPreset).toBeNull();
+  coworkStore.updateSession('legacy-1', { permissionPreset: 'read-only' });
+  expect(coworkStore.getSession('legacy-1')?.permissionPreset).toBe('read-only');
+  migrated.close();
+});
+
+test('quarantines a corrupted database file and reinitializes a usable store on startup', async () => {
+  const userDataPath = createTempUserDataPath();
+  const dbPath = path.join(userDataPath, DB_FILENAME);
+  fs.writeFileSync(dbPath, 'not-a-valid-sqlite-database', 'utf8');
+  fs.writeFileSync(`${dbPath}-wal`, 'stale-wal', 'utf8');
+  fs.writeFileSync(`${dbPath}-shm`, 'stale-shm', 'utf8');
+
+  const store = await SqliteStore.create(userDataPath);
+  try {
+    store.set('recovered', true);
+    expect(store.get<boolean>('recovered')).toBe(true);
+
+    const quarantineRoot = path.join(userDataPath, 'backups', 'sqlite', 'quarantine');
+    const entries = fs.readdirSync(quarantineRoot);
+    expect(entries).toHaveLength(1);
+    const quarantinedDir = path.join(quarantineRoot, entries[0]);
+    expect(fs.readFileSync(path.join(quarantinedDir, DB_FILENAME), 'utf8')).toBe('not-a-valid-sqlite-database');
+    expect(store.getDatabase().prepare('PRAGMA quick_check').pluck().get()).toBe('ok');
+    expect(store.getDatabase().pragma('journal_mode', { simple: true })).toBe('wal');
+  } finally {
+    store.close();
+  }
+});
+
+test('account observers see one committed identity and no rolled-back token', async () => {
+  const store = await SqliteStore.create(createTempUserDataPath());
+  const events: unknown[] = [];
+  try {
+    store.onCriticalChange('auth_tokens', () => events.push([store.get('auth_tokens'), store.get('auth_user')]));
+    store.transactionWithChanges(() => {
+      store.set('auth_tokens', 'first');
+      store.set('auth_user', 'owner-a');
+    });
+    expect(() => store.transactionWithChanges(() => {
+      store.set('auth_tokens', 'second');
+      throw new Error('scope unavailable');
+    })).toThrow('scope unavailable');
+    expect(events).toEqual([['first', 'owner-a']]);
+    expect(store.get('auth_tokens')).toBe('first');
+  } finally { store.close(); }
 });

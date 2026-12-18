@@ -1,8 +1,10 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { LogReporterAction } from '../../shared/analytics/constants';
-import { UsageEntry, UsageFailureCode, UsageOutcome, UsageStage } from '../../shared/analytics/usage';
+import { LogReporterAction, LogReporterSource, PromptAnalyticsConversationState } from '../../shared/analytics/constants';
+import { UsageEntry, UsageFailureCode, UsageOrigin, UsageOutcome, UsageStage } from '../../shared/analytics/usage';
+import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import type { CoworkMessage } from '../coworkStore';
+import { dshToolResultMetadata } from './dsh/dshRemoteResultMetadata';
 import { TaskUsageAnalytics } from './usageAnalytics';
 
 const context = {
@@ -25,12 +27,12 @@ function setup() {
     updateMessage: vi.fn(),
     now: () => now,
   });
-  const send = (id: string, type: CoworkMessage['type'], metadata = {}, timestamp = now) => {
+  const send = (id: string, type: CoworkMessage['type'], metadata = {}, timestamp = now, content = 'private prompt /file/path token=secret') => {
     const message = {
       id,
       type,
       timestamp,
-      content: 'private prompt /file/path token=secret',
+      content,
       metadata,
     };
     messages.push(message);
@@ -53,6 +55,44 @@ function setup() {
 }
 
 describe('TaskUsageAnalytics', () => {
+  test('reports each admitted IM turn once and preserves its source through completion', () => {
+    const s = setup();
+    const options = { imPlatform: RetainedImPlatform.Feishu };
+    for (const continuing of [false, true]) {
+      expect(s.tracker.begin('local-session', options, continuing)).toBe(true);
+      expect(s.tracker.begin('local-session', options, continuing)).toBe(false);
+      s.send(continuing ? 'second' : 'first', 'user');
+      s.tracker.end('local-session', UsageOutcome.Completed);
+    }
+    const submits = s.events().filter(event => event.action === LogReporterAction.ImPromptSubmit);
+    expect(submits.map(event => event.conversationState)).toEqual([
+      PromptAnalyticsConversationState.NewTask, PromptAnalyticsConversationState.ContinueSession,
+    ]);
+    expect(submits[0]).toMatchObject({ source: LogReporterSource.DshChannel, platform: options.imPlatform, agentId: 'local-agent', isMainAgent: false });
+    expect(submits[0].taskId).toBe(submits[1].taskId);
+    expect(submits[0].turnId).not.toBe(submits[1].turnId);
+    expect(s.events().every(event => event.origin === UsageOrigin.Im)).toBe(true);
+  });
+
+  test.each([
+    ['FS_EDIT_NOT_FOUND', 'not found in private-path', UsageFailureCode.EditNoMatch],
+    ['FS_AMBIGUOUS_EDIT', 'multiple matches in private-path', UsageFailureCode.EditAmbiguousMatch],
+    ['FS_STALE_VERSION', 'changed since read', UsageFailureCode.FileChanged],
+    ['FS_NOT_OBSERVED', 'read first', UsageFailureCode.FileNotRead],
+    ['UNKNOWN_TOOL', 'unknown tool "private-tool"', UsageFailureCode.TargetUnavailable],
+    [undefined, 'Error: sandbox-local: windows-acl workspace grant failed: Win32Error: SetNamedSecurityInfoW failed (Win32 5): private-path', UsageFailureCode.Permission],
+    ['private-error-code', 'Error: Command timed out after 1s', UsageFailureCode.Timeout],
+    [undefined, 'private output about quota and login 401', UsageFailureCode.Unknown],
+  ])('reports only a bounded reason for DSH tool error %s', (code, content, expected) => {
+    const s = setup();
+    s.tracker.begin('local-session', {}, false);
+    s.send('use', 'tool_use', { toolName: 'edit', toolUseId: 'call' });
+    const metadata = dshToolResultMetadata({ message: { isError: true }, error: { code } });
+    s.send('result', 'tool_result', { toolUseId: 'call', ...metadata }, undefined, content);
+    expect(s.events().at(-1)).toMatchObject({ outcome: UsageOutcome.Failed, failureCode: expected });
+    expect(JSON.stringify(s.events())).not.toContain('private');
+  });
+
   test('reports the HTTP status without classifying or uploading the external error body', () => {
     const s = setup();
     s.tracker.begin('local-session', { analytics: context }, false);

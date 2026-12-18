@@ -2,6 +2,12 @@
   background-color: var(--lobster-skin-panel) !important;
 }
 
+/* Software compositing re-blurs the backdrop on each frame of interaction.
+   Keep the artwork, tint, shadows and particles. */
+[data-skin-presentation="immersive_shell"][data-skin-software-compositing="true"] {
+  --lobster-skin-backdrop-filter: none;
+}
+
 [data-skin-presentation="immersive_shell"][data-skin-settings="true"],
 [data-skin-presentation="immersive_shell"][data-skin-task-search="true"],
 [data-skin-presentation="immersive_shell"]
@@ -12,7 +18,8 @@
     [data-skin-prompt-input],
     [data-skin-quick-actions],
     [data-skin-prompt-panel],
-    [data-skin-management-page]
+    [data-skin-management-page],
+    [data-skin-update-overlay]
   ) {
   --lobster-primary: var(--lobster-skin-accent);
   --lobster-primary-foreground: var(--lobster-skin-accent-foreground);
@@ -22,6 +29,13 @@
     var(--lobster-skin-foreground)
   );
   --lobster-primary-muted: color-mix(in srgb, var(--lobster-skin-accent) 15%, transparent);
+  --lobster-action: var(--lobster-skin-accent);
+  --lobster-action-foreground: var(--lobster-skin-accent-foreground);
+  --lobster-action-hover: color-mix(
+    in srgb,
+    var(--lobster-skin-accent) 82%,
+    var(--lobster-skin-foreground)
+  );
   --lobster-accent: var(--lobster-skin-accent-alt);
   --lobster-accent-foreground: var(--lobster-skin-foreground);
   --lobster-background: var(--lobster-skin-canvas);
@@ -38,6 +52,16 @@
   --lobster-input-border: var(--lobster-skin-border);
   --lobster-scroll-thumb: color-mix(in srgb, var(--lobster-skin-accent) 48%, transparent);
   --lobster-scroll-thumb-hover: var(--lobster-skin-accent);
+}
+
+[data-skin-presentation="immersive_shell"][data-skin-settings="true"] {
+  --lobster-sidebar-item-hover: color-mix(in srgb, var(--lobster-skin-accent) 10%, transparent);
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-update-overlay="true"] {
+  --lobster-sidebar-bg: var(--lobster-skin-canvas);
+  background-color: color-mix(in srgb, var(--lobster-skin-canvas) 92%, transparent);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(24px) saturate(1.1));
 }
 
 [data-skin-presentation="immersive_shell"][data-skin-task-search="true"] {
@@ -64,6 +88,24 @@
   ) !important;
 }
 
+[data-skin-presentation="immersive_shell"][data-skin-backdrop-visibility="vivid"]
+  [data-skin-management-page="true"] {
+  background-color: color-mix(
+    in srgb,
+    var(--lobster-skin-canvas) 24%,
+    transparent
+  ) !important;
+}
+
+[data-skin-presentation="immersive_shell"][data-skin-backdrop-visibility="subtle"]
+  [data-skin-management-page="true"] {
+  background-color: color-mix(
+    in srgb,
+    var(--lobster-skin-canvas) 54%,
+    transparent
+  ) !important;
+}
+
 [data-skin-presentation="immersive_shell"] [data-skin-management-toolbar="true"] {
   background: linear-gradient(
     to bottom,
@@ -71,10 +113,12 @@
     color-mix(in srgb, var(--lobster-skin-canvas) 10%, transparent) 76%,
     transparent 100%
   ) !important;
-  backdrop-filter: blur(14px) saturate(0.82);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(14px) saturate(0.82));
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] {
+  --lobster-sidebar-bg: var(--lobster-skin-panel);
+  --lobster-sidebar-item-hover: color-mix(in srgb, var(--lobster-skin-accent) 10%, transparent);
   color: var(--lobster-skin-foreground);
   background: linear-gradient(
     155deg,
@@ -108,7 +152,9 @@
   background-color: transparent !important;
 }
 
-[data-skin-presentation="immersive_shell"] [data-skin-sidebar] button:hover {
+[data-skin-presentation="immersive_shell"]
+  [data-skin-sidebar]
+  button:not([data-skin-button-solid="true"]):not([data-skin-button-plain="true"]):hover {
   background-color: color-mix(in srgb, var(--lobster-skin-accent) 10%, transparent) !important;
 }
 
@@ -123,6 +169,16 @@
   text-shadow: 0 1px 10px color-mix(in srgb, var(--lobster-skin-canvas) 72%, transparent);
 }
 
+[data-skin-presentation="immersive_shell"][data-skin-backdrop-visibility="vivid"]
+  [data-skin-home-copy] h2 {
+  display: inline-block;
+  padding: 0.25rem 0.9rem;
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--lobster-skin-canvas) 58%, transparent);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(10px) saturate(1.08));
+  text-shadow: 0 1px 12px color-mix(in srgb, var(--lobster-skin-canvas) 82%, transparent);
+}
+
 [data-skin-presentation="immersive_shell"] [data-skin-home-copy] p {
   color: var(--lobster-skin-muted) !important;
 }
@@ -130,7 +186,7 @@
 [data-skin-presentation="immersive_shell"] [data-skin-quick-actions] button,
 [data-skin-presentation="immersive_shell"] [data-skin-prompt-panel] button {
   box-shadow: 0 8px 22px color-mix(in srgb, var(--lobster-skin-canvas) 28%, transparent);
-  backdrop-filter: blur(8px) saturate(1.04);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(8px) saturate(1.04));
 }
 
 .skin-ambient-effects span {
@@ -156,6 +212,10 @@
 @keyframes lobster-skin-particle-pulse {
   0%, 100% { opacity: 0.24; transform: scale(0.85); }
   50% { opacity: 0.62; transform: scale(1.12); }
+}
+
+[data-skin-static-particles="true"] .skin-ambient-effects span {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -21,22 +21,39 @@ vi.mock('electron', () => ({
 import BetterSqlite3 from 'better-sqlite3';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
+import { TaskStatus } from '../scheduledTask/constants';
 import { AgentAvatarSvg, DefaultAgentAvatarIcon, encodeAgentAvatarIcon } from '../shared/agent/avatar';
-import { AgentId, AgentModelSelectionMode, AgentSource } from '../shared/agent/constants';
+import {
+  AgentId,
+  AgentModelSelectionMode,
+  AgentSource,
+  SubagentCollaborationMode,
+} from '../shared/agent/constants';
 import {
   COWORK_MESSAGE_PAGE_SIZE,
   COWORK_SEARCH_HISTORY_MAX_MESSAGE_CONTENT_CODE_UNITS,
   COWORK_SEARCH_MESSAGE_PAGE_MAX_CONTENT_BYTES,
   CoworkForkMode,
+  CoworkSessionStatusValue,
 } from '../shared/cowork/constants';
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../shared/cowork/llmTurnUsage';
+import { getMessageModelLabel } from '../shared/cowork/messageModelLabel';
 import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
+import { DshPermissionPreset } from '../shared/dshEngine/hostConstants';
 import { ModelPresetId } from '../shared/modelPresets/constants';
 import { ModelThinkingLevel } from '../shared/providers/modelThinking';
+import { RemoteDeletion } from '../shared/remote/deletions';
 import { CoworkStore } from './coworkStore';
-import { ContinuityCapsuleSource } from './libs/agentEngine/coworkContinuityCapsule';
+import { setLanguage, t } from './i18n';
+import { buildCoworkContinuityCapsule, ContinuityCapsuleSource } from './libs/agentEngine/coworkContinuityCapsule';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import type { SessionProjectionChanges } from './libs/sessionProjectionNotifications';
+import { ownershipOperationGate } from './ownershipOperationGate';
+import { publishedFollowUp, resolveRunFollowUp } from './remote/automationFollowUp';
+import { AutomationHistory } from './remote/automationHistory';
+import { replyInputModel } from './remote/remoteReplyModel';
+import { configureRemoteTelemetry, shutdownRemoteTelemetry } from './remote/remoteTelemetry';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -143,7 +160,9 @@ function setupDb(): void {
       icon TEXT NOT NULL DEFAULT '',
       icon_customized INTEGER,
       skill_ids TEXT NOT NULL DEFAULT '[]',
+      subagent_collaboration_mode TEXT NOT NULL DEFAULT '${SubagentCollaborationMode.All}',
       subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]',
+      subagent_allow_agent_ids_snapshot TEXT NOT NULL DEFAULT '[]',
       enabled INTEGER NOT NULL DEFAULT 1,
       pinned INTEGER NOT NULL DEFAULT 0,
       pin_order INTEGER,
@@ -151,6 +170,7 @@ function setupDb(): void {
       is_default INTEGER NOT NULL DEFAULT 0,
       source TEXT NOT NULL DEFAULT 'custom',
       preset_id TEXT NOT NULL DEFAULT '',
+      preset_revision INTEGER,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -492,13 +512,32 @@ test('getSessionMessageRailIndex numbers visible messages by full message order'
   insertMessage('corrupt-4', sid, 'assistant', 'answer with corrupt metadata', '{broken', 5);
   insertMessage('blank-5', sid, 'assistant', '   ', null, 6);
   insertMessage('user-6', sid, 'user', 'follow up', null, 7);
+  insertMessage(
+    'user-image-only-7',
+    sid,
+    'user',
+    '',
+    JSON.stringify({ localMediaAttachments: [{ localPath: '/tmp/weixin.png', mimeType: 'image/png' }] }),
+    8,
+  );
 
   expect(store.getSessionMessageRailIndex(sid).map(item => [item.messageId, item.messageOffset, item.sequence]))
-    .toEqual([['user-0', 0, 1], ['assistant-3', 3, 4], ['corrupt-4', 4, 5], ['user-6', 6, 7]]);
+    .toEqual([
+      ['user-0', 0, 1],
+      ['assistant-3', 3, 4],
+      ['corrupt-4', 4, 5],
+      ['user-6', 6, 7],
+      ['user-image-only-7', 7, 8],
+    ]);
   expect(store.getSessionMessageRailIndex(sid)[1]).toMatchObject({
     type: 'assistant',
     preview: 'visible answer',
     contentLen: 'visible answer'.length,
+  });
+  expect(store.getSessionMessageRailIndex(sid)[4]).toMatchObject({
+    type: 'user',
+    preview: 'Turn 5',
+    contentLen: 0,
   });
 });
 
@@ -672,6 +711,62 @@ test('listFilteredSessions combines status, session ids and time across all agen
   expect(store.listFilteredSessions({ sessionIds: [] })).toEqual([]);
 });
 
+test('listFilteredSessions pinnedOnly returns pinned tasks across agents newest-pinned first with cwd', () => {
+  insertSession('legacy-null-pin', 'main', 'Legacy pin', 4000, 1, null);
+  insertSession('first-pin', 'main', 'First pin', 1000);
+  insertSession('second-pin', 'writer', 'Second pin', 2000);
+  insertSession('unpinned', 'main', 'Unpinned', 5000);
+  db.prepare('UPDATE cowork_sessions SET cwd = ?, fork_git_branch = ? WHERE id = ?')
+    .run('/Users/demo/Dev/lobsterai', 'feat/pinned-sidebar', 'second-pin');
+
+  const firstOrder = store.setSessionPinned('first-pin', true);
+  const secondOrder = store.setSessionPinned('second-pin', true);
+
+  expect(firstOrder).not.toBeNull();
+  expect(secondOrder).not.toBeNull();
+  expect(secondOrder!).toBeGreaterThan(firstOrder!);
+
+  const pinned = store.listFilteredSessions({ pinnedOnly: true });
+  expect(pinned.map((session) => session.id)).toEqual([
+    'second-pin',
+    'first-pin',
+    'legacy-null-pin',
+  ]);
+  expect(pinned[0]?.cwd).toBe('/Users/demo/Dev/lobsterai');
+  expect(pinned[0]?.forkGitBranch).toBe('feat/pinned-sidebar');
+
+  // Chronological preview mode keeps per-agent list ordered purely by recency.
+  const chronological = store.listSessions(10, 0, 'main', { pinnedFirst: false });
+  expect(chronological.map((session) => session.id)).toEqual([
+    'unpinned',
+    'legacy-null-pin',
+    'first-pin',
+  ]);
+});
+
+test('reorderPinnedSessions persists manual order without mutating updated_at and keeps new pins on top', () => {
+  insertSession('pin-a', 'main', 'Pin A', 1000);
+  const writer = store.createAgent({ name: 'Writer' }, null);
+  insertSession('pin-b', writer.id, 'Pin B', 2000);
+  insertSession('pin-c', 'main', 'Pin C', 3000);
+  insertSession('pin-d', 'main', 'Pin D', 4000);
+
+  store.setSessionPinned('pin-a', true);
+  store.setSessionPinned('pin-b', true);
+  store.setSessionPinned('pin-c', true);
+
+  // Move pin-a first, pin-c second, omit pin-b (should remain appended at end).
+  const reordered = store.reorderPinnedSessions(['pin-a', 'pin-c']);
+  expect(reordered.map((session) => session.id)).toEqual(['pin-a', 'pin-c', 'pin-b']);
+  expect(reordered.find((session) => session.id === 'pin-a')?.updatedAt).toBe(1000);
+  expect(reordered.find((session) => session.id === 'pin-c')?.updatedAt).toBe(3000);
+
+  // Pinning a new session still places it above the saved manual order.
+  store.setSessionPinned('pin-d', true);
+  const afterNewPin = store.listFilteredSessions({ pinnedOnly: true });
+  expect(afterNewPin.map((session) => session.id)).toEqual(['pin-d', 'pin-a', 'pin-c', 'pin-b']);
+});
+
 test('searchSessionContent returns one hit per session from user and visible assistant messages', () => {
   insertSession('older', 'main', 'Ski poster', 1000);
   insertSession('newer', 'main', 'Jacket edit', 2000);
@@ -748,6 +843,7 @@ test('scheduled task sessions preserve their task id in session details and list
 
   expect(session.scheduledTaskId).toBe('job-daily-summary');
   expect(store.getSession(session.id)?.scheduledTaskId).toBe('job-daily-summary');
+  expect(store.getSession(session.id)?.userQuestionsDisabled).toBe(true);
   expect(store.listSessions(10, 0, 'main')[0]?.scheduledTaskId).toBe('job-daily-summary');
   expect(store.searchSessions({ query: 'Daily summary' })[0]?.scheduledTaskId).toBe(
     'job-daily-summary',
@@ -766,8 +862,9 @@ test('scheduled task sessions preserve their task id in session details and list
 
 test('list and search session summaries include IM platform from mappings', () => {
   insertSession('weixin-session', 'main', '[微信] group:o9cq', 2_000);
+  insertSession('popo-group', 'main', '[POPO] group:8054099', 3_000);
   insertSession('regular-session', 'main', '[微信] user-written title', 1_000);
-  db.prepare(
+  const mapSession = db.prepare(
     `INSERT INTO im_session_mappings (
       im_conversation_id,
       platform,
@@ -777,7 +874,8 @@ test('list and search session summaries include IM platform from mappings', () =
       created_at,
       last_active_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+  );
+  mapSession.run(
     'group:o9cq',
     'weixin',
     'weixin-session',
@@ -786,9 +884,12 @@ test('list and search session summaries include IM platform from mappings', () =
     1_000,
     2_000,
   );
+  mapSession.run('8054099', 'popo:instance-a', 'popo-group', 'main', null, 3_000, 3_000);
 
   const listed = store.listSessions(10, 0);
   expect(listed.find((session) => session.id === 'weixin-session')?.imPlatform).toBe('weixin');
+  expect(listed.find((session) => session.id === 'popo-group')?.imPlatform).toBe('popo');
+  expect(store.getSession('popo-group')?.imPlatform).toBe('popo');
   expect(listed.find((session) => session.id === 'regular-session')?.imPlatform).toBeNull();
 
   const searched = store.searchSessions({ query: 'group:o9cq', limit: 10, offset: 0 });
@@ -811,6 +912,225 @@ test('scheduled task session lookup uses a stable newest-created top-level sessi
 
   expect(store.getSessionIdByScheduledTaskId('job-daily-summary', 'main'))
     .toBe('newer-session');
+});
+
+test('agent sidebar excludes unpinned scheduled conversations before counting and paging', () => {
+  insertSession('chat', AgentId.Main, '[Cron] My notes', 1);
+  for (const [id, status, time] of [
+    ['pinned', CoworkSessionStatusValue.Completed, 2],
+    ['fork', CoworkSessionStatusValue.Completed, 3],
+    ['active', CoworkSessionStatusValue.Running, 4],
+    ['failed', CoworkSessionStatusValue.Error, 5],
+    ['finished', CoworkSessionStatusValue.Completed, 6],
+  ] as const) {
+    insertSession(id, AgentId.Main, id, time, id === 'pinned' ? 1 : 0);
+    db.prepare('UPDATE cowork_sessions SET scheduled_task_id = ?, status = ?, parent_session_id = ? WHERE id = ?')
+      .run('job-' + id, status, id === 'fork' ? 'finished' : null, id);
+  }
+  const options = { query: '', agentId: AgentId.Main, agentSidebar: true, limit: 2 };
+  const first = store.listVisibleSessionPage(options, null, false);
+  expect(first.total).toBe(3);
+  expect(first.sessions.map(session => session.id)).toEqual(['fork', 'pinned']);
+  expect(store.listVisibleSessionPage({ ...options, offset: 2 }, null, false).sessions.map(session => session.id))
+    .toEqual(['chat']);
+  expect(store.listFilteredSessions({ sessionIds: ['finished', 'active'], showScheduled: false })).toEqual([]);
+  expect(store.listFilteredSessions({ sessionIds: ['finished', 'active'] })
+    .map(session => session.id)).toEqual(['finished', 'active']);
+  expect(store.listDeletableScheduledTaskSessionIds('job-finished', null)).toEqual([]);
+  expect(store.listDeletableScheduledTaskSessionIds('job-pinned', null)).toEqual([]);
+  expect(store.listDeletableScheduledTaskSessionIds('job-active', null)).toEqual([]);
+  expect(store.listDeletableScheduledTaskSessionIds('job-failed', null)).toEqual(['failed']);
+  expect(store.countSessions()).toBe(6);
+  expect(store.searchSessions({ query: 'finished' })[0]?.id).toBe('finished');
+  expect(store.getSessionIdByScheduledTaskId('job-finished', AgentId.Main)).toBe('finished');
+  db.prepare('INSERT OR IGNORE INTO cowork_scheduled_session_archives VALUES (?, ?)').run('failed', 'finished');
+  store.evictLocalSessions(['failed']);
+  expect(store.getSession('failed')).toBeNull();
+  expect(db.prepare("SELECT 1 FROM cowork_scheduled_session_archives WHERE session_id='failed'").get()).toBeUndefined();
+  expect(store.remote.get('localGcDeleted:failed')).toBeNull();
+  expect(store.countSessions()).toBe(5);
+});
+
+test('folds prior runs once by task and agent, retaining original transcripts and pinning', () => {
+  const traceId = 'c'.repeat(32);
+  for (const [id, agent, time] of [
+    ['old', null, 100], ['middle', '', 200], ['latest', 'main', 300],
+    ['other-agent', 'ops', 400], ['other-task', 'main', 500], ['fork', 'main', 600],
+  ] as const) {
+    insertSession(id, agent, 'Same name', time, id === 'old' ? 1 : 0);
+    db.prepare('UPDATE cowork_sessions SET scheduled_task_id = ?, parent_session_id = ? WHERE id = ?')
+      .run(id === 'other-task' ? 'job-2' : 'job', id === 'fork' ? 'old' : null, id);
+    insertMessage(id + '-user', id, 'user', id, id === 'old' ? JSON.stringify({ llmTrace: { traceId } }) : null, 1);
+    insertMessage(id + '-reply', id, 'assistant', 'same reply', id === 'middle' ? '{broken' : null, 2);
+  }
+  const migrated = new CoworkStore(db);
+  expect(migrated.countSessions()).toBe(4);
+  expect(migrated.listSessions(10).map(s => s.id).sort()).toEqual(['fork', 'latest', 'other-agent', 'other-task']);
+  expect(migrated.listFilteredSessions({ pinnedOnly: true }).map(s => s.id)).toEqual(['latest']);
+  const expected = ['old', 'same reply', 'middle', 'same reply', 'latest', 'same reply'];
+  expect(migrated.getSession('latest')?.messages.map(m => m.content)).toEqual(expected);
+  expect(migrated.getSession('old')?.messages.map(m => m.id)).toEqual(['old-user', 'old-reply']);
+  expect(migrated.findUserMessageByTrace(traceId)?.message.id).toBe('old-user');
+  expect(new CoworkStore(db).getSession('latest')?.messages.map(m => m.content)).toEqual(expected);
+  migrated.deleteSession('latest');
+  expect(migrated.getSessionIdByScheduledTaskId('job', 'main')).toBeNull();
+  expect(migrated.getSession('old')?.messages).toHaveLength(2);
+});
+
+test('folds and reuses scheduled runs only within their owner and publication scope', () => {
+  const alice = { userId: 'alice', scopeKey: 'personal' };
+  const bob = { ...alice, userId: 'bob' };
+  let route = 'https://test.example';
+  store.remote.publicationOrigins.setRouteProvider(() => route);
+  store.remote.bindSource('cron:job', alice);
+  function add(id: string, owner: typeof alice | null, createdAt: number) {
+    store.createSession(id, '/tmp', '', 'auto', [], 'main', '', { id, scheduledTaskId: 'job', owner });
+    store.addMessage(id, { type: 'user', content: id });
+    store.runSessionTransaction(() => db.prepare('UPDATE cowork_sessions SET created_at=? WHERE id=?').run(createdAt, id));
+  }
+  add('first', alice, 1);
+  add('second', alice, 2);
+  add('other-owner', bob, 3);
+  add('anonymous', null, 4);
+  route = 'https://production.example';
+  add('other-route', alice, 5);
+
+  const reopened = new CoworkStore(db);
+  reopened.remoteCreationOwner = () => alice;
+  expect(reopened.getSession('second')?.messages.map(m => m.content)).toEqual(['first', 'second']);
+  for (const id of ['other-owner', 'anonymous', 'other-route']) {
+    expect(reopened.getSession(id)?.messages.map(m => m.content)).toEqual([id]);
+  }
+  const options = { taskId: 'job', agentId: 'main', title: 'Daily', cwd: '/current' };
+  expect(reopened.prepareScheduledTaskSession(options)).toBe('second');
+  expect(reopened.remote.owner('second')).toEqual(alice);
+  reopened.remoteCreationOwner = () => bob;
+  expect(() => reopened.prepareScheduledTaskSession(options)).toThrow();
+});
+
+function followUpFixture() {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
+  const owner = { userId: '7', scopeKey: 'personal' };
+  store.remoteCreationOwner = () => owner;
+  store.remote.publicationOrigins.setRouteProvider(() => 'https://test.example');
+  store.remote.bindSource('cron:job', owner);
+  const options = { taskId: 'job', agentId: AgentId.Main, title: 'Daily', cwd: '/schedule', modelOverride: 'schedule-only' };
+  const id = store.prepareScheduledTaskSession(options);
+  db.exec(`CREATE TABLE lobster_scheduled_tasks(id TEXT PRIMARY KEY,agent_id TEXT);
+    CREATE TABLE lobster_scheduled_task_runs(id TEXT PRIMARY KEY,task_id TEXT,session_id TEXT,started_at TEXT,finished_at TEXT,status TEXT,summary TEXT);
+    INSERT INTO lobster_scheduled_tasks VALUES('job','main')`);
+  const row = db.prepare("INSERT INTO lobster_scheduled_task_runs VALUES(?,'job',?,'2026-12-01','2026-12-02',?,?)");
+  row.run('run1', id, TaskStatus.Success, 'fallback');
+  row.run('run2', id, TaskStatus.Success, 'second fallback');
+  row.run('run3', null, TaskStatus.Success, 'legacy summary');
+  row.run('ongoing', id, TaskStatus.Running, 'incomplete');
+  store.runSessionTransaction(() => {
+    insertMessage('m1', id, 'user', 'private instructions', '{"requestId":"run1"}', 1);
+    insertMessage('m2', id, 'assistant', '<think>hidden</think>first result', null, 2);
+    insertMessage('m3', id, 'user', 'another prompt', '{"requestId":"run2"}', 3);
+    insertMessage('m4', id, 'assistant', 'another result', null, 4);
+  });
+  const deps = { store: () => store, history: (): AutomationHistory | undefined => undefined, owner: () => owner,
+    epoch: () => 'account', cwd: (agentId: string) => (agentId === 'analyst' ? '/analyst' : '/ordinary'), canView: () => true };
+  return { deps, options, id, owner };
+}
+
+test('first question creates one ordinary task for just this result and cannot redirect the next scheduled execution', async () => {
+  const { deps, options, id, owner } = followUpFixture();
+  expect(store.prepareScheduledTaskSession(options)).toBe(id);
+  const input = { runId: 'run1', question: 'why?' };
+  expect(await resolveRunFollowUp(deps, { runId: input.runId })).toEqual({});
+  expect(await resolveRunFollowUp(deps, { runId: 'ongoing', question: 'why?' })).toBeNull();
+  expect(store.remote.sessions(owner)).toHaveLength(0);
+  const first = (await resolveRunFollowUp(deps, input))!;
+  expect(first.report).toBe('first result');
+  expect(first.submissionId).toBeTruthy();
+  expect(first.sessionId).not.toBe(id);
+  expect(store.getSession(first.sessionId!)).toMatchObject({ scheduledTaskId: null, cwd: '/ordinary', modelOverride: '', messages: [] });
+  expect(store.remote.sync(first.sessionId!)?.session_id).toBeTruthy();
+  expect(publishedFollowUp(store.remote, owner, 'run1', 'other-target')).toBeUndefined();
+  expect(await resolveRunFollowUp(deps, input)).toEqual(first);
+  store.addMessage(first.sessionId!, { type: 'user', content: 'why?' });
+  expect(await resolveRunFollowUp(deps, input)).toEqual({ sessionId: first.sessionId });
+  expect(store.remote.sessions(owner)).toHaveLength(1);
+  const other = await resolveRunFollowUp(deps, { ...input, runId: 'run2' });
+  expect(other?.sessionId).not.toBe(first.sessionId);
+  expect(other?.report).toBe('another result');
+  expect((await resolveRunFollowUp(deps, { ...input, runId: 'run3' }))?.report).toBe('legacy summary');
+  expect(store.prepareScheduledTaskSession(options)).toBe(id);
+  expect(store.remote.sync(id)).toBeNull();
+  expect(store.getSession(id)?.messages).toHaveLength(4);
+  expect(await resolveRunFollowUp({ ...deps, owner: () => ({ ...owner, userId: 'another' }) }, input)).toBeNull();
+  expect(await resolveRunFollowUp({ ...deps, canView: () => false }, input)).toBeNull();
+});
+
+test('follow-up keeps the custom agent and cwd, and refuses runs after the agent is deleted', async () => {
+  const { deps, owner } = followUpFixture();
+  store.createAgent({ id: 'analyst', name: 'Analyst' }, owner);
+  store.remote.bindSource('cron:custom-job', owner);
+  const customSessionId = store.prepareScheduledTaskSession({
+    taskId: 'custom-job', agentId: 'analyst', title: 'Report', cwd: '/schedule',
+  });
+  db.prepare("INSERT INTO lobster_scheduled_tasks VALUES('custom-job','analyst')").run();
+  const insertRun = db.prepare("INSERT INTO lobster_scheduled_task_runs VALUES(?,'custom-job',?,'2026-12-01','2026-12-02',?,?)");
+  insertRun.run('c-run1', customSessionId, TaskStatus.Success, 'analyst summary');
+  insertRun.run('c-run2', null, TaskStatus.Success, 'after delete');
+
+  const kept = (await resolveRunFollowUp(deps, { runId: 'c-run1', question: 'details?' }))!;
+  expect(kept).not.toBeNull();
+  expect(store.getSession(kept.sessionId!)).toMatchObject({ agentId: 'analyst', cwd: '/analyst', scheduledTaskId: null });
+
+  store.deleteAgent('analyst', owner);
+  expect(await resolveRunFollowUp(deps, { runId: 'c-run2', question: 'still here?' })).toBeNull();
+});
+
+test('desktop resolves a mobile winner, handles in-flight sync and aborts on account transition or run deletion', async () => {
+  const { deps, owner } = followUpFixture();
+  const history = new AutomationHistory(store.remote, () => null, async () => ({ receipts: [] }));
+  deps.history = () => history;
+  const input = { runId: 'run1', question: 'why?' };
+  const answer = { mine: false, sessionId: 'cc38c920-c88d-4172-8ff0-58c7bc6e9e06' };
+  const resolve = vi.spyOn(history, 'followUp').mockResolvedValue(answer);
+  expect(await resolveRunFollowUp(deps, input)).toEqual({ pending: true });
+  const mobile = store.createSession('phone', '/mobile', '', 'local', [], AgentId.Main, '', { owner });
+  store.remote.bindRemote(mobile.id, answer.sessionId, '');
+  expect(await resolveRunFollowUp(deps, { runId: 'run1' })).toEqual({ sessionId: mobile.id });
+  expect(await resolveRunFollowUp(deps, input)).toEqual({ sessionId: mobile.id, pending: true });
+  resolve.mockResolvedValue({ ...answer, mine: true, sessionId: 'f6ccb51e-370f-448c-9a25-086edfa269fa' });
+  const desktop = await resolveRunFollowUp(deps, { ...input, runId: 'run2' });
+  expect(store.remote.sync(desktop!.sessionId!)?.session_id).toBe('f6ccb51e-370f-448c-9a25-086edfa269fa');
+  const pending = resolveRunFollowUp(deps, input);
+  deps.epoch = () => 'other';
+  expect(await pending).toBeNull();
+  const removal = resolveRunFollowUp(deps, input);
+  db.exec("DELETE FROM lobster_scheduled_task_runs WHERE id='run1'");
+  expect(await removal).toBeNull();
+  expect(store.remote.sessions(owner)).toHaveLength(2);
+});
+
+test('reuses the conversation after task edits and reads the selected run beyond the chat page', () => {
+  const options = { taskId: 'job', agentId: 'main', title: 'Daily', cwd: '/one', modelOverride: 'a/one' };
+  const id = store.prepareScheduledTaskSession(options);
+  store.updateSession(id, { title: 'My report' });
+  const sameId = store.prepareScheduledTaskSession({ ...options, cwd: '/two', modelOverride: undefined });
+  expect(sameId).toBe(id);
+  expect(store.getSession(id, 0)).toMatchObject({ title: 'My report', cwd: '/two', modelOverride: '' });
+  const message = (seq: number, type: string, content: string, requestId?: string) =>
+    insertMessage('msg-' + seq, id, type, content, requestId ? JSON.stringify({ requestId }) : null, seq, seq);
+  message(1, 'user', 'prompt one', 'run-1');
+  for (let i = 2; i <= 120; i++) message(i, 'assistant', 'first result');
+  message(121, 'user', 'prompt two', 'run-2');
+  message(122, 'assistant', 'second result');
+  message(123, 'user', 'manual follow-up', 'manual');
+  expect(store.getScheduledRunSession(id, 'run-1')?.messages).toHaveLength(120);
+  expect(store.getScheduledRunSession(id, 'run-2')?.messages.map(m => m.id)).toEqual(['msg-121', 'msg-122']);
+  expect(store.getScheduledRunSummary(id, 'run-2')).toBe('second result');
+  message(124, 'user', 'no answer', 'run-3');
+  insertMessage('thinking', id, 'assistant', 'reasoning', '{"isThinking":true}', 125);
+  expect(store.getScheduledRunSummary(id, 'run-3')).toBe('');
+  store.updateSession(id, { status: 'running' });
+  expect(() => store.prepareScheduledTaskSession(options)).toThrow();
+  expect(store.getSession(id, 0)?.cwd).toBe('/two');
 });
 
 test('searchSessions preserves pinned ordering and pagination', () => {
@@ -999,6 +1319,24 @@ test('forkSession copies the source continuity capsule to the forked session', (
   expect(capsule?.revision).toBe(1);
   expect(capsule?.lastSource).toBe(ContinuityCapsuleSource.Fork);
   expect(capsule?.currentObjective).toBe('Keep context after compaction.');
+});
+
+test('a message fork builds its continuity capsule from the copied prefix', () => {
+  const parent = store.createSession('Source', '/tmp');
+  store.addMessage(parent.id, { type: 'user', content: 'Prepare a summary of the blue folder.' });
+  const cut = store.addMessage(parent.id, { type: 'assistant', content: 'The blue-folder summary is ready.' });
+  store.addMessage(parent.id, { type: 'user', content: 'Now use the later red folder.' });
+  store.upsertContinuityCapsule(parent.id, buildCoworkContinuityCapsule({
+    sessionId: parent.id,
+    source: ContinuityCapsuleSource.PostRun,
+    messages: store.getSession(parent.id)!.messages,
+  }));
+  const child = store.forkSession({ sourceSessionId: parent.id, forkedFromMessageId: cut.id });
+  const capsule = store.getContinuityCapsule(child.id);
+  expect(capsule?.currentObjective).toContain('blue folder');
+  expect(capsule?.lastSourceMessageId).toBe(child.messages[child.messages.length - 1].id);
+  expect(JSON.stringify(capsule)).not.toContain('red folder');
+  expect(store.getContinuityCapsule(parent.id)?.currentObjective).toContain('red folder');
 });
 
 test('main agent lists legacy sessions with null agent id', () => {
@@ -1264,6 +1602,62 @@ test('updateMessage preserves the session updated time', () => {
   expect(session?.messages[0]?.content).toBe('final');
 });
 
+test('updateMessage keeps rendered tool details and cannot replace remote attribution', () => {
+  const sid = 'sess-display-patch';
+  insertSession(sid);
+  insertMessage('result-patch', sid, 'tool_result', 'partial', JSON.stringify({
+    toolUseId: 'call', toolName: 'Read', isStreaming: true, remoteRunId: 'run', remoteCommandId: 'command',
+    toolResultDetails: { assets: ['image'], pollCount: 4, status: 'running' },
+  }), 1);
+  store.updateMessage(sid, 'result-patch', { content: 'final', metadata: {
+    isStreaming: false, isFinal: true, remoteRunId: 'forged',
+    toolResultDetails: { pollCount: 2, status: 'succeeded' },
+  } });
+  const row = db.prepare('SELECT metadata FROM cowork_messages WHERE id=?').get('result-patch') as { metadata: string };
+  expect(JSON.parse(row.metadata)).toEqual({ toolUseId: 'call', toolName: 'Read', isStreaming: false, isFinal: true,
+    remoteRunId: 'run', remoteCommandId: 'command', toolResultDetails: { assets: ['image'], pollCount: 4, status: 'succeeded' } });
+});
+
+test('message patches preserve model preset provenance alongside remote attribution', () => {
+  const sid = 'sess-preset-attribution';
+  insertSession(sid);
+  insertMessage('preset-message', sid, 'assistant', 'partial', JSON.stringify({
+    modelPresetId: ModelPresetId.Balanced, resolvedModelId: 'original-model',
+    remoteRunId: 'original-run', remoteCommandId: 'original-command',
+  }), 1);
+
+  store.updateMessage(sid, 'preset-message', { metadata: {
+    modelPresetId: ModelPresetId.Ultimate, resolvedModelId: 'replacement-model',
+    remoteRunId: 'replacement-run', remoteCommandId: 'replacement-command', isFinal: true,
+  } });
+
+  expect(store.getMessage(sid, 'preset-message')?.metadata).toEqual({
+    modelPresetId: ModelPresetId.Balanced, resolvedModelId: 'original-model',
+    remoteRunId: 'original-run', remoteCommandId: 'original-command', isFinal: true,
+  });
+});
+
+test('media compaction preserves remote attribution and frozen model provenance when patching messages', () => {
+  const sid = 'sess-media-remote';
+  insertSession(sid);
+  insertMessage('media-remote', sid, 'tool_result', 'partial', JSON.stringify({
+    remoteRunId: 'run', remoteCommandId: 'command',
+    modelPresetId: ModelPresetId.Balanced, resolvedModelId: 'original-model',
+    toolResultDetails: { mediaType: 'image', assets: [{ filePath: '/tmp/image.png', url: 'data:image/png;base64,AAAA' }] },
+  }), 1);
+  store.updateMessage(sid, 'media-remote', { metadata: {
+    remoteRunId: 'forged', remoteCommandId: 'forged', modelPresetId: ModelPresetId.Ultimate,
+    resolvedModelId: 'replacement', toolResultDetails: { status: 'succeeded' },
+  } });
+  const metadata = store.getMessage(sid, 'media-remote')?.metadata;
+  expect(metadata).toMatchObject({
+    remoteRunId: 'run', remoteCommandId: 'command',
+    modelPresetId: ModelPresetId.Balanced, resolvedModelId: 'original-model',
+    toolResultDetails: { status: 'succeeded', assets: [{ filePath: '/tmp/image.png', url: 'file:///tmp/image.png' }] },
+  });
+  expect(JSON.stringify(metadata)).not.toContain('data:image');
+});
+
 test('addMessage refreshes the session updated time only for user messages', () => {
   const sid = 'sess-add-message-time';
   insertSession(sid);
@@ -1391,6 +1785,7 @@ test('forkSession copies stable history and records fork metadata', () => {
   insertSession(sid);
   insertMessage('msg-user', sid, 'user', 'start here', JSON.stringify({
     keep: true,
+    remoteCommandId: 'parent-cmd-1',
     [OpenClawCronRunMetadataKey.SessionKey]: 'agent:main:cron:job-1:run:run-1',
     [OpenClawCronRunMetadataKey.EntryIndex]: 0,
   }), 1, 1000);
@@ -1408,7 +1803,7 @@ test('forkSession copies stable history and records fork metadata', () => {
     sid,
     'assistant',
     'finished answer',
-    '{"toolUseId":"tool-done","requestId":"req-1","keep":"yes"}',
+    '{"toolUseId":"tool-done","requestId":"req-1","remoteRunId":"parent-run-1","remoteCommandId":"parent-cmd-1","keep":"yes"}',
     3,
     3000,
   );
@@ -1419,16 +1814,18 @@ test('forkSession copies stable history and records fork metadata', () => {
   });
 
   expect(fork.id).not.toBe(sid);
-  expect(fork.title).toBe('test (fork)');
+  expect(fork.title).toBe('test (1)');
   expect(fork.cwd).toBe('/tmp');
   expect(fork.status).toBe('idle');
   expect(fork.parentSessionId).toBe(sid);
+  expect(fork.parentSessionTitle).toBe('test');
+  expect(fork.parentSessionAgentId).toBe('main');
   expect(fork.forkedFromMessageId).toBe('msg-assistant');
   expect(fork.forkMode).toBe(CoworkForkMode.Conversation);
   expect(fork.messages).toHaveLength(2);
   expect(fork.messages.map((message) => message.content)).toEqual(['start here', 'finished answer']);
   expect(fork.messages.every((message) => !['msg-user', 'msg-assistant'].includes(message.id))).toBe(true);
-  expect(fork.messages[0].metadata).toEqual({ keep: true });
+  expect(fork.messages[0].metadata).toEqual({ keep: true, isForkedRemoteUserMessage: true });
   expect(fork.messages[1].metadata).toEqual({
     keep: 'yes',
     toolUseId: deriveForkToolUseId(fork.id, 'tool-done'),
@@ -1441,6 +1838,36 @@ test('forkSession copies stable history and records fork metadata', () => {
     { content: 'start here', sequence: 1 },
     { content: 'finished answer', sequence: 3 },
   ]);
+});
+
+test('forkSession increments trailing fork numbers without collisions and exposes live parent title', () => {
+  const source = store.createSession('周报整理', '/tmp');
+  const firstFork = store.forkSession({ sourceSessionId: source.id });
+  const secondFork = store.forkSession({ sourceSessionId: source.id });
+  const nestedFork = store.forkSession({ sourceSessionId: firstFork.id });
+
+  expect(firstFork.title).toBe('周报整理 (1)');
+  expect(secondFork.title).toBe('周报整理 (2)');
+  expect(nestedFork.title).toBe('周报整理 (3)');
+  expect(firstFork.parentSessionTitle).toBe('周报整理');
+  expect(nestedFork.parentSessionTitle).toBe('周报整理 (1)');
+
+  const fullWidthSource = store.createSession('需求评审（1）', '/tmp');
+  const fullWidthFork = store.forkSession({ sourceSessionId: fullWidthSource.id });
+  expect(fullWidthFork.title).toBe('需求评审（2）');
+
+  const summaries = store.listSessions();
+  const firstSummary = summaries.find((item) => item.id === firstFork.id);
+  expect(firstSummary?.parentSessionId).toBe(source.id);
+  expect(firstSummary?.parentSessionTitle).toBe('周报整理');
+
+  store.updateSession(source.id, { title: '周报整理（已定稿）' });
+  expect(store.getSession(firstFork.id, 0)?.parentSessionTitle).toBe('周报整理（已定稿）');
+  expect(store.listSessions().find((item) => item.id === firstFork.id)?.parentSessionTitle).toBe('周报整理（已定稿）');
+
+  store.deleteSession(source.id);
+  expect(store.getSession(firstFork.id, 0)?.parentSessionTitle).toBeNull();
+  expect(store.listSessions().find((item) => item.id === firstFork.id)?.parentSessionTitle).toBeNull();
 });
 
 test('forkSession keeps parallel tool results paired with their calls', () => {
@@ -1686,11 +2113,11 @@ test('deleteAgent removes its task history before an agent with the same name is
   expect(messageCount.count).toBe(0);
 
   const recreated = store.createAgent({ name: 'Docs Agent' });
-  expect(recreated.id).toBe(agent.id);
+  expect(recreated.id).not.toBe(agent.id);
   expect(store.listSessions(20, 0, recreated.id)).toEqual([]);
 });
 
-test('createAgent clears orphaned task history left by legacy agent deletion', () => {
+test('createAgent preserves orphaned task history left by legacy agent deletion', () => {
   const agent = store.createAgent({ name: 'Legacy Deleted Agent' });
   const session = store.createSession('Legacy Orphan Task', '/tmp/docs-project', '', 'local', [], agent.id);
   insertMessage('msg-legacy-orphan', session.id, 'assistant', 'legacy result', '{}', 1);
@@ -1698,12 +2125,14 @@ test('createAgent clears orphaned task history left by legacy agent deletion', (
 
   const recreated = store.createAgent({ name: 'Legacy Deleted Agent' });
 
-  expect(recreated.id).toBe(agent.id);
+  expect(recreated.id).not.toBe(agent.id);
   expect(store.listSessions(20, 0, recreated.id)).toEqual([]);
   const messageCount = db
     .prepare('SELECT COUNT(*) AS count FROM cowork_messages WHERE session_id = ?')
     .get(session.id) as { count: number };
-  expect(messageCount.count).toBe(0);
+  expect(messageCount.count).toBe(1);
+  expect(store.getSession(session.id)).not.toBeNull();
+  expect(() => store.createAgent({ id: agent.id, name: 'Reuse' })).toThrow();
 });
 
 test('agent CRUD normalizes legacy icons to the default svg avatar', () => {
@@ -1744,19 +2173,33 @@ test('preset avatar refresh respects persisted user ownership and leaves other s
   expect(store.updatePresetAgentAvatar(agent.id, icon)?.icon).toBe(DefaultAgentAvatarIcon);
 });
 
+test('preset avatar refresh keeps agent ownership and rejects another account', () => {
+  const owner = { userId: 'avatar-owner', scopeKey: 'personal' };
+  const other = { userId: 'other-owner', scopeKey: 'personal' };
+  const agent = store.createAgent({ name: 'Preset', source: AgentSource.Preset, presetId: 'office-expert' }, owner);
+  const icon = 'https://ydhardwarecommon.nosdn.127.net/category-office.webp';
+
+  expect(() => store.updatePresetAgentAvatar(agent.id, icon, other)).toThrow();
+  expect(store.getVisibleAgent(agent.id, owner)?.icon).toBe(agent.icon);
+  expect(store.updatePresetAgentAvatar(agent.id, icon, owner)?.icon).toBe(icon);
+  expect(store.getVisibleAgent(agent.id, owner)?.icon).toBe(icon);
+  expect(store.getVisibleAgent(agent.id, other)).toBeNull();
+});
+
 test('legacy defaults migrate conservatively and main/custom agents never receive catalog avatars', () => {
   const original = encodeAgentAvatarIcon({ svg: AgentAvatarSvg.Data });
   const agent = store.createAgent({ id: 'renamed-preset', name: 'Old expert', source: AgentSource.Preset,
     presetId: 'data-advisor', icon: original });
-  db.prepare('UPDATE agents SET icon_customized = NULL WHERE id = ?').run(agent.id);
+  store.agentOwnership.transaction(() => db.prepare('UPDATE agents SET icon_customized = NULL WHERE id = ?').run(agent.id));
   expect(store.getAgent(agent.id)?.iconCustomized).toBe(false);
   const edited = encodeAgentAvatarIcon({ svg: AgentAvatarSvg.Creation });
-  db.prepare('UPDATE agents SET icon = ? WHERE id = ?').run(edited, agent.id);
+  store.agentOwnership.transaction(() => db.prepare('UPDATE agents SET icon = ? WHERE id = ?').run(edited, agent.id));
   expect(store.getAgent(agent.id)?.iconCustomized).toBe(true);
   const icon = 'https://ydhardwarecommon.nosdn.127.net/category-research.webp';
   expect(store.updatePresetAgentAvatar(agent.id, icon)?.icon).toBe(edited);
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
   for (const protectedAgent of [
-    store.createAgent({ id: AgentId.Main, name: 'Main', source: AgentSource.Preset }),
+    store.getAgent(AgentId.Main)!,
     store.createAgent({ id: 'user-agent', name: 'User agent', icon: original }),
   ]) {
     expect(store.updatePresetAgentAvatar(protectedAgent.id, icon)?.icon).toBe(protectedAgent.icon);
@@ -1809,6 +2252,28 @@ test('getConfig defaults OpenClaw heartbeat to disabled when config is missing',
   const config = store.getConfig();
 
   expect(config.openClawHeartbeatEnabled).toBe(false);
+});
+
+test('getConfig returns the stored executionMode instead of forcing local', () => {
+  // #735: executionMode is written by setConfig but used to be hardcoded back to 'local'.
+  expect(store.getConfig().executionMode).toBe('local');
+
+  store.setConfig({ executionMode: 'auto' });
+  expect(store.getConfig().executionMode).toBe('auto');
+  expect(new CoworkStore(db).getConfig().executionMode).toBe('auto');
+
+  store.setConfig({ executionMode: 'sandbox' });
+  expect(new CoworkStore(db).getConfig().executionMode).toBe('sandbox');
+});
+
+test.each([
+  ['container', 'local'],
+  ['unknown', 'local'],
+  [' AUTO ', 'auto'],
+])('reads stored execution mode "%s" as %s', (raw, expected) => {
+  db.prepare('INSERT INTO cowork_config (key, value, updated_at) VALUES (?, ?, ?)')
+    .run('executionMode', raw, Date.now());
+  expect(store.getConfig().executionMode).toBe(expected);
 });
 
 test('defaults automatic skill review to disabled for users without the setting', () => {
@@ -1942,20 +2407,44 @@ test.each([true, false])('history replacement only notifies newer fractional use
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
-test('resetRunningSessions batches changed projections and leaves no-op reset silent', () => {
+test('resetRunningSessions batches changed projections, resets stale running subagent runs, and leaves no-op reset silent', () => {
   insertSession('reset-a', 'main', 'A', 1);
   insertSession('reset-b', 'main', 'B', 1);
   db.prepare("UPDATE cowork_sessions SET status = 'running'").run();
+  db.exec(`
+    DROP TABLE subagent_runs;
+    CREATE TABLE subagent_runs (
+      id TEXT PRIMARY KEY,
+      parent_session_id TEXT,
+      child_cowork_session_id TEXT,
+      status TEXT,
+      ended_at INTEGER
+    );
+    INSERT INTO subagent_runs VALUES ('run-stale', 'reset-a', NULL, 'running', NULL);
+    INSERT INTO subagent_runs VALUES ('run-done', 'reset-b', NULL, 'done', 123);
+  `);
   const listener = vi.fn();
   store.onSessionProjectionChanges(listener);
   expect(store.resetRunningSessions()).toBe(2);
   expect(listener).toHaveBeenCalledTimes(1);
   expect(listener.mock.calls[0][0].changedSessionIds.sort()).toEqual(['reset-a', 'reset-b']);
+  const staleRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-stale') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(staleRun.status).toBe('error');
+  expect(typeof staleRun.ended_at).toBe('number');
+  const doneRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-done') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(doneRun).toEqual({ status: 'done', ended_at: 123 });
   expect(store.resetRunningSessions()).toBe(0);
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
 test('subagent upsert notifies creation and actual repeated running timestamp writes', () => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
   insertSession('parent-projection');
   const listener = vi.fn();
   store.onSessionProjectionChanges(listener);
@@ -1973,7 +2462,28 @@ test('subagent upsert notifies creation and actual repeated running timestamp wr
   expect(listener.mock.calls.map(call => call[0].changedSessionIds)).toEqual([[options.id], [options.id]]);
 });
 
+test('subagent materialization refuses an anonymously running parent after its target becomes private', () => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
+  insertSession('anonymous-parent');
+  const agent = store.createAgent({ name: 'Target' });
+  store.agentOwnership.transaction(() => store.agentOwnership.associateHistorical(agent.id, { userId: '1001', scopeKey: 'personal' }, Date.now()));
+  expect(() => store.upsertSubagentChildSession({ id: 'blocked-child', parentSessionId: 'anonymous-parent', childSessionKey: 'child-key', title: 'Child', agentId: agent.id })).toThrow();
+  expect(store.getSession('blocked-child')).toBeNull();
+});
+
+test('subagent materialization cannot pass an exclusive parent ownership reservation', () => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
+  insertSession('reserved-parent');
+  const release = ownershipOperationGate.tryAcquire({ agentIds: [], sessionIds: ['reserved-parent'] });
+  expect(release).not.toBeNull();
+  try {
+    expect(() => store.upsertSubagentChildSession({ id: 'blocked-child', parentSessionId: 'reserved-parent', childSessionKey: 'child-key', title: 'Child', agentId: 'main' })).toThrow();
+    expect(store.getSession('blocked-child')).toBeNull();
+  } finally { release?.(); }
+});
+
 test('subagent upsert seeds the spawn task as the first user message once', () => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
   insertSession('parent-task');
   const options = {
     id: 'child-task',
@@ -1996,6 +2506,7 @@ test('subagent upsert seeds the spawn task as the first user message once', () =
 });
 
 test('subagent upsert without a task leaves the child transcript empty', () => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
   insertSession('parent-no-task');
   store.upsertSubagentChildSession({
     id: 'child-no-task',
@@ -2050,19 +2561,72 @@ test.each([false, true])('single and batch deletions publish unique artifact/ses
   });
 });
 
-test.each([false, true])('agent transaction preserves deleted artifact IDs (orphan cleanup=%s)', orphanCleanup => {
-  if (!orphanCleanup) store.createAgent({ id: 'projection-agent', name: 'Agent' });
+test('commits DSH deletion receipts with the session and retries pending files on restart', async () => {
+  insertSession('deleted');
+  insertSession('retained');
+  store.updateSession('deleted', { claudeSessionId: 'dsh:target' });
+  store.updateSession('retained', { claudeSessionId: 'dsh:shared' });
+  const addVersion = db.prepare(`INSERT INTO cowork_message_versions
+    (id, session_id, fork_key, ordinal, active, head_message_id, snapshot_json)
+    VALUES (?, 'deleted', 'fork', 0, 0, 'head', ?)`);
+  for (const id of ['previous', 'shared']) addVersion.run(id, JSON.stringify({ storedSessionId: 'dsh:' + id }));
+  const receipts = new LocalDshSessionDeletions(db);
+  expect(() => store.runSessionTransaction(() => {
+    store.deleteSession('deleted');
+    throw new Error('rollback');
+  })).toThrow('rollback');
+  expect(receipts.has('target')).toBe(false);
+
+  store.deleteSession('deleted');
+  await receipts.cleanFiles(async () => ({ skipped: true }));
+  const restarted = new LocalDshSessionDeletions(db);
+  const removed: string[] = [];
+  const remove = async (id: string) => { removed.push(id); return {}; };
+  await Promise.all([restarted.cleanFiles(remove), restarted.cleanFiles(remove)]);
+  await restarted.cleanFiles(remove);
+  expect(removed.sort()).toEqual(['previous', 'target']);
+  expect(restarted.has('target')).toBe(true);
+  expect(restarted.has('shared')).toBe(false);
+  expect(store.getSession('retained')?.claudeSessionId).toBe('dsh:shared');
+});
+
+test('keeps case-alias history owned by another session and retries a locked history file', async () => {
+  for (const id of ['deleted', 'retained', 'archived', 'locked']) insertSession(id);
+  store.updateSession('deleted', { claudeSessionId: 'dsh:session-ABC' });
+  store.updateSession('retained', { claudeSessionId: 'dsh:session-abc' });
+  store.updateSession('locked', { claudeSessionId: 'dsh:session-locked' });
+  store.updateSession('archived', { claudeSessionId: 'dsh:session-Version' });
+  db.prepare(`INSERT INTO cowork_message_versions
+    (id, session_id, fork_key, ordinal, active, head_message_id, snapshot_json)
+    VALUES ('old', 'retained', 'fork', 0, 0, 'head', ?)`).run(JSON.stringify({ storedSessionId: 'dsh:session-version' }));
+  store.deleteSessions(['deleted', 'archived', 'locked']);
+  const receipts = new LocalDshSessionDeletions(db);
+  const remove = vi.fn(async (_id: string): Promise<Record<string, unknown>> => ({}));
+  remove.mockRejectedValueOnce(Object.assign(new Error('File is in use'), { code: 'EBUSY' }));
+  await receipts.cleanFiles(remove);
+  expect(remove.mock.calls).toEqual([['session-locked']]);
+  expect(receipts.has('session-ABC')).toBe(true);
+  expect(receipts.has('session-abc')).toBe(false);
+
+  const restarted = new LocalDshSessionDeletions(db);
+  await restarted.cleanFiles(remove);
+  await restarted.cleanFiles(remove);
+  expect(remove.mock.calls).toEqual([['session-locked'], ['session-locked']]);
+  expect(store.getSession('retained')?.claudeSessionId).toBe('dsh:session-abc');
+});
+
+test('agent transaction preserves deleted artifact IDs after commit', () => {
+  store.createAgent({ id: 'projection-agent', name: 'Agent' });
   insertSession('agent-session', 'projection-agent');
   db.prepare('INSERT INTO library_artifact_sessions (artifact_id, session_id) VALUES (?, ?)').run('agent-file', 'agent-session');
   const listener = vi.fn(changes => {
     expect(db.inTransaction).toBe(false);
     expect(store.getSession('agent-session')).toBeNull();
-    expect(Boolean(store.getAgent('projection-agent'))).toBe(orphanCleanup);
+    expect(store.getAgent('projection-agent')).toBeNull();
     return changes;
   });
   store.onSessionProjectionChanges(listener);
-  if (orphanCleanup) store.createAgent({ id: 'projection-agent', name: 'Agent' });
-  else expect(store.deleteAgent('projection-agent')).toBe(true);
+  expect(store.deleteAgent('projection-agent')).toBe(true);
   expect(listener).toHaveBeenCalledTimes(1);
   expect(listener.mock.calls[0][0]).toEqual({
     changedSessionIds: [],
@@ -2071,6 +2635,44 @@ test.each([false, true])('agent transaction preserves deleted artifact IDs (orph
   });
 });
 
+
+test('session visibility is applied before pagination, counts, search and recent directories', () => {
+  const owner = { userId: 'a', scopeKey: 'personal' };
+  insertSession('anonymous', 'main', 'query anonymous', 1);
+  insertSession('mine', 'main', 'query mine', 2);
+  insertSession('other', 'main', 'query other', 3);
+  insertSession('quarantined', 'main', 'query quarantine', 4);
+  store.remote.transaction(() => {
+    store.remote.assignNew('mine', owner, 'local_create');
+    store.remote.assignNew('other', { userId: 'b', scopeKey: 'personal' }, 'local_create');
+    store.remote.assignNew('quarantined', owner, 'local_create');
+  });
+  db.prepare("UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id='quarantined'").run();
+  expect(store.countSessions(undefined, owner)).toBe(2);
+  expect(store.countSessions(undefined, null)).toBe(1);
+  expect(store.countSessions()).toBe(4);
+  expect(store.listSessions(1, 0, undefined, owner).map(row => row.id)).toEqual(['mine']);
+  expect(store.listSessions(1, 1, undefined, owner).map(row => row.id)).toEqual(['anonymous']);
+  expect(store.countSearchSessions({ query: 'query' }, owner)).toBe(2);
+  expect(store.searchSessions({ query: 'query', limit: 1 }, owner).map(row => row.id)).toEqual(['mine']);
+  store.remote.transaction(() => {
+    for (const id of ['anonymous', 'mine', 'other', 'quarantined']) {
+      insertMessage(`${id}-message`, id, 'user', `query ${id}`, null, 1, 100);
+    }
+  });
+  expect(store.searchSessionContent({ query: 'query', limit: 1 }, owner).map(row => row.session.id)).toEqual(['mine']);
+  expect(store.searchSessionContent({ query: 'query' }, null).map(row => row.session.id)).toEqual(['anonymous']);
+  expect(store.searchSessionContent({ query: 'query' }, { userId: 'a', scopeKey: 'enterprise:42' }).map(row => row.session.id)).toEqual(['anonymous']);
+  expect(store.listFilteredSessions({ statuses: ['idle'], limit: 1 }, owner).map(row => row.id)).toEqual(['mine']);
+  expect(store.listFilteredSessions({ sessionIds: ['mine', 'other', 'quarantined'] }, owner).map(row => row.id)).toEqual(['mine']);
+  expect(store.listFilteredSessions({}, null).map(row => row.id)).toEqual(['anonymous']);
+  store.remote.transaction(() => {
+    db.prepare("UPDATE cowork_sessions SET cwd='/mine' WHERE id='mine'").run();
+    db.prepare("UPDATE cowork_sessions SET cwd='/private' WHERE id='other'").run();
+  });
+  expect(store.listRecentCwds(8, owner)).toEqual(['/mine', '/tmp']);
+  expect(store.canReadSession('quarantined', owner)).toBe(false);
+});
 
 test('sidebar hides historical self-spawns while preserving expert work, forks and direct access', () => {
   const parent = store.createSession('parent', '/tmp', '', 'local', [], 'main');
@@ -2092,4 +2694,476 @@ test('sidebar hides historical self-spawns while preserving expert work, forks a
   expect(store.countSearchSessions({ query: 'child' })).toBe(2);
   expect(store.countSearchSessions({ query: 'child', agentId: 'main' })).toBe(1);
   expect(store.getSession(self.id)?.id).toBe(self.id);
+
+  const owner = { userId: 'a', scopeKey: 'personal' };
+  store.remote.transaction(() => {
+    for (const session of [parent, self, expert]) {
+      store.remote.assignNew(session.id, owner, 'local_create');
+    }
+    store.remote.assignNew(fork.id, { userId: 'b', scopeKey: 'personal' }, 'local_create');
+  });
+  expect(store.countSessions(undefined, owner)).toBe(2);
+  expect(store.countSessions('main', owner)).toBe(1);
+  expect(store.countSessions(undefined, null)).toBe(0);
+  expect(store.searchSessions({ query: 'child', limit: 1 }, owner).map(session => session.id)).toEqual([expert.id]);
+  expect(store.countSearchSessions({ query: 'child' }, owner)).toBe(1);
+  expect(store.canReadSession(self.id, owner)).toBe(true);
+  expect(store.canReadSession(fork.id, owner)).toBe(false);
+});
+
+
+test('final-message telemetry observes the committed outer transaction and drops rolled-back writes', async () => {
+  const owner = { userId: 'telemetry-owner', scopeKey: 'personal' }; store.remoteCreationOwner = () => owner;
+  const session = store.createSession('private title', '/tmp', '', 'local', [], 'main', '', { owner });
+  const uploaded: string[] = [];
+  const reporter = configureRemoteTelemetry({ context: { epoch: 'test', enabled: true, appVersion: '1', installationId: 'installation',
+    environment: 'test', remoteOwnerId: owner.userId, ownerScopeId: owner.scopeKey },
+    autoStart: false, fetch: async url => { uploaded.push(url); return { ok: true, status: 200 }; } })!;
+  try {
+    expect(() => store.runSessionTransaction(() => {
+      store.addMessage(session.id, { type: 'assistant', content: 'private answer', metadata: { isFinal: true } });
+      expect(reporter.snapshot().queued).toBe(0); throw new Error('rollback');
+    })).toThrow('rollback');
+    expect(reporter.snapshot().queued).toBe(0);
+    store.addMessage(session.id, { type: 'assistant', content: 'private answer', metadata: { isFinal: true } });
+    expect(reporter.snapshot().queued).toBe(1); await reporter.pump();
+    expect(new URL(uploaded[0]).searchParams.get('event_name')).toBe('desktop.message.final_persisted');
+    expect(uploaded[0]).not.toContain('private');
+  } finally { await shutdownRemoteTelemetry(); }
+});
+
+
+test.each(['zh', 'en'] as const)('retains a local admission failure atomically in %s without creating a run', language => {
+  setLanguage(language);
+  try {
+    const owner = { userId: 'owner', scopeKey: 'personal' };
+    const session = store.createSession('Task', '/work', '', 'local', [], 'main', '', { owner });
+    const assertCurrent = vi.fn();
+    const input = { content: 'Original input', metadata: { skillIds: ['skill'] }, timestamp: session.createdAt };
+    const retained = store.recordLocalStartFailure(session.id, owner, input, assertCurrent);
+    expect(assertCurrent).toHaveBeenCalledOnce();
+    expect(retained?.status).toBe('error');
+    expect(retained?.messages.map(message => [message.type, message.content])).toEqual([
+      ['user', input.content], ['system', t('coworkSessionAdmissionFailed')],
+    ]);
+    expect(retained?.messages[0].metadata?.skillIds).toEqual(['skill']);
+    expect(retained?.messages[0].timestamp).toBe(input.timestamp);
+    expect(retained?.messages.every(message => !message.metadata?.remoteRunId)).toBe(true);
+    expect(store.remote.run(session.id)).toBeNull();
+    expect(store.recordLocalStartFailure(session.id, owner, input, assertCurrent)).toBeNull();
+    expect(store.countSessionMessages(session.id)).toBe(2);
+  } finally { setLanguage('zh'); }
+});
+
+test.each(['message', 'run', 'running', 'deleted'] as const)('does not retain a failure over existing %s state', existing => {
+  const session = store.createSession('Task', '/work');
+  if (existing === 'message') store.addMessage(session.id, { type: 'user', content: 'Existing input' });
+  if (existing === 'run') store.remote.beginRun(session.id);
+  if (existing === 'running') store.updateSession(session.id, { status: 'running' });
+  if (existing === 'deleted') store.deleteSession(session.id);
+  const before = store.getSession(session.id);
+  expect(store.recordLocalStartFailure(session.id, null, { content: 'Rejected input', timestamp: 1 }, () => {})).toBeNull();
+  expect(store.getSession(session.id)).toEqual(before);
+});
+
+test.each(['account', 'owner', 'deletion'] as const)('rejects a changed %s before saving a failed input', change => {
+  const owner = { userId: 'owner', scopeKey: 'personal' };
+  const session = store.createSession('Task', '/work', '', 'local', [], 'main', '', { owner });
+  if (change === 'deletion') store.remote.put(`${RemoteDeletion.Closed}${session.id}`, true);
+  const actor = change === 'owner' ? { userId: 'other', scopeKey: 'personal' } : owner;
+  expect(() => store.recordLocalStartFailure(session.id, actor, { content: 'Private input', timestamp: 1 }, () => {
+    if (change === 'account') throw new Error('Account epoch changed');
+  })).toThrow();
+  expect(store.countSessionMessages(session.id)).toBe(0);
+  expect(store.getSession(session.id)?.status).toBe('idle');
+});
+
+test('rolls back the user message when persisting the fixed failure message fails', () => {
+  const session = store.createSession('Task', '/work');
+  const add = store.addMessage.bind(store);
+  const spy = vi.spyOn(store, 'addMessage').mockImplementation((...args) => {
+    if (args[1].type === 'system') throw new Error('Storage unavailable');
+    return add(...args);
+  });
+  try {
+    expect(() => store.recordLocalStartFailure(session.id, null, { content: 'Private input', timestamp: 1 }, () => {}))
+      .toThrow('Storage unavailable');
+    expect(store.countSessionMessages(session.id)).toBe(0);
+    expect(store.getSession(session.id)?.status).toBe('idle');
+  } finally { spy.mockRestore(); }
+});
+
+
+test.each([ModelPresetId.Balanced, ModelPresetId.Ultimate])('mobile messages retain the frozen tier in desktop and phone labels: %s', modelPresetId => {
+  const sid = 'mobile-preset-message'; insertSession(sid);
+  const binding = vi.spyOn(store.remote, 'messageRunBinding').mockReturnValue({ runId: 'mobile-run', commandId: 'mobile-command' });
+  try {
+    store.remote.put('inputRun:mobile-run', { modelPresetId });
+    const user = store.addMessage(sid, { type: 'user', content: 'weather' });
+    const reply = store.addMessage(sid, { type: 'assistant', content: '', metadata: { model: 'yd-fast', isStreaming: true } });
+    expect(user.metadata?.modelPresetId).toBe(modelPresetId);
+    expect(reply.metadata?.modelPresetId).toBe(modelPresetId);
+    // Later session changes must not relabel this run's reply.
+    db.prepare('UPDATE cowork_sessions SET model_preset_id=?, model_override=? WHERE id=?')
+      .run(ModelPresetId.Ultimate, 'provider/later-model', sid);
+    store.updateMessage(sid, reply.id, { content: 'sunny', metadata: {
+      resolvedModelId: 'provider/deepseek-flash-YoudaoInner', isStreaming: false, isFinal: true,
+      modelPresetId: modelPresetId === ModelPresetId.Balanced ? ModelPresetId.Ultimate : ModelPresetId.Balanced,
+    } });
+    const updated = store.getMessage(sid, reply.id)!;
+    expect(updated.metadata?.modelPresetId).toBe(modelPresetId);
+    const expected = `${modelPresetId === ModelPresetId.Balanced ? '快速' : '旗舰'}（deepseek-flash）`;
+    expect(getMessageModelLabel(updated.metadata, id => id === ModelPresetId.Balanced ? '快速' : '旗舰')).toBe(expected);
+    expect(replyInputModel('assistant', updated.metadata ?? {}, { displayName: 'old' },
+      { balanced: '快速', ultimate: '旗舰' })).toMatchObject({ displayName: expected });
+    store.updateMessage(sid, reply.id, { metadata: { resolvedModelId: 'provider/later-model' } });
+    expect(store.getMessage(sid, reply.id)?.metadata?.resolvedModelId).toBe('provider/deepseek-flash-YoudaoInner');
+    const tool = store.addMessage(sid, { type: 'tool_result', content: 'result' });
+    expect(tool.metadata?.modelPresetId).toBeUndefined();
+  } finally { binding.mockRestore(); }
+});
+
+
+test.each([undefined, 'yd-fast', 'desktop-model'])('desktop model provenance remains immutable: %s', resolvedModelId => {
+  const sid = 'desktop-provenance'; insertSession(sid);
+  insertMessage('desktop-reply', sid, 'assistant', 'partial', JSON.stringify({
+    modelPresetId: ModelPresetId.Balanced, resolvedModelId,
+  }), 1);
+  store.updateMessage(sid, 'desktop-reply', { metadata: {
+    modelPresetId: ModelPresetId.Ultimate, resolvedModelId: 'replacement', isFinal: true,
+  } });
+  expect(store.getMessage(sid, 'desktop-reply')?.metadata).toMatchObject({ modelPresetId: ModelPresetId.Balanced });
+  expect(store.getMessage(sid, 'desktop-reply')?.metadata?.resolvedModelId).toBe(resolvedModelId);
+});
+
+test('desktop sends retain their own preset after a mobile run', () => {
+  const sid = 'desktop-after-mobile'; insertSession(sid);
+  store.remote.beginRun(sid, 'earlier-mobile', 'mobile-command');
+  store.remote.put('inputRun:earlier-mobile', { modelPresetId: ModelPresetId.Balanced });
+  store.remote.updateRun(sid, 'succeeded');
+  store.remote.beginRun(sid, 'next-desktop');
+  db.prepare('UPDATE cowork_sessions SET model_preset_id=?, model_override=? WHERE id=?')
+    .run(ModelPresetId.Ultimate, 'provider/desktop-model', sid);
+  const reply = store.addMessage(sid, { type: 'assistant', content: 'reply' });
+  expect(reply.metadata).toMatchObject({ modelPresetId: ModelPresetId.Ultimate, resolvedModelId: 'desktop-model', remoteRunId: 'next-desktop' });
+});
+
+test('an explicit mobile non-preset selection does not inherit the desktop session tier', () => {
+  const sid = 'mobile-custom-model'; insertSession(sid);
+  store.remote.beginRun(sid, 'custom-run', 'command');
+  store.remote.put('inputRun:custom-run', { modelPresetId: null });
+  db.prepare('UPDATE cowork_sessions SET model_preset_id=?, model_override=? WHERE id=?')
+    .run(ModelPresetId.Balanced, 'provider/actual', sid);
+  const reply = store.addMessage(sid, { type: 'assistant', content: 'reply', metadata: { model: 'provider/actual' } });
+  expect(reply.metadata?.modelPresetId).toBeUndefined();
+  expect(getMessageModelLabel(reply.metadata, () => '快速')).toBe('actual');
+});
+
+test('agent CRUD persists subagentCollaborationMode and defaults new agents to all', () => {
+  const defaultAgent = store.createAgent({ id: 'translator', name: '翻译专家' });
+  expect(defaultAgent.subagentCollaborationMode).toBe(SubagentCollaborationMode.All);
+  expect(defaultAgent.subagentAllowAgentIds).toEqual([]);
+
+  const restricted = store.createAgent({
+    id: 'blog-publisher',
+    name: '博客自动发布',
+    subagentCollaborationMode: SubagentCollaborationMode.Allowlist,
+    subagentAllowAgentIds: ['translator'],
+  });
+  expect(restricted.subagentCollaborationMode).toBe(SubagentCollaborationMode.Allowlist);
+  expect(restricted.subagentAllowAgentIds).toEqual(['translator']);
+
+  const updated = store.updateAgent('blog-publisher', {
+    subagentCollaborationMode: SubagentCollaborationMode.Disabled,
+  });
+  expect(updated?.subagentCollaborationMode).toBe(SubagentCollaborationMode.Disabled);
+  expect(updated?.subagentAllowAgentIds).toEqual(['translator']);
+});
+
+test('persists per-session permissionPreset independently, copies on fork, and survives reload', () => {
+  const sessionA = store.createSession('Session A', '/tmp/a', '', 'local', [], 'main', '', {
+    permissionPreset: DshPermissionPreset.FullAccess,
+  });
+  const sessionB = store.createSession('Session B', '/tmp/b', '', 'local', [], 'main');
+
+  expect(sessionA.permissionPreset).toBe(DshPermissionPreset.FullAccess);
+  expect(sessionB.permissionPreset).toBeNull();
+
+  store.updateSession(sessionB.id, { permissionPreset: DshPermissionPreset.ReadOnly });
+
+  // Reload store on same DB and confirm both sessions keep isolated persisted presets.
+  const reloaded = new CoworkStore(db);
+  expect(reloaded.getSession(sessionA.id)?.permissionPreset).toBe(DshPermissionPreset.FullAccess);
+  expect(reloaded.getSession(sessionB.id)?.permissionPreset).toBe(DshPermissionPreset.ReadOnly);
+
+  // Forking a session preserves its explicit permission preset.
+  const forked = reloaded.forkSession({ sourceSessionId: sessionA.id, title: 'Forked A' });
+  expect(forked.permissionPreset).toBe(DshPermissionPreset.FullAccess);
+
+  // Clearing back to null falls back to default preset inheritance.
+  reloaded.updateSession(sessionA.id, { permissionPreset: null });
+  expect(reloaded.getSession(sessionA.id)?.permissionPreset).toBeNull();
+  expect(reloaded.getSession(sessionB.id)?.permissionPreset).toBe(DshPermissionPreset.ReadOnly);
+});
+
+test('getSession populates imPlatform from im_session_mappings and returns null for desktop chats', () => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS im_session_mappings (
+      im_conversation_id TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      cowork_session_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL DEFAULT 'main',
+      created_at INTEGER NOT NULL,
+      last_active_at INTEGER NOT NULL,
+      PRIMARY KEY (im_conversation_id, platform, agent_id)
+    )
+  `);
+  const desktop = store.createSession('Desktop chat', '/tmp/desktop', '', 'local', [], 'main');
+  const imSession = store.createSession('[飞书] Alice', '/tmp/im', '', 'local', [], 'main');
+  db.prepare(
+    'INSERT INTO im_session_mappings (im_conversation_id, platform, cowork_session_id, agent_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('feishu:dm:ou_1', 'feishu', imSession.id, 'main', 1000, 2000);
+
+  expect(desktop.imPlatform).toBeNull();
+  expect(store.getSession(desktop.id)?.imPlatform).toBeNull();
+  expect(store.getSession(imSession.id)?.imPlatform).toBe('feishu');
+  expect(store.getSession(desktop.id)?.userQuestionsDisabled).toBe(false);
+  expect(store.getSession(imSession.id)?.userQuestionsDisabled).toBe(true);
+
+  db.prepare('UPDATE im_session_mappings SET platform = ? WHERE cowork_session_id = ?').run('feishu:bot-2', imSession.id);
+  expect(store.getSession(imSession.id)?.userQuestionsDisabled).toBe(true);
+});
+
+test('sessions and forks created while cloud sync is off retain local owner isolation without remote_sync rows', () => {
+  const ownerA = { userId: 'u-a', scopeKey: 'personal' };
+  const ownerB = { userId: 'u-b', scopeKey: 'personal' };
+  let cloudSyncOn = false;
+  store.remoteCloudSyncEnabled = () => cloudSyncOn;
+
+  const localSession = store.createSession('Local Task', '/tmp/local', '', 'local', [], 'main', '', {
+    owner: ownerA,
+  });
+  expect(store.remote.owner(localSession.id)).toEqual(ownerA);
+  expect(store.remote.sync(localSession.id)).toBeNull();
+  expect(store.remote.isLocalOnlyOwned(localSession.id, ownerA)).toBe(true);
+  expect(store.remote.isLocalOnlyOwned(localSession.id, ownerB)).toBe(false);
+  expect(() => store.remote.assertActor(localSession.id, ownerA)).not.toThrow();
+  expect(() => store.remote.assertActor(localSession.id, ownerB)).toThrow();
+  expect(() => store.remote.assertActor(localSession.id, null)).toThrow();
+  expect(store.listSessions(50, 0, undefined, ownerA).map(s => s.id)).toContain(localSession.id);
+  expect(store.listSessions(50, 0, undefined, ownerB).map(s => s.id)).not.toContain(localSession.id);
+  expect(
+    db.prepare("SELECT 1 FROM remote_publication_origins WHERE kind='session' AND local_id=?").get(localSession.id),
+  ).toBeUndefined();
+
+  // Adding messages while local-only must not create a remote_sync row or mark it for cloud upload.
+  store.addMessage(localSession.id, { type: 'user', content: 'hello local' });
+  expect(store.remote.sync(localSession.id)).toBeNull();
+
+  // Forking a local-only session keeps the fork local-only even after cloud sync is turned back on.
+  cloudSyncOn = true;
+  const forkOfLocal = store.forkSession({ sourceSessionId: localSession.id, title: 'Fork of Local' });
+  expect(store.remote.owner(forkOfLocal.id)).toEqual(ownerA);
+  expect(store.remote.sync(forkOfLocal.id)).toBeNull();
+  expect(store.remote.isLocalOnlyOwned(forkOfLocal.id, ownerA)).toBe(true);
+
+  // Turning cloud sync on does not silently attach remote_sync to tasks created while off,
+  // while newly created tasks DO receive remote_sync rows.
+  expect(store.remote.sync(localSession.id)).toBeNull();
+  const syncedSession = store.createSession('Synced Task', '/tmp/synced', '', 'local', [], 'main', '', {
+    owner: ownerA,
+  });
+  expect(store.remote.owner(syncedSession.id)).toEqual(ownerA);
+  expect(store.remote.sync(syncedSession.id)).not.toBeNull();
+  expect(store.remote.isLocalOnlyOwned(syncedSession.id, ownerA)).toBe(false);
+
+  // Forking a synced session while cloud sync is off keeps the fork local-only.
+  cloudSyncOn = false;
+  const forkWhileOff = store.forkSession({ sourceSessionId: syncedSession.id, title: 'Fork While Off' });
+  expect(store.remote.owner(forkWhileOff.id)).toEqual(ownerA);
+  expect(store.remote.sync(forkWhileOff.id)).toBeNull();
+  expect(store.remote.isLocalOnlyOwned(forkWhileOff.id, ownerA)).toBe(true);
+
+  // Explicit syncEnabled: true override (e.g. mobile-initiated create_session) still creates remote_sync.
+  const explicitSynced = store.createSession('Mobile Task', '/tmp/mobile', '', 'local', [], 'main', '', {
+    owner: ownerA,
+    syncEnabled: true,
+  });
+  expect(store.remote.sync(explicitSynced.id)).not.toBeNull();
+});
+
+test('deleteSession snapshots active, bound, and archived DSH session IDs into local_dsh_session_deletions and clears local bindings without duplicating into excluded sessions', () => {
+  const session = store.createSession('To Delete', '/work');
+  store.updateSession(session.id, { claudeSessionId: 'dsh:sess-del-active' });
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_dsh_session_bindings (
+      cowork_session_id TEXT PRIMARY KEY,
+      dsh_session_id TEXT NOT NULL UNIQUE,
+      synced_seq INTEGER NOT NULL DEFAULT -1,
+      title_seq INTEGER NOT NULL DEFAULT -1,
+      origin TEXT NOT NULL DEFAULT 'desktop',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS local_dsh_excluded_sessions (
+      dsh_session_id TEXT PRIMARY KEY,
+      cowork_session_id TEXT,
+      reason TEXT NOT NULL,
+      needs_file_cleanup INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+  `);
+  db.prepare(
+    'INSERT INTO local_dsh_session_bindings (cowork_session_id, dsh_session_id, synced_seq, origin, updated_at) VALUES (?, ?, 3, ?, ?)',
+  ).run(session.id, 'sess-del-bound', 'desktop', 1000);
+  db.prepare(
+    `INSERT INTO cowork_message_versions (id, session_id, fork_key, ordinal, active, head_message_id, leaf_entry_id, snapshot_json)
+     VALUES (?, ?, ?, 1, 0, 'm-old', NULL, ?)`,
+  ).run('ver-del-1', session.id, 'fk-1', JSON.stringify({ storedSessionId: 'dsh:sess-del-archived', messages: [] }));
+
+  store.deleteSession(session.id);
+
+  const deletionRows = db
+    .prepare(
+      `SELECT dsh_session_id, files_pending
+       FROM local_dsh_session_deletions
+       ORDER BY dsh_session_id`,
+    )
+    .all() as Array<{ dsh_session_id: string; files_pending: number }>;
+  expect(deletionRows).toEqual([
+    { dsh_session_id: 'sess-del-active', files_pending: 1 },
+    { dsh_session_id: 'sess-del-archived', files_pending: 1 },
+    { dsh_session_id: 'sess-del-bound', files_pending: 1 },
+  ]);
+  expect(db.prepare('SELECT 1 FROM local_dsh_session_bindings WHERE cowork_session_id = ?').get(session.id)).toBeUndefined();
+  expect(db.prepare('SELECT 1 FROM local_dsh_excluded_sessions').get()).toBeUndefined();
+});
+
+test('reconcileStaleTurnUsages settles stopped partial snapshots and clears zero-billing failed placeholders idempotently', () => {
+  const sid = 'reconcile-stale-usage';
+  insertSession(sid);
+  const tracePartial = 'a'.repeat(32);
+  const traceFailed = 'b'.repeat(32);
+  const traceGenuineFailed = 'c'.repeat(32);
+
+  insertMessage('msg-partial', sid, 'user', 'stopped prompt', JSON.stringify({
+    llmTrace: { traceId: tracePartial, startedAt: 1_000 },
+    turnOutcome: 'stopped',
+    turnUsage: {
+      traceId: tracePartial,
+      status: 'partial',
+      billingScope: 'personal',
+      requestCount: 23,
+      failedRequestCount: 0,
+      models: ['deepseek-flash'],
+      creditsUsed: 51.428536,
+      displayCreditsUsed: 51.42,
+      uncachedInputTokens: 100,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      inputTokens: 300,
+      outputTokens: 50,
+      totalTokens: 350,
+      observedCompletedRequests: 23,
+      observedRequests: 24,
+      updatedAt: 10_000,
+    },
+  }), 1);
+
+  insertMessage('msg-failed-empty', sid, 'user', 'scheduled prompt', JSON.stringify({
+    llmTrace: { traceId: traceFailed, startedAt: 2_000 },
+    turnOutcome: 'failed',
+    turnUsage: {
+      traceId: traceFailed,
+      status: 'failed',
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 0,
+      updatedAt: 20_000,
+    },
+  }), 2);
+
+  insertMessage('msg-failed-real', sid, 'user', 'real prompt', JSON.stringify({
+    llmTrace: { traceId: traceGenuineFailed, startedAt: 3_000 },
+    turnOutcome: 'completed',
+    turnUsage: {
+      traceId: traceGenuineFailed,
+      status: 'failed',
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 2,
+      updatedAt: 30_000,
+    },
+  }), 3);
+
+  expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 1, cleared: 1 });
+  expect(store.getMessage(sid, 'msg-partial')?.metadata?.turnUsage).toMatchObject({
+    status: 'settled',
+    requestCount: 23,
+    displayCreditsUsed: 51.42,
+  });
+  expect(store.getMessage(sid, 'msg-failed-empty')?.metadata?.turnUsage).toBeUndefined();
+  expect(store.getMessage(sid, 'msg-failed-empty')?.metadata?.llmTrace).toMatchObject({ traceId: traceFailed });
+  expect(store.getMessage(sid, 'msg-failed-real')?.metadata?.turnUsage).toMatchObject({
+    status: 'failed',
+    observedCompletedRequests: 2,
+  });
+
+  // Second run is a clean no-op.
+  expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 0, cleared: 0 });
+});
+
+test('finalizeStreamingMessages clears isStreaming only on target session assistant rows while preserving content and metadata', () => {
+  const sidA = 'finalize-stream-a';
+  const sidB = 'finalize-stream-b';
+  insertSession(sidA);
+  insertSession(sidB);
+
+  insertMessage('a-user', sidA, 'user', 'hello', JSON.stringify({ requestId: 'req-1' }), 1);
+  insertMessage('a-partial', sidA, 'assistant', 'Partial reply before host stop', JSON.stringify({
+    isStreaming: true,
+    remoteRunId: 'run-a',
+  }), 2);
+  insertMessage('a-thinking', sidA, 'assistant', 'Thought process', JSON.stringify({
+    isThinking: true,
+    isStreaming: true,
+  }), 3);
+  insertMessage('a-done', sidA, 'assistant', 'Already committed', JSON.stringify({
+    isStreaming: false,
+    seq: 9,
+  }), 4);
+  insertMessage('b-partial', sidB, 'assistant', 'Other session streaming', JSON.stringify({
+    isStreaming: true,
+  }), 1);
+
+  const finalized = store.finalizeStreamingMessages(sidA);
+  expect(finalized.map(m => m.id)).toEqual(['a-partial', 'a-thinking']);
+  expect(store.getMessage(sidA, 'a-partial')).toMatchObject({
+    content: 'Partial reply before host stop',
+    metadata: expect.objectContaining({ isStreaming: false, remoteRunId: 'run-a' }),
+  });
+  expect(store.getMessage(sidA, 'a-thinking')).toMatchObject({
+    content: 'Thought process',
+    metadata: expect.objectContaining({ isThinking: true, isStreaming: false }),
+  });
+  expect(store.getMessage(sidA, 'a-done')?.metadata).toMatchObject({ isStreaming: false, seq: 9 });
+  expect(store.getMessage(sidB, 'b-partial')?.metadata).toMatchObject({ isStreaming: true });
+
+  // Second call is an empty no-op.
+  expect(store.finalizeStreamingMessages(sidA)).toEqual([]);
 });

@@ -7,7 +7,15 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
-import { AgentId, AgentModelSelectionMode, normalizeAgentAvatarIcon } from '../shared/agent';
+import {
+  AgentId,
+  AgentModelSelectionMode,
+  AgentSource,
+  normalizeAgentAvatarIcon,
+  normalizeSubagentCollaborationMode,
+  SubagentCollaborationMode,
+} from '../shared/agent';
+import { AgentAccessErrorCode } from '../shared/agent/constants';
 import { usesManagedPresetAvatar } from '../shared/agent/presetAvatar';
 import {
   COWORK_MESSAGE_PAGE_SIZE,
@@ -18,12 +26,16 @@ import {
   COWORK_SESSION_PAGE_SIZE,
   CoworkForkMode,
   type CoworkForkMode as CoworkForkModeType,
+  CoworkSessionSource,
   type CoworkSessionStatus,
+  CoworkSessionStatusValue,
 } from '../shared/cowork/constants';
 import type { CoworkErrorDetail } from '../shared/cowork/errorDetail';
 import {
   type CoworkGoal,
+  CoworkGoalActivation,
   normalizeCoworkGoal,
+  stripCoworkGoalActivation,
 } from '../shared/cowork/goal';
 import {
   type CoworkLlmTrace,
@@ -31,7 +43,9 @@ import {
   type CoworkTurnUsageAnchor,
   getCoworkTurnUsage,
   isValidLlmTraceId,
+  reconcileStaleTurnUsage,
 } from '../shared/cowork/llmTurnUsage';
+import { mergeCoworkMessageMetadata } from '../shared/cowork/messageMetadata';
 import type { CoworkModelChange } from '../shared/cowork/modelChange';
 import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import {
@@ -56,11 +70,15 @@ import {
   COWORK_SESSION_FILTER_MAX_LIMIT,
   type CoworkSessionFilterQuery,
 } from '../shared/cowork/sessionFilter';
+import {
+  type DshPermissionPreset,
+  parseDshPermissionPreset,
+} from '../shared/dshEngine/hostConstants';
 import type {
   KitReference,
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
-import { type ModelPresetId, parseModelPresetId } from '../shared/modelPresets/constants';
+import { type ModelPresetId, parseModelPresetId, parseModelPresetModelId } from '../shared/modelPresets/constants';
 import {
   type Platform,
   PlatformRegistry,
@@ -69,14 +87,22 @@ import {
   type ModelThinkingLevel,
   parseModelThinkingLevel,
 } from '../shared/providers/modelThinking';
+import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteTelemetryEvent } from '../shared/remote/telemetry';
+import { AgentAccessError, AgentOwnerStore, scopedSessionVisibilitySql } from './agentOwnership';
+import { t } from './i18n';
 import {
+  buildCoworkContinuityCapsule,
   ContinuityCapsuleSource,
   type CoworkContinuityCapsule,
 } from './libs/agentEngine/coworkContinuityCapsule';
-import { VISIBLE_COWORK_SESSION_SQL } from './libs/agentEngine/subagent/sessionVisibility';
+import { VISIBLE_COWORK_SESSION_SQL as VISIBLE_SUBAGENT_SESSION_SQL } from './libs/agentEngine/subagent/sessionVisibility';
+import { buildIncreasedForkTitle } from './libs/coworkForkTitle';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
+import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
   type SessionProjection,
@@ -84,6 +110,22 @@ import {
   SessionProjectionNotifications,
 } from './libs/sessionProjectionNotifications';
 import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
+import { ownershipOperationGate } from './ownershipOperationGate';
+import { withAutomationLocalEviction } from './remote/automationHistoryLedger';
+import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
+import { sameOwner } from './remote/canonical';
+import { DesktopDeliveryTool, observeDesktopTool } from './remote/desktopDeliveryEvidence';
+import { retryLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
+import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
+import { deleteDeliveryReceiptsForSessions } from './remote/remoteDeliveryLedger';
+import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
+import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
+import { RemoteStore } from './remote/remoteStore';
+import { remoteDiagnosticLog } from './remote/remoteSyncLog';
+import { captureRemoteTelemetry } from './remote/remoteTelemetry';
+import { foldScheduledSessions, UNFOLDED_SCHEDULED_SESSION_SQL } from './scheduledTask/foldScheduledSessions';
+
+const VISIBLE_COWORK_SESSION_SQL = `${VISIBLE_SUBAGENT_SESSION_SQL} AND ${UNFOLDED_SCHEDULED_SESSION_SQL}`;
 
 
 /**
@@ -169,6 +211,12 @@ function parseBooleanConfig(value: string | undefined, fallback: boolean): boole
   if (normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off')
     return false;
   return fallback;
+}
+
+function parseExecutionMode(value: string | undefined): CoworkExecutionMode {
+  const normalized = value?.trim().toLowerCase();
+  if (normalized === 'auto' || normalized === 'sandbox' || normalized === 'local') return normalized;
+  return 'local';
 }
 
 function clampMemoryUserMemoriesMaxItems(value: number): number {
@@ -432,9 +480,9 @@ function shouldAutoDeleteMemoryText(text: string): boolean {
 export type { CoworkSessionStatus } from '../shared/cowork/constants';
 export type CoworkMessageType = 'user' | 'assistant' | 'tool_use' | 'tool_result' | 'system';
 export type CoworkExecutionMode = 'auto' | 'local' | 'sandbox';
-export type CoworkAgentEngine = 'openclaw';
+export type CoworkAgentEngine = 'dsh';
 
-export type AgentSource = 'custom' | 'preset';
+export type { AgentSource } from '../shared/agent';
 
 export interface Agent {
   id: string;
@@ -449,6 +497,7 @@ export interface Agent {
   icon: string;
   iconCustomized?: boolean;
   skillIds: string[];
+  subagentCollaborationMode: SubagentCollaborationMode;
   subagentAllowAgentIds: string[];
   enabled: boolean;
   pinned: boolean;
@@ -457,6 +506,8 @@ export interface Agent {
   isDefault: boolean;
   source: AgentSource;
   presetId: string;
+  presetRevision?: number;
+  dismissedPresetRevision?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -473,9 +524,11 @@ export interface CreateAgentRequest {
   workingDirectory?: string;
   icon?: string;
   skillIds?: string[];
+  subagentCollaborationMode?: SubagentCollaborationMode;
   subagentAllowAgentIds?: string[];
   source?: AgentSource;
   presetId?: string;
+  presetRevision?: number;
 }
 
 export interface UpdateAgentRequest {
@@ -489,6 +542,7 @@ export interface UpdateAgentRequest {
   workingDirectory?: string;
   icon?: string;
   skillIds?: string[];
+  subagentCollaborationMode?: SubagentCollaborationMode;
   subagentAllowAgentIds?: string[];
   enabled?: boolean;
   pinned?: boolean;
@@ -503,8 +557,15 @@ export interface CoworkLiveEditDiff {
 }
 
 export interface CoworkMessageMetadata {
+  dshDelivery?: import('../shared/dshEngine/hostConstants').DshDeliveryOutcome | null;
+  submissionOwner?: string;
+  /** The native dsh log that owns this assistant event's sequence number. */
+  dshSessionId?: string;
+  seq?: number;
   imageAttachments?: import('../shared/cowork/imageAttachments').CoworkImageAttachmentPayload[];
   imageAttachmentPreviews?: import('../shared/cowork/imageAttachments').CoworkImageAttachmentPreview[];
+  dshAttachments?: import('../shared/attachments/types').DshPersistedAttachmentRef[];
+  historyImageReferences?: { name: string; path: string; previewOnly: boolean }[];
   browserAnnotations?: import('../shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[];
   turnOutcome?: import('../shared/cowork/turnOutcome').CoworkTurnOutcome;
   imageEdits?: import('../shared/imageEditing/types').ImageEditMessageSnapshot[];
@@ -593,8 +654,13 @@ export interface CoworkSession {
   contextWindowOwnerKey?: string | null;
   thinkingLevel?: ModelThinkingLevel | '';
   executionMode: CoworkExecutionMode;
+  permissionPreset?: DshPermissionPreset | null;
+  dshAgentPreset?: string | null;
   activeSkillIds: string[];
   agentId: string;
+  imPlatform?: Platform | null;
+  /** IM and scheduled sessions have no interactive question UI. */
+  userQuestionsDisabled?: boolean;
   messages: CoworkMessage[];
   /** Offset of the first loaded message in the full message history. */
   messagesOffset: number;
@@ -607,6 +673,8 @@ export interface CoworkSession {
   leadingTurnStartTimestamp?: number | null;
   leadingTurnUsage?: CoworkTurnUsageAnchor | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  parentSessionAgentId?: string | null;
   forkedFromMessageId?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
@@ -614,6 +682,7 @@ export interface CoworkSession {
   forkGitBranch?: string | null;
   forkGitBaseRef?: string | null;
   goal?: CoworkGoal | null;
+  source?: CoworkSessionSource | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -636,12 +705,16 @@ export interface CoworkSessionSummary {
   status: CoworkSessionStatus;
   pinned: boolean;
   pinOrder?: number | null;
+  cwd?: string;
   agentId: string;
   imPlatform?: Platform | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
+  forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
+  source?: CoworkSessionSource | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -761,19 +834,25 @@ export interface UserInstalledPlugin {
 }
 
 
-let cachedDefaultSystemPrompt: string | null = null;
+let cachedDefaultSystemPrompt: { path: string; mtimeMs: number; content: string } | null = null;
 
 const getDefaultSystemPrompt = (): string => {
-  if (cachedDefaultSystemPrompt !== null) {
-    return cachedDefaultSystemPrompt;
-  }
   try {
     const promptPath = path.join(app.getAppPath(), 'resources', 'SYSTEM_PROMPT.md');
-    cachedDefaultSystemPrompt = fs.readFileSync(promptPath, 'utf-8');
+    const mtimeMs = fs.statSync(promptPath).mtimeMs;
+    if (
+      cachedDefaultSystemPrompt !== null
+      && cachedDefaultSystemPrompt.path === promptPath
+      && cachedDefaultSystemPrompt.mtimeMs === mtimeMs
+    ) {
+      return cachedDefaultSystemPrompt.content;
+    }
+    const content = fs.readFileSync(promptPath, 'utf-8');
+    cachedDefaultSystemPrompt = { path: promptPath, mtimeMs, content };
+    return content;
   } catch {
-    cachedDefaultSystemPrompt = '';
+    return cachedDefaultSystemPrompt?.content ?? '';
   }
-  return cachedDefaultSystemPrompt;
 };
 
 interface CoworkMessageRow {
@@ -795,7 +874,7 @@ interface CoworkContinuityCapsuleRow {
   last_compacted_at: number | null;
 }
 
-interface CoworkForkSessionOptions {
+export interface CoworkForkSessionOptions {
   sourceSessionId: string;
   forkMode?: CoworkForkModeType;
   forkedFromMessageId?: string | null;
@@ -836,11 +915,15 @@ interface CoworkSessionSummaryRow {
   status: string;
   pinned: number | null;
   pin_order: number | null;
+  cwd?: string | null;
   agent_id: string | null;
   im_platform?: string | null;
+  source?: string | null;
   parent_session_id?: string | null;
+  parent_session_title?: string | null;
   forked_at?: number | null;
   fork_mode?: string | null;
+  fork_git_branch?: string | null;
   goal_json?: string | null;
   created_at: number;
   updated_at: number;
@@ -848,6 +931,7 @@ interface CoworkSessionSummaryRow {
 
 interface CoworkSessionSearchOptions {
   query: string;
+  agentSidebar?: boolean;
   limit?: number;
   offset?: number;
   agentId?: string;
@@ -867,21 +951,49 @@ export interface CoworkSessionContentSearchResult {
 const COWORK_SESSION_CONTENT_SEARCH_LIMIT = 50;
 
 export interface CreateCoworkSessionOptions {
+  /** Initial sidebar activity time when importing a historical session. */
+  updatedAt?: number;
+  /** Only explicit authenticated creation/bound automation may provide an owner. */
+  owner?: RemoteOwner | null;
+  /** Whether a newly owned session should opt into cloud sync immediately. */
+  syncEnabled?: boolean;
+  ownershipSource?: string;
+  publicationSourceId?: string;
+  id?: string;
   scheduledTaskId?: string | null;
   thinkingLevel?: ModelThinkingLevel | '';
+  permissionPreset?: DshPermissionPreset | null;
+  dshAgentPreset?: string | null;
+  source?: CoworkSessionSource | null;
 }
 
 export class CoworkStore {
   private db: Database.Database;
+  private readonly dshDeletions: LocalDshSessionDeletions;
+  readonly remote: RemoteStore;
+  readonly agentOwnership: AgentOwnerStore;
+  remoteCreationOwner: () => RemoteOwner | null = () => null;
+  remoteCloudSyncEnabled: (owner: RemoteOwner | null) => boolean = () => true;
   readonly messageEdits: CoworkMessageEditStore;
   readonly messageVersions: CoworkMessageVersionStore;
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
   private readonly knownIMPlatforms = new Set<string>(PlatformRegistry.platforms);
+  private coworkSessionColumnsCache: Set<string> | null = null;
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, options: { deferRemoteSynchronization?: boolean } = {}) {
     this.db = db;
+    this.dshDeletions = new LocalDshSessionDeletions(db);
+    this.remote = new RemoteStore(db, {
+      deferredProjection: true, deferSynchronization: true,
+      canReadAnonymousSession: (id, actor) => this.canReadSession(id, actor),
+    });
+    this.agentOwnership = new AgentOwnerStore(db);
+    if (!options.deferRemoteSynchronization) {
+      try { this.remote.initializeSynchronization(); }
+      catch (error) { console.warn('[CoworkStore] Optional remote synchronization unavailable', error); }
+    }
     this.sessionProjectionNotifications = new SessionProjectionNotifications({
-      runTransaction: operation => this.db.transaction(operation)(),
+      runTransaction: operation => this.remote.transaction(operation),
       isInTransaction: () => this.db.inTransaction,
       readProjection: sessionId => this.getOne<SessionProjection>(
         `SELECT title, agent_id AS agentId,
@@ -890,9 +1002,32 @@ export class CoworkStore {
         [sessionId],
       ),
     });
+    this.ensurePermissionPresetColumn();
     this.ensureContinuityCapsuleTable();
+    this.runSessionTransaction(() => {
+      foldScheduledSessions(db);
+      retryLegacyAutomationOwnership(this.remote);
+    });
     this.messageEdits = new CoworkMessageEditStore(db, (sessionId, operation) => this.writeSessionProjections([sessionId], operation));
     this.messageVersions = new CoworkMessageVersionStore(db, (sessionId, operation) => this.writeSessionProjections([sessionId], operation));
+  }
+
+  private ensurePermissionPresetColumn(): void {
+    try {
+      const table = this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_sessions'")
+        .get();
+      if (!table) return;
+      const columns = this.db.pragma('table_info(cowork_sessions)') as Array<{ name: string }>;
+      if (!columns.some((col) => col.name.toLowerCase() === 'permission_preset')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT;');
+      }
+      if (!columns.some((col) => col.name.toLowerCase() === 'dsh_agent_preset')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN dsh_agent_preset TEXT;');
+      }
+    } catch {
+      // Ignore if database is read-only or schema already migrated.
+    }
   }
 
   onSessionProjectionChanges(listener: (changes: SessionProjectionChanges) => void): () => void {
@@ -945,6 +1080,18 @@ export class CoworkStore {
     return !!row;
   }
 
+  private hasCoworkSessionColumn(columnName: string): boolean {
+    if (!this.coworkSessionColumnsCache) {
+      try {
+        const columns = this.db.pragma('table_info(cowork_sessions)') as Array<{ name: string }>;
+        this.coworkSessionColumnsCache = new Set(columns.map((col) => col.name.toLowerCase()));
+      } catch {
+        this.coworkSessionColumnsCache = new Set();
+      }
+    }
+    return this.coworkSessionColumnsCache.has(columnName.toLowerCase());
+  }
+
   private getSessionSummaryColumns(sessionAlias = 's'): string {
     const imPlatformColumn = this.hasIMSessionMappingsTable()
       ? `(
@@ -955,17 +1102,38 @@ export class CoworkStore {
           LIMIT 1
         ) AS im_platform`
       : 'NULL AS im_platform';
+    const parentSessionTitleColumn = this.hasCoworkSessionColumn('parent_session_id')
+      ? `(
+          SELECT p.title
+          FROM cowork_sessions p
+          WHERE p.id = ${sessionAlias}.parent_session_id
+          LIMIT 1
+        ) AS parent_session_title`
+      : 'NULL AS parent_session_title';
+    const forkGitBranchColumn = this.hasCoworkSessionColumn('fork_git_branch')
+      ? `${sessionAlias}.fork_git_branch`
+      : 'NULL AS fork_git_branch';
+    const sourceColumn = this.hasCoworkSessionColumn('source')
+      ? `${sessionAlias}.source`
+      : 'NULL AS source';
 
     return `${sessionAlias}.id, ${sessionAlias}.title, ${sessionAlias}.scheduled_task_id,
       ${sessionAlias}.status, ${sessionAlias}.pinned, ${sessionAlias}.pin_order,
-      ${sessionAlias}.agent_id, ${imPlatformColumn},
-      ${sessionAlias}.parent_session_id, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
-      ${sessionAlias}.goal_json,
+      ${sessionAlias}.cwd, ${sessionAlias}.agent_id, ${imPlatformColumn}, ${sourceColumn},
+      ${sessionAlias}.parent_session_id, ${parentSessionTitleColumn}, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
+      ${forkGitBranchColumn}, ${sessionAlias}.goal_json,
       ${sessionAlias}.created_at, ${sessionAlias}.updated_at`;
   }
 
+  private normalizeSessionSource(value: string | null | undefined): CoworkSessionSource | null {
+    const trimmed = value?.trim();
+    if (!trimmed) return null;
+    const allowed = Object.values(CoworkSessionSource) as string[];
+    return allowed.includes(trimmed) ? (trimmed as CoworkSessionSource) : null;
+  }
+
   private normalizeIMPlatform(value: string | null | undefined): Platform | null {
-    const platform = value?.trim();
+    const platform = value?.trim().split(':', 1)[0];
     if (!platform) return null;
     if (this.knownIMPlatforms.has(platform)) return platform as Platform;
     return PlatformRegistry.platformOfChannel(platform) ?? null;
@@ -974,7 +1142,8 @@ export class CoworkStore {
   private parseGoalJson(value: string | null | undefined): CoworkGoal | null {
     if (!value) return null;
     try {
-      return normalizeCoworkGoal(JSON.parse(value));
+      const normalized = normalizeCoworkGoal(JSON.parse(value));
+      return normalized ? { ...normalized, activation: CoworkGoalActivation.Disarmed } : null;
     } catch (error) {
       console.warn('[CoworkStore] Failed to parse goal_json:', error);
       return null;
@@ -982,7 +1151,7 @@ export class CoworkStore {
   }
 
   private serializeGoal(goal: CoworkGoal | null | undefined): string | null {
-    return goal ? JSON.stringify(goal) : null;
+    return goal ? JSON.stringify(stripCoworkGoalActivation(goal)) : null;
   }
 
   private mapSessionSummaryRow(row: CoworkSessionSummaryRow): CoworkSessionSummary {
@@ -993,11 +1162,15 @@ export class CoworkStore {
       status: row.status as CoworkSessionStatus,
       pinned: Boolean(row.pinned),
       pinOrder: row.pin_order ?? null,
+      cwd: row.cwd?.trim() || '',
       agentId: row.agent_id || 'main',
       imPlatform: this.normalizeIMPlatform(row.im_platform),
+      source: this.normalizeSessionSource(row.source),
       parentSessionId: row.parent_session_id ?? null,
+      parentSessionTitle: row.parent_session_title?.trim() || null,
       forkedAt: row.forked_at ?? null,
       forkMode: (row.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
+      forkGitBranch: row.fork_git_branch?.trim() || null,
       goal: this.parseGoalJson(row.goal_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1026,17 +1199,23 @@ export class CoworkStore {
     modelOverride: string = '',
     options: CreateCoworkSessionOptions = {},
   ): CoworkSession {
-    const id = uuidv4();
+    const id = options.id || uuidv4();
     const now = Date.now();
+    const updatedAt = normalizeMessageTimestamp(options.updatedAt) ?? now;
     const scheduledTaskId = options.scheduledTaskId?.trim() || null;
     const thinkingLevel = options.thinkingLevel ?? '';
+    const permissionPreset = parseDshPermissionPreset(options.permissionPreset);
+    const dshAgentPreset = typeof options.dshAgentPreset === 'string' && options.dshAgentPreset.trim()
+      ? options.dshAgentPreset.trim()
+      : null;
+    const source = this.normalizeSessionSource(options.source ?? null);
 
     this.writeSessionProjections([id], () => {
       this.db
         .prepare(
           `
-        INSERT INTO cowork_sessions (id, title, claude_session_id, scheduled_task_id, status, cwd, system_prompt, model_override, thinking_level, execution_mode, active_skill_ids, agent_id, pinned, created_at, updated_at)
-        VALUES (?, ?, NULL, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO cowork_sessions (id, title, claude_session_id, scheduled_task_id, status, cwd, system_prompt, model_override, thinking_level, execution_mode, permission_preset, active_skill_ids, agent_id, pinned, created_at, updated_at)
+        VALUES (?, ?, NULL, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
       `,
         )
         .run(
@@ -1048,11 +1227,25 @@ export class CoworkStore {
           modelOverride,
           thinkingLevel,
           executionMode,
+          permissionPreset,
           JSON.stringify(activeSkillIds),
           agentId,
           now,
-          now,
+          updatedAt,
         );
+      if (source && this.hasCoworkSessionColumn('source')) {
+        this.db.prepare('UPDATE cowork_sessions SET source = ? WHERE id = ?').run(source, id);
+      }
+      if (dshAgentPreset && this.hasCoworkSessionColumn('dsh_agent_preset')) {
+        this.db.prepare('UPDATE cowork_sessions SET dsh_agent_preset = ? WHERE id = ?').run(dshAgentPreset, id);
+      }
+      const owner = options.owner ?? null;
+      const excludedFromCloudSync = Boolean(scheduledTaskId)
+        || isCloudSyncExcludedOwnershipSource(options.ownershipSource);
+      const syncEnabled = excludedFromCloudSync
+        ? false
+        : (options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false));
+      this.remote.assignNew(id, owner, options.ownershipSource || 'local_create', undefined, options.publicationSourceId, syncEnabled);
     });
 
     return {
@@ -1068,12 +1261,19 @@ export class CoworkStore {
       modelOverride,
       thinkingLevel,
       executionMode,
+      permissionPreset,
+      dshAgentPreset,
       activeSkillIds,
       agentId,
+      imPlatform: null,
+      source,
+      userQuestionsDisabled: Boolean(scheduledTaskId),
       messages: [],
       messagesOffset: 0,
       totalMessages: 0,
       parentSessionId: null,
+      parentSessionTitle: null,
+      parentSessionAgentId: null,
       forkedFromMessageId: null,
       forkedAt: null,
       forkMode: CoworkForkMode.None,
@@ -1081,8 +1281,34 @@ export class CoworkStore {
       forkGitBranch: null,
       forkGitBaseRef: null,
       createdAt: now,
-      updatedAt: now,
+      updatedAt,
     };
+  }
+
+  /** Only the creator may retain a failed admission before any input or run exists. */
+  recordLocalStartFailure(
+    sessionId: string,
+    owner: RemoteOwner | null,
+    input: { content: string; metadata?: CoworkMessageMetadata; timestamp: number },
+    assertCurrent: () => void,
+  ): CoworkSession | null {
+    return this.runSessionTransaction(() => {
+      assertCurrent();
+      const session = this.getSession(sessionId, 0);
+      if (!session || session.status !== 'idle' || session.claudeSessionId
+        || this.countSessionMessages(sessionId) > 0 || this.remote.run(sessionId)
+        || this.remote.messageRunBinding(sessionId)) return null;
+      this.remote.assertActor(sessionId, owner);
+      const actualOwner = this.remote.owner(sessionId);
+      if (owner === null ? actualOwner !== null : !sameOwner(owner, actualOwner)) {
+        throw new Error('Session owner changed');
+      }
+      this.remote.assertNoDeletionEffect(sessionId);
+      this.addMessage(sessionId, { type: 'user', content: input.content, metadata: input.metadata }, input.timestamp);
+      this.addMessage(sessionId, { type: 'system', content: t('coworkSessionAdmissionFailed') });
+      this.updateSession(sessionId, { status: 'error' });
+      return this.getSession(sessionId);
+    });
   }
 
   /** Existence check for polling loops; getSession also loads a page of messages. */
@@ -1107,16 +1333,36 @@ export class CoworkStore {
       context_window_owner_key?: string | null;
       thinking_level?: string | null;
       execution_mode?: string | null;
+      permission_preset?: string | null;
+      dsh_agent_preset?: string | null;
       active_skill_ids?: string | null;
       agent_id?: string | null;
+      im_platform?: string | null;
+      source?: string | null;
       goal_json?: string | null;
       created_at: number;
       updated_at: number;
     }
 
+    const imPlatformColumn = this.hasIMSessionMappingsTable()
+      ? `(
+          SELECT m.platform
+          FROM im_session_mappings m
+          WHERE m.cowork_session_id = cowork_sessions.id
+          ORDER BY m.last_active_at DESC
+          LIMIT 1
+        ) AS im_platform`
+      : 'NULL AS im_platform';
+    const sourceColumn = this.hasCoworkSessionColumn('source')
+      ? 'source'
+      : 'NULL AS source';
+    const dshAgentPresetColumn = this.hasCoworkSessionColumn('dsh_agent_preset')
+      ? 'dsh_agent_preset'
+      : 'NULL AS dsh_agent_preset';
+
     const row = this.getOne<SessionRow>(
       `
-      SELECT id, title, claude_session_id, scheduled_task_id, status, pinned, pin_order, cwd, system_prompt, model_override, model_preset_id, context_window_override, context_window_owner_key, thinking_level, execution_mode, active_skill_ids, agent_id, goal_json, created_at, updated_at
+      SELECT id, title, claude_session_id, scheduled_task_id, status, pinned, pin_order, cwd, system_prompt, model_override, model_preset_id, context_window_override, context_window_owner_key, thinking_level, execution_mode, permission_preset, ${dshAgentPresetColumn}, active_skill_ids, agent_id, ${imPlatformColumn}, ${sourceColumn}, goal_json, created_at, updated_at
       FROM cowork_sessions
       WHERE id = ?
     `,
@@ -1163,8 +1409,14 @@ export class CoworkStore {
       contextWindowOwnerKey: row.context_window_owner_key ?? null,
       thinkingLevel: parseModelThinkingLevel(row.thinking_level) ?? '',
       executionMode: (row.execution_mode as CoworkExecutionMode) || 'local',
+      permissionPreset: parseDshPermissionPreset(row.permission_preset),
+      dshAgentPreset: row.dsh_agent_preset?.trim() || null,
       activeSkillIds,
       agentId: row.agent_id || 'main',
+      imPlatform: this.normalizeIMPlatform(row.im_platform),
+      source: this.normalizeSessionSource(row.source),
+      // Use the stored mapping, including instance-qualified names such as "feishu:bot-2".
+      userQuestionsDisabled: Boolean(row.scheduled_task_id?.trim() || row.im_platform),
       messages,
       messagesOffset: messageOffset,
       totalMessages,
@@ -1256,6 +1508,8 @@ export class CoworkStore {
   private getSessionForkMetadata(id: string): Pick<
     CoworkSession,
     | 'parentSessionId'
+    | 'parentSessionTitle'
+    | 'parentSessionAgentId'
     | 'forkedFromMessageId'
     | 'forkedAt'
     | 'forkMode'
@@ -1267,15 +1521,20 @@ export class CoworkStore {
       const row = this.db
         .prepare(
           `
-          SELECT parent_session_id, forked_from_message_id, forked_at, fork_mode,
-                 fork_workspace_path, fork_git_branch, fork_git_base_ref
-          FROM cowork_sessions
-          WHERE id = ?
+          SELECT s.parent_session_id, s.forked_from_message_id, s.forked_at, s.fork_mode,
+                 s.fork_workspace_path, s.fork_git_branch, s.fork_git_base_ref,
+                 p.title AS parent_session_title,
+                 p.agent_id AS parent_session_agent_id
+          FROM cowork_sessions s
+          LEFT JOIN cowork_sessions p ON p.id = s.parent_session_id
+          WHERE s.id = ?
         `,
         )
         .get(id) as
         | {
             parent_session_id?: string | null;
+            parent_session_title?: string | null;
+            parent_session_agent_id?: string | null;
             forked_from_message_id?: string | null;
             forked_at?: number | null;
             fork_mode?: string | null;
@@ -1287,6 +1546,8 @@ export class CoworkStore {
 
       return {
         parentSessionId: row?.parent_session_id ?? null,
+        parentSessionTitle: row?.parent_session_title?.trim() || null,
+        parentSessionAgentId: row?.parent_session_agent_id?.trim() || null,
         forkedFromMessageId: row?.forked_from_message_id ?? null,
         forkedAt: row?.forked_at ?? null,
         forkMode: (row?.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
@@ -1297,6 +1558,8 @@ export class CoworkStore {
     } catch {
       return {
         parentSessionId: null,
+        parentSessionTitle: null,
+        parentSessionAgentId: null,
         forkedFromMessageId: null,
         forkedAt: null,
         forkMode: CoworkForkMode.None,
@@ -1305,6 +1568,16 @@ export class CoworkStore {
         forkGitBaseRef: null,
       };
     }
+  }
+
+  private getTakenSessionTitles(): Set<string> {
+    const rows = this.getAll<{ title?: string | null }>('SELECT title FROM cowork_sessions');
+    const titles = new Set<string>();
+    for (const row of rows) {
+      const trimmed = row.title?.trim();
+      if (trimmed) titles.add(trimmed);
+    }
+    return titles;
   }
 
   forkSession(options: CoworkForkSessionOptions): CoworkSession {
@@ -1319,7 +1592,7 @@ export class CoworkStore {
     const forkMode = options.forkMode ?? CoworkForkMode.Conversation;
     const id = uuidv4();
     const now = Date.now();
-    const title = options.title?.trim() || `${source.title} (fork)`;
+    const title = options.title?.trim() || buildIncreasedForkTitle(source.title, this.getTakenSessionTitles());
     const cwd = options.cwdOverride ?? source.cwd;
     const forkedFromMessageId = options.forkedFromMessageId?.trim() || null;
     const forkBoundary = forkedFromMessageId
@@ -1362,6 +1635,9 @@ export class CoworkStore {
     );
 
     this.writeSessionProjections([id], () => {
+      const parentOwner = this.remote.owner(options.sourceSessionId);
+      const syncEnabled = parentOwner ? this.remoteCloudSyncEnabled(parentOwner) : false;
+      this.remote.inheritNew(id, options.sourceSessionId, syncEnabled);
       insertSession.run(
         id,
         title,
@@ -1383,8 +1659,8 @@ export class CoworkStore {
         now,
       );
 
-      this.db.prepare('UPDATE cowork_sessions SET model_preset_id = ?, context_window_override = ?, context_window_owner_key = ? WHERE id = ?')
-        .run(source.modelPresetId ?? null, source.contextWindowOverride ?? null, source.contextWindowOwnerKey ?? null, id);
+      this.db.prepare('UPDATE cowork_sessions SET model_preset_id = ?, context_window_override = ?, context_window_owner_key = ?, permission_preset = ? WHERE id = ?')
+        .run(source.modelPresetId ?? null, source.contextWindowOverride ?? null, source.contextWindowOwnerKey ?? null, source.permissionPreset ?? null, id);
 
       for (const contextMessage of contextMessages) {
         const content = contextMessage.content.trim();
@@ -1416,7 +1692,18 @@ export class CoworkStore {
         );
       }
 
-      this.copyContinuityCapsuleToFork(options.sourceSessionId, id, now);
+      if (forkedFromMessageId) {
+        // The parent's latest capsule can describe turns beyond the selected message.
+        this.upsertContinuityCapsule(id, buildCoworkContinuityCapsule({
+          sessionId: id,
+          messages: sourceMessages.map(row => this.parseStoredMessage(options.sourceSessionId, row)),
+          source: ContinuityCapsuleSource.Fork,
+          sourceMessageId: forkedMessageIds.get(forkedFromMessageId),
+          now,
+        }));
+      } else {
+        this.copyContinuityCapsuleToFork(options.sourceSessionId, id, now);
+      }
     });
 
     const forked = this.getSession(id);
@@ -1602,10 +1889,18 @@ export class CoworkStore {
       } else {
         delete sanitized.toolUseId;
       }
+      if (typeof sanitized.toolCallId === 'string' && sanitized.toolCallId.trim()) {
+        sanitized.toolCallId = deriveForkToolUseId(forkSessionId, sanitized.toolCallId);
+      } else {
+        delete sanitized.toolCallId;
+      }
       delete sanitized.mediaStatusDetails;
       delete sanitized.pendingApproval;
       delete sanitized.requestId;
       delete sanitized.runId;
+      delete sanitized.remoteRunId;
+      if (messageType === 'user' && metadata.remoteCommandId) sanitized.isForkedRemoteUserMessage = true;
+      delete sanitized.remoteCommandId;
       delete sanitized.turnToken;
       delete sanitized.openClawRunId;
       delete sanitized.openClawSessionKey;
@@ -1635,7 +1930,7 @@ export class CoworkStore {
     updates: Partial<
       Pick<
         CoworkSession,
-        'title' | 'claudeSessionId' | 'status' | 'cwd' | 'systemPrompt' | 'modelOverride' | 'modelPresetId' | 'contextWindowOverride' | 'contextWindowOwnerKey' | 'thinkingLevel' | 'executionMode' | 'goal'
+        'title' | 'claudeSessionId' | 'status' | 'cwd' | 'systemPrompt' | 'modelOverride' | 'modelPresetId' | 'contextWindowOverride' | 'contextWindowOwnerKey' | 'thinkingLevel' | 'executionMode' | 'permissionPreset' | 'goal'
       >
     >,
     options: { touchUpdatedAt?: boolean } = {},
@@ -1703,6 +1998,10 @@ export class CoworkStore {
       setClauses.push('execution_mode = ?');
       values.push(updates.executionMode);
     }
+    if (updates.permissionPreset !== undefined) {
+      setClauses.push('permission_preset = ?');
+      values.push(updates.permissionPreset === null ? null : parseDshPermissionPreset(updates.permissionPreset));
+    }
     if (updates.goal !== undefined) {
       setClauses.push('goal_json = ?');
       values.push(this.serializeGoal(updates.goal));
@@ -1721,13 +2020,15 @@ export class CoworkStore {
       `,
         )
         .run(...values);
+      if (updates.permissionPreset !== undefined) this.remote.permissionChanged(id);
     });
   }
 
-  listSessionIdsByAgent(agentId: string): string[] {
+  listSessionIdsByAgent(agentId: string, actor?: RemoteOwner | null): string[] {
+    const access = scopedSessionVisibilitySql(this.db, actor);
     const rows = this.getAll<{ id: string }>(
-      'SELECT id FROM cowork_sessions WHERE agent_id = ?',
-      [agentId],
+      `SELECT s.id FROM cowork_sessions s WHERE s.agent_id = ? AND ${access.sql}`,
+      [agentId, ...access.parameters],
     );
     return rows.map(row => row.id);
   }
@@ -1751,9 +2052,13 @@ export class CoworkStore {
     }));
   }
 
-  private deleteSessionRows(ids: string[]): string[] {
+  private deleteSessionRows(ids: string[], options?: { skipRemoteDeletion?: boolean }): string[] {
     if (ids.length === 0) return [];
     this.sessionProjectionNotifications.capture(ids);
+    this.dshDeletions.record(ids);
+    if (!options?.skipRemoteDeletion) {
+      for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
+    }
     const placeholders = ids.map(() => '?').join(',');
     const affectedArtifactRows = this.getAll<{ artifact_id: string }>(
       `SELECT DISTINCT artifact_id
@@ -1768,6 +2073,19 @@ export class CoworkStore {
       this.db.prepare(`DELETE FROM ${table} WHERE session_id IN (${placeholders})`).run(...ids);
     }
     this.db.prepare(`DELETE FROM cowork_messages WHERE session_id IN (${placeholders})`).run(...ids);
+    const hasSubagentBindingsTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dsh_subagent_agent_bindings'").get(),
+    );
+    if (hasSubagentBindingsTable) {
+      this.db.prepare(`DELETE FROM dsh_subagent_agent_bindings WHERE root_cowork_session_id IN (${placeholders})`).run(...ids);
+    }
+    const hasScheduledArchivesTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_scheduled_session_archives'").get(),
+    );
+    if (hasScheduledArchivesTable) {
+      this.db.prepare(`DELETE FROM cowork_scheduled_session_archives WHERE session_id IN (${placeholders})`).run(...ids);
+    }
+    deleteDeliveryReceiptsForSessions(this.db, ids);
     this.db.prepare(`DELETE FROM cowork_sessions WHERE id IN (${placeholders})`).run(...ids);
     const affectedArtifactIds = affectedArtifactRows.map(row => row.artifact_id);
     this.sessionProjectionNotifications.recordDeletion(ids, affectedArtifactIds);
@@ -1781,6 +2099,19 @@ export class CoworkStore {
     }
     this.deleteSessionRows(sessionIds);
     return sessionIds;
+  }
+
+  suppressLegacyDshReimport(dshSessionId: string, messageIds: readonly string[], coworkSessionId: string | null): boolean {
+    return this.runSessionTransaction(() => {
+      if (!this.dshDeletions.hasDetachedJournalMessages(dshSessionId, messageIds, coworkSessionId)) return false;
+      if (coworkSessionId && (
+        this.remote.owner(coworkSessionId) || this.remote.run(coworkSessionId)
+        || !this.dshDeletions.isUnmaterializedExternalSession(coworkSessionId, dshSessionId)
+      )) return false;
+      this.dshDeletions.retainJournal(dshSessionId, coworkSessionId);
+      if (coworkSessionId) this.deleteSession(coworkSessionId);
+      return true;
+    });
   }
 
   deleteSession(id: string): string[] {
@@ -1806,161 +2137,187 @@ export class CoworkStore {
     return affectedArtifactIds;
   }
 
+  /**
+   * Removes local session records for storage eviction without emitting remote
+   * or automation-history deletion tombstones, and preserves extracted memories.
+   */
+  evictLocalSessions(ids: string[]): string[] {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    return this.runSessionTransaction(() =>
+      withAutomationLocalEviction(this.db, () =>
+        this.deleteSessionRows(uniqueIds, { skipRemoteDeletion: true }),
+      ),
+    );
+  }
+
+  /**
+   * Returns unpinned, non-running top-level sessions (including folded archives)
+   * bound to a scheduled task that have no child forks or subagent sessions.
+   */
+  listDeletableScheduledTaskSessionIds(taskId: string, actor?: RemoteOwner | null): string[] {
+    const normalized = taskId.trim();
+    if (!normalized) return [];
+    const access = scopedSessionVisibilitySql(this.db, actor, 's', true);
+    const rows = this.getAll<{ id: string }>(
+      `SELECT s.id
+       FROM cowork_sessions s
+       WHERE s.scheduled_task_id = ?
+         AND s.parent_session_id IS NULL
+         AND s.pinned = 0
+         AND s.status <> ?
+         AND ${access.sql}
+         AND NOT EXISTS (SELECT 1 FROM cowork_sessions c WHERE c.parent_session_id = s.id)`,
+      [normalized, CoworkSessionStatusValue.Running, ...access.parameters],
+    );
+    return rows.map(row => row.id);
+  }
+
   setSessionPinned(id: string, pinned: boolean): number | null {
+    return this.remote.transaction(() => {
     if (!pinned) {
       this.db.prepare('UPDATE cowork_sessions SET pinned = 0, pin_order = NULL WHERE id = ?').run(id);
       return null;
     }
 
     const session = this.db
-      .prepare('SELECT agent_id FROM cowork_sessions WHERE id = ?')
-      .get(id) as { agent_id?: string | null } | undefined;
+      .prepare('SELECT id FROM cowork_sessions WHERE id = ?')
+      .get(id) as { id?: string } | undefined;
     if (!session) {
       return null;
     }
 
-    const agentId = session.agent_id || 'main';
     const maxRow = this.db
       .prepare(
         `
         SELECT MAX(pin_order) as max_pin_order
         FROM cowork_sessions
-        WHERE pinned = 1 AND COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?
+        WHERE pinned = 1
       `,
       )
-      .get(agentId) as { max_pin_order?: number | null } | undefined;
-    const pinOrder = (maxRow?.max_pin_order ?? 0) + 1;
+      .get() as { max_pin_order?: number | null } | undefined;
+    // Use monotonic epoch-scale ordering across all agents so newly pinned sessions
+    // always sort above earlier pins and legacy null pin_order rows.
+    const pinOrder = Math.max(Date.now(), (maxRow?.max_pin_order ?? 0) + 1);
     this.db
       .prepare('UPDATE cowork_sessions SET pinned = 1, pin_order = ? WHERE id = ?')
       .run(pinOrder, id);
     return pinOrder;
+    });
   }
 
-  countSessions(agentId?: string): number {
+  reorderPinnedSessions(sessionIds: string[], actor = this.remoteCreationOwner()): CoworkSessionSummary[] {
+    const normalizedIds = Array.from(
+      new Set(sessionIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    const existingPinned = this.listFilteredSessions({
+      pinnedOnly: true,
+      limit: COWORK_SESSION_FILTER_MAX_LIMIT,
+    }, actor);
+    if (normalizedIds.length === 0 || existingPinned.length === 0) {
+      return existingPinned;
+    }
+
+    const existingPinnedIdSet = new Set(existingPinned.map((session) => session.id));
+    const orderedIds = normalizedIds.filter((id) => existingPinnedIdSet.has(id));
+    if (orderedIds.length === 0) {
+      return existingPinned;
+    }
+
+    const orderedIdSet = new Set(orderedIds);
+    const finalIds = [
+      ...orderedIds,
+      ...existingPinned
+        .map((session) => session.id)
+        .filter((id) => !orderedIdSet.has(id)),
+    ];
+
+    const maxRow = this.db
+      .prepare('SELECT MAX(pin_order) as max_pin_order FROM cowork_sessions WHERE pinned = 1')
+      .get() as { max_pin_order?: number | null } | undefined;
+    // Assign descending epoch-scale values so index 0 sorts first in DESC order
+    // and any future newly pinned session naturally lands above the reordered list.
+    const baseOrder = Math.max(Date.now(), (maxRow?.max_pin_order ?? 0) + finalIds.length);
+    const updatePinOrder = this.db.prepare(
+      'UPDATE cowork_sessions SET pin_order = ? WHERE id = ? AND pinned = 1',
+    );
+    this.runSessionTransaction(() => {
+      finalIds.forEach((id, index) => {
+        updatePinOrder.run(baseOrder - index, id);
+      });
+    });
+
+    return this.listFilteredSessions({
+      pinnedOnly: true,
+      limit: COWORK_SESSION_FILTER_MAX_LIMIT,
+    }, actor);
+  }
+
+  private sessionListFilter(agentId: string | undefined, actor: RemoteOwner | null | undefined, query?: string, agentSidebar = false): {
+    sql: string; parameters: string[];
+  } {
+    const access = scopedSessionVisibilitySql(this.db, actor, 's', true);
+    const clauses = [access.sql, VISIBLE_COWORK_SESSION_SQL];
+    // Keep in sync with isAgentSidebarSessionVisible for live renderer updates.
+    if (agentSidebar) {
+      clauses.push(`(NULLIF(TRIM(s.scheduled_task_id), '') IS NULL OR NULLIF(TRIM(s.parent_session_id), '') IS NOT NULL
+        OR s.pinned = 1)`);
+    }
+    const parameters = [...access.parameters];
     if (agentId) {
-      const row = this.db
-        .prepare(`SELECT COUNT(*) as count FROM cowork_sessions s WHERE COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ? AND ${VISIBLE_COWORK_SESSION_SQL}`)
-        .get(agentId) as { count: number } | undefined;
-      return row?.count || 0;
+      clauses.push("COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?");
+      parameters.push(agentId);
     }
-    const row = this.db.prepare(`SELECT COUNT(*) as count FROM cowork_sessions s WHERE ${VISIBLE_COWORK_SESSION_SQL}`).get() as
-      | { count: number }
-      | undefined;
-    return row?.count || 0;
+    if (query) {
+      clauses.push("s.title LIKE ? ESCAPE '\\'");
+      parameters.push(`%${this.escapeLikePattern(query)}%`);
+    }
+    return { sql: clauses.join(' AND '), parameters };
   }
 
-  listSessions(limit = COWORK_SESSION_PAGE_SIZE, offset = 0, agentId?: string): CoworkSessionSummary[] {
-    let rows: CoworkSessionSummaryRow[];
-    const summaryColumns = this.getSessionSummaryColumns();
-    if (agentId) {
-      rows = this.getAll<CoworkSessionSummaryRow>(
-        `
-        SELECT ${summaryColumns}
-        FROM cowork_sessions s
-        WHERE COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
-          AND ${VISIBLE_COWORK_SESSION_SQL}
-        ORDER BY s.pinned DESC,
-          CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
-          CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
-          s.updated_at DESC
-        LIMIT ? OFFSET ?
-      `,
-        [agentId, limit, offset],
-      );
-    } else {
-      rows = this.getAll<CoworkSessionSummaryRow>(
-        `
-        SELECT ${summaryColumns}
-        FROM cowork_sessions s
-        WHERE ${VISIBLE_COWORK_SESSION_SQL}
-        ORDER BY s.pinned DESC,
-          CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
-          CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
-          s.updated_at DESC
-        LIMIT ? OFFSET ?
-      `,
-        [limit, offset],
-      );
-    }
-
-    return rows.map(row => this.mapSessionSummaryRow(row));
+  canReadSession(sessionId: string, actor: RemoteOwner | null): boolean {
+    const filter = scopedSessionVisibilitySql(this.db, actor);
+    return Boolean(this.db.prepare(`SELECT 1 FROM cowork_sessions s WHERE s.id=? AND (${filter.sql})`)
+      .get(sessionId, ...filter.parameters));
   }
 
-  countSearchSessions(options: CoworkSessionSearchOptions): number {
-    const query = options.query.trim();
-    if (!query) return this.countSessions(options.agentId);
-
-    const pattern = `%${this.escapeLikePattern(query)}%`;
-    if (options.agentId) {
-      const row = this.db
-        .prepare(
-          `
-          SELECT COUNT(*) as count
-          FROM cowork_sessions s
-          WHERE s.title LIKE ? ESCAPE '\\'
-          AND ${VISIBLE_COWORK_SESSION_SQL}
-            AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
-        `,
-        )
-        .get(pattern, options.agentId) as { count: number } | undefined;
-      return row?.count || 0;
-    }
-
-    const row = this.db
-      .prepare(
-        `
-        SELECT COUNT(*) as count
-        FROM cowork_sessions s
-        WHERE s.title LIKE ? ESCAPE '\\'
-          AND ${VISIBLE_COWORK_SESSION_SQL}
-      `,
-      )
-      .get(pattern) as { count: number } | undefined;
-    return row?.count || 0;
+  listVisibleSessionPage(options: CoworkSessionSearchOptions, actor: RemoteOwner | null, pinnedFirst = true) {
+    if (actor === undefined) throw new Error('Session access context is required');
+    return this.db.transaction(() => ({
+      sessions: this.searchSessions(options, actor, pinnedFirst),
+      total: this.countSearchSessions(options, actor),
+    }))();
   }
 
-  searchSessions(options: CoworkSessionSearchOptions): CoworkSessionSummary[] {
-    const query = options.query.trim();
-    const limit = options.limit ?? COWORK_SESSION_PAGE_SIZE;
-    const offset = options.offset ?? 0;
-    if (!query) return this.listSessions(limit, offset, options.agentId);
+  countSessions(agentId?: string, actor?: RemoteOwner | null): number {
+    const filter = this.sessionListFilter(agentId, actor);
+    return (this.db.prepare(`SELECT COUNT(*) AS count FROM cowork_sessions s WHERE ${filter.sql}`)
+      .get(...filter.parameters) as { count: number }).count;
+  }
 
-    const pattern = `%${this.escapeLikePattern(query)}%`;
-    let rows: CoworkSessionSummaryRow[];
-    const summaryColumns = this.getSessionSummaryColumns();
-    if (options.agentId) {
-      rows = this.getAll<CoworkSessionSummaryRow>(
-        `
-        SELECT ${summaryColumns}
-        FROM cowork_sessions s
-        WHERE s.title LIKE ? ESCAPE '\\'
-          AND ${VISIBLE_COWORK_SESSION_SQL}
-          AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
-        ORDER BY s.pinned DESC,
-          CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
-          CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
-          s.updated_at DESC
-        LIMIT ? OFFSET ?
-      `,
-        [pattern, options.agentId, limit, offset],
-      );
-    } else {
-      rows = this.getAll<CoworkSessionSummaryRow>(
-        `
-        SELECT ${summaryColumns}
-        FROM cowork_sessions s
-        WHERE s.title LIKE ? ESCAPE '\\'
-          AND ${VISIBLE_COWORK_SESSION_SQL}
-        ORDER BY s.pinned DESC,
-          CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
-          CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
-          s.updated_at DESC
-        LIMIT ? OFFSET ?
-      `,
-        [pattern, limit, offset],
-      );
-    }
+  listSessions(limit = COWORK_SESSION_PAGE_SIZE, offset = 0, agentId?: string, ownerOrOptions?: RemoteOwner | { pinnedFirst?: boolean } | null, actor?: RemoteOwner | null): CoworkSessionSummary[] {
+    const options = ownerOrOptions && !('userId' in ownerOrOptions) ? ownerOrOptions : undefined;
+    const owner = ownerOrOptions === null ? null : ownerOrOptions && 'userId' in ownerOrOptions ? ownerOrOptions : actor;
+    return this.searchSessions({ query: '', limit, offset, agentId }, owner, options?.pinnedFirst);
+  }
 
+  countSearchSessions(options: CoworkSessionSearchOptions, actor?: RemoteOwner | null): number {
+    const filter = this.sessionListFilter(options.agentId, actor, options.query.trim(), options.agentSidebar);
+    return (this.db.prepare(`SELECT COUNT(*) AS count FROM cowork_sessions s WHERE ${filter.sql}`)
+      .get(...filter.parameters) as { count: number }).count;
+  }
+
+  searchSessions(options: CoworkSessionSearchOptions, actor?: RemoteOwner | null, pinnedFirst = true): CoworkSessionSummary[] {
+    const filter = this.sessionListFilter(options.agentId, actor, options.query.trim(), options.agentSidebar);
+    const rows = this.getAll<CoworkSessionSummaryRow>(`
+      SELECT ${this.getSessionSummaryColumns()} FROM cowork_sessions s
+      WHERE ${filter.sql}
+      ${pinnedFirst ? `ORDER BY s.pinned DESC,
+        CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
+        CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
+        s.updated_at DESC` : 'ORDER BY s.updated_at DESC, s.created_at DESC'}
+      LIMIT ? OFFSET ?
+    `, [...filter.parameters, options.limit ?? COWORK_SESSION_PAGE_SIZE, options.offset ?? 0]);
     return rows.map(row => this.mapSessionSummaryRow(row));
   }
 
@@ -1969,14 +2326,12 @@ export class CoworkStore {
    * query. Returns one entry per session, built from its most recent matching
    * message, ordered like the session list.
    */
-  searchSessionContent(options: CoworkSessionContentSearchOptions): CoworkSessionContentSearchResult[] {
+  searchSessionContent(options: CoworkSessionContentSearchOptions, actor?: RemoteOwner | null): CoworkSessionContentSearchResult[] {
     const query = options.query.trim();
     if (!query) return [];
     const limit = options.limit ?? COWORK_SESSION_CONTENT_SEARCH_LIMIT;
     const pattern = `%${this.escapeLikePattern(query)}%`;
-    const agentFilter = options.agentId
-      ? "AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?"
-      : '';
+    const filter = this.sessionListFilter(options.agentId, actor);
     type ContentMatchRow = CoworkSessionSummaryRow & {
       match_message_id: string;
       match_message_type: 'user' | 'assistant';
@@ -2017,12 +2372,11 @@ export class CoworkStore {
       FROM matched
       JOIN cowork_sessions s ON s.id = matched.session_id
       WHERE matched.match_rank = 1
-        AND ${VISIBLE_COWORK_SESSION_SQL}
-        ${agentFilter}
+        AND ${filter.sql}
       ORDER BY s.updated_at DESC
       LIMIT ?
     `,
-      options.agentId ? [pattern, options.agentId, limit] : [pattern, limit],
+      [pattern, ...filter.parameters, limit],
     );
 
     return rows.map(row => {
@@ -2047,13 +2401,14 @@ export class CoworkStore {
    * Sessions for the sidebar status/time filter, newest first. Reads the whole
    * table rather than the paged sidebar list so older matches are not missed.
    */
-  listFilteredSessions(query: CoworkSessionFilterQuery): CoworkSessionSummary[] {
+  listFilteredSessions(query: CoworkSessionFilterQuery, actor?: RemoteOwner | null): CoworkSessionSummary[] {
     const requestedLimit = query.limit ?? COWORK_SESSION_FILTER_DEFAULT_LIMIT;
     const limit = Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(COWORK_SESSION_FILTER_MAX_LIMIT, Math.floor(requestedLimit)))
       : COWORK_SESSION_FILTER_DEFAULT_LIMIT;
-    const conditions: string[] = [VISIBLE_COWORK_SESSION_SQL];
-    const params: (string | number)[] = [];
+    const filter = this.sessionListFilter(undefined, actor, undefined, query.showScheduled === false);
+    const conditions: string[] = [filter.sql];
+    const params: (string | number)[] = [...filter.parameters];
 
     if (query.statuses) {
       const statuses = query.statuses.filter(status => typeof status === 'string' && status);
@@ -2073,13 +2428,23 @@ export class CoworkStore {
       conditions.push('s.updated_at >= ?');
       params.push(Math.floor(query.updatedSince));
     }
+    if (query.pinnedOnly) {
+      conditions.push('s.pinned = 1');
+    }
+
+    const orderByClause = query.pinnedOnly
+      ? `ORDER BY CASE WHEN s.pin_order IS NULL THEN 1 ELSE 0 END ASC,
+        s.pin_order DESC,
+        s.updated_at DESC,
+        s.created_at DESC`
+      : 'ORDER BY s.updated_at DESC, s.created_at DESC';
 
     const rows = this.getAll<CoworkSessionSummaryRow>(
       `
       SELECT ${this.getSessionSummaryColumns()}
       FROM cowork_sessions s
       WHERE ${conditions.join('\n        AND ')}
-      ORDER BY s.updated_at DESC, s.created_at DESC
+      ${orderByClause}
       LIMIT ?
     `,
       [...params, limit],
@@ -2103,11 +2468,38 @@ export class CoworkStore {
       `,
         )
         .run(now);
+      const subagentColumns = new Set(
+        (this.db.prepare('PRAGMA table_info(subagent_runs)').all() as Array<{ name: string }>).map(col => col.name),
+      );
+      if (subagentColumns.has('status')) {
+        if (subagentColumns.has('ended_at')) {
+          this.db
+            .prepare(
+              `
+            UPDATE subagent_runs
+            SET status = 'error', ended_at = COALESCE(ended_at, ?)
+            WHERE status = 'running'
+          `,
+            )
+            .run(now);
+        } else {
+          this.db
+            .prepare(
+              `
+            UPDATE subagent_runs
+            SET status = 'error'
+            WHERE status = 'running'
+          `,
+            )
+            .run();
+        }
+      }
       return result.changes;
     });
   }
 
-  listRecentCwds(limit: number = 8): string[] {
+  listRecentCwds(limit: number = 8, actor?: RemoteOwner | null): string[] {
+    const filter = scopedSessionVisibilitySql(this.db, actor);
     interface CwdRow {
       cwd: string;
       updated_at: number;
@@ -2116,12 +2508,12 @@ export class CoworkStore {
     const rows = this.getAll<CwdRow>(
       `
       SELECT cwd, updated_at
-      FROM cowork_sessions
-      WHERE cwd IS NOT NULL AND TRIM(cwd) != ''
+      FROM cowork_sessions s
+      WHERE cwd IS NOT NULL AND TRIM(cwd) != '' AND (${filter.sql})
       ORDER BY updated_at DESC
       LIMIT ?
     `,
-      [Math.max(limit * 8, limit)],
+      [...filter.parameters, Math.max(limit * 8, limit)],
     );
 
     const deduped: string[] = [];
@@ -2146,6 +2538,10 @@ export class CoworkStore {
       .prepare('SELECT COUNT(*) as count FROM cowork_messages WHERE session_id = ?')
       .get(sessionId) as { count: number } | undefined;
     return row?.count || 0;
+  }
+
+  getTranscriptPageRows(sessionId: string, requestId: string, seqs: number[], linkedSteerCount: number, resultCallIds: string[]): CoworkMessage[] {
+    return readTranscriptPageRows(this.db, sessionId, requestId, seqs, linkedSteerCount, resultCallIds);
   }
 
   getPagedSessionMessages(sessionId: string, limit: number, offset: number): CoworkMessage[] {
@@ -2502,7 +2898,19 @@ export class CoworkStore {
         ordered.message_offset
       FROM ordered
       JOIN cowork_messages m ON m.rowid = ordered.row_id
-      WHERE m.type IN ('user', 'assistant') AND TRIM(m.content) <> ''
+      WHERE m.type IN ('user', 'assistant')
+        AND (
+          TRIM(m.content) <> ''
+          OR (
+            m.type = 'user'
+            AND json_valid(m.metadata)
+            AND (
+              json_array_length(m.metadata, '$.localMediaAttachments') > 0
+              OR json_array_length(m.metadata, '$.imageAttachmentPreviews') > 0
+              OR json_array_length(m.metadata, '$.imageAttachments') > 0
+            )
+          )
+        )
       ORDER BY ordered.message_offset ASC
     `,
       [sessionId],
@@ -2542,15 +2950,56 @@ export class CoworkStore {
     return rows.map(row => this.parseStoredMessage(sessionId, row));
   }
 
-  addMessage(sessionId: string, message: Omit<CoworkMessage, 'id' | 'timestamp'>, timestamp?: number): CoworkMessage {
-    const id = uuidv4();
+  hasMessage(sessionId: string, messageId: string): boolean {
+    return this.getOne<{ found: number }>(
+      'SELECT 1 AS found FROM cowork_messages WHERE session_id = ? AND id = ?',
+      [sessionId, messageId],
+    ) !== undefined;
+  }
+
+  hasStoredMessage(messageId: string): boolean {
+    return this.getOne('SELECT 1 FROM cowork_messages WHERE id = ?', [messageId]) !== undefined;
+  }
+
+  getMaxMessageTimestamp(sessionId: string): number | null {
+    const row = this.getOne<{ max_ts: number | null }>(
+      'SELECT MAX(created_at) AS max_ts FROM cowork_messages WHERE session_id = ?',
+      [sessionId],
+    );
+    return typeof row?.max_ts === 'number' ? row.max_ts : null;
+  }
+
+  addMessage(
+    sessionId: string,
+    message: Omit<CoworkMessage, 'id' | 'timestamp'>,
+    timestamp?: number,
+    options?: { id?: string },
+  ): CoworkMessage {
+    const explicitId = options?.id?.trim() || null;
+    if (explicitId) {
+      const existing = this.getMessage(sessionId, explicitId);
+      if (existing) {
+        return existing;
+      }
+    }
+    const id = explicitId || uuidv4();
     const now = timestamp ?? Date.now();
+    const run = this.remote.messageRunBinding(sessionId);
+    if (run) message = { ...message, metadata: { ...message.metadata, remoteRunId: run.runId,
+      remoteCommandId: message.type === 'user' ? run.commandId : null } };
 
     if (message.type === 'user' || message.type === 'assistant') {
       const selection = this.db.prepare('SELECT model_preset_id, model_override FROM cowork_sessions WHERE id = ?')
         .get(sessionId) as { model_preset_id?: string; model_override?: string } | undefined;
       const modelPresetId = parseModelPresetId(selection?.model_preset_id);
-      if (modelPresetId && selection?.model_override) {
+      const mobileInput = run ? this.remote.get<{ modelPresetId?: unknown }>(`inputRun:${run.runId}`) : null;
+      const mobilePresetId = parseModelPresetId(mobileInput?.modelPresetId);
+      if (mobilePresetId) {
+        // Mobile execution resolves a virtual route without setting the desktop session preset.
+        // Stamp the run's frozen tier on the source message so both UIs share the provenance.
+        message = { ...message, metadata: { ...message.metadata, modelPresetId: mobilePresetId } };
+      } else if (!Object.prototype.hasOwnProperty.call(mobileInput ?? {}, 'modelPresetId')
+        && modelPresetId && selection?.model_override) {
         message = { ...message, metadata: { ...message.metadata, modelPresetId,
           resolvedModelId: selection.model_override.split('/').slice(1).join('/') } };
       }
@@ -2564,7 +3013,11 @@ export class CoworkStore {
       .get(sessionId) as { next_seq: number } | undefined;
     const sequence = seqRow?.next_seq ?? 1;
 
-    this.writeSessionProjections([sessionId], () => {
+    let telemetry: ReturnType<typeof captureRemoteTelemetry> | null = null;
+    try { const owner = this.remote.owner(sessionId); if (owner) telemetry = captureRemoteTelemetry({ remoteOwnerId: owner.userId, ownerScopeId: owner.scopeKey,
+      localSessionId: sessionId, runId: run?.runId, commandId: run?.commandId }); } catch { /* No trusted telemetry identity. */ }
+    try { this.writeSessionProjections([sessionId], () => {
+      if (message.type === 'user') this.remote.advanceDeletionGuard(sessionId);
       this.db
         .prepare(
           `
@@ -2582,11 +3035,28 @@ export class CoworkStore {
           sequence,
         );
 
+      this.remote.afterCommit(() => telemetry?.emit(message.metadata?.isFinal === true ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, {
+        messageId: id, writeKind: 'insert', persistOutcome: 'committed', phase: 'local_commit',
+      }));
+
+      if (message.type === 'user') this.remote.afterCommit(() => this.remote.markFilesDirty(sessionId));
+      if (run && metadata && (message.type === DesktopDeliveryTool.Call || message.type === DesktopDeliveryTool.Result)) {
+        this.remote.afterCommit(() => { void observeDesktopTool(this.remote, sessionId, run.runId, id, message.type, metadata); });
+      }
+
       // updated_at drives session list ordering: only user messages may move it,
       // otherwise concurrent streaming runs keep reordering the list.
       if (message.type === 'user') {
         this.db.prepare('UPDATE cowork_sessions SET updated_at = ? WHERE id = ?').run(now, sessionId);
       }
+    }); } catch (error) {
+      telemetry?.emit(RemoteTelemetryEvent.PersistFailed, { writeKind: 'insert', persistOutcome: 'failed', reason: 'STORAGE_UNAVAILABLE' });
+      remoteDiagnosticLog('desktop.message.persist_failed', { localSessionId: sessionId, runId: run?.runId,
+        commandId: run?.commandId, reason: 'STORAGE_UNAVAILABLE' }, 'error');
+      throw error;
+    }
+    if (!this.db.inTransaction) remoteDiagnosticLog(RemoteTelemetryEvent.MessagePersisted, {
+      localSessionId: sessionId, runId: run?.runId, commandId: run?.commandId, result: 'success',
     });
 
     return {
@@ -2667,10 +3137,12 @@ export class CoworkStore {
    * Used by reconciliation to remove duplicate or spurious messages.
    */
   deleteMessage(sessionId: string, messageId: string): boolean {
+    return this.remote.transaction(() => {
     const result = this.db
       .prepare('DELETE FROM cowork_messages WHERE id = ? AND session_id = ?')
       .run(messageId, sessionId);
     return result.changes > 0;
+    });
   }
 
   /**
@@ -2685,6 +3157,7 @@ export class CoworkStore {
     const now = Date.now();
 
     this.writeSessionProjections([sessionId], () => {
+      this.remote.advanceDeletionGuard(sessionId);
       const existingRows = this.db
         .prepare(
           `
@@ -2773,6 +3246,7 @@ export class CoworkStore {
     const now = Date.now();
 
     this.writeSessionProjections([sessionId], () => {
+      this.remote.advanceDeletionGuard(sessionId);
       this.db
         .prepare(
           "DELETE FROM cowork_messages WHERE session_id = ? AND type IN ('user', 'assistant', 'tool_use', 'tool_result')",
@@ -2849,6 +3323,11 @@ export class CoworkStore {
     messageId: string,
     updates: { content?: string; metadata?: CoworkMessageMetadata },
   ): void {
+    let telemetry: ReturnType<typeof captureRemoteTelemetry> | null = null;
+    if (updates.metadata?.isFinal === true) {
+      try { const owner = this.remote.owner(sessionId); if (owner) telemetry = captureRemoteTelemetry({ remoteOwnerId: owner.userId, ownerScopeId: owner.scopeKey, localSessionId: sessionId, messageId }); } catch { /* No trusted telemetry identity. */ }
+    }
+    try { return this.remote.transaction(() => {
     const setClauses: string[] = [];
     const values: (string | number | null)[] = [];
 
@@ -2857,16 +3336,29 @@ export class CoworkStore {
       values.push(updates.content);
     }
     if (updates.metadata !== undefined) {
-      const existing = this.getMessage(sessionId, messageId)?.metadata;
-      if (existing?.turnOutcome && updates.metadata.turnOutcome === undefined) {
-        updates = { ...updates, metadata: { ...updates.metadata, turnOutcome: existing.turnOutcome } };
+      const original = this.db.prepare('SELECT metadata FROM cowork_messages WHERE id=? AND session_id=?').get(messageId, sessionId) as { metadata?: string } | undefined;
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(original?.metadata || '{}') || {}; } catch { /* Keep malformed legacy attribution unowned. */ }
+      if (metadata.turnOutcome && updates.metadata.turnOutcome === undefined) {
+        updates = { ...updates, metadata: { ...updates.metadata, turnOutcome: metadata.turnOutcome as CoworkMessageMetadata['turnOutcome'] } };
       }
-      if (existing?.modelPresetId) {
-        updates = { ...updates, metadata: { ...updates.metadata,
-          modelPresetId: existing.modelPresetId, resolvedModelId: existing.resolvedModelId } };
+      const merged = mergeCoworkMessageMetadata(metadata, updates.metadata);
+      // Attribution is owned by the local session transaction, never a runtime patch.
+      merged.remoteRunId = metadata.remoteRunId;
+      merged.remoteCommandId = metadata.remoteCommandId;
+      if (metadata.modelPresetId) {
+        merged.modelPresetId = metadata.modelPresetId;
+        const mobileInput = typeof metadata.remoteRunId === 'string'
+          ? this.remote.get<{ modelPresetId?: unknown }>(`inputRun:${metadata.remoteRunId}`) : null;
+        const isMobilePreset = parseModelPresetId(mobileInput?.modelPresetId) === metadata.modelPresetId;
+        const hasResolvedModel = typeof metadata.resolvedModelId === 'string' && metadata.resolvedModelId.trim()
+          && !parseModelPresetModelId(metadata.resolvedModelId);
+        // Only a verified mobile preset may acquire its concrete model during streaming.
+        // Desktop provenance keeps its existing immutable behavior, including legacy values.
+        if (!isMobilePreset || hasResolvedModel) merged.resolvedModelId = metadata.resolvedModelId;
       }
       setClauses.push('metadata = ?');
-      values.push(serializeMessageMetadata(updates.metadata));
+      values.push(serializeMessageMetadata(merged));
     }
 
     if (setClauses.length === 0) return;
@@ -2875,7 +3367,7 @@ export class CoworkStore {
     values.push(sessionId);
     // Intentionally leaves session updated_at untouched: this runs for every
     // streaming delta and would make concurrent runs fight over list order.
-    this.db
+    const result = this.db
       .prepare(
         `
       UPDATE cowork_messages
@@ -2884,6 +3376,49 @@ export class CoworkStore {
     `,
       )
       .run(...values);
+    if (result.changes > 0 && telemetry) this.remote.afterCommit(() => telemetry?.emit(updates.metadata?.isFinal === true
+      ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, { writeKind: 'update', persistOutcome: 'committed', phase: 'local_commit' }));
+    }); } catch (error) {
+      if (!telemetry) {
+        try { const owner = this.remote.owner(sessionId); if (owner) telemetry = captureRemoteTelemetry({ remoteOwnerId: owner.userId, ownerScopeId: owner.scopeKey, localSessionId: sessionId, messageId }); } catch { /* Failed storage may also prevent diagnostic attribution. */ }
+      }
+      telemetry?.emit(RemoteTelemetryEvent.PersistFailed, { writeKind: 'update', persistOutcome: 'failed', reason: 'STORAGE_UNAVAILABLE' });
+      throw error;
+    }
+  }
+
+  /**
+   * Finalizes any assistant/thinking messages still marked `isStreaming: true`
+   * after a session's run reaches a terminal state via recovery/reconciliation.
+   * Uses the partial `idx_cowork_replay_stream` index so normal sessions incur
+   * a single empty index lookup.
+   */
+  finalizeStreamingMessages(sessionId: string): CoworkMessage[] {
+    return this.remote.transaction(() => {
+      const rows = this.getAll<CoworkMessageRow>(
+        `
+          SELECT id, type, content, metadata, created_at, sequence
+          FROM cowork_messages
+          WHERE session_id = ?
+            AND type = 'assistant'
+            AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.isStreaming') END = 1
+          ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+        `,
+        [sessionId],
+      );
+      if (rows.length === 0) return [];
+      const updated: CoworkMessage[] = [];
+      for (const row of rows) {
+        const parsed = this.parseStoredMessage(sessionId, row);
+        const nextMetadata: CoworkMessageMetadata = {
+          ...(parsed.metadata ?? {}),
+          isStreaming: false,
+        };
+        this.updateMessage(sessionId, row.id, { metadata: nextMetadata });
+        updated.push({ ...parsed, metadata: nextMetadata });
+      }
+      return updated;
+    });
   }
 
   // Config operations
@@ -2922,8 +3457,8 @@ export class CoworkStore {
     return {
       workingDirectory: cfg.get('workingDirectory') || getDefaultWorkingDirectory(),
       systemPrompt: getDefaultSystemPrompt(),
-      executionMode: 'local' as CoworkExecutionMode,
-      agentEngine: 'openclaw' as CoworkAgentEngine,
+      executionMode: parseExecutionMode(cfg.get('executionMode')),
+      agentEngine: 'dsh' as CoworkAgentEngine,
       memoryEnabled: parseBooleanConfig(cfg.get('memoryEnabled'), DEFAULT_MEMORY_ENABLED),
       memoryImplicitUpdateEnabled: parseBooleanConfig(
         cfg.get('memoryImplicitUpdateEnabled'),
@@ -2965,7 +3500,7 @@ export class CoworkStore {
       this.upsertConfig('executionMode', config.executionMode, now);
     }
     if (config.agentEngine !== undefined) {
-      this.upsertConfig('agentEngine', 'openclaw', now);
+      this.upsertConfig('agentEngine', 'dsh', now);
     }
     if (config.memoryEnabled !== undefined) {
       this.upsertConfig('memoryEnabled', config.memoryEnabled ? '1' : '0', now);
@@ -3440,6 +3975,52 @@ export class CoworkStore {
     return deleted;
   }
 
+  reconcileStaleTurnUsages(now = Date.now()): { settled: number; cleared: number } {
+    const rows = this.getAll<{ id: string; session_id: string; metadata: string }>(
+      `
+      SELECT id, session_id, metadata
+      FROM cowork_messages
+      WHERE type = 'user'
+        AND metadata LIKE '%"turnUsage"%'
+        AND (metadata LIKE '%"partial"%' OR metadata LIKE '%"failed"%')
+    `,
+    );
+    if (rows.length === 0) return { settled: 0, cleared: 0 };
+
+    let settled = 0;
+    let cleared = 0;
+    this.remote.transaction(() => {
+      const updateStmt = this.db.prepare(
+        'UPDATE cowork_messages SET metadata = ? WHERE id = ? AND session_id = ?',
+      );
+      for (const row of rows) {
+        let metadata: Record<string, unknown> | null = null;
+        try {
+          const parsed: unknown = JSON.parse(row.metadata);
+          metadata = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : null;
+        } catch {
+          continue;
+        }
+        if (!metadata) continue;
+        const reconciled = reconcileStaleTurnUsage(metadata, now);
+        if (!reconciled.changed) continue;
+
+        const nextMetadata: Record<string, unknown> = { ...metadata };
+        if (reconciled.turnUsage === null) {
+          delete nextMetadata.turnUsage;
+          cleared += 1;
+        } else {
+          nextMetadata.turnUsage = reconciled.turnUsage;
+          settled += 1;
+        }
+        updateStmt.run(serializeMessageMetadata(nextMetadata as CoworkMessageMetadata), row.id, row.session_id);
+      }
+    });
+    return { settled, cleared };
+  }
+
   markMemorySourcesInactiveBySession(sessionId: string): void {
     this.db
       .prepare(
@@ -3639,6 +4220,7 @@ export class CoworkStore {
       icon: string;
       icon_customized?: number | null;
       skill_ids: string;
+      subagent_collaboration_mode?: string | null;
       subagent_allow_agent_ids?: string | null;
       enabled: number;
       pinned?: number | null;
@@ -3672,6 +4254,7 @@ export class CoworkStore {
       icon: string;
       icon_customized?: number | null;
       skill_ids: string;
+      subagent_collaboration_mode?: string | null;
       subagent_allow_agent_ids?: string | null;
       enabled: number;
       pinned?: number | null;
@@ -3689,32 +4272,38 @@ export class CoworkStore {
     return this.mapAgentRow(row);
   }
 
-  createAgent(request: CreateAgentRequest): Agent {
-    const id =
-      request.id ||
-      request.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') ||
-      uuidv4();
+  listVisibleAgents(actor: RemoteOwner | null): Agent[] {
+    return this.listAgents().filter(agent => this.agentOwnership.canView(agent.id, actor));
+  }
+
+  getVisibleAgent(id: string, actor: RemoteOwner | null): Agent | null {
+    return this.agentOwnership.canView(id, actor) ? this.getAgent(id) : null;
+  }
+
+  assertAgentAccess(id: string, actor: RemoteOwner | null): void {
+    this.agentOwnership.assertAccess(id, actor);
+    if (!this.getAgent(id)) throw new AgentAccessError(AgentAccessErrorCode.Unavailable);
+  }
+
+  createAgent(
+    request: CreateAgentRequest,
+    owner: RemoteOwner | null = this.remoteCreationOwner(),
+    options: { syncEnabled?: boolean } = {},
+  ): Agent {
+    const id = request.id || uuidv4();
     const now = Date.now();
-
-    // Ensure no duplicate ID
-    const existing = this.getAgent(id);
-    if (existing) {
-      // Append timestamp to make unique
-      return this.createAgent({ ...request, id: `${id}-${Date.now()}` });
+    if (id === AgentId.Main || this.getAgent(id) || this.agentOwnership.get(id)
+      || this.listSessionIdsByAgent(id).length > 0) {
+      throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
     }
+    const collaborationAllowlist = JSON.stringify(normalizeStringIdList(request.subagentAllowAgentIds));
 
-    let removedOrphanSessionCount = 0;
-    this.runSessionTransaction(() => {
-      removedOrphanSessionCount = this.deleteSessionsForAgent(id).length;
-
+    this.agentOwnership.transaction(() => {
       this.db
         .prepare(
           `
-        INSERT INTO agents (id, name, description, system_prompt, identity, model, model_selection_mode, thinking_level, working_directory, icon, icon_customized, skill_ids, subagent_allow_agent_ids, enabled, is_default, source, preset_id, sort_order, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)
+        INSERT INTO agents (id, name, description, system_prompt, identity, model, model_selection_mode, thinking_level, working_directory, icon, icon_customized, skill_ids, subagent_collaboration_mode, subagent_allow_agent_ids, subagent_allow_agent_ids_snapshot, enabled, is_default, source, preset_id, preset_revision, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?)
       `,
         )
         .run(
@@ -3730,18 +4319,19 @@ export class CoworkStore {
           normalizeAgentAvatarIcon(request.icon),
           usesManagedPresetAvatar({ id, source: request.source, iconCustomized: false }) ? 0 : 1,
           JSON.stringify(normalizeStringIdList(request.skillIds)),
-          JSON.stringify(normalizeStringIdList(request.subagentAllowAgentIds)),
+          normalizeSubagentCollaborationMode(request.subagentCollaborationMode),
+          collaborationAllowlist,
+          collaborationAllowlist,
           request.source || 'custom',
           request.presetId || '',
+          request.presetRevision ?? null,
           this.getNextAgentSortOrder(),
           now,
           now,
         );
+      const syncEnabled = options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false);
+      this.agentOwnership.assignNew(id, owner, { syncEnabled });
     });
-    if (removedOrphanSessionCount > 0) {
-      this.markOrphanImplicitMemoriesStale();
-    }
-
     return this.getAgent(id)!;
   }
 
@@ -3749,14 +4339,15 @@ export class CoworkStore {
     const normalizedModelId = modelId.trim();
     if (!normalizedModelId) return 0;
 
-    const result = this.db
+    const result = this.agentOwnership.transaction(() => this.db
       .prepare("UPDATE agents SET model = ?, updated_at = ? WHERE TRIM(COALESCE(model, '')) = '' AND model_selection_mode != ?")
-      .run(normalizedModelId, Date.now(), AgentModelSelectionMode.Inherit);
+      .run(normalizedModelId, Date.now(), AgentModelSelectionMode.Inherit));
 
     return result.changes;
   }
 
-  updateAgent(id: string, updates: UpdateAgentRequest): Agent | null {
+  updateAgent(id: string, updates: UpdateAgentRequest, actor?: RemoteOwner | null): Agent | null {
+    if (actor !== undefined) this.assertAgentAccess(id, actor);
     const existing = this.getAgent(id);
     if (!existing) return null;
 
@@ -3805,9 +4396,14 @@ export class CoworkStore {
       setClauses.push('skill_ids = ?');
       values.push(JSON.stringify(normalizeStringIdList(updates.skillIds)));
     }
+    if (updates.subagentCollaborationMode !== undefined) {
+      setClauses.push('subagent_collaboration_mode = ?');
+      values.push(normalizeSubagentCollaborationMode(updates.subagentCollaborationMode));
+    }
     if (updates.subagentAllowAgentIds !== undefined) {
-      setClauses.push('subagent_allow_agent_ids = ?');
-      values.push(JSON.stringify(normalizeStringIdList(updates.subagentAllowAgentIds)));
+      const collaborationAllowlist = JSON.stringify(normalizeStringIdList(updates.subagentAllowAgentIds));
+      setClauses.push('subagent_allow_agent_ids = ?', 'subagent_allow_agent_ids_snapshot = ?');
+      values.push(collaborationAllowlist, collaborationAllowlist);
     }
     if (updates.enabled !== undefined) {
       setClauses.push('enabled = ?');
@@ -3831,30 +4427,73 @@ export class CoworkStore {
     }
 
     values.push(id);
-    this.db.prepare(`UPDATE agents SET ${setClauses.join(', ')} WHERE id = ?`).run(...values);
+    this.agentOwnership.transaction(() => this.remote.transaction(() => {
+      if (actor !== undefined) this.assertAgentAccess(id, actor);
+      this.db.prepare(`UPDATE agents SET ${setClauses.join(', ')} WHERE id = ?`).run(...values);
+    }));
     return this.getAgent(id);
   }
 
+  hasRunningExpertTask(agentId: string, actor?: RemoteOwner | null): boolean {
+    const access = scopedSessionVisibilitySql(this.db, actor);
+    return Boolean(this.getOne(
+      `SELECT 1 FROM cowork_sessions s WHERE s.agent_id = ? AND s.status = ? AND ${access.sql}
+       UNION ALL SELECT 1 FROM subagent_runs r JOIN cowork_sessions s ON s.id = r.parent_session_id
+       WHERE r.status = ? AND (r.agent_id = ? OR s.agent_id = ?) AND ${access.sql} LIMIT 1`,
+      [agentId, CoworkSessionStatusValue.Running, ...access.parameters,
+        CoworkSessionStatusValue.Running, agentId, agentId, ...access.parameters],
+    ));
+  }
+
+  /** Replace only the fields owned by the official expert, keeping its instance and sessions. */
+  saveExpertDefaults(agent: Pick<Agent, 'id' | 'name' | 'description' | 'systemPrompt' | 'identity' | 'icon'
+    | 'iconCustomized' | 'skillIds' | 'presetRevision'>): void {
+    this.agentOwnership.transaction(() => this.db.prepare(`UPDATE agents SET name = ?, description = ?, system_prompt = ?, identity = ?,
+      icon = ?, icon_customized = ?, skill_ids = ?, preset_revision = ?, updated_at = ?
+      WHERE id = ? AND source = ?`).run(agent.name, agent.description, agent.systemPrompt, agent.identity,
+      agent.icon, agent.iconCustomized ? 1 : 0, JSON.stringify(agent.skillIds), agent.presetRevision ?? null,
+      Date.now(), agent.id, AgentSource.Preset));
+  }
+
+  dismissPresetUpdate(agentId: string, revision: number): boolean {
+    if (!Number.isSafeInteger(revision) || revision <= 0) return false;
+    return this.agentOwnership.transaction(() => this.db.prepare(`UPDATE agents SET dismissed_preset_revision = ?
+      WHERE id = ? AND source = ? AND COALESCE(preset_revision, 0) < ?
+      AND COALESCE(dismissed_preset_revision, 0) <= ?`)
+      .run(revision, agentId, AgentSource.Preset, revision, revision).changes > 0);
+  }
+
+  setExpertRevision(agentId: string, revision: number): boolean {
+    return this.agentOwnership.transaction(() => this.db.prepare('UPDATE agents SET preset_revision = ? WHERE id = ? AND source = ?')
+      .run(revision, agentId, AgentSource.Preset).changes > 0);
+  }
+
   /** Cosmetic catalog refresh: never overwrite a user-owned avatar. */
-  updatePresetAgentAvatar(id: string, icon: string): Agent | null {
+  updatePresetAgentAvatar(id: string, icon: string, actor?: RemoteOwner | null): Agent | null {
+    if (actor !== undefined) this.assertAgentAccess(id, actor);
     const existing = this.getAgent(id);
     if (!usesManagedPresetAvatar(existing)) return existing;
     const normalized = normalizeAgentAvatarIcon(icon);
     if (existing?.icon !== normalized) {
-      this.db.prepare('UPDATE agents SET icon = ?, icon_customized = 0, updated_at = ? WHERE id = ?')
-        .run(normalized, Date.now(), id);
+      this.agentOwnership.transaction(() => {
+        if (actor !== undefined) this.assertAgentAccess(id, actor);
+        this.db.prepare('UPDATE agents SET icon = ?, icon_customized = 0, updated_at = ? WHERE id = ?')
+          .run(normalized, Date.now(), id);
+      });
     }
     return this.getAgent(id);
   }
 
-  reorderAgents(agentIds: string[]): Agent[] {
+  reorderAgents(agentIds: string[], actor?: RemoteOwner | null): Agent[] {
+    const visible = () => actor === undefined ? this.listAgents() : this.listVisibleAgents(actor);
+    if (actor !== undefined) agentIds.forEach(id => this.assertAgentAccess(id, actor));
     const normalizedIds = Array.from(new Set(agentIds.map(id => id.trim()).filter(Boolean)));
-    if (normalizedIds.length === 0) return this.listAgents();
+    if (normalizedIds.length === 0) return visible();
 
-    const existingAgents = this.listAgents();
+    const existingAgents = visible();
     const existingIds = new Set(existingAgents.map(agent => agent.id));
     const orderedIds = normalizedIds.filter(id => existingIds.has(id));
-    if (orderedIds.length === 0) return this.listAgents();
+    if (orderedIds.length === 0) return visible();
     const orderedIdSet = new Set(orderedIds);
     const finalIds = [
       ...orderedIds,
@@ -3870,24 +4509,51 @@ export class CoworkStore {
         updateSortOrder.run(index + 1, now, id);
       });
     });
-    reorder(finalIds);
-    return this.listAgents();
+    this.agentOwnership.transaction(() => reorder(finalIds));
+    return visible();
   }
 
-  deleteAgent(id: string): boolean {
+  private pruneDeletedCollaboratorReferences(deletedAgentId: string): void {
+    const rows = this.db.prepare(
+      'SELECT id, subagent_allow_agent_ids, subagent_allow_agent_ids_snapshot FROM agents',
+    ).all() as Array<{
+      id: string;
+      subagent_allow_agent_ids: string | null;
+      subagent_allow_agent_ids_snapshot: string | null;
+    }>;
+    const now = Date.now();
+    const updateStmt = this.db.prepare(
+      'UPDATE agents SET subagent_allow_agent_ids = ?, subagent_allow_agent_ids_snapshot = ?, updated_at = ? WHERE id = ?',
+    );
+    for (const row of rows) {
+      const currentIds = parseStringIdList(row.subagent_allow_agent_ids);
+      const snapshotIds = parseStringIdList(row.subagent_allow_agent_ids_snapshot);
+      const nextIds = currentIds.filter(agentId => agentId !== deletedAgentId);
+      const nextSnapshotIds = snapshotIds.filter(agentId => agentId !== deletedAgentId);
+      if (nextIds.length !== currentIds.length || nextSnapshotIds.length !== snapshotIds.length) {
+        updateStmt.run(JSON.stringify(nextIds), JSON.stringify(nextSnapshotIds), now, row.id);
+      }
+    }
+  }
+
+  deleteAgent(id: string, actor: RemoteOwner | null = this.remoteCreationOwner()): boolean {
     if (id === AgentId.Main) return false; // Cannot delete default agent
 
-    const deleted = this.runSessionTransaction((): boolean => {
+    if (!this.getAgent(id)) return false;
+    const deleted = this.runSessionTransaction(() => this.agentOwnership.transaction((): boolean => {
+      this.agentOwnership.assertDeletable(id, actor);
       const result = this.db.prepare('DELETE FROM agents WHERE id = ? AND is_default = 0').run(id);
       if (result.changes === 0) {
         return false;
       }
 
+      this.pruneDeletedCollaboratorReferences(id);
       this.deleteSessionsForAgent(id);
       return true;
-    });
+    }));
 
     if (deleted) {
+      this.agentOwnership.flushChanges();
       this.markOrphanImplicitMemoriesStale();
     }
     return deleted;
@@ -3906,6 +4572,7 @@ export class CoworkStore {
     icon: string;
     icon_customized?: number | null;
     skill_ids: string;
+    subagent_collaboration_mode?: string | null;
     subagent_allow_agent_ids?: string | null;
     enabled: number;
     pinned?: number | null;
@@ -3914,10 +4581,13 @@ export class CoworkStore {
     is_default: number;
     source: string;
     preset_id: string;
+    preset_revision?: number | null;
+    dismissed_preset_revision?: number | null;
     created_at: number;
     updated_at: number;
   }): Agent {
     const skillIds = parseStringIdList(row.skill_ids);
+    const subagentCollaborationMode = normalizeSubagentCollaborationMode(row.subagent_collaboration_mode);
     const subagentAllowAgentIds = parseStringIdList(row.subagent_allow_agent_ids);
     return {
       id: row.id,
@@ -3936,6 +4606,7 @@ export class CoworkStore {
         iconCustomized: row.icon_customized == null ? undefined : Boolean(row.icon_customized),
       }),
       skillIds,
+      subagentCollaborationMode,
       subagentAllowAgentIds,
       enabled: Boolean(row.enabled),
       pinned: Boolean(row.pinned),
@@ -3944,6 +4615,8 @@ export class CoworkStore {
       isDefault: Boolean(row.is_default),
       source: row.source as AgentSource,
       presetId: row.preset_id,
+      presetRevision: row.preset_revision ?? undefined,
+      dismissedPresetRevision: row.dismissed_preset_revision ?? undefined,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -3959,27 +4632,121 @@ export class CoworkStore {
     return row?.id ?? null;
   }
 
-  getSessionIdByScheduledTaskId(scheduledTaskId: string, agentId: string): string | null {
+  getSessionIdByScheduledTaskId(scheduledTaskId: string, agentId: string, actor?: RemoteOwner | null): string | null {
+    return this.findScheduledTaskSession(scheduledTaskId, agentId, scopedSessionVisibilitySql(this.db, actor));
+  }
+
+  private findScheduledTaskSession(scheduledTaskId: string, agentId: string, access: AutomationSessionFilter): string | null {
     const normalizedTaskId = scheduledTaskId.trim();
     const normalizedAgentId = agentId.trim() || AgentId.Main;
     if (!normalizedTaskId) return null;
 
     const row = this.getOne<{ id: string }>(
       `SELECT id
-       FROM cowork_sessions
+       FROM cowork_sessions s
        WHERE scheduled_task_id = ?
          AND parent_session_id IS NULL
+         AND ${UNFOLDED_SCHEDULED_SESSION_SQL}
+         AND ${access.sql}
          AND COALESCE(NULLIF(TRIM(agent_id), ''), ?) = ?
        ORDER BY created_at DESC, id DESC
        LIMIT 1`,
-      [normalizedTaskId, AgentId.Main, normalizedAgentId],
+      [normalizedTaskId, ...access.parameters, AgentId.Main, normalizedAgentId],
     );
     return row?.id ?? null;
+  }
+
+  prepareScheduledTaskSession(options: {
+    taskId: string; agentId: string; title: string; cwd: string; modelOverride?: string;
+  }): string {
+    const { taskId, agentId, title, cwd, modelOverride } = options;
+    return this.runSessionTransaction(() => {
+      const sourceId = scheduledAutomationSourceId(taskId);
+      const ownership = automationSessionOptions(this, sourceId);
+      const existing = this.findScheduledTaskSession(taskId, agentId, this.remote.publicationOrigins.automationSessionFilter(sourceId, ownership.owner));
+      if (existing) {
+        this.remote.assertActor(existing, ownership.owner);
+        this.remote.assertNoDeletionEffect(existing);
+        const session = this.getOne<{ status: string }>('SELECT status FROM cowork_sessions WHERE id = ?', [existing]);
+        if (session?.status === CoworkSessionStatusValue.Running) {
+          throw new Error(t('scheduledConversationBusy'));
+        }
+        this.updateSession(existing, { cwd, modelOverride: modelOverride ?? '', modelPresetId: null });
+        return existing;
+      }
+      return this.createSession(title, cwd, undefined, 'auto', undefined, agentId, modelOverride, {
+        scheduledTaskId: taskId, ...ownership,
+      }).id;
+    });
+  }
+
+  getScheduledRunSession(sessionId: string, runId: string): CoworkSession | null {
+    const session = this.getSession(sessionId, 0);
+    if (!session) return null;
+    const messages = this.getScheduledRunMessages(sessionId, runId);
+    return messages.length ? { ...session, messages, messagesOffset: 0, totalMessages: messages.length } : null;
+  }
+
+  getScheduledRunSummary(sessionId: string, runId: string): string {
+    return this.getScheduledRunMessages(sessionId, runId, true)[0]?.content.trim() ?? '';
+  }
+
+  /** The scheduler run ID is also the request ID on its opening user message. */
+  private getScheduledRunMessages(sessionId: string, runId: string, lastReplyOnly = false): CoworkMessage[] {
+    const anchor = this.getOne<{ sequence: number }>(`
+      SELECT sequence FROM cowork_messages
+      WHERE session_id = ? AND type = 'user'
+        AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.requestId') END = ?
+      LIMIT 1`, [sessionId, runId]);
+    let bounds: string;
+    let params: (number | string)[];
+    if (anchor) {
+      bounds = `sequence >= ? AND sequence < COALESCE((
+        SELECT MIN(sequence) FROM cowork_messages WHERE session_id = ? AND type = 'user' AND sequence > ?
+      ), 9223372036854775807)`;
+      params = [anchor.sequence, sessionId, anchor.sequence];
+    } else {
+      // Earlier releases did not use the run ID as the request ID. Their run
+      // ledger still identifies the original conversation and execution window.
+      const run = this.getOne<{ started_at: string; finished_at: string | null }>(`
+        SELECT started_at, finished_at FROM lobster_scheduled_task_runs WHERE id = ? AND session_id = ?
+      `, [runId, sessionId]);
+      if (!run?.finished_at) return [];
+      bounds = 'created_at BETWEEN ? AND ?';
+      params = [Date.parse(run.started_at), Date.parse(run.finished_at)];
+    }
+    const selection = lastReplyOnly
+      ? `AND type = 'assistant' AND trim(content, char(9, 10, 13, 32)) != ''
+         AND COALESCE(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.isThinking') END, 0) != 1
+         ORDER BY COALESCE(sequence, created_at) DESC, created_at DESC, ROWID DESC LIMIT 1`
+      : 'ORDER BY COALESCE(sequence, created_at), created_at, ROWID';
+    const rows = this.getAll<CoworkMessageRow>(`
+      SELECT id, type, content, metadata, created_at, sequence FROM cowork_messages
+      WHERE session_id = ? AND ${bounds} ${selection}
+    `, [sessionId, ...params]);
+    return rows.map(row => this.parseStoredMessage(sessionId, row));
   }
 
   upsertSubagentChildSession(options: UpsertSubagentChildSessionOptions): CoworkSession {
     const existing = this.getSession(options.id, 0);
     const parent = this.getSession(options.parentSessionId, 0);
+    if (!parent) throw new AgentAccessError(AgentAccessErrorCode.Unavailable);
+    const actor = this.remote.owner(parent.id);
+    this.remote.assertActor(parent.id, actor);
+    this.assertAgentAccess(parent.agentId || AgentId.Main, actor);
+    this.assertAgentAccess(options.agentId, actor);
+    if (existing) {
+      const childOwner = this.remote.owner(existing.id);
+      this.remote.assertActor(existing.id, actor);
+      if (existing.parentSessionId !== parent.id || existing.agentId !== options.agentId
+        || !(actor === null && childOwner === null) && !sameOwner(actor, childOwner)) {
+        throw new AgentAccessError(AgentAccessErrorCode.Unavailable);
+      }
+    }
+    // This method does not yield between the gate check and its transactional write.
+    if (ownershipOperationGate.isAssociating({ agentIds: [parent.agentId || AgentId.Main, options.agentId], sessionIds: [parent.id, options.id] })) {
+      throw new AgentAccessError(AgentAccessErrorCode.Busy);
+    }
     const agent = this.getAgent(options.agentId);
     const now = Date.now();
     const createdAt = options.createdAt ?? existing?.createdAt ?? now;
@@ -3990,10 +4757,12 @@ export class CoworkStore {
     const systemPrompt = '';
     const modelOverride = existing?.modelOverride || '';
     const executionMode = parent?.executionMode || 'local';
+    const permissionPreset = existing?.permissionPreset ?? parent?.permissionPreset ?? null;
     const activeSkillIds = agent?.skillIds ?? [];
     const status = options.status ?? 'running';
 
     this.writeSessionProjections([options.id], () => {
+      if (!existing) this.remote.inheritNew(options.id, options.parentSessionId);
       if (existing) {
         this.db
           .prepare(
@@ -4006,6 +4775,7 @@ export class CoworkStore {
                 system_prompt = ?,
                 model_override = ?,
                 execution_mode = ?,
+                permission_preset = ?,
                 active_skill_ids = ?,
                 agent_id = ?,
                 parent_session_id = ?,
@@ -4021,6 +4791,7 @@ export class CoworkStore {
             systemPrompt,
             modelOverride,
             executionMode,
+            permissionPreset,
             JSON.stringify(activeSkillIds),
             options.agentId,
             options.parentSessionId,
@@ -4033,10 +4804,10 @@ export class CoworkStore {
             `
             INSERT INTO cowork_sessions (
               id, title, claude_session_id, status, cwd, system_prompt, model_override,
-              execution_mode, active_skill_ids, agent_id, pinned, pin_order,
+              execution_mode, permission_preset, active_skill_ids, agent_id, pinned, pin_order,
               parent_session_id, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
           `,
           )
           .run(
@@ -4048,6 +4819,7 @@ export class CoworkStore {
             systemPrompt,
             modelOverride,
             executionMode,
+            permissionPreset,
             JSON.stringify(activeSkillIds),
             options.agentId,
             options.parentSessionId,

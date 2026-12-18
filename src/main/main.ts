@@ -23,28 +23,25 @@ import {
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
+import { pathToFileURL } from 'url';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../common/goalCommandDisplay';
 import type { OpenClawSessionPatch } from '../common/openclawSession';
 import type { GenerateSessionTitleRequest } from '../common/sessionTitle';
 import { buildSessionTitleFromInput } from '../common/sessionTitle';
-import { buildScheduledTaskEnginePrompt } from '../scheduledTask/enginePrompt';
-import {
-  migrateScheduledTaskRunsToOpenclaw,
-  migrateScheduledTasksToOpenclaw,
-} from '../scheduledTask/migrate';
 import {
   AgentId,
+  AgentIpcChannel,
+  AgentModelSelectionMode,
+  AgentSource,
 } from '../shared/agent/constants';
+import { explicitAgentModelSelection } from '../shared/agent/modelSelection';
 import {
   LogReporterAction,
-  LogReporterSource,
   LogReporterStoreKey,
-  PromptAnalyticsConversationState,
 } from '../shared/analytics/constants';
-import { UsageAnalytics, type UsageContext, UsageOrigin, UsageStage } from '../shared/analytics/usage';
+import { UsageAnalytics, type UsageContext, UsageStage } from '../shared/analytics/usage';
 import {
   AppIpcChannel,
   type OpenSettingsRequest,
@@ -56,19 +53,31 @@ import { type AppUpdateActiveWorkloads, AppUpdateIpc } from '../shared/appUpdate
 import { ArtifactBrowserPartition, ArtifactPreviewIpc, ArtifactPreviewProtocol } from '../shared/artifactPreview/constants';
 import { ReviewIpc, ReviewScope, type ReviewScopeRequest } from '../shared/artifactPreview/reviewScopes';
 import type { ReviewSourceRequest } from '../shared/artifactPreview/reviewSource';
+import type { ArtifactFileAccess } from '../shared/artifactPreview/types';
 import { buildWorkspaceChangesArtifact } from '../shared/artifactPreview/workspaceChanges';
+import type { AsrRealtimeSessionRequest, AsrRealtimeSessionResult } from '../shared/asr/constants';
+import {
+  ATTACHMENT_DRAFT_DIR_NAME,
+  extractStageIdFromPath,
+} from '../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../shared/attachments/types';
 import { createAccountOwnerKey } from '../shared/auth/accountOwner';
 import {
+  AuthAccessPolicy,
+  type AuthAccessState,
+  AuthGateReason,
   AuthIpcChannel,
   type AuthLifecycleEvent,
   AuthLifecycleEventType,
   AuthLoginFailureReason,
+  AuthRefreshFailureKind,
   AuthRefreshOutcome,
   AuthRefreshReason,
   type AuthSessionChangedEvent,
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
+import { BrowserCredentialMcpServer, BrowserCredentialTimeout } from '../shared/browserCredentials/constants';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -79,23 +88,23 @@ import {
   type AgentBrowserHostRequest,
   type AgentBrowserHostResponse,
   type AgentBrowserHostSetViewRequest,
+  type AgentBrowserHostState,
   type AgentBrowserHostZoomRequest,
+  AgentBrowserMcpBindingEnv,
+  AgentBrowserMcpServerName,
+  AgentBrowserPartition,
   AgentBrowserZoom,
-  type BrowserControlGatewayRequest,
-  BrowserControlRequestMethod,
-  type BrowserDiagnosticResultStep,
-  BrowserDiagnosticStatus,
-  BrowserDiagnosticStep,
   BrowserDisplayMode,
   BrowserIpc,
-  BrowserNetworkMode,
-  BrowserRuntimeProfile,
   type BrowserWebAccessConfig,
+  normalizeBrowserHostnamePolicyList,
   normalizeBrowserWebAccessConfig,
 } from '../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
 import { normalizeClientBannerPlacement } from '../shared/clientBanner/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { CleanupCapabilityKind } from '../shared/contextCleanup/constants';
+import type { ApprovalState } from '../shared/cowork/approval';
 import {
   type CoworkBrowserAnnotationMessageBatch,
   normalizeBrowserAnnotationBatches,
@@ -124,6 +133,8 @@ import {
   CoworkIpcChannel,
   CoworkOnboardingMessageKind,
   CoworkSessionErrorCode,
+  desktopRequestId,
+  SESSION_AGNOSTIC_PERMISSION_SESSION_ID,
 } from '../shared/cowork/constants';
 import { isEmbeddingProvider } from '../shared/cowork/embedding';
 import {
@@ -132,28 +143,44 @@ import {
   formatCoworkImageAttachmentLimit,
   validateCoworkImageAttachmentSize,
 } from '../shared/cowork/imageAttachments';
-import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../shared/cowork/messageEdit';
+import type { CoworkLocalInput } from '../shared/cowork/inputAttachments';
+import type { CoworkMessageEditRequest } from '../shared/cowork/messageEdit';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
-import { containsPlanModePrompt } from '../shared/cowork/planMode';
+import {
+  containsPlanModePrompt,
+  CoworkCollaborationMode,
+  effectivePlanModeActive,
+  parsePlanSlashCommand,
+  PlanSlashCommandKind,
+} from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   CoworkSteerRejectReason,
+  type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../shared/cowork/steer';
 import { stripNullChars } from '../shared/cowork/text';
-import {
-  DataMigrationIpc,
-  type DataMigrationLastRestoreResult,
-  DataMigrationRestoreStatus,
-} from '../shared/dataMigration/constants';
+import type { DataMigrationLastRestoreResult } from '../shared/dataMigration/constants';
+import { DECISION_MODEL_CONFIG_STORE_KEY } from '../shared/decisionModel/constants';
 import { CompanionAnalyticsSource } from '../shared/desktopCompanion/analytics';
 import { getCompanionTaskPreview } from '../shared/desktopCompanion/results';
 import { DialogIpc } from '../shared/dialog/constants';
+import {
+  DSH_CHANNELS_READY_EVENT,
+  DSH_ECOSYSTEM_PARTITION,
+  DSH_POPO_PAIRING_EVENT,
+  DSH_PROFILE_DIR_NAME,
+  DSH_QUESTION_REQUEST_ID_PREFIX,
+  DshHostIpc,
+  DshOpsAction,
+  isDshApprovalRequestId,
+} from '../shared/dshEngine/hostConstants';
+import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   EnterpriseAccountIpcChannel,
   EnterpriseAccountMode,
@@ -161,6 +188,7 @@ import {
   EnterpriseQuotaMessageMetadataKey,
 } from '../shared/enterpriseAccount/constants';
 import { resolveEnterpriseQuotaError } from '../shared/enterpriseAccount/quotaError';
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
 import {
   HtmlShareAccessMode,
   type HtmlShareAccessMode as HtmlShareAccessModeValue,
@@ -172,8 +200,11 @@ import {
   HtmlShareStatus,
   type HtmlShareStatus as HtmlShareStatusValue,
 } from '../shared/htmlShare/constants';
+import { DEFAULT_IM_INSTANCE_ID } from '../shared/im/agentBinding';
+import { ImIpcChannel } from '../shared/im/constants';
+import { legacyWeixinAccountId } from '../shared/im/weixin';
 import { imageEditMessageMetadata } from '../shared/imageEditing/messageSnapshot';
-import { ImageEditingIpc, type ImageEditRequest } from '../shared/imageEditing/types';
+import { ImageEditingIpc, ImageEditOperation, type ImageEditRequest } from '../shared/imageEditing/types';
 import type {
   InstalledKitRecord,
   KitReference,
@@ -196,13 +227,22 @@ import {
   LocalWebServicesIpc,
 } from '../shared/localWebServices/constants';
 import { LogIpc } from '../shared/logExport/constants';
-import { ConfirmationBehavior, type MediaConfirmationCommand, MediaConfirmationGrant, MediaConfirmationKind, MediaConfirmationReason } from '../shared/media/confirmation';
-import { MEDIA_V2_TASKS_PATH, MediaDeliveryStatus, MediaProtocol, MediaTaskPhase, MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../shared/media/constants';
+import { McpAuthMode } from '../shared/mcp/auth';
+import { McpIpcChannel } from '../shared/mcp/constants';
+import { ConfirmationBehavior, MediaConfirmationGrant, MediaConfirmationKind, MediaConfirmationReason } from '../shared/media/confirmation';
+import { ImageProcessingOperation, MEDIA_V2_TASKS_PATH, MediaDeliveryStatus, MediaProtocol, MediaTaskPhase, MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../shared/media/constants';
 import { type MediaPreference, MediaType } from '../shared/media/defaultPolicy';
+import { MediaDefaultsProtocol } from '../shared/media/defaultPolicy';
 import { mediaServerFailureFields } from '../shared/media/usage';
 import { hasLayerDecompositionWarning } from '../shared/media/warnings';
 import { canonicalizeMediaModelId, HAPPYHORSE_1_1_MODEL_ID, mediaModelDisplayName } from '../shared/mediaModelAliases';
-import { isChatPresetSession, type ModelPresetId, parseModelPresetId } from '../shared/modelPresets/constants';
+import {
+  type AvailableModelPreset,
+  ModelPresetId,
+  modelPresetModelId,
+  parseModelPresetId,
+  parseModelPresetModelId,
+} from '../shared/modelPresets/constants';
 import {
   normalizeNotificationSettings,
   type NotificationSettings,
@@ -210,21 +250,25 @@ import {
   WaitingNotificationKind,
 } from '../shared/notifications/constants';
 import {
-  OpenClawConfigApplyPendingReason,
   OpenClawEngineIpc,
-  OpenClawEnginePhase,
-  OpenClawGatewayRepairErrorCode,
   OpenClawLoopbackRepairOutcome,
 } from '../shared/openclawEngine/constants';
-import { OpenClawRepairPhase, OpenClawRepairStage } from '../shared/openclawEngine/repair';
-import type { ProviderConfig } from '../shared/providers';
+import { OwnershipIpc } from '../shared/ownership/constants';
+import type { PptCoverRequest } from '../shared/pptCreation/cover';
 import {
+  canonicalizeDshProviderId,
+  ModelDiscoveryErrorCode,
   ModelRuntimeProfile,
   OpenClawProviderId,
   parseModelThinkingLevel,
   ProviderName,
 } from '../shared/providers';
-import { selectableContextWindows, userContextWindowSelection } from '../shared/providers/modelContextWindow';
+import {
+  isManualContextWindowSession,
+  selectableContextWindows,
+  userContextWindowSelection,
+} from '../shared/providers/modelContextWindow';
+import { CloudSyncDefaultPolicy, RemoteCommandKind, RemoteHistoryRestore, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState, RemoteSyncStatus } from '../shared/remote/constants';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentCreateNodeInput,
@@ -244,20 +288,28 @@ import {
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { openExternalSafe } from '../shared/shell/externalUrl';
+import { CoreSkillId } from '../shared/skills/constants';
 import { isUrlOnDomain } from '../shared/url/hostname';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME } from './appConstants';
-import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
+import {
+  createLocalFileProtocolResponse,
+  getLocalFileProtocolPath,
+  revalidateLocalFileProtocolStreams,
+} from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
+import { XLoginSession } from './browserXLogin/xLoginSession';
+import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
+import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
 import { MessageSpeechController } from './conversation/messageSpeechController';
 import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
 import { isScopedReview, ScopedReviewStore } from './conversation/scopedReview';
 import { bindCoworkTurnOutcomes } from './conversation/turnOutcomes';
-import { type CoworkForkContextMessage, type CoworkMessage, CoworkStore } from './coworkStore';
+import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { DesktopCompanionManager } from './desktopCompanion/desktopCompanionManager';
 import { CompanionLanguageClient } from './desktopCompanion/languageToolClient';
 import { CompanionQuickAnswerService } from './desktopCompanion/quickAnswerService';
@@ -282,13 +334,27 @@ import {
 import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
+import { DshImInboundHandler, type DshImInboundHandlerDeps, parseDshImInboundEvent } from './im/dshImInboundHandler';
+import { createFeishuHistoryToolProvider } from './im/feishuHistoryTool';
+import type { ImCommandExecutionContext } from './im/imCommandRouter';
+import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
+import {
+  buildImModelCatalogEntries,
+  type ImCustomProviderInput,
+  ImModelSourceKind,
+  type ImServerModelInput,
+} from './im/imModelCatalog';
 import {
   approvePairingCode,
   listPairingRequests,
   readAllowFromStore,
   rejectPairingRequest,
+  requestPopoPairing,
 } from './im/imPairingStore';
-import { pollNimQrLogin, startNimQrLogin } from './im/nimQrLoginService';
+import {
+  buildBrowserWebAudioDecodeScript,
+  transcribeImVoiceAttachment,
+} from './im/imVoiceTranscription';
 import type {
   DingTalkInstanceConfig,
   DiscordInstanceConfig,
@@ -300,53 +366,85 @@ import type {
   TelegramInstanceConfig,
   WecomInstanceConfig,
 } from './im/types';
+import { registerAccountMenuMoreHandlers } from './ipcHandlers/accountMenuMore';
 import { registerActivityIpcHandlers } from './ipcHandlers/activity';
+import { notifyAgentsChanged } from './ipcHandlers/agents';
 import { registerAgentHandlers } from './ipcHandlers/agents';
-import { registerAsrIpcHandlers } from './ipcHandlers/asr';
-import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
-import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
-import { isDecisionModelFeatureActive, registerDecisionModelHandlers } from './ipcHandlers/decisionModel/handlers';
+import { registerArtifactWorkspaceHandlers } from './ipcHandlers/artifactWorkspace';
 import {
-  ensureDshEngineReady,
-  reclaimOrphanedDshRuntimesOnStartup,
-  registerDshHandlers,
-  stopDshFeatureRuntimes,
-} from './ipcHandlers/dsh/handlers';
+  createAsrRealtimeWsOriginStripper,
+  createRealtimeAsrSession,
+  registerAsrIpcHandlers,
+} from './ipcHandlers/asr';
+import { registerAttachmentHandlers } from './ipcHandlers/attachments';
+import { registerAuthGateHandlers } from './ipcHandlers/authGate';
+import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerXLoginHandlers } from './ipcHandlers/browserXLogin/handlers';
+import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
+import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
+import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
+import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
+import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
+import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
+import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
+import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
+import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
+import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import {
+  createRestoreProgressWindowController,
+  registerDataMigrationHandlers,
+} from './ipcHandlers/dataMigration';
+import { readDecisionModelConfig, registerDecisionModelHandlers } from './ipcHandlers/decisionModel/handlers';
+import {
+  isAllowedDshEmbedWebviewUrl,
+  registerDshHostHandlers,
+} from './ipcHandlers/dshHost/handlers';
+import { registerWorkbenchHandlers } from './ipcHandlers/dshHost/workbenchHandlers';
 import { registerEnterpriseAccountHandlers } from './ipcHandlers/enterpriseAccount';
 import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { hasUnsafeMarkdownEdits, registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
-import { cancelAllMcpOAuthLogins, registerMcpHandlers } from './ipcHandlers/mcp';
-import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
-import { registerOpenClawUserConfigHandlers } from './ipcHandlers/openclawUserConfig/handlers';
+import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment, syncTdxEnvironment } from './ipcHandlers/mcp';
+import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
+import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
+import { registerOwnershipHandlers } from './ipcHandlers/ownership';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
-import { registerPluginHandlers } from './ipcHandlers/plugins';
+import { registerPptCreationHandlers } from './ipcHandlers/pptCreation';
+import { registerProviderModelDiscoveryHandlers } from './ipcHandlers/providerModelDiscovery';
+import { registerRemoteHandlers } from './ipcHandlers/remote/handlers';
+import { registerRemoteReadHandlers, sendRemoteReadEvent } from './ipcHandlers/remoteReads/handlers';
 import {
   getCronJobService,
   initCronJobServiceManager,
   initScheduledTaskHelpers,
   migrateScheduledTaskAnnounceJobs,
-  peekCronJobService,
   registerScheduledTaskHandlers,
 } from './ipcHandlers/scheduledTask';
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
 import { registerSubscriptionTrialIpcHandlers } from './ipcHandlers/subscriptionTrial';
+import { registerTerminalHandlers } from './ipcHandlers/terminal/handlers';
+import { registerWordPanelHandlers } from './ipcHandlers/wordPanel';
+import { LibraryFileAccessError, LibraryFileAccessPolicy } from './library/libraryFileAccess';
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
-import { AgentBrowserHost } from './libs/agentBrowserHost';
+import { AgentBrowserHost, forwardDshBrowserToolStart } from './libs/agentBrowserHost';
 import { showAgentBrowserHostMenu } from './libs/agentBrowserHostMenu';
+import { generateAgentDraft } from './libs/agentDraftGenerator';
 import {
   type CoworkAgentEngine,
   CoworkEngineRouter,
-  OpenClawRuntimeAdapter,
-  type PermissionResult,
+  CoworkRuntimeLifecycleEvent,
 } from './libs/agentEngine';
-import { prepareMessageEdit } from './libs/agentEngine/prepareMessageEdit';
+import { prepareMessageEdit, type PrepareMessageEditDeps } from './libs/agentEngine/prepareMessageEdit';
+import { getRetryableUserMessage } from './libs/agentEngine/prepareUnsentRetry';
+import { CoworkRuntimeDiagnosticEvent } from './libs/agentEngine/types';
 import { pickChangedAgentPersona, seedAgentPersonaFiles, writeAgentPersonaFiles } from './libs/agentPersonaFiles';
+import { createDshSettingsWriteLease } from './libs/agentSettingsConversation/runtime';
+import { assertAgentSettingsLocalWriteAllowed } from './libs/agentSettingsConversation/runtime';
 import {
   APP_QUIT_CONFIRMATION_STORE_KEY,
   appQuitConfirmationGate,
@@ -358,18 +456,31 @@ import { focusAppQuitDialog } from './libs/appQuitDialog';
 import { hideAppWindowsForQuit } from './libs/appQuitWindows';
 import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoordinator';
 import { AppUpdateGrayClient, type AppUpdateGraySession } from './libs/appUpdateGrayClient';
+import { attachArtifactBrowserWindowOpenHandler } from './libs/artifactBrowserWindowOpen';
 import { ArtifactFileWatcher } from './libs/artifactFileWatcher';
+import { CoworkAttachmentStageService } from './libs/attachments/coworkAttachmentStageService';
+import { readDshLocalFileAttachment } from './libs/attachments/dshLocalAttachmentReader';
+import { buildInitialStagedImagePreviews } from './libs/attachments/dshPromptAttachmentHelper';
+import { createElectronAttachmentImageEncoder } from './libs/attachments/electronImageEncoder';
+import {
+  createAuthRequiredIpcError,
+  evaluateAuthAccessState,
+  resolveAndPersistAuthAccessPolicy,
+} from './libs/authAccessPolicy';
 import { openBrowserLogin } from './libs/authBrowserLogin';
 import { AuthCallbackRouter } from './libs/authCallbackRouter';
+import { AuthGateLifecycleCoordinator } from './libs/authGateLifecycle';
 import { startAuthLocalCallback, stopAuthLocalCallback } from './libs/authLocalCallbackServer';
 import { AuthLoginAttempt } from './libs/authLoginAttempt';
 import {
+  type AuthFetch,
   AuthSessionManager,
+  AuthSessionRequestError,
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
-import { migrateBrowserDisplayModeToInApp } from './libs/browserDisplayModeMigration';
+import { migrateBrowserDisplayMode } from './libs/browserDisplayModeMigration';
 import { getResourceAnalyticsSalt } from './libs/capabilityUsage';
 import {
   clearServerModelMetadata,
@@ -377,6 +488,7 @@ import {
   getAllServerModelMetadata,
   getServerModelMetadata,
   isKnownPackageKimiK3ModelId,
+  listProviderSourceEntries,
   resolveAllEnabledProviderConfigs,
   resolveRawApiConfig,
   type ServerModelMetadataInput,
@@ -392,6 +504,7 @@ import {
   appendClientBannerVersion,
   fetchClientBanner,
 } from './libs/clientBannerRequest';
+import { resolveAndPersistCloudSyncDefaultPolicy } from './libs/cloudSyncDefaultPolicy';
 import {
   getCopilotLoopbackPort,
   startCopilotLoopbackProxy,
@@ -403,16 +516,26 @@ import {
   refreshCopilotTokenNow,
   setCopilotTokenState,
 } from './libs/copilotTokenManager';
+import {
+  enableLocalOnlyOwnedAgentsForCloudSync,
+  ensureNewSessionAgentCloudSync,
+} from './libs/cowork/agentCloudSyncOptIn';
+import { ensureContinuedSessionCloudSync } from './libs/cowork/continueCloudSyncOptIn';
+import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
+import { historyRecoveryToken } from './libs/cowork/historyRecovery';
+import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
+import { CoworkTurnErrorFallbackTracker } from './libs/cowork/turnErrorFallback';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
+import { normalizeCoworkSystemPrompt, requestsNoTodoUpdates } from './libs/coworkSystemPrompt';
 import {
   type CoworkTempJanitor,
   createCoworkTempJanitor,
   ensureCoworkTempGitignore,
   findCoworkTempRoot,
+  getLegacySqliteBackupDirs,
 } from './libs/coworkTempJanitor';
 import { CoworkTurnUsageService, type NativeTurnRuns } from './libs/coworkTurnUsage';
 import {
-  ensureElectronNodeShim,
   getElectronNodeRuntimePath,
 } from './libs/coworkUtil';
 import {
@@ -422,16 +545,9 @@ import {
   type CoworkWorkingDirectoryProblem,
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
-import {
-  assertDataMigrationSqliteSnapshotMatchesLiveSync,
-  buildDataMigrationBackupFileName,
-  consumeLastRestoreResultSync,
-  createMigrationArchive,
-  ensureTarGzFileName,
-  inspectMigrationArchive,
-  performDataMigrationRestoreSync,
-  performPendingDataMigrationRestoreSync,
-} from './libs/dataMigration/dataMigrationService';
+import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
+import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
+import { isDecisionModelActive } from './libs/decisionModelConfig';
 import { DesktopNotificationManager } from './libs/desktopNotificationManager';
 import { clearLegacyDevelopmentServerHttpCache } from './libs/developmentHttpCache';
 import {
@@ -439,30 +555,67 @@ import {
   DevelopmentProtocolSwitch,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
+import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
+import {
+  buildDshHostAgentSpecs,
+  resolveAllowedSkillIdsForTurn,
+  resolveHostCapabilitiesForAgent,
+} from './libs/dsh/dshAgentSync';
+import {
+  cleanupLegacyOpenClawDisposableCaches,
+  createSingleFlightAsyncTracker,
+  DshBootstrap,
+  type DshCompatEngineStatus,
+  runDeferredLegacyExperimentalDshCleanup,
+  runPreBootLegacyOpenClawMigration,
+} from './libs/dsh/dshBootstrap';
+import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
+import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
+import {
+  createDshDeliverFileProvider,
+  createDshDeliveryWitnessHandler,
+} from './libs/dsh/dshDeliverFileTool';
+import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
+import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
+import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
+import { resolveEffectiveDshReasoningEffort } from './libs/dsh/dshModelSelection';
+import {
+  findDshPluginModel,
+  parseRawProviderModelRef,
+} from './libs/dsh/dshPluginModelCatalog';
+import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
+import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
+import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
+import { workbenchOriginMatches } from './libs/dsh/workbenchPolicy';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
 import {
   getExpertStoreUrl,
   getHtmlSharePublicBaseUrl,
   getImageCreationExamplesUrl,
   getKitStoreUrl,
+  getMcpMarketplaceUrl,
   getPortalTasksUrl,
+  getPptCreationExamplesUrl,
   getServerApiBaseUrl,
   getSkillStoreUrl,
   refreshEndpointsTestMode,
 } from './libs/endpoints';
 import {
-  prepareEnterpriseOpenclawConfig,
   resolveEnterpriseConfigPath,
   syncEnterpriseConfig,
 } from './libs/enterpriseConfigSync';
 import { ExpertStore } from './libs/expertStore';
+import { ExternalBrowserHost } from './libs/externalBrowserHost';
 import { refreshFakeIpNetworkState } from './libs/fakeIpNetwork';
 import { fitImageBytesForModel } from './libs/fitImageForModel';
+import { isFixedWatermarkErase, watermarkEraseSource } from './libs/fixedImageWatermark';
+import { renderHtmlFilesOffscreen } from './libs/htmlOffscreenRenderer';
 import {
   createOfficePreviewSession,
   createPreviewSession,
   destroyPreviewSession,
   isPreviewServerUrl,
+  revalidatePreviewSessions,
   stopHtmlPreviewServer,
 } from './libs/htmlPreviewServer';
 import {
@@ -499,9 +652,8 @@ import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyf
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { shouldRejectNativeLibraryThumbnail } from './libs/libraryThumbnailValidation';
-import { configureLlmUsageContextResolver, configureUsageTitleReporter, getMediaUsageContext, reportUsageSessionTitle } from './libs/llmUsageContext';
+import { configureLlmUsageContextResolver, configureUsageTitleReporter, getMediaUsageContext, registerLlmUsageContext, reportUsageSessionTitle } from './libs/llmUsageContext';
 import {
-  resolveLobsterBrowserMcpCommand,
   resolveLobsterBrowserMcpStdioLaunch,
 } from './libs/lobsterBrowserMcpServer';
 import { createScreenScaleThumbnail, LocalImageThumbnails } from './libs/localImageThumbnails';
@@ -510,15 +662,23 @@ import { getLogExportEntries } from './libs/logExportEntries';
 import { MainLogReporter } from './libs/mainLogReporter';
 import {
   createDevelopmentMainWindowLoadRecovery,
+  createPackagedMainWindowLoadRecovery,
   type DevelopmentMainWindowLoadRecovery,
   MainWindowLoadErrorCode,
 } from './libs/mainWindowLoadRecovery';
+import { installMainWindowZoom, MAC_TRAFFIC_LIGHT_POSITION, scaleRendererCoordinates } from './libs/mainWindowZoom';
 import { formatPersistedImageLink, inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
 import { mediaConfirmationQuote } from './libs/mediaConfirmationRequests';
 import { MediaDownloadCoordinator } from './libs/mediaDownloadCoordinator';
 import { formatMediaLayerLines } from './libs/mediaLayers';
 import { compactMediaDetails, compactMessageMetadataMedia, mediaSourceKey } from './libs/mediaMetadataCompaction';
 import { migrateInlineMediaMetadata } from './libs/mediaMetadataMigration';
+import { MediaReferenceError, type MediaReferenceImageCodec } from './libs/mediaReferenceNormalizer';
+import {
+  buildMediaReferenceFailureGuidance,
+  MEDIA_IMAGE_EDIT_ALREADY_FAILED_MESSAGE,
+  resolveMediaGenerationParamsReferences,
+} from './libs/mediaReferenceResolver';
 import {
   MEDIA_INTENT_RETRY_WINDOW_MS,
   MediaTaskStore,
@@ -526,10 +686,20 @@ import {
 } from './libs/mediaTaskStore';
 import { MediaUsageAnalytics } from './libs/mediaUsageAnalytics';
 import { MediaUsageStore } from './libs/mediaUsageStore';
+import { MobileRemoteAccountFence, waitForCoworkAccount } from './libs/mobileRemoteAccountFence';
+import { buildMobileRemoteBridge } from './libs/mobileRemoteControl';
+import { resumeMobileRemoteOnWake } from './libs/mobileRemoteStartup';
+import {
+  getModelAuthProxyPort,
+  getModelAuthProxyTraceStats,
+  getModelAuthProxyUrl,
+  startModelAuthProxy,
+  stopModelAuthProxy,
+} from './libs/modelAuthProxy';
 import { modelContextWindowOwnerKey, registerModelContextWindowIpc, rememberedContextWindow } from './libs/modelContextWindows';
+import { buildPresetContextWindows } from './libs/modelPresetContext';
 import { createModelPresetClient, registerModelPresetIpc } from './libs/modelPresets';
-import { bindNativeRunUsageOwner, claimNativeRunTurnUsage, configureNativeUsageSessionTitleResolver, getNativeRunMediaUsageContext, recordNativeRunMediaTask } from './libs/nativeRunTurnUsage';
-import { deleteOpenClawAgent } from './libs/openclawAgentDeletion';
+import { bindNativeRunUsageOwner, claimNativeRunTurnUsage, configureNativeUsageSessionTitleResolver, getNativeRunMediaUsageContext, isNativeUsageSessionId, recordNativeRunMediaTask } from './libs/nativeRunTurnUsage';
 import {
   migrateAgentModelRefs,
   parsePrimaryModelRef,
@@ -539,59 +709,6 @@ import {
   shouldSyncServerModelConfig,
   syncServerModelConfigIfNeeded,
 } from './libs/openclawAgentModels';
-import { DEFAULT_MANAGED_AGENT_ID, extractAgentIdFromKey, OpenClawChannelSessionSync } from './libs/openclawChannelSessionSync';
-import { createOpenClawRepairBackupDirectory, OpenClawRepairFailure, pruneOpenClawRepairBackups, runOpenClawCompatibilityRepair, runOpenClawDoctorRepair } from './libs/openclawCompatibilityRepair';
-import { OpenClawModelRuntimeChange, resolveOpenClawModelRuntimeChange } from './libs/openclawConfigAdmission';
-import { createOpenClawConfigAutoRestoreHandler } from './libs/openclawConfigAutoRestore';
-import {
-  CONFIG_DELIVERY_FALLBACK_REASON_PREFIX,
-  DEFERRED_SYNC_REASON_PREFIX,
-  deliverOpenClawConfigToGateway,
-  isConfigDeliveryFallbackReason,
-  isPersistentConfigDeliveryFailure,
-  mergeDeferredGatewayRestartReason,
-  OpenClawConfigDeliveryMode,
-  type OpenClawConfigDeliveryResult,
-} from './libs/openclawConfigDelivery';
-import {
-  classifyAppConfigChange,
-  classifyCoworkConfigChange,
-  classifyImOpenClawConfigChange,
-  createStableConfigFingerprint,
-  OpenClawConfigImpact,
-  OpenClawConfigImpactReason,
-  removeImpactDecisionReasons,
-} from './libs/openclawConfigImpact';
-import {
-  ConfigDiagnosticErrorKind,
-  ConfigDiagnosticOutcome,
-  ConfigDiagnosticStage,
-  ConfigWorkloadState,
-  observeConfigRecovery,
-  writeConfigDiagnostic,
-} from './libs/openclawConfigObservation';
-import { isDeferredRestartSatisfied, OpenClawConfigRecovery } from './libs/openclawConfigRecovery';
-import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
-import {
-  type OpenClawConfigTarget,
-  persistOpenClawConfigTarget,
-  readOpenClawConfigRaw,
-  rebaseOpenClawConfigTarget,
-  sameOpenClawConfigContent,
-} from './libs/openclawConfigTarget';
-import { createDiskCleanupThrottle, isDiskCleanupStopped } from './libs/openclawDiskCleanupThrottle';
-import {
-  isOpenClawConfigStartupFailure,
-  OpenClawEngineManager,
-  OpenClawEngineManagerEvent,
-  type OpenClawEngineStatus,
-} from './libs/openclawEngineManager';
-import {
-  backupOpenClawConfig,
-  getOpenClawGatewayRepairBusyError,
-  preserveOpenClawConfigForStartupRecovery,
-} from './libs/openclawGatewayRepair';
-import { OpenClawImConfigRestartTracker } from './libs/openclawImConfigRestart';
 import {
   getCoworkParentSessionId,
   resolveCoworkSessionIdByOpenClawSessionKey,
@@ -599,38 +716,23 @@ import {
 } from './libs/openclawLocalSessionResolver';
 import { OPENCLAW_LOOPBACK_STATE_FILE, OpenClawLoopbackService, OpenClawLoopbackState } from './libs/openclawLoopbackState';
 import {
-  addMemoryEntry,
-  deleteMemoryEntry,
   ensureDefaultIdentity,
-  getMainAgentWorkspacePath,
-  migrateSqliteToMemoryMd,
   readBootstrapFile,
-  readMemoryEntries,
-  readMemoryFileRaw,
-  resolveMemoryFilePath,
-  searchMemoryEntries,
-  updateMemoryEntry,
   writeBootstrapFile,
-  writeMemoryFileRaw,
 } from './libs/openclawMemoryFile';
-import {
-  migrateLegacyOpenClawPluginInstalls,
-  OpenClawPluginInstallMigrationStatus,
-} from './libs/openclawPluginInstallMigration';
-import { readOpenClawRepairQuarantinedStoreCount } from './libs/openclawRepairPreflight';
-import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './libs/openclawSecretEnv';
-import {
-  getOpenClawTokenProxyPort,
-  getOpenClawTokenProxyTraceStats,
-  startOpenClawTokenProxy,
-  stopOpenClawTokenProxy,
-} from './libs/openclawTokenProxy';
-import { OpenClawUserConfigFailureOutcome, OpenClawUserConfigOverlay } from './libs/openclawUserConfigOverlay';
-import { runLegacyWeixinAllowFromMigration } from './libs/openclawWeixinPairingMigration';
-import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { collectOpenWithArgv, findBundledPathArg, OpenWithPathQueue } from './libs/openWithPathQueue';
+import { applyCoverMediaPolicy } from './libs/pptCoverPolicy';
+import { PptCreationStore } from './libs/pptCreationStore';
+import {
+  createProcessMemoryMonitor,
+  MemoryTelemetryTrigger,
+  type ProcessMemoryMonitor,
+} from './libs/processMemoryTelemetry';
+import { readProcessTreeMemory } from './libs/processTreeMemory';
+import { buildProviderSelection } from './libs/providerSelection';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
 import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
+import { ServerRouteContextTracker } from './libs/serverRouteContext';
 import { recordSessionModelChange } from './libs/sessionModelChange';
 import { SessionTitleGenerator } from './libs/sessionTitleGenerator';
 import { packageNodeServiceDeployment } from './libs/shareDeployment/nodeServiceDeploymentPackager';
@@ -654,8 +756,12 @@ import {
   ShareDeploymentAccessSyncOperation,
   ShareDeploymentOperationCoordinator,
 } from './libs/shareDeployment/shareDeploymentOperationCoordinator';
-import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
-import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
+import {
+  clearStartupAuthCache,
+  extractAuthCacheUserId,
+  readStartupAuthCache,
+  saveStartupAuthCachePatch,
+} from './libs/startupAuthCache';
 import {
   buildServerModelCapabilityHeaders,
   runStartupCacheWarmup,
@@ -664,16 +770,18 @@ import {
   applySystemProxyEnv,
   resolveSystemProxyUrlForTargets,
   restoreOriginalProxyEnv,
+  setSessionProxyModeWithTimeout,
   setSystemProxyEnabled,
 } from './libs/systemProxy';
 import { startUninstallAnalytics } from './libs/uninstallAnalytics';
 import { TaskUsageAnalytics } from './libs/usageAnalytics';
 import { type UsageTitleOutbox, UsageTitleSync } from './libs/usageTitleSync';
-import { getWebSearchBridgeFilePath, removeWebSearchBridgeFile, writeWebSearchBridgeFile } from './libs/webSearchBridgeFile';
 import { WebSearchHost } from './libs/webSearchHost';
 import { type LoopbackFirewallRepairResult, repairWindowsLoopbackFirewall } from './libs/windowsLoopbackFirewall';
 import { getLogFilePath, initLogger } from './logger';
-import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
+import { McpRuntime } from './mcp/mcpRuntime';
+import { createNeteaseMailDesktop } from './mcp/neteaseMail/desktop';
+import { WecomRecoveryStore } from './mcp/wecomRecovery';
 import {
   type AccountBoundValue,
   type AuthExchangeIntentSnapshot,
@@ -696,6 +804,7 @@ import { applyMediaDefaultParameters, MediaDefaultImageBudget } from './mediaDef
 import { MediaDefaultPolicyManager } from './mediaDefaultPolicyManager';
 import { imageConfirmationFailure, imageConfirmationQuestions, isMediaGenerationConfirmed } from './mediaGenerationConfirmation';
 import {
+  MediaGenerationAction,
   MediaGenerationGateReason,
   MediaGenerationTool,
   MediaSelectionMode,
@@ -717,12 +826,50 @@ import {
   loadOpenClawSessionPolicyConfig,
   saveOpenClawSessionPolicyConfig,
 } from './openclawSessionPolicy/store';
+import { OwnershipAssociationService } from './ownershipAssociation';
+import { OwnershipBatchAssociationService } from './ownershipBatchAssociation';
+import { ownershipOperationGate } from './ownershipOperationGate';
 import { registerRendererPermissionHandler } from './permissions/rendererPermission';
-import { patchEnabledNspClawguard } from './plugins/nspClawguardCompatibility';
-import { isHiddenUserPluginId } from './plugins/pluginManager';
-import type { SkillChangeBatch } from './skills/skillChangeDiagnostics';
+import {
+  assertImCommandSessionActor,
+  canUseAutomationSource,
+  imAutomationSourceId,
+} from './remote/automationOwnership';
+import { payloadHash, sameOwner } from './remote/canonical';
+import { captureDesktopInput, desktopInputCaptureEnabled, resolveStagedDesktopImages } from './remote/desktopInputMetadata';
+import { RemoteIdentityError } from './remote/installationIdentity';
+import { RemoteAccountTransition } from './remote/remoteAccountTransition';
+import { RemoteBridge } from './remote/remoteBridge';
+import { disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remote/remoteDisableIntent';
+import { recoverRemoteIdentity } from './remote/remoteIdentityRecovery';
+import { RemoteInitializationError, RemoteInitializationRecovery } from './remote/remoteInitialization';
+import { RemoteLocalGc } from './remote/remoteLocalGc';
+import { remoteNetworkBinaryDownload } from './remote/remoteNetworkProtocol';
+import { remoteNetworkTransport } from './remote/remoteNetworkTransport';
+import { RemoteOwnershipClaimProbe } from './remote/remoteOwnershipClaimProbe';
+import { remotePerformance, RemotePerformanceStage } from './remote/remotePerformanceLog';
+import { probeRemoteProfile } from './remote/remoteProfileProbe';
+import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
+import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
+import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
+import { logSettingsOpenFromRenderer } from './remote/remoteSettingsOpenLog';
+import { deferStartupHistory, releaseStartupHistory } from './remote/remoteStartup';
+import { recoverStartupHistory } from './remote/remoteStartupHistoryRecovery';
+import { readCloudSyncStartupPreference } from './remote/remoteStartupPreference';
+import { remoteLogMessage } from './remote/remoteSyncLog';
+import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
+import { assertRemoteExecutionPermit,currentRemoteExecution, SessionCommandService } from './remote/sessionCommandService';
+import { SessionDeletionService } from './remote/sessionDeletionService';
+import {
+  cleanupScheduledTaskStorageAsync,
+  loadScheduledTaskRetentionSettings,
+  measureScheduledTaskStorage,
+  resolveAndPersistScheduledTaskRetentionPolicy,
+  runPendingSqliteVacuum,
+  saveScheduledTaskRetentionSettings,
+  ScheduledTaskCleanupMode,
+} from './scheduledTask/scheduledTaskStorage';
 import { SkillManager } from './skills/skillManager';
-import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
   registerSkinElectronIntegration,
@@ -731,10 +878,13 @@ import {
 } from './skins';
 import { SqliteStore } from './sqliteStore';
 import { StartupProfiler } from './startupProfiler';
-import { SubagentMessageStore } from './subagentMessageStore';
-import { SubagentRunStore } from './subagentRunStore';
 import { createTray, destroyTray, updateTrayMenu, updateTrayReminder } from './trayManager';
-import { videoConfirmationFailure, videoConfirmationQuestions, videoConfirmationReferences } from './videoGenerationConfirmation';
+import {
+  createVideoReferenceImagePreview,
+  videoConfirmationFailure,
+  videoConfirmationQuestions,
+  videoConfirmationReferences,
+} from './videoGenerationConfirmation';
 import {
   AppWindowStoreKey,
   MIN_APP_WINDOW_HEIGHT,
@@ -745,6 +895,9 @@ import { createWindowStatePersistManager } from './windowStatePersist';
 
 protocol.registerSchemesAsPrivileged([
   {
+    // localfile:// serves media from anywhere on disk. Pages can show those files but not read
+    // their bytes only because the scheme is not CORS-enabled and does not bypass CSP: never add
+    // `corsEnabled` or `bypassCSP` here.
     scheme: ArtifactPreviewProtocol.LocalFile,
     privileges: {
       standard: true,
@@ -1821,27 +1974,9 @@ const buildAvailableOpenClawProviders = (): Record<string, { models: Array<{ id:
 const openClawConfigHasServerModels = (modelIds: string[]): boolean => {
   const normalizedModelIds = modelIds.map(modelId => modelId.trim()).filter(Boolean);
   if (normalizedModelIds.length === 0) return true;
-
-  try {
-    const configPath = getOpenClawEngineManager().getConfigPath();
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-      models?: {
-        providers?: Record<string, { models?: Array<{ id?: string }> }>;
-      };
-    };
-    const serverProviderModels = parsed.models?.providers?.[OpenClawProviderId.LobsteraiServer]?.models;
-    if (!Array.isArray(serverProviderModels)) return false;
-
-    const configuredModelIds = new Set(
-      serverProviderModels
-        .map(model => (typeof model.id === 'string' ? model.id.trim() : ''))
-        .filter(Boolean),
-    );
-    return normalizedModelIds.every(modelId => configuredModelIds.has(modelId));
-  } catch (error) {
-    console.debug('[Auth:getModels] OpenClaw config inspection failed; scheduling model sync.', error);
-    return false;
-  }
+  const available = buildAvailableOpenClawProviders()[OpenClawProviderId.LobsteraiServer]?.models ?? [];
+  const configuredModelIds = new Set(available.map(m => m.id.trim()).filter(Boolean));
+  return normalizedModelIds.every(modelId => configuredModelIds.has(modelId));
 };
 
 const normalizeOpenClawModelRef = (modelRef: string): string => {
@@ -2110,8 +2245,10 @@ configureUserDataPath();
 let startupDataMigrationRestoreResult: DataMigrationLastRestoreResult | null = null;
 try {
   startupDataMigrationRestoreResult = performPendingDataMigrationRestoreSync({
+    appDataPath: app.getPath('appData'), safeStorage,
     userDataPath: app.getPath('userData'),
     rollbackRootPath: path.join(app.getPath('appData'), `${APP_NAME}-migration-rollbacks`),
+    defaultWorkingDirectory: getDefaultCoworkProjectDirectory(),
   });
 } catch (error) {
   console.error('[DataMigration] pending restore failed before logger initialization:', error);
@@ -2255,9 +2392,36 @@ process.on('exit', code => {
 
 let store: SqliteStore | null = null;
 let coworkStore: CoworkStore | null = null;
-let openClawRuntimeAdapter: OpenClawRuntimeAdapter | null = null;
+let resolveVirtualModelPresetForSession:
+  | ((sessionId: string, presetId: ModelPresetId, persistBinding?: boolean | (() => void)) => Promise<string | null>)
+  | null = null;
+let resolveVirtualModelPresetForSync:
+  | ((presetId: ModelPresetId) => Promise<string | null>)
+  | null = null;
+let createRealtimeAsrSessionForIm:
+  | ((options?: AsrRealtimeSessionRequest) => Promise<AsrRealtimeSessionResult>)
+  | null = null;
+let imCommandModelBridge: {
+  hasAuth: () => boolean;
+  listPresets: () => Promise<AvailableModelPreset[]>;
+  loadServerModels: () => Promise<ImServerModelInput[]>;
+  choosePreset: (
+    sessionId: string,
+    presetId: ModelPresetId,
+    context: ImCommandExecutionContext,
+  ) => Promise<CoworkSession | null>;
+  patchSessionModel: (
+    sessionId: string,
+    rawModel: string,
+    context: ImCommandExecutionContext,
+  ) => Promise<CoworkSession>;
+} | null = null;
+
+let dshBootstrap: DshBootstrap | null = null;
+let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
+let externalBrowserHost: ExternalBrowserHost | null = null;
 let webSearchHost: WebSearchHost | null = null;
 let browserCredentialService: BrowserCredentialService | null = null;
 let browserCredentialApprovalService: BrowserCredentialApprovalService | null = null;
@@ -2266,23 +2430,58 @@ let mcpRuntime: McpRuntime | null = null;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
+let imInboundHandler: DshImInboundHandler | undefined;
+let prepareImMediaTurn: DshImInboundHandlerDeps['prepareMediaTurn'];
 let storeInitPromise: Promise<SqliteStore> | null = null;
-let sqliteBackupManager: SqliteBackupManager | null = null;
-let openClawEngineManager: OpenClawEngineManager | null = null;
-let openClawConfigSync: OpenClawConfigSync | null = null;
-let openClawUserConfigOverlay: OpenClawUserConfigOverlay | null = null;
-let openClawBootstrapPromise: Promise<OpenClawEngineStatus> | null = null;
 let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
-let openClawStatusForwarderBound = false;
 let coworkRuntimeForwarderBound = false;
-let memoryMigrationDone = false;
+const coworkTurnErrorFallback = new CoworkTurnErrorFallbackTracker();
 let preventSleepBlockerId: number | null = null;
+let remoteSessionCommands: SessionCommandService | null = null;
+let remoteSettingsController: RemoteSettingsController | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
 let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
 let mainLogReporter: MainLogReporter | null = null;
 let libraryIndexService: LibraryIndexService | null = null;
+let prepareRemoteFileRun: ((sessionId: string, cwd: string) => Promise<void>) | null = null;
+let captureRemoteDeliveryFileAccess: ((filePath: string) => { assertAllowed(): void }) | null = null;
 let unsubscribeLibrarySessionChanges: (() => void) | null = null;
+let resolvedAuthAccessPolicy: AuthAccessPolicy = AuthAccessPolicy.LoginRequired;
+let resolvedCloudSyncDefaultPolicy: CloudSyncDefaultPolicy = CloudSyncDefaultPolicy.LegacyDefaultOff;
+let lastAuthGateSessionChangeReason: AuthSessionChangeReason | null = null;
+let authGateLifecycle: AuthGateLifecycleCoordinator | null = null;
+
+const getAuthAccessState = (): AuthAccessState => {
+  if (!store) {
+    const loginRequired = resolvedAuthAccessPolicy === AuthAccessPolicy.LoginRequired;
+    return {
+      policy: resolvedAuthAccessPolicy,
+      loginRequired,
+      blocked: loginRequired,
+      reason: loginRequired ? AuthGateReason.FirstRun : null,
+    };
+  }
+  const enterpriseConfig = store.get<{ ui?: Record<string, string> }>('enterprise_config');
+  return evaluateAuthAccessState({
+    policy: resolvedAuthAccessPolicy,
+    enterpriseLoginHidden: enterpriseConfig?.ui?.login === 'hide',
+    hasCredentials: Boolean(store.get('auth_tokens')),
+    lastSessionChangeReason: lastAuthGateSessionChangeReason,
+    privacyAgreed: store.get<boolean>('privacy_agreed') === true,
+  });
+};
+
+const isAuthGateBlocked = (): boolean => getAuthAccessState().blocked;
+
+const emitAuthAccessStateChanged = (): void => {
+  const nextState = getAuthAccessState();
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) {
+      window.webContents.send(AuthIpcChannel.AccessStateChanged, nextState);
+    }
+  }
+};
 
 function setPreventSleepBlockerEnabled(enabled: boolean): void {
   if (enabled) {
@@ -2334,32 +2533,426 @@ const isAppQuitConfirmationEnabled = (): boolean => {
   }
 };
 
-// Resolved once initApp has written the first complete OpenClaw config. A
-// gateway spawned earlier would load a config the next sync changes and then
-// need a restart right after launch.
-let resolveOpenClawStartupConfigReady: () => void = () => {};
-const openClawStartupConfigReady = new Promise<void>((resolve) => {
-  resolveOpenClawStartupConfigReady = resolve;
+const neteaseMailDesktop = createNeteaseMailDesktop({
+  getRuntime: () => getMcpRuntime(), getStore: () => getCoworkStore(),
+  getManager: () => dshBootstrap?.mcpOAuthManager ?? null,
+  getAdapter: () => dshBootstrap?.runtimeAdapter,
+  sync: options => syncOpenClawConfig(options),
 });
 
-const getOpenClawEngineManager = (): OpenClawEngineManager => {
-  if (!openClawEngineManager) {
-    openClawEngineManager = new OpenClawEngineManager();
-    openClawEngineManager.setStartupPrerequisite(() => openClawStartupConfigReady);
+const getDshBootstrap = (): DshBootstrap => {
+  if (!dshBootstrap) {
+    const userDataDir = app.getPath('userData');
+    const storeInstance = getCoworkStore();
+    dshBootstrap = new DshBootstrap({
+      resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
+      toolProviders: [
+        createFeishuHistoryToolProvider(
+          sessionId => imInboundHandler?.getFeishuHistory(sessionId),
+          () => getDshBootstrap().channelsBridge,
+        ),
+        createDshRemoteAgentSettingsProvider(),
+        createDshBrowserCredentialProvider({
+          session: id => canViewCoworkSession(id) ? getCoworkStore().getSession(id, 0) : null,
+          turnSignal: id => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(id),
+          execute: (request, sessionId) => getAgentBrowserHost().handleToolRequest(request, sessionId),
+        }),
+        neteaseMailDesktop.host,
+        createDshMediaGenerationProvider(
+          request => getMcpRuntime().executeMediaGeneration(request),
+          sessionId => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(sessionId),
+        ),
+        createDshSkillInstallProvider({
+          manager: () => getSkillManager(),
+          session: id => {
+            const session = storeInstance.getSession(id, 0);
+            return session ? { cwd: session.cwd, userMessage: storeInstance.getLatestUserMessage(id)?.content } : null;
+          },
+          ask: getMcpRuntime().askUserInternal.bind(getMcpRuntime()),
+        }),
+        createDshAgentRulesProvider({
+          getAgent: agentId => getAgentManager().getAgent(agentId),
+          updateAgent: (agentId, updates) => getAgentManager().updateAgent(agentId, updates),
+          resolveWorkspaceDir: agentId => getDshBootstrap().memoryService.getAgentWorkspaceDir(agentId),
+          onAgentUpdated: () => {
+            syncOpenClawConfig({ reason: 'agent-rules-updated' }).catch(err => {
+              console.error('[DshBootstrap] config sync after agent-rules-updated failed:', err);
+            });
+            for (const win of BrowserWindow.getAllWindows()) {
+              if (!win.isDestroyed()) {
+                win.webContents.send(AgentIpcChannel.Changed);
+              }
+            }
+          },
+        }),
+        createDshDecisionToolProvider({
+          getConfig: () => readDecisionModelConfig(getStore()),
+          fetch: (url, init) => session.defaultSession.fetch(url, init),
+        }),
+        createDshHtmlRenderProvider({
+          resolveAllowedRoots: ({ coworkSessionId, agentId }) => {
+            const roots: string[] = [];
+            const coworkSession = coworkSessionId ? storeInstance.getSession(coworkSessionId, 0) : null;
+            if (coworkSession?.cwd) roots.push(coworkSession.cwd);
+            roots.push(path.join(userDataDir, 'workspaces', agentId || 'main'));
+            return roots;
+          },
+          render: (jobs, signal) => renderHtmlFilesOffscreen(jobs, signal),
+        }),
+        createDshDeliverFileProvider({
+          remote: storeInstance.remote,
+          getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+          getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+          getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
+          isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          access: filePath => {
+            if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+            return captureRemoteDeliveryFileAccess(filePath);
+          },
+        }),
+      ],
+      deliveryWitnessHandler: createDshDeliveryWitnessHandler({
+        remote: storeInstance.remote,
+        getSessionCwd: id => storeInstance.getSession(id, 0)?.cwd ?? null,
+        getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
+        isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+        access: filePath => {
+          if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
+          return captureRemoteDeliveryFileAccess(filePath);
+        },
+      }),
+      webSearchHandler: ({ query, maxResults, signal }) => (
+        getWebSearchHost().search({ query, maxResults }, signal)
+      ),
+      userDataDir,
+      db: getStore().getDatabase(),
+      skillsDir: path.join(userDataDir, 'SKILLs'),
+      emailConfigDir: getSkillManager().getEmailConfigDir(),
+      reconcileSession: async id => await remoteSessionCommands?.reconcileSession(id) ?? false,
+      coworkStore: {
+        runSessionTransaction: operation => storeInstance.runSessionTransaction(operation),
+        remote: storeInstance.remote,
+        remoteCreationOwner: () => storeInstance.remoteCreationOwner(),
+        desktopStopRoute: getServerApiBaseUrl,
+        agentOwnership: storeInstance.agentOwnership,
+        messageEdits: storeInstance.messageEdits,
+        messageVersions: storeInstance.messageVersions,
+        getSession: (sessionId, messageLimit) => storeInstance.getSession(sessionId, messageLimit),
+        getSessionIdByClaudeSessionId: claudeSessionId => storeInstance.getSessionIdByClaudeSessionId(claudeSessionId),
+        getLatestUserMessage: sessionId => storeInstance.getLatestUserMessage(sessionId),
+        getTranscriptPageRows: storeInstance.getTranscriptPageRows.bind(storeInstance),
+        getMessage: (sessionId, messageId) => storeInstance.getMessage(sessionId, messageId),
+        hasStoredMessage: (messageId) => storeInstance.hasStoredMessage(messageId),
+        suppressLegacyDshReimport: (dshSessionId, messageIds, sessionId) => (
+          storeInstance.suppressLegacyDshReimport(dshSessionId, messageIds, sessionId)
+        ),
+        getMaxMessageTimestamp: sessionId => storeInstance.getMaxMessageTimestamp(sessionId),
+        listAgents: () => storeInstance.listVisibleAgents(storeInstance.remoteCreationOwner()),
+        createSession: (
+          title,
+          cwd,
+          systemPrompt,
+          executionMode,
+          activeSkillIds,
+          agentId,
+          modelOverride,
+          options,
+        ) => storeInstance.createSession(
+          title,
+          cwd,
+          systemPrompt,
+          executionMode,
+          activeSkillIds,
+          agentId,
+          modelOverride,
+          options,
+        ),
+        addMessage: (...args) => storeInstance.addMessage(...args),
+        addExternalMessage: (sessionId, message, timestamp, options) => (
+          storeInstance.addMessage(sessionId, message, timestamp, options)
+        ),
+        updateMessageContent: (sessionId, messageId, content, metadata) => {
+          storeInstance.updateMessage(sessionId, messageId, { content, ...(metadata ? { metadata } : {}) });
+        },
+        finalizeStreamingMessages: storeInstance.finalizeStreamingMessages.bind(storeInstance),
+        deleteMessage: (sessionId, messageId) => storeInstance.deleteMessage(sessionId, messageId),
+        updateSession: (sessionId, updates) => {
+          storeInstance.updateSession(sessionId, updates);
+        },
+        updateExternalSession: (sessionId, updates, options) => {
+          storeInstance.updateSession(sessionId, updates, options);
+        },
+        getContinuityCapsule: sessionId => storeInstance.getContinuityCapsule(sessionId),
+        forkSession: options => storeInstance.forkSession(options),
+        prepareScheduledTaskSession: options => storeInstance.prepareScheduledTaskSession(options),
+        getScheduledRunSummary: (sessionId, runId) => storeInstance.getScheduledRunSummary(sessionId, runId),
+        evictLocalSessions: ids => storeInstance.evictLocalSessions(ids),
+      },
+      getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+      getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
+      attachmentStageService: getAttachmentStageService(),
+      resolveModelSelection: async (sessionId, override, thinkingLevelOverride, persistPresetBinding, clearStoredModel) => {
+        const session = storeInstance.getSession(sessionId, 0);
+        const agent = session?.agentId ? storeInstance.getAgent(session.agentId) : undefined;
+        const sessionModel = clearStoredModel ? undefined : session?.modelOverride;
+        const explicit = explicitAgentModelSelection(agent);
+        const agentModel = explicit?.model;
+        const ref = override?.trim() || sessionModel?.trim() || agentModel?.trim() || resolveDefaultAgentModelRef();
+        const normalizedAgentRef = agentModel?.trim() ? normalizeOpenClawModelRef(agentModel.trim()) : '';
+        const normalized = normalizeOpenClawModelRef(ref);
+        const inheritAgentThinkingLevel = !override?.trim()
+          && (!sessionModel?.trim() || !normalizedAgentRef || normalized === normalizedAgentRef);
+        const effectiveAgentThinkingLevel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
+          ? agent.thinkingLevel
+          : storeInstance.getAgent(AgentId.Main)?.thinkingLevel;
+
+        // Pass through third-party DSH plugin models (e.g. `our-free-model/...`)
+        // verbatim without rewriting provider IDs or falling back to paid plan models.
+        const rawParsed = parseRawProviderModelRef(ref);
+        if (rawParsed && rawParsed.providerId !== OpenClawProviderId.LobsteraiServer) {
+          const hostManager = getDshBootstrap().hostManager;
+          const syncedIds = hostManager.getSyncedProviderIds();
+          const canonicalRawProvider = canonicalizeDshProviderId(rawParsed.providerId);
+          const isLobsterSyncedProvider = syncedIds.has(rawParsed.providerId) || syncedIds.has(canonicalRawProvider);
+          if (hostManager.isReady() && !isLobsterSyncedProvider) {
+            let pluginSnapshot = await hostManager.listPluginModels();
+            let matchedPluginModel = findDshPluginModel(
+              pluginSnapshot,
+              rawParsed.providerId,
+              rawParsed.modelId,
+            );
+            if (!matchedPluginModel) {
+              pluginSnapshot = await hostManager.listPluginModels({ forceRefresh: true });
+              matchedPluginModel = findDshPluginModel(
+                pluginSnapshot,
+                rawParsed.providerId,
+                rawParsed.modelId,
+              );
+            }
+            if (matchedPluginModel) {
+              const reasoningEffort = resolveEffectiveDshReasoningEffort({
+                providerId: matchedPluginModel.providerId,
+                overrideThinkingLevel: thinkingLevelOverride,
+                sessionThinkingLevel: session?.thinkingLevel,
+                agentThinkingLevel: effectiveAgentThinkingLevel,
+                inheritAgentThinkingLevel,
+              });
+              return {
+                provider: matchedPluginModel.providerId,
+                model: matchedPluginModel.id,
+                ...(reasoningEffort ? { reasoningEffort } : {}),
+                isDshPluginModel: true,
+              };
+            }
+            if (
+              hostManager.isKnownPluginModelProvider(rawParsed.providerId)
+              || hostManager.hasSyncedProviders()
+            ) {
+              throw new Error(
+                t('dshPluginModelUnavailable', {
+                  model: `${rawParsed.providerId}/${rawParsed.modelId}`,
+                }),
+              );
+            }
+          }
+        }
+
+        const parsed = parsePrimaryModelRef(normalized);
+        let selection: { provider: string; model: string } | null = null;
+        if (parsed) {
+          selection = {
+            provider: canonicalizeDshProviderId(parsed.providerId),
+            model: parsed.modelId,
+          };
+        } else {
+          const raw = resolveRawApiConfig();
+          if (raw.config?.model && raw.providerMetadata?.providerName) {
+            selection = {
+              provider: canonicalizeDshProviderId(raw.providerMetadata.providerName),
+              model: raw.config.model,
+            };
+          }
+        }
+        if (!selection) return null;
+
+        let effectivePresetId: ModelPresetId | undefined = clearStoredModel ? undefined : session?.modelPresetId ?? undefined;
+
+        // Resolve virtual LobsterAI Plan presets (yd-fast / yd-ultra) to their
+        // concrete backing model via `/api/models/<id>/resolve`, matching
+        // desktop chat preset selection so IM and scheduled-task turns never
+        // send raw virtual model IDs to `/api/proxy/v1/chat/completions`.
+        if (selection.provider === OpenClawProviderId.LobsteraiServer) {
+          const presetId = parseModelPresetModelId(selection.model);
+          if (presetId) {
+            effectivePresetId = presetId;
+            if (resolveVirtualModelPresetForSession) {
+              try {
+                const resolvedModelId = await resolveVirtualModelPresetForSession(
+                  sessionId,
+                  presetId,
+                  persistPresetBinding ?? !override?.trim(),
+                );
+                if (resolvedModelId) {
+                  selection = { provider: OpenClawProviderId.LobsteraiServer, model: resolvedModelId };
+                }
+              } catch (error) {
+                console.warn(`[DSH] Failed to resolve virtual model preset "${selection.model}" for session ${sessionId}:`, error);
+              }
+            }
+          }
+        }
+
+        const serverMeta = selection.provider === OpenClawProviderId.LobsteraiServer
+          ? getServerModelMetadata(selection.model)
+          : undefined;
+        const reasoningEffort = resolveEffectiveDshReasoningEffort({
+          providerId: selection.provider,
+          modelMetadata: serverMeta,
+          overrideThinkingLevel: thinkingLevelOverride,
+          sessionThinkingLevel: session?.thinkingLevel,
+          agentThinkingLevel: effectiveAgentThinkingLevel,
+          inheritAgentThinkingLevel,
+        });
+        const isPlanProvider = selection.provider === OpenClawProviderId.LobsteraiServer;
+        const effectiveContextWindow = isPlanProvider
+          ? (
+            (typeof session?.contextWindowOverride === 'number' && session.contextWindowOverride > 0
+              ? session.contextWindowOverride
+              : undefined)
+            ?? (effectivePresetId && typeof serverMeta?.presetContextWindows?.[effectivePresetId] === 'number'
+              ? serverMeta.presetContextWindows[effectivePresetId]!
+              : undefined)
+          )
+          : undefined;
+
+        const configuredSupportsImage = typeof serverMeta?.supportsImage === 'boolean'
+          ? serverMeta.supportsImage
+          : (() => {
+            for (const providerCfg of resolveAllEnabledProviderConfigs()) {
+              if (canonicalizeDshProviderId(providerCfg.providerName) !== selection.provider) continue;
+              const matched = providerCfg.models.find(m => m.id === selection.model);
+              if (typeof matched?.supportsImage === 'boolean') return matched.supportsImage;
+            }
+            return undefined;
+          })();
+
+        return {
+          provider: selection.provider,
+          model: selection.model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(effectivePresetId ? { modelPresetId: effectivePresetId } : {}),
+          ...(effectiveContextWindow ? { contextWindow: effectiveContextWindow } : {}),
+          ...(typeof configuredSupportsImage === 'boolean' ? { supportsImage: configuredSupportsImage } : {}),
+        };
+      },
+      resolveAllowedSkillIds: (_sessionId, agentId, optionSkillIds) => {
+        const agent = agentId && agentId !== AgentId.Main
+          ? getAgentManager().getAgent(agentId)
+          : undefined;
+        return resolveAllowedSkillIdsForTurn({
+          agentId,
+          agentSkillIds: agent?.skillIds,
+          optionSkillIds,
+        });
+      },
+      resolveAgentHostCapabilities: (agentId) => {
+        if (!agentId || agentId === AgentId.Main) return [];
+        const agent = getAgentManager().getAgent(agentId);
+        return resolveHostCapabilitiesForAgent(agent);
+      },
+      onCapabilityUsed: ({ kind, itemId }) => {
+        try {
+          let resolvedId = itemId;
+          if (kind === CleanupCapabilityKind.McpServer) {
+            const normalized = itemId.trim().toLowerCase();
+            const match = getMcpRuntime().getStore().listServers().find((srv) => {
+              const nameNorm = srv.name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+              return srv.id.toLowerCase() === normalized
+                || srv.name.trim().toLowerCase() === normalized
+                || nameNorm === normalized;
+            });
+            if (!match) return;
+            resolvedId = match.id;
+          }
+          getCapabilityUsageStore().recordUsage(kind, resolvedId);
+        } catch {
+          // Non-fatal diagnostic tracking.
+        }
+      },
+      waitForMcpConnections: signal => getMcpRuntime().waitForPendingLaunchConnections(signal),
+      instanceId: getStore().get<string>('installation_uuid') ?? undefined,
+      ecosystemWindowTitle: t('dshEcosystemTitle'),
+      mcpOAuthFetcher: (url, init) => session.defaultSession.fetch(url, init),
+      onStatusChange: (compatStatus) => {
+        forwardOpenClawStatus(compatStatus);
+      },
+      onSideChatTurnFinished: (event) => {
+        settleSideChatTurnUsage(event);
+      },
+      onRegisterExternalTurnUsage: ({ traceId, coworkSessionId, userMessage, title }) => {
+        registerLlmUsageContext(traceId, coworkSessionId, userMessage, {
+          ...(title ? { title } : {}),
+        });
+      },
+      onSettleExternalTurnUsage: (coworkSessionId) => {
+        settleCoworkTurnUsage(coworkSessionId);
+      },
+    });
+    syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
+    syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
+    // A legacy OAuth App token has broader repository access than a GitHub App installation.
+    for (const server of getMcpRuntime().getStore().listServers()) {
+      if (server.registryId !== 'connector-github') continue;
+      const token = dshBootstrap.mcpOAuthManager.getToken(server.id);
+      if (token && !token.githubAppSlug) dshBootstrap.mcpOAuthManager.deleteToken(server.id);
+    }
+    dshBootstrap.hostManager.on('connectionChange', () => {
+      if (dshBootstrap?.hostManager.getDisconnectedAt() !== null) {
+        void processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+      }
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
+      }
+    });
+    dshBootstrap.hostManager.on('pluginInstallState', (progress: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginInstallState, progress);
+      }
+    });
+    dshBootstrap.hostManager.on('pluginInstallLog', (chunk: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginInstallLog, chunk);
+      }
+    });
+    dshBootstrap.hostManager.on('pluginUpdateState', (progress: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginUpdateState, progress);
+      }
+    });
+    dshBootstrap.hostManager.on('pluginsChanged', (change: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginsChanged, change);
+      }
+    });
+    wireCoworkSideChatEvents(dshBootstrap.sideChatManager, canViewCoworkSession);
   }
-  return openClawEngineManager;
+  return dshBootstrap;
 };
 
 let openClawLoopbackState: OpenClawLoopbackState | null = null;
 const getOpenClawLoopbackState = (): OpenClawLoopbackState => {
   if (!openClawLoopbackState) {
     openClawLoopbackState = new OpenClawLoopbackState(
-      path.join(app.getPath('userData'), 'openclaw', OPENCLAW_LOOPBACK_STATE_FILE),
+      path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME, OPENCLAW_LOOPBACK_STATE_FILE),
       app.getVersion(),
     );
   }
   return openClawLoopbackState;
 };
+
+let browserBridgeGeneration = crypto.randomUUID();
+const currentBrowserBridgeBinding = (): string => `${browserBridgeGeneration}:${getBrowserWebAccessConfig().displayMode}`;
+const getBrowserAccountScope = (): string => payloadHash([normalizePublicationRoute(getServerApiBaseUrl()), getCoworkStore().remoteCreationOwner()]);
 
 const getBrowserCredentialService = (): BrowserCredentialService => {
   if (!browserCredentialService) {
@@ -2368,6 +2961,7 @@ const getBrowserCredentialService = (): BrowserCredentialService => {
       safeStorage,
       process.platform,
       getStore(),
+      getBrowserAccountScope(),
     );
   }
   return browserCredentialService;
@@ -2390,15 +2984,13 @@ const getBrowserCredentialApprovalService = (): BrowserCredentialApprovalService
 const getAgentBrowserHost = (): AgentBrowserHost => {
   if (!agentBrowserHost) {
     agentBrowserHost = new AgentBrowserHost({
+      partition: `${AgentBrowserPartition.Default}-${getBrowserAccountScope()}`,
+      createXLogin: process.platform === 'darwin'
+        ? deps => new XLoginSession(path.join(app.getPath('userData'), 'browser-x', getBrowserAccountScope()), deps)
+        : undefined,
       getMainWindow: () => mainWindow,
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
-      useSystemProxy: () => {
-        const appConfig = getStore().get<AppConfigSettings>('app_config');
-        const browserConfig = normalizeBrowserWebAccessConfig(appConfig?.browserWebAccess);
-        return getUseSystemProxyFromConfig(appConfig)
-          && browserConfig.followGlobalProxy
-          && browserConfig.networkMode === BrowserNetworkMode.ProxyCompatible;
-      },
+      useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
       emitState: event => {
         for (const window of BrowserWindow.getAllWindows()) {
           if (!window.isDestroyed()) {
@@ -2419,11 +3011,32 @@ const getAgentBrowserHost = (): AgentBrowserHost => {
   return agentBrowserHost;
 };
 
+const getBrowserWebAccessConfig = () => normalizeBrowserWebAccessConfig(
+  getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
+);
+
+const getExternalBrowserHost = (): ExternalBrowserHost => {
+  externalBrowserHost ??= new ExternalBrowserHost({
+    profilePath: path.join(app.getPath('userData'), 'external-browser'),
+    getConfig: getBrowserWebAccessConfig,
+    useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
+  });
+  return externalBrowserHost;
+};
+
+const isWebSearchSkillEnabled = (): boolean => {
+  try {
+    return getSkillManager().isSkillEnabled('web-search');
+  } catch {
+    return true;
+  }
+};
+
 const getWebSearchHost = (): WebSearchHost => {
   if (!webSearchHost) {
     webSearchHost = new WebSearchHost({
-      getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       getPageContext: () => getAgentBrowserHost().getBackgroundPageContext(),
+      isSkillEnabled: isWebSearchSkillEnabled,
     });
   }
   return webSearchHost;
@@ -2475,12 +3088,12 @@ const getMainLogReporter = (): MainLogReporter => {
 const dshUsageTelemetry = new DshUsageTelemetry({
   getReporter: getMainLogReporter,
   getProxyBaseUrl: () => {
-    const port = getOpenClawTokenProxyPort();
+    const port = getModelAuthProxyPort();
     return port ? `http://127.0.0.1:${port}/v1` : null;
   },
 });
 
-const forwardOpenClawStatus = (status: OpenClawEngineStatus): void => {
+const forwardOpenClawStatus = (status: DshCompatEngineStatus): void => {
   desktopCompanionManager?.setEnginePhase(status.phase);
   const windows = BrowserWindow.getAllWindows();
   windows.forEach(win => {
@@ -2488,83 +3101,17 @@ const forwardOpenClawStatus = (status: OpenClawEngineStatus): void => {
     try {
       win.webContents.send(OpenClawEngineIpc.OnProgress, status);
     } catch (error) {
-      console.error('Failed to forward OpenClaw engine status:', error);
+      console.error("Failed to forward engine status:", error);
     }
   });
-};
-
-const handleOpenClawConfigAutoRestore = createOpenClawConfigAutoRestoreHandler({
-  isShuttingDown: () => isQuitting || isDataMigrationRestoreInProgress,
-  resync: reason => {
-    void syncOpenClawConfig({ reason }).then(result => {
-      if (!result.success) {
-        console.warn(`[OpenClaw] Config resync after gateway auto-restore failed: ${result.error ?? 'unknown error'}`);
-      }
-    });
-  },
-});
-
-/**
- * A config OpenClaw rejects with user overrides applied is retried without
- * them; one that fails without them as well gets them back.
- */
-const recoverFromUserConfigOverlayFailure = (
-  outcome: OpenClawUserConfigFailureOutcome,
-  options: { restartGateway: boolean },
-): void => {
-  if (outcome === OpenClawUserConfigFailureOutcome.None) return;
-  if (isQuitting || isDataMigrationRestoreInProgress) return;
-  const reason = outcome === OpenClawUserConfigFailureOutcome.Suspended
-    ? 'user-config-overlay-suspended'
-    : 'user-config-overlay-restored';
-  void (async (): Promise<void> => {
-    // Let a startup attempt that is still unwinding finish first.
-    await openClawBootstrapPromise?.catch((): null => null);
-    const result = await syncOpenClawConfig({ reason });
-    if (!result.success) {
-      console.warn(`[OpenClawUserOverlay] Config sync after ${outcome} overrides failed: ${result.error ?? 'unknown error'}`);
-    }
-    // A gateway that refused to start gets one attempt without the overrides.
-    if (options.restartGateway && outcome === OpenClawUserConfigFailureOutcome.Suspended
-      && !isQuitting && !openClawManualRepairActive) {
-      await getOpenClawEngineManager().restartGateway(reason, { retryBlocked: true });
-    }
-  })().catch((error: unknown) => {
-    console.error('[OpenClawUserOverlay] Recovery after a rejected config failed:', error);
-  });
-};
-
-const handleOpenClawUserConfigEngineStatus = (status: OpenClawEngineStatus): void => {
-  // Nothing to attribute before the first render created the overlay.
-  if (!openClawUserConfigOverlay) return;
-  if (status.phase === OpenClawEnginePhase.Running) {
-    openClawUserConfigOverlay.handleConfigAccepted();
-    return;
-  }
-  if (status.phase !== OpenClawEnginePhase.Error || openClawManualRepairActive) return;
-  if (!isOpenClawConfigStartupFailure(status.message)) return;
-  recoverFromUserConfigOverlayFailure(
-    openClawUserConfigOverlay.handleConfigFailure(status.message),
-    { restartGateway: true },
-  );
 };
 
 const bindOpenClawStatusForwarder = (): void => {
-  if (openClawStatusForwarderBound) return;
-  const manager = getOpenClawEngineManager();
-  manager.on('status', status => {
-    forwardOpenClawStatus(status);
-    handleOpenClawUserConfigEngineStatus(status);
-  });
-  manager.on('configAutoRestored', handleOpenClawConfigAutoRestore);
-  // Load the gateway client while the gateway boots, off the ready-to-handshake path.
-  manager.on(OpenClawEngineManagerEvent.GatewayLoadingConfig, () => openClawRuntimeAdapter?.prewarmGatewayClient());
-  openClawStatusForwarderBound = true;
-  forwardOpenClawStatus(manager.getStatus());
+  forwardOpenClawStatus(getDshBootstrap().getEngineStatus());
 };
 
-const getEngineNotReadyResponse = (status: OpenClawEngineStatus) => {
-  const fallbackMessage = 'AI engine is initializing. Please try again in a moment.';
+const getEngineNotReadyResponse = (status: DshCompatEngineStatus) => {
+  const fallbackMessage = "AI engine is initializing. Please try again in a moment.";
   return {
     success: false,
     code: ENGINE_NOT_READY_CODE,
@@ -2573,184 +3120,134 @@ const getEngineNotReadyResponse = (status: OpenClawEngineStatus) => {
   };
 };
 
+const bootstrapEngineFlight = createSingleFlightAsyncTracker<DshCompatEngineStatus>();
+
 const bootstrapOpenClawEngine = async (
   options: { forceReinstall?: boolean; reason?: string } = {},
-) => {
-  if (openClawManualRepairActive) return getOpenClawEngineManager().getStatus();
-  if (openClawBootstrapPromise) {
-    return openClawBootstrapPromise;
-  }
-
-  const manager = getOpenClawEngineManager();
-  bindOpenClawStatusForwarder();
-
-  const task = async (): Promise<OpenClawEngineStatus> => {
-    const reason = options.reason || 'unknown';
-    const t0 = Date.now();
-    const elapsed = () => `${Date.now() - t0}ms`;
+): Promise<DshCompatEngineStatus> => bootstrapEngineFlight.run(
+  async (): Promise<DshCompatEngineStatus> => {
+    if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    const bootstrap = getDshBootstrap();
     try {
-      console.log(`[OpenClaw] bootstrap starting (reason=${reason})`);
-
-      // Start AskUser HTTP server before config sync
-      await startAskUserServer().catch((err: unknown) => {
-        console.error(`[OpenClaw] bootstrap: AskUser server startup failed (non-fatal):`, err);
-      });
-      console.log(
-        `[OpenClaw] bootstrap: AskUser server setup done (${elapsed()}), askUserUrl=${getMcpRuntime().getAskUserCallbackUrl() || 'null'}`,
-      );
-
-      // Ensure IDENTITY.md has default content in the main agent workspace
-      try {
-        ensureDefaultIdentity(getMainAgentWorkspacePath(manager.getStateDir()));
-      } catch (err) {
-        console.warn('[OpenClaw] bootstrap: ensureDefaultIdentity failed (non-fatal):', err);
-      }
-
-      const syncResult = await syncOpenClawConfig({
-        reason: `bootstrap:${reason}`,
-        restartGatewayIfRunning: false,
-      });
-      console.log(
-        `[OpenClaw] bootstrap: syncOpenClawConfig done (${elapsed()}), success=${syncResult.success}`,
-      );
-      if (!syncResult.success) {
-        return syncResult.status || manager.getStatus();
-      }
-      if (options.forceReinstall) {
-        console.log(
-          `${gwDiagTs()} bootstrap: forceReinstall requested, stopping gateway before reinstall`,
-        );
-        await manager.stopGateway({ restarting: true });
-        console.log(`[OpenClaw] bootstrap: stopGateway done (${elapsed()})`);
-      }
-      const ensuredStatus = await manager.ensureReady();
-      console.log(
-        `[OpenClaw] bootstrap: ensureReady done (${elapsed()}), phase=${ensuredStatus.phase}`,
-      );
-      if (ensuredStatus.phase !== OpenClawEnginePhase.Ready
-        && ensuredStatus.phase !== OpenClawEnginePhase.Running
-        && ensuredStatus.phase !== OpenClawEnginePhase.Starting) {
-        return ensuredStatus;
-      }
-      if (isQuitting || isDataMigrationRestoreInProgress) return manager.getStatus();
-      const result = await manager.startGateway(`bootstrap:${reason}`);
-      console.log(`[OpenClaw] bootstrap completed (${elapsed()}), phase=${result.phase}`);
-      return result;
-    } catch (error) {
-      console.error(`[OpenClaw] bootstrap failed (${reason}, ${elapsed()}):`, error);
-      if (manager.getStatus().phase === OpenClawEnginePhase.Starting) {
-        return manager.setExternalError(error instanceof Error ? error.message : 'OpenClaw startup failed.');
-      }
-      return manager.getStatus();
+      ensureDefaultIdentity(bootstrap.memoryService.getAgentWorkspaceDir(AgentId.Main));
+    } catch (err) {
+      console.warn("[DSH] ensureDefaultIdentity failed (non-fatal):", err);
     }
-  };
+    await startAskUserServer().catch((err: unknown) => {
+      console.error("[DSH] AskUser server startup failed (non-fatal):", err);
+    });
+    const resolvedReason = options.reason || "startup";
+    const isInitialStartup = resolvedReason === "startup";
+    const syncInitialConfig = () => syncOpenClawConfig({
+      reason: `bootstrap:${resolvedReason}`,
+      deferExternalSync: isInitialStartup,
+      skipHostToolsSync: true,
+    });
+    return options.forceReinstall
+      ? await bootstrap.restart({ syncInitialConfig })
+      : await bootstrap.start({ syncInitialConfig });
+  },
+  { force: Boolean(options.forceReinstall) },
+);
 
-  const promise = task().finally(() => {
-    if (openClawBootstrapPromise === promise) {
-      openClawBootstrapPromise = null;
-    }
-  });
-  openClawBootstrapPromise = promise;
-  return promise;
-};
-
-// Injected after the auth session manager is created. This keeps gateway startup
-// able to await an in-flight refresh without exposing refresh internals globally.
 let waitForPendingTokenRefresh: () => Promise<void> = async () => {};
-// Created with the auth session manager; settles each finished turn's LLM usage from the server ledger.
 let coworkTurnUsageService: CoworkTurnUsageService | null = null;
+let sideChatTurnUsageService: CoworkTurnUsageService | null = null;
 
-// The turn's OpenClaw runs bind IM and cron turns to the traces those runs reported.
 const settleCoworkTurnUsage = (sessionId: string, nativeRuns?: NativeTurnRuns): void => {
+  if (!canViewCoworkSession(sessionId)) return;
   void coworkTurnUsageService?.settleLatestTurn(sessionId, nativeRuns).catch((error) => {
     console.warn(`[TurnUsage] settlement failed for session ${sessionId}.`, error);
   });
 };
 
-/** What a cowork request depends on while a config change is still unapplied. */
+const settleSideChatTurnUsage = (event: {
+  sideChatId: string;
+  userMessageId: string;
+  traceId: string;
+  stopped: boolean;
+}): void => {
+  if (!sideChatTurnUsageService) return;
+  const settlement = event.stopped
+    ? sideChatTurnUsageService.settleStoppedTurn(event.sideChatId, {
+        userMessageId: event.userMessageId,
+        traceId: event.traceId,
+        runIds: [],
+      })
+    : sideChatTurnUsageService.settleLatestTurn(event.sideChatId);
+  void settlement.catch((error) => {
+    console.warn(`[TurnUsage] side-chat settlement failed for ${event.sideChatId}.`, error);
+  });
+};
+
 type CoworkEngineAdmission = {
-  /** Model the task pins before its turn; only changes to that model hold it back. */
+  queueDuringReconnect?: boolean;
   taskModelRef?: string;
-  /** Steer input joins a turn that already runs, so pending config cannot change it. */
   joinsActiveTurn?: boolean;
 };
 
-const ensureOpenClawRunningForCowork = async (admission: CoworkEngineAdmission = {}) => {
-  if (!admission.joinsActiveTurn) {
-    const configApplyStatus = await waitForOpenClawConfigApply(
-      'cowork engine startup',
-      true,
-      admission.taskModelRef,
-    );
-    if (configApplyStatus) {
-      return configApplyStatus;
-    }
+const ensureOpenClawRunningForCowork = async (
+  admission: CoworkEngineAdmission = {},
+): Promise<DshCompatEngineStatus> => {
+  await waitForCoworkAccount(remoteAccountTransition, () => {
+    const model = admission.taskModelRef?.trim() || resolveDefaultAgentModelRef();
+    const provider = parsePrimaryModelRef(model)?.providerId;
+    if (!provider) return isLobsteraiServerModelRef(model);
+    const entry = listProviderSourceEntries().find(item => canonicalizeDshProviderId(item.providerName) === canonicalizeDshProviderId(provider));
+    return usesLobsterPlanAuth(provider, entry?.authType);
+  }, waitForPendingTokenRefresh);
+  const bootstrap = getDshBootstrap();
+  if (admission.queueDuringReconnect && bootstrap.canQueueTurnDuringReconnect()) {
+    return bootstrap.getEngineStatus();
   }
-
-  const manager = getOpenClawEngineManager();
-  const status = manager.getStatus();
-  if (status.phase === 'running') {
-    // Token proxy handles dynamic token injection — no need to restart
-    // the gateway for token changes. Just wait for any in-flight refresh.
-    await waitForPendingTokenRefresh();
-    return manager.getStatus();
+  const inFlightBootstrap = bootstrapEngineFlight.getInFlight();
+  if (inFlightBootstrap) {
+    return inFlightBootstrap;
   }
-  if (status.phase === 'starting') {
-    return status;
+  if (bootstrap.isReadyForTurns()) {
+    return bootstrap.getEngineStatus();
   }
-
-  // Wait for any in-flight token refresh so that the gateway starts with
-  // a fresh token rather than the stale one that triggered the refresh.
-  await waitForPendingTokenRefresh();
-
-  // Ensure AskUser server is started and config is synced before launching the gateway,
-  // so that mcp.servers config is available in openclaw.json when the gateway loads.
-  await startAskUserServer().catch((err: unknown) => {
-    console.error('[OpenClaw] ensureRunning: AskUser server startup failed (non-fatal):', err);
-  });
-  const syncResult = await syncOpenClawConfig({
-    reason: 'ensureRunning:mcpConfig',
-    restartGatewayIfRunning: false,
-  });
-  if (!syncResult.success) {
-    console.error('[OpenClaw] ensureRunning: config sync failed:', syncResult.error);
-    return buildConfigApplyPendingStatus(syncResult.error || t('openClawConfigApplyPending'));
-  }
-
-  console.log(`${gwDiagTs()} ensureRunning: gateway not running (phase=${status.phase}), starting`);
-  const started = await manager.startGateway('ensure-running-for-cowork');
-  if (started.phase !== OpenClawEnginePhase.Running) return started;
-  await syncOpenClawConfig({ reason: 'ensureRunning:config-confirm' });
-  if (admission.joinsActiveTurn) return manager.getStatus();
-  return await waitForOpenClawConfigApply(
-    'cowork startup confirmation',
-    true,
-    admission.taskModelRef,
-  ) ?? manager.getStatus();
+  return bootstrapOpenClawEngine({ reason: "ensure-running-for-cowork" });
 };
-
 const getCoworkStore = () => {
   if (!coworkStore) {
     const sqliteStore = getStore();
-    coworkStore = new CoworkStore(sqliteStore.getDatabase());
+    coworkStore = new CoworkStore(sqliteStore.getDatabase(), { deferRemoteSynchronization: true });
+    coworkStore.remote.publicationOrigins.setRouteProvider(getServerApiBaseUrl);
+    coworkStore.agentOwnership.publicationOrigins.setRouteProvider(getServerApiBaseUrl);
     const cleaned = coworkStore.autoDeleteNonPersonalMemories();
     if (cleaned > 0) {
       console.info(`[cowork-memory] Auto-deleted ${cleaned} non-personal/procedural memories`);
+    }
+    const reconciledUsage = coworkStore.reconcileStaleTurnUsages();
+    if (reconciledUsage.settled > 0 || reconciledUsage.cleared > 0) {
+      console.log(
+        `[TurnUsage] Reconciled stale persisted usage snapshots: settled=${reconciledUsage.settled}, cleared=${reconciledUsage.cleared}.`,
+      );
     }
   }
   return coworkStore;
 };
 
-let agentManager: AgentManager | null = null;
-const getAgentManager = () => {
-  if (!agentManager) {
-    const expertStore = new ExpertStore({
+let remoteBridge: RemoteBridge | null = null;
+let expertStore: ExpertStore | null = null;
+const getExpertStore = (): ExpertStore => {
+  if (!expertStore) {
+    expertStore = new ExpertStore({
       getEndpoint: getExpertStoreUrl,
       cacheDirectory: path.join(app.getPath('userData'), 'expert-store'),
+      onRemoteAvatarKeysChanged: () => remoteBridge?.agentCatalogChanged(),
       onLoad: fields => { void getMainLogReporter().report({ action: LogReporterAction.ExpertJourney,
         schemaVersion: UsageAnalytics.SchemaVersion, stage: UsageStage.CatalogRefresh, ...fields }); },
     });
-    agentManager = new AgentManager(getCoworkStore(), () => expertStore.getCatalog());
+  }
+  return expertStore;
+};
+
+let agentManager: AgentManager | null = null;
+const getAgentManager = () => {
+  if (!agentManager) {
+    agentManager = new AgentManager(getCoworkStore(), () => getExpertStore().getCatalog(), () => getCoworkStore().remoteCreationOwner());
   }
   return agentManager;
 };
@@ -2785,6 +3282,14 @@ const isLobsteraiServerModelRef = (modelRef: string): boolean => {
   return getAllServerModelMetadata().some(model => model.modelId === normalized);
 };
 
+const broadcastAuthCreditsActivity = (): void => {
+  BrowserWindow.getAllWindows().forEach(win => {
+    if (!win.isDestroyed()) {
+      win.webContents.send(AuthIpcChannel.CreditsActivity);
+    }
+  });
+};
+
 const shouldRefreshServerQuotaForSession = (sessionId: string): boolean => {
   const session = getCoworkStore().getSession(sessionId);
   const sessionModelRef = session?.modelOverride?.trim();
@@ -2804,1193 +3309,386 @@ const shouldRefreshServerQuotaForSession = (sessionId: string): boolean => {
 };
 
 const resolveCoworkAgentEngine = (): CoworkAgentEngine => {
-  return 'openclaw';
+  return "dsh";
 };
 
-const getOpenClawUserConfigOverlay = (): OpenClawUserConfigOverlay => {
-  openClawUserConfigOverlay ??= new OpenClawUserConfigOverlay({
-    getConfigDir: () => path.dirname(getOpenClawEngineManager().getConfigPath()),
-    getStore: () => getStore(),
-  });
-  return openClawUserConfigOverlay;
-};
+const remoteAccountTransition = new RemoteAccountTransition();
+function readConfiguredDshImInstances() {
+  const imConfig = getIMGatewayManager().getConfig() as unknown as Record<string, unknown>;
+  return buildDshImChannelInstances({
+    imConfig,
+    userDataDir: app.getPath('userData'),
+    getDefaultCwd: agentId => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+  }).filter(instance => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(instance.platform, instance.instanceId)));
+}
 
-const getOpenClawConfigSync = (): OpenClawConfigSync => {
-  if (!openClawConfigSync) {
-    openClawConfigSync = new OpenClawConfigSync({
-      engineManager: getOpenClawEngineManager(),
-      getCoworkConfig: () => getCoworkStore().getConfig(),
-      getBrowserWebAccessConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
-      isEnterprise: () => !!getStore().get('enterprise_config'),
-      getOpenClawSessionPolicy: () => loadOpenClawSessionPolicyConfig(getStore()),
-      getSkillsList: () =>
-        getSkillManager()
-          .listSkills()
-          .map(s => ({ id: s.id, name: s.name, enabled: s.enabled })),
-      getTelegramInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getTelegramInstances();
-        } catch {
-          return [];
-        }
-      },
-      getDingTalkInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getDingTalkInstances();
-        } catch {
-          return [];
-        }
-      },
-      getFeishuInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getFeishuInstances();
-        } catch {
-          return [];
-        }
-      },
-      getQQInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getQQInstances();
-        } catch {
-          return [];
-        }
-      },
-      getWecomInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getWecomInstances();
-        } catch {
-          return [];
-        }
-      },
-      getPopoInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getPopoInstances();
-        } catch {
-          return [];
-        }
-      },
-      getEmailOpenClawConfig: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getEmailConfig();
-        } catch {
-          return { instances: [] };
-        }
-      },
-      getNimInstances: () => {
-        try {
-          return getIMGatewayManager().getIMStore().getNimInstances();
-        } catch {
-          return [];
-        }
-      },
-      getNeteaseBeeChanConfig: () => {
-        try {
-          return getIMGatewayManager().getConfig()['netease-bee'];
-        } catch {
-          return null;
-        }
-      },
-      getWeixinConfig: () => {
-        try {
-          return getIMGatewayManager().getConfig().weixin;
-        } catch {
-          return null;
-        }
-      },
-      isWeixinQrLoginActive: () => imGatewayManager?.isWeixinQrLoginActive() ?? false,
-      getIMSettings: () => {
-        try {
-          return getIMGatewayManager().getConfig().settings;
-        } catch {
-          return null;
-        }
-      },
-      getDiscordInstances: () => {
-        try {
-          return getIMGatewayManager()?.getIMStore()?.getDiscordInstances() ?? [];
-        } catch {
-          return [];
-        }
-      },
-      getResolvedMcpServers: () => {
-        // Synchronous wrapper: returns last resolved servers from cache.
-        // The async resolution happens during syncOpenClawConfig via McpRuntime.
-        return getMcpRuntime().getResolvedServersCache();
-      },
-      getAskUserCallbackUrl: () => getMcpRuntime().getAskUserCallbackUrl(),
-      getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
-      getDecisionCallbackUrl: () => getMcpRuntime().getDecisionCallbackUrl(),
-      isDecisionModelActive: () => isDecisionModelFeatureActive(getStore()),
-      getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
-      getLobsterBrowserMcpCommand: () => {
-        const mcpRuntime = getMcpRuntime();
-        const bridgeUrl = mcpRuntime.getBrowserCallbackUrl();
-        if (!bridgeUrl) return null;
-        return resolveLobsterBrowserMcpCommand(
-          path.join(getOpenClawEngineManager().getStateDir(), 'generated'),
-          {
-            electronNodeRuntimePath: getElectronNodeRuntimePath(),
-            bridgeUrl,
-            bridgeSecret: mcpRuntime.getBridgeSecret(),
-          },
-        );
-      },
-      getLobsterBrowserMcpStdioLaunch: () => {
-        const mcpRuntime = getMcpRuntime();
-        const bridgeUrl = mcpRuntime.getBrowserCallbackUrl();
-        if (!bridgeUrl) return null;
-        return resolveLobsterBrowserMcpStdioLaunch(
-          path.join(getOpenClawEngineManager().getStateDir(), 'generated'),
-          {
-            electronNodeRuntimePath: getElectronNodeRuntimePath(),
-            bridgeUrl,
-            bridgeSecret: mcpRuntime.getBridgeSecret(),
-          },
-        );
-      },
-      getOfficeMcpServers: () => {
-        const mcpRuntime = getMcpRuntime();
-        return officeEditing.mcpServers(path.join(getOpenClawEngineManager().getStateDir(), 'generated'), {
-          electronNodeRuntimePath: getElectronNodeRuntimePath(),
-          bridgeSecret: mcpRuntime.getBridgeSecret(),
-          callbackUrl: id => mcpRuntime.getEditorCallbackUrl(id),
-        });
-      },
-      getMcpBridgeSecret: () => getMcpRuntime().getBridgeSecret(),
-      getProxyAuthToken: () => getOpenClawLoopbackState().proxyToken,
-      getAgents: () => getCoworkStore().listAgents(),
-      getUserPlugins: () =>
-        getCoworkStore()
-          .listUserPlugins()
-          .filter(p => !isHiddenUserPluginId(p.pluginId))
-          .map(p => ({ pluginId: p.pluginId, enabled: p.enabled, config: p.config })),
-      canUseMediaGeneration: () => cachedMediaGenerationEntitled,
-      userConfigOverlay: getOpenClawUserConfigOverlay(),
-    });
-  }
-  return openClawConfigSync;
-};
-
-// Deferred gateway restart: when a config change requires a gateway restart
-// but active cowork sessions or cron jobs exist, defer it until all workloads
-// complete. Polling applies it at the first idle point; after the overdue
-// threshold we keep the same request queued and surface a clearer pending
-// state instead of repeatedly re-syncing or terminating in-flight work.
-let deferredRestartTimer: ReturnType<typeof setInterval> | null = null;
-let deferredRestartTimeout: ReturnType<typeof setTimeout> | null = null;
-let deferredRestartOverdue = false;
-// Whether a queued request needs a respawn; otherwise it only reapplies the staged target.
-let deferredRestartRespawnRequested = false;
-const DEFERRED_RESTART_POLL_MS = 3_000;
-const DEFERRED_RESTART_OVERDUE_MS = 5 * 60_000;
-
+let remoteCredentialsAllowed = true;
 const hasActiveGatewayWorkloads = (): boolean => {
-  if (openClawRuntimeAdapter?.hasActiveSessions()) return true;
-  try {
-    if (getCronJobService()?.hasRunningJobs()) return true;
-  } catch {
-    // CronJobService may not be initialized yet.
+  if (dshBootstrap?.runtimeAdapter.isSessionActive && coworkEngineRouter) {
+    if (coworkEngineRouter.getActiveSessionIds().length > 0) return true;
+  }
+  if (dshBootstrap?.scheduler.hasRunningTasks()) {
+    return true;
   }
   return false;
 };
 
-const getConfigRestartWorkloads = () => {
-  const runtime = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
-  let cronBusy: boolean | null = null;
-  try { cronBusy = peekCronJobService()?.hasRunningJobs() ?? null; } catch { /* Observation unavailable. */ }
-  const state = runtime?.state === ConfigWorkloadState.Busy || cronBusy === true
-    ? ConfigWorkloadState.Busy
-    : !runtime || runtime.state === ConfigWorkloadState.Unknown || cronBusy === null
-      ? ConfigWorkloadState.Unknown : ConfigWorkloadState.Idle;
-  return { state, runtime, cronBusy };
-};
-
-let lastConfigRestartWorkloadSignature = '';
-const hasActiveConfigRestartWorkloads = (reason: string, forceLog = false, syncId?: number): boolean => {
-  const workloads = getConfigRestartWorkloads();
-  // Tick/sample ages change on every poll; only log changes in the decision evidence.
-  const signature = JSON.stringify([
-    reason, workloads.state, workloads.cronBusy, workloads.runtime?.connectionGeneration,
-    workloads.runtime?.activeTurns, workloads.runtime?.im.activeSessions, workloads.runtime?.im.staleSessions,
-  ]);
-  if (forceLog || signature !== lastConfigRestartWorkloadSignature) {
-    lastConfigRestartWorkloadSignature = signature;
-    writeConfigDiagnostic({
-      event: 'restart-workload-check', reason, syncId, workloads,
-      blocksAutomaticRestart: workloads.state === ConfigWorkloadState.Busy,
-    });
-  }
-  // Unknown is diagnostic only in stage 1. Only positively observed IM work is
-  // added to the existing ActiveTurn/cron busy condition.
-  return workloads.state === ConfigWorkloadState.Busy;
-};
-
-const clearDeferredRestart = () => {
-  if (deferredRestartTimer) {
-    clearInterval(deferredRestartTimer);
-    deferredRestartTimer = null;
-  }
-  if (deferredRestartTimeout) {
-    clearTimeout(deferredRestartTimeout);
-    deferredRestartTimeout = null;
-  }
-  deferredRestartOverdue = false;
-  deferredRestartRespawnRequested = false;
-};
-
-type SyncOpenClawConfigOptions = {
+const syncOpenClawConfig = async (options: {
   reason: string;
-  skillChangeBatch?: SkillChangeBatch;
-  manualRepair?: boolean;
   restartGatewayIfRunning?: boolean;
-  expectedImpact?: OpenClawConfigImpact;
-  /** Only ordinary IM saves can reuse a completed restart of this exact config. */
+  expectedImpact?: string;
   imConfigRestartFingerprint?: string;
-  /** When the deferred restart executed by this sync was first requested. */
-  restartRequestedAt?: number;
-};
-
-type SyncOpenClawConfigResult = {
+  skillChangeBatch?: unknown;
+  deferExternalSync?: boolean;
+  skipHostToolsSync?: boolean;
+  waitForMcpServerId?: string;
+}): Promise<{
   success: boolean;
   changed: boolean;
-  status?: OpenClawEngineStatus;
+  needsReauthMcpIds?: string[];
+  mcpServerConnected?: boolean;
+  status?: DshCompatEngineStatus;
   error?: string;
-};
-
-type GatewayConfigApplyState = {
-  reason: string;
-  startedAt: number;
-  restartRequired: boolean;
-  promise: Promise<void>;
-};
-
-let openClawConfigApplyQueue: Promise<void> = Promise.resolve();
-let openClawConfigApplyState: GatewayConfigApplyState | null = null;
-let openClawConfigApplyGeneration = 0;
-const openClawConfigRecovery = new OpenClawConfigRecovery();
-let deferredRestartReason: string | null = null;
-let deferredRestartRequestedAt: number | null = null;
-const imConfigRestartTracker = new OpenClawImConfigRestartTracker({
-  getImConfigFingerprint: () => createStableConfigFingerprint(getIMGatewayManager().getConfig()),
-  getGatewayGeneration: () => getOpenClawEngineManager().getGatewayConnectionInfo().generation,
-});
-
-const buildConfigApplyPendingStatus = (
-  message: string,
-  reason: OpenClawConfigApplyPendingReason = OpenClawConfigApplyPendingReason.Applying,
-): OpenClawEngineStatus => {
-  const current = getOpenClawEngineManager().getStatus();
-  return {
-    phase: 'starting',
-    version: current.version,
-    message,
-    canRetry: false,
-    configApplyPending: true,
-    configApplyPendingReason: reason,
-  };
-};
-
-const buildConfigApplyErrorStatus = (message: string): OpenClawEngineStatus => ({
-  phase: OpenClawEnginePhase.Error,
-  version: getOpenClawEngineManager().getStatus().version,
-  message,
-  canRetry: false,
-});
-
-/** A target the gateway rejected as invalid: an engine error until a corrected config replaces it. */
-const buildConfigRejectedStatus = (): OpenClawEngineStatus => buildConfigApplyErrorStatus(
-  openClawConfigRecovery.error ?? t('openClawConfigApplyPending'),
-);
-
-/**
- * Stop automatic recovery once a restarted gateway still cannot apply the
- * target: further restarts would only repeat the failure, and every forced
- * stop risks leaving another orphaned lock. Returns true when stalled.
- */
-const stallConfigRecoveryIfExhausted = (
-  target: OpenClawConfigTarget,
-  delivery: OpenClawConfigDeliveryResult,
-): boolean => {
-  if (!openClawConfigRecovery.stalled) {
-    if (!isPersistentConfigDeliveryFailure(delivery)
-      || !openClawConfigRecovery.failedAfterRespawn(target, t('openClawConfigApplyStalled', { detail: delivery.detail }))) {
-      return false;
-    }
-    console.warn(`${gwDiagTs()} config recovery stalled: a restarted gateway still cannot apply the target (${delivery.detail})`);
-    getOpenClawEngineManager().setConfigApplyStall(openClawConfigRecovery.error);
-  }
-  if (deferredRestartReason && isConfigDeliveryFallbackReason(deferredRestartReason)) {
-    clearDeferredRestart();
-    deferredRestartReason = null;
-    deferredRestartRequestedAt = null;
-  }
-  return true;
-};
-
-/**
- * How a pending change affects a task that pins `modelRef` before its turn,
- * judged against what the running gateway generation confirmed applying, or
- * the config it spawned with until it confirms one.
- */
-const resolvePendingConfigImpact = (modelRef: string): OpenClawModelRuntimeChange => {
-  const manager = getOpenClawEngineManager();
-  // Both baselines describe the live process; a stopped gateway has nothing applied.
-  const appliedSecretEnv = manager.getGatewayProcessSecretEnvVars();
-  return resolveOpenClawModelRuntimeChange({
-    modelRef,
-    // After a cold start or restart the confirmation can lag behind a busy
-    // gateway; the file it loaded at spawn is what its tasks already run on.
-    appliedRaw: appliedSecretEnv
-      ? openClawConfigRecovery.appliedRawFor(manager.getGatewayProcessGeneration())
-        ?? manager.getGatewayProcessConfigRaw()
-      : null,
-    pendingRaw: openClawConfigRecovery.pendingTarget?.raw ?? null,
-    appliedSecretEnv,
-    pendingSecretEnv: manager.getSecretEnvVars(),
-  });
-};
-
-/**
- * Hold a request until config application settles. A task (`taskModelRef`
- * given) waits only while its own model runs on unapplied settings; other
- * pending changes keep waiting for idle without refusing it.
- */
-const waitForOpenClawConfigApply = async (
-  context: string,
-  waitForRecovery = true,
-  taskModelRef?: string,
-): Promise<OpenClawEngineStatus | null> => {
-  let pendingApply = openClawConfigApplyState;
-  while (pendingApply) {
-    console.log(
-      '[OpenClawConfigApply] waiting for pending config sync before proceeding.',
-      `Context ${context}.`,
-      `Reason ${pendingApply.reason}.`,
-      `Restart required ${pendingApply.restartRequired}.`,
-    );
-    try {
-      await pendingApply.promise;
-    } catch (error) {
-      if (waitForRecovery && openClawConfigRecovery.rejected) return buildConfigRejectedStatus();
-      // A stalled target cannot converge by waiting, so a failed attempt at it
-      // must not hold back tasks or the Quick Repair that clears it.
-      if (!openClawConfigRecovery.stalled) {
-        const message = error instanceof Error
-          ? error.message
-          : 'OpenClaw config sync failed.';
-        return buildConfigApplyPendingStatus(message);
-      }
-    }
-    // A newer queued target must not escape an older operation's barrier.
-    pendingApply = openClawConfigApplyState === pendingApply ? null : openClawConfigApplyState;
-  }
-
-  if (!waitForRecovery) return null;
-  if (openClawConfigRecovery.rejected) return buildConfigRejectedStatus();
-  const phase = getOpenClawEngineManager().getStatus().phase;
-  // Tasks run on the config the gateway already applied while a stall lasts.
-  const recoveryPending = openClawConfigRecovery.pending && !openClawConfigRecovery.stalled;
-  if (!deferredRestartReason && !(recoveryPending
-    && (phase === OpenClawEnginePhase.Running || phase === OpenClawEnginePhase.Starting))) {
-    return null;
-  }
-
-  const pendingReason = deferredRestartReason ?? 'confirmation';
-  const impact = taskModelRef === undefined ? null : resolvePendingConfigImpact(taskModelRef);
-  if (impact === OpenClawModelRuntimeChange.None) {
-    console.log(
-      '[OpenClawConfigApply] admitted a task while config is pending; its model is unaffected.',
-      `Context ${context}.`,
-      `Model ${taskModelRef}.`,
-      `Pending ${pendingReason}.`,
-    );
-    return null;
-  }
-  console.warn(
-    '[OpenClawConfigApply] refused a request while config is pending.',
-    `Context ${context}.`,
-    `Model ${taskModelRef || 'none'}.`,
-    `Impact ${impact ?? 'not task-scoped'}.`,
-    `Pending ${pendingReason}.`,
-    `Overdue ${deferredRestartOverdue}.`,
-  );
-  if (impact !== null && impact !== OpenClawModelRuntimeChange.Unknown) {
-    return buildConfigApplyPendingStatus(
-      t('openClawConfigApplyPendingForModel'),
-      OpenClawConfigApplyPendingReason.ModelSettings,
-    );
-  }
-  return buildConfigApplyPendingStatus(
-    deferredRestartOverdue
-      ? t('openClawConfigApplyOverdue')
-      : t('openClawConfigApplyPending'),
-  );
-};
-
-const executeDeferredGatewayRestart = async (reason: string) => {
-  const restartRequestedAt = deferredRestartRequestedAt ?? undefined;
-  const respawnRequested = deferredRestartRespawnRequested;
-  clearDeferredRestart();
-  deferredRestartReason = null;
-  deferredRestartRequestedAt = null;
-  console.log(
-    `${gwDiagTs()} executeDeferredGatewayRestart: performing deferred restart (reason: ${reason})`,
-  );
-  // When the sync below re-defers (workloads still active), the re-scheduled
-  // reason flows back here on the next attempt — don't stack another
-  // `deferred:` prefix. Unbounded stacking also breaks the
-  // recovery reason classifier, misclassifying hot application as a respawn.
-  const syncReason = reason.startsWith(DEFERRED_SYNC_REASON_PREFIX)
-    ? reason
-    : `${DEFERRED_SYNC_REASON_PREFIX}${reason}`;
-  // Forcing a restart for a reapply-only request would turn a hot-applicable
-  // change (e.g. a model list refresh during startup) into a respawn demand on
-  // the gateway that is still booting, which then restarts right after ready.
-  await syncOpenClawConfig({
-    reason: syncReason,
-    restartGatewayIfRunning: respawnRequested,
-    expectedImpact: respawnRequested ? OpenClawConfigImpact.Restart : OpenClawConfigImpact.None,
-    restartRequestedAt,
-  });
-};
-
-const scheduleDeferredGatewayRestart = (
-  reason: string,
-  requestedAt = Date.now(),
-  respawnRequested = true,
-) => {
-  deferredRestartReason = mergeDeferredGatewayRestartReason(deferredRestartReason, reason);
-  deferredRestartRespawnRequested ||= respawnRequested;
-  // The latest demand decides which gateway spawn can satisfy the merged request.
-  deferredRestartRequestedAt = Math.max(deferredRestartRequestedAt ?? 0, requestedAt);
-  // Recovery retains the latest target even when it has not been persisted.
-  if (deferredRestartTimer) {
-    console.log(
-      `${gwDiagTs()} scheduleDeferredGatewayRestart: already scheduled, keeping reason=${deferredRestartReason}`,
-    );
-    return;
-  }
-
-  console.log(
-    `${gwDiagTs()} scheduleDeferredGatewayRestart: scheduling deferred restart, polling every ${DEFERRED_RESTART_POLL_MS}ms, overdue threshold ${DEFERRED_RESTART_OVERDUE_MS}ms (reason: ${reason})`,
-  );
-  deferredRestartOverdue = false;
-  deferredRestartTimer = setInterval(() => {
-    // A booting gateway can apply nothing yet; re-running the sync on every poll
-    // only competes with its startup. The first poll after it is up resumes here.
-    if (getOpenClawEngineManager().getStatus().phase === OpenClawEnginePhase.Starting) return;
-    const fallbackRecovery = isConfigDeliveryFallbackReason(deferredRestartReason ?? reason);
-    if (fallbackRecovery && openClawConfigRecovery.stalled) {
-      clearDeferredRestart();
-      deferredRestartReason = null;
-      deferredRestartRequestedAt = null;
-      return;
-    }
-    if (fallbackRecovery && !openClawConfigRecovery.canRetry()) return;
-    if (!hasActiveConfigRestartWorkloads(deferredRestartReason ?? reason)) {
-      void executeDeferredGatewayRestart(deferredRestartReason ?? reason);
-    }
-  }, DEFERRED_RESTART_POLL_MS);
-
-  // Do not kill an active task at the threshold. Keep the original interval
-  // alive so the restart happens at the first idle poll, and avoid re-running
-  // sync every five minutes while a long task is still active.
-  deferredRestartTimeout = setTimeout(() => {
-    deferredRestartTimeout = null;
-    if (hasActiveConfigRestartWorkloads(deferredRestartReason ?? reason, true)) {
-      deferredRestartOverdue = true;
-      console.warn(
-        `${gwDiagTs()} scheduleDeferredGatewayRestart: overdue while workloads remain active; restart stays queued until the first idle poll (reason: ${deferredRestartReason ?? reason})`,
-      );
-      return;
-    }
-    console.warn(
-      `${gwDiagTs()} scheduleDeferredGatewayRestart: overdue threshold reached after workloads drained; applying queued restart (reason: ${deferredRestartReason ?? reason})`,
-    );
-    void executeDeferredGatewayRestart(deferredRestartReason ?? reason);
-  }, DEFERRED_RESTART_OVERDUE_MS);
-};
-
-const _syncOpenClawConfigImpl = async (
-  options: SyncOpenClawConfigOptions = { reason: 'unknown' },
-  syncId = 0,
-): Promise<SyncOpenClawConfigResult> => {
-  const D = gwDiagTs;
-  console.log(
-    `${D()} ──── syncOpenClawConfig START reason=${options.reason} restartIfRunning=${!!options.restartGatewayIfRunning} expectedImpact=${options.expectedImpact ?? OpenClawConfigImpact.None}`,
-  );
-
-  const configSync = getOpenClawConfigSync();
-  const manager = getOpenClawEngineManager();
-  // CLI migrations can load user plugins too, so patch before invoking them.
-  const nspClawguardPatched = patchEnabledNspClawguard({
-    plugins: getCoworkStore().listUserPlugins(),
-    userDataDir: app.getPath('userData'),
-    stateDir: manager.getStateDir(),
-  });
-  const migrationSecretEnvVars = {
-    ...manager.getSecretEnvVars(),
-    ...configSync.collectSecretEnvVars(),
-  };
-  const pluginInstallMigration = await migrateLegacyOpenClawPluginInstalls({
-    configPath: manager.getConfigPath(),
-    stateDir: manager.getStateDir(),
-    runtimeRoot: manager.getRuntimeRoot(),
-    electronNodeRuntimePath: getElectronNodeRuntimePath(),
-    env: process.env,
-    secretEnvVars: migrationSecretEnvVars,
-  });
-  if (pluginInstallMigration.status === OpenClawPluginInstallMigrationStatus.Failed) {
-    const message = `OpenClaw legacy plugin install migration failed: ${pluginInstallMigration.error}`;
-    console.error('[OpenClaw] Legacy plugin install migration blocked config sync:', new Error(message));
-    const status = manager.setExternalError(message);
-    return {
-      success: false,
-      changed: false,
-      status,
-      error: message,
-    };
-  }
-  const pluginInstallMigrationChanged =
-    pluginInstallMigration.status === OpenClawPluginInstallMigrationStatus.Migrated;
-
-  // Resolve MCP servers before sync (async → cache for synchronous callback)
+}> => {
   try {
-    await getMcpRuntime().refreshResolvedServersCache();
-  } catch (err) {
-    console.warn(`[OpenClaw] getResolvedMcpServers failed (non-fatal):`, err);
-    getMcpRuntime().clearResolvedServersCache();
-  }
+    const bootstrap = getDshBootstrap();
+    if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    const providers: Record<string, LobsterProviderConfig> = {};
 
-  // Legacy Weixin pairing allowlists make the pinned runtime refuse readiness
-  // at startup; fold them into the channel config before it is rendered.
-  runLegacyWeixinAllowFromMigration({
-    stateDir: manager.getStateDir(),
-    getStore: () => getIMGatewayManager().getIMStore(),
-  });
+    for (const provider of resolveAllEnabledProviderConfigs()) {
+      const apiFormat = provider.geminiNative
+        ? "gemini"
+        : provider.apiType === "anthropic"
+          ? "anthropic"
+          : provider.openaiApiMode === "responses"
+            ? "openai-responses"
+            : "openai";
 
-  const imConfigFingerprint = imConfigRestartTracker.captureConfig();
-  const syncResult = configSync.prepare(options.reason);
-  console.log(
-    `${D()} sync() ok=${syncResult.ok} changed=${syncResult.changed} bindingsChanged=${!!syncResult.bindingsChanged} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None}`,
-  );
-  if (!syncResult.ok || !syncResult.target) {
-    console.log(`${D()} sync FAILED: ${syncResult.error}`);
-    const status = getOpenClawEngineManager().setExternalError(
-      `OpenClaw config sync failed: ${syncResult.error || 'unknown error'}`,
-    );
-    return {
-      success: false,
-      changed: false,
-      status,
-      error: syncResult.error,
-    };
-  }
-
-  const target = syncResult.target;
-  const enterpriseRaw = prepareEnterpriseOpenclawConfig(target.raw);
-  const enterpriseConfigChanged = !sameOpenClawConfigContent(target.raw, enterpriseRaw);
-  target.raw = enterpriseRaw;
-
-  const effectiveConfigChanged =
-    syncResult.changed || pluginInstallMigrationChanged || enterpriseConfigChanged;
-  console.log(
-    `${D()} final config changed=${effectiveConfigChanged} (sync=${syncResult.changed} legacyMigration=${pluginInstallMigrationChanged} enterprise=${enterpriseConfigChanged})`,
-  );
-
-  const nextSecretEnvVars = configSync.collectSecretEnvVars();
-  const prevSecretEnvVars = manager.getSecretEnvVars();
-  let referencedSecretEnvVarNames: Set<string> | null = null;
-  try {
-    const configText = target.raw;
-    referencedSecretEnvVarNames = collectReferencedEnvVarNames(configText);
-  } catch (error) {
-    console.warn('[OpenClawConfigSync] failed to inspect referenced secret env vars, comparing all secrets:', error);
-  }
-  const effectiveNextSecretEnvVars = referencedSecretEnvVarNames
-    ? pickReferencedSecretEnvVars(nextSecretEnvVars, referencedSecretEnvVarNames)
-    : nextSecretEnvVars;
-  const effectivePrevSecretEnvVars = referencedSecretEnvVarNames
-    ? pickReferencedSecretEnvVars(prevSecretEnvVars, referencedSecretEnvVarNames)
-    : prevSecretEnvVars;
-  const secretEnvVarsChanged = JSON.stringify(effectiveNextSecretEnvVars) !== JSON.stringify(effectivePrevSecretEnvVars);
-  manager.setSecretEnvVars(nextSecretEnvVars);
-
-  // Diagnostic: print which env vars changed
-  if (secretEnvVarsChanged) {
-    const allKeys = new Set([...Object.keys(effectivePrevSecretEnvVars), ...Object.keys(effectiveNextSecretEnvVars)]);
-    const added: string[] = [];
-    const removed: string[] = [];
-    const modified: string[] = [];
-    for (const k of allKeys) {
-      const prev = effectivePrevSecretEnvVars[k];
-      const next = effectiveNextSecretEnvVars[k];
-      if (prev === next) continue;
-      if (prev === undefined) {
-        added.push(k);
-      } else if (next === undefined) {
-        removed.push(k);
-      } else {
-        modified.push(k);
-      }
-    }
-    console.log(`${D()} SECRET ENV VARS CHANGED!`);
-    if (added.length) console.log(`${D()}   added: ${added.join(', ')}`);
-    if (removed.length) console.log(`${D()}   removed: ${removed.join(', ')}`);
-    if (modified.length) console.log(`${D()}   modified: ${modified.join(', ')}`);
-  } else {
-    console.log(`${D()} secretEnvVars unchanged (${Object.keys(effectiveNextSecretEnvVars).length}/${Object.keys(nextSecretEnvVars).length} referenced keys)`);
-  }
-
-  // Force a hard restart when env/bindings changed, or when the caller explicitly
-  // requires a running gateway restart. Some IM account state changes are stored
-  // outside openclaw.json, so the explicit flag must not depend on config diffing.
-  const expectedRestartImpact =
-    effectiveConfigChanged
-    && options.expectedImpact === OpenClawConfigImpact.Restart;
-  const syncRestartImpact =
-    nspClawguardPatched ||
-    syncResult.restartImpact === OpenClawConfigImpact.Restart;
-  const imRestartSatisfied = imConfigRestartTracker.isRestartSatisfied(
-    options.imConfigRestartFingerprint,
-    effectiveConfigChanged,
-  );
-  const fallbackRecovery = isConfigDeliveryFallbackReason(options.reason);
-  const deferredRestartSatisfied = isDeferredRestartSatisfied({
-    restartRequestedAt: options.restartRequestedAt,
-    gatewayProcessStartedAt: manager.getGatewayProcessStartedAt(),
-    configChanged: effectiveConfigChanged,
-    envChanged: secretEnvVarsChanged,
-    bindingsChanged: syncResult.bindingsChanged === true,
-    restartImpact: syncRestartImpact,
-  });
-  if (deferredRestartSatisfied) {
-    console.log(`${D()} deferred restart already satisfied by a gateway started after the request; skipping respawn. reason=${options.reason}`);
-  }
-  const requestedRespawn =
-    secretEnvVarsChanged ||
-    syncResult.bindingsChanged === true ||
-    syncRestartImpact ||
-    (!fallbackRecovery && expectedRestartImpact) ||
-    (!fallbackRecovery && options.restartGatewayIfRunning === true && !imRestartSatisfied
-      && !deferredRestartSatisfied);
-  openClawConfigRecovery.stage(target, requestedRespawn, manager.getGatewayProcessGeneration());
-  const needsHardRestart = openClawConfigRecovery.needsRespawn(manager.getGatewayProcessGeneration());
-
-  if (imRestartSatisfied && !needsHardRestart) {
-    console.log('[OpenClawConfigSync] IM config already loaded by a completed gateway restart; skipping duplicate restart.');
-  }
-
-  console.log(
-    `${D()} needsHardRestart=${needsHardRestart} (envChanged=${secretEnvVarsChanged} bindingsChanged=${!!syncResult.bindingsChanged} configChanged=${effectiveConfigChanged} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} expectedRestart=${expectedRestartImpact} restartFlag=${!!options.restartGatewayIfRunning})`,
-  );
-
-  // Stopped-child bootstrap is the only direct write path. A starting/running
-  // child owns its source file, so preparation cannot race its watcher.
-  const phase = manager.getStatus().phase;
-  if (phase !== OpenClawEnginePhase.Running && phase !== OpenClawEnginePhase.Starting
-    && manager.getGatewayProcessPid() === null) {
-    persistOpenClawConfigTarget(manager.getConfigPath(), target);
-    clearDeferredRestart();
-    deferredRestartReason = null;
-    deferredRestartRequestedAt = null;
-    return { success: true, changed: effectiveConfigChanged, status: manager.getStatus() };
-  }
-
-  const deliver = async () => {
-    let payloadDigest: string | undefined;
-    const gatewayGeneration = manager.getGatewayProcessGeneration();
-    const delivery = await deliverOpenClawConfigToGateway({
-      reason: options.reason,
-      gatewayPhase: manager.getStatus().phase,
-      readConfigFile: () => rebaseOpenClawConfigTarget(target, readOpenClawConfigRaw(manager.getConfigPath())),
-      configPath: manager.getConfigPath(),
-      recoverConfigLock: () => manager.reclaimStaleConfigLock(`config-delivery:${options.reason}`),
-      ensureRpcClient: async () => openClawRuntimeAdapter?.ensureGatewayRpcClient() ?? null,
-      onDiagnostic: event => {
-        if (event.payloadDigest) payloadDigest = event.payloadDigest;
-        const terminal = event.stage === ConfigDiagnosticStage.Complete;
-        const failed = event.outcome === ConfigDiagnosticOutcome.Failed;
-        const warn = (failed && event.errorKind !== ConfigDiagnosticErrorKind.HashConflict)
-          || (event.timeoutMs !== undefined && event.elapsedMs >= event.timeoutMs * 0.8);
-        const workloads = terminal || failed ? getConfigRestartWorkloads() : undefined;
-        writeConfigDiagnostic({
-          syncId, reason: options.reason, skillChangeBatch: options.skillChangeBatch,
-          // Logical host attempt, not the runtime's private wire request ID.
-          hostAttemptId: `${syncId}:${event.attempt}:${event.stage}`,
-          ...event, payloadDigest, workloads,
-          gatewayPid: manager.getGatewayProcessPid(),
-          gatewayGeneration: manager.getGatewayProcessGeneration(),
-          observation: terminal && event.evidence && event.actualAction ? observeConfigRecovery({
-            evidence: event.evidence, actualAction: event.actualAction,
-            workloadState: workloads?.state ?? ConfigWorkloadState.Unknown,
-          }) : undefined,
-        }, warn);
-      },
-    });
-    if (delivery.mode === OpenClawConfigDeliveryMode.Applied
-      && gatewayGeneration !== manager.getGatewayProcessGeneration()) {
-      return { ...delivery, mode: OpenClawConfigDeliveryMode.Fallback, detail: 'Gateway generation changed during application confirmation.' };
-    }
-    if (delivery.mode === OpenClawConfigDeliveryMode.Applied) {
-      getOpenClawUserConfigOverlay().handleConfigAccepted();
-      if (openClawConfigRecovery.applied(target, manager.getGatewayProcessGeneration())) {
-        clearDeferredRestart();
-        deferredRestartReason = null;
-        deferredRestartRequestedAt = null;
-      }
-    } else if (delivery.mode === OpenClawConfigDeliveryMode.Rejected) {
-      openClawConfigRecovery.reject(target, delivery.detail);
-      clearDeferredRestart();
-      deferredRestartReason = null;
-      deferredRestartRequestedAt = null;
-      recoverFromUserConfigOverlayFailure(
-        getOpenClawUserConfigOverlay().handleConfigFailure(delivery.detail),
-        { restartGateway: false },
-      );
-    }
-    return delivery;
-  };
-
-  const retryDeferredDelivery = options.reason.startsWith(DEFERRED_SYNC_REASON_PREFIX) && fallbackRecovery;
-  if (!needsHardRestart) {
-    const delivery = await deliver();
-    if (delivery.mode === OpenClawConfigDeliveryMode.Rejected) {
-      return { success: false, changed: effectiveConfigChanged, status: buildConfigApplyErrorStatus(delivery.detail), error: delivery.detail };
-    }
-    if (delivery.mode === OpenClawConfigDeliveryMode.Applied && !openClawConfigRecovery.pending) {
-      return { success: true, changed: effectiveConfigChanged, status: manager.getStatus() };
-    }
-    // A gateway that spawned from this target would only reload the same file
-    // after a respawn, e.g. while a plugin keeps it busy right after startup.
-    const loadedAtSpawn = openClawConfigRecovery.loadedAtSpawn(
-      target,
-      manager.getGatewayProcessConfigRaw(),
-      manager.getGatewayProcessGeneration(),
-    );
-    if (stallConfigRecoveryIfExhausted(target, delivery)) {
-      return {
-        success: false,
-        changed: effectiveConfigChanged,
-        status: manager.getStatus(),
-        error: openClawConfigRecovery.error ?? delivery.detail,
-      };
-    }
-    // An ordinary write does not immediately respawn on an ambiguous outcome.
-    // Re-read and reapply at the idle recovery boundary before escalating.
-    if (!retryDeferredDelivery || delivery.retryAfterMs !== undefined || !openClawConfigRecovery.canRestart()
-      || loadedAtSpawn) {
-      // A loaded target only awaits confirmation: give a busy gateway time before the attempt that may stall it.
-      openClawConfigRecovery.retryAfter(Math.max(delivery.retryAfterMs ?? 0,
-        retryDeferredDelivery || loadedAtSpawn ? 30_000 : DEFERRED_RESTART_POLL_MS));
-      scheduleDeferredGatewayRestart(fallbackRecovery ? options.reason
-        : `${CONFIG_DELIVERY_FALLBACK_REASON_PREFIX}${options.reason}`);
-      return { success: true, changed: effectiveConfigChanged, status: buildConfigApplyPendingStatus(t('openClawConfigApplyPending')) };
-    }
-  }
-
-  const status = manager.getStatus();
-  if (status.phase !== OpenClawEnginePhase.Running) {
-    // The respawn demand may predate the spawn now in progress, which meets it.
-    // A change that asks for no respawn of its own is only reapplied once ready.
-    const respawnRequested = requestedRespawn
-      || options.restartGatewayIfRunning === true
-      || options.expectedImpact === OpenClawConfigImpact.Restart;
-    scheduleDeferredGatewayRestart(options.reason, options.restartRequestedAt, respawnRequested);
-    console.log(
-      `${D()} ──── RESTART NEEDED but gateway not running (phase=${status.phase}), skipping. reason=${options.reason} respawnRequested=${respawnRequested}`,
-    );
-    return {
-      success: true,
-      changed: true,
-      status: buildConfigApplyPendingStatus(t('openClawConfigApplyPending')),
-    };
-  }
-
-  if (hasActiveConfigRestartWorkloads(options.reason, true, syncId)) {
-    console.log(`${D()} ──── RESTART DEFERRED (active workloads). reason=${options.reason}`);
-    scheduleDeferredGatewayRestart(options.reason, options.restartRequestedAt);
-    return {
-      success: true,
-      changed: true,
-      status: buildConfigApplyPendingStatus(t('openClawConfigApplyPending')),
-    };
-  }
-
-  if (manager.isGatewaySelfRestartActive()) {
-    scheduleDeferredGatewayRestart(options.reason, options.restartRequestedAt);
-    return { success: true, changed: true, status: buildConfigApplyPendingStatus(t('openClawConfigApplyPending')) };
-  }
-
-  if (isQuitting || isDataMigrationRestoreInProgress) {
-    return { success: false, changed: true, status: manager.getStatus() };
-  }
-  console.log(
-    `${D()} ──── HARD RESTART EXECUTING. reason=${options.reason}, syncId=${syncId}, phase=${status.phase}, port=${status.message?.match(/loopback:(\d+)/)?.[1] ?? 'unknown'}`,
-  );
-  if (openClawRuntimeAdapter) {
-    openClawRuntimeAdapter.disconnectGatewayClient();
-  }
-
-  const restarted = await imConfigRestartTracker.restartGateway(
-    imConfigFingerprint,
-    () => manager.restartGateway(`config-sync:${options.reason}`, {
-      beforeStart: () => {
-        persistOpenClawConfigTarget(manager.getConfigPath(), target);
-        if (fallbackRecovery) openClawConfigRecovery.restarted();
-      },
-    }),
-  );
-  if (restarted.phase !== 'running') {
-    return {
-      success: false,
-      changed: true,
-      status: restarted,
-      error: restarted.message || 'Failed to restart OpenClaw gateway after config sync.',
-    };
-  }
-  // Restore desktop IM sync even when the next message arrives only on mobile.
-  // Config-driven restarts intentionally suppress the client's auto-reconnect.
-  if (openClawRuntimeAdapter && !isQuitting && !isDataMigrationRestoreInProgress) {
-    await openClawRuntimeAdapter.connectGatewayIfNeeded();
-  }
-  const confirmed = await deliver();
-  if (confirmed.mode !== OpenClawConfigDeliveryMode.Applied || openClawConfigRecovery.pending) {
-    if (confirmed.mode !== OpenClawConfigDeliveryMode.Rejected) {
-      // The new process spawned from the persisted target, so its failed
-      // confirmations count toward the stall rather than another respawn.
-      openClawConfigRecovery.loadedAtSpawn(
-        target,
-        manager.getGatewayProcessConfigRaw(),
-        manager.getGatewayProcessGeneration(),
-      );
-      if (stallConfigRecoveryIfExhausted(target, confirmed)) {
-        return {
-          success: false,
-          changed: true,
-          status: manager.getStatus(),
-          error: openClawConfigRecovery.error ?? confirmed.detail,
-        };
-      }
-      openClawConfigRecovery.retryAfter(30_000);
-      scheduleDeferredGatewayRestart(`${CONFIG_DELIVERY_FALLBACK_REASON_PREFIX}${options.reason}`);
-    }
-    return {
-      success: confirmed.mode !== OpenClawConfigDeliveryMode.Rejected,
-      changed: true,
-      status: confirmed.mode === OpenClawConfigDeliveryMode.Rejected
-        ? buildConfigApplyErrorStatus(confirmed.detail) : buildConfigApplyPendingStatus(confirmed.detail),
-      error: confirmed.mode === OpenClawConfigDeliveryMode.Rejected ? confirmed.detail : undefined,
-    };
-  }
-  return { success: true, changed: true, status: restarted };
-};
-
-const syncOpenClawConfig = async (
-  options: SyncOpenClawConfigOptions = { reason: 'unknown' },
-): Promise<SyncOpenClawConfigResult> => {
-  // Wait before enqueueing, so a background sync cannot block the repair's
-  // own regeneration behind a promise that is waiting for repair completion.
-  if (openClawManualRepairActive && !options.manualRepair) await openClawManualRepairBarrier;
-  const generation = ++openClawConfigApplyGeneration;
-  const enqueuedAt = Date.now();
-  const startAfterPrevious = openClawConfigApplyQueue.catch(() => {});
-  const restartRequired =
-    options.restartGatewayIfRunning === true
-    || options.expectedImpact === OpenClawConfigImpact.Restart;
-  const resultPromise = startAfterPrevious.then(async () => {
-    const startedAt = Date.now();
-    const cpuAtStart = process.cpuUsage();
-    writeConfigDiagnostic({
-      event: 'sync-start', syncId: generation, reason: options.reason,
-      skillChangeBatch: options.skillChangeBatch, queueWaitMs: startedAt - enqueuedAt,
-    });
-    try {
-      return await _syncOpenClawConfigImpl(options, generation);
-    } finally {
-      const cpu = process.cpuUsage(cpuAtStart);
-      writeConfigDiagnostic({
-        event: 'sync-finish', syncId: generation, reason: options.reason,
-        elapsedMs: Date.now() - startedAt, hostPid: process.pid,
-        hostCpuUserMs: cpu.user / 1_000, hostCpuSystemMs: cpu.system / 1_000,
-        hostRssBytes: process.memoryUsage().rss,
-      });
-    }
-  });
-  const barrierPromise = resultPromise.then((result) => {
-    if (!result.success) {
-      throw new Error(result.error || 'OpenClaw config sync failed.');
-    }
-  });
-  barrierPromise.catch(() => {
-    // The awaiter will surface the error when a user action is blocked by this barrier.
-  });
-
-  openClawConfigApplyState = {
-    reason: options.reason,
-    startedAt: Date.now(),
-    restartRequired,
-    promise: barrierPromise,
-  };
-
-  openClawConfigApplyQueue = resultPromise.then(
-    (): void => undefined,
-    (): void => undefined,
-  );
-
-  try {
-    return await resultPromise;
-  } catch (error) {
-    return {
-      success: false,
-      changed: false,
-      error: error instanceof Error ? error.message : 'OpenClaw config sync failed.',
-    };
-  } finally {
-    if (!isQuitting && !isDataMigrationRestoreInProgress) {
-      // Engine status carries the stall, so it must follow every settled sync:
-      // a successful delivery is what ends it.
-      getOpenClawEngineManager().setConfigApplyStall(
-        openClawConfigRecovery.stalled ? openClawConfigRecovery.error : null,
-      );
-    }
-    if (generation === openClawConfigApplyGeneration) {
-      openClawConfigApplyState = null;
-      // Task admission can publish a temporary starting state to the renderer.
-      // A hot apply leaves the real process running, so there is no manager
-      // phase transition to clear that UI state. Only the latest queue item may
-      // announce convergence; rejected config must not leave a startup spinner.
-      if (!isQuitting && !isDataMigrationRestoreInProgress) {
-        if (openClawConfigRecovery.rejected) {
-          forwardOpenClawStatus(buildConfigRejectedStatus());
-        } else if (openClawConfigRecovery.stalled || (!openClawConfigRecovery.pending && !deferredRestartReason)) {
-          forwardOpenClawStatus(getOpenClawEngineManager().getStatus());
+      for (const model of provider.models) {
+        const selection = buildProviderSelection({
+          apiKey: provider.apiKey,
+          baseURL: provider.baseURL,
+          modelId: model.id,
+          apiType: provider.apiType,
+          providerName: provider.providerName,
+          authType: provider.authType,
+          codingPlanEnabled: provider.codingPlanEnabled,
+          supportsImage: model.supportsImage,
+          modelName: model.name,
+        });
+        const providerId = selection.providerId;
+        if (!providers[providerId]) {
+          providers[providerId] = {
+            enabled: true,
+            apiKey: provider.apiKey,
+            baseUrl: provider.baseURL,
+            apiFormat,
+            authType: provider.authType,
+            models: [],
+          };
+        }
+        const modelList = providers[providerId].models!;
+        if (!modelList.some(existing => existing.id === selection.sessionModelId)) {
+          modelList.push({
+            id: selection.sessionModelId,
+            name: model.name || selection.sessionModelId,
+            supportsImage: model.supportsImage,
+            supportsThinking: model.supportsThinking,
+            reasoning: Boolean(model.supportsThinking),
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            ...(model.customParams && Object.keys(model.customParams).length > 0
+              ? { customParams: model.customParams }
+              : {}),
+          });
         }
       }
     }
-  }
-};
 
-// A handshake proves transport readiness only. Reconcile the pending target
-// after cold startup or a self-restart; same-process restarts cannot satisfy env changes.
-const handleGatewaySelfRestartSettled = () => {
-  getOpenClawEngineManager().clearGatewaySelfRestart();
-  if (openClawConfigRecovery.pending && !openClawConfigApplyState && !isQuitting && !isDataMigrationRestoreInProgress) {
-    void syncOpenClawConfig({ reason: 'gateway-ready:config-confirm' });
-  }
-};
+    const proxyPort = getModelAuthProxyPort();
+    const proxyUrl = proxyPort ? `http://127.0.0.1:${proxyPort}` : null;
+    const proxySecret = getOpenClawLoopbackState().proxyToken;
 
-type OpenClawGatewayRepairResult = {
-  success: boolean;
-  status?: OpenClawEngineStatus;
-  originalPath: string;
-  backupPath?: string;
-  quarantinedSessionStoreCount?: number;
-  error?: string;
-  errorCode?: OpenClawGatewayRepairErrorCode;
-  recoverable?: boolean;
-  failedStage?: OpenClawRepairStage;
-  failurePath?: string;
-};
-
-let openClawGatewayRepairPromise: Promise<OpenClawGatewayRepairResult> | null = null;
-let openClawManualRepairActive = false;
-let openClawManualRepairBarrier: Promise<void> | null = null;
-
-const isOpenClawGatewayRepairSuccess = (status: OpenClawEngineStatus): boolean => {
-  return status.phase === OpenClawEnginePhase.Running;
-};
-
-const buildOpenClawRepairBusyResult = (
-  originalPath: string,
-  status: OpenClawEngineStatus,
-): OpenClawGatewayRepairResult | null => {
-  const busyError = getOpenClawGatewayRepairBusyError(hasActiveGatewayWorkloads());
-  if (!busyError) {
-    return null;
-  }
-  return {
-    success: false,
-    status,
-    originalPath,
-    error: busyError,
-    errorCode: OpenClawGatewayRepairErrorCode.Busy,
-    recoverable: true,
-  };
-};
-
-const repairOpenClawGatewayState = (): Promise<OpenClawGatewayRepairResult> => {
-  if (openClawGatewayRepairPromise) {
-    console.log('[OpenClawRepair] repair already in progress, joining existing request.');
-    return openClawGatewayRepairPromise;
-  }
-
-  let promise: Promise<OpenClawGatewayRepairResult>;
-  promise = (async (): Promise<OpenClawGatewayRepairResult> => {
-    const manager = getOpenClawEngineManager();
-    const originalPath = manager.getConfigPath();
-
-    const initialBusyResult = buildOpenClawRepairBusyResult(originalPath, manager.getStatus());
-    if (initialBusyResult) {
-      console.warn('[OpenClawRepair] repair was blocked because gateway work is still running.');
-      return initialBusyResult;
-    }
-
-    const pendingApplyStatus = await waitForOpenClawConfigApply('manual OpenClaw repair', false);
-    if (pendingApplyStatus) {
-      console.warn('[OpenClawRepair] repair was blocked while configuration changes are still applying.');
-      return {
-        success: false,
-        status: pendingApplyStatus,
-        originalPath,
-        error: pendingApplyStatus.message || 'OpenClaw is still applying configuration changes.',
-        errorCode: OpenClawGatewayRepairErrorCode.ConfigApplyPending,
-        recoverable: true,
+    // Attach LobsterAI Plan server models under lobsterai-server if signed in.
+    const serverModels = getAllServerModelMetadata();
+    if (serverModels.length > 0 && proxyUrl) {
+      providers[ProviderName.LobsteraiServer] = {
+        enabled: true,
+        authType: "lobster_plan",
+        apiFormat: "openai",
+        models: serverModels.map(m => ({
+          id: m.modelId,
+          name: m.modelName,
+          provider: m.provider,
+          apiFormat: m.apiFormat,
+          supportsImage: m.supportsImage,
+          supportsThinking: m.supportsThinking,
+          reasoning: Boolean(m.supportsThinking),
+          contextWindow: m.contextWindow,
+          maxTokens: m.maxTokens,
+          runtimeProfile: m.runtimeProfile,
+          thinkingConfig: m.thinkingConfig,
+          requestCapabilities: m.requestCapabilities,
+          ...buildPresetContextWindows({
+            contextWindow: m.contextWindow,
+            presetContextWindows: m.presetContextWindows,
+            contextWindowOptions: m.contextWindowOptions,
+            presetContextWindowOptions: m.presetContextWindowOptions,
+          }),
+        })),
       };
     }
 
-    const postApplyBusyResult = buildOpenClawRepairBusyResult(originalPath, manager.getStatus());
-    if (postApplyBusyResult) {
-      console.warn('[OpenClawRepair] repair was blocked because gateway work started during the check.');
-      return postApplyBusyResult;
-    }
-
-    if (openClawBootstrapPromise) {
-      console.log('[OpenClawRepair] waiting for the current OpenClaw startup attempt to finish.');
-      await openClawBootstrapPromise.catch((error: unknown): null => {
-        console.warn('[OpenClawRepair] existing startup attempt failed before repair:', error);
-        return null;
-      });
-    }
-
-    const postBootstrapBusyResult = buildOpenClawRepairBusyResult(originalPath, manager.getStatus());
-    if (postBootstrapBusyResult) {
-      console.warn('[OpenClawRepair] repair was blocked because gateway work started after startup finished.');
-      return postBootstrapBusyResult;
-    }
-
-    let backupPath: string | undefined;
-    let repairStage: OpenClawRepairStage = OpenClawRepairStage.Preparation;
-    let releaseConfigMaintenance: (() => void) | undefined;
+    // Collect user, marketplace, Office, and In-App Browser MCP servers.
+    const mcpServers: LobsterMcpServerRecord[] = [];
     try {
-      openClawManualRepairActive = true;
-      openClawManualRepairBarrier = new Promise<void>(resolve => { releaseConfigMaintenance = resolve; });
-      await openClawConfigApplyQueue;
-      const pendingWork = buildOpenClawRepairBusyResult(originalPath, manager.getStatus());
-      if (pendingWork) return pendingWork;
-      // Repair restores LobsterAI's own config; user overrides wait for an explicit apply.
-      getOpenClawUserConfigOverlay().suspendForRepair();
-      console.log('[OpenClawRepair] starting gateway state repair.');
-      if (openClawRuntimeAdapter) {
-        openClawRuntimeAdapter.disconnectGatewayClient();
-      }
-
-      const preserveConfig = preserveOpenClawConfigForStartupRecovery(originalPath, manager.getStatus().errorCode);
-      await manager.withGatewayStoppedForRepair(async () => {
-        await manager.prepareRuntimeForStartupConfigSync('manual-repair');
-        const ensured = await manager.ensureReady();
-        if (ensured.phase !== OpenClawEnginePhase.Ready) throw new Error(ensured.message || 'OpenClaw runtime is unavailable.');
-        backupPath = createOpenClawRepairBackupDirectory(manager.getBaseDir());
-        const electronNodeRuntimePath = getElectronNodeRuntimePath();
-        const npmBinDir = app.isPackaged
-          ? path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'npm', 'bin')
-          : path.join(app.getAppPath(), 'node_modules', 'npm', 'bin');
-        const nodeShimDir = ensureElectronNodeShim(electronNodeRuntimePath, npmBinDir);
-        const repairOptions = {
-          stateDir: manager.getStateDir(), configPath: originalPath,
-          runtimeRoot: manager.getRuntimeRoot(), electronNodeRuntimePath,
-          backupDir: backupPath, env: {
-            ...process.env, ...manager.getSecretEnvVars(), ...getOpenClawConfigSync().collectSecretEnvVars(),
-            // Doctor resolves the same auth reference while the gateway is stopped.
-            OPENCLAW_GATEWAY_TOKEN: manager.ensureGatewayToken(),
-            PATH: [nodeShimDir, process.env.PATH || process.env.Path].filter(Boolean).join(path.delimiter),
-            LOBSTERAI_NPM_BIN_DIR: npmBinDir,
-          },
-        };
-        await runOpenClawCompatibilityRepair({ ...repairOptions, phase: OpenClawRepairPhase.LockRecovery });
-        await runOpenClawCompatibilityRepair({ ...repairOptions, phase: OpenClawRepairPhase.Snapshot });
-        await runOpenClawDoctorRepair(repairOptions);
-        await runOpenClawCompatibilityRepair({ ...repairOptions, phase: OpenClawRepairPhase.Recovery });
-        // The snapshot already backs up config. Retain compatibility sources
-        // through migration and config sync instead of regenerating from scratch.
-        repairStage = OpenClawRepairStage.Configuration;
-        if (!preserveConfig) backupOpenClawConfig(originalPath, backupPath);
-        await startAskUserServer();
-        const sync = await syncOpenClawConfig({ reason: 'manual-repair', restartGatewayIfRunning: false, manualRepair: true });
-        if (!sync.success) throw new Error(sync.error || 'OpenClaw config regeneration failed.');
-        await runOpenClawCompatibilityRepair({
-          ...repairOptions, phase: OpenClawRepairPhase.Plugins,
-          env: { ...repairOptions.env, ...manager.getSecretEnvVars() },
-          legacyConfigPath: path.join(backupPath, 'original', 'openclaw.json'),
+      const bridgeSecret = getMcpRuntime().getBridgeSecret();
+      const resolvedUserServers = await getMcpRuntime().refreshResolvedServersCache();
+      for (const srv of resolvedUserServers) {
+        const resolvedEnv: Record<string, string> = { ...(srv.env ?? {}) };
+        if (srv.gatewayEnvRefs) {
+          for (const [envKey, refName] of Object.entries(srv.gatewayEnvRefs)) {
+            const val = refName === "LOBSTER_MCP_BRIDGE_SECRET"
+              ? bridgeSecret
+              : process.env[refName];
+            if (typeof val === "string" && val.length > 0) {
+              resolvedEnv[envKey] = val;
+            }
+          }
+        }
+        mcpServers.push({
+          id: srv.id || srv.name,
+          name: srv.name,
+          enabled: true,
+          transportType: srv.transportType,
+          command: srv.command,
+          args: srv.args,
+          env: resolvedEnv,
+          cwd: srv.cwd,
+          url: srv.url,
+          headers: srv.headers,
+          oauthEnabled: srv.auth === McpAuthMode.OAuth,
+          ...(srv.toolFilter ? { toolFilter: srv.toolFilter } : {}),
+          ...(srv.requestTimeoutMs ? { requestTimeoutMs: srv.requestTimeoutMs } : {}),
+          ...(srv.connectionTimeoutMs ? { connectionTimeoutMs: srv.connectionTimeoutMs } : {}),
         });
+      }
+      const generatedDir = path.join(app.getPath("userData"), "dsh-generated-mcp");
+      fs.mkdirSync(generatedDir, { recursive: true });
+      const browserBridgeUrl = getMcpRuntime().getBrowserCallbackUrl();
+      if (browserBridgeUrl) {
+        const browserLaunch = resolveLobsterBrowserMcpStdioLaunch(generatedDir, {
+          electronNodeRuntimePath: getElectronNodeRuntimePath(),
+          bridgeUrl: browserBridgeUrl,
+          bridgeSecret: getMcpRuntime().getBridgeSecret(),
+        });
+        if (browserLaunch) {
+          mcpServers.push({
+            id: AgentBrowserMcpServerName,
+            name: AgentBrowserMcpServerName,
+            enabled: true,
+            transportType: "stdio",
+            requestTimeoutMs: BrowserCredentialTimeout.McpRequest,
+            command: browserLaunch.command,
+            args: [...browserLaunch.args, BrowserCredentialMcpServer.WithoutCredentialsArgument],
+            env: { ...browserLaunch.env, [AgentBrowserMcpBindingEnv]: currentBrowserBridgeBinding() },
+          });
+        }
+      }
+      const officeServers = officeEditing.mcpServers(generatedDir, {
+        electronNodeRuntimePath: getElectronNodeRuntimePath(),
+        bridgeSecret: getMcpRuntime().getBridgeSecret(),
+        callbackUrl: id => getMcpRuntime().getEditorCallbackUrl(id),
       });
-      repairStage = OpenClawRepairStage.Gateway;
-      const started = await manager.startGateway('manual-repair', { retryBlocked: true });
-      // Reconnection can await a token refresh that itself needs config sync.
-      // Release config writers after repair/startup, before awaiting the client.
-      openClawManualRepairActive = false;
-      releaseConfigMaintenance?.();
-      if (isOpenClawGatewayRepairSuccess(started)) {
-        await openClawRuntimeAdapter?.connectGatewayIfNeeded();
-      }
-      const status = manager.getStatus();
-      const success = isOpenClawGatewayRepairSuccess(status);
-      if (success) {
-        console.log('[OpenClawRepair] gateway state repair completed successfully.');
-      } else {
-        console.warn('[OpenClawRepair] gateway state repair completed but the gateway is not ready.');
-      }
-
-      return {
-        success,
-        status,
-        originalPath,
-        backupPath,
-        error: success ? undefined : status.message || 'Failed to restart OpenClaw gateway after repair.',
-        quarantinedSessionStoreCount: readOpenClawRepairQuarantinedStoreCount(backupPath),
-        failedStage: success ? undefined : repairStage,
-      };
-    } catch (error) {
-      console.error('[OpenClawRepair] gateway state repair failed:', error);
-      const message = error instanceof Error ? error.message : 'Failed to repair OpenClaw gateway state.';
-      const failedStage = error instanceof OpenClawRepairFailure ? error.stage : repairStage;
-      return {
-        success: false,
-        status: manager.setExternalError(message),
-        originalPath,
-        backupPath,
-        error: message,
-        failedStage,
-        failurePath: error instanceof OpenClawRepairFailure ? error.failurePath : undefined,
-        errorCode: failedStage === OpenClawRepairStage.Snapshot ? OpenClawGatewayRepairErrorCode.SnapshotFailed : undefined,
-        quarantinedSessionStoreCount: readOpenClawRepairQuarantinedStoreCount(backupPath),
-      };
-    } finally {
-      openClawManualRepairActive = false;
-      releaseConfigMaintenance?.();
-      openClawManualRepairBarrier = null;
-      if (backupPath) {
-        // Each run snapshots the whole state directory; keep only recent runs.
-        // Paced like the startup cleanup; a stopped pass resumes there.
-        void pruneOpenClawRepairBackups(manager.getBaseDir(), {
-          currentBackupDir: backupPath, throttle: createDiskCleanupThrottle(),
-        }).then(({ removedRuns }) => {
-          if (removedRuns.length) console.log(`[OpenClawRepair] removed ${removedRuns.length} old repair backup(s).`);
-        }).catch((error: unknown) => {
-          if (isDiskCleanupStopped(error)) return;
-          console.warn('[OpenClawRepair] could not prune old repair backups:', error);
+      for (const [officeName, srv] of Object.entries(officeServers)) {
+        mcpServers.push({
+          id: officeName,
+          name: officeName,
+          enabled: true,
+          transportType: "stdio",
+          command: srv.command,
+          args: srv.args,
+          env: srv.env,
         });
       }
+    } catch (mcpErr) {
+      console.warn("[DSH] Failed to collect MCP servers during config sync:", mcpErr);
     }
-  })().finally(() => {
-    if (openClawGatewayRepairPromise === promise) {
-      openClawGatewayRepairPromise = null;
-    }
-  });
 
-  openClawGatewayRepairPromise = promise;
-  return promise;
+    const skills = getSkillManager().listSkills();
+    const enabledIds = skills.filter(s => s.enabled).map(s => s.id);
+    const disabledIds = skills.filter(s => !s.enabled).map(s => s.id);
+
+    const rawAgents = getAgentManager().listAgents();
+    const virtualAliases: Record<string, { provider: string; model: string }> = {};
+    const resolvedPresetModels = new Map<ModelPresetId, string>();
+    const agentPresetIds = new Set<ModelPresetId>();
+    for (const agent of rawAgents) {
+      if (agent.modelSelectionMode === AgentModelSelectionMode.Inherit) continue;
+      const trimmed = agent.model.trim();
+      if (!trimmed) continue;
+      const normalized = normalizeOpenClawModelRef(trimmed);
+      const parsed = parsePrimaryModelRef(normalized);
+      const candidateModelId = parsed ? parsed.modelId : normalized;
+      const providerId = parsed ? canonicalizeDshProviderId(parsed.providerId) : ProviderName.LobsteraiServer;
+      if (providerId === ProviderName.LobsteraiServer) {
+        const presetId = parseModelPresetModelId(candidateModelId);
+        if (presetId) agentPresetIds.add(presetId);
+      }
+    }
+    if (agentPresetIds.size > 0 && resolveVirtualModelPresetForSync) {
+      for (const presetId of agentPresetIds) {
+        try {
+          const resolvedModelId = await resolveVirtualModelPresetForSync(presetId);
+          if (resolvedModelId) {
+            resolvedPresetModels.set(presetId, resolvedModelId);
+            const virtualModelId = modelPresetModelId(presetId);
+            virtualAliases[virtualModelId] = {
+              provider: ProviderName.LobsteraiServer,
+              model: resolvedModelId,
+            };
+            virtualAliases[`${ProviderName.LobsteraiServer}/${virtualModelId}`] = {
+              provider: ProviderName.LobsteraiServer,
+              model: resolvedModelId,
+            };
+          }
+        } catch (error) {
+          console.warn(`[DSH] Failed to resolve virtual model preset "${presetId}" during agent sync:`, error);
+        }
+      }
+    }
+
+    const agents = buildDshHostAgentSpecs({
+      agents: rawAgents,
+      skills,
+      resolveExplicitModel: (agent) => {
+        const normalized = normalizeOpenClawModelRef(agent.model.trim());
+        const parsed = parsePrimaryModelRef(normalized);
+        let providerId: string;
+        let modelId: string;
+        if (parsed) {
+          providerId = canonicalizeDshProviderId(parsed.providerId);
+          modelId = parsed.modelId;
+        } else {
+          const barePresetId = parseModelPresetModelId(normalized);
+          if (!barePresetId) return null;
+          providerId = ProviderName.LobsteraiServer;
+          modelId = normalized;
+        }
+        if (providerId === ProviderName.LobsteraiServer) {
+          const presetId = parseModelPresetModelId(modelId);
+          if (presetId) {
+            const concreteModelId = resolvedPresetModels.get(presetId);
+            if (!concreteModelId) return null;
+            modelId = concreteModelId;
+          }
+        }
+
+        const reasoningEffort = resolveEffectiveDshReasoningEffort({
+          providerId,
+          modelMetadata: providerId === OpenClawProviderId.LobsteraiServer
+            ? getServerModelMetadata(modelId)
+            : undefined,
+          agentThinkingLevel: agent.thinkingLevel,
+        });
+
+        return {
+          provider: providerId,
+          model: modelId,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+        };
+      },
+    });
+
+    let imInstances: ReturnType<typeof buildDshImChannelInstances> | undefined;
+    try {
+      imInstances = readConfiguredDshImInstances();
+    } catch {
+      // IM manager not initialized yet; skipped until ready.
+    }
+
+    const rawBrowserWebAccess = getStore().get<AppConfigSettings>('app_config')?.browserWebAccess;
+    const normalizedBrowserWebAccess = normalizeBrowserWebAccessConfig(rawBrowserWebAccess);
+    const blockedHostnames = Array.from(new Set([
+      ...normalizeBrowserHostnamePolicyList(rawBrowserWebAccess?.blockedHostnames),
+      ...normalizeBrowserHostnamePolicyList(normalizedBrowserWebAccess.blockedHostnames),
+    ]));
+
+    if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    const result = await bootstrap.syncAllConfig({
+      providers,
+      modelAuthProxyUrl: proxyUrl,
+      modelAuthProxySecret: proxySecret,
+      ...(Object.keys(virtualAliases).length > 0 ? { virtualAliases } : {}),
+      mcpServers,
+      skillsPolicy: {
+        enabledIds,
+        disabledIds,
+        skillsDir: getSkillManager().getSkillsRoot(),
+        bundledDir: getSkillManager().getBundledSkillsRoot(),
+        bundledIds: [...getSkillManager().listBuiltInSkillIds()],
+        modelHiddenIds: getSkillManager().hasEnabledEmailAccount() ? [] : [CoreSkillId.Email],
+      },
+      memoryEnabled: getCoworkStore().getConfig().memoryEnabled !== false,
+      webAccessPolicy: {
+        webFetchEnabled: true,
+        browserSearchEnabled: true,
+        blockedHostnames,
+      },
+      agents,
+      imInstances,
+    }, {
+      deferExternalSync: options.deferExternalSync,
+      skipHostToolsSync: options.skipHostToolsSync,
+      waitForMcpServerId: options.waitForMcpServerId,
+    });
+
+    if (result.needsReauthMcpIds.length > 0) {
+      console.warn(
+        `[DSH] syncConfig (${options.reason}) skipped ${result.needsReauthMcpIds.length} MCP OAuth server(s) requiring re-authorization: ${result.needsReauthMcpIds.join(', ')}`,
+      );
+    }
+
+    if (options.restartGatewayIfRunning && bootstrap.hostManager.isReady()) {
+      await bootstrap.restart();
+    }
+
+    return {
+      success: result.success,
+      changed: result.changed,
+      needsReauthMcpIds: result.needsReauthMcpIds,
+      mcpServerConnected: result.mcpServerConnected,
+      status: bootstrap.getEngineStatus(),
+      error: result.error,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[DSH] syncConfig failed (reason=${options.reason}):`, message);
+    return { success: false, changed: false, error: message };
+  }
 };
+
+const coworkPermissionSessions = new Map<string, string>();
+const coworkRuntimePermissionIds = new Set<string>();
+let captureCoworkPermissionAccount: () => () => boolean = () => () => false;
+
+const canViewCoworkSession = (sessionId: string): boolean => {
+  try {
+    const store = getCoworkStore();
+    store.remote.assertActor(sessionId, store.remoteCreationOwner());
+    return store.sessionExists(sessionId);
+  } catch {
+    return false;
+  }
+};
+
+const wecomRecovery = new WecomRecoveryStore(getStore, () => payloadHash([
+  normalizePublicationRoute(getServerApiBaseUrl()), getCoworkStore().remoteCreationOwner(),
+]), () => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(McpIpcChannel.WecomRecoveryChanged);
+  }
+});
 
 const bindCoworkRuntimeForwarder = (): void => {
   if (coworkRuntimeForwarderBound) return;
@@ -3998,7 +3696,16 @@ const bindCoworkRuntimeForwarder = (): void => {
 
   bindCoworkTurnOutcomes(runtime, getCoworkStore());
 
-  runtime.on('message', (sessionId: string, message: unknown, beforeMessageId?: string) => {
+  runtime.on('message', (sessionId: string, message: CoworkMessage, beforeMessageId?: string) => {
+    if (!canViewCoworkSession(sessionId)) return;
+    try {
+      wecomRecovery.observe(sessionId, message);
+    } catch (error) {
+      console.error('[WecomRecovery] Failed to record task authorization state', error);
+    }
+    if (message.type === 'tool_use') {
+      forwardDshBrowserToolStart(sessionId, message.metadata, getBrowserWebAccessConfig, getAgentBrowserHost);
+    }
     const safeMessage = sanitizeCoworkMessageForIpc(message);
     const windows = BrowserWindow.getAllWindows();
     const messageType = typeof message === 'object' && message && 'type' in message
@@ -4011,7 +3718,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     windows.forEach((win) => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send('cowork:stream:message', { sessionId, message: safeMessage, beforeMessageId });
+        win.webContents.send(CoworkIpcChannel.StreamMessage, { sessionId, message: safeMessage, beforeMessageId });
       } catch (error) {
         console.error('Failed to forward cowork message:', error);
       }
@@ -4021,12 +3728,13 @@ const bindCoworkRuntimeForwarder = (): void => {
   runtime.on(
     'messageUpdate',
     (sessionId: string, messageId: string, content: string, metadata?: Record<string, unknown>) => {
+      if (!canViewCoworkSession(sessionId)) return;
       const safeContent = truncateIpcString(content, IPC_UPDATE_CONTENT_MAX_CHARS);
       const windows = BrowserWindow.getAllWindows();
       windows.forEach(win => {
         if (win.isDestroyed()) return;
         try {
-          win.webContents.send('cowork:stream:messageUpdate', {
+          win.webContents.send(CoworkIpcChannel.StreamMessageUpdate, {
             sessionId,
             messageId,
             content: safeContent,
@@ -4040,18 +3748,29 @@ const bindCoworkRuntimeForwarder = (): void => {
   );
 
   runtime.on('sessionStatus', (sessionId: string, status: string) => {
+    if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send('cowork:stream:sessionStatus', { sessionId, status });
+        win.webContents.send(CoworkIpcChannel.StreamSessionStatus, { sessionId, status });
       } catch (error) {
         console.error('[CoworkRuntime] failed to forward session status:', error);
       }
     });
   });
 
+  runtime.on(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, (sessionId, requestId) => {
+    if (!canViewCoworkSession(sessionId)) return;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      try { win.webContents.send(CoworkIpcChannel.StreamSubmissionAccepted, { sessionId, requestId }); }
+      catch (error) { console.warn('[Cowork] Could not forward the submission receipt', error); }
+    }
+  });
+
   runtime.on('btwResult', (sessionId: string, result: CoworkBtwEntry) => {
+    if (!canViewCoworkSession(sessionId)) return;
     const safeResult: CoworkBtwEntry = {
       ...result,
       sessionId,
@@ -4078,11 +3797,12 @@ const bindCoworkRuntimeForwarder = (): void => {
   });
 
   runtime.on('contextUsageUpdate', (sessionId: string, usage: unknown) => {
+    if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send('cowork:stream:contextUsage', { sessionId, usage });
+        win.webContents.send(CoworkIpcChannel.StreamContextUsage, { sessionId, usage });
       } catch (error) {
         console.error('[CoworkRuntime] failed to forward context usage:', error);
       }
@@ -4090,6 +3810,7 @@ const bindCoworkRuntimeForwarder = (): void => {
   });
 
   runtime.on('goalUpdate', (sessionId: string, goal: unknown) => {
+    if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
@@ -4101,7 +3822,21 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
-  runtime.on('contextMaintenance', (sessionId: string, active: boolean) => {
+  runtime.on('planUpdate', (sessionId, plan) => {
+    if (!canViewCoworkSession(sessionId)) return;
+    const windows = BrowserWindow.getAllWindows();
+    windows.forEach(win => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamPlan, { sessionId, plan });
+      } catch (error) {
+        console.error('[CoworkRuntime] failed to forward plan update:', error);
+      }
+    });
+  });
+
+  runtime.on('contextMaintenance', (sessionId, active, manualRequest) => {
+    if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     console.log(
       `[CoworkRuntime] forwarding context maintenance ${active ? 'start' : 'end'} for session ${sessionId} to ${windows.length} windows.`,
@@ -4109,7 +3844,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     windows.forEach(win => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send('cowork:stream:contextMaintenance', { sessionId, active });
+        win.webContents.send(CoworkIpcChannel.StreamContextMaintenance, { sessionId, active, manualRequest });
       } catch (error) {
         console.error('[CoworkRuntime] failed to forward context maintenance status:', error);
       }
@@ -4117,6 +3852,12 @@ const bindCoworkRuntimeForwarder = (): void => {
   });
 
   runtime.on('permissionRequest', (sessionId: string, request: unknown) => {
+    const incomingId = (request as { requestId?: unknown } | null)?.requestId;
+    if (typeof incomingId === 'string') {
+      coworkPermissionSessions.set(incomingId, sessionId);
+      coworkRuntimePermissionIds.add(incomingId);
+    }
+    if (!canViewCoworkSession(sessionId)) return;
     if (runtime.getSessionConfirmationMode(sessionId) === 'text') {
       return;
     }
@@ -4125,7 +3866,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     windows.forEach(win => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send('cowork:stream:permission', { sessionId, request: safeRequest });
+        win.webContents.send(CoworkIpcChannel.StreamPermission, { sessionId, request: safeRequest });
       } catch (error) {
         console.error('Failed to forward cowork permission request:', error);
       }
@@ -4139,9 +3880,29 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
-  runtime.on('permissionResolved', (_sessionId: string, requestId: string) => {
+  runtime.on('permissionState', (sessionId: string, state: ApprovalState) => {
+    if (state.status === 'pending') {
+      coworkPermissionSessions.set(state.requestId, sessionId);
+      coworkRuntimePermissionIds.add(state.requestId);
+    }
+    if (!canViewCoworkSession(sessionId)) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+    try {
+      mainWindow.webContents.send(CoworkIpcChannel.StreamPermissionState, { sessionId, state });
+    } catch (error) {
+      console.warn('[CoworkApproval] Failed to forward approval state:', error);
+    }
+  });
+
+  runtime.on('permissionResolved', (sessionId: string, requestId: string) => {
+    coworkPermissionSessions.delete(requestId);
+    coworkRuntimePermissionIds.delete(requestId);
     getDesktopNotificationManager().handlePermissionResolved(requestId);
-    if (requestId.startsWith(OpenClawQuestion.RequestIdPrefix)) {
+    if (
+      requestId.startsWith(OpenClawQuestion.RequestIdPrefix)
+      || isDshApprovalRequestId(requestId)
+      || requestId.startsWith(DSH_QUESTION_REQUEST_ID_PREFIX)
+    ) {
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) {
           win.webContents.send(CoworkIpcChannel.StreamPermissionDismiss, { requestId });
@@ -4151,23 +3912,39 @@ const bindCoworkRuntimeForwarder = (): void => {
   });
 
   runtime.on('sessionStopped', (sessionId, turn) => {
+    for (const [requestId, ownerSessionId] of coworkPermissionSessions) {
+      if (ownerSessionId === sessionId) {
+        coworkPermissionSessions.delete(requestId);
+        coworkRuntimePermissionIds.delete(requestId);
+      }
+    }
+    if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleSessionStopped(sessionId);
     void coworkTurnUsageService?.settleStoppedTurn(sessionId, turn).catch((error) => {
       console.warn(`[TurnUsage] settlement failed for stopped session ${sessionId}.`, error);
     });
+    try {
+      if (shouldRefreshServerQuotaForSession(sessionId)) {
+        broadcastAuthCreditsActivity();
+      }
+    } catch {
+      // Credits refresh is best-effort after stopping a session.
+    }
   });
 
   runtime.on('complete', (sessionId: string, claudeSessionId: string | null) => {
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeComplete(sessionId);
-    mediaReferencesBySession.delete(sessionId);
+    clearSessionMediaReferences(sessionId);
+    if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleComplete(sessionId);
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    const remoteRunId = remoteBridge?.sessionReads.completionRun(sessionId);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
-      win.webContents.send('cowork:stream:complete', { sessionId, claudeSessionId });
+      win.webContents.send(CoworkIpcChannel.StreamComplete, { sessionId, claudeSessionId, remoteRunId });
     });
     // If this session used a server model, notify renderer to refresh quota.
     try {
@@ -4184,28 +3961,30 @@ const bindCoworkRuntimeForwarder = (): void => {
   });
 
   runtime.on('error', (sessionId: string, error: string) => {
+    coworkTurnErrorFallback.recordRuntimeError(sessionId);
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
-    mediaReferencesBySession.delete(sessionId);
+    clearSessionMediaReferences(sessionId);
     // A failed turn may still have consumed credits before it stopped.
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
-    // Mark session as error in store so the .catch() fallback can detect duplicates.
+    // Persist the error status so reloads and recovery reflect the failed turn.
     try {
       getCoworkStore().updateSession(sessionId, { status: 'error' });
     } catch {
       /* ignore */
     }
+    if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
-      win.webContents.send('cowork:stream:error', { sessionId, error });
+      win.webContents.send(CoworkIpcChannel.StreamError, { sessionId, error });
     });
     try {
       if (shouldRefreshServerQuotaForSession(sessionId)) {
         windows.forEach(win => {
           if (!win.isDestroyed()) {
-            win.webContents.send('auth:quotaChanged');
+            win.webContents.send(AuthIpcChannel.QuotaChanged);
           }
         });
       }
@@ -4228,6 +4007,7 @@ const getTaskUsageAnalytics = (): TaskUsageAnalytics => {
     },
     getSession: id => getCoworkStore().getSession(id),
     getSkills: () => getSkillManager().listSkills(),
+    getMcpServerNames: () => dshBootstrap?.getMcpServerNames() ?? [],
     getResourceSalt: () => getResourceAnalyticsSalt(getStore()),
     getAgent: id => getAgentManager().getAgent(id),
     updateMessage: (sessionId, id, metadata) => { getCoworkStore().updateMessage(sessionId, id, { metadata }); },
@@ -4237,67 +4017,9 @@ const getTaskUsageAnalytics = (): TaskUsageAnalytics => {
 
 const getCoworkEngineRouter = () => {
   if (!coworkEngineRouter) {
-    if (!openClawRuntimeAdapter) {
-      openClawRuntimeAdapter = new OpenClawRuntimeAdapter(
-        getCoworkStore(),
-        getOpenClawEngineManager(),
-        {
-          normalizeModelRef: normalizeOpenClawModelRef,
-          getModelCatalog: buildAvailableOpenClawProviders,
-          getContextWindowOwnerKey: () => {
-            const owner = resolveCurrentMediaAccountScope()?.ownerAccountKey;
-            return owner ? modelContextWindowOwnerKey(owner, getServerApiBaseUrl()) : null;
-          },
-          onChannelPromptSubmit: (event, sessionId) => {
-            getTaskUsageAnalytics().begin(sessionId, {},
-              event.conversationState === PromptAnalyticsConversationState.ContinueSession, UsageOrigin.Im);
-            void getMainLogReporter().report({
-              action: LogReporterAction.ImPromptSubmit,
-              source: LogReporterSource.OpenClawChannel,
-              ...event,
-            });
-          },
-          onChannelRunEnded: (sessionId, runId, startedAt) => (
-            settleCoworkTurnUsage(sessionId, { runIds: [runId], startedAt })
-          ),
-          onGatewayClientReady: () => {
-            getCronJobService().notifyGatewayReady();
-            handleGatewaySelfRestartSettled();
-          },
-          onBrowserToolEvent: event => {
-            const displayMode = normalizeBrowserWebAccessConfig(
-              getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
-            ).displayMode;
-            if (displayMode === BrowserDisplayMode.InApp) {
-              getAgentBrowserHost().handleToolEvent(event);
-            }
-          },
-        },
-        new SubagentRunStore(getStore().getDatabase()),
-        new SubagentMessageStore(getStore().getDatabase()),
-      );
-      // Wire up channel session sync for IM conversations via OpenClaw
-      try {
-        const imManager = getIMGatewayManager();
-        const imStore = imManager.getIMStore();
-        if (imStore) {
-          const channelSessionSync = new OpenClawChannelSessionSync({
-            coworkStore: getCoworkStore(),
-            imStore,
-            getDefaultCwd: (agentId?: string) =>
-              resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
-            resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
-            resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
-          });
-          openClawRuntimeAdapter.setChannelSessionSync(channelSessionSync);
-        }
-      } catch (error) {
-        console.warn('[Main] Failed to set up channel session sync:', error);
-      }
-    }
     coworkEngineRouter = new CoworkEngineRouter({
       getCurrentEngine: resolveCoworkAgentEngine,
-      openclawRuntime: openClawRuntimeAdapter,
+      dshRuntime: getDshBootstrap().runtimeAdapter,
       analytics: getTaskUsageAnalytics(),
     });
   }
@@ -4319,6 +4041,7 @@ const getCoworkTempJanitor = (): CoworkTempJanitor => {
           return [];
         }
       },
+      listLegacyDirs: () => getLegacySqliteBackupDirs(app.getPath('userData')),
     });
   }
   return coworkTempJanitor;
@@ -4332,6 +4055,7 @@ const getDesktopNotificationManager = (): DesktopNotificationManager => {
       getNotificationSettings: () =>
         getStore().get<AppConfigSettings>('app_config')?.notificationSettings,
       getSessionTitle: (sessionId: string) => {
+        if (!canViewCoworkSession(sessionId)) return null;
         try {
           return getCoworkStore().getSession(sessionId, 0)?.title ?? null;
         } catch {
@@ -4364,6 +4088,78 @@ const getDesktopNotificationManager = (): DesktopNotificationManager => {
   return desktopNotificationManager;
 };
 
+let capabilityUsageStore: CapabilityUsageStore | null = null;
+const getCapabilityUsageStore = (): CapabilityUsageStore => {
+  if (!capabilityUsageStore) {
+    capabilityUsageStore = new CapabilityUsageStore(getStore().getDatabase());
+  }
+  return capabilityUsageStore;
+};
+
+let contextCleanupService: ContextCleanupService | null = null;
+const getContextCleanupService = (): ContextCleanupService => {
+  if (!contextCleanupService) {
+    const dshHomeDir = path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME);
+    contextCleanupService = new ContextCleanupService({
+      usageStore: getCapabilityUsageStore(),
+      kvStore: getStore(),
+      dshHomeDir,
+      listSkills: () => getSkillManager().listSkills().map(skill => ({
+        id: skill.id,
+        name: skill.name,
+        description: skill.description,
+        enabled: skill.enabled,
+        isBuiltIn: skill.isBuiltIn,
+        canDisable: skill.canDisable,
+        updatedAt: skill.updatedAt,
+        skillDirPath: skill.skillPath ? path.dirname(skill.skillPath) : undefined,
+      })),
+      setSkillsEnabledBatch: (ids, enabled) => {
+        getSkillManager().setSkillsEnabledBatch(ids, enabled);
+      },
+      listMcpServers: () => getMcpRuntime().getStore().listServers().map(srv => ({
+        id: srv.id,
+        name: srv.name,
+        description: srv.description,
+        enabled: srv.enabled,
+        createdAt: srv.createdAt,
+      })),
+      setMcpServerEnabled: (id, enabled) => getMcpRuntime().getStore().setEnabled(id, enabled),
+      listAgents: () => getAgentManager().listAgents().map(agent => ({
+        id: agent.id,
+        name: agent.name,
+        skillIds: agent.skillIds,
+        enabled: agent.enabled,
+      })),
+      isDecisionModelActive: () => isDecisionModelActive(readDecisionModelConfig(getStore())),
+      getDecisionModelUpdatedAt: () => {
+        try {
+          const row = getStore().getDatabase()
+            .prepare('SELECT updated_at FROM kv WHERE key = ?')
+            .get(DECISION_MODEL_CONFIG_STORE_KEY) as { updated_at?: number } | undefined;
+          return typeof row?.updated_at === 'number' ? row.updated_at : null;
+        } catch {
+          return null;
+        }
+      },
+      setDecisionModelEnabled: (enabled) => {
+        const prev = readDecisionModelConfig(getStore());
+        getStore().set(DECISION_MODEL_CONFIG_STORE_KEY, { ...prev, enabled });
+      },
+      listScheduledTasks: () => (dshBootstrap?.scheduler.listTasks() ?? []).map(task => ({
+        id: task.id,
+        name: task.name,
+        enabled: task.enabled,
+        prompt: task.payload?.kind === 'agentTurn' ? task.payload.message : undefined,
+      })),
+      syncRuntimeConfig: async (reason) => {
+        await syncOpenClawConfig({ reason, restartGatewayIfRunning: false });
+      },
+    });
+  }
+  return contextCleanupService;
+};
+
 const getSkillManager = () => {
   if (!skillManager) {
     skillManager = new SkillManager(getStore);
@@ -4374,6 +4170,11 @@ const getSkillManager = () => {
 const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
+      permissionSessions: coworkPermissionSessions,
+      captureAccountSnapshot: () => captureCoworkPermissionAccount(),
+      registerQuestion: (...args) => getCoworkEngineRouter().registerQuestion(...args),
+      settleQuestion: (...args) => getCoworkEngineRouter().settleQuestion(...args),
+      getMailToken: id => dshBootstrap?.mcpOAuthManager.getToken(id) ?? null,
       getStore,
       syncOpenClawConfig,
       bridgeSecret: getOpenClawLoopbackState().mcpBridgeSecret,
@@ -4393,21 +4194,19 @@ const getMcpRuntime = (): McpRuntime => {
 const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
-  runtime.setBrowserToolHandler(request => getAgentBrowserHost().handleToolRequest(request));
-  runtime.setWebSearchPageHandler(request => getWebSearchHost().handleRequest(request));
-  const webSearchBridgeFile = getWebSearchBridgeFilePath(app.getPath('userData'));
-  const webSearchCallbackUrl = runtime.getWebSearchCallbackUrl();
-  try {
-    if (webSearchCallbackUrl) {
-      writeWebSearchBridgeFile(webSearchBridgeFile, {
-        bridgeUrl: webSearchCallbackUrl,
-        bridgeSecret: runtime.getBridgeSecret(),
-      });
-    } else {
-      removeWebSearchBridgeFile(webSearchBridgeFile);
+  runtime.setBrowserToolHandler(request => {
+    if (request.desktopBinding !== undefined && request.desktopBinding !== currentBrowserBridgeBinding()) {
+      throw new Error(t('authAccountChanged'));
     }
-  } catch (error) {
-    console.warn('[WebSearchHost] Failed to publish the search bridge endpoint:', error);
+    const browser = getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
+      ? getExternalBrowserHost() : getAgentBrowserHost();
+    return browser.handleToolRequest(request);
+  });
+  // Clean up any stale legacy web-search bridge file left behind by older installs.
+  try {
+    fs.rmSync(path.join(app.getPath('userData'), 'web-search-bridge.json'), { force: true });
+  } catch {
+    // Best-effort cleanup only.
   }
   for (const editor of officeEditing.editors) {
     runtime.setEditorToolHandler(editor.id, editor.editorName, request => officeEditing.callTool(editor.id, request.tool, request.args));
@@ -4437,6 +4236,14 @@ const getIMGatewayManager = () => {
         reason?: string,
         options?: { restartGatewayIfRunning?: boolean; requireSuccess?: boolean },
       ) => {
+        if (
+          reason?.startsWith('im-gateway-start-batch:')
+          && dshBootstrap
+          && (dshBootstrap.isBootstrapInProgress() || !dshBootstrap.isInitialConfigSynced())
+        ) {
+          console.log('[IMGatewayManager] Skipping redundant pre-boot IM sync; initial DSH bootstrap will sync IM channels');
+          return;
+        }
         const result = await syncOpenClawConfig({
           reason: reason || 'im-gateway-sync',
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -4444,46 +4251,239 @@ const getIMGatewayManager = () => {
         if (options?.requireSuccess && !result.success) throw new Error(result.error || t('openClawConfigSyncFailed'));
       },
       ensureOpenClawGatewayConnected: async () => {
-        const configApplyStatus = await waitForOpenClawConfigApply('IM gateway client connection');
-        if (configApplyStatus) {
-          throw new Error(configApplyStatus.message || 'OpenClaw is applying configuration changes.');
-        }
-        if (openClawRuntimeAdapter) {
-          await openClawRuntimeAdapter.connectGatewayIfNeeded();
-        }
+        await ensureOpenClawRunningForCowork();
       },
-      getOpenClawGatewayClient: () => openClawRuntimeAdapter?.getGatewayClient() ?? null,
+      getOpenClawGatewayClient: () => null,
       ensureOpenClawGatewayReady: async () => {
-        if (!openClawRuntimeAdapter) {
-          throw new Error('OpenClaw runtime adapter not initialized.');
-        }
-        const configApplyStatus = await waitForOpenClawConfigApply('IM gateway readiness check');
-        if (configApplyStatus) {
-          throw new Error(configApplyStatus.message || 'OpenClaw is applying configuration changes.');
-        }
-        await openClawRuntimeAdapter.ensureReady();
-        await openClawRuntimeAdapter.connectGatewayIfNeeded();
+        await ensureOpenClawRunningForCowork();
       },
-      getOpenClawSessionKeysForCoworkSession: (sessionId: string) => {
-        return openClawRuntimeAdapter?.getSessionKeysForSession(sessionId) ?? [];
-      },
+      getOpenClawSessionKeysForCoworkSession: () => [],
+      getDshChannelsBridge: () => getDshBootstrap().channelsBridge,
     });
 
     // Forward IM events to renderer
     imGatewayManager.on('statusChange', status => {
+      const visibleStatus = visibleImStatus(status, imGatewayManager!.canUseInstance);
       const windows = BrowserWindow.getAllWindows();
       windows.forEach(win => {
         if (!win.isDestroyed()) {
-          win.webContents.send('im:status:change', status);
+          win.webContents.send(ImIpcChannel.StatusChange, visibleStatus);
         }
       });
     });
 
+    const dshImInboundHandler = new DshImInboundHandler({
+      coworkStore: store,
+      imStore: imGatewayManager.getIMStore(),
+      runtime,
+      sendReply: (params) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
+      replyFeedback: (request) => getDshBootstrap().channelsBridge.replyFeedback(request),
+      prepareMediaTurn: sessionId => prepareImMediaTurn?.(sessionId),
+      getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+      getWeixinOwnerUserId: (instanceId) => {
+        const weixin = imGatewayManager?.getConfig().weixin;
+        return instanceId === DEFAULT_IM_INSTANCE_ID ? weixin?.userId
+          : weixin?.accounts?.find(account => legacyWeixinAccountId(account.accountId) === instanceId)?.userId;
+      },
+      notifySessionsChanged: (sessionId: string) => {
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+      },
+      transcribeVoice: async (attachment) => {
+        if (!createRealtimeAsrSessionForIm) {
+          throw new Error('ASR service is not initialized');
+        }
+        return transcribeImVoiceAttachment(attachment, {
+          createRealtimeSession: createRealtimeAsrSessionForIm,
+          webAudioDecode: async (audioBuf: Uint8Array) => {
+            const win = mainWindow && !mainWindow.isDestroyed()
+              ? mainWindow
+              : BrowserWindow.getAllWindows().find(w => !w.isDestroyed());
+            if (!win) return null;
+            const b64 = Buffer.from(audioBuf.buffer, audioBuf.byteOffset, audioBuf.byteLength).toString('base64');
+            const pcmBase64 = await win.webContents.executeJavaScript(
+              buildBrowserWebAudioDecodeScript(b64),
+              true,
+            );
+            return typeof pcmBase64 === 'string' && pcmBase64
+              ? Buffer.from(pcmBase64, 'base64')
+              : null;
+          },
+        });
+      },
+      persistInboundImage: (sessionId, attachment) =>
+        getCoworkImageOriginals().persistInboundImage(sessionId, attachment),
+      receiptStore: imGatewayManager.getIMStore().getCommandReceiptStore(),
+      getAgentName: (agentId) => store.getAgent(agentId)?.name,
+      listAvailableModels: async () => {
+        const hasAuth = Boolean(imCommandModelBridge?.hasAuth());
+        const [presets, serverModels] = hasAuth && imCommandModelBridge
+          ? await Promise.all([
+              imCommandModelBridge.listPresets().catch(() => [] as AvailableModelPreset[]),
+              imCommandModelBridge.loadServerModels().catch(() => getAllServerModelMetadata()),
+            ])
+          : [[] as AvailableModelPreset[], getAllServerModelMetadata()];
+
+        const customMap = new Map<string, ImCustomProviderInput>();
+        for (const provider of resolveAllEnabledProviderConfigs()) {
+          for (const model of provider.models) {
+            const selection = buildProviderSelection({
+              apiKey: provider.apiKey,
+              baseURL: provider.baseURL,
+              modelId: model.id,
+              apiType: provider.apiType,
+              providerName: provider.providerName,
+              authType: provider.authType,
+              codingPlanEnabled: provider.codingPlanEnabled,
+              supportsImage: model.supportsImage,
+              modelName: model.name,
+            });
+            let bucket = customMap.get(selection.providerId);
+            if (!bucket) {
+              bucket = {
+                providerKey: selection.providerId,
+                enabled: true,
+                apiKey: provider.apiKey || 'configured',
+                baseUrl: provider.baseURL,
+                authType: provider.authType,
+                models: [],
+              };
+              customMap.set(selection.providerId, bucket);
+            }
+            bucket.models!.push({ id: selection.sessionModelId, name: model.name });
+          }
+        }
+
+        return buildImModelCatalogEntries({
+          presets,
+          serverModels,
+          customProviders: Array.from(customMap.values()),
+        });
+      },
+      resolveEffectiveModel: (session, agentId) => {
+        if (session?.modelPresetId) {
+          const virtualId = modelPresetModelId(session.modelPresetId);
+          const presetLabel = session.modelPresetId === ModelPresetId.Balanced
+            ? t('imCommandModelPresetBalanced')
+            : t('imCommandModelPresetUltimate');
+          const override = session.modelOverride?.trim() || '';
+          const actualSuffix = override && !override.endsWith(`/${virtualId}`) ? ` → ${override}` : '';
+          return {
+            ref: override || `${OpenClawProviderId.LobsteraiServer}/${virtualId}`,
+            label: `${presetLabel} (${virtualId})${actualSuffix}`,
+            source: ImModelSourceKind.Session,
+            ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          };
+        }
+        if (session?.modelOverride?.trim()) {
+          const ref = normalizeOpenClawModelRef(session.modelOverride.trim());
+          return {
+            ref,
+            label: ref,
+            source: ImModelSourceKind.Session,
+            ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          };
+        }
+        const agent = store.getAgent(agentId);
+        const agentModel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
+          ? agent.model?.trim()
+          : '';
+        if (agentModel) {
+          const ref = normalizeOpenClawModelRef(agentModel);
+          return { ref, label: ref, source: ImModelSourceKind.Agent };
+        }
+        const defaultRef = resolveDefaultAgentModelRef();
+        if (defaultRef) {
+          const ref = normalizeOpenClawModelRef(defaultRef);
+          return { ref, label: ref, source: ImModelSourceKind.Default };
+        }
+        return null;
+      },
+      applyModelSelection: async (sessionId, entry, context) => {
+        if (!imCommandModelBridge) {
+          throw new Error('Model switching service is not initialized');
+        }
+        if (entry.presetId) {
+          await imCommandModelBridge.choosePreset(sessionId, entry.presetId, context);
+        } else {
+          await imCommandModelBridge.patchSessionModel(sessionId, entry.ref, context);
+        }
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+        return { displayLabel: entry.label };
+      },
+      resetModelToDefault: async (sessionId, context) => {
+        if (!imCommandModelBridge) {
+          throw new Error('Model switching service is not initialized');
+        }
+        await imCommandModelBridge.patchSessionModel(sessionId, '', context);
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+      },
+      getPermissionPreset: (sessionId) => getDshBootstrap().getPermissionPreset(sessionId).preset,
+      setPermissionPreset: async (preset, sessionId, context) => {
+        await getDshBootstrap().setPermissionPreset(preset, sessionId, () => {
+          assertImCommandSessionActor(store, sessionId, context);
+        });
+      },
+    });
+    imInboundHandler = dshImInboundHandler;
+
+    let channelStatusBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+    getDshBootstrap().hostManager.setChannelEventHandler(async (payload) => {
+      if (isAuthGateBlocked()) {
+        return { ok: false, blocked: true };
+      }
+      if (payload?.type === DSH_CHANNELS_READY_EVENT && remoteCredentialsAllowed) {
+        return { instances: readConfiguredDshImInstances() };
+      }
+      if (payload?.type === DSH_POPO_PAIRING_EVENT) {
+        const { instanceId, senderId } = payload;
+        if (typeof instanceId !== 'string' || typeof senderId !== 'string' || !senderId
+          || !imGatewayManager?.getConfig().popo.instances.some(i => i.instanceId === instanceId && i.enabled && i.dmPolicy === 'pairing')) {
+          return { approved: false };
+        }
+        const result = requestPopoPairing(instanceId, senderId, path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME));
+        return { approved: result.approved, message: result.code ? t('imPopoPairingPrompt', { code: result.code }) : undefined };
+      }
+      if (payload?.type === 'inbound') {
+        const event = parseDshImInboundEvent(payload);
+        if (event) {
+          bindCoworkRuntimeForwarder();
+          void dshImInboundHandler.enqueue(event);
+          return { ok: true, handled: true };
+        }
+      }
+      if (payload?.type === 'status' && imGatewayManager) {
+        if (channelStatusBroadcastTimer) clearTimeout(channelStatusBroadcastTimer);
+        channelStatusBroadcastTimer = setTimeout(() => {
+          channelStatusBroadcastTimer = null;
+          const manager = imGatewayManager;
+          if (!manager) return;
+          void manager.getStatusWithOpenClawRuntime()
+            .then(status => manager.emit('statusChange', status))
+            .catch(() => {});
+        }, 150);
+        channelStatusBroadcastTimer.unref?.();
+      }
+      return { ok: true };
+    });
+
     imGatewayManager.on('message', message => {
+      if (!canManageImPlatform(imGatewayManager!.getIMStore().getConfig(), message.platform, imGatewayManager!.canUseInstance)) return;
       const windows = BrowserWindow.getAllWindows();
       windows.forEach(win => {
         if (!win.isDestroyed()) {
-          win.webContents.send('im:message:received', message);
+          win.webContents.send(ImIpcChannel.MessageReceived, message);
         }
       });
     });
@@ -4527,7 +4527,6 @@ const refreshImSessionWorkingDirectoriesForAgent = (agentId: string): number => 
       );
     }
 
-    openClawRuntimeAdapter?.clearChannelSessionCache();
     return updatedCount;
   } catch (error) {
     console.warn('[ChannelSessionSync] failed to refresh IM session working directories:', error);
@@ -4535,14 +4534,11 @@ const refreshImSessionWorkingDirectoriesForAgent = (agentId: string): number => 
   }
 };
 
-function mergeCoworkSystemPrompt(systemPrompt?: string): string | undefined {
-  const scheduledTaskPrompt = buildScheduledTaskEnginePrompt();
-  const normalizedSystemPrompt = systemPrompt?.trim() || '';
-  if (normalizedSystemPrompt && normalizedSystemPrompt.includes(scheduledTaskPrompt)) {
-    return normalizedSystemPrompt;
-  }
-  const sections = [scheduledTaskPrompt, normalizedSystemPrompt].filter(Boolean);
-  return sections.length > 0 ? sections.join('\n\n') : undefined;
+function mergeCoworkSystemPrompt(
+  systemPrompt?: string,
+  defaultSystemPrompt?: string,
+): string | undefined {
+  return normalizeCoworkSystemPrompt(systemPrompt, defaultSystemPrompt);
 }
 
 type CoworkImageAttachmentMain = {
@@ -4626,6 +4622,10 @@ const BROWSER_ANNOTATION_PRELOAD_PATH = app.isPackaged
   ? path.join(__dirname, 'browserAnnotationPreload.js')
   : path.join(__dirname, '../dist-electron/browserAnnotationPreload.js');
 
+const DSH_EMBED_CATALOG_PRELOAD_PATH = app.isPackaged
+  ? path.join(__dirname, 'dshEmbedCatalogPreload.js')
+  : path.join(__dirname, '../dist-electron/dshEmbedCatalogPreload.js');
+
 // 获取应用图标路径（Windows 使用 .ico，其他平台使用 .png）
 const getAppIconPath = (): string | undefined => {
   if (process.platform !== 'win32' && process.platform !== 'linux') return undefined;
@@ -4652,7 +4652,7 @@ const getNotificationIconPath = (): string | null => {
 
 // 保存对主窗口的引用
 let mainWindow: BrowserWindow | null = null;
-let dataMigrationRestoreWindow: BrowserWindow | null = null;
+const dataMigrationRestoreProgressWindow = createRestoreProgressWindowController();
 let desktopNotificationManager: DesktopNotificationManager | null = null;
 let desktopCompanionManager: DesktopCompanionManager | null = null;
 let messageSpeechController: MessageSpeechController | null = null;
@@ -4668,6 +4668,7 @@ const flushOpenSessionFromNotification = (): void => {
   const sessionId = pendingOpenSessionFromNotificationId;
   pendingOpenSessionFromNotificationId = null;
   console.log(`[DesktopNotification] opening session ${sessionId} from notification`);
+  if (!canViewCoworkSession(sessionId)) return;
   mainWindow.webContents.send(CoworkIpcChannel.OpenSessionFromNotification, { sessionId });
 };
 
@@ -4748,17 +4749,105 @@ const activeStreamControllers = new Map<string, AbortController>();
 // Media generation selection and authenticated owner per session turn.
 const mediaSelectionBySession = new Map<string, AccountBoundValue<MediaSelectionState>>();
 const mediaTurnAccountScopeBySession = new Map<string, MediaAccountScope>();
+function bindSessionMediaTurn(sessionId: string, scope: MediaAccountScope | null, selection?: MediaSelectionState): void {
+  if (scope) mediaTurnAccountScopeBySession.set(sessionId, scope);
+  else mediaTurnAccountScopeBySession.delete(sessionId);
+  if (scope && selection) mediaSelectionBySession.set(sessionId, bindAccountValue(selection, scope));
+  else mediaSelectionBySession.delete(sessionId);
+}
 const mediaRunAccountScopes = new MediaRunAccountScopes();
 let resolveCurrentMediaAccountScope = (): MediaAccountScope | null => null;
 
 // Media attachment references per session (for @ mentions, FR-9)
 const mediaReferencesBySession = new Map<string, MediaAttachmentRefMain[]>();
+const failedImageEditIdsBySession = new Map<string, Set<string>>();
+const electronMediaReferenceImageCodec: MediaReferenceImageCodec = {
+  decode: bytes => nativeImage.createFromBuffer(bytes),
+};
+const markImageEditFailedForSession = (targetSessionId: string | undefined, editId: string | undefined): void => {
+  if (!targetSessionId || !editId) return;
+  let failed = failedImageEditIdsBySession.get(targetSessionId);
+  if (!failed) {
+    failed = new Set<string>();
+    failedImageEditIdsBySession.set(targetSessionId, failed);
+  }
+  failed.add(editId);
+};
+const setSessionMediaReferences = (targetSessionId: string, refs: MediaAttachmentRefMain[]): void => {
+  mediaReferencesBySession.set(targetSessionId, refs);
+  failedImageEditIdsBySession.delete(targetSessionId);
+};
+const clearSessionMediaReferences = (targetSessionId: string): void => {
+  mediaReferencesBySession.delete(targetSessionId);
+  failedImageEditIdsBySession.delete(targetSessionId);
+};
+const clearAllSessionMediaReferences = (): void => {
+  mediaReferencesBySession.clear();
+  failedImageEditIdsBySession.clear();
+};
 
 let coworkImageOriginals: CoworkImageOriginalStore | null = null;
 const getCoworkImageOriginals = (): CoworkImageOriginalStore => {
   coworkImageOriginals ??= new CoworkImageOriginalStore(path.join(app.getPath('userData'), 'cowork-image-originals'));
   return coworkImageOriginals;
 };
+let coworkAttachmentStageService: CoworkAttachmentStageService | null = null;
+const getAttachmentStageService = (): CoworkAttachmentStageService => {
+  if (!coworkAttachmentStageService) {
+    coworkAttachmentStageService = new CoworkAttachmentStageService(
+      path.join(app.getPath('userData'), ATTACHMENT_DRAFT_DIR_NAME),
+      createElectronAttachmentImageEncoder(),
+    );
+    void coworkAttachmentStageService.cleanupExpired().catch((): void => {});
+  }
+  return coworkAttachmentStageService;
+};
+const hydrateStagedMediaReferences = async (
+  refs: MediaAttachmentRefMain[] | undefined,
+): Promise<MediaAttachmentRefMain[] | undefined> => {
+  if (!refs?.length) return refs;
+  const stageService = getAttachmentStageService();
+  return Promise.all(refs.map(async (ref) => {
+    const stageId = extractStageIdFromPath(ref.fileId) ?? extractStageIdFromPath(ref.localPath);
+    if (!stageId) return ref;
+    const loaded = await stageService.readStaged(stageId);
+    if (!loaded) return ref;
+    const mimeType = loaded.meta.mimeType || ref.mimeType || 'image/png';
+    return {
+      ...ref,
+      mimeType,
+      ...(loaded.meta.sourceLocalPath ? { localPath: loaded.meta.sourceLocalPath } : { localPath: undefined }),
+      dataUrl: `data:${mimeType};base64,${loaded.bytes.toString('base64')}`,
+    };
+  }));
+};
+const buildMessageEditAttachmentDeps = (): Pick<
+  PrepareMessageEditDeps,
+  'readDurableImage' | 'readDurableFile' | 'stageRestoredBytes'
+> => ({
+  readDurableImage: (sessionId, ref) => (
+    getDshBootstrap().runtimeAdapter.readDurableSessionAttachment(
+      sessionId,
+      ref as unknown as Record<string, unknown>,
+    )
+  ),
+  readDurableFile: (ref) => (
+    readDshLocalFileAttachment(path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME), ref)
+  ),
+  stageRestoredBytes: async (input) => {
+    const staged = await getAttachmentStageService().stageBytes(input);
+    if (!staged.ok) return null;
+    return {
+      stageId: staged.staged.stageId,
+      name: staged.staged.name,
+      kind: staged.staged.kind,
+      mimeType: staged.staged.mimeType,
+      byteSize: staged.staged.byteSize,
+      ...(staged.staged.sourceLocalPath ? { sourceLocalPath: staged.staged.sourceLocalPath } : {}),
+      ...(staged.staged.previewDataUrl ? { previewDataUrl: staged.staged.previewDataUrl } : {}),
+    };
+  },
+});
 const persistedGeneratedImageAssetsByUrl = new Map<string, PersistedGeneratedImageAsset>();
 const persistedGeneratedVideoAssetsByUrl = new Map<string, PersistedGeneratedImageAsset>();
 
@@ -4895,6 +4984,9 @@ const getSkinRuntimeController = (): SkinRuntimeController => {
         resolveCoworkSessionIdByOpenClawSessionKey(getStore().getDatabase(), sessionKey)
       ),
       resolveMediaSelection: resolveMediaSelectionForSession,
+      resolveMediaReferences: sessionId => (
+        sessionId ? mediaReferencesBySession.get(sessionId) : undefined
+      ),
       onChanged: notifySkinChanged,
     });
   }
@@ -5014,8 +5106,9 @@ type MediaStatusPollUpdate = {
   toolCallId: string;
   details: Record<string, unknown>;
 };
-let lastReloadAt = 0;
+let lastReloadAt = Number.NEGATIVE_INFINITY;
 const MIN_RELOAD_INTERVAL_MS = 5000;
+const windowReloadDelayMs = () => MIN_RELOAD_INTERVAL_MS - (performance.now() - lastReloadAt);
 type AppConfigSettings = {
   api?: unknown;
   app?: Record<string, unknown>;
@@ -5025,7 +5118,6 @@ type AppConfigSettings = {
   theme?: string;
   language?: string;
   useSystemProxy?: boolean;
-  sqliteAutoBackupEnabled?: boolean;
   usageAnalyticsEnabled?: boolean;
   notificationSettings?: Partial<NotificationSettings>;
   browserWebAccess?: Partial<BrowserWebAccessConfig>;
@@ -5035,34 +5127,11 @@ const getUseSystemProxyFromConfig = (config?: { useSystemProxy?: boolean }): boo
   return config?.useSystemProxy === true;
 };
 
-const hasBrowserWebAccessConfigChanged = (
-  previousConfig?: AppConfigSettings,
-  nextConfig?: AppConfigSettings,
-): boolean => {
-  const previousBrowserConfig = normalizeBrowserWebAccessConfig(previousConfig?.browserWebAccess);
-  const nextBrowserConfig = normalizeBrowserWebAccessConfig(nextConfig?.browserWebAccess);
-  return JSON.stringify({
-    ...previousBrowserConfig,
-    credentialUseMode: undefined,
-    credentialSaveMode: undefined,
-  }) !== JSON.stringify({
-    ...nextBrowserConfig,
-    credentialUseMode: undefined,
-    credentialSaveMode: undefined,
-  });
-};
-
 const hasBrowserHostConfigChanged = (
   previousConfig?: AppConfigSettings,
   nextConfig?: AppConfigSettings,
 ): boolean => JSON.stringify(normalizeBrowserWebAccessConfig(previousConfig?.browserWebAccess)) !==
   JSON.stringify(normalizeBrowserWebAccessConfig(nextConfig?.browserWebAccess));
-
-const getSqliteAutoBackupEnabledFromConfig = (
-  config?: { sqliteAutoBackupEnabled?: boolean },
-): boolean => {
-  return config?.sqliteAutoBackupEnabled === true;
-};
 
 const resolveThemeFromConfig = (config?: AppConfigSettings): 'light' | 'dark' => {
   if (config?.theme === 'dark') {
@@ -5198,14 +5267,15 @@ const updateTitleBarOverlay = () => {
 
 const applyProxyPreference = async (useSystemProxy: boolean): Promise<void> => {
   setSystemProxyEnabled(useSystemProxy);
-  // TUN-mode proxies capture traffic whatever this preference says.
-  await refreshFakeIpNetworkState();
-
-  try {
-    await session.defaultSession.setProxy({ mode: useSystemProxy ? 'system' : 'direct' });
-  } catch (error) {
-    console.error('[Main] Failed to apply session proxy mode:', error);
-  }
+  // TUN-mode proxies capture traffic whatever this preference says. Run DNS
+  // fake-IP probing and session proxy mode application concurrently with
+  // bounded timeouts so a wedged NetworkService or slow WPAD never hangs boot.
+  await Promise.all([
+    refreshFakeIpNetworkState().catch(error => {
+      console.warn('[Main] Failed to refresh fake-IP network state:', error);
+    }),
+    setSessionProxyModeWithTimeout(useSystemProxy ? 'system' : 'direct'),
+  ]);
 
   if (!useSystemProxy) {
     restoreOriginalProxyEnv();
@@ -5305,12 +5375,11 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
   if (!target || target.isDestroyed()) {
     return;
   }
-  const now = Date.now();
-  if (now - lastReloadAt < MIN_RELOAD_INTERVAL_MS) {
-    console.warn(`Skipping reload (${reason}); last reload was ${now - lastReloadAt}ms ago.`);
+  if (windowReloadDelayMs() > 0) {
+    console.warn(`Skipping reload (${reason}); last reload was ${Math.round(performance.now() - lastReloadAt)}ms ago.`);
     return;
   }
-  lastReloadAt = now;
+  lastReloadAt = performance.now();
   console.warn(`Reloading window due to ${reason}`);
   target.reloadIgnoringCache();
 };
@@ -5396,6 +5465,7 @@ if (!gotTheLock) {
   };
 
   ipcMain.on('log:fromRenderer', (_event, level: string, tag: string, message: string) => {
+    if (logSettingsOpenFromRenderer(tag, message)) return;
     const fn = level === 'error' ? console.error
       : level === 'warn' ? console.warn
         : level === 'debug' ? console.debug
@@ -5498,7 +5568,7 @@ if (!gotTheLock) {
     // to the prompt or pull the window to the front.
     const bundledPathArg = findBundledPathArg(commandLine, {
       cwd: workingDirectory,
-      bundledRoots: [process.resourcesPath, openClawEngineManager?.getRuntimeRoot()]
+      bundledRoots: [process.resourcesPath, dshBootstrap?.runtimeDir]
         .filter((root): root is string => Boolean(root)),
     });
     if (bundledPathArg) {
@@ -5573,40 +5643,36 @@ if (!gotTheLock) {
           'question notifications disabled',
         );
       }
-      const browserWebAccessChanged = hasBrowserWebAccessConfigChanged(previousAppConfig, nextAppConfig);
       const browserHostConfigChanged = hasBrowserHostConfigChanged(previousAppConfig, nextAppConfig);
       if (browserHostConfigChanged || previousAppConfig?.useSystemProxy !== nextAppConfig?.useSystemProxy) {
         agentBrowserHost?.refreshConfig();
-      }
-      refreshEndpointsTestMode(getStore());
-      const impactDecision = classifyAppConfigChange(previousAppConfig, value);
-      const proxyChanged = impactDecision.reasons.includes(OpenClawConfigImpactReason.AppUseSystemProxy);
-      const actionDecision = removeImpactDecisionReasons(impactDecision, [
-        OpenClawConfigImpactReason.AppUseSystemProxy,
-      ]);
-
-      if (proxyChanged && getOpenClawEngineManager().getStatus().phase === 'running') {
-        console.log('[OpenClaw] Deferred app_config sync to the system proxy watcher.');
-        return;
-      }
-
-      const shouldSyncOpenClawConfig = actionDecision.impact !== OpenClawConfigImpact.None || browserWebAccessChanged;
-      if (shouldSyncOpenClawConfig) {
-        const syncResult = await syncOpenClawConfig({
-          reason: 'app-config-change',
-          restartGatewayIfRunning:
-            actionDecision.impact === OpenClawConfigImpact.Restart || browserWebAccessChanged,
-        });
-        if (!syncResult.success) {
-          console.error('[OpenClaw] Failed to sync config after app_config update:', syncResult.error);
+        if (browserHostConfigChanged && dshBootstrap?.hostManager.isReady()) {
+          void dshBootstrap.syncMcpServersOnly('browser-display-mode-changed');
+        }
+        if (externalBrowserHost && getBrowserWebAccessConfig().displayMode !== BrowserDisplayMode.External) {
+          await externalBrowserHost.dispose().catch(error => {
+            console.warn('[ExternalBrowserHost] Could not close after changing browser mode:', error);
+          });
         }
       }
-      // IM sessions pinned to a removed provider would fail every message.
-      if (impactDecision.reasons.some(reason => (
-        reason === OpenClawConfigImpactReason.AppProviderConfig
-        || reason === OpenClawConfigImpactReason.AppProviderSecret
-      ))) {
-        void openClawRuntimeAdapter?.reconcileStaleSessionModelOverrides('provider settings changed');
+      refreshEndpointsTestMode(getStore());
+      if (dshBootstrap && previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) {
+        syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
+        syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
+      }
+      if (isAuthGateBlocked()) {
+        return;
+      }
+      const proxyChanged = previousAppConfig?.useSystemProxy !== nextAppConfig?.useSystemProxy;
+      if (proxyChanged && getDshBootstrap().getEngineStatus().phase === 'running') {
+        console.log('[DSH] Deferred app_config sync to the system proxy watcher.');
+        return;
+      }
+      const syncResult = await syncOpenClawConfig({
+        reason: 'app-config-change',
+      });
+      if (!syncResult.success) {
+        console.error('[DSH] Failed to sync config after app_config update:', syncResult.error);
       }
     }
   });
@@ -5627,16 +5693,11 @@ if (!gotTheLock) {
     }
   });
 
-  // Network status change handler
-  // Remove any existing listener first to avoid duplicate registrations
-  ipcMain.removeAllListeners('network:status-change');
-  ipcMain.on('network:status-change', (_event, status: 'online' | 'offline') => {
-    console.log(`[Main] Network status changed: ${status}`);
-
-    if (status === 'online' && imGatewayManager) {
-      console.log('[Main] Network restored, reconnecting IM gateways...');
-      imGatewayManager.reconnectAllDisconnected();
-    }
+  registerNetworkStatusHandler({
+    sender: () => mainWindow?.webContents,
+    blocked: () => isQuitting || isAuthGateBlocked(),
+    reconnectRemote: () => remoteBridge?.networkRestored(),
+    reconnectIm: () => imGatewayManager?.reconnectAllDisconnected(),
   });
 
   // Log IPC handlers
@@ -5671,9 +5732,10 @@ if (!gotTheLock) {
       }
 
       const outputPath = ensureZipFileName(saveResult.filePath);
+      await processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.LogExport);
       const archiveResult = await exportLogsZip({
         outputPath,
-        entries: getLogExportEntries(getOpenClawEngineManager()),
+        entries: getLogExportEntries(),
       });
 
       return {
@@ -5740,7 +5802,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AppSettingsIpc.GetPreventSleep, () => {
-    const enabled = getStore().get<boolean>('prevent_sleep_enabled') ?? false;
+    const enabled = remoteSettingsController?.state().keepAwakeEnabled ?? getStore().get<boolean>(PREVENT_SLEEP_STORE_KEY) ?? false;
     return { enabled };
   });
 
@@ -5749,9 +5811,13 @@ if (!gotTheLock) {
       return { success: false, error: 'Invalid parameter: enabled must be boolean' };
     }
     try {
-      setPreventSleepBlockerEnabled(enabled);
-      getStore().set('prevent_sleep_enabled', enabled);
-      return { success: true };
+      if (!remoteSettingsController) {
+        getStore().set(PREVENT_SLEEP_STORE_KEY, enabled);
+        setPreventSleepBlockerEnabled(enabled);
+        return { success: true };
+      }
+      const state = remoteSettingsController.setKeepAwake(enabled);
+      return { success: !state.keepAwakeError, error: state.keepAwakeError };
     } catch (error) {
       return {
         success: false,
@@ -5814,8 +5880,8 @@ if (!gotTheLock) {
 
   ipcMain.on(
     'window:showSystemMenu',
-    (_event, position: { x?: number; y?: number } | undefined) => {
-      showSystemMenu(position);
+    (event, position: { x?: number; y?: number } | undefined) => {
+      showSystemMenu(scaleRendererCoordinates(position, event.sender.getZoomFactor()));
     },
   );
 
@@ -5848,7 +5914,51 @@ if (!gotTheLock) {
 
   // ── Auth IPC handlers ──
 
+  let remoteTelemetryRuntime: ReturnType<typeof initializeRemoteTelemetry> | null = null;
+  prepareRemoteFileRun = async (sessionId, cwd) => {
+    await remoteBridge?.prepareFileRun(sessionId, [cwd, app.getPath('desktop')]);
+  };
+  let remoteLocalGc: RemoteLocalGc | null = null;
+  let ownershipAssociations: OwnershipAssociationService | null = null;
+  let ownershipBatchAssociations: OwnershipBatchAssociationService | null = null;
+  let isOwnershipClaimSupportedSync: () => boolean = () => true;
+  const notifyAgentCloudSyncCommitted = (): void => {
+    remoteBridge?.notifyAssociationChanged([]);
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send(OwnershipIpc.Changed);
+      }
+    }
+  };
+  const buildAgentCloudSyncOptInDeps = () => ({
+    store: getCoworkStore(),
+    gate: ownershipOperationGate,
+    isBusy: (resources: { sessionIds: string[] }) =>
+      resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
+      || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+    waitingApprovalSessionIds: () => new Set(
+      getCoworkEngineRouter()
+        .listPendingPermissions()
+        .map(item => item.sessionId)
+        .filter(id => id !== SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+    ),
+    isEnterpriseScope: () => Boolean(getPersistedEnterpriseAccountContext(getStore())),
+    isOwnershipClaimSupported: () => isOwnershipClaimSupportedSync(),
+    onCommitted: () => notifyAgentCloudSyncCommitted(),
+  });
+  const ownershipBootId = crypto.randomUUID();
+  let ownershipAccountEpoch = 0;
   let authAccountGeneration = 0;
+  let libraryFileAccess: LibraryFileAccessPolicy | null = null;
+  const captureLibraryFileAccess = (filePath: string, access?: ArtifactFileAccess) => {
+    if (!libraryFileAccess) throw new Error(t('libraryFileUnavailable'));
+    return libraryFileAccess.capture(filePath, access);
+  };
+  captureRemoteDeliveryFileAccess = filePath => captureLibraryFileAccess(filePath);
+  const revalidateArtifactPreviews = (): void => {
+    revalidatePreviewSessions();
+    revalidateLocalFileProtocolStreams();
+  };
   let authExchangeIntentSequence = 0;
   let activeAuthExchangeIntent: AuthExchangeIntentSnapshot | null = null;
 
@@ -5933,6 +6043,19 @@ if (!gotTheLock) {
     }
   };
   resolveCurrentMediaAccountScope = getCurrentMediaAccountScope;
+  const remoteScopePendingKey = 'remote_account_scope_pending';
+  const getCurrentRemoteOwner = (): RemoteOwner | null => {
+    if (getStore().get<boolean>(remoteScopePendingKey) || !getAuthTokens()) return null;
+    const user = getAuthUser();
+    const value = user?.userId ?? user?.id;
+    // Server users.id only: yid and display-name fallbacks are deliberately forbidden.
+    if ((typeof value !== 'string' && typeof value !== 'number') || !/^[1-9]\d*$/.test(String(value))) return null;
+    if (typeof value === 'number' && !Number.isSafeInteger(value)) return null;
+    const enterprise = getPersistedEnterpriseAccountContext(getStore());
+    if (!enterprise && user?.accountMode === EnterpriseAccountMode.Enterprise) return null;
+    return { userId: String(value), scopeKey: enterprise ? `enterprise:${enterprise.enterpriseId}` : 'personal' };
+  };
+
 
   const captureEnterpriseAuthSessionSnapshot = (
     accountScope = getCurrentMediaAccountScope(),
@@ -5994,23 +6117,30 @@ if (!gotTheLock) {
     cachedMediaGenerationEntitled = false;
     clearAuthTokens();
     clearAuthUser();
+    clearStartupAuthCache(getStore());
     clearEnterpriseAccountContext(getStore());
     clearServerModelMetadata();
+    lastAuthGateSessionChangeReason = AuthSessionChangeReason.EnterpriseMembershipRevoked;
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
-    mediaReferencesBySession.clear();
+    clearAllSessionMediaReferences();
     if (requestAccountScope) {
       clearMediaPollingStateForOwner(requestAccountScope.ownerAccountKey);
     }
     if (pendingMediaTasks.size === 0) {
       stopMediaPollTimer();
     }
-    syncOpenClawConfig({
-      reason: 'enterprise-account-context-invalidated',
-      restartGatewayIfRunning: quotaGateChanged,
-    }).catch(error => {
-      console.warn('[EnterpriseAccount] failed to sync OpenClaw after context invalidation:', error);
-    });
+    if (isAuthGateBlocked()) {
+      emitAuthAccessStateChanged();
+      void authGateLifecycle?.syncState('enterprise-account-context-invalidated');
+    } else {
+      syncOpenClawConfig({
+        reason: 'enterprise-account-context-invalidated',
+        restartGatewayIfRunning: quotaGateChanged,
+      }).catch(error => {
+        console.warn('[EnterpriseAccount] failed to sync OpenClaw after context invalidation:', error);
+      });
+    }
 
     BrowserWindow.getAllWindows().forEach(win => {
       if (!win.isDestroyed()) {
@@ -6125,10 +6255,16 @@ if (!gotTheLock) {
     }
   };
 
-  const getAuthSessionKey = (): string | null => {
-    if (!getAuthTokens()) return null;
+  const serverRouteContexts = new ServerRouteContextTracker();
+  const captureRemoteRouteContext = () => {
     const scope = getCurrentMediaAccountScope();
-    return `${scope?.ownerAccountKey ?? 'unresolved'}:${authAccountGeneration}`;
+    return serverRouteContexts.capture(getServerApiBaseUrl(),
+      `${scope?.ownerAccountKey ?? 'unresolved'}:${authAccountGeneration}:${ownershipAccountEpoch}`);
+  };
+  const getRemoteRouteEpoch = (): number => serverRouteContexts.peekEpoch();
+  const getAuthSessionKey = (): string | null => {
+    const context = captureRemoteRouteContext();
+    return getAuthTokens() ? `${context.authSessionKey}:${context.routeEpoch}` : null;
   };
 
   resolveAppUpdateGraySession = () => {
@@ -6190,16 +6326,19 @@ if (!gotTheLock) {
   });
   waitForPendingTokenRefresh = () => authSessionManager.waitForPendingRefresh();
 
-  const fetchWithAuth = async (url: string, options?: RequestInit): Promise<Response> => {
+  const fetchWithAuth = async (url: string, options?: RequestInit, transport?: AuthFetch): Promise<Response> => {
+    const requestAuthSessionKey = getAuthSessionKey();
     const requestEnterpriseSession = captureEnterpriseAuthSessionSnapshot();
-    const response = await authSessionManager.fetchWithAuth(url, options);
+    const response = await authSessionManager.fetchWithAuth(url, options, transport);
     if (
       requestEnterpriseSession
+      // A successful asset can itself be a JSON file; never clone/parse its byte stream as an API envelope.
+      && !(response.status === 200 && remoteNetworkBinaryDownload(url, options?.method))
       && response.headers.get('content-type')?.includes('application/json')
     ) {
       try {
         const code = readEnterpriseApiErrorCode(await response.clone().json());
-        if (code === EnterpriseApiErrorCode.NotMember) {
+        if (getAuthSessionKey() === requestAuthSessionKey && code === EnterpriseApiErrorCode.NotMember) {
           handleEnterpriseMembershipRevocation({
             code,
             source: resolveEnterpriseMembershipRevocationSource(url),
@@ -6210,14 +6349,592 @@ if (!gotTheLock) {
         // The original response remains available to the endpoint-specific parser.
       }
     }
+    if (getAuthSessionKey() !== requestAuthSessionKey) {
+      try { void response.body?.cancel().catch((): void => undefined); } catch { /* Preserve context cancellation. */ }
+      throw new AuthSessionRequestError(AuthSessionStatus.TemporarilyUnavailable, 'Auth response context changed',
+        { failureKind: AuthRefreshFailureKind.ContextChanged });
+    }
     return response;
   };
+
+  let sessionDeletionService: SessionDeletionService | null = null;
+  const getSessionDeletionService = (): SessionDeletionService => {
+    sessionDeletionService ??= new SessionDeletionService(getCoworkStore(), getCoworkEngineRouter(), sessionId => {
+      let cleanupFailed = false;
+      try {
+        releaseTerminals(sessionId);
+        dshBootstrap?.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
+        mediaSelectionBySession.delete(sessionId);
+        mediaTurnAccountScopeBySession.delete(sessionId);
+        skinRuntimeController?.handleSessionDeleted(sessionId);
+        getCoworkImageOriginals().deleteSession(sessionId);
+        clearSessionMediaReferences(sessionId);
+        getDesktopNotificationManager().handleSessionDeleted(sessionId);
+        // Remove any pending media tasks for this session
+        for (const [taskId, tracker] of pendingMediaTasks) {
+          if (tracker.sessionId === sessionId) pendingMediaTasks.delete(taskId);
+        }
+        clearHandledMediaTasksForSession(sessionId);
+        clearMediaStatusPollCountsForSession(sessionId);
+        // Clean up IM session mapping so that new channel messages
+        // create a fresh session instead of referencing a deleted one.
+        try {
+          getIMGatewayManager()?.getIMStore()?.deleteSessionMappingByCoworkSessionId(sessionId);
+        } catch {
+          cleanupFailed = true;
+        }
+        // Notify runtime to purge in-memory caches for this session
+        // so that channel messages can create a fresh session.
+        try {
+          getCoworkEngineRouter().onSessionDeleted(sessionId);
+        } catch {
+          cleanupFailed = true;
+        }
+      } finally {
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId], deletedSessionIds: [sessionId] });
+        }
+      }
+      if (cleanupFailed) throw new Error('Session runtime cleanup is pending');
+    }, getCurrentRemoteOwner, () => getRemoteAccountEpoch(), id => remoteSessionCommands?.reconcileSession(id) ?? Promise.resolve(false));
+    return sessionDeletionService;
+  };
+
+  // Remote transport must wait for startup recovery, provider setup and config synchronization.
+  let remoteStartupReady = false;
+  // Read persisted initialization intent only while initializing, never from a settings/diagnostic read.
+  let unsavedRemoteDisableKey: string | null = null;
+  let remoteInitializationIntent: { key: string; enabled: boolean; remoteControlEnabled: boolean; revoke: boolean } | null = null;
+  let remoteDisplayOwner: RemoteOwner | null = null;
+  let remoteDisplayKeepAwake: boolean | undefined;
+  const remoteIntentKey = (): string => JSON.stringify([remoteDisplayOwner, getServerApiBaseUrl()]);
+  const remoteSettingsRuntime = createDshSettingsWriteLease({
+    ready: () => remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns(),
+    owner: getCurrentRemoteOwner, epoch: () => getRemoteAccountEpoch(),
+    busy: id => getCoworkEngineRouter().getActiveSessionIds().some(key => getCoworkStore().getSession(key, 0)?.agentId === id),
+  });
+  const supportsMobileCommand = (type: string): boolean => {
+    const runtime = getCoworkEngineRouter();
+    switch (type) {
+      case RemoteCommandKind.CreateSession:
+      case RemoteCommandKind.SendMessage:
+      case RemoteCommandKind.SetPermissionPreset:
+      case RemoteCommandKind.CancelRun: return runtime.supportsRemoteTurns();
+      case RemoteCommandKind.ApprovalResponse: return runtime.supportsDualApproval();
+      case RemoteCommandKind.QuestionResponse: return runtime.supportsRemoteQuestions();
+      default: return false;
+    }
+  };
+  let accountRuntimeReady = true;
+  const mobileAccountFence = new MobileRemoteAccountFence(remoteAccountTransition);
+  let disposeRemoteSecurity: (() => void) | undefined;
+  const isCloudSyncEnabledForOwner = (owner: RemoteOwner | null): boolean => {
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || !owner) return false;
+    try {
+      if (remoteBridge) {
+        const bridgeState = remoteBridge.state();
+        if (sameOwner(owner, bridgeState.owner)) {
+          return Boolean(bridgeState.cloudSyncEnabled ?? bridgeState.enabled);
+        }
+      }
+    } catch { /* Fall back to persisted startup preference. */ }
+    const route = getServerApiBaseUrl();
+    if (unsavedRemoteDisableKey === JSON.stringify([owner, route])) return false;
+    try {
+      if (readRemoteDisableIntent(getCoworkStore().remote, owner, route)) return false;
+      return readCloudSyncStartupPreference(getCoworkStore().remote, owner, route, {
+        authAccessPolicy: resolvedAuthAccessPolicy,
+        cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
+        defaultRemoteControlEnabled: false,
+      }).cloudSyncEnabled;
+    } catch {
+      return false;
+    }
+  };
+  let recoveryNewTasksOnly = false;
+  const refreshRemoteIntent = (): boolean => {
+    const owner = getCurrentRemoteOwner();
+    remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, remoteControlEnabled: false, revoke: false };
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || unsavedRemoteDisableKey === remoteIntentKey()) return false;
+    try {
+      recoveryNewTasksOnly = getCoworkStore().remote.get(RemoteHistoryRestore.NewTasksOnly) === true;
+      remoteInitializationIntent.revoke = !!readRemoteDisableIntent(getCoworkStore().remote, owner, getServerApiBaseUrl());
+      if (!remoteInitializationIntent.revoke) {
+        const pref = readCloudSyncStartupPreference(getCoworkStore().remote, owner, getServerApiBaseUrl(), {
+          authAccessPolicy: resolvedAuthAccessPolicy,
+          cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
+          defaultRemoteControlEnabled: false,
+        });
+        remoteInitializationIntent.enabled = pref.cloudSyncEnabled;
+        remoteInitializationIntent.remoteControlEnabled = pref.remoteControlEnabled;
+      }
+    } catch { /* An unreadable preference does not authorize automatic startup. */ }
+    return remoteInitializationIntent.enabled || remoteInitializationIntent.revoke;
+  };
+  const initializeRemoteBridgeOnce = (): RemoteBridge => {
+    if (unsavedRemoteDisableKey === remoteIntentKey()) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
+    if (getCoworkStore().remote.get(RemoteHistoryRestore.PendingDetach)) throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable);
+    if (hasUnrestoredRemoteSidecars(app.getPath('userData'))) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
+    refreshRemoteIntent();
+    if (!accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+    return remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => remoteBridge = buildMobileRemoteBridge({
+      onReadEvent: event => sendRemoteReadEvent(mainWindow, event),
+      store: getCoworkStore, commands: () => remoteSessionCommands!, runtime: getCoworkEngineRouter, deletion: getSessionDeletionService,
+      owner: () => accountRuntimeReady ? getCurrentRemoteOwner() : null, displayOwner: () => remoteDisplayOwner, endpoint: getServerApiBaseUrl, token: () => getAuthTokens()?.accessToken ?? null,
+      routeEpoch: getRemoteRouteEpoch, headers: getEnterpriseAccountHeaders, fetchWithAuth, defaultModel: resolveDefaultAgentModelRef,
+      agents: getAgentManager, agentWorkspace: id => getDshBootstrap().memoryService.getAgentWorkspaceDir(id),
+      defaultCwd: resolveAgentDefaultWorkingDirectory, settingsRuntime: remoteSettingsRuntime, notifyAgents: notifyAgentsChanged,
+      assertSettingsTurn: (sessionId, requestId, agentId) => getDshBootstrap().runtimeAdapter.assertRemoteDelegation(sessionId, requestId, agentId),
+      syncSettings: async () => { const result = await syncOpenClawConfig({ reason: 'remote-agent-settings' }); if (!result.success || !getDshBootstrap().isReadyForTurns()) throw new Error('SETTINGS_OPERATION_PENDING'); },
+      expertEndpoint: getExpertStoreUrl, expertAvatar: url => getExpertStore().getRemoteAvatarKeys()?.get(url) ?? null,
+      library: () => libraryIndexService, captureFile: captureLibraryFileAccess, hasLock: gotTheLock,
+      disposeSecurity: close => { disposeRemoteSecurity = close; },
+      supportsQuestions: () => {
+        if (!accountRuntimeReady || !remoteCredentialsAllowed) return false;
+        const bootstrap = getDshBootstrap();
+        return bootstrap.isReadyForTurns() ? bootstrap.runtimeAdapter.remoteQuestionCapability() : undefined;
+      },
+      supportsCommand: type => accountRuntimeReady && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() && supportsMobileCommand(type),
+      getAuthAccessPolicy: () => resolvedAuthAccessPolicy,
+      getCloudSyncDefaultPolicy: () => resolvedCloudSyncDefaultPolicy,
+      changed: () => remoteSettingsController?.notify(),
+    }));
+  };
+  const remoteInitialization = new RemoteInitializationRecovery({
+    initialize: initializeRemoteBridgeOnce,
+    canRetry: () => Boolean(getCurrentRemoteOwner()) && (readRemoteState().enabled
+      || (remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke)),
+    changed: () => remoteSettingsController?.notify(),
+    report: (failure, attempt, diagnostic) => {
+      const fields = {
+        event: 'desktop.remote_initialization',
+        result: failure ? 'failed' : 'success',
+        failure: failure ?? undefined,
+        retryAttempt: attempt,
+        ...(diagnostic?.stage ? { stage: diagnostic.stage } : {}),
+        ...(diagnostic?.errorType ? { errorType: diagnostic.errorType } : {}),
+        ...(diagnostic?.errorCode ? { errorCode: diagnostic.errorCode } : {}),
+      };
+      remoteLogMessage(failure ? 'warn' : 'info', '[RemoteInitialization]', fields);
+      if (failure) console.warn('[RemoteInitialization] Local initialization failed', fields);
+      else console.info('[RemoteInitialization] Original credentials readable; bridge initialized', fields);
+    },
+  });
+  const initializeRemoteBridge = (manual = false): RemoteBridge => {
+    // Early IPC must not start transport or consume the local recovery retry budget.
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || !remoteStartupReady || !accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+    remoteInitialization.ensure(manual);
+    return remoteBridge!;
+  };
+  const startRemoteForCurrentAccount = (): void => {
+    if (isQuitting || !remoteStartupReady || !accountRuntimeReady || !refreshRemoteIntent()) return;
+    try { initializeRemoteBridge(); } catch { /* The settings snapshot exposes the recovery reason. */ }
+  };
+  const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
+  const releaseTerminals = registerTerminalHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: getDshBootstrap,
+    epoch: getRemoteAccountEpoch,
+    canUse: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id)
+      && !getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(id),
+  });
+  captureCoworkPermissionAccount = () => {
+    const epoch = getRemoteAccountEpoch();
+    const owner = JSON.stringify(getCurrentRemoteOwner());
+    return () => epoch === getRemoteAccountEpoch() && owner === JSON.stringify(getCurrentRemoteOwner());
+  };
+  const readRemoteState = (): RemoteSettingsState => {
+    const owner = remoteDisplayOwner;
+    try {
+      if (remoteBridge && owner) {
+        const state = remoteBridge.state();
+        if (sameOwner(owner, state.owner)) return { ...state, accountEpoch: getRemoteAccountEpoch(),
+          recoveryNewTasksOnly, accountTransitionPending: !accountRuntimeReady };
+      }
+    } catch { /* A failed optional bridge must still expose a stable settings response. */ }
+    const unsaved = unsavedRemoteDisableKey === remoteIntentKey();
+    const enabled = !unsaved && Boolean(owner) && remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.enabled;
+    const remoteControlEnabled = enabled && Boolean(remoteInitializationIntent?.remoteControlEnabled);
+    const failure = owner ? remoteInitialization.failure : undefined;
+    const failureMessages = {
+      [RemoteInitializationFailure.SecureStorageUnavailable]: 'remoteSecureStorageUnavailable',
+      [RemoteInitializationFailure.IdentityUnreadable]: 'remoteIdentityUnreadable',
+      [RemoteInitializationFailure.IdentityInvalid]: 'remoteIdentityInvalid',
+      [RemoteInitializationFailure.LocalStorageUnavailable]: 'remoteLocalStorageUnavailable',
+      [RemoteInitializationFailure.DependencyUnavailable]: 'remoteInitializationUnavailable',
+    };
+    return { accountEpoch: getRemoteAccountEpoch(), recoveryNewTasksOnly, accountTransitionPending: !accountRuntimeReady, enabled, cloudSyncEnabled: enabled, remoteControlEnabled, connected: false, name: os.hostname(), hostName: os.hostname(),
+      owner, workspaces: [], accessRequests: [], initializationFailure: failure, ...(unsaved ? { localDisableUnsaved: true } : {}),
+      ...(remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke ? { settingsSyncStatus: RemoteSyncStatus.Pending } : {}),
+      ...(failure ? { deviceConnectionManagementSupported: false, error: t(failureMessages[failure]) } : {}) };
+  };
+  let remoteRecoveryGeneration = 0;
+  let recoveringRemoteIdentity = false;
+  registerRemoteHandlers({ sender: () => mainWindow?.webContents, owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch,
+    state: readRemoteState, sampleDisplay: () => remoteBridge?.requestDisplaySnapshot(),
+    recoverForEnable: async () => {
+      const epoch = getRemoteAccountEpoch();
+      const route = getRemoteRouteEpoch();
+      const recoveryGeneration = remoteRecoveryGeneration;
+      const assertCurrent = () => {
+        if (recoveryGeneration !== remoteRecoveryGeneration || !remoteCredentialsAllowed || !gotTheLock || isQuitting || !remoteStartupReady || !accountRuntimeReady || !getCurrentRemoteOwner() || remoteBridge
+          || epoch !== getRemoteAccountEpoch() || route !== getRemoteRouteEpoch() || hasActiveGatewayWorkloads()) {
+          throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+        }
+      };
+      if (recoveringRemoteIdentity) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+      recoveringRemoteIdentity = true;
+      try {
+        await recoverRemoteIdentity({ appData: app.getPath('appData'), userData: app.getPath('userData'),
+          store: getCoworkStore().remote, cipher: safeStorage, assertCurrent, probe: probeRemoteProfile });
+        assertCurrent();
+        remoteInitialization.retryRecovered();
+        return remoteBridge!;
+      } catch (error) {
+        const failure = error instanceof RemoteIdentityError || error instanceof RemoteInitializationError
+          ? error.failure : RemoteInitializationFailure.LocalStorageUnavailable;
+        remoteLogMessage('warn', '[RemoteInitialization]', { event: 'desktop.identity_recovery', failure });
+        throw new RemoteInitializationError(failure);
+      } finally { recoveringRemoteIdentity = false; }
+    },
+    disable: async () => {
+      remoteRecoveryGeneration++;
+      if (remoteBridge && accountRuntimeReady) {
+        await remoteBridge.configure({ enabled: false });
+        return;
+      }
+      const owner = getCurrentRemoteOwner();
+      if (!owner) throw new Error('Account changed');
+      unsavedRemoteDisableKey = remoteIntentKey();
+      disableRemoteBeforeInitialization(getCoworkStore().remote, owner, getServerApiBaseUrl());
+      unsavedRemoteDisableKey = null;
+      if (refreshRemoteIntent()) startRemoteForCurrentAccount();
+    },
+    controller: () => remoteSettingsController,
+    bridge: initializeRemoteBridge,
+    hasBridge: () => Boolean(remoteBridge),
+    retryAccount: () => mobileAccountFence.retry(),
+    onCloudSyncEnabled: owner => {
+      enableLocalOnlyOwnedAgentsForCloudSync(buildAgentCloudSyncOptInDeps(), owner);
+    },
+  });
+  const initializeSessionExecutionCore = (): void => {
+    // Store-backed services and listeners must wait for initApp's database initialization.
+    getCoworkStore().remoteCreationOwner = getCurrentRemoteOwner;
+    getCoworkStore().remoteCloudSyncEnabled = isCloudSyncEnabledForOwner;
+    getSessionDeletionService();
+    const notifySessionConfigurationChanged = (sessionId: string): void => {
+      if (!getCoworkStore().canReadSession(sessionId, getCurrentRemoteOwner())) return;
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+      }
+    };
+    remoteSessionCommands = new SessionCommandService(getCoworkStore(), getCoworkEngineRouter(), getCurrentRemoteOwner,
+      { getGeneration: () => `${ownershipAccountEpoch}:${authAccountGeneration}`,
+        onRecovered: notifySessionConfigurationChanged,
+        onInputConfigurationChanged: notifySessionConfigurationChanged,
+        recoveryTarget: getServerApiBaseUrl,
+        canRecover: () => !isQuitting && !isDataMigrationRestoreInProgress && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() });
+    remoteSessionCommands.configure(submitStart, submitContinue);
+    getCoworkEngineRouter().on(CoworkRuntimeLifecycleEvent.GatewayReady, () => remoteBridge?.runtimeCapabilitiesChanged());
+    getDshBootstrap().hostManager.on('connectionChange', () => {
+      remoteBridge?.runtimeCapabilitiesChanged();
+      if (getDshBootstrap().hostManager.isReady()) {
+        void getCoworkEngineRouter().probeRemoteDecisions().then(() => {
+          remoteBridge?.runtimeCapabilitiesChanged();
+          if (getDshBootstrap().isReadyForTurns()) {
+            remoteStartupReady = true;
+            startRemoteForCurrentAccount();
+            remoteSessionCommands?.recovery.gatewayReady();
+          }
+        }).catch(error => console.warn('[RemoteControl] Host capability query failed', error));
+      }
+    });
+    ownershipAssociations = new OwnershipAssociationService({
+      store: getCoworkStore(), gate: ownershipOperationGate,
+      actor: () => {
+        const user = getAuthUser();
+        const enterprise = getPersistedEnterpriseAccountContext(getStore());
+        const label = user?.nickname ?? user?.displayName ?? user?.name;
+        return { owner: getCurrentRemoteOwner(), generation: `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`,
+          label: typeof label === 'string' && label.trim() ? label : t('ownershipCurrentAccount'),
+          scopeLabel: enterprise?.enterpriseName || t(enterprise ? 'ownershipEnterpriseScope' : 'ownershipPersonalScope') };
+      },
+      deviceName: () => readRemoteState().name || os.hostname(),
+      isBusy: resources => resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
+        || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      syncState: target => remoteBridge?.associationSyncState(target),
+      taskSync: target => remoteBridge?.associationTaskSync(target),
+      publicationTarget: () => remoteBridge?.associationPublicationTarget() ?? null,
+      confirmPublication: (ids, target) => {
+        if (!remoteBridge) throw new Error('Remote publication is unavailable');
+        remoteBridge.resumeAssociationPublication(ids, target);
+      },
+      afterCommit: result => {
+        remoteBridge?.notifyAssociationChanged(result.sessionIds);
+        revalidateArtifactPreviews();
+        libraryIndexService?.notifySessionProjectionChanges({ changedSessionIds: result.sessionIds, deletedSessionIds: [], affectedArtifactIds: [] });
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            window.webContents.send(OwnershipIpc.Changed);
+          }
+        }
+        syncOpenClawConfig({ reason: 'ownership-associated' }).catch(error => {
+          console.error('[Ownership] Failed to refresh execution permissions', error);
+        });
+      },
+    });
+    const ownershipClaimProbe = new RemoteOwnershipClaimProbe({
+      getOwner: () => (accountRuntimeReady ? getCurrentRemoteOwner() : null),
+      getApiBaseUrl: getServerApiBaseUrl,
+      getRouteEpoch: getRemoteRouteEpoch,
+      getBridgeCapability: ttlMs => remoteBridge?.getOwnershipClaimCapabilitySnapshot(ttlMs) ?? null,
+      request: async (owner, pathname, init) => {
+        if (!accountRuntimeReady || !sameOwner(owner, getCurrentRemoteOwner())) {
+          throw new Error('Account changed');
+        }
+        return fetchWithAuth(
+          `${getServerApiBaseUrl()}${pathname}`,
+          { ...init, headers: { ...getEnterpriseAccountHeaders(), ...init.headers } },
+          remoteNetworkTransport.queuedFetch,
+        );
+      },
+    });
+    isOwnershipClaimSupportedSync = () => ownershipClaimProbe.isSupportedSync();
+    ownershipBatchAssociations = new OwnershipBatchAssociationService({
+      store: getCoworkStore(),
+      kv: getStore(),
+      gate: ownershipOperationGate,
+      actor: () => {
+        const user = getAuthUser();
+        const enterprise = getPersistedEnterpriseAccountContext(getStore());
+        const label = user?.nickname ?? user?.displayName ?? user?.name;
+        return {
+          owner: getCurrentRemoteOwner(),
+          generation: `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`,
+          label: typeof label === 'string' && label.trim() ? label : t('ownershipCurrentAccount'),
+          scopeLabel: enterprise?.enterpriseName || t(enterprise ? 'ownershipEnterpriseScope' : 'ownershipPersonalScope'),
+          isEnterpriseScope: Boolean(enterprise),
+        };
+      },
+      isBusy: resources => resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
+        || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      createBusyChecker: () => {
+        const router = getCoworkEngineRouter();
+        const hasSessionAgnosticPending = router
+          .listPendingPermissions()
+          .some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID);
+        return resources => hasSessionAgnosticPending || resources.sessionIds.some(id => router.isSessionActive(id));
+      },
+      waitingApprovalSessionIds: () => new Set(
+        getCoworkEngineRouter()
+          .listPendingPermissions()
+          .map(item => item.sessionId)
+          .filter(id => id !== SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      ),
+      isCloudSyncEnabled: () => {
+        const state = readRemoteState();
+        return Boolean(state.cloudSyncEnabled ?? state.enabled);
+      },
+      isOwnershipClaimSupported: () => ownershipClaimProbe.isSupportedSync(),
+      probeOwnershipClaimSupported: () => ownershipClaimProbe.probeSupported(),
+      onProgress: event => {
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send(OwnershipIpc.BatchProgress, event);
+        }
+      },
+      afterChunkCommit: sessionIds => {
+        remoteBridge?.notifyAssociationChanged(sessionIds);
+      },
+      afterBatchCommit: result => {
+        if (result.committedSessionIds.length > 0 || result.committedAgentIds.length > 0) {
+          remoteBridge?.notifyAssociationChanged(result.committedSessionIds);
+          revalidateArtifactPreviews();
+          libraryIndexService?.notifySessionProjectionChanges({
+            changedSessionIds: result.committedSessionIds,
+            deletedSessionIds: [],
+            affectedArtifactIds: [],
+          });
+          syncOpenClawConfig({ reason: 'ownership-associated' }).catch(error => {
+            console.error('[OwnershipBatch] Failed to refresh execution permissions', error);
+          });
+        }
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            window.webContents.send(OwnershipIpc.Changed);
+          }
+        }
+      },
+    });
+    let actor = getCurrentRemoteOwner();
+    let route = getServerApiBaseUrl();
+    remoteDisplayOwner = actor;
+    const key = 'remote_account_execution_fence';
+    let resumeHost = false;
+    let resumeScheduler = false;
+    const fence = (preserveCompanionLogin = false) => {
+      ownershipClaimProbe.reset();
+      browserBridgeGeneration = crypto.randomUUID();
+      desktopCompanionManager?.resetForAccountChange(preserveCompanionLogin);
+      browserCredentialApprovalService?.clearAllGrants();
+      browserCredentialService = null;
+      if (agentBrowserHost) {
+        const previous = agentBrowserHost;
+        agentBrowserHost = null;
+        void previous.dispose().catch(error => console.warn('[AgentBrowserHost] Failed to flush previous account', error));
+        const state: AgentBrowserHostState = { tabs: [], visible: false, updatedAt: Date.now() };
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) window.webContents.send(BrowserIpc.HostState, { state });
+        }
+      }
+      remoteCredentialsAllowed = false;
+      accountRuntimeReady = false;
+      dshBootstrap?.closeEcosystemWindow();
+      releaseTerminals();
+      dshBootstrap?.sideChatManager.stopAll();
+      const identity = payloadHash([actor, route]);
+      resumeHost ||= Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || dshBootstrap?.isReadyForTurns());
+      resumeScheduler ||= dshBootstrap?.scheduler.isRunning() === true;
+      // The transition is queued synchronously by the critical SQLite listener.
+      mobileAccountFence.change(async current => {
+        getStore().set(key, { phase: 'pending', identity });
+        const bootstrap = dshBootstrap;
+        if (bootstrap) {
+          bootstrap.scheduler.stop();
+          bootstrap.runtimeAdapter.stopAllSessions();
+          await bootstrap.runtimeAdapter.waitForPendingStops(1_500).catch((): void => undefined);
+          await bootstrapEngineFlight.getInFlight()?.catch((): void => undefined);
+          await bootstrap.hostManager.stop();
+          bootstrap.hostManager.clearAccountReplayState();
+        }
+        if (!current() || isQuitting) return;
+        remoteCredentialsAllowed = true;
+        try {
+          if (bootstrap && resumeHost && !isAuthGateBlocked() && !isDataMigrationRestoreInProgress) {
+            await bootstrapOpenClawEngine({ reason: 'remote-account-change' });
+            if (!current()) return;
+            const result = await bootstrap.runInitialConfigSync(
+              () => syncOpenClawConfig({ reason: 'remote-account-change' }), { force: true });
+            if (!current()) return;
+            if (!result) throw new Error('Account configuration unavailable');
+            if (resumeScheduler) bootstrap.scheduler.start();
+            else bootstrap.scheduler.stop();
+          }
+          getStore().set(key, { phase: 'ready', identity });
+          accountRuntimeReady = true;
+          resumeHost = false;
+          resumeScheduler = false;
+          try {
+            remoteBridge?.accountChanged();
+            startRemoteForCurrentAccount();
+            remoteSettingsController?.notify();
+          } catch (error) { console.warn('[RemoteAccount] Remote control startup deferred', error); }
+        } catch (error) {
+          if (current()) remoteCredentialsAllowed = false;
+          throw error;
+        }
+      });
+    };
+    const previous = getStore().get<{ phase: string; identity: string }>(key);
+    if (previous && (previous.phase !== 'ready' || previous.identity !== payloadHash([actor, route]))) fence();
+    else getStore().set(key, { phase: 'ready', identity: payloadHash([actor, route]) });
+    for (const setting of ['auth_tokens', LogReporterStoreKey.AuthUser, 'enterprise_account_context', 'app_config', remoteScopePendingKey]) {
+      getStore().onCriticalChange(setting, () => {
+        if (setting === 'app_config') refreshEndpointsTestMode(getStore());
+        const next = getCurrentRemoteOwner();
+        const nextRoute = getServerApiBaseUrl();
+        if ((actor === null && next === null || sameOwner(actor, next)) && nextRoute === route) return;
+        const before = actor;
+        const preserveCompanionLogin = !before && !!next && nextRoute === route;
+        actor = next;
+        route = nextRoute;
+        remoteDisplayOwner = next;
+        ownershipAccountEpoch++;
+        fence(preserveCompanionLogin);
+        captureRemoteRouteContext();
+        authSessionManager.invalidateContext();
+        const refresh = [
+          revalidateArtifactPreviews,
+          () => {
+            for (const window of BrowserWindow.getAllWindows()) artifactFileWatcher.releaseOwner(window.webContents);
+            officeEditing.accountChanged();
+            wordPanel.accountChanged();
+          },
+          () => remoteSessionCommands?.accountChanged(before, next),
+          () => remoteBridge?.accountChanged(),
+          () => remoteSettingsController?.restoreKeepAwake(),
+          () => {
+            for (const window of BrowserWindow.getAllWindows()) {
+              if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(OwnershipIpc.Changed);
+            }
+          },
+        ];
+        for (const update of refresh) {
+          try { update(); } catch (error) { console.warn('[RemoteAccount] Account view refresh failed', error); }
+        }
+      });
+    }
+  };
+
+  const initializeRemoteBackgroundServices = (): void => {
+    remotePerformance.start();
+    try {
+      remoteTelemetryRuntime = initializeRemoteTelemetry({
+        store: getStore(), reporter: getMainLogReporter(), appVersion: app.getVersion(),
+        directory: path.join(app.getPath('userData'), 'remote-telemetry'),
+        getOwner: getCurrentRemoteOwner, getRoute: getServerApiBaseUrl,
+        getTarget: () => remoteBridge?.telemetryIdentity() ?? {},
+        fetch: async (url, signal) => {
+          const response = await session.defaultSession.fetch(url, { method: 'GET', signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
+          const result = { ok: response.ok, status: response.status, retryAfter: response.headers.get('Retry-After') };
+          await response.body?.cancel();
+          return result;
+        },
+      });
+    } catch { /* Diagnostics cannot prevent desktop or remote initialization. */ }
+    try {
+      remoteLocalGc ??= new RemoteLocalGc({ store: getCoworkStore().remote,
+        cacheRoot: path.join(app.getPath('userData'), 'remote-file-uploads'), inputCacheRoot: path.join(app.getPath('userData'), 'remote-inputs'), owner: getCurrentRemoteOwner,
+        enabled: () => remoteStartupReady && Boolean(remoteBridge) && !getCoworkStore().remote.needsSecurityRecovery() });
+      remoteLocalGc.start();
+    } catch { console.warn('[RemoteGc] Background cache maintenance unavailable'); }
+  };
+
+  const initializeRemoteControl = (): void => {
+    if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) initializeRemoteBackgroundServices();
+    try {
+      remoteDisplayKeepAwake = getStore().get<boolean>(PREVENT_SLEEP_STORE_KEY);
+      getStore().onDidChange<boolean>(PREVENT_SLEEP_STORE_KEY, value => { remoteDisplayKeepAwake = value; });
+      remoteSettingsController = new RemoteSettingsController({
+        getRemoteState: readRemoteState,
+        getOwner: getCurrentRemoteOwner,
+        getAccountEpoch: getRemoteAccountEpoch,
+        getKeepAwakePreference: () => remoteDisplayKeepAwake,
+        saveKeepAwakePreference: enabled => getStore().set(PREVENT_SLEEP_STORE_KEY, enabled),
+        applyKeepAwake: setPreventSleepBlockerEnabled,
+        isKeepAwakeActive: () => preventSleepBlockerId !== null && powerSaveBlocker.isStarted(preventSleepBlockerId),
+        publish: state => {
+          remoteTelemetryRuntime?.refresh(state);
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.send(RemoteIpc.Changed, state);
+          }
+        },
+      });
+      remoteSettingsController.restoreKeepAwake();
+    } catch (error) { console.warn('[RemoteSettings] Optional settings initialization failed', error); }
+  };
+
+  registerOwnershipHandlers(() => ownershipAssociations, () => mainWindow?.webContents, () => ownershipBatchAssociations);
 
   configureLlmUsageContextResolver((traceId, registration) => {
     const currentOwner = getAuthSessionKey();
     const context = registration ? { ...registration, owner: registration.owner ?? currentOwner } : null;
     const target = getCoworkStore().findUserMessageByTrace(traceId, registration?.sessionId);
     if (!target) return context;
+    if (!canViewCoworkSession(target.sessionId)) {
+      // Retain the trace binding so native reports cannot reassign an inaccessible turn.
+      return { sessionId: target.sessionId, userMessage: '', owner: null };
+    }
     const trace = target.message.metadata?.llmTrace;
     if (!trace) return context;
     const scope = getCurrentMediaAccountScope();
@@ -6243,28 +6960,81 @@ if (!gotTheLock) {
       ...context,
       sessionId: target.sessionId,
       userMessage: target.message.content,
-      modelPresetId: target.message.metadata?.modelPresetId,
-      resolvedModelId: target.message.metadata?.resolvedModelId,
+      modelPresetId: target.message.metadata?.modelPresetId ?? context?.modelPresetId,
+      resolvedModelId: target.message.metadata?.resolvedModelId ?? context?.resolvedModelId,
       owner: sameOwner ? currentOwner : null,
     };
   });
 
+  const isTraceOwnedByCurrentAccount = (message: CoworkMessage): boolean => {
+    const persisted = message.metadata?.llmTrace?.usageContext;
+    if (!persisted) return false;
+    const scope = getCurrentMediaAccountScope();
+    return Boolean(scope)
+      && persisted.ownerAccountKey === scope.ownerAccountKey
+      && persisted.serverBaseUrl === getServerApiBaseUrl();
+  };
+
   coworkTurnUsageService = new CoworkTurnUsageService({
     getStore: () => getCoworkStore(),
+    captureSessionAccess: sessionId => {
+      const accountEpoch = getRemoteAccountEpoch();
+      return () => accountEpoch === getRemoteAccountEpoch() && canViewCoworkSession(sessionId);
+    },
     fetchWithAuth,
     hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
     getSessionKey: getAuthSessionKey,
     isTurnActive: (sessionId, messageId) => Boolean(coworkEngineRouter?.isSessionActive(sessionId))
       && getCoworkStore().getLatestUserMessage(sessionId)?.id === messageId,
+    isTraceOwnedByCurrentAccount,
     buildServerUrl: pathWithQuery => appendKeyfromQuery(`${getServerApiBaseUrl()}${pathWithQuery}`),
-    getTraceStats: getOpenClawTokenProxyTraceStats,
+    getTraceStats: getModelAuthProxyTraceStats,
     claimNativeRunTurnUsage,
     emitTurnUsage: (event) => {
+      if (!canViewCoworkSession(event.sessionId)) return;
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) {
           win.webContents.send(CoworkIpcChannel.StreamTurnUsage, event);
         }
       }
+    },
+  });
+
+  sideChatTurnUsageService = new CoworkTurnUsageService({
+    captureSessionAccess: sideChatId => {
+      const accountEpoch = getRemoteAccountEpoch();
+      const parentId = dshBootstrap?.sideChatStore.getSideChatSummary(sideChatId)?.parentSessionId;
+      return () => Boolean(parentId && accountEpoch === getRemoteAccountEpoch() && canViewCoworkSession(parentId));
+    },
+    getStore: () => {
+      const scStore = getDshBootstrap().sideChatStore;
+      return {
+        getMessage: (sideChatId, messageId) => scStore.getMessage(sideChatId, messageId) as CoworkMessage | null,
+        getLatestUserMessage: (sideChatId) => scStore.getLatestUserMessage(sideChatId) as CoworkMessage | null,
+        findUserMessageByTrace: (traceId, sideChatId) => {
+          const found = scStore.findUserMessageByTrace(traceId, sideChatId);
+          return found ? { sessionId: found.sideChatId, message: found.message as CoworkMessage } : null;
+        },
+        getRecentConversationMessages: (sideChatId, limit) => (
+          scStore.getRecentConversationMessages(sideChatId, limit) as CoworkMessage[]
+        ),
+        updateMessage: (sideChatId, messageId, updates) => {
+          if (updates.metadata) {
+            scStore.updateMessageMetadata(sideChatId, messageId, updates.metadata as Record<string, unknown>);
+          }
+        },
+      };
+    },
+    fetchWithAuth,
+    hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
+    getSessionKey: getAuthSessionKey,
+    isTurnActive: (sideChatId, messageId) => Boolean(dshBootstrap?.sideChatManager.isSideChatActive(sideChatId))
+      && dshBootstrap?.sideChatStore.getLatestUserMessage(sideChatId)?.id === messageId,
+    isTraceOwnedByCurrentAccount,
+    buildServerUrl: pathWithQuery => appendKeyfromQuery(`${getServerApiBaseUrl()}${pathWithQuery}`),
+    getTraceStats: getModelAuthProxyTraceStats,
+    emitTurnUsage: (event) => {
+      dshBootstrap?.sideChatManager.emitTurnUsageUpdate(event.sessionId, event.messageId, event.turnUsage);
     },
   });
 
@@ -6279,6 +7049,40 @@ if (!gotTheLock) {
         && isMediaAccountScopeSnapshotCurrent(scope, getCurrentMediaAccountScope());
     },
   });
+
+  resolveVirtualModelPresetForSession = async (sessionId, presetId, persistBinding = true) => {
+    const resolved = await modelPresetClient.resolve(
+      persistBinding ? sessionId : `${sessionId}:override`,
+      presetId,
+      false,
+    );
+    const modelId = resolved.modelId?.trim();
+    if (!modelId || parseModelPresetModelId(modelId)) {
+      return null;
+    }
+    if (!persistBinding) return modelId;
+    if (typeof persistBinding === 'function') persistBinding();
+    const modelRef = `${OpenClawProviderId.LobsteraiServer}/${modelId}`;
+    try {
+      getCoworkStore().updateSession(
+        sessionId,
+        { modelPresetId: presetId, modelOverride: modelRef },
+        { touchUpdatedAt: false },
+      );
+    } catch {
+      // Non-fatal when session is not persisted in cowork_sessions.
+    }
+    return modelId;
+  };
+
+  resolveVirtualModelPresetForSync = async (presetId) => {
+    const resolved = await modelPresetClient.resolve(`dsh-sync:${presetId}`, presetId, false);
+    const modelId = resolved.modelId?.trim();
+    if (!modelId || parseModelPresetModelId(modelId)) {
+      return null;
+    }
+    return modelId;
+  };
 
   type AvailableServerModel = ServerModelMetadataInput & {
     modelId: string;
@@ -6336,6 +7140,9 @@ if (!gotTheLock) {
     }
 
     const serverModelsChanged = updateServerModelMetadataFromResponse(data.data);
+    saveStartupAuthCachePatch(getStore(), extractAuthCacheUserId(getAuthUser()), {
+      serverModels: data.data,
+    });
     const serverModelIds = data.data.map(model => model.modelId);
     const serverModelsMissingFromConfig = !openClawConfigHasServerModels(serverModelIds);
     const configSyncOptions = {
@@ -6669,7 +7476,7 @@ if (!gotTheLock) {
     sessionId ?? resolveSubagentRequesterCoworkSessionId(getStore().getDatabase(), sessionKey);
 
   /**
-   * Handle media generation tool callbacks from the OpenClaw plugin.
+   * Shared account policy for desktop media generation.
    */
   const mediaDefaults = new MediaDefaultPolicyManager({
     get: key => getStore().get(key),
@@ -6681,6 +7488,7 @@ if (!gotTheLock) {
     fetch: fetchWithAuth,
   });
   const defaultImageBudget = new MediaDefaultImageBudget();
+  prepareImMediaTurn = sessionId => mediaDefaults.prepareImTurn((scope, selection) => bindSessionMediaTurn(sessionId, scope, selection));
 
   const mediaUsage = new MediaUsageAnalytics({
     store: new MediaUsageStore({ get: key => getStore().get(key), set: (key, value) => getStore().set(key, value) }),
@@ -6751,6 +7559,55 @@ if (!gotTheLock) {
     ) {
       return staleAccountResult();
     }
+    if (isFixedWatermarkErase(tool, args)) {
+      try {
+        const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
+        const cwd = ownerSessionId ? getCoworkStore().getSession(ownerSessionId)?.cwd : undefined;
+        const source = await watermarkEraseSource(args, refs, cwd, url => {
+          const cached = persistedGeneratedImageAssetsByUrl.get(`${ownerSessionId}:${mediaSourceKey(url)}`);
+          return cached && fs.existsSync(cached.filePath) ? cached.filePath : undefined;
+        });
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        const response = await fetchWithAuth(serverBaseUrl + '/api/media/images/watermark/erase', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source }),
+          signal: request.signal ? AbortSignal.any([request.signal, AbortSignal.timeout(150_000)]) : AbortSignal.timeout(150_000),
+        });
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        if (!response.ok) throw new Error(t('mediaWatermarkEraseUnavailable'));
+        const body = await response.json() as {
+          code: number; message?: string; data?: { url?: string; error?: { reason?: string } };
+        };
+        if (!isRequestAccountCurrent() || serverBaseUrl !== getServerApiBaseUrl()) return staleAccountResult();
+        if (body.code === 4000 && body.data?.error?.reason === 'WATERMARK_TEMPLATE_MISMATCH') {
+          request.signal?.throwIfAborted();
+          if (sessionId && turnUserMessageId && getCoworkStore().getLatestUserMessage(sessionId)?.id !== turnUserMessageId) {
+            return imageConfirmationFailure({ behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.Interrupted }, t);
+          }
+          // Reuse the same tool call for model selection, credit approval, accounting and task recovery.
+          // The model edit has a distinct operation, so it cannot re-enter the template check.
+          const result = await getMcpRuntime().executeMediaGeneration({
+            ...request,
+            args: {
+              action: MediaGenerationAction.Generate, imageOperation: ImageProcessingOperation.EraseWatermark,
+              image: source, prompt: args.prompt, model: args.model, filename: args.filename,
+            },
+          });
+          return { ...result, content: [{ type: 'text', text: t('mediaWatermarkTemplateMismatch') }, ...result.content] };
+        }
+        if (body.code !== 0 || !body.data?.url?.startsWith('https://')) {
+          throw new Error(body.message || t('mediaWatermarkEraseUnavailable'));
+        }
+        const asset = { type: MediaType.Image, url: body.data.url, filename: typeof args.filename === 'string' ? args.filename : undefined };
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        const result = ownerSessionId ? await persistGeneratedImages(ownerSessionId, [asset]) : null;
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        const saved = result?.saved[0];
+        return { content: [{ type: 'text', text: saved ? formatPersistedImageLink(saved, t('mediaImageSavedToRecovery')) : asset.url }],
+          details: { status: MediaTaskStatus.Succeeded, assets: [saved ?? asset] } };
+      } catch (error) {
+        return { content: [{ type: 'text', text: error instanceof Error ? error.message : t('mediaWatermarkEraseUnavailable') }], isError: true };
+      }
+    }
     const selection: MediaSelectionState | undefined = nativeRun
       ? { mode: MediaSelectionMode.Auto }
       : resolveMediaSelectionForSession(ownerSessionId);
@@ -6805,6 +7662,7 @@ if (!gotTheLock) {
       }
     }
 
+    let activeImageEdit: ImageEditRequest | undefined;
     try {
       if (action === 'list') {
         const mediaType = tool === MediaGenerationTool.Image ? 'image' : 'video';
@@ -6835,9 +7693,10 @@ if (!gotTheLock) {
         });
         console.log(`[MediaGeneration] server returned ${models.length} ${mediaType} models.`);
         let text = models.length > 0
-          ? `Available ${mediaType} models:\n\n${(models as Array<{ modelId: string; displayName: string; capabilities?: string; parameterSpec?: Record<string, unknown> }>).map(m => {
+          ? `Available ${mediaType} models:\n\n${(models as Array<{ modelId: string; displayName: string; capabilities?: string; supportedImageOperations?: string[]; parameterSpec?: Record<string, unknown> }>).map(m => {
               let line = `### ${m.displayName} (model: "${m.modelId}")`;
               if (m.capabilities) line += `\n${m.capabilities}`;
+              if (m.supportedImageOperations?.length) line += `\nImage operations: ${m.supportedImageOperations.join(', ')}`;
               if (m.parameterSpec) line += `\nSupported parameters:\n${JSON.stringify(m.parameterSpec, null, 2)}`;
               return line;
             }).join('\n\n')}`
@@ -6912,6 +7771,18 @@ if (!gotTheLock) {
             taskId,
           );
         }
+        if (TERMINAL_MEDIA_TASK_STATUSES.has(status) && status !== MediaTaskStatus.Succeeded) {
+          console.warn('[MediaGeneration] media task ended without success:', serializeForLog({
+            taskId,
+            mediaType: statusMediaType,
+            model: outputModel,
+            status,
+            error: task.error,
+            errorMessage: task.errorMessage,
+            elapsedMs: statusTracker ? Date.now() - statusTracker.startedAt : undefined,
+          }));
+          markImageEditFailedForSession(sessionId, statusImageEdit?.id);
+        }
         const assets = resultUrls.map((url, outputIndex) => ({
           type: statusMediaType,
           url,
@@ -6972,6 +7843,15 @@ if (!gotTheLock) {
           ...formatMediaLayerLines(task.layers, savedImageAssets),
           ...(hasLayerDecompositionWarning(task.warnings) ? [t('mediaLayerDecompositionWarning')] : []),
           ...(task.errorMessage ? [`Error: ${task.errorMessage}`] : []),
+          ...((TERMINAL_MEDIA_TASK_STATUSES.has(status) && status !== MediaTaskStatus.Succeeded)
+            ? (() => {
+                const guidance = buildMediaReferenceFailureGuidance({
+                  errorMessage: typeof task.errorMessage === 'string' ? task.errorMessage : undefined,
+                  isImageEdit: Boolean(statusImageEdit),
+                });
+                return guidance ? [guidance] : [];
+              })()
+            : []),
         ];
         const details = compactMediaDetails({
           taskId: String(task.taskId),
@@ -7020,7 +7900,7 @@ if (!gotTheLock) {
         };
       }
 
-      if (action === 'cancel' && tool === MediaGenerationTool.Video) {
+      if (action === MediaGenerationAction.Cancel && tool === MediaGenerationTool.Video) {
         const taskId = args.taskId as string;
         if (!taskId) {
           console.warn('[MediaGeneration] blocked cancel request because taskId was missing.');
@@ -7057,12 +7937,20 @@ if (!gotTheLock) {
       // action === 'generate'
       const mediaType = tool === MediaGenerationTool.Image ? 'image' : 'video';
       const modelResponse = await fetchWithAuth(`${serverBaseUrl}/api/media/${mediaType === 'image' ? 'images' : 'videos'}/models`, { signal: AbortSignal.timeout(15_000) });
-      const modelBody = await modelResponse.json() as { code: number; data?: Array<{ modelId: string; protocolVersions?: number[]; pricingDescription?: string; capabilities?: string; parameterSpec?: Record<string, unknown>; pricing?: Record<string, unknown> }> };
+      const modelBody = await modelResponse.json() as { code: number; data?: Array<{ modelId: string; protocolVersions?: number[]; supportsWatermarkRemoval?: boolean; supportedImageOperations?: string[]; pricingDescription?: string; capabilities?: string; parameterSpec?: Record<string, unknown>; pricing?: Record<string, unknown> }> };
       if (modelBody.code !== 0 || !isRequestAccountCurrent()) return staleAccountResult();
       const modelCapability = modelBody.data?.find(model => canonicalizeMediaModelId(model.modelId) === canonicalizeMediaModelId(selectedModel));
       if (!modelCapability) {
         return { content: [{ type: 'text', text: t('mediaSelectedModelUnavailable') }], isError: true,
           details: { status: 'failed', warnings: [MediaGenerationGateReason.ModelUnavailable] } };
+      }
+      const imageOperation = mediaType === 'image' && typeof args.imageOperation === 'string' ? args.imageOperation : undefined;
+      if (imageOperation) {
+        const supported = modelCapability.supportedImageOperations?.includes(imageOperation);
+        if (!supported) return { content: [{ type: 'text', text: t('mediaImageProcessingUnavailable') }], isError: true };
+        if (imageOperation === ImageProcessingOperation.Erase && !prompt.trim()) {
+          return { content: [{ type: 'text', text: t('mediaImageEraseTargetRequired') }], isError: true };
+        }
       }
       const useDurableTasks = modelCapability.protocolVersions?.includes(MediaProtocol.Durable) === true;
       const endpoint = useDurableTasks ? MEDIA_V2_TASKS_PATH
@@ -7104,7 +7992,7 @@ if (!gotTheLock) {
       if (args.count) params.count = args.count;
       if (args.durationSeconds != null) params.durationSeconds = args.durationSeconds;
       if (args.audio != null) params.audio = args.audio;
-      if (args.watermark != null) params.watermark = args.watermark;
+      if (mediaType === 'video' && args.watermark != null) params.watermark = args.watermark;
       if (args.seed != null) params.seed = args.seed;
       if (args.returnLastFrame != null) params.returnLastFrame = args.returnLastFrame;
       if (args.cameraFixed != null) params.cameraFixed = args.cameraFixed;
@@ -7123,8 +8011,21 @@ if (!gotTheLock) {
       const automaticDefault = mediaType === MediaType.Image ? selection?.imageDefault : selection?.videoDefault;
       params = applyMediaDefaultParameters(params, automaticDefault, mediaType);
       const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
-      const imageEditId = mediaType === MediaType.Image ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
+      const imageEditId = mediaType === MediaType.Image && !imageOperation ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
       const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
+      activeImageEdit = imageEdit;
+      if (imageEdit && sessionId && failedImageEditIdsBySession.get(sessionId)?.has(imageEdit.id)) {
+        console.warn('[MediaGeneration] blocked repeated in-turn retry for failed imageEdit:', serializeForLog({
+          sessionId,
+          imageEditId: imageEdit.id,
+          operation: imageEdit.operation,
+        }));
+        return {
+          content: [{ type: 'text', text: MEDIA_IMAGE_EDIT_ALREADY_FAILED_MESSAGE }],
+          isError: true,
+          details: { status: MediaTaskStatus.Failed },
+        };
+      }
       const editGeneration = imageEdit ? imageEditing.generation(imageEdit, modelCapability ?? {}, prompt) : undefined;
       params = applyMediaReferencesToGenerationParams({
         mediaType: mediaType === MediaGenerationRequestType.Video
@@ -7132,77 +8033,40 @@ if (!gotTheLock) {
           : MediaGenerationRequestType.Image,
         params,
         refs,
+        preferExplicitImageInputs: Boolean(imageOperation) || (Boolean(refs?.length) && skinRuntime.isSkinWorkflow(sessionId)),
       });
       if (editGeneration) params = editGeneration.params;
+      if (imageOperation) {
+        if (!Array.isArray(params.images) || params.images.length !== 1) {
+          return { content: [{ type: 'text', text: t('mediaImageProcessingSource') }], isError: true };
+        }
+        params.n = 1;
+        delete params.count;
+      }
 
-      // Convert local file paths to data URLs
-      const MEDIA_MIME: Record<string, string> = {
-        '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-        '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
-        '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
-        '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
-      };
-      const resolveRef = async (ref: string): Promise<string> => {
-        if (!ref || ref.startsWith('http') || ref.startsWith('oss://') || ref.startsWith('data:')) return ref;
-        const filePath = ref.startsWith('file://') ? fileURLToPath(ref) : path.resolve(ref);
-        const mime = MEDIA_MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-        if (selectedModel.toLowerCase().includes('seedance') && mime.startsWith('video/')) {
-          throw new Error(t('mediaTaskVideoUrlRequired'));
-        }
-        const stat = await fs.promises.stat(filePath);
-        if (stat.size > (mime.startsWith('image/') ? 20 : 50) * 1024 * 1024) throw new Error(t('mediaTaskInputTooLarge'));
-        const buf = await fs.promises.readFile(filePath);
-        if (mime.startsWith('image/')) {
-          const dimensions = nativeImage.createFromBuffer(buf).getSize();
-          const minimum = selectedModel.toLowerCase().includes('wan') ? 240 : 2;
-          if (dimensions.width < minimum || dimensions.height < minimum) throw new Error(t('mediaTaskImageTooSmall', { size: minimum }));
-        }
-        return `data:${mime};base64,${buf.toString('base64')}`;
-      };
-      const resolveStringParam = async (name: string) => {
-        if (typeof params[name] === 'string') {
-          params[name] = await resolveRef(params[name] as string);
-        }
-      };
-      const resolveStringArrayParam = async (name: string) => {
-        if (Array.isArray(params[name])) {
-          params[name] = await Promise.all((params[name] as string[]).map(resolveRef));
-        }
-      };
-      const resolveMediaItem = async (item: unknown): Promise<unknown> => {
-        if (typeof item === 'string') {
-          return resolveRef(item);
-        }
-        if (!item || typeof item !== 'object' || Array.isArray(item)) {
-          return item;
-        }
-        const next: Record<string, unknown> = { ...(item as Record<string, unknown>) };
-        if (typeof next.url === 'string') {
-          next.url = await resolveRef(next.url);
-        }
-        for (const key of ['image_url', 'video_url', 'audio_url']) {
-          const nested = next[key];
-          if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-            const nestedRecord = nested as Record<string, unknown>;
-            if (typeof nestedRecord.url === 'string') {
-              next[key] = { ...nestedRecord, url: await resolveRef(nestedRecord.url) };
-            }
-          }
-        }
-        return next;
-      };
-      if (Array.isArray(params.images)) {
-        params.images = await Promise.all((params.images as string[]).map(resolveRef));
-      }
-      await resolveStringParam('firstFrame');
-      await resolveStringParam('lastFrame');
-      await resolveStringArrayParam('referenceImages');
-      if (Array.isArray(params.videos)) {
-        params.videos = await Promise.all((params.videos as string[]).map(resolveRef));
-      }
-      if (Array.isArray(params.media)) {
-        params.media = await Promise.all((params.media as unknown[]).map(resolveMediaItem));
-      }
+      const sessionCwd = sessionId ? getCoworkStore().getSession(sessionId)?.cwd?.trim() : undefined;
+      const maskPaths = imageEdit?.operation === ImageEditOperation.Erase
+        ? [imageEdit.eraseCrop?.maskPath, imageEdit.guidePath].filter((value): value is string => typeof value === 'string' && value.length > 0)
+        : undefined;
+      const resolvedReferences = await resolveMediaGenerationParamsReferences({
+        params,
+        selectedModel,
+        modelCapability,
+        imageOperation,
+        sessionCwd,
+        maskPaths,
+        codec: electronMediaReferenceImageCodec,
+        resolveLocalFileProtocolPath: getLocalFileProtocolPath,
+        messages: {
+          inputTooLarge: t('mediaTaskInputTooLarge'),
+          imageTooSmall: size => t('mediaTaskImageTooSmall', { size }),
+          invalidSource: t('mediaImageProcessingSource'),
+          videoUrlRequired: t('mediaTaskVideoUrlRequired'),
+        },
+      });
+      params = resolvedReferences.params;
+      const resolvedLocalFileBySource = resolvedReferences.resolvedLocalFileBySource;
+      const referenceSummary = resolvedReferences.summary;
 
       const inferVideoGenerationType = (): string => {
         const normalizedModel = selectedModel.toLowerCase();
@@ -7235,7 +8099,12 @@ if (!gotTheLock) {
       const happyHorse11Selection = mediaType === 'video'
         ? resolveHappyHorse11Selection(selectedModel, params)
         : null;
+      const agentId = mediaType === 'image' && ownerSessionId && !nativeRun
+        ? getCoworkStore().getSession(ownerSessionId, 0)?.agentId : undefined;
+      const agent = agentId ? getCoworkStore().getAgent(agentId) : undefined;
       const generateReq = {
+        ...(agent?.source === AgentSource.Preset && agent.presetId ? { expertPresetId: agent.presetId } : {}),
+        ...(imageOperation ? { imageOperation } : {}),
         usageContext,
         model: selectedModel,
         type: mediaType === 'video'
@@ -7285,12 +8154,10 @@ if (!gotTheLock) {
       }
 
       if (mediaType === 'video') {
-        const references = videoConfirmationReferences(params, source => {
-          if (/^https?:\/\//i.test(source)) return source;
-          if (!source.startsWith('data:image/')) return undefined;
-          const image = nativeImage.createFromDataURL(source);
-          return image.isEmpty() ? undefined : `data:image/jpeg;base64,${image.resize({ height: 96 }).toJPEG(80).toString('base64')}`;
-        });
+        const references = videoConfirmationReferences(params, source => createVideoReferenceImagePreview(source, {
+          localPath: resolvedLocalFileBySource.get(source),
+          decodeDataUrl: dataUrl => nativeImage.createFromDataURL(dataUrl),
+        }));
         const confirmationInput = { model: selectedModel, params, prompt, portalUrl: getPortalTasksUrl(), references };
         const confirmResponse = await getMcpRuntime().askUserInternal(
           videoConfirmationQuestions(confirmationInput, modelCapability, t), undefined, {
@@ -7313,6 +8180,9 @@ if (!gotTheLock) {
         if (confirmResponse?.behavior !== ConfirmationBehavior.Allow) return videoConfirmationFailure(confirmResponse, t);
       }
 
+      if (referenceSummary.length > 0) {
+        console.log('[MediaGeneration] normalized reference summary:', JSON.stringify(referenceSummary));
+      }
       console.log('[MediaGeneration] sending generate request to server:', serializeForLog({
         endpoint,
         mediaType,
@@ -7426,8 +8296,14 @@ if (!gotTheLock) {
       }
       if (body.code !== 0) {
         console.warn('[MediaGeneration] server rejected generate request:', serializeForLog({ mediaType, selectedModel, code: body.code, message: body.message }));
+        markImageEditFailedForSession(sessionId, activeImageEdit?.id);
+        const failureText = body.message || 'Media generation request failed.';
+        const guidance = buildMediaReferenceFailureGuidance({
+          errorMessage: failureText,
+          isImageEdit: Boolean(activeImageEdit),
+        });
         return {
-          content: [{ type: 'text', text: body.message || 'Media generation request failed.' }],
+          content: [{ type: 'text', text: guidance ? `${failureText}\n${guidance}` : failureText }],
           isError: true,
           details: { status: MediaTaskStatus.Failed, error: body.data?.error, warnings: [body.message || 'Unknown error'],
             submissionUnknown: Boolean(intent && resp.status >= 500) },
@@ -7598,12 +8474,20 @@ if (!gotTheLock) {
         };
       }
       console.error('[MediaGeneration] media generation request failed:', error);
-      return { content: [{ type: 'text', text: `Media generation error: ${msg}` }], isError: true };
+      markImageEditFailedForSession(sessionId, activeImageEdit?.id);
+      const guidance = buildMediaReferenceFailureGuidance({
+        errorMessage: msg,
+        isImageEdit: Boolean(activeImageEdit),
+        isReferenceError: error instanceof MediaReferenceError,
+      });
+      const errorText = guidance ? `Media generation error: ${msg}\n${guidance}` : `Media generation error: ${msg}`;
+      return { content: [{ type: 'text', text: errorText }], isError: true };
     }
   };
 
   getMcpRuntime().setMediaGenerationHandler(request => {
-    if (request.tool !== MediaGenerationTool.Image && request.tool !== MediaGenerationTool.Video) {
+    if ((request.tool !== MediaGenerationTool.Image && request.tool !== MediaGenerationTool.Video)
+      || isFixedWatermarkErase(request.tool, request.args)) {
       return handleMediaGenerationCallback(request);
     }
     const sessionId = extractSessionIdFromKey(request.context.sessionKey);
@@ -7748,6 +8632,18 @@ if (!gotTheLock) {
         }
 
         if (TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
+          if (status !== MediaTaskStatus.Succeeded) {
+            console.warn('[MediaGeneration] background media task ended without success:', serializeForLog({
+              taskId,
+              mediaType: tracker.mediaType,
+              model: mediaModelIdForOutput(task.model, tracker.model),
+              status,
+              error: task.error,
+              errorMessage: task.errorMessage,
+              elapsedMs: Date.now() - tracker.startedAt,
+            }));
+            markImageEditFailedForSession(tracker.sessionId, tracker.imageEdit?.id);
+          }
           const resultUrls = (task.resultUrls as string[]) || [];
           mediaUsage.observe(taskId, status, resultUrls.length);
           const outputModel = mediaModelIdForOutput(task.model, tracker.model);
@@ -8058,11 +8954,20 @@ if (!gotTheLock) {
   const mediaDownloads = new MediaDownloadCoordinator<PersistGeneratedImageAssetsResult | null>();
   const imageEditing = new ImageEditingService({
     directory: path.join(app.getPath('userData'), 'image-editing'),
+    captureFile: captureLibraryFileAccess,
+    captureSession: sessionId => {
+      const current = captureCoworkPermissionAccount();
+      const check = () => {
+        if (!current() || !canViewCoworkSession(sessionId)) throw new Error(t('authAccountChanged'));
+      };
+      check();
+      return check;
+    },
     getMessage: (sessionId, messageId) => getCoworkStore().getMessage(sessionId, messageId),
     saveMessageMetadata: (sessionId, messageId, metadata) => {
       getCoworkStore().updateMessage(sessionId, messageId, { metadata });
     },
-    getCwd: sessionId => getCoworkStore().getSession(sessionId)?.cwd,
+    getCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
     get: key => getStore().get(key), set: (key, value) => getStore().set(key, value),
     changed: version => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(ImageEditingIpc.Changed, version);
@@ -8229,7 +9134,7 @@ if (!gotTheLock) {
     authAccountGeneration += 1;
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
-    mediaReferencesBySession.clear();
+    clearAllSessionMediaReferences();
     if (previousAccountScope) {
       clearMediaPollingStateForOwner(previousAccountScope.ownerAccountKey);
     }
@@ -8238,23 +9143,31 @@ if (!gotTheLock) {
     }
     clearAuthTokens();
     clearAuthUser();
+    clearStartupAuthCache(getStore());
     clearEnterpriseAccountContext(getStore());
     clearServerModelMetadata();
     resetAuthQuotaGateState();
+    lastAuthGateSessionChangeReason = options.reason;
 
-    const quotaGateSyncScheduled = syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
-    if (!quotaGateSyncScheduled) {
-      const syncReason = options.reason === AuthSessionChangeReason.EnterpriseMembershipRevoked
-        ? 'enterprise-membership-revoked-server-models-cleared'
-        : options.reason === AuthSessionChangeReason.RefreshRejected
-          ? 'auth-session-expired-server-models-cleared'
-          : 'auth-logout-server-models-cleared';
-      syncOpenClawConfig({
-        reason: syncReason,
-        restartGatewayIfRunning: false,
-      }).catch(error => {
-        console.warn('[Auth] failed to sync OpenClaw config after auth cleanup:', error);
-      });
+    const blockedAfterClear = isAuthGateBlocked();
+    if (blockedAfterClear) {
+      emitAuthAccessStateChanged();
+      void authGateLifecycle?.syncState(options.reason);
+    } else {
+      const quotaGateSyncScheduled = syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
+      if (!quotaGateSyncScheduled) {
+        const syncReason = options.reason === AuthSessionChangeReason.EnterpriseMembershipRevoked
+          ? 'enterprise-membership-revoked-server-models-cleared'
+          : options.reason === AuthSessionChangeReason.RefreshRejected
+            ? 'auth-session-expired-server-models-cleared'
+            : 'auth-logout-server-models-cleared';
+        syncOpenClawConfig({
+          reason: syncReason,
+          restartGatewayIfRunning: false,
+        }).catch(error => {
+          console.warn('[Auth] failed to sync OpenClaw config after auth cleanup:', error);
+        });
+      }
     }
 
     if (options.notifyRenderer) {
@@ -8322,7 +9235,7 @@ if (!gotTheLock) {
     getServerBaseUrl: getServerApiBaseUrl,
     getClientVersion: () => app.getVersion(),
     fetchWithAuth,
-    getLogEntries: () => getLogExportEntries(getOpenClawEngineManager()),
+    getLogEntries: () => getLogExportEntries(),
   });
 
   registerActivityIpcHandlers({
@@ -8334,6 +9247,18 @@ if (!gotTheLock) {
     hasAuthTokens: () => getAuthTokens() !== null,
     fetchPublic: (url, options) => net.fetch(url, options),
     fetchWithAuth,
+  });
+
+  registerAccountMenuMoreHandlers({
+    ipcMain,
+    getMainWindow: () => mainWindow,
+    getServerBaseUrl: getServerApiBaseUrl,
+    fetchPublic: (url, options) => net.fetch(url, options),
+  });
+
+  registerAuthGateHandlers({
+    ipcMain,
+    getAuthAccessState,
   });
 
   registerSubscriptionTrialIpcHandlers({
@@ -8369,6 +9294,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(AuthIpcChannel.Exchange, (_event, { code }: { code: string }) => authLoginAttempt.runExchange(async (loginAttempt) => {
     const startingTokens = getAuthTokens();
+    const startingScopePending = getStore().get<boolean>(remoteScopePendingKey) === true;
     const startingUser = getAuthUser();
     const startingEnterpriseContext = getPersistedEnterpriseAccountContext(getStore());
     const startingQuotaGateState = getAuthQuotaGateState();
@@ -8424,14 +9350,18 @@ if (!gotTheLock) {
       messageSpeechController?.stop();
       desktopCompanionManager?.resetLanguageTools();
       const exchangeAccountGeneration = authAccountGeneration;
-      clearEnterpriseAccountContext(getStore());
       clearServerModelMetadata();
       // A login exchange can switch accounts without an explicit logout.
       // Reset entitlement fallbacks before normalizing the new account so a
       // partial quota payload cannot inherit the previous account's plan.
       resetAuthQuotaGateState();
-      saveAuthTokens(body.data.accessToken, body.data.refreshToken);
-      saveAuthUser(body.data.user);
+      const exchanged = body.data;
+      getStore().transactionWithChanges(() => {
+        getStore().set(remoteScopePendingKey, true);
+        clearEnterpriseAccountContext(getStore());
+        saveAuthTokens(exchanged.accessToken, exchanged.refreshToken);
+        getStore().set(LogReporterStoreKey.AuthUser, exchanged.user);
+      });
       committedExchangeGeneration = exchangeAccountGeneration;
       const enterpriseContext = await syncEnterpriseAccountContextFromPayload(body.data);
       if (!loginAttempt.isCurrent()) throw new Error('Login was cancelled or replaced');
@@ -8450,7 +9380,8 @@ if (!gotTheLock) {
       }
       mediaSelectionBySession.clear();
       mediaTurnAccountScopeBySession.clear();
-      mediaReferencesBySession.clear();
+      clearAllSessionMediaReferences();
+      getStore().delete(remoteScopePendingKey);
       if (previousAccountScope) {
         clearMediaPollingStateForOwner(previousAccountScope.ownerAccountKey);
       }
@@ -8476,6 +9407,9 @@ if (!gotTheLock) {
       // again to restore them. That load syncs once and reads the new gate.
       // The initiating renderer applies the exchange result; other windows
       // must refresh their own auth stores without consuming the OAuth code.
+      lastAuthGateSessionChangeReason = null;
+      emitAuthAccessStateChanged();
+      void authGateLifecycle?.syncState('user-login');
       emitAuthSessionChanged({
         status: AuthSessionStatus.Authenticated,
         reason: AuthSessionChangeReason.UserLogin,
@@ -8495,21 +9429,25 @@ if (!gotTheLock) {
         && authExchangeIntentSequence === exchangeIntent.intentId
       ) {
         authAccountGeneration += 1;
-        if (startingTokens) {
-          saveAuthTokens(startingTokens.accessToken, startingTokens.refreshToken);
-        } else {
-          clearAuthTokens();
-        }
-        if (startingUser) {
-          saveAuthUser(startingUser);
-        } else {
-          clearAuthUser();
-        }
-        if (startingEnterpriseContext) {
-          persistEnterpriseAccountContext(getStore(), startingEnterpriseContext);
-        } else {
-          clearEnterpriseAccountContext(getStore());
-        }
+        getStore().transactionWithChanges(() => {
+          if (startingTokens) {
+            saveAuthTokens(startingTokens.accessToken, startingTokens.refreshToken);
+          } else {
+            clearAuthTokens();
+          }
+          if (startingUser) {
+            getStore().set(LogReporterStoreKey.AuthUser, startingUser);
+          } else {
+            getStore().delete(LogReporterStoreKey.AuthUser);
+          }
+          if (startingEnterpriseContext) {
+            persistEnterpriseAccountContext(getStore(), startingEnterpriseContext);
+          } else {
+            clearEnterpriseAccountContext(getStore());
+          }
+          if (startingScopePending) getStore().set(remoteScopePendingKey, true);
+          else getStore().delete(remoteScopePendingKey);
+        });
         updateServerModelMetadata(startingServerModels);
         cachedSubscriptionStatus = startingQuotaGateState.subscriptionStatus;
         cachedMediaGenerationEntitled = startingQuotaGateState.mediaGenerationEntitled;
@@ -8533,6 +9471,36 @@ if (!gotTheLock) {
       }
     }
   }));
+
+  ipcMain.handle(AuthIpcChannel.GetCachedSnapshot, () => {
+    try {
+      const tokens = getAuthTokens();
+      if (!tokens) {
+        return {
+          success: true,
+          hasCredentials: false,
+        };
+      }
+      const cachedUser = getAuthUser();
+      const userId = extractAuthCacheUserId(cachedUser);
+      const persisted = readStartupAuthCache(getStore(), userId);
+      const cachedEnterpriseContext = getPersistedEnterpriseAccountContext(getStore());
+      return {
+        success: true,
+        hasCredentials: true,
+        cachedUser,
+        cachedQuota: persisted?.quota ?? null,
+        cachedModels: persisted?.serverModels ?? null,
+        cachedEnterpriseContext,
+      };
+    } catch (error) {
+      console.warn('[Auth] failed to read cached startup snapshot:', error);
+      return {
+        success: false,
+        hasCredentials: Boolean(getAuthTokens()),
+      };
+    }
+  });
 
   ipcMain.handle(AuthIpcChannel.GetUser, async () => {
     const createUnavailableResponse = () => {
@@ -8559,8 +9527,11 @@ if (!gotTheLock) {
       const requestAccountGeneration = authAccountGeneration;
       const requestAccountScope = getCurrentMediaAccountScope();
       const serverBaseUrl = getServerApiBaseUrl();
-      // Fetch user profile
-      const profileResp = await fetchWithAuth(`${serverBaseUrl}/api/user/profile`);
+      // Fetch profile and quota in parallel to halve auth refresh latency.
+      const [profileResp, quotaResp] = await Promise.all([
+        fetchWithAuth(`${serverBaseUrl}/api/user/profile`),
+        fetchWithAuth(`${serverBaseUrl}/api/user/quota`).catch((): Response | null => null),
+      ]);
       if (authAccountGeneration !== requestAccountGeneration) {
         return createUnavailableResponse();
       }
@@ -8592,13 +9563,8 @@ if (!gotTheLock) {
         };
       }
       saveAuthUser(profileBody.data);
-      // Fetch quota separately
-      const quotaResp = await fetchWithAuth(`${serverBaseUrl}/api/user/quota`);
-      if (authAccountGeneration !== requestAccountGeneration) {
-        return createUnavailableResponse();
-      }
       let quota = null;
-      if (quotaResp.ok) {
+      if (quotaResp?.ok) {
         const quotaResponseAuthState = captureAuthStateSnapshot();
         const quotaBody = (await quotaResp.json()) as {
           code: number;
@@ -8613,6 +9579,12 @@ if (!gotTheLock) {
         if (quotaBody.code === 0 && quotaBody.data) {
           const previousQuotaGateState = getAuthQuotaGateState();
           quota = normalizeQuota(quotaBody.data);
+          const nextQuotaGateState = getAuthQuotaGateState();
+          saveStartupAuthCachePatch(getStore(), extractAuthCacheUserId(profileBody.data), {
+            quota: quota as unknown as Record<string, unknown>,
+            subscriptionStatus: nextQuotaGateState.subscriptionStatus,
+            mediaGenerationEntitled: nextQuotaGateState.mediaGenerationEntitled,
+          });
           syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
         }
       }
@@ -8636,6 +9608,8 @@ if (!gotTheLock) {
         + `enterpriseContext=${enterpriseContext ? 'present' : 'absent'}`,
       );
       const purchaseOffer = await activateLowCreditPurchaseOffer();
+      if (getStore().get<boolean>(remoteScopePendingKey)
+        && (enterpriseContext || readAccountMode(profileBody.data) !== EnterpriseAccountMode.Enterprise)) getStore().delete(remoteScopePendingKey);
       return {
         success: true,
         status: AuthSessionStatus.Authenticated,
@@ -8969,9 +9943,20 @@ if (!gotTheLock) {
   };
   const modelContextWindows = registerModelContextWindowIpc({
     ipcMain, getStore, getSessions: getCoworkStore, getRuntime: getCoworkEngineRouter,
+    assertSessionAccess: sessionId => getCoworkStore().remote.assertActor(sessionId, currentRemoteExecution()?.owner ?? getCurrentRemoteOwner()),
+    patchSession: (sessionId, patch, projection) => remoteSessionCommands!.patchConfiguration(sessionId, patch, projection),
+    isAccountCurrent: () => {
+      const epoch = getRemoteAccountEpoch();
+      return () => epoch === getRemoteAccountEpoch();
+    },
     ownerKey: getContextWindowOwnerKey,
-    resolveSessionModel: session => normalizeOpenClawModelRef(session.modelOverride
-      || getCoworkStore().getAgent(session.agentId)?.model || resolveDefaultAgentModelRef()),
+    resolveSessionModel: session => {
+      const agent = getCoworkStore().getAgent(session.agentId);
+      const agentModel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
+        ? agent.model
+        : '';
+      return normalizeOpenClawModelRef(session.modelOverride || agentModel || resolveDefaultAgentModelRef());
+    },
     ensureModelsReady: () => loadAvailableServerModels({ reason: 'context-window-selection', awaitConfigSync: true }),
     t,
   });
@@ -8979,8 +9964,11 @@ if (!gotTheLock) {
     ipcMain, client: modelPresetClient, getStore, getSessions: getCoworkStore,
     contextWindowOwnerKey: getContextWindowOwnerKey,
     getRuntime: getCoworkEngineRouter,
+    assertSessionAccess: sessionId => getCoworkStore().remote.assertActor(sessionId, currentRemoteExecution()?.owner ?? getCurrentRemoteOwner()),
+    patchSession: (sessionId, patch, projection) => remoteSessionCommands!.patchConfiguration(sessionId, patch, projection),
     ownerAccountKey: () => getCurrentMediaAccountScope()?.ownerAccountKey ?? null,
     ensureModelsReady: () => loadAvailableServerModels({ reason: 'chat-model-preset', awaitConfigSync: true }),
+    onSelectionCommitted: sessionId => { remoteSessionCommands!.recordCurrentInputModel(sessionId); },
     isAccountCurrent: () => {
       const generation = authAccountGeneration;
       const scope = getCurrentMediaAccountScope();
@@ -8989,6 +9977,62 @@ if (!gotTheLock) {
     },
     t,
   });
+
+  imCommandModelBridge = {
+    hasAuth: () => Boolean(getAuthTokens()),
+    listPresets: () => modelPresetClient.available(),
+    loadServerModels: () => loadAvailableServerModels({ reason: 'im-model-command', awaitConfigSync: false }),
+    choosePreset: async (sessionId, presetId, context) => {
+      const cowork = getCoworkStore();
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const result = await modelPresetSelection.choose(sessionId, presetId, false, false);
+      assertImCommandSessionActor(cowork, sessionId, context);
+      return result;
+    },
+    patchSessionModel: async (sessionId, rawModel, context) => {
+      const cowork = getCoworkStore();
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const previousSession = cowork.getSession(sessionId);
+      const normalizedModel = rawModel.trim() ? normalizeOpenClawModelRef(rawModel.trim()) : '';
+      const contextOwner = getContextWindowOwnerKey();
+      const targetProvider = normalizedModel && normalizedModel.includes('/')
+        ? canonicalizeDshProviderId(normalizedModel.slice(0, normalizedModel.indexOf('/')))
+        : '';
+      const isPlanTargetModel = targetProvider === OpenClawProviderId.LobsteraiServer;
+      const targetModelId = normalizedModel.includes('/')
+        ? normalizedModel.slice(normalizedModel.indexOf('/') + 1)
+        : '';
+      const contextOverride = normalizedModel
+        && isPlanTargetModel
+        && isManualContextWindowSession(previousSession ?? {})
+        ? rememberedContextWindow(
+            getStore(),
+            contextOwner,
+            targetModelId,
+            undefined,
+            selectableContextWindows(getServerModelMetadata(targetModelId)),
+          )
+        : null;
+      await remoteSessionCommands!.patchConfiguration(
+        sessionId,
+        {
+          model: normalizedModel,
+          contextWindow: contextOverride ? userContextWindowSelection(contextOverride) : null,
+        },
+        {
+          modelPresetId: null,
+          contextWindowOverride: contextOverride,
+          contextWindowOwnerKey: contextOverride ? contextOwner : null,
+        },
+      );
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const updated = cowork.getSession(sessionId);
+      if (!updated) {
+        throw new Error(`Session ${sessionId} not found`);
+      }
+      return recordSessionModelChange(cowork, previousSession, updated);
+    },
+  };
 
   ipcMain.handle(AuthIpcChannel.GetModels, async () => {
     try {
@@ -9012,6 +10056,7 @@ if (!gotTheLock) {
     try {
       const { scopedFetch } = capturePublishingRequest();
       const options = sanitizeCreateFromHtmlFileInput(input);
+      const fileLease = captureLibraryFileAccess(options.filePath);
       console.debug(
         `[HtmlShare] received HTML file share request for session ${options.sessionId} and artifact ${options.artifactId}`,
       );
@@ -9019,8 +10064,9 @@ if (!gotTheLock) {
         `[HtmlShare] HTML file share uses access mode ${options.accessMode ?? 'server-default'} and source file ${options.filePath}`,
       );
       const clientSourceKey = buildHtmlShareClientSourceKey(options.filePath);
-      const packaged = await packageHtmlFile(options.filePath);
+      const packaged = await packageHtmlFile(options.filePath, fileLease.assertAllowed);
       archivePath = packaged.archivePath;
+      fileLease.assertAllowed();
       console.debug(
         `[HtmlShare] packaged HTML file share with ${packaged.totalFiles} files, ${packaged.totalBytes} bytes, entry ${packaged.entryFile}, and ${packaged.warnings.length} warnings`,
       );
@@ -9066,11 +10112,13 @@ if (!gotTheLock) {
   ipcMain.handle(HtmlShareIpc.GetByHtmlFile, async (_event, input: unknown) => {
     try {
       const options = sanitizeGetByHtmlFileInput(input);
+      captureLibraryFileAccess(options.filePath);
+      const { scopedFetch } = capturePublishingRequest();
       const clientSourceKey = buildHtmlShareClientSourceKey(options.filePath);
       return await getHtmlShareBySource(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         HtmlShareSourceType.HtmlFile,
         clientSourceKey,
       );
@@ -9085,9 +10133,11 @@ if (!gotTheLock) {
     try {
       const { scopedFetch } = capturePublishingRequest();
       const options = sanitizeUpdateFromHtmlFileInput(input);
+      const fileLease = captureLibraryFileAccess(options.filePath);
       const clientSourceKey = buildHtmlShareClientSourceKey(options.filePath);
-      const packaged = await packageHtmlFile(options.filePath);
+      const packaged = await packageHtmlFile(options.filePath, fileLease.assertAllowed);
       archivePath = packaged.archivePath;
+      fileLease.assertAllowed();
       const result = await updateHtmlShare(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
@@ -9130,6 +10180,7 @@ if (!gotTheLock) {
     try {
       const { scopedFetch } = capturePublishingRequest();
       const options = sanitizeCreateFromArtifactFileInput(input);
+      const fileLease = options.filePath ? captureLibraryFileAccess(options.filePath) : undefined;
       console.debug(
         `[HtmlShare] received ${options.sourceType} share request for session ${options.sessionId} and artifact ${options.artifactId}`,
       );
@@ -9140,8 +10191,9 @@ if (!gotTheLock) {
         filePath: options.filePath,
         content: options.content,
         remoteUrl: options.remoteUrl,
-      });
+      }, fileLease?.assertAllowed);
       archivePath = packaged.archivePath;
+      fileLease?.assertAllowed();
       console.debug(
         `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}`,
       );
@@ -9184,11 +10236,14 @@ if (!gotTheLock) {
   ipcMain.handle(HtmlShareIpc.GetByArtifactFile, async (_event, input: unknown) => {
     try {
       const options = sanitizeGetByArtifactFileInput(input);
+      if (options.filePath) captureLibraryFileAccess(options.filePath);
+      if (options.sessionId && !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
+      const { scopedFetch } = capturePublishingRequest();
       return await getHtmlShareBySource(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         options.sourceType,
         clientSourceKey,
       );
@@ -9253,10 +10308,11 @@ if (!gotTheLock) {
   ipcMain.handle(HtmlShareIpc.GetBySource, async (_event, input: unknown) => {
     try {
       const options = sanitizeGetHtmlShareBySourceInput(input);
+      const { scopedFetch } = capturePublishingRequest();
       return await getHtmlShareBySource(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         options.sourceType,
         options.clientSourceKey,
       );
@@ -9271,6 +10327,7 @@ if (!gotTheLock) {
     try {
       const { scopedFetch } = capturePublishingRequest();
       const options = sanitizeUpdateFromArtifactFileInput(input);
+      const fileLease = options.filePath ? captureLibraryFileAccess(options.filePath) : undefined;
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
       const packaged = await packageArtifactFile({
         sourceType: options.sourceType,
@@ -9278,8 +10335,9 @@ if (!gotTheLock) {
         filePath: options.filePath,
         content: options.content,
         remoteUrl: options.remoteUrl,
-      });
+      }, fileLease?.assertAllowed);
       archivePath = packaged.archivePath;
+      fileLease?.assertAllowed();
       const result = await updateHtmlShare(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
@@ -9542,6 +10600,8 @@ if (!gotTheLock) {
     try {
       const { accountScope, scopedFetch } = capturePublishingRequest();
       const options = sanitizeShareDeploymentCreateNodeInput(input);
+      if (!canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+      const projectAccess = captureLibraryFileAccess(options.projectDirectory);
       const operationSourceKey = buildNodeDeploymentClientSourceKey({
         sessionId: options.sessionId,
         localServiceUrl: options.localServiceUrl,
@@ -9553,6 +10613,7 @@ if (!gotTheLock) {
       const accountOperationKey = `${accountScope.ownerAccountKey}:${operationSourceKey}`;
       return await shareDeploymentOperationCoordinator.run(accountOperationKey, async () => {
         const packaged = await packageNodeServiceDeployment({
+          assertFileAccess: projectAccess.assertAllowed,
           projectDirectory: options.projectDirectory,
           localServiceUrl: options.localServiceUrl,
           installCommand: options.installCommand,
@@ -9719,10 +10780,12 @@ if (!gotTheLock) {
   ipcMain.handle(ShareDeploymentIpc.GetByLocalService, async (_event, input: unknown) => {
     try {
       const options = sanitizeShareDeploymentGetByLocalServiceInput(input);
+      if (!canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+      const { scopedFetch } = capturePublishingRequest();
       return await getNodeDeploymentByLocalService(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         options,
       );
     } catch (error) {
@@ -9845,7 +10908,15 @@ if (!gotTheLock) {
   registerSkillHandlers({
     getSkillManager,
     getSkillStoreUrl,
-    getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    isAuthGateBlocked,
+    onSkillsPolicyChanged: async () => {
+      if (!isWebSearchSkillEnabled()) {
+        webSearchHost?.dispose();
+      }
+      if (!isAuthGateBlocked()) {
+        await syncOpenClawConfig({ reason: 'skills-enabled-changed' });
+      }
+    },
   });
 
   // Kits IPC handlers
@@ -9856,22 +10927,47 @@ if (!gotTheLock) {
     syncOpenClawConfig,
   });
 
+  // DSH-aligned attachment intake & staging IPC handlers
+  registerAttachmentHandlers(ipcMain, {
+    stageService: getAttachmentStageService(),
+    dshHomeDir: path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME),
+    clipboard,
+    resolvePreUploadTarget: (sessionId) => (
+      getDshBootstrap().runtimeAdapter.resolveAttachmentPreUploadTarget(sessionId)
+    ),
+    readDurableImage: (sessionId, attachment) => (
+      getDshBootstrap().runtimeAdapter.readDurableSessionAttachment(sessionId, attachment)
+    ),
+    openExternal: (url) => shell.openExternal(url),
+    showOpenDialog: async (event, options) => {
+      const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+      const dialogOptions = {
+        properties: ['openFile', 'multiSelections'] as ('openFile' | 'multiSelections')[],
+        ...(options.defaultPath ? { defaultPath: options.defaultPath } : {}),
+        ...(options.title ? { title: options.title } : {}),
+      };
+      return ownerWindow
+        ? dialog.showOpenDialog(ownerWindow, dialogOptions)
+        : dialog.showOpenDialog(dialogOptions);
+    },
+  });
+
   ipcMain.handle(OpenClawEngineIpc.GetStatus, async () => {
     try {
-      const manager = getOpenClawEngineManager();
       return {
         success: true,
-        status: manager.getStatus(),
+        status: getDshBootstrap().getEngineStatus(),
       };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to get OpenClaw engine status',
+        error: error instanceof Error ? error.message : 'Failed to get engine status',
       };
     }
   });
 
   ipcMain.handle(OpenClawEngineIpc.Install, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const status = await bootstrapOpenClawEngine({
         forceReinstall: false,
@@ -9882,16 +10978,16 @@ if (!gotTheLock) {
         status,
       };
     } catch (error) {
-      const manager = getOpenClawEngineManager();
       return {
         success: false,
-        status: manager.getStatus(),
-        error: error instanceof Error ? error.message : 'Failed to install OpenClaw engine',
+        status: getDshBootstrap().getEngineStatus(),
+        error: error instanceof Error ? error.message : 'Failed to start DSH engine',
       };
     }
   });
 
   ipcMain.handle(OpenClawEngineIpc.RetryInstall, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const status = await bootstrapOpenClawEngine({
         forceReinstall: true,
@@ -9902,41 +10998,33 @@ if (!gotTheLock) {
         status,
       };
     } catch (error) {
-      const manager = getOpenClawEngineManager();
       return {
         success: false,
-        status: manager.getStatus(),
-        error: error instanceof Error ? error.message : 'Failed to retry OpenClaw engine install',
+        status: getDshBootstrap().getEngineStatus(),
+        error: error instanceof Error ? error.message : 'Failed to restart DSH engine',
       };
     }
   });
 
-  let restartGatewayPromise: Promise<OpenClawEngineStatus> | null = null;
+  let restartGatewayPromise: Promise<DshCompatEngineStatus> | null = null;
   ipcMain.handle(OpenClawEngineIpc.RestartGateway, async () => {
-    console.log(
-      `${gwDiagTs()} IPC ${OpenClawEngineIpc.RestartGateway}: manual restart requested from renderer`,
-    );
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     if (restartGatewayPromise) {
-      console.log(
-        `${gwDiagTs()} IPC ${OpenClawEngineIpc.RestartGateway}: restart already in progress, joining existing promise`,
-      );
       const status = await restartGatewayPromise;
       return { success: status.phase === 'running' || status.phase === 'ready', status };
     }
     try {
-      const manager = getOpenClawEngineManager();
-      restartGatewayPromise = manager.restartGateway('ipc-manual', { retryBlocked: true });
+      restartGatewayPromise = getDshBootstrap().restart();
       const status = await restartGatewayPromise;
       return {
         success: status.phase === 'running' || status.phase === 'ready',
         status,
       };
     } catch (error) {
-      const manager = getOpenClawEngineManager();
       return {
         success: false,
-        status: manager.getStatus(),
-        error: error instanceof Error ? error.message : 'Failed to restart OpenClaw gateway',
+        status: getDshBootstrap().getEngineStatus(),
+        error: error instanceof Error ? error.message : 'Failed to restart DSH host',
       };
     } finally {
       restartGatewayPromise = null;
@@ -9944,37 +11032,37 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(OpenClawEngineIpc.RepairGatewayState, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
-      return await repairOpenClawGatewayState();
+      return await getDshBootstrap().repair(hasActiveGatewayWorkloads);
     } catch (error) {
-      const manager = getOpenClawEngineManager();
       return {
         success: false,
-        status: manager.getStatus(),
-        originalPath: manager.getConfigPath(),
-        error: error instanceof Error ? error.message : 'Failed to repair OpenClaw gateway state',
+        status: getDshBootstrap().getEngineStatus(),
+        error: error instanceof Error ? error.message : 'Failed to restart DSH host',
       };
     }
   });
 
-  let repairLoopbackFirewallPromise: Promise<LoopbackFirewallRepairResult & { status: OpenClawEngineStatus }> | null = null;
+  let repairLoopbackFirewallPromise: Promise<LoopbackFirewallRepairResult & { status: DshCompatEngineStatus }> | null = null;
   ipcMain.handle(OpenClawEngineIpc.RepairLoopbackFirewall, () => {
     repairLoopbackFirewallPromise ??= (async () => {
-      const manager = getOpenClawEngineManager();
       try {
-        // On Windows the gateway runs as this same executable.
         const repair = await repairWindowsLoopbackFirewall({ programPath: process.execPath });
         if (repair.outcome !== OpenClawLoopbackRepairOutcome.Repaired) {
-          return { ...repair, status: manager.getStatus() };
+          return { ...repair, status: getDshBootstrap().getEngineStatus() };
         }
-        const status = await manager.restartGateway('loopback-firewall-repair', { retryBlocked: true });
+        const status = await bootstrapOpenClawEngine({
+          forceReinstall: true,
+          reason: 'repair-loopback-firewall',
+        });
         return { ...repair, status };
       } catch (error) {
-        console.error('[OpenClaw] loopback firewall repair failed:', error);
+        console.error('[DSH] loopback firewall repair failed:', error);
         return {
           outcome: OpenClawLoopbackRepairOutcome.Failed,
           detail: error instanceof Error ? error.message : String(error),
-          status: manager.getStatus(),
+          status: getDshBootstrap().getEngineStatus(),
         };
       }
     })().finally(() => {
@@ -9983,169 +11071,30 @@ if (!gotTheLock) {
     return repairLoopbackFirewallPromise;
   });
 
-  ipcMain.handle(DataMigrationIpc.Backup, async event => {
-    const ownerWindow = BrowserWindow.fromWebContents(event.sender);
-    try {
-      const saveOptions = {
-        title: t('dataMigrationBackupDialogTitle'),
-        defaultPath: path.join(app.getPath('downloads'), buildDataMigrationBackupFileName()),
-        filters: [{ name: t('dataMigrationBackupArchiveFilter'), extensions: ['gz'] }],
-      };
-      const saveResult = ownerWindow
-        ? await dialog.showSaveDialog(ownerWindow, saveOptions)
-        : await dialog.showSaveDialog(saveOptions);
-      if (saveResult.canceled || !saveResult.filePath) {
-        return { success: true, canceled: true };
-      }
-
-      const outputPath = ensureTarGzFileName(saveResult.filePath);
-      if (hasActiveGatewayWorkloads()) {
-        return {
-          success: false,
-          error: t('dataMigrationBackupBlockedByActiveWorkloads'),
-        };
-      }
-      const backupManager = sqliteBackupManager ?? new SqliteBackupManager(app.getPath('userData'));
-      const sqliteRecord = await backupManager.createBackup({
-        db: getStore().getDatabase(),
-        trigger: SqliteBackupTrigger.Manual,
-      });
-      const sqliteSnapshotPath = path.join(
-        backupManager.getPaths().snapshotsDir,
-        sqliteRecord.fileName,
-      );
-      assertDataMigrationSqliteSnapshotMatchesLiveSync(
-        path.join(app.getPath('userData'), DB_FILENAME),
-        sqliteSnapshotPath,
-      );
-
-      const archive = await createMigrationArchive({
-        userDataPath: app.getPath('userData'),
-        outputPath,
-        sqliteSnapshotPath,
-        archiveKind: 'backup',
-      });
-      return {
-        success: true,
-        canceled: false,
-        path: archive.outputPath,
-        sizeBytes: archive.sizeBytes,
-      };
-    } catch (error) {
-      console.error('[DataMigration] backup failed:', error);
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to back up LobsterAI data',
-      };
-    }
+  registerDataMigrationHandlers({
+    getDatabase: () => getStore().getDatabase(),
+    hasActiveWorkloads: () => hasActiveGatewayWorkloads(),
+    getDefaultWorkingDirectory: () => getDefaultCoworkProjectDirectory(),
+    restoreProgressWindow: dataMigrationRestoreProgressWindow,
+    setRestoreLifecycleFlags: (state) => {
+      if (state.restoreInProgress !== undefined) isDataMigrationRestoreInProgress = state.restoreInProgress;
+      if (state.cleanupInProgress !== undefined) isCleanupInProgress = state.cleanupInProgress;
+      if (state.cleanupFinished !== undefined) isCleanupFinished = state.cleanupFinished;
+      if (state.quitting !== undefined) isQuitting = state.quitting;
+    },
+    runAppCleanup: (reason, options) => runAppCleanup(reason, options),
+    closeMemoryService: () => {
+      dshBootstrap?.memoryService.close();
+    },
+    relaunchApp: () => relaunchApp(),
+    exitApp: (code) => app.exit(code),
+    getDshHostManager: () => (dshBootstrap ? dshBootstrap.hostManager : null),
+    getDshRuntimeDir: () => getDshBootstrap().runtimeDir,
+    getDshExecutablePath: () => getDshBootstrap().executablePath,
+    getDshNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
   });
 
-  ipcMain.handle(DataMigrationIpc.Restore, async event => {
-    const ownerWindow = BrowserWindow.fromWebContents(event.sender);
-    let rendererReleased = false;
-    try {
-      const openOptions = {
-        title: t('dataMigrationRestoreDialogTitle'),
-        properties: ['openFile'] as 'openFile'[],
-        filters: [
-          { name: t('dataMigrationBackupArchiveFilter'), extensions: ['gz', 'tgz'] },
-          { name: t('dataMigrationAllFilesFilter'), extensions: ['*'] },
-        ],
-      };
-      const openResult = ownerWindow
-        ? await dialog.showOpenDialog(ownerWindow, openOptions)
-        : await dialog.showOpenDialog(openOptions);
-      if (openResult.canceled || openResult.filePaths.length === 0) {
-        return { success: true, canceled: true };
-      }
-
-      const archivePath = openResult.filePaths[0];
-      await inspectMigrationArchive(archivePath);
-      isDataMigrationRestoreInProgress = true;
-      isCleanupInProgress = true;
-      isQuitting = true;
-      await releaseRendererWindowsForDataMigrationRestore();
-      rendererReleased = true;
-      await showDataMigrationRestoreProgressWindow();
-      await runAppCleanup('data migration restore', { requireGatewayStopped: true });
-      isCleanupFinished = true;
-      isCleanupInProgress = false;
-
-      const restoreResult = performDataMigrationRestoreSync({
-        userDataPath: app.getPath('userData'),
-        rollbackRootPath: path.join(app.getPath('appData'), `${APP_NAME}-migration-rollbacks`),
-        archivePath,
-      });
-      const success = restoreResult?.status === DataMigrationRestoreStatus.Success;
-      console.log(
-        `[DataMigration] restore finished with status ${restoreResult?.status ?? 'unknown'}; `
-        + `rollback archive ${restoreResult?.rollbackPath ?? 'was not created'}.`,
-      );
-      if (!success) {
-        console.error('[DataMigration] restore failed:', restoreResult?.error ?? 'Unknown restore error');
-      }
-      if (rendererReleased) {
-        setTimeout(() => {
-          relaunchApp();
-          app.exit(0);
-        }, 100);
-      }
-      return {
-        success,
-        scheduledRestart: rendererReleased,
-        rollbackPath: restoreResult?.rollbackPath,
-        error: success ? undefined : restoreResult?.error || 'Failed to import LobsterAI data backup',
-      };
-    } catch (error) {
-      isCleanupInProgress = false;
-      const message = error instanceof Error ? error.message : 'Failed to import LobsterAI data backup';
-      console.error('[DataMigration] restore scheduling failed:', error);
-      if (rendererReleased) {
-        dialog.showErrorBox(t('dataMigrationRestoreDialogTitle'), message);
-        setTimeout(() => {
-          relaunchApp();
-          app.exit(0);
-        }, 100);
-      } else {
-        isDataMigrationRestoreInProgress = false;
-        isQuitting = false;
-      }
-      return {
-        success: false,
-        scheduledRestart: rendererReleased,
-        error: message,
-      };
-    }
-  });
-
-  ipcMain.handle(DataMigrationIpc.GetLastRestoreResult, async () => {
-    try {
-      return {
-        success: true,
-        result: consumeLastRestoreResultSync(app.getPath('userData')),
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to read data migration result',
-      };
-    }
-  });
-
-  const requestBrowserControl = async <T,>(
-    request: BrowserControlGatewayRequest,
-  ): Promise<T> => {
-    getCoworkEngineRouter();
-    if (!openClawRuntimeAdapter) {
-      throw new Error(t('agentBrowserRuntimeUnavailable'));
-    }
-    return await openClawRuntimeAdapter.requestBrowserControl(request) as T;
-  };
-
-  const buildBrowserProfileQuery = (profile?: BrowserRuntimeProfile): Record<string, string> | undefined => (
-    profile ? { profile } : undefined
-  );
-
+  registerXLoginHandlers({ ipcMain, getMainWindow: () => mainWindow, getHost: getAgentBrowserHost });
   registerBrowserCredentialHandlers({
     ipcMain,
     getService: getBrowserCredentialService,
@@ -10154,11 +11103,14 @@ if (!gotTheLock) {
   const runBrowserHostAction = async (
     action: () => Promise<ReturnType<AgentBrowserHost['getState']>> | ReturnType<AgentBrowserHost['getState']>,
   ): Promise<AgentBrowserHostResponse> => {
+    const current = captureCoworkPermissionAccount();
     try {
-      return { success: true, state: await action() };
+      const state = await action();
+      if (!current()) throw new Error(t('authAccountChanged'));
+      return { success: true, state };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
+      const message = !current() ? t('authAccountChanged') : error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -10178,11 +11130,11 @@ if (!gotTheLock) {
 
   ipcMain.handle(
     BrowserIpc.SetHostView,
-    (_event, request?: AgentBrowserHostSetViewRequest): Promise<AgentBrowserHostResponse> =>
+    (event, request?: AgentBrowserHostSetViewRequest): Promise<AgentBrowserHostResponse> =>
       runBrowserHostAction(() => getAgentBrowserHost().setView({
         sessionId: request?.sessionId,
         visible: request?.visible === true,
-        bounds: request?.bounds,
+        bounds: scaleRendererCoordinates(request?.bounds, event.sender.getZoomFactor()),
       })),
   );
 
@@ -10251,7 +11203,7 @@ if (!gotTheLock) {
       const selectedTab = hostState.tabs.find(tab => tab.pageId === hostState.selectedPageId);
       return showAgentBrowserHostMenu({
         targetWindow,
-        position: request,
+        position: scaleRendererCoordinates(request, event.sender.getZoomFactor()),
         hasPage: Boolean(selectedTab),
         zoomFactor: selectedTab?.zoomFactor,
         darkMode: request?.darkMode,
@@ -10335,153 +11287,19 @@ if (!gotTheLock) {
       }),
   );
 
-  ipcMain.handle(BrowserIpc.GetStatus, async (_event, options?: { profile?: BrowserRuntimeProfile }) => {
-    try {
-      const status = await requestBrowserControl<Record<string, unknown>>({
-        method: BrowserControlRequestMethod.Get,
-        path: '/',
-        query: buildBrowserProfileQuery(options?.profile),
-      });
-      return { success: true, status };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to get browser status',
-      };
-    }
-  });
-
-  ipcMain.handle(BrowserIpc.ListProfiles, async () => {
-    try {
-      const result = await requestBrowserControl<{ profiles?: unknown[] }>({
-        method: BrowserControlRequestMethod.Get,
-        path: '/profiles',
-      });
-      return { success: true, profiles: result.profiles ?? [] };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to list browser profiles',
-      };
-    }
-  });
-
-  ipcMain.handle(BrowserIpc.ResetProfile, async (_event, options?: { profile?: BrowserRuntimeProfile }) => {
-    try {
-      const profile = options?.profile || BrowserRuntimeProfile.Managed;
-      const result = await requestBrowserControl<Record<string, unknown>>({
-        method: BrowserControlRequestMethod.Post,
-        path: '/reset-profile',
-        query: buildBrowserProfileQuery(profile),
-        timeoutMs: 20000,
-      });
-      return { success: true, result };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to reset browser profile',
-      };
-    }
-  });
-
-  ipcMain.handle(BrowserIpc.Test, async (_event, options?: { profile?: BrowserRuntimeProfile }) => {
-    const steps: BrowserDiagnosticResultStep[] = [];
-    const addStep = (step: BrowserDiagnosticStep, status: BrowserDiagnosticStatus, message: string, details?: string) => {
-      steps.push({
-        step,
-        status,
-        message,
-        ...(details ? { details } : {}),
-      });
-    };
-    const profile = options?.profile;
-
-    try {
-      const engineStatus = getOpenClawEngineManager().getStatus();
-      if (engineStatus.phase !== 'running') {
-        addStep(BrowserDiagnosticStep.GatewayStatus, BrowserDiagnosticStatus.Error, 'browserDiagnosticGatewayNotRunning', engineStatus.message);
-        return { success: false, steps, error: engineStatus.message || 'OpenClaw gateway is not running.' };
-      }
-      addStep(BrowserDiagnosticStep.GatewayStatus, BrowserDiagnosticStatus.Success, 'browserDiagnosticGatewayReady');
-
-      try {
-        const profiles = await requestBrowserControl<{ profiles?: unknown[] }>({
-          method: BrowserControlRequestMethod.Get,
-          path: '/profiles',
-        });
-        addStep(BrowserDiagnosticStep.Profiles, BrowserDiagnosticStatus.Success, 'browserDiagnosticProfilesReady', `${profiles.profiles?.length ?? 0}`);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        addStep(BrowserDiagnosticStep.Profiles, BrowserDiagnosticStatus.Error, 'browserDiagnosticProfilesFailed', message);
-        return { success: false, steps, error: message };
-      }
-
-      try {
-        await requestBrowserControl<Record<string, unknown>>({
-          method: BrowserControlRequestMethod.Get,
-          path: '/',
-          query: buildBrowserProfileQuery(profile),
-        });
-        addStep(BrowserDiagnosticStep.BrowserStatus, BrowserDiagnosticStatus.Success, 'browserDiagnosticStatusReady');
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        addStep(BrowserDiagnosticStep.BrowserStatus, BrowserDiagnosticStatus.Warning, 'browserDiagnosticStatusWarning', message);
-      }
-
-      try {
-        await requestBrowserControl<Record<string, unknown>>({
-          method: BrowserControlRequestMethod.Post,
-          path: '/start',
-          query: buildBrowserProfileQuery(profile),
-          timeoutMs: 20000,
-        });
-        addStep(BrowserDiagnosticStep.BrowserStart, BrowserDiagnosticStatus.Success, 'browserDiagnosticStartReady');
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        addStep(BrowserDiagnosticStep.BrowserStart, BrowserDiagnosticStatus.Error, 'browserDiagnosticStartFailed', message);
-        return { success: false, steps, error: message };
-      }
-
-      try {
-        await requestBrowserControl<Record<string, unknown>>({
-          method: BrowserControlRequestMethod.Post,
-          path: '/tabs/open',
-          query: buildBrowserProfileQuery(profile),
-          body: { url: 'https://example.com' },
-          timeoutMs: 20000,
-        });
-        addStep(BrowserDiagnosticStep.OpenTestPage, BrowserDiagnosticStatus.Success, 'browserDiagnosticOpenPageReady');
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        addStep(BrowserDiagnosticStep.OpenTestPage, BrowserDiagnosticStatus.Error, 'browserDiagnosticOpenPageFailed', message);
-        return { success: false, steps, error: message };
-      }
-
-      return { success: true, steps };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Browser diagnostic failed';
-      if (steps.length === 0) {
-        addStep(BrowserDiagnosticStep.GatewayStatus, BrowserDiagnosticStatus.Error, 'browserDiagnosticGatewayFailed', message);
-      }
-      return { success: false, steps, error: message };
-    }
-  });
-
   registerMcpHandlers({
+    wecomRecovery,
+    canViewSession: canViewCoworkSession,
+    getToolStatus: id => getDshBootstrap().getMcpToolStatus(id),
+    getAuthTokens,
+    getAuthSessionKey,
+    getMainWindow: () => mainWindow,
+    mail: neteaseMailDesktop.connection,
     getMcpRuntime,
-    syncOpenClawConfig,
-    // `openclaw mcp login|logout|status` share the gateway's state dir, where tokens live, but run
-    // against a config of their own that references no secrets.
-    getOAuthCliContext: () => {
-      const manager = getOpenClawEngineManager();
-      const runtimeRoot = manager.getRuntimeRoot();
-      if (!runtimeRoot) return null;
-      return {
-        electronNodeRuntimePath: getElectronNodeRuntimePath(),
-        runtimeRoot,
-        stateDir: manager.getStateDir(),
-      };
-    },
+    getMcpMarketplaceUrl,
+    syncDshConfig: syncOpenClawConfig,
+    getMcpOAuthManager: () => getDshBootstrap().mcpOAuthManager,
+    isAuthGateBlocked,
   });
 
   registerDecisionModelHandlers({
@@ -10490,62 +11308,105 @@ if (!gotTheLock) {
     syncOpenClawConfig,
   });
 
-  registerOpenClawUserConfigHandlers({
-    getOverlay: getOpenClawUserConfigOverlay,
-    syncOpenClawConfig,
-    restartGatewayIfStopped: async reason => {
-      const manager = getOpenClawEngineManager();
-      if (manager.getStatus().phase !== OpenClawEnginePhase.Error) return;
-      await manager.restartGateway(reason, { retryBlocked: true });
+  registerContextCleanupHandlers({
+    getService: getContextCleanupService,
+  });
+
+  registerProviderModelDiscoveryHandlers({
+    listCatalogModels: async (catalogProviderId) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: 'Agent runtime is not ready yet',
+        };
+      }
+      try {
+        const { models } = await manager.listCatalogModels(catalogProviderId);
+        return { ok: true, models };
+      } catch (error) {
+        return {
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    testCatalogConnection: async (request) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return { ok: false, message: 'Agent runtime is not ready yet' };
+      }
+      try {
+        return await manager.testProviderConnection(request);
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
     },
   });
 
-  registerDshHandlers({
-    usageTelemetry: dshUsageTelemetry,
-    getStore: () => getStore(),
-    getProviders: () => {
-      const appConfig = getStore().get<{ providers?: Record<string, ProviderConfig> }>('app_config');
-      const providers = { ...(appConfig?.providers ?? {}) };
-      // The billed built-in provider authenticates through the token proxy;
-      // syncing its raw key/baseUrl into dsh would produce a dead route.
-      delete providers[ProviderName.LobsteraiServer];
-      return providers;
+  registerWorkbenchHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: () => dshBootstrap,
+    captureAccount: () => captureCoworkPermissionAccount(),
+    canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
+  });
+
+  registerDshHostHandlers({
+    getMainWindow: () => mainWindow,
+    getHostManager: () => getDshBootstrap().hostManager,
+    getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
+    getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
+    getRuntimeDir: () => getDshBootstrap().runtimeDir,
+    getExecutablePath: () => getDshBootstrap().executablePath,
+    getNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
+    isAuthGateBlocked,
+    openEcosystemWindow: authenticatedUrl => {
+      getDshBootstrap().openEcosystemWindow(authenticatedUrl);
     },
-    getPlanProvider: () => {
-      // The billed plan has no user-supplied key: requests go to the local
-      // token proxy, which swaps in the account's access token. Without a
-      // running proxy there is nothing usable to hand dsh.
-      const proxyPort = getOpenClawTokenProxyPort();
-      if (!proxyPort) return null;
-      const planModels = getAllServerModelMetadata();
-      if (planModels.length === 0) return null;
-      return {
-        baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
-        apiKey: getOpenClawLoopbackState().proxyToken,
-        displayName: t('dshPlanProviderName'),
-        models: planModels.map(model => ({
-          modelId: model.modelId,
-          modelName: model.modelName,
-          apiFormat: model.apiFormat,
-          supportsImage: model.supportsImage,
-          contextWindow: model.contextWindow,
-          maxTokens: model.maxTokens,
-        })),
-      };
-    },
-    getDefaultCwd: () => {
-      try {
-        const workingDirectory = getCoworkStore().getConfig().workingDirectory?.trim();
-        if (workingDirectory) return workingDirectory;
-      } catch {
-        // Cowork store may not be ready yet; fall through to the home dir.
+    syncAgentWorkspaces: async () => {
+      const workspaceDirectories = [...new Set(
+        getAgentManager().listAgents().map(
+          agent => agent.workingDirectory?.trim() || resolveAgentDefaultWorkingDirectory(agent.id) || os.homedir(),
+        ),
+      )];
+      const result = await getDshBootstrap().refreshAgentWorkspacesWithSessions(workspaceDirectories);
+      if (result && typeof result === 'object' && result.skipped === true) {
+        await syncOpenClawConfig({ reason: 'dsh-ecosystem-open' });
       }
-      return app.getPath('home');
     },
-    getWorkbenchTitle: () => t('dshWorkbenchTitle'),
+    closeEcosystemWindow: () => {
+      dshBootstrap?.closeEcosystemWindow();
+    },
+    getPermissionPreset: sessionId => {
+      if (sessionId && (!accountRuntimeReady || !remoteCredentialsAllowed || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      return getDshBootstrap().getPermissionPreset(sessionId);
+    },
+    setPermissionPreset: async (preset, sessionId) => {
+      if (sessionId && (!accountRuntimeReady || !remoteCredentialsAllowed || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      const current = captureCoworkPermissionAccount();
+      const result = await getDshBootstrap().setPermissionPreset(preset, sessionId, () => {
+        if (sessionId && (!current() || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      });
+      if (sessionId && (!current() || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      return result;
+    },
+  });
+
+  registerMigrationV2Handlers({
+    getDb: () => (store ? store.getDatabase() : null),
   });
 
   // Cowork IPC handlers
+  const checkSubmissionAccount = (scope: MediaAccountScope | null) => {
+    if (!remoteCredentialsAllowed) throw new Error(t('authAccountChanged'));
+    if (!isMediaAccountScopeSnapshotCurrent(scope, getCurrentMediaAccountScope())) throw new Error(t('authAccountChanged'));
+  };
+  const submissionOwner = (scope: MediaAccountScope | null) => JSON.stringify([getServerApiBaseUrl(), scope?.ownerAccountKey ?? null]);
   const sessionTitleGenerator = new SessionTitleGenerator({
     getAuth: () => {
       const tokens = getAuthTokens();
@@ -10556,43 +11417,92 @@ if (!gotTheLock) {
     },
     getBaseUrl: getServerApiBaseUrl,
     fetch: (url, options) => net.fetch(url, options),
-    getSession: sessionId => getCoworkStore().getSession(sessionId),
+    getSession: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId) : null,
     setTitle: (sessionId, title) => {
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
       getCoworkStore().updateSession(sessionId, { title }, { touchUpdatedAt: false });
       reportUsageSessionTitle(sessionId);
+      dshBootstrap?.syncSessionTitleToDsh(sessionId, title);
     },
   });
 
-  ipcMain.handle(
-    CoworkIpcChannel.SessionStart,
-    async (
-      _event,
+  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[]; stagedAttachments?: CoworkStagedAttachmentInput[] }, selectedFileCaptureDeadline: number): Promise<void> => {
+    if (currentRemoteExecution()?.commandId) return;
+    const owner = getCurrentRemoteOwner();
+    const runId = getCoworkStore().remote.run(sessionId)?.runId;
+    const epoch = `${ownershipAccountEpoch}:${authAccountGeneration}`;
+    if (!owner || !runId || !sameOwner(getCoworkStore().remote.owner(sessionId), owner) || !getCoworkStore().remote.sync(sessionId)) return;
+    const current = (): boolean => {
+      try {
+        getCoworkStore().remote.assertNoDeletionEffect(sessionId);
+        return epoch === `${ownershipAccountEpoch}:${authAccountGeneration}` && sameOwner(owner, getCurrentRemoteOwner())
+          && !!getCoworkStore().getSession(sessionId, 0) && sameOwner(getCoworkStore().remote.owner(sessionId), owner)
+          && getCoworkStore().remote.run(sessionId)?.runId === runId;
+      } catch { return false; }
+    };
+    const effectiveImages = await resolveStagedDesktopImages(
+      options.stagedAttachments,
+      options.localInput,
+      options.imageAttachments,
+      stageId => getAttachmentStageService().readStaged(stageId),
+      current,
+    );
+    const captured = await captureDesktopInput(options.localInput, effectiveImages, {
+      owner, fallbackText: options.prompt, cacheRoot: path.join(app.getPath('userData'), 'remote-file-uploads'), current,
+      captureSnapshot: desktopInputCaptureEnabled(() => remoteBridge?.canCaptureRemoteFiles() === true), selectedFileCaptureDeadline,
+      access: filePath => captureLibraryFileAccess(filePath),
+    });
+    if (current()) {
+      const inputModel = remoteSessionCommands?.recordCurrentInputModel(sessionId) || null;
+      if (captured) getCoworkStore().remote.put(`desktopInputRun:${runId}`, { ...captured, localSessionId: sessionId, inputModel });
+      else if (inputModel) getCoworkStore().remote.put(`desktopInputRun:${runId}`, { owner, localSessionId: sessionId, text: options.prompt, attachments: [], inputModel });
+      if (captured || inputModel) getCoworkStore().remote.markFilesDirty(sessionId);
+    } else if (captured) {
+      for (const source of captured.attachments) if (source.snapshot) await fs.promises.rm(source.snapshot.path, { force: true }).catch((): void => undefined);
+    }
+  };
+
+  const startCoworkSession = async (
       options: {
+        submissionId?: string;
         analytics?: UsageContext;
         prompt: string;
         cwd?: string;
         systemPrompt?: string;
+        collaborationMode?: CoworkCollaborationMode;
         title?: string;
         activeSkillIds?: string[];
+        exampleConnectorId?: string;
         inheritedSkillIds?: string[];
         runtimeSkillIds?: string[];
         kitIds?: string[];
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
         imageAttachments?: CoworkImageAttachmentMain[];
+        localInput?: CoworkLocalInput;
+        stagedAttachments?: CoworkStagedAttachmentInput[];
         agentId?: string;
         modelOverride?: string;
         modelPresetId?: ModelPresetId;
+        dshAgentPreset?: string;
         thinkingLevel?: string;
         mediaSelection?: MediaSelectionState;
+        pptCover?: PptCoverRequest;
         mediaReferences?: MediaAttachmentRefMain[];
         selectedTextSnippets?: CoworkSelectedTextSnippet[];
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       },
+      senderId?: number,
     ) => {
+      let launched = false;
+      let localReservation: { sessionId: string; runId: string } | undefined;
       try {
+        if (isAuthGateBlocked()) {
+          return createAuthRequiredIpcError();
+        }
+        assertRemoteExecutionPermit();
         const ipcStartedAtMs = Date.now();
-        const captureCompanionTask = desktopCompanionManager?.captureTaskAnalytics(_event.sender.id);
+        const captureCompanionTask = senderId === undefined ? undefined : desktopCompanionManager?.captureTaskAnalytics(senderId);
         const requestAccountScope = getCurrentMediaAccountScope();
         console.log(
           '[CoworkFirstResponseTiming] start IPC received.',
@@ -10630,6 +11540,7 @@ if (!gotTheLock) {
             return { success: false, error: modelRunGate.error };
           }
           const engineStatus = await ensureOpenClawRunningForCowork({
+            queueDuringReconnect: true,
             taskModelRef: resolveCoworkTurnModelRef({
               modelOverride: options.modelOverride,
               agentId: options.agentId,
@@ -10651,9 +11562,9 @@ if (!gotTheLock) {
 
         const coworkStoreInstance = getCoworkStore();
         const config = coworkStoreInstance.getConfig();
-        const systemPrompt = mergeCoworkSystemPrompt(options.systemPrompt ?? config.systemPrompt);
+        const systemPrompt = mergeCoworkSystemPrompt(options.systemPrompt ?? config.systemPrompt, config.systemPrompt);
         const persistedSystemPrompt = containsPlanModePrompt(systemPrompt)
-          ? mergeCoworkSystemPrompt(config.systemPrompt)
+          ? mergeCoworkSystemPrompt(config.systemPrompt, config.systemPrompt)
           : systemPrompt;
         const imageAttachmentValidation = validateCoworkImageAttachmentsForRuntime(options.imageAttachments);
         if (imageAttachmentValidation.ok === false) {
@@ -10687,17 +11598,26 @@ if (!gotTheLock) {
           );
         }
 
-        const turnIsPlan = containsPlanModePrompt(systemPrompt);
-        const turnMediaSelection = await mediaDefaults.turn({
+        const parsedStartPlan = parsePlanSlashCommand(prompt);
+        const turnIsPlan = options.collaborationMode === CoworkCollaborationMode.Plan
+          || parsedStartPlan?.kind === PlanSlashCommandKind.Enter
+          || containsPlanModePrompt(systemPrompt);
+        let turnMediaSelection = await mediaDefaults.turn({
           selection: normalizeMediaSelectionState(options.mediaSelection),
           isPlan: turnIsPlan,
           explicitSkillIds: options.activeSkillIds,
           inheritedSkillIds: options.inheritedSkillIds,
         });
+        if (options.pptCover) turnMediaSelection = applyCoverMediaPolicy(await pptCreationStore.getCatalog(), options.pptCover, turnMediaSelection);
         if (!isMediaAccountScopeSnapshotCurrent(requestAccountScope, getCurrentMediaAccountScope())) {
           return { success: false, error: t('authAccountChanged') };
         }
-        let session = coworkStoreInstance.createSession(
+        const execution = currentRemoteExecution();
+        assertRemoteExecutionPermit();
+        if (execution?.owner && !sameOwner(execution.owner, getCurrentRemoteOwner())) throw new Error('Account changed');
+        const preparedSession = execution?.preparedSessionId ? coworkStoreInstance.getSession(execution.preparedSessionId, 0) : null;
+        if (execution?.preparedSessionId && !preparedSession) throw new Error('Remote session unavailable');
+        let session = preparedSession || coworkStoreInstance.createSession(
           title,
           taskWorkingDirectory,
           persistedSystemPrompt,
@@ -10705,18 +11625,30 @@ if (!gotTheLock) {
           runtimeSkillIds || [],
           options.agentId || 'main',
           options.modelPresetId ? '' : options.modelOverride || '',
-          { thinkingLevel: thinkingLevel || '' },
+          {
+            thinkingLevel: thinkingLevel || '',
+            owner: execution?.owner ?? null,
+            ...(typeof options.dshAgentPreset === 'string' && options.dshAgentPreset.trim()
+              ? { dshAgentPreset: options.dshAgentPreset.trim() }
+              : {}),
+          },
         );
 
         if (options.modelPresetId !== undefined) {
           const presetId = parseModelPresetId(options.modelPresetId);
           if (!presetId) throw new Error(t('modelPresetInvalidSession'));
           try {
-            session = await modelPresetSelection.choose(session.id, presetId, Boolean(options.imageAttachments?.length), true);
+            session = await modelPresetSelection.choose(
+              session.id,
+              presetId,
+              Boolean(options.imageAttachments?.length),
+              true,
+              thinkingLevel || undefined,
+            );
             const modelRunGate = await ensureServerModelReadyForRun(session.modelOverride);
             if (modelRunGate.allowed === false) throw new Error(modelRunGate.error);
             // Admission must inspect the resolved model, not the agent's default.
-            const engineStatus = await ensureOpenClawRunningForCowork({ taskModelRef: session.modelOverride });
+            const engineStatus = await ensureOpenClawRunningForCowork({ taskModelRef: session.modelOverride, queueDuringReconnect: true });
             if (engineStatus.phase !== 'running') {
               coworkStoreInstance.updateSession(session.id, { status: 'error' });
               return getEngineNotReadyResponse(engineStatus);
@@ -10740,6 +11672,7 @@ if (!gotTheLock) {
           );
         }
 
+        assertRemoteExecutionPermit();
         const skinTurn = turnIsPlan ? { mediaSelection: turnMediaSelection } : getSkinRuntimeController().prepareTurn({
           sessionId: session.id,
           kitIds: options.kitIds,
@@ -10747,27 +11680,13 @@ if (!gotTheLock) {
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
         const { workflowKind, mediaSelection: normalizedMediaSelection } = skinTurn;
-        if (requestAccountScope) {
-          mediaTurnAccountScopeBySession.set(session.id, requestAccountScope);
-        } else {
-          mediaTurnAccountScopeBySession.delete(session.id);
-        }
-        if (
-          requestAccountScope
-          && normalizedMediaSelection
-        ) {
-          mediaSelectionBySession.set(
-            session.id,
-            bindAccountValue(normalizedMediaSelection, requestAccountScope),
-          );
-        } else {
-          mediaSelectionBySession.delete(session.id);
-        }
+        bindSessionMediaTurn(session.id, requestAccountScope, normalizedMediaSelection);
 
-        if (options.mediaReferences?.length) {
-          mediaReferencesBySession.set(session.id, options.mediaReferences);
+        const hydratedMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
+        if (hydratedMediaReferences?.length) {
+          setSessionMediaReferences(session.id, hydratedMediaReferences);
         } else {
-          mediaReferencesBySession.delete(session.id);
+          clearSessionMediaReferences(session.id);
         }
 
         if (options.imageAttachments?.length) {
@@ -10780,8 +11699,26 @@ if (!gotTheLock) {
             })),
           });
         }
+        const reservation = reserveCoworkInput(coworkStoreInstance, session.id, prompt);
+        localReservation = reservation.localReservation;
+        const captureEpoch = getRemoteAccountEpoch();
+        const assertDispatchCurrent = await reservation.captureInput(
+          deadline => recordDesktopInput(session.id, options, deadline),
+          () => remoteBridge?.canCaptureRemoteFiles() === true,
+          () => {
+            if (captureEpoch !== getRemoteAccountEpoch() || !canViewCoworkSession(session.id)) throw new Error(t('authAccountChanged'));
+            checkSubmissionAccount(requestAccountScope);
+          },
+        );
+        if (reservation.tracksPrompt && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(session.id, taskWorkingDirectory);
+        assertDispatchCurrent();
         const imageAttachments = getCoworkImageOriginals().retain(session.id, options.imageAttachments);
-        const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+        const legacyStartPreviews = buildCoworkImageAttachmentPreviews(imageAttachments) ?? [];
+        const stagedStartPreviews = buildInitialStagedImagePreviews(options.stagedAttachments) ?? [];
+        const combinedStartPreviews = [...legacyStartPreviews, ...stagedStartPreviews];
+        const imageAttachmentPreviews = combinedStartPreviews.length > 0
+          ? combinedStartPreviews
+          : undefined;
         const messageMetadata = buildCoworkUserSelectionMetadata({
           prompt,
           skillIds: options.activeSkillIds,
@@ -10791,14 +11728,23 @@ if (!gotTheLock) {
           selectedTextSnippets,
           browserAnnotations,
           imageAttachmentPreviews,
-        });
+        }) ?? {};
         // Date the prompt by when it was submitted, not by when the engine
         // became ready: the renderer times the optimistic turn from the click,
         // and the turn timer must not restart when this session replaces it.
         coworkStoreInstance.addMessage(session.id, {
           type: 'user',
           content: prompt,
-          metadata: { ...messageMetadata, ...imageEditMessageMetadata(options.mediaReferences) },
+          metadata: {
+            ...messageMetadata,
+            ...(options.activeSkillIds?.length ? {
+              exampleConnectorId: options.exampleConnectorId && options.activeSkillIds.includes(options.exampleConnectorId)
+                ? options.exampleConnectorId : null,
+            } : {}),
+            ...imageEditMessageMetadata(hydratedMediaReferences),
+            remoteRunId: reservation.localReservation?.runId ?? execution?.runId,
+            remoteCommandId: execution?.commandId,
+          },
         }, ipcStartedAtMs);
 
         coworkStoreInstance.updateSession(session.id, { status: 'running' });
@@ -10809,11 +11755,21 @@ if (!gotTheLock) {
           `Session ${session.id}.`,
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
-        runtime
+        assertRemoteExecutionPermit();
+        const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? desktopRequestId(options.submissionId) : undefined, runtime.supportsLocalTurnEvidence());
+        const errorEpochBeforeStart = coworkTurnErrorFallback.captureEpoch(session.id);
+        const completion = runtime
           .startSession(session.id, prompt, {
+            submissionOwner: submissionOwner(requestAccountScope),
+            checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
+            ...submission.options,
             analytics: options.analytics,
             skipInitialUserMessage: true,
             systemPrompt,
+            ...(options.collaborationMode === CoworkCollaborationMode.Plan || options.collaborationMode === CoworkCollaborationMode.Default
+              ? { collaborationMode: options.collaborationMode }
+              : {}),
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: runtimeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -10822,26 +11778,33 @@ if (!gotTheLock) {
             workspaceRoot: taskWorkingDirectory,
             confirmationMode: 'modal',
             imageAttachments,
+            stagedAttachments: options.stagedAttachments,
             agentId: options.agentId,
             mediaSelection: normalizedMediaSelection,
             workflowKind,
-            mediaReferences: options.mediaReferences,
+            mediaReferences: hydratedMediaReferences,
             selectedTextSnippets,
             browserAnnotations,
-          })
-          .catch(error => {
+          });
+        launched = true;
+        void completion.catch(error => {
             console.error('[Cowork] session error:', error);
             try {
-              const existing = coworkStoreInstance.getSession(session.id);
-              if (existing?.status === 'error') return;
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                win.webContents.send('cowork:stream:error', {
-                  sessionId: session.id,
-                  error: errorMessage,
-                });
+              coworkTurnErrorFallback.emitFallback(session.id, errorEpochBeforeStart, error, {
+                canViewSession: canViewCoworkSession,
+                getSessionStatus: id => coworkStoreInstance.getSession(id, 0)?.status,
+                updateSessionStatus: (id, status) => { coworkStoreInstance.updateSession(id, { status }); },
+                isSessionActive: id => runtime.isSessionActive(id),
+                sendStreamError: (id, errorMessage) => {
+                  const windows = BrowserWindow.getAllWindows();
+                  windows.forEach(win => {
+                    if (win.isDestroyed()) return;
+                    win.webContents.send(CoworkIpcChannel.StreamError, {
+                      sessionId: id,
+                      error: errorMessage,
+                    });
+                  });
+                },
               });
             } catch (handlerError) {
               console.error(
@@ -10851,6 +11814,7 @@ if (!gotTheLock) {
             }
           });
 
+        await submission.awaitAdmission(completion);
         captureCompanionTask?.(getTaskUsageAnalytics().context(session.id));
         const sessionWithMessages = coworkStoreInstance.getSession(session.id) || {
           ...session,
@@ -10858,23 +11822,45 @@ if (!gotTheLock) {
         };
         return { success: true, session: sessionWithMessages };
       } catch (error) {
+        if (currentRemoteExecution()?.commandId) throw error;
         console.error('[Cowork] failed to start session:', error);
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to start session',
         };
+      } finally {
+        if (localReservation && !launched) {
+          try { getCoworkStore().remote.settleUndispatchedRun(localReservation.sessionId, localReservation.runId); }
+          catch (error) { console.warn('[Cowork] Run requires recovery', error); }
+        }
       }
-    },
-  );
+    };
 
+  const preparingContinuations = new Map<string, AbortController>();
+  registerSubmissionReceipt(ipcMain, {
+    canRead: canViewCoworkSession, epoch: getRemoteAccountEpoch,
+    getMessage: (id, messageId) => getCoworkStore().getMessage(id, messageId),
+    preparing: id => !!remoteSessionCommands?.isSubmitting(id) || preparingContinuations.has(id) || !!dshBootstrap?.runtimeAdapter.isLocallyActiveTurn(id),
+    nativeAccepted: async (id, requestId) => {
+      const nativeSessionId = dshBootstrap?.runtimeAdapter.resolveExistingDshSessionId(id);
+      if (!nativeSessionId || !dshBootstrap?.hostManager.isReady()) return undefined;
+      const receipt = await dshBootstrap.hostManager.getClient().callOps(DshOpsAction.InspectRemoteTurn,
+        { sessionId: nativeSessionId, requestId }, AbortSignal.timeout(4_000));
+      return receipt.accepted === true;
+    },
+    sanitize: sanitizeCoworkMessageForIpc,
+  });
   const continueCoworkSession = async (
-      _event: Electron.IpcMainInvokeEvent,
       options: {
+        submissionId?: string;
         editRequest?: CoworkMessageEditRequest;
+        retryMessageId?: string;
+        localMediaAttachments?: CoworkMessage['metadata']['localMediaAttachments'];
         analytics?: UsageContext;
         sessionId: string;
         prompt: string;
         systemPrompt?: string;
+        collaborationMode?: CoworkCollaborationMode;
         activeSkillIds?: string[];
         inheritedSkillIds?: string[];
         runtimeSkillIds?: string[];
@@ -10882,20 +11868,45 @@ if (!gotTheLock) {
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
         imageAttachments?: CoworkImageAttachmentMain[];
+        localInput?: CoworkLocalInput;
+        stagedAttachments?: CoworkStagedAttachmentInput[];
         mediaSelection?: MediaSelectionState;
         mediaReferences?: MediaAttachmentRefMain[];
         selectedTextSnippets?: CoworkSelectedTextSnippet[];
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       },
+      senderId?: number,
     ) => {
+      let launched = false;
+      let localReservation: { sessionId: string; runId: string } | undefined;
+      const preparation = new AbortController();
+      if (isAuthGateBlocked()) {
+        return createAuthRequiredIpcError();
+      }
+      if (options.retryMessageId && preparingContinuations.has(options.sessionId)) {
+        return { success: false, error: t('coworkUnsentRetryUnavailable') };
+      }
+      if (!options.editRequest) preparingContinuations.set(options.sessionId, preparation);
       try {
-        if (!options.editRequest && (getCoworkStore().messageEdits.pending(options.sessionId)
-          || getCoworkEngineRouter().hasPendingMessageEdit(options.sessionId))) {
-          return { success: false, error: t('coworkEditRecoveryNeeded') };
-        }
         const ipcStartedAtMs = Date.now();
-        const captureCompanionTask = desktopCompanionManager?.captureTaskAnalytics(_event.sender.id);
+        const captureCompanionTask = senderId === undefined ? undefined : desktopCompanionManager?.captureTaskAnalytics(senderId);
         const requestAccountScope = getCurrentMediaAccountScope();
+        let retryRequestId: string | undefined;
+        if (options.retryMessageId) {
+          const { sessionId, retryMessageId, analytics } = options;
+          if (getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(sessionId)) {
+            return { success: false, error: t('coworkUnsentRetryUnavailable') };
+          }
+          const { message, requestId } = getRetryableUserMessage(getCoworkStore(), sessionId, retryMessageId, submissionOwner(requestAccountScope));
+          const prepared = await prepareMessageEdit(message, { sessionId, messageId: message.id, prompt: message.content }, {
+            fitImage: fitImageBytesForModel,
+            resolveImageEdit: (id, ref) => imageEditing.resolve(id, ref),
+            ...buildMessageEditAttachmentDeps(),
+          });
+          options = { ...prepared, sessionId, analytics, retryMessageId, prompt: message.content,
+            activeSkillIds: prepared.messageSkillIds, runtimeSkillIds: prepared.skillIds };
+          retryRequestId = requestId;
+        }
         console.log(
           '[CoworkFirstResponseTiming] continue IPC received.',
           `Session ${options.sessionId}.`,
@@ -10916,6 +11927,7 @@ if (!gotTheLock) {
           return { success: false, error: modelRunGate.error };
         }
         const engineStatus = await ensureOpenClawRunningForCowork({
+          queueDuringReconnect: !options.editRequest,
           taskModelRef: resolveCoworkTurnModelRef({ sessionId: options.sessionId }),
         });
         if (engineStatus.phase !== 'running') {
@@ -10932,19 +11944,67 @@ if (!gotTheLock) {
         }
 
         const runtime = getCoworkEngineRouter();
+        if (runtime.hasPendingMessageEdit(options.sessionId)) {
+          return { success: false, error: t('coworkEditRecoveryNeeded') };
+        }
         // A version switch interrupted by a restart must land before the next message does.
         await runtime.reconcileMessageVersionSwitch(options.sessionId);
         const coworkStoreInstance = getCoworkStore();
         const existingSession = coworkStoreInstance.getSession(options.sessionId);
+        const execution = currentRemoteExecution();
+        assertRemoteExecutionPermit();
+        coworkStoreInstance.remote.assertActor(options.sessionId, execution?.owner ?? null);
+        if (execution?.owner && !sameOwner(execution.owner, getCurrentRemoteOwner())) throw new Error('Account changed');
+        if (!execution?.commandId) {
+          ensureContinuedSessionCloudSync(
+            {
+              store: coworkStoreInstance,
+              onCommitted: (committedSessionIds, committedAgentIds) => {
+                if (committedAgentIds.length > 0) {
+                  execution?.refreshAgentVersions?.(committedAgentIds);
+                }
+                if (committedSessionIds.length > 0 || committedAgentIds.length > 0) {
+                  remoteBridge?.notifyAssociationChanged(committedSessionIds);
+                  if (committedSessionIds.length > 0) {
+                    libraryIndexService?.notifySessionProjectionChanges({
+                      changedSessionIds: committedSessionIds,
+                      deletedSessionIds: [],
+                      affectedArtifactIds: [],
+                    });
+                  }
+                }
+                for (const window of BrowserWindow.getAllWindows()) {
+                  if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+                    window.webContents.send(OwnershipIpc.Changed);
+                  }
+                }
+              },
+            },
+            options.sessionId,
+            getCurrentRemoteOwner(),
+          );
+        }
+        const reservation = reserveCoworkInput(coworkStoreInstance, options.sessionId, options.prompt);
+        localReservation = reservation.localReservation;
+        const captureEpoch = getRemoteAccountEpoch();
+        const assertDispatchCurrent = await reservation.captureInput(
+          deadline => recordDesktopInput(options.sessionId, options, deadline),
+          () => remoteBridge?.canCaptureRemoteFiles() === true,
+          () => {
+            if (captureEpoch !== getRemoteAccountEpoch() || !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+            checkSubmissionAccount(requestAccountScope);
+          },
+        );
         const config = coworkStoreInstance.getConfig();
         const hasLegacyPersistedPlanMode = containsPlanModePrompt(existingSession?.systemPrompt);
         const continuationSystemPrompt = mergeCoworkSystemPrompt(
           options.systemPrompt
             ?? (hasLegacyPersistedPlanMode ? config.systemPrompt : existingSession?.systemPrompt),
+          config.systemPrompt,
         );
         if (hasLegacyPersistedPlanMode) {
           coworkStoreInstance.updateSession(options.sessionId, {
-            systemPrompt: mergeCoworkSystemPrompt(config.systemPrompt) ?? '',
+            systemPrompt: mergeCoworkSystemPrompt(config.systemPrompt, config.systemPrompt) ?? '',
           });
           console.log(
             `[Cowork] removed a legacy persisted plan mode prompt from session ${options.sessionId}.`,
@@ -10965,15 +12025,33 @@ if (!gotTheLock) {
             error: imageAttachmentValidation.error,
           };
         }
+        const parsedContinuePlan = parsePlanSlashCommand(options.prompt);
+        const knownContinuePlan = getCoworkEngineRouter().getKnownPlanState(options.sessionId);
+        const turnIsPlan = parsedContinuePlan?.kind === PlanSlashCommandKind.Exit
+          ? false
+          : (
+            options.collaborationMode === CoworkCollaborationMode.Plan
+            || parsedContinuePlan?.kind === PlanSlashCommandKind.Enter
+            || effectivePlanModeActive(knownContinuePlan)
+            || containsPlanModePrompt(continuationSystemPrompt)
+          );
+        const fileBaseline = reservation.tracksPrompt && existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()
+          ? prepareRemoteFileRun?.(options.sessionId, existingSession.cwd) : undefined;
+        const deferBaseline = !options.editRequest && !execution?.commandId;
+        // DSH awaits the original promise before activation. A cancelled preparation may never reach DSH.
+        if (deferBaseline) void fileBaseline?.catch(() => {});
+        const [turnMediaSelection, hydratedContinueMediaReferences] = await Promise.all([
+          mediaDefaults.turn({
+            selection: normalizeMediaSelectionState(options.mediaSelection),
+            isPlan: turnIsPlan,
+            explicitSkillIds: options.activeSkillIds,
+            inheritedSkillIds: options.inheritedSkillIds,
+          }),
+          hydrateStagedMediaReferences(options.mediaReferences),
+          deferBaseline ? undefined : fileBaseline,
+        ]);
+        assertDispatchCurrent();
         const imageAttachments = getCoworkImageOriginals().retain(options.sessionId, options.imageAttachments);
-
-        const turnIsPlan = containsPlanModePrompt(continuationSystemPrompt);
-        const turnMediaSelection = await mediaDefaults.turn({
-          selection: normalizeMediaSelectionState(options.mediaSelection),
-          isPlan: turnIsPlan,
-          explicitSkillIds: options.activeSkillIds,
-          inheritedSkillIds: options.inheritedSkillIds,
-        });
         if (!isMediaAccountScopeSnapshotCurrent(requestAccountScope, getCurrentMediaAccountScope())) {
           return { success: false, error: t('authAccountChanged') };
         }
@@ -10984,27 +12062,12 @@ if (!gotTheLock) {
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
         const { workflowKind, mediaSelection: normalizedMediaSelection } = skinTurn;
-        if (requestAccountScope) {
-          mediaTurnAccountScopeBySession.set(options.sessionId, requestAccountScope);
-        } else {
-          mediaTurnAccountScopeBySession.delete(options.sessionId);
-        }
-        if (
-          requestAccountScope
-          && normalizedMediaSelection
-        ) {
-          mediaSelectionBySession.set(
-            options.sessionId,
-            bindAccountValue(normalizedMediaSelection, requestAccountScope),
-          );
-        } else {
-          mediaSelectionBySession.delete(options.sessionId);
-        }
+        bindSessionMediaTurn(options.sessionId, requestAccountScope, normalizedMediaSelection);
 
-        if (options.mediaReferences?.length) {
-          mediaReferencesBySession.set(options.sessionId, options.mediaReferences);
+        if (hydratedContinueMediaReferences?.length) {
+          setSessionMediaReferences(options.sessionId, hydratedContinueMediaReferences);
         } else {
-          mediaReferencesBySession.delete(options.sessionId);
+          clearSessionMediaReferences(options.sessionId);
         }
 
         if (options.imageAttachments?.length) {
@@ -11026,58 +12089,90 @@ if (!gotTheLock) {
         );
         if (options.editRequest) {
           if ([...pendingMediaTasks.values()].some(task => task.sessionId === options.sessionId)) {
-            return { success: false, error: t('coworkEditBusy') };
+            throw new Error(t('coworkEditBusy'));
           }
+          const submission = reservation.prepare(getCurrentRemoteOwner, undefined, runtime.supportsLocalTurnEvidence());
           await runtime.editMessage(options.editRequest, {
+            ...submission.options,
+            submissionOwner: submissionOwner(requestAccountScope),
+            checkAccount: () => {
+              checkSubmissionAccount(requestAccountScope);
+              if (captureEpoch !== getRemoteAccountEpoch() || !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+            },
             systemPrompt: continuationSystemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
             imageAttachments,
+            stagedAttachments: options.stagedAttachments,
+            localMediaAttachments: options.localMediaAttachments,
             mediaSelection: normalizedMediaSelection,
             workflowKind,
-            mediaReferences: options.mediaReferences,
+            mediaReferences: hydratedContinueMediaReferences,
             selectedTextSnippets,
             browserAnnotations,
           });
+          launched = true;
           return { success: true };
         }
         const previousUsage = getTaskUsageAnalytics().context(options.sessionId);
-        // Model/runtime preparation awaits above can overlap a second window starting an edit.
-        if (runtime.hasPendingMessageEdit(options.sessionId)) {
-          return { success: false, error: t('coworkEditRecoveryNeeded') };
+        if (preparation.signal.aborted) return { success: !execution?.commandId, cancelled: true };
+        if (options.retryMessageId) {
+          if (preparingContinuations.get(options.sessionId) !== preparation) return { success: false, error: t('coworkUnsentRetryUnavailable') };
+          getRetryableUserMessage(coworkStoreInstance, options.sessionId, options.retryMessageId, submissionOwner(requestAccountScope));
         }
-        runtime
+        assertRemoteExecutionPermit();
+        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsLocalTurnEvidence());
+        const errorEpochBeforeContinue = coworkTurnErrorFallback.captureEpoch(options.sessionId);
+        const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
+            submissionOwner: submissionOwner(requestAccountScope),
+            checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
+            ...submission.options,
+            fileBaseline: deferBaseline ? fileBaseline : undefined,
+            skipInitialUserMessage: Boolean(retryRequestId),
+            localMediaAttachments: options.localMediaAttachments,
             analytics: options.analytics,
             systemPrompt: continuationSystemPrompt,
+            ...(options.collaborationMode === CoworkCollaborationMode.Plan || options.collaborationMode === CoworkCollaborationMode.Default
+              ? { collaborationMode: options.collaborationMode }
+              : {}),
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
             imageAttachments,
+            stagedAttachments: options.stagedAttachments,
             mediaSelection: normalizedMediaSelection,
             workflowKind,
-            mediaReferences: options.mediaReferences,
+            mediaReferences: hydratedContinueMediaReferences,
             selectedTextSnippets,
             browserAnnotations,
-          })
-          .catch(error => {
+          });
+        launched = true;
+        void completion.catch(error => {
             console.error('[Cowork] continue error:', error);
             try {
-              const existing = getCoworkStore().getSession(options.sessionId);
-              if (existing?.status === 'error') return;
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                win.webContents.send('cowork:stream:error', {
-                  sessionId: options.sessionId,
-                  error: errorMessage,
-                });
+              coworkTurnErrorFallback.emitFallback(options.sessionId, errorEpochBeforeContinue, error, {
+                canViewSession: canViewCoworkSession,
+                getSessionStatus: id => getCoworkStore().getSession(id, 0)?.status,
+                updateSessionStatus: (id, status) => { getCoworkStore().updateSession(id, { status }); },
+                isSessionActive: id => runtime.isSessionActive(id),
+                sendStreamError: (id, errorMessage) => {
+                  const windows = BrowserWindow.getAllWindows();
+                  windows.forEach(win => {
+                    if (win.isDestroyed()) return;
+                    win.webContents.send(CoworkIpcChannel.StreamError, {
+                      sessionId: id,
+                      error: errorMessage,
+                    });
+                  });
+                },
               });
             } catch (handlerError) {
               console.error(
@@ -11087,24 +12182,50 @@ if (!gotTheLock) {
             }
           });
 
+        await submission.awaitAdmission(completion);
         const currentUsage = getTaskUsageAnalytics().context(options.sessionId);
         captureCompanionTask?.(currentUsage?.turnId !== previousUsage?.turnId ? currentUsage : undefined);
         const session = getCoworkStore().getSession(options.sessionId);
         return { success: true, session };
       } catch (error) {
+        if (currentRemoteExecution()?.commandId) throw error;
         console.error('[Cowork] failed to continue session:', error);
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to continue session',
         };
+      } finally {
+        if (localReservation && !launched) {
+          try { getCoworkStore().remote.settleUndispatchedRun(localReservation.sessionId, localReservation.runId); }
+          catch (error) { console.warn('[Cowork] Run requires recovery', error); }
+        }
+        if (preparingContinuations.get(options.sessionId) === preparation) preparingContinuations.delete(options.sessionId);
       }
     };
 
-  ipcMain.handle(CoworkIpcChannel.SessionContinue, (event, options) =>
-    continueCoworkSession(event, { ...options, editRequest: undefined }));
+  const submitStart = (options: Parameters<typeof startCoworkSession>[0], senderId?: number) => {
+    if (!currentRemoteExecution()?.commandId && !isAuthGateBlocked()) {
+      ensureNewSessionAgentCloudSync(
+        buildAgentCloudSyncOptInDeps(),
+        options.agentId,
+        getCurrentRemoteOwner(),
+      );
+    }
+    return remoteSessionCommands!.submit(options, true, input => startCoworkSession(input, senderId));
+  };
+  const submitContinue = (options: Parameters<typeof continueCoworkSession>[0], senderId?: number) => remoteSessionCommands!.submit(options, false, input => continueCoworkSession(input, senderId));
+  ipcMain.handle(CoworkIpcChannel.SessionStart, (event, options) => submitStart(options, event.sender.id));
+  ipcMain.handle(CoworkIpcChannel.SessionContinue, (event, options) => submitContinue({ ...options, editRequest: undefined }, event.sender.id));
 
-  const messageEditDeps = {
-    resolveImageEdit: (sessionId: string, requestId: string) => {
+
+  registerCoworkMessageEditHandlers(ipcMain, {
+    captureAccount: () => captureCoworkPermissionAccount(),
+    canRead: canViewCoworkSession,
+    getStore: getCoworkStore,
+    getRuntime: getCoworkEngineRouter,
+    isRemoteManaged: sessionId => Boolean(getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(sessionId)),
+    hasPendingMedia: sessionId => [...pendingMediaTasks.values()].some(task => task.sessionId === sessionId),
+    resolveImageEdit: (sessionId, requestId) => {
       try {
         return imageEditing.resolve(sessionId, requestId);
       } catch {
@@ -11112,88 +12233,15 @@ if (!gotTheLock) {
       }
     },
     fitImage: fitImageBytesForModel,
-  };
-
-  // Lets the editor say up front that a message cannot be resent as it is.
-  ipcMain.handle(CoworkIpcChannel.CheckMessageEdit, async (_event, request: { sessionId: string; messageId: string }) => {
-    if (!request || typeof request.sessionId !== 'string' || typeof request.messageId !== 'string') {
-      return { success: false, error: t('coworkEditUnsupported') };
-    }
-    try {
-      const mapping = getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(request.sessionId);
-      if (mapping) return { success: false, error: t('coworkEditUnsupported') };
-      const message = getCoworkStore().getMessage(request.sessionId, request.messageId);
-      await prepareMessageEdit(message, { ...request, prompt: message?.content ?? '' },
-        { ...messageEditDeps, validateOnly: true });
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : t('coworkEditUnsupported') };
-    }
-  });
-
-  ipcMain.handle(CoworkIpcChannel.EditMessage, async (event, request: CoworkMessageEditRequest) => {
-    if (!request || typeof request.sessionId !== 'string' || typeof request.messageId !== 'string'
-      || typeof request.prompt !== 'string' || (request.removedImageIndexes !== undefined && !Array.isArray(request.removedImageIndexes))) {
-      return { success: false, error: t('coworkEditUnsupported') };
-    }
-    try {
-      const mapping = getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(request.sessionId);
-      if (mapping) return { success: false, error: t('coworkEditUnsupported') };
-      const store = getCoworkStore();
-      const prepared = await prepareMessageEdit(store.getMessage(request.sessionId, request.messageId), request, messageEditDeps);
-      const result = await continueCoworkSession(event, {
-        ...prepared, sessionId: request.sessionId, prompt: request.prompt,
-        activeSkillIds: prepared.messageSkillIds, runtimeSkillIds: prepared.skillIds,
-        editRequest: request,
-      });
-      return { ...result, pending: store.messageEdits.pending(request.sessionId) ?? undefined };
-    } catch (error) {
-      console.error('[CoworkEdit] failed to edit message:', error);
-      return { success: false, error: error instanceof Error ? error.message : t('coworkEditFailed'),
-        pending: getCoworkStore().messageEdits.pending(request.sessionId) ?? undefined };
-    }
-  });
-
-  ipcMain.handle(CoworkIpcChannel.SwitchMessageVersion, async (_event, request: CoworkMessageVersionSwitchRequest) => {
-    if (!request || typeof request.sessionId !== 'string' || typeof request.messageId !== 'string'
-      || !Number.isInteger(request.targetIndex) || request.targetIndex < 1) {
-      return { success: false, error: t('coworkEditUnsupported') };
-    }
-    try {
-      const mapping = getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(request.sessionId);
-      if (mapping) return { success: false, error: t('coworkEditUnsupported') };
-      if ([...pendingMediaTasks.values()].some(task => task.sessionId === request.sessionId)) {
-        return { success: false, error: t('coworkEditBusy') };
-      }
-      const engineStatus = await ensureOpenClawRunningForCowork({
-        taskModelRef: resolveCoworkTurnModelRef({ sessionId: request.sessionId }),
-      });
-      if (engineStatus.phase !== 'running') return getEngineNotReadyResponse(engineStatus);
-      const messageId = await getCoworkEngineRouter().switchMessageVersion(request);
-      mediaReferencesBySession.delete(request.sessionId);
-      return { success: true, messageId };
-    } catch (error) {
-      console.error('[CoworkEdit] failed to switch message version:', error);
-      return { success: false, error: error instanceof Error ? error.message : t('coworkVersionSwitchFailed') };
-    }
-  });
-
-  ipcMain.handle(CoworkIpcChannel.GetMessageEdit, (_event, sessionId: string) => ({
-    success: true, pending: getCoworkStore().messageEdits.pending(sessionId) ?? undefined,
-  }));
-
-  ipcMain.handle(CoworkIpcChannel.RecoverMessageEdit, async (_event, request: { sessionId: string; operationId: string }) => {
-    if (!request || typeof request.sessionId !== 'string' || typeof request.operationId !== 'string') {
-      return { success: false, error: t('coworkEditUnsupported') };
-    }
-    try {
-      await getCoworkEngineRouter().recoverMessageEdit(request.sessionId, request.operationId);
-      return { success: true };
-    } catch (error) {
-      console.error('[CoworkEdit] failed to recover message edit:', error);
-      return { success: false, error: t('coworkEditRecoveryFailed'),
-        pending: getCoworkStore().messageEdits.pending(request.sessionId) ?? undefined };
-    }
+    ...buildMessageEditAttachmentDeps(),
+    resend: (event, request, prepared) => submitContinue({
+      ...prepared,
+      sessionId: request.sessionId,
+      prompt: request.prompt,
+      activeSkillIds: prepared.messageSkillIds,
+      runtimeSkillIds: prepared.skillIds,
+      editRequest: request,
+    }, event.sender.id),
   });
 
   ipcMain.handle(CoworkIpcChannel.SubmitBtw, async (
@@ -11230,6 +12278,8 @@ if (!gotTheLock) {
       };
     }
     try {
+      const checkAccess = () => getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      checkAccess();
       console.debug(
         '[CoworkBtw] side-question IPC received.',
         `Session ${sessionId}.`,
@@ -11254,6 +12304,7 @@ if (!gotTheLock) {
           error: t('coworkBtwUnavailable'),
         };
       }
+      checkAccess();
       const result = await runtime.submitBtw(sessionId, question, runId);
       console.debug(
         '[CoworkBtw] side-question IPC completed.',
@@ -11298,6 +12349,8 @@ if (!gotTheLock) {
     }
 
     try {
+      const checkAccess = () => getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      checkAccess();
       console.debug(
         '[CoworkBtw] side-question stop IPC received.',
         `Session ${sessionId}.`,
@@ -11312,6 +12365,7 @@ if (!gotTheLock) {
           error: t('coworkBtwUnavailable'),
         };
       }
+      checkAccess();
       const result = await runtime.abortBtw(sessionId, runId);
       console.debug(
         '[CoworkBtw] side-question stop IPC completed.',
@@ -11338,7 +12392,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.SubmitSteer, async (
     _event,
-    options: { sessionId: string; text: string; clientSteerId: string },
+    options: CoworkSteerRequest,
   ) => {
     const clientSteerId = typeof options?.clientSteerId === 'string' && options.clientSteerId.trim()
       ? options.clientSteerId.trim()
@@ -11347,7 +12401,12 @@ if (!gotTheLock) {
       const requestAccountScope = getCurrentMediaAccountScope();
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const text = typeof options?.text === 'string' ? options.text.trim() : '';
-      if (!sessionId || !text) {
+      const selectedTextSnippets = normalizeSelectedTextSnippetsForIpc(options?.selectedTextSnippets);
+      const browserAnnotations = normalizeBrowserAnnotationBatches(options?.browserAnnotations);
+      const images = validateCoworkImageAttachmentsForRuntime(options?.imageAttachments);
+      if (images.ok === false) throw new Error(images.error);
+      if (!sessionId || !(text || options.imageAttachments?.length || options.stagedAttachments?.length
+        || selectedTextSnippets.length || browserAnnotations.length)) {
         return {
           success: false,
           status: CoworkSteerStatus.Rejected,
@@ -11356,6 +12415,12 @@ if (!gotTheLock) {
           error: 'Session id and steer input are required.',
         };
       }
+      const epoch = getRemoteAccountEpoch();
+      const checkAccess = () => {
+        if (epoch !== getRemoteAccountEpoch()) throw new Error(t('authAccountChanged'));
+        getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      };
+      checkAccess();
       const requestTurnAccountScope = resolveMediaTurnAccountScopeForSession(sessionId);
       if (!isMediaAccountScopeSnapshotCurrent(
         requestAccountScope,
@@ -11415,7 +12480,23 @@ if (!gotTheLock) {
         };
       }
 
-      const result = await runtime.submitSteer(sessionId, text, clientSteerId);
+      checkAccess();
+      const content = {
+        imageAttachments: getCoworkImageOriginals().retain(sessionId, options.imageAttachments),
+        stagedAttachments: options.stagedAttachments,
+        selectedTextSnippets,
+        browserAnnotations,
+      };
+      const result = await runtime.submitSteer(sessionId, text, clientSteerId, {
+        content,
+        activeOnly: options.activeOnly,
+        checkAccess,
+        submitContinuation: async () => {
+          const submission = await submitContinue({ ...content, sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
+          if (!submission.success) throw new Error(submission.error || t('remoteExecutionFailed'));
+        },
+      });
+      checkAccess();
       if (!isMediaAccountScopeSnapshotCurrent(
         requestAccountScope,
         getCurrentMediaAccountScope(),
@@ -11448,65 +12529,55 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(CoworkIpcChannel.GoalCommand, async (
-    _event,
-    options: { sessionId: string; command: string },
-  ) => {
-    try {
-      const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
-      const command = typeof options?.command === 'string' ? options.command.trim() : '';
-      if (!sessionId || !command) {
-        return {
-          success: false,
-          error: 'Session id and goal command are required.',
-        };
+  registerCoworkModeHandlers({
+    ipcMain,
+    getRemoteAccountEpoch,
+    canViewCoworkSession,
+    reconcileLocalMode: sessionId => remoteSessionCommands?.reconcileLocalMode(sessionId),
+    assertLocalModeAccess: (sessionId, allowRunning) => {
+      const store = getCoworkStore().remote;
+      store.assertActor(sessionId, getCurrentRemoteOwner());
+      if (remoteSessionCommands) {
+        remoteSessionCommands.assertLocalGoalAvailable(sessionId, allowRunning);
+      } else {
+        store.assertNoDeletionEffect(sessionId);
+        if (store.activeDecisionRun(sessionId) || store.get(`inputFence:${sessionId}`)) {
+          throw new Error(t('coworkSessionCommandBusy'));
+        }
       }
-      // Starting or resuming a goal continues the session on its model.
-      const engineStatus = await ensureOpenClawRunningForCowork({
-        taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
-      });
-      if (engineStatus.phase !== 'running') {
-        return getEngineNotReadyResponse(engineStatus);
-      }
-      const runtime = getCoworkEngineRouter();
-      if (!runtime.runGoalCommand) {
-        return {
-          success: false,
-          error: 'Goal commands are not supported by the current runtime.',
-        };
-      }
-      const action = command.split(/\s+/, 2)[1] ?? 'status';
-      console.debug(
-        '[CoworkGoal] goal command IPC received.',
-        `Session ${sessionId}.`,
-        `Action ${action}.`,
-      );
-      const goal = await runtime.runGoalCommand(sessionId, command);
-      return { success: true, goal };
-    } catch (error) {
-      console.error('[CoworkGoal] goal command IPC failed:', error);
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to run goal command',
-      };
-    }
+    },
+    getStoredGoal: (sessionId: string) => getCoworkStore().getSession(sessionId, 0)?.goal ?? null,
+    ensureEngineRunning: (sessionId: string) => ensureOpenClawRunningForCowork({
+      taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
+    }),
+    getEngineNotReadyResponse: (status) => getEngineNotReadyResponse(status as Parameters<typeof getEngineNotReadyResponse>[0]),
+    getRuntime: () => getCoworkEngineRouter(),
   });
 
-  const reviewSources = new WorkspaceReviewSourceStore(sessionId => getCoworkStore().getSession(sessionId, 0)?.cwd);
-  const scopedReviews = new ScopedReviewStore(sessionId => getCoworkStore().getSession(sessionId, 0)?.cwd);
+  const reviewSources = new WorkspaceReviewSourceStore(sessionId => canViewCoworkSession(sessionId)
+    ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined);
+  const scopedReviews = new ScopedReviewStore(sessionId => canViewCoworkSession(sessionId)
+    ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined);
   ipcMain.handle(ReviewIpc.Read, async (_event, input: ReviewScopeRequest) => {
     if (!input || typeof input.sessionId !== 'string' || !Object.values(ReviewScope).includes(input.scope)) return null;
+    if (!canViewCoworkSession(input.sessionId)) return null;
+    const accountScope = getCurrentMediaAccountScope();
     const session = getCoworkStore().getSession(input.sessionId, 0);
     if (!session) return null;
-    if (input.scope === ReviewScope.Repository) {
-      return buildWorkspaceChangesArtifact(input.sessionId, t('coworkWorkspaceChangesTitle'), await readEnvironmentSnapshot(session.cwd));
-    }
-    return scopedReviews.create(input);
+    const result = input.scope === ReviewScope.Repository
+      ? buildWorkspaceChangesArtifact(input.sessionId, t('coworkWorkspaceChangesTitle'), await readEnvironmentSnapshot(session.cwd))
+      : await scopedReviews.create(input);
+    return isMediaAccountScopeSnapshotCurrent(accountScope, getCurrentMediaAccountScope())
+      && canViewCoworkSession(input.sessionId) ? result : null;
   });
-  ipcMain.handle(ReviewIpc.Source, (_event, input: ReviewSourceRequest) => {
-    if (typeof input?.artifactId !== 'string' || typeof input.sessionId !== 'string' || !getCoworkStore().getSession(input.sessionId, 0)) return null;
-    if (isScopedReview(input.artifactId)) return scopedReviews.readSource(input);
-    return reviewSources.read(input);
+  ipcMain.handle(ReviewIpc.Source, async (_event, input: ReviewSourceRequest) => {
+    if (typeof input?.artifactId !== 'string' || typeof input.sessionId !== 'string' || !canViewCoworkSession(input.sessionId)) return null;
+    const accountScope = getCurrentMediaAccountScope();
+    const result = isScopedReview(input.artifactId)
+      ? await scopedReviews.readSource(input)
+      : await reviewSources.read(input);
+    return isMediaAccountScopeSnapshotCurrent(accountScope, getCurrentMediaAccountScope())
+      && canViewCoworkSession(input.sessionId) ? result : null;
   });
 
   ipcMain.handle(
@@ -11514,16 +12585,29 @@ if (!gotTheLock) {
     async (_event, options: { sessionId?: unknown; messageId?: unknown } | undefined) => {
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const messageId = typeof options?.messageId === 'string' ? options.messageId.trim() : '';
-      if (!sessionId || !messageId || !coworkTurnUsageService) return null;
-      return coworkTurnUsageService.refresh(sessionId, messageId);
+      if (!sessionId || !messageId || !canViewCoworkSession(sessionId)) return null;
+      const accountEpoch = getRemoteAccountEpoch();
+      const hasAccess = () => accountEpoch === getRemoteAccountEpoch() && canViewCoworkSession(sessionId);
+      const mainResult = await coworkTurnUsageService?.refresh(sessionId, messageId);
+      if (!hasAccess()) return null;
+      if (mainResult) return mainResult;
+      const sideChatStore = dshBootstrap?.sideChatStore;
+      const message = sideChatStore?.findMessageById(messageId);
+      if (!message || sideChatStore?.getSideChatSummary(message.sideChatId)?.parentSessionId !== sessionId) return null;
+      const result = await sideChatTurnUsageService?.refresh(message.sideChatId, messageId);
+      return hasAccess() ? result ?? null : null;
     },
   );
 
   ipcMain.handle(CoworkIpcChannel.StopSession, async (_event, sessionId: string) => {
     try {
-      const runtime = getCoworkEngineRouter();
-      runtime.stopSession(sessionId);
-      return { success: true };
+      const epoch = getRemoteAccountEpoch();
+      const stopping = stopOwnedSessionWithRecovery(getCoworkStore().remote, getCoworkEngineRouter(), getCurrentRemoteOwner(), sessionId, () => {
+        if (getRemoteAccountEpoch() !== epoch) throw new Error(t('authAccountChanged'));
+      });
+      preparingContinuations.get(sessionId)?.abort();
+      remoteSessionCommands?.cancelPendingFollowUp(sessionId);
+      return { success: true, pending: (await stopping) === false };
     } catch (error) {
       return {
         success: false,
@@ -11534,6 +12618,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string) => {
     try {
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
       getDesktopNotificationManager().markSessionViewed(sessionId);
       if (event.sender.id === mainWindow?.webContents.id) desktopCompanionManager?.markSessionViewed(sessionId);
       return { success: true };
@@ -11551,6 +12636,7 @@ if (!gotTheLock) {
       return { success: false, error: 'Unknown renderer' };
     }
     try {
+      if (sessionId) getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
       getDesktopNotificationManager().setActiveSession(
         typeof sessionId === 'string' && sessionId ? sessionId : null,
       );
@@ -11581,7 +12667,8 @@ if (!gotTheLock) {
         if (existingSessionId) {
           const coworkStoreInstance = getCoworkStore();
           const existingSession = coworkStoreInstance.getSession(existingSessionId);
-          if (existingSession) {
+          if (existingSession && canViewCoworkSession(existingSessionId)) {
+            coworkStoreInstance.remote.assertActor(existingSessionId, getCurrentRemoteOwner());
             if (existingSession.title !== title) {
               coworkStoreInstance.updateSession(existingSessionId, { title }, { touchUpdatedAt: false });
             }
@@ -11607,6 +12694,7 @@ if (!gotTheLock) {
           [],
           'main',
           '',
+          { owner: getCurrentRemoteOwner() },
         );
         coworkStoreInstance.addMessage(session.id, {
           type: 'assistant',
@@ -11644,76 +12732,41 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(CoworkIpcChannel.DeleteSession, async (_event, sessionId: string) => {
+    let release: (() => void) | null = null;
     try {
-      getCoworkEngineRouter().stopSession(sessionId);
-      const coworkStoreInstance = getCoworkStore();
-      coworkStoreInstance.deleteSession(sessionId);
-      mediaSelectionBySession.delete(sessionId);
-      mediaTurnAccountScopeBySession.delete(sessionId);
-      skinRuntimeController?.handleSessionDeleted(sessionId);
-      mediaReferencesBySession.delete(sessionId);
-      getCoworkImageOriginals().deleteSession(sessionId);
-      getDesktopNotificationManager().handleSessionDeleted(sessionId);
-      // Remove any pending media tasks for this session
-      for (const [taskId, tracker] of pendingMediaTasks) {
-        if (tracker.sessionId === sessionId) pendingMediaTasks.delete(taskId);
-      }
-      clearHandledMediaTasksForSession(sessionId);
-      clearMediaStatusPollCountsForSession(sessionId);
-      // Clean up IM session mapping so that new channel messages
-      // create a fresh session instead of referencing a deleted one.
-      try {
-        getIMGatewayManager()?.getIMStore()?.deleteSessionMappingByCoworkSessionId(sessionId);
-      } catch {
-        // IM store may not be initialised yet; safe to ignore.
-      }
-      // Notify runtime to purge in-memory caches for this session
-      // so that channel messages can create a fresh session.
-      try {
-        getCoworkEngineRouter().onSessionDeleted(sessionId);
-      } catch {
-        // Router may not be initialised yet; safe to ignore.
-      }
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      release = ownershipOperationGate.tryAcquire({
+        agentIds: [], sessionIds: [sessionId],
+      });
+      if (!release) throw new Error(t('ownershipOperationBusy'));
+      await getSessionDeletionService().deleteLocal(sessionId);
       return { success: true };
     } catch (error) {
+      console.warn('[SessionDeletion] Local task deletion failed', { sessionId }, error);
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to delete session',
       };
-    }
+    } finally { release?.(); }
   });
 
   ipcMain.handle(CoworkIpcChannel.DeleteSessions, async (_event, sessionIds: string[]) => {
+    let release: (() => void) | null = null;
     try {
-      const runtime = getCoworkEngineRouter();
-      sessionIds.forEach(sessionId => {
-        runtime.stopSession(sessionId);
+      sessionIds.forEach(sessionId => getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner()));
+      release = ownershipOperationGate.tryAcquire({
+        agentIds: [], sessionIds,
       });
-      const coworkStoreInstance = getCoworkStore();
-      coworkStoreInstance.deleteSessions(sessionIds);
-      const router = getCoworkEngineRouter();
-      for (const sessionId of sessionIds) {
-        skinRuntimeController?.handleSessionDeleted(sessionId);
-        getCoworkImageOriginals().deleteSession(sessionId);
-        getDesktopNotificationManager().handleSessionDeleted(sessionId);
-        try {
-          getIMGatewayManager()?.getIMStore()?.deleteSessionMappingByCoworkSessionId(sessionId);
-        } catch {
-          // IM store may not be initialised yet; safe to ignore.
-        }
-        try {
-          router.onSessionDeleted(sessionId);
-        } catch {
-          // Router may not be initialised yet; safe to ignore.
-        }
-      }
+      if (!release) throw new Error(t('ownershipOperationBusy'));
+      await getSessionDeletionService().deleteLocalBatch(sessionIds);
       return { success: true };
     } catch (error) {
+      console.warn('[SessionDeletion] Local batch deletion failed', { count: sessionIds.length }, error);
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to batch delete sessions',
       };
-    }
+    } finally { release?.(); }
   });
 
   ipcMain.handle(
@@ -11721,6 +12774,7 @@ if (!gotTheLock) {
     async (_event, options: { sessionId: string; pinned: boolean }) => {
       try {
         const coworkStoreInstance = getCoworkStore();
+        coworkStoreInstance.remote.assertActor(options.sessionId, getCurrentRemoteOwner());
         const pinOrder = coworkStoreInstance.setSessionPinned(options.sessionId, options.pinned);
         return { success: true, pinOrder };
       } catch (error) {
@@ -11741,9 +12795,11 @@ if (!gotTheLock) {
           return { success: false, error: 'Title is required' };
         }
         const coworkStoreInstance = getCoworkStore();
+        coworkStoreInstance.remote.assertActor(options.sessionId, getCurrentRemoteOwner());
         sessionTitleGenerator.cancel(options.sessionId);
         coworkStoreInstance.updateSession(options.sessionId, { title }, { touchUpdatedAt: false });
         reportUsageSessionTitle(options.sessionId);
+        dshBootstrap?.syncSessionTitleToDsh(options.sessionId, title);
         return { success: true };
       } catch (error) {
         return {
@@ -11764,6 +12820,8 @@ if (!gotTheLock) {
         title?: string;
       },
     ) => {
+      let release: (() => void) | null = null;
+      let discardUnboundFork: (() => Promise<void>) | undefined;
       try {
         const sessionId = options?.sessionId?.trim();
         if (!sessionId) {
@@ -11772,11 +12830,19 @@ if (!gotTheLock) {
 
         const runtime = getCoworkEngineRouter();
         const coworkStoreInstance = getCoworkStore();
+        coworkStoreInstance.remote.assertActor(sessionId, getCurrentRemoteOwner());
         const sourceSession = coworkStoreInstance.getSession(sessionId);
         if (!sourceSession) {
           console.warn('[CoworkFork] fork request referenced a missing session');
           return { success: false, error: 'Session not found' };
         }
+        const generation = `${ownershipAccountEpoch}:${authAccountGeneration}`;
+        const assertCurrent = () => {
+          if (generation !== `${ownershipAccountEpoch}:${authAccountGeneration}`) throw new Error(t('authAccountChanged'));
+          coworkStoreInstance.remote.assertActor(sessionId, getCurrentRemoteOwner());
+        };
+        release = ownershipOperationGate.beginOperation({ agentIds: [sourceSession.agentId || AgentId.Main], sessionIds: [sessionId] });
+        if (!release) throw new Error(t('ownershipOperationBusy'));
         if (sourceSession.status === 'running' || runtime.isSessionActive(sessionId)) {
           console.warn('[CoworkFork] fork request was rejected because the session is still running');
           return { success: false, error: 'Please stop the current task before forking it.' };
@@ -11791,6 +12857,7 @@ if (!gotTheLock) {
           sessionId,
           forkedFromTimestamp ?? undefined,
         );
+        assertCurrent();
         if (compactionSummary) {
           forkContextMessages.push({
             content: compactionSummary.summary,
@@ -11809,14 +12876,50 @@ if (!gotTheLock) {
           console.log(`[CoworkFork] attached a compaction summary bridge from source session ${sessionId}`);
         }
 
-        console.log(`[CoworkFork] creating a local conversation fork from session ${sessionId}`);
-        const session = coworkStoreInstance.forkSession({
-          sourceSessionId: sessionId,
-          forkMode: CoworkForkMode.Conversation,
-          forkedFromMessageId,
-          title: options?.title,
-          contextMessages: forkContextMessages,
-        });
+        const selected = forkedFromMessageId
+          ? coworkStoreInstance.getMessage(sessionId, forkedFromMessageId)?.metadata : undefined;
+        const atSeq = selected?.dshSessionId && selected.dshSessionId === sourceSession.claudeSessionId
+          ? selected.seq : undefined;
+        // An omitted native boundary means the parent's latest turn. Old and inherited
+        // messages without a position in this log must use the copied local prefix.
+        const finishForkBinding = (!forkedFromMessageId || atSeq !== undefined)
+          ? dshBootstrap?.externalSessionSync?.beginPendingBinding(sourceSession.claudeSessionId ?? '')
+          : undefined;
+        let session: ReturnType<typeof coworkStoreInstance.forkSession>;
+        try {
+          const forkedDsh = (!forkedFromMessageId || atSeq !== undefined)
+            ? await runtime.forkDshSession(sessionId, atSeq, assertCurrent).catch((error: unknown): null => {
+              console.warn('[CoworkFork] Could not fork the native session at the selected boundary', error);
+              return null;
+            }) : null;
+          discardUnboundFork = forkedDsh?.discard;
+          assertCurrent();
+          session = coworkStoreInstance.runSessionTransaction(() => {
+            const fork = coworkStoreInstance.forkSession({
+              sourceSessionId: sessionId,
+              forkMode: CoworkForkMode.Conversation,
+              forkedFromMessageId,
+              title: options?.title,
+              contextMessages: forkContextMessages,
+            });
+            if (forkedDsh?.storedSessionId) {
+              coworkStoreInstance.updateSession(fork.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
+              fork.claudeSessionId = forkedDsh.storedSessionId;
+            }
+            return fork;
+          });
+          if (forkedDsh?.dshSessionId) {
+            dshBootstrap?.externalSessionSync?.recordLocalBinding(session.id, forkedDsh.dshSessionId);
+          }
+          discardUnboundFork = undefined;
+        } finally {
+          if (discardUnboundFork) {
+            const discard = discardUnboundFork;
+            discardUnboundFork = undefined;
+            void discard().catch(error => console.warn('[CoworkFork] Could not discard unbound native fork', error));
+          }
+          finishForkBinding?.();
+        }
         console.log(`[CoworkFork] created local conversation fork ${session.id} successfully`);
         return { success: true, session };
       } catch (error) {
@@ -11825,13 +12928,27 @@ if (!gotTheLock) {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to fork session',
         };
+      } finally {
+        release?.();
+        void discardUnboundFork?.().catch(error => console.warn('[CoworkFork] Could not discard unbound native fork', error));
       }
     },
   );
 
+  registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
+    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
+
   ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
     try {
+      try {
+        await dshBootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId);
+      } catch (reconcileError) {
+        console.debug('[CoworkIPC] External DSH session catch-up skipped:', reconcileError);
+      }
       const store = getCoworkStore();
+      const readOnly = store.remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
+      // Opening history must not wait for remote transport or even a degraded local Gateway.
+      if (!readOnly && !isQuitting && !isDataMigrationRestoreInProgress) void remoteSessionCommands?.reconcileSession(sessionId).catch((): void => undefined);
       const session = store.getSession(sessionId);
       if (session) {
         console.log(
@@ -11840,7 +12957,16 @@ if (!gotTheLock) {
       } else {
         console.warn(`[CoworkIPC] session ${sessionId} was not found during load.`);
       }
-      return { success: true, session };
+      const owner = getCurrentRemoteOwner();
+      const epoch = getRemoteAccountEpoch();
+      return {
+        success: true,
+        session: session && {
+          ...session,
+          legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, owner, epoch),
+          historyRecoveryToken: historyRecoveryToken(store, session, owner, epoch, coworkEngineRouter?.isSessionActive(sessionId)),
+        },
+      };
     } catch (error) {
       return {
         success: false,
@@ -11849,8 +12975,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('cowork:session:remoteManaged', async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.IsSessionRemoteManaged, async (_event, sessionId: string) => {
     try {
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
       const mapping = getIMGatewayManager()
         ?.getIMStore()
         ?.getSessionMappingByCoworkSessionId(sessionId);
@@ -11865,21 +12992,23 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(
-    'cowork:session:list',
-    async (_event, options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string }) => {
+    CoworkIpcChannel.ListSessions,
+    async (
+      _event,
+      options?: CoworkSessionListOptions,
+    ) => {
       try {
         const limit = options?.limit ?? COWORK_SESSION_PAGE_SIZE;
         const offset = options?.offset ?? 0;
         const agentId = options?.agentId;
         const searchQuery = options?.searchQuery?.trim() ?? '';
+        const pinnedFirst = options?.pinnedFirst;
         const store = getCoworkStore();
         const startedAt = searchQuery ? Date.now() : 0;
-        const sessions = searchQuery
-          ? store.searchSessions({ query: searchQuery, limit, offset, agentId })
-          : store.listSessions(limit, offset, agentId);
-        const total = searchQuery
-          ? store.countSearchSessions({ query: searchQuery, agentId })
-          : store.countSessions(agentId);
+        const { sessions, total } = store.listVisibleSessionPage(
+          { query: searchQuery, limit, offset, agentId, agentSidebar: options?.agentSidebar === true },
+          getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
+        );
         if (searchQuery) {
           console.debug(
             `[CoworkIPC] searched sessions; query length ${searchQuery.length}, returned ${sessions.length} of ${total} from offset ${offset} in ${Date.now() - startedAt}ms.`,
@@ -11897,13 +13026,14 @@ if (!gotTheLock) {
   );
 
   ipcMain.handle(
-    'cowork:session:getMessages',
+    CoworkIpcChannel.GetSessionMessages,
     async (_event, options: {
       sessionId: string;
       limit?: number;
       offset?: number;
     }) => {
       try {
+        getCoworkStore().remote.assertHistoryReader(options.sessionId, getCurrentRemoteOwner());
         const { sessionId, limit = COWORK_MESSAGE_PAGE_SIZE, offset = 0 } = options;
         const store = getCoworkStore();
         const total = store.countSessionMessages(sessionId);
@@ -11940,8 +13070,10 @@ if (!gotTheLock) {
           statuses: Array.isArray(query?.statuses) ? query.statuses : undefined,
           sessionIds: Array.isArray(query?.sessionIds) ? query.sessionIds : undefined,
           updatedSince: typeof query?.updatedSince === 'number' ? query.updatedSince : undefined,
+          showScheduled: query?.showScheduled !== false,
+          pinnedOnly: query?.pinnedOnly === true ? true : undefined,
           limit: typeof query?.limit === 'number' ? query.limit : undefined,
-        });
+        }, getCurrentRemoteOwner());
         console.debug(
           `[CoworkIPC] listed filtered sessions; statuses=${query?.statuses?.length ?? 0}, `
           + `ids=${query?.sessionIds?.length ?? 0}, since=${query?.updatedSince ?? 'none'}, `
@@ -11972,7 +13104,7 @@ if (!gotTheLock) {
           query,
           limit,
           agentId: options?.agentId,
-        });
+        }, getCurrentRemoteOwner());
         console.debug(
           `[CoworkIPC] searched session content; query length ${query.length}, `
           + `returned ${results.length} sessions in ${Date.now() - startedAt}ms.`,
@@ -11998,6 +13130,7 @@ if (!gotTheLock) {
       knownTotal?: number;
     }) => {
       try {
+        getCoworkStore().remote.assertHistoryReader(options.sessionId, getCurrentRemoteOwner());
         const requestedLimit = options?.limit ?? COWORK_SEARCH_MESSAGE_PAGE_SIZE;
         const limit = Number.isFinite(requestedLimit)
           ? Math.max(1, Math.min(COWORK_SEARCH_MESSAGE_PAGE_MAX_SIZE, Math.floor(requestedLimit)))
@@ -12031,6 +13164,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.GetSessionMessageRailIndex, async (_event, sessionId: string) => {
     try {
+      getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       const store = getCoworkStore();
       const items = store.getSessionMessageRailIndex(sessionId);
       console.log(
@@ -12046,9 +13180,13 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('cowork:session:contextUsage', async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.GetSessionContextUsage, async (_event, sessionId: string) => {
     try {
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      const actor = getCurrentRemoteOwner();
       const usage = await getCoworkEngineRouter().getContextUsage(sessionId);
+      if (actor !== null && !sameOwner(actor, getCurrentRemoteOwner())) throw new Error('Account changed');
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
       return {
         success: true,
         usage,
@@ -12063,9 +13201,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('cowork:session:compactContext', async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.CompactSessionContext, async (_event, sessionId: string, startedAt?: number) => {
     try {
-      const result = await getCoworkEngineRouter().compactContext(sessionId);
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      const result = await getCoworkEngineRouter().compactContext(sessionId, Number.isFinite(startedAt) ? startedAt : undefined);
       return { success: true, ...result };
     } catch (error) {
       console.warn(`[CoworkIPC] manual context compaction failed for session ${sessionId}:`, error);
@@ -12077,10 +13216,7 @@ if (!gotTheLock) {
   });
 
   const resolveAgentWorkspacePath = (agentId: string): string => {
-    const stateDir = getOpenClawEngineManager().getStateDir();
-    return agentId === AgentId.Main
-      ? getMainAgentWorkspacePath(stateDir)
-      : path.join(stateDir, `workspace-${agentId}`);
+    return getDshBootstrap().memoryService.getAgentWorkspaceDir(agentId || AgentId.Main);
   };
 
   const resolveExistingAgentWorkspacePath = (agentId?: string): string => {
@@ -12095,29 +13231,46 @@ if (!gotTheLock) {
     getEndpoint: getImageCreationExamplesUrl,
     cacheDirectory: path.join(app.getPath('userData'), 'image-creation'),
   }));
+  const pptCreationStore = new PptCreationStore({
+    getEndpoint: getPptCreationExamplesUrl,
+    cacheDirectory: path.join(app.getPath('userData'), 'ppt-creation'),
+  });
+  registerPptCreationHandlers(pptCreationStore, {
+    directory: path.join(app.getPath('userData'), 'ppt-templates'), teamRoot: process.env.LOBSTERAI_PPT_TEAM_ROOT,
+    account: getCurrentMediaAccountScope, enterprise: () => getPersistedEnterpriseAccountContext(getStore()), realm: getServerApiBaseUrl,
+  });
+  registerRemoteReadHandlers(() => mainWindow, () => remoteBridge);
+  registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
+    clearLegacyModelPreference: modelPresetSelection.clearLegacyPreference,
+    captureAccount: () => captureCoworkPermissionAccount(),
     reportPresetPreparation: fields => { void getMainLogReporter().report({ action: LogReporterAction.ExpertJourney,
       schemaVersion: UsageAnalytics.SchemaVersion, stage: UsageStage.Prepare, ...fields }); },
     getAgentManager,
     getCoworkStore,
     getCoworkEngineRouter,
+    hasPendingMediaTask: sessionId => [...pendingMediaTasks.values()].some(task => task.sessionId === sessionId),
     getIMGatewayManager,
     refreshImSessionWorkingDirectoriesForAgent,
     resolveAgentWorkspacePath,
     resolveDefaultAgentModelRef,
-    deleteAgentWithRuntime: (agentId, commitLocalDeletion) => {
-      const deletion = deleteOpenClawAgent({
-        agentId, commitLocalDeletion, previousConfigSync: openClawConfigApplyQueue,
-        getGatewayState: () => ({
-          phase: getOpenClawEngineManager().getStatus().phase,
-          processId: getOpenClawEngineManager().getGatewayProcessPid(),
-        }),
-        ensureRpcClient: async () => openClawRuntimeAdapter?.ensureGatewayRpcClient() ?? null,
-      });
-      openClawConfigApplyQueue = deletion.then(() => {}, () => {});
-      return deletion;
+    deleteAgentWithRuntime: async (agentId, commitLocalDeletion) => {
+      const committed = commitLocalDeletion();
+      if (committed && agentId && agentId !== AgentId.Main) {
+        const wsDir = resolveAgentWorkspacePath(agentId);
+        fs.rmSync(wsDir, { recursive: true, force: true });
+        getDshBootstrap().memoryService.deleteAgentIndex(agentId);
+      }
+      return committed;
     },
     syncOpenClawConfig,
+    generateAgentDraft: (request, options) => generateAgentDraft(request, {
+      getProxyToken: () => getOpenClawLoopbackState().proxyToken,
+      getProxyBaseUrl: getModelAuthProxyUrl,
+      resolvePreset: (presetId, signal) => modelPresetClient.resolve(crypto.randomUUID(), presetId, false, signal),
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+    }),
   });
 
   ipcMain.handle(
@@ -12131,7 +13284,7 @@ if (!gotTheLock) {
     ) => {
       try {
         const { rect, defaultFileName } = options || {};
-        const captureRect = normalizeCaptureRect(rect);
+        const captureRect = normalizeCaptureRect(scaleRendererCoordinates(rect, event.sender.getZoomFactor()));
         if (!captureRect) {
           return { success: false, error: 'Capture rect is required' };
         }
@@ -12156,7 +13309,7 @@ if (!gotTheLock) {
       },
     ) => {
       try {
-        const captureRect = normalizeCaptureRect(options?.rect);
+        const captureRect = normalizeCaptureRect(scaleRendererCoordinates(options?.rect, event.sender.getZoomFactor()));
         if (!captureRect) {
           return { success: false, error: 'Capture rect is required' };
         }
@@ -12256,6 +13409,7 @@ if (!gotTheLock) {
   // ── Session diagnostics IPC ────────────────────────────────────────────
 
   registerSessionDiagnosticsHandlers({
+    assertSessionAccess: id => getCoworkStore().remote.assertActor(id, getCurrentRemoteOwner()),
     getDatabase: () => getStore().getDatabase(),
     getAppVersion: () => app.getVersion(),
     getDownloadsPath: () => app.getPath('downloads'),
@@ -12264,8 +13418,39 @@ if (!gotTheLock) {
   // ── Subagent tracking IPC ──────────────────────────────────────────────
 
   registerCoworkSubagentHandlers({
-    getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
-    getCoworkEngineRouter,
+    captureAccount: () => captureCoworkPermissionAccount(),
+    owner: getCurrentRemoteOwner,
+    canRead: canViewCoworkSession,
+    canViewAgent: id => getCoworkStore().agentOwnership.canView(id, getCurrentRemoteOwner()),
+    getSubagentSessions: () => getDshBootstrap().subagentSessions,
+  });
+
+  // ── Side Chat IPC ──────────────────────────────────────────────────────
+
+  registerCoworkSideChatHandlers({
+    captureAccount: () => captureCoworkPermissionAccount(),
+    canRead: canViewCoworkSession,
+    getSideChatManager: () => getDshBootstrap().sideChatManager,
+    ensureEngineReady: async (parentSessionId: string) => {
+      if (isAuthGateBlocked()) return { ready: false, error: createAuthRequiredIpcError().error };
+      const engineStatus = await ensureOpenClawRunningForCowork({
+        taskModelRef: resolveCoworkTurnModelRef({ sessionId: parentSessionId }),
+      });
+      if (engineStatus.phase !== 'running') {
+        return {
+          ready: false,
+          error: getEngineNotReadyResponse(engineStatus).error,
+        };
+      }
+      return { ready: true };
+    },
+    onSessionsChanged: (sessionIds: string[]) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds });
+        }
+      }
+    },
   });
 
   ipcMain.handle(CoworkIpcChannel.CancelMediaTask, async (_event, taskId: string) => {
@@ -12302,67 +13487,13 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(CoworkIpcChannel.GetPendingQuestions, async () => [
-    ...await getCoworkEngineRouter().getPendingQuestions(),
-    ...getMcpRuntime().getPendingMediaConfirmations(),
-  ]);
-  ipcMain.handle(CoworkIpcChannel.MediaConfirmation, async (_event, command: MediaConfirmationCommand) => ({
-    success: await getMcpRuntime().actOnMediaConfirmation(command),
-  }));
-
-  ipcMain.handle(CoworkIpcChannel.PermissionRespond, async (_event, options: {
-    requestId: string;
-    result: PermissionResult;
-  }) => {
-    try {
-      if (options.requestId?.startsWith(OpenClawQuestion.RequestIdPrefix)) {
-        await getCoworkEngineRouter().respondToPermission(options.requestId, options.result);
-        return { success: true };
-      }
-      // Dual-dispatch pattern: permission responses arrive through one IPC channel
-      // but may target either of two independent subsystems.
-      //
-      // - resolveAskUser() handles AskUserQuestion plugin requests routed through
-      //   the McpBridgeServer HTTP callback. It is a no-op when the requestId does
-      //   not match a pending bridge request (i.e. for normal SDK permission requests).
-      //
-      // - respondToPermission() handles standard Claude Agent SDK permission requests
-      //   managed by the CoworkEngineRouter. It is a no-op when the requestId does
-      //   not match a pending SDK permission (i.e. for bridge plugin requests).
-      //
-      // Both calls are safe to invoke unconditionally; exactly one will match.
-
-        // AskUserQuestion plugin responses go to the bridge server, not the runtime
-        if (options.requestId) {
-          const result = options.result;
-          const updatedInput = result.behavior === 'allow' && result.updatedInput && typeof result.updatedInput === 'object'
-            ? (result.updatedInput as Record<string, unknown>)
-            : undefined;
-          const askUserResponse: AskUserResponse = {
-            behavior: result.behavior === 'allow' ? 'allow' : 'deny',
-            answers: updatedInput?.answers as Record<string, string> | undefined,
-            skippedQuestionIds: Array.isArray(updatedInput?.skippedQuestionIds)
-              ? (updatedInput.skippedQuestionIds as string[])
-              : undefined,
-          };
-          getMcpRuntime().resolveAskUser(options.requestId, askUserResponse);
-        }
-
-        const runtime = getCoworkEngineRouter();
-        runtime.respondToPermission(options.requestId, options.result);
-        // Close the desktop notification for this request regardless of which
-        // subsystem handled it (runtime approvals emit permissionResolved on
-        // their own; AskUserQuestion bridge requests do not).
-        getDesktopNotificationManager().handlePermissionResolved(options.requestId);
-        return { success: true };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to respond to permission',
-        };
-      }
-    },
-  );
+  registerCoworkPermissionHandlers({
+    ipcMain, sender: () => mainWindow?.webContents, runtime: getCoworkEngineRouter, mcp: getMcpRuntime,
+    sessionForRequest: id => coworkPermissionSessions.get(id),
+    isRuntimeRequest: id => coworkRuntimePermissionIds.has(id),
+    accountKey: () => JSON.stringify([getRemoteAccountEpoch(), getCurrentRemoteOwner()]),
+    canViewSession: canViewCoworkSession, sanitize: sanitizePermissionRequestForIpc,
+  });
 
   ipcMain.handle('cowork:config:get', async () => {
     try {
@@ -12378,7 +13509,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.TempStorageUsage, async () => {
     try {
-      const preview = await getCoworkTempJanitor().preview();
+      const preview = await remotePerformance.async(RemotePerformanceStage.SettingsTempPreview, () => getCoworkTempJanitor().preview());
       return { success: true, ...preview };
     } catch (error) {
       return {
@@ -12447,46 +13578,29 @@ if (!gotTheLock) {
         throw new Error('Session ID is required.');
       }
 
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
       const patch = sanitizeOpenClawSessionPatch(request.patch);
       if (patch.model) {
         patch.model = normalizeOpenClawModelRef(patch.model);
       }
       const previousSession = getCoworkStore().getSession(sessionId);
       const contextOwner = getContextWindowOwnerKey();
+      const targetProvider = patch.model && patch.model.includes('/')
+        ? canonicalizeDshProviderId(patch.model.slice(0, patch.model.indexOf('/')))
+        : '';
+      const isPlanTargetModel = targetProvider === OpenClawProviderId.LobsteraiServer;
       const targetModelId = patch.model?.slice(patch.model.indexOf('/') + 1) ?? '';
-      const contextOverride = patch.model !== undefined && isChatPresetSession(previousSession ?? {})
+      const contextOverride = patch.model !== undefined
+        && isPlanTargetModel
+        && isManualContextWindowSession(previousSession ?? {})
         ? rememberedContextWindow(getStore(), contextOwner, targetModelId, undefined,
           selectableContextWindows(getServerModelMetadata(targetModelId))) : null;
       if (patch.model !== undefined) {
         patch.contextWindow = contextOverride ? userContextWindowSelection(contextOverride) : null;
       }
-      const runtime = getCoworkEngineRouter();
-      const patchResult = await runtime.patchSession(sessionId, patch);
-
-      if (patch.model !== undefined || patch.thinkingLevel !== undefined) {
-        const sessionUpdates: {
-          modelOverride?: string;
-          modelPresetId?: ModelPresetId | null;
-          contextWindowOverride?: number | null;
-          contextWindowOwnerKey?: string | null;
-          thinkingLevel?: ReturnType<typeof parseModelThinkingLevel> | '';
-        } = {};
-        if (patch.model !== undefined) {
-          sessionUpdates.modelPresetId = null;
-          sessionUpdates.contextWindowOverride = contextOverride;
-          sessionUpdates.contextWindowOwnerKey = contextOverride ? contextOwner : null;
-          sessionUpdates.modelOverride =
-            patchResult && typeof patchResult.modelOverride === 'string'
-              ? patchResult.modelOverride
-              : patch.model ?? '';
-        }
-        if (patch.thinkingLevel !== undefined) {
-          sessionUpdates.thinkingLevel = patch.thinkingLevel
-            ? parseModelThinkingLevel(patch.thinkingLevel) ?? ''
-            : '';
-        }
-        getCoworkStore().updateSession(sessionId, sessionUpdates, { touchUpdatedAt: false });
-      }
+      await remoteSessionCommands!.patchConfiguration(sessionId, patch, patch.model !== undefined
+        ? { modelPresetId: null, contextWindowOverride: contextOverride, contextWindowOwnerKey: contextOverride ? contextOwner : null } : undefined);
+      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
 
       const session = getCoworkStore().getSession(sessionId);
       if (!session) {
@@ -12500,234 +13614,20 @@ if (!gotTheLock) {
           : session,
       };
     } catch (error) {
+      console.warn('[OpenClawSessionIpc.Patch] failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to patch OpenClaw session',
+        error: error instanceof Error ? error.message : 'Failed to patch session',
       };
     }
   });
 
-  ipcMain.handle(
-    'cowork:memory:listEntries',
-    async (
-      _event,
-      input: {
-        query?: string;
-        status?: 'created' | 'stale' | 'deleted' | 'all';
-        includeDeleted?: boolean;
-        limit?: number;
-        offset?: number;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-
-        // Lazy migration: SQLite → MEMORY.md (one-time, cached in memory)
-        if (!memoryMigrationDone) {
-          migrateSqliteToMemoryMd(filePath, {
-            isMigrationDone: () =>
-              getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
-            markMigrationDone: () => {
-              getStore().set('openclawMemory.migration.v1.completed', '1');
-              memoryMigrationDone = true;
-            },
-            getActiveMemoryTexts: () => {
-              return getCoworkStore()
-                .listUserMemories({ status: 'all', includeDeleted: false, limit: 200 })
-                .map(m => m.text);
-            },
-          });
-          // Even if migration found nothing, skip future checks this session
-          memoryMigrationDone = true;
-        }
-
-        const query = input?.query?.trim() || '';
-        const entries = query ? searchMemoryEntries(filePath, query) : readMemoryEntries(filePath);
-        return { success: true, entries };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to list memory entries',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:createEntry',
-    async (
-      _event,
-      input: {
-        text: string;
-        confidence?: number;
-        isExplicit?: boolean;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const entry = addMemoryEntry(filePath, input.text);
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to create memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:updateEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-        text?: string;
-        confidence?: number;
-        status?: 'created' | 'stale' | 'deleted';
-        isExplicit?: boolean;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        if (!input.text) {
-          return { success: false, error: 'Memory text is required' };
-        }
-        const entry = updateMemoryEntry(filePath, input.id, input.text);
-        if (!entry) {
-          return { success: false, error: 'Memory entry not found' };
-        }
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to update memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:deleteEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const success = deleteMemoryEntry(filePath, input.id);
-        return success ? { success: true } : { success: false, error: 'Memory entry not found' };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to delete memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(CoworkIpcChannel.MemoryReadRaw, async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      return { success: true, content: readMemoryFileRaw(filePath) };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to read memory file',
-      };
-    }
-  });
-  ipcMain.handle(CoworkIpcChannel.MemoryWriteRaw, async (_event, input: { content: string }) => {
-    try {
-      if (typeof input?.content !== 'string') {
-        return { success: false, error: 'Memory content is required' };
-      }
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      writeMemoryFileRaw(filePath, input.content);
-      return { success: true };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to write memory file',
-      };
-    }
-  });
-  ipcMain.handle('cowork:memory:getStats', async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      const entries = readMemoryEntries(filePath);
-      return {
-        success: true,
-        stats: {
-          total: entries.length,
-          created: entries.length,
-          stale: 0,
-          deleted: 0,
-          explicit: entries.length,
-          implicit: 0,
-        },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to get memory stats',
-      };
-    }
-  });
-  // ── Dreaming content display ──────────────────────────────────────────
-  ipcMain.handle('cowork:dreaming:status', async () => {
-    try {
-      const gwClient = openClawRuntimeAdapter?.getGatewayClient();
-      if (!gwClient) {
-        return { success: false, error: 'Gateway client not available' };
-      }
-      const result = await gwClient.request<Record<string, unknown>>(
-        'doctor.memory.status',
-        {},
-        { timeoutMs: 10_000 },
-      );
-      const dreaming = (result as any)?.dreaming;
-      if (!dreaming) {
-        return { success: true, data: null };
-      }
-      return { success: true, data: dreaming };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to fetch dreaming status',
-      };
-    }
-  });
-  ipcMain.handle('cowork:dreaming:diary', async () => {
-    try {
-      const gwClient = openClawRuntimeAdapter?.getGatewayClient();
-      if (!gwClient) {
-        return { success: false, error: 'Gateway client not available' };
-      }
-      const result = await gwClient.request<Record<string, unknown>>(
-        'doctor.memory.dreamDiary',
-        {},
-        { timeoutMs: 10_000 },
-      );
-      return { success: true, data: result };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to fetch dream diary',
-      };
-    }
+  registerCoworkMemoryHandlers({
+    getService: () => getDshBootstrap().memoryService,
+    getOwner: getCurrentRemoteOwner,
+    getDatabase: () => store?.getDatabase() ?? null,
+    assertAccess: agentId => getAgentManager().assertAgentAccess(agentId),
+    assertWriteAllowed: assertAgentSettingsLocalWriteAllowed,
   });
 
   ipcMain.handle(CoworkIpcChannel.BootstrapRead, async (
@@ -12760,6 +13660,7 @@ if (!gotTheLock) {
     options?: { agentId?: string },
   ) => {
     try {
+      assertAgentSettingsLocalWriteAllowed(options?.agentId?.trim() || AgentId.Main);
       const workspace = resolveExistingAgentWorkspacePath(options?.agentId);
       writeBootstrapFile(workspace, filename, content);
       syncOpenClawConfig({ reason: 'bootstrap-updated' }).catch(err => {
@@ -12835,8 +13736,8 @@ if (!gotTheLock) {
         config.executionMode && String(config.executionMode) === 'container'
           ? 'local'
           : config.executionMode;
-      const normalizedAgentEngine = config.agentEngine === 'openclaw'
-        ? 'openclaw'
+      const normalizedAgentEngine = config.agentEngine === 'dsh'
+        ? 'dsh'
         : undefined;
       const normalizedMemoryEnabled = typeof config.memoryEnabled === 'boolean'
         ? config.memoryEnabled
@@ -12897,45 +13798,16 @@ if (!gotTheLock) {
         // {STATE_DIR}/workspace-main/ regardless of the user's working directory.
       }
 
-      const nextConfig = getCoworkStore().getConfig();
-      const impactDecision = classifyCoworkConfigChange(previousConfig, nextConfig);
-      if (
-        normalizedConfig.openClawHeartbeatEnabled !== undefined
-        && previousConfig.openClawHeartbeatEnabled !== nextConfig.openClawHeartbeatEnabled
-      ) {
-        console.log(
-          `[Cowork] OpenClaw heartbeat setting changed: enabled=${nextConfig.openClawHeartbeatEnabled}, previous=${previousConfig.openClawHeartbeatEnabled}, impact=${impactDecision.impact}`,
-        );
-      }
-      if (
-        normalizedConfig.openClawSkillReviewEnabled !== undefined
-        && previousConfig.openClawSkillReviewEnabled !== nextConfig.openClawSkillReviewEnabled
-      ) {
-        console.log(
-          `[Cowork] OpenClaw skill review setting changed: enabled=${nextConfig.openClawSkillReviewEnabled}, previous=${previousConfig.openClawSkillReviewEnabled}, impact=${impactDecision.impact}`,
-        );
-      }
-      if (
-        normalizedConfig.openClawMemoryFlushEnabled !== undefined
-        && previousConfig.openClawMemoryFlushEnabled !== nextConfig.openClawMemoryFlushEnabled
-      ) {
-        console.log(
-          `[Cowork] OpenClaw memory flush setting changed: enabled=${nextConfig.openClawMemoryFlushEnabled}, previous=${previousConfig.openClawMemoryFlushEnabled}, impact=${impactDecision.impact}`,
-        );
-      }
-      if (impactDecision.impact !== OpenClawConfigImpact.None) {
-        const syncResult = await syncOpenClawConfig({
-          reason: 'cowork-config-change',
-          restartGatewayIfRunning: impactDecision.impact === OpenClawConfigImpact.Restart,
-        });
-        if (!syncResult.success && nextConfig.agentEngine === 'openclaw') {
-          return {
-            success: false,
-            code: ENGINE_NOT_READY_CODE,
-            error: syncResult.error || 'OpenClaw config sync failed.',
-            engineStatus: syncResult.status || getOpenClawEngineManager().getStatus(),
-          };
-        }
+      const syncResult = await syncOpenClawConfig({
+        reason: 'cowork-config-change',
+      });
+      if (!syncResult.success) {
+        return {
+          success: false,
+          code: ENGINE_NOT_READY_CODE,
+          error: syncResult.error || 'DSH config sync failed.',
+          engineStatus: syncResult.status || getDshBootstrap().getEngineStatus(),
+        };
       }
 
       return { success: true };
@@ -12947,14 +13819,10 @@ if (!gotTheLock) {
     }
   });
 
-  // ==================== Plugin Management IPC Handlers ====================
-
-  registerPluginHandlers({ getCoworkStore, syncOpenClawConfig });
-
-  // ==================== Scheduled Task IPC Handlers (OpenClaw) ====================
+  // ==================== Scheduled Task IPC Handlers (SQLite + DSH) ====================
 
   initCronJobServiceManager({
-    getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    getScheduler: () => getDshBootstrap().scheduler,
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({
@@ -12962,6 +13830,65 @@ if (!gotTheLock) {
     }),
   });
   const scheduledTaskHandlerDeps = {
+    followUp: { sender: () => mainWindow?.webContents, store: getCoworkStore, history: () => remoteBridge?.automationHistory,
+      owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, canView: canViewCoworkSession,
+      cwd: (agentId: string) => resolveSessionWorkingDirectory({ agentId }) },
+    canViewSession: canViewCoworkSession,
+    findScheduledTaskSessionId: (taskId: string) => {
+      const task = getDshBootstrap().scheduler?.getTask(taskId);
+      if (!task) return null;
+      return getCoworkStore().getSessionIdByScheduledTaskId(taskId, task.agentId, getCurrentRemoteOwner());
+    },
+    findDeletableScheduledTaskSessionIds: (taskId: string) =>
+      getCoworkStore().listDeletableScheduledTaskSessionIds(taskId, getCurrentRemoteOwner()),
+    deleteScheduledTaskSessions: async (sessionIds: string[]) => {
+      const unique = [...new Set(sessionIds.filter(Boolean))];
+      if (!unique.length) return 0;
+      const owner = getCurrentRemoteOwner();
+      const storeInstance = getCoworkStore();
+      const owned = unique.filter((sessionId) => {
+        try {
+          storeInstance.remote.assertActor(sessionId, owner);
+          return canViewCoworkSession(sessionId);
+        } catch {
+          return false;
+        }
+      });
+      if (!owned.length) return 0;
+      const release = ownershipOperationGate.tryAcquire({ agentIds: [], sessionIds: owned });
+      if (!release) return 0;
+      try {
+        await getSessionDeletionService().deleteLocalBatch(owned);
+        return owned.length;
+      } finally {
+        release();
+      }
+    },
+    storage: {
+      getSummary: () => {
+        const storeInstance = getCoworkStore();
+        return measureScheduledTaskStorage(storeInstance.remote.db, {
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+        });
+      },
+      clean: () => {
+        const storeInstance = getCoworkStore();
+        return cleanupScheduledTaskStorageAsync(storeInstance.remote.db, {
+          mode: ScheduledTaskCleanupMode.Manual,
+          actor: getCurrentRemoteOwner(),
+          ownership: storeInstance,
+          canViewSession: canViewCoworkSession,
+          evictSessions: ids => storeInstance.evictLocalSessions(ids),
+          hasRunningTasks: () => getDshBootstrap().scheduler?.hasRunningTasks() ?? false,
+        });
+      },
+      getRetentionPolicy: () => loadScheduledTaskRetentionSettings(getCoworkStore().remote.db),
+      setRetentionPolicy: (policy: Parameters<typeof saveScheduledTaskRetentionSettings>[1]) =>
+        saveScheduledTaskRetentionSettings(getCoworkStore().remote.db, policy),
+    },
+    canUseImInstance: (platform: string, instanceId?: string) => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(platform, instanceId)),
     getCronJobService,
     getIMGatewayManager: () => ({
       getIMStore: () => ({
@@ -12969,7 +13896,9 @@ if (!gotTheLock) {
           getIMGatewayManager()
             .getIMStore()
             .getSessionMapping(conversationId, platform as Platform),
-        getIMSettings: () => getIMGatewayManager().getIMStore().getIMSettings(),
+        getIMSettings: () => getIMGatewayManager().getConfig().settings,
+        getConversationReplyRoute: (platform: Platform, conversationId: string) =>
+          getIMGatewayManager().getIMStore().getConversationReplyRoute(platform, conversationId),
         listSessionMappings: (platform: string, accountId?: string) =>
           getIMGatewayManager()
             .getIMStore()
@@ -12990,22 +13919,39 @@ if (!gotTheLock) {
           coworkSessionId,
         ),
     }),
-    getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     getCoworkSessionTitle: (sessionId: string) =>
       getCoworkStore().getSession(sessionId, 0)?.title ?? null,
+    getCoworkSession: (sessionId: string, runId?: string) =>
+      runId ? getCoworkStore().getScheduledRunSession(sessionId, runId) : getCoworkStore().getSession(sessionId),
+    sendProactiveImMessage: (params: {
+      platform: string;
+      instanceId?: string;
+      chatId: string;
+      text: string;
+    }) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
+    isAuthGateBlocked,
   };
   registerScheduledTaskHandlers(scheduledTaskHandlerDeps);
-
-  registerNimQrLoginHandlers({
-    startNimQrLogin,
-    pollNimQrLogin,
-  });
 
   registerPermissionIpcHandlers({ ipcMain, isDev });
 
   // ==================== IM Gateway IPC Handlers ====================
 
-  ipcMain.handle('im:config:get', async () => {
+  const prepareImSourceBinding = () => {
+    const epoch = getRemoteAccountEpoch();
+    const bind = getCoworkStore().remote.prepareSourceBinding(getCurrentRemoteOwner());
+    return (sourceId: string): void => {
+      if (getRemoteAccountEpoch() !== epoch) throw new Error('IM account changed');
+      bind(sourceId);
+    };
+  };
+
+  const assertImPlatformAccess = (platform: string) => {
+    const manager = getIMGatewayManager();
+    if (!canManageImPlatform(manager.getIMStore().getConfig(), platform, manager.canUseInstance)) throw new Error('IM channel is unavailable');
+  };
+
+  ipcMain.handle(ImIpcChannel.ConfigGet, async () => {
     try {
       const config = getIMGatewayManager().getConfig();
       return { success: true, config };
@@ -13045,7 +13991,7 @@ if (!gotTheLock) {
   let imConfigRestartOnNextSettingsSave = false;
 
   const getCurrentImOpenClawConfigFingerprint = () => {
-    return createStableConfigFingerprint(getIMGatewayManager().getConfig());
+    return JSON.stringify(getIMGatewayManager().getConfig());
   };
 
   const ensureLastSyncedImOpenClawConfigFingerprint = (fallbackFingerprint?: string) => {
@@ -13057,36 +14003,27 @@ if (!gotTheLock) {
 
   const doImConfigSync = async (): Promise<IMConfigSyncResult> => {
     imConfigSyncRunning = true;
-    const forceRestart = imConfigSyncForceRestart;
     imConfigSyncForceRestart = false;
     try {
       const syncResult = await syncOpenClawConfig({
         reason: 'im-config-change',
-        restartGatewayIfRunning: true,
-        ...(forceRestart ? {} : {
-          imConfigRestartFingerprint: getCurrentImOpenClawConfigFingerprint(),
-        }),
+        restartGatewayIfRunning: false,
       });
       if (!syncResult.success) {
-        throw new Error(syncResult.error || 'OpenClaw config sync failed.');
+        throw new Error(syncResult.error || 'DSH IM channels sync failed.');
       }
       lastSyncedImOpenClawConfigFingerprint = getCurrentImOpenClawConfigFingerprint();
       imConfigRestartOnNextSettingsSave = false;
-      // After config sync, ensure the runtime adapter's WebSocket client
-      // is connected so channel events are received.
-      if (openClawRuntimeAdapter) {
-        try {
-          await openClawRuntimeAdapter.connectGatewayIfNeeded();
-        } catch (connectError) {
-          console.error('[IM] Failed to connect gateway client after config sync:', connectError);
-        }
-      }
+      void getIMGatewayManager()
+        .getStatusWithOpenClawRuntime()
+        .then(status => getIMGatewayManager().emit('statusChange', status))
+        .catch(() => {});
       return { success: true };
     } catch (error) {
       console.error('[IM] Config sync failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'OpenClaw config sync failed.',
+        error: error instanceof Error ? error.message : 'DSH IM channels sync failed.',
       };
     } finally {
       imConfigSyncRunning = false;
@@ -13140,10 +14077,7 @@ if (!gotTheLock) {
     if (options.markRestartOnSave) {
       imConfigRestartOnNextSettingsSave = true;
     }
-    const impactDecision = classifyImOpenClawConfigChange(previousFingerprint, nextFingerprint, {
-      forceRestart: options.restartGatewayIfRunning === true,
-    });
-    if (impactDecision.impact === OpenClawConfigImpact.None) {
+    if (previousFingerprint === nextFingerprint && !options.restartGatewayIfRunning) {
       return;
     }
 
@@ -13164,7 +14098,8 @@ if (!gotTheLock) {
     recordImOpenClawConfigMutation(previousFingerprint, nextFingerprint, options);
   };
 
-  ipcMain.handle('im:config:set', async (_event, config: Partial<IMGatewayConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.ConfigSet, async (_event, config: Partial<IMGatewayConfig>, options?: IMConfigSetOptions) => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       mutateImOpenClawConfig(() => {
         getIMGatewayManager().setConfig(config, {
@@ -13189,18 +14124,16 @@ if (!gotTheLock) {
   // Called from the global Settings Save button after IM fields have been
   // persisted locally without gateway sync.
   ipcMain.handle('im:config:sync', async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const nextFingerprint = getCurrentImOpenClawConfigFingerprint();
       const previousFingerprint = ensureLastSyncedImOpenClawConfigFingerprint(nextFingerprint);
-      const impactDecision = classifyImOpenClawConfigChange(previousFingerprint, nextFingerprint, {
-        forceRestart: imConfigRestartOnNextSettingsSave,
-      });
-      if (impactDecision.impact === OpenClawConfigImpact.None) {
+      if (previousFingerprint === nextFingerprint && !imConfigRestartOnNextSettingsSave) {
         lastSyncedImOpenClawConfigFingerprint = nextFingerprint;
         return { success: true, skipped: true };
       }
       const syncResult = await runImConfigSyncNow({
-        restartGatewayIfRunning: imConfigRestartOnNextSettingsSave,
+        restartGatewayIfRunning: false,
       });
       if (!syncResult.success) {
         return { success: false, error: syncResult.error };
@@ -13214,11 +14147,12 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:gateway:start', async (_event, platform: Platform) => {
+  ipcMain.handle(ImIpcChannel.GatewayStart, async (_event, platform: Platform) => {
     try {
+      assertImPlatformAccess(platform);
       // Persist enabled state
       const manager = getIMGatewayManager();
-      manager.setConfig({ [platform]: { enabled: true } });
+      if (!('instances' in manager.getConfig()[platform])) manager.setConfig({ [platform]: { enabled: true } });
       await manager.startGateway(platform);
       return { success: true };
     } catch (error) {
@@ -13229,11 +14163,12 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:gateway:stop', async (_event, platform: Platform) => {
+  ipcMain.handle(ImIpcChannel.GatewayStop, async (_event, platform: Platform) => {
     try {
+      assertImPlatformAccess(platform);
       // Persist disabled state
       const manager = getIMGatewayManager();
-      manager.setConfig({ [platform]: { enabled: false } });
+      if (!('instances' in manager.getConfig()[platform])) manager.setConfig({ [platform]: { enabled: false } });
       await manager.stopGateway(platform);
       return { success: true };
     } catch (error) {
@@ -13245,10 +14180,16 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(
-    'im:gateway:test',
+    ImIpcChannel.GatewayTest,
     async (_event, platform: Platform, configOverride?: Partial<IMGatewayConfig>) => {
       try {
-        const result = await getIMGatewayManager().testGateway(platform, configOverride);
+        const current = captureCoworkPermissionAccount();
+        const manager = getIMGatewayManager();
+        const selected = { [platform]: configOverride?.[platform] ?? manager.getConfig()[platform] };
+        assertImConnectivityAccess(platform, selected, manager.canUseInstance);
+        const result = await manager.testGateway(platform, selected);
+        if (!current()) throw new Error(t('authAccountChanged'));
+        assertImConnectivityAccess(platform, selected, manager.canUseInstance);
         return { success: true, result };
       } catch (error) {
         return {
@@ -13260,7 +14201,7 @@ if (!gotTheLock) {
   );
 
   // Weixin QR login
-  ipcMain.handle('im:weixin:qr-login-start', async () => {
+  ipcMain.handle(ImIpcChannel.WeixinQrLoginStart, async () => {
     try {
       const result = await getIMGatewayManager().weixinQrLoginStart();
       return { success: true, ...result };
@@ -13272,7 +14213,7 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:weixin:qr-login-wait', async (_event, sessionKey?: string) => {
+  ipcMain.handle(ImIpcChannel.WeixinQrLoginWait, async (_event, sessionKey?: string) => {
     try {
       const previousFingerprint = getCurrentImOpenClawConfigFingerprint();
       const result = await getIMGatewayManager().weixinQrLoginWait(sessionKey);
@@ -13292,10 +14233,17 @@ if (!gotTheLock) {
     }
   });
 
-  // POPO QR login
-  ipcMain.handle('im:popo:qr-login-start', async () => {
+  // Poll tokens return bot credentials, so their owner must still be the account that opened the QR code.
+  const popoLoginAttempts = new Map<string, { epoch: string; expiresAt: number }>();
+  ipcMain.handle(ImIpcChannel.PopoQrLoginStart, async () => {
     try {
+      const epoch = getRemoteAccountEpoch();
+      const now = Date.now();
+      for (const [token, attempt] of popoLoginAttempts) {
+        if (attempt.epoch !== epoch || attempt.expiresAt <= now) popoLoginAttempts.delete(token);
+      }
       const result = getIMGatewayManager().popoQrLoginStart();
+      popoLoginAttempts.set(result.taskToken, { epoch, expiresAt: now + result.timeoutMs });
       return { success: true, ...result };
     } catch (error) {
       return {
@@ -13305,9 +14253,13 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:popo:qr-login-poll', async (_event, taskToken: string) => {
+  ipcMain.handle(ImIpcChannel.PopoQrLoginPoll, async (_event, taskToken: string) => {
     try {
+      const attempt = popoLoginAttempts.get(taskToken);
+      if (!attempt || attempt.epoch !== getRemoteAccountEpoch() || attempt.expiresAt <= Date.now()) throw new Error('IM login expired');
       const result = await getIMGatewayManager().popoQrLoginPoll(taskToken);
+      if (attempt.epoch !== getRemoteAccountEpoch()) throw new Error('IM account changed');
+      if (result.success) popoLoginAttempts.delete(taskToken);
       return result;
     } catch (error) {
       return {
@@ -13317,7 +14269,8 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:popo:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.PopoInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_POPO_CONFIG: defaults } = await import('./im/types');
@@ -13326,7 +14279,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'POPO Bot',
       };
-      getIMGatewayManager().getIMStore().setPopoInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setPopoInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:popo:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13336,8 +14292,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:popo:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.PopoInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'popo', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deletePopoInstance(instanceId),
         {
@@ -13355,10 +14312,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:popo:instance:config:set', async (_event, instanceId: string, config: Record<string, unknown>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.PopoInstanceConfigSet, async (_event, instanceId: string, config: Record<string, unknown>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setPopoInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('popo', instanceId, config, () => manager.getIMStore().setPopoInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13374,10 +14332,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:status:get', async () => {
+  ipcMain.handle(ImIpcChannel.StatusGet, async () => {
     try {
       const status = await getIMGatewayManager().getStatusWithOpenClawRuntime();
-      return { success: true, status };
+      return { success: true, status: visibleImStatus(status, getIMGatewayManager().canUseInstance) };
     } catch (error) {
       return {
         success: false,
@@ -13410,11 +14368,11 @@ if (!gotTheLock) {
   });
 
   // Email: Test connection
-  ipcMain.handle('email:testConnection', async (event, { instanceId }: { instanceId: string }) => {
+  ipcMain.handle(ImIpcChannel.EmailTestConnection, async (event, { instanceId }: { instanceId: string }) => {
     try {
       const imManager = getIMGatewayManager();
-      const imStore = imManager.getIMStore();
-      const emailConfig = imStore.getEmailConfig();
+      assertImInstanceAccess(imManager.canUseInstance, 'email', instanceId);
+      const emailConfig = imManager.getConfig().email;
       const instance = emailConfig.instances.find(i => i.instanceId === instanceId);
 
       if (!instance) {
@@ -13479,9 +14437,10 @@ if (!gotTheLock) {
 
   // ---- Pairing IPC handlers ----
 
-  ipcMain.handle('im:pairing:list', async (_event, platform: string) => {
+  ipcMain.handle(ImIpcChannel.PairingList, async (_event, platform: string) => {
     try {
-      const stateDir = getOpenClawEngineManager().getStateDir();
+      assertImPlatformAccess(platform);
+      const stateDir = path.join(app.getPath('userData'), 'dsh-profile');
       const requests = listPairingRequests(platform, stateDir);
       const allowFrom = readAllowFromStore(platform, stateDir);
       return { success: true, requests, allowFrom };
@@ -13495,9 +14454,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:pairing:approve', async (_event, platform: string, code: string) => {
+  ipcMain.handle(ImIpcChannel.PairingApprove, async (_event, platform: string, code: string) => {
     try {
-      const stateDir = getOpenClawEngineManager().getStateDir();
+      assertImPlatformAccess(platform);
+      const stateDir = path.join(app.getPath('userData'), 'dsh-profile');
       const approved = approvePairingCode(platform, code, stateDir);
       if (!approved) {
         return { success: false, error: 'Pairing code not found or expired' };
@@ -13514,9 +14474,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:pairing:reject', async (_event, platform: string, code: string) => {
+  ipcMain.handle(ImIpcChannel.PairingReject, async (_event, platform: string, code: string) => {
     try {
-      const stateDir = getOpenClawEngineManager().getStateDir();
+      assertImPlatformAccess(platform);
+      const stateDir = path.join(app.getPath('userData'), 'dsh-profile');
       const rejected = rejectPairingRequest(platform, code, stateDir);
       if (!rejected) {
         return { success: false, error: 'Pairing code not found or expired' };
@@ -13531,7 +14492,8 @@ if (!gotTheLock) {
   });
 
   // DingTalk Multi-Instance handlers
-  ipcMain.handle('im:dingtalk:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.DingTalkInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_DINGTALK_OPENCLAW_CONFIG: defaults } = await import('./im/types');
@@ -13540,7 +14502,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'DingTalk Bot',
       };
-      getIMGatewayManager().getIMStore().setDingTalkInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setDingTalkInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:dingtalk:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13550,8 +14515,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:dingtalk:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.DingTalkInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'dingtalk', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteDingTalkInstance(instanceId),
         {
@@ -13569,10 +14535,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:dingtalk:instance:config:set', async (_event, instanceId: string, config: Partial<DingTalkInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.DingTalkInstanceConfigSet, async (_event, instanceId: string, config: Partial<DingTalkInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setDingTalkInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('dingtalk', instanceId, config, () => manager.getIMStore().setDingTalkInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13589,7 +14556,8 @@ if (!gotTheLock) {
   });
 
   // NIM Multi-Instance handlers
-  ipcMain.handle('im:nim:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.NimInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_NIM_OPENCLAW_CONFIG: defaults } = await import('./im/types');
@@ -13598,7 +14566,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'NIM Bot',
       };
-      getIMGatewayManager().getIMStore().setNimInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setNimInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:nim:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13608,8 +14579,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:nim:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.NimInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'nim', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteNimInstance(instanceId),
         {
@@ -13627,10 +14599,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:nim:instance:config:set', async (_event, instanceId: string, config: Partial<NimInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.NimInstanceConfigSet, async (_event, instanceId: string, config: Partial<NimInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setNimInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('nim', instanceId, config, () => manager.getIMStore().setNimInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13647,7 +14620,8 @@ if (!gotTheLock) {
   });
 
   // QQ Multi-Instance handlers
-  ipcMain.handle('im:qq:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.QQInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_QQ_CONFIG: defaults } = await import('./im/types');
@@ -13656,7 +14630,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'QQ Bot',
       };
-      getIMGatewayManager().getIMStore().setQQInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setQQInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:qq:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13666,8 +14643,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:qq:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.QQInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'qq', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteQQInstance(instanceId),
         {
@@ -13685,10 +14663,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:qq:instance:config:set', async (_event, instanceId: string, config: Partial<QQInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.QQInstanceConfigSet, async (_event, instanceId: string, config: Partial<QQInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setQQInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('qq', instanceId, config, () => manager.getIMStore().setQQInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13705,7 +14684,8 @@ if (!gotTheLock) {
   });
 
   // Feishu Multi-Instance handlers
-  ipcMain.handle('im:feishu:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.FeishuInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_FEISHU_OPENCLAW_CONFIG: defaults } = await import('./im/types');
@@ -13714,7 +14694,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'Feishu Bot',
       };
-      getIMGatewayManager().getIMStore().setFeishuInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setFeishuInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:feishu:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13724,8 +14707,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:feishu:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.FeishuInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'feishu', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteFeishuInstance(instanceId),
         {
@@ -13743,10 +14727,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:feishu:instance:config:set', async (_event, instanceId: string, config: Partial<FeishuInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.FeishuInstanceConfigSet, async (_event, instanceId: string, config: Partial<FeishuInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setFeishuInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('feishu', instanceId, config, () => manager.getIMStore().setFeishuInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13763,7 +14748,8 @@ if (!gotTheLock) {
   });
 
   // Email Multi-Instance handlers
-  ipcMain.handle('im:email:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.EmailInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_EMAIL_INSTANCE_CONFIG: defaults } = await import('./im/types');
@@ -13774,7 +14760,10 @@ if (!gotTheLock) {
         email: '',
         agentId: 'main',
       };
-      getIMGatewayManager().getIMStore().setEmailInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setEmailInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:email:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13785,7 +14774,8 @@ if (!gotTheLock) {
   });
 
   // WeCom Multi-Instance handlers
-  ipcMain.handle('im:wecom:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.WecomInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_WECOM_CONFIG: defaults } = await import('./im/types');
@@ -13794,7 +14784,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'WeCom Bot',
       };
-      getIMGatewayManager().getIMStore().setWecomInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setWecomInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:wecom:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13804,8 +14797,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:email:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.EmailInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'email', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteEmailInstance(instanceId),
         {
@@ -13823,8 +14817,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:wecom:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.WecomInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'wecom', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteWecomInstance(instanceId),
         {
@@ -13842,10 +14837,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:email:instance:config:set', async (_event, instanceId: string, config: Partial<EmailMultiInstanceConfig['instances'][number]>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.EmailInstanceConfigSet, async (_event, instanceId: string, config: Partial<EmailMultiInstanceConfig['instances'][number]>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setEmailInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('email', instanceId, config, () => manager.getIMStore().setEmailInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13861,10 +14857,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:wecom:instance:config:set', async (_event, instanceId: string, config: Partial<WecomInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.WecomInstanceConfigSet, async (_event, instanceId: string, config: Partial<WecomInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setWecomInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('wecom', instanceId, config, () => manager.getIMStore().setWecomInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13881,7 +14878,8 @@ if (!gotTheLock) {
   });
 
   // Telegram Multi-Instance handlers
-  ipcMain.handle('im:telegram:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.TelegramInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_TELEGRAM_OPENCLAW_CONFIG: defaults } = await import('./im/types');
@@ -13890,7 +14888,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'Telegram Bot',
       };
-      getIMGatewayManager().getIMStore().setTelegramInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setTelegramInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:telegram:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13900,8 +14901,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:telegram:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.TelegramInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'telegram', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteTelegramInstance(instanceId),
         {
@@ -13919,10 +14921,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:telegram:instance:config:set', async (_event, instanceId: string, config: Partial<TelegramInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.TelegramInstanceConfigSet, async (_event, instanceId: string, config: Partial<TelegramInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setTelegramInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('telegram', instanceId, config, () => manager.getIMStore().setTelegramInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -13939,7 +14942,8 @@ if (!gotTheLock) {
   });
 
   // Discord Multi-Instance handlers
-  ipcMain.handle('im:discord:instance:add', async (_event, name: string) => {
+  ipcMain.handle(ImIpcChannel.DiscordInstanceAdd, async (_event, name: string) => {
+    const bindRemoteSource = prepareImSourceBinding();
     try {
       const instanceId = crypto.randomUUID();
       const { DEFAULT_DISCORD_OPENCLAW_CONFIG: defaults } = await import('./im/types');
@@ -13948,7 +14952,10 @@ if (!gotTheLock) {
         instanceId,
         instanceName: name || 'Discord Bot',
       };
-      getIMGatewayManager().getIMStore().setDiscordInstanceConfig(instanceId, instance);
+      getStore().getDatabase().transaction(() => {
+        getIMGatewayManager().getIMStore().setDiscordInstanceConfig(instanceId, instance);
+        bindRemoteSource(`im:discord:${instanceId}`);
+      })();
       return { success: true, instance };
     } catch (error) {
       return {
@@ -13958,8 +14965,9 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:discord:instance:delete', async (_event, instanceId: string, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.DiscordInstanceDelete, async (_event, instanceId: string, options?: IMConfigSetOptions) => {
     try {
+      assertImInstanceAccess(getIMGatewayManager().canUseInstance, 'discord', instanceId);
       mutateImOpenClawConfig(
         () => getIMGatewayManager().getIMStore().deleteDiscordInstance(instanceId),
         {
@@ -13977,10 +14985,11 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle('im:discord:instance:config:set', async (_event, instanceId: string, config: Partial<DiscordInstanceConfig>, options?: IMConfigSetOptions) => {
+  ipcMain.handle(ImIpcChannel.DiscordInstanceConfigSet, async (_event, instanceId: string, config: Partial<DiscordInstanceConfig>, options?: IMConfigSetOptions) => {
     try {
+      const manager = getIMGatewayManager();
       mutateImOpenClawConfig(
-        () => getIMGatewayManager().getIMStore().setDiscordInstanceConfig(instanceId, config),
+        () => manager.saveInstanceConfig('discord', instanceId, config, () => manager.getIMStore().setDiscordInstanceConfig(instanceId, config)),
         {
           syncGateway: options?.syncGateway,
           restartGatewayIfRunning: options?.restartGatewayIfRunning,
@@ -14232,7 +15241,7 @@ if (!gotTheLock) {
 
   ipcMain.handle('get-recent-cwds', async (_event, limit?: number) => {
     const boundedLimit = limit ? Math.min(Math.max(limit, 1), 20) : 8;
-    return getCoworkStore().listRecentCwds(boundedLimit);
+    return getCoworkStore().listRecentCwds(boundedLimit, getCurrentRemoteOwner());
   });
 
   // Only reports whether a model is usable: the raw config carries API keys.
@@ -14387,17 +15396,20 @@ if (!gotTheLock) {
     '.avif': 'image/avif',
   };
   ipcMain.handle(
-    'dialog:readFileAsDataUrl',
+    DialogIpc.ReadFileAsDataUrl,
     async (
       _event,
       filePath?: string,
+      access?: ArtifactFileAccess,
     ): Promise<{ success: boolean; dataUrl?: string; error?: string }> => {
       try {
         if (typeof filePath !== 'string' || !filePath.trim()) {
           return { success: false, error: 'Missing file path' };
         }
         const resolvedPath = path.resolve(filePath.trim());
+        const lease = captureLibraryFileAccess(resolvedPath, access);
         const stat = await fs.promises.stat(resolvedPath);
+        lease.assertAllowed();
         if (!stat.isFile()) {
           return { success: false, error: 'Not a file' };
         }
@@ -14407,7 +15419,9 @@ if (!gotTheLock) {
             error: `File too large (max ${Math.floor(MAX_READ_AS_DATA_URL_BYTES / (1024 * 1024))}MB)`,
           };
         }
+        lease.assertAllowed();
         const buffer = await fs.promises.readFile(resolvedPath);
+        lease.assertAllowed();
         const ext = path.extname(resolvedPath).toLowerCase();
         const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream';
         const base64 = buffer.toString('base64');
@@ -14424,12 +15438,15 @@ if (!gotTheLock) {
 
   ipcMain.handle(
     DialogIpc.StatFile,
-    async (_event, filePath?: string): Promise<{ success: boolean; isFile?: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }> => {
+    async (_event, filePath?: string, access?: ArtifactFileAccess): Promise<{ success: boolean; isFile?: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }> => {
       try {
         if (typeof filePath !== 'string' || !filePath.trim()) {
           return { success: false, error: 'Missing file path' };
         }
-        const stat = await fs.promises.stat(path.resolve(filePath.trim()));
+        const resolvedPath = path.resolve(filePath.trim());
+        const lease = captureLibraryFileAccess(resolvedPath, access);
+        const stat = await fs.promises.stat(resolvedPath);
+        lease.assertAllowed();
         return {
           success: true,
           isFile: stat.isFile(),
@@ -14449,32 +15466,62 @@ if (!gotTheLock) {
   const MAX_READ_TEXT_FILE_BYTES = 2 * 1024 * 1024;
   ipcMain.handle(
     DialogIpc.ReadTextFile,
-    async (_event, filePath?: string): Promise<{ success: boolean; content?: string; size?: number; readBytes?: number; truncated?: boolean; error?: string }> => {
+    async (_event, filePath?: string, access?: ArtifactFileAccess, validateText?: boolean): Promise<{ success: boolean; content?: string; size?: number; readBytes?: number; validUtf8Text?: boolean; truncated?: boolean; error?: string }> => {
       try {
         if (typeof filePath !== 'string' || !filePath.trim()) {
           return { success: false, error: 'Missing file path' };
         }
         const resolvedPath = path.resolve(filePath.trim());
+        const lease = captureLibraryFileAccess(resolvedPath, access);
         const stat = await fs.promises.stat(resolvedPath);
+        lease.assertAllowed();
         if (!stat.isFile()) {
           return { success: false, error: 'Not a file' };
         }
 
         const truncated = stat.size > MAX_READ_TEXT_FILE_BYTES;
+        lease.assertAllowed();
         const handle = await fs.promises.open(resolvedPath, 'r');
         try {
           const bytesToRead = Math.min(stat.size, MAX_READ_TEXT_FILE_BYTES);
           const buffer = Buffer.alloc(bytesToRead);
           const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+          lease.assertAllowed();
+          const bytes = buffer.subarray(0, bytesRead);
+          let validUtf8Text: boolean | undefined;
+          if (validateText === true) {
+            validUtf8Text = false;
+            if (stat.size <= 200 * 1024 * 1024) {
+              const decoder = new TextDecoder('utf-8', { fatal: true });
+              const controls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
+              try {
+                let valid = !controls.test(decoder.decode(bytes, { stream: true }));
+                let offset = bytesRead;
+                const chunk = Buffer.alloc(Math.min(64 * 1024, stat.size - offset));
+                while (valid && offset < stat.size) {
+                  lease.assertAllowed();
+                  const read = await handle.read(chunk, 0, Math.min(stat.size - offset, chunk.length), offset);
+                  if (!read.bytesRead) break;
+                  valid = !controls.test(decoder.decode(chunk.subarray(0, read.bytesRead), { stream: true }));
+                  offset += read.bytesRead;
+                }
+                const after = await handle.stat();
+                validUtf8Text = valid && offset === stat.size && !controls.test(decoder.decode())
+                  && after.dev === stat.dev && after.ino === stat.ino && after.ctimeMs === stat.ctimeMs;
+              } catch { validUtf8Text = false; }
+            }
+          }
           return {
             success: true,
-            content: buffer.subarray(0, bytesRead).toString('utf8'),
+            content: bytes.toString('utf8'),
+            ...(validUtf8Text !== undefined ? { validUtf8Text } : {}),
             size: stat.size,
             readBytes: bytesRead,
             truncated,
           };
         } finally {
           await handle.close();
+          lease.assertAllowed();
         }
       } catch (error) {
         console.warn('[Dialog] failed to read text file:', error);
@@ -14491,13 +15538,16 @@ if (!gotTheLock) {
     async (
       event,
       filePath?: string,
+      access?: ArtifactFileAccess,
     ): Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }> => {
       try {
         if (typeof filePath !== 'string' || !filePath.trim()) {
           return { success: false, error: 'Missing file path' };
         }
         const resolvedPath = path.resolve(filePath.trim());
+        const lease = captureLibraryFileAccess(resolvedPath, access);
         const stat = await fs.promises.stat(resolvedPath);
+        lease.assertAllowed();
         if (!stat.isFile()) {
           return { success: false, error: 'Not a file' };
         }
@@ -14511,7 +15561,9 @@ if (!gotTheLock) {
         if (saveResult.canceled || !saveResult.filePath) {
           return { success: true, canceled: true };
         }
+        lease.assertAllowed();
         await fs.promises.copyFile(resolvedPath, saveResult.filePath);
+        lease.assertAllowed();
         return { success: true, canceled: false, path: saveResult.filePath };
       } catch (error) {
         console.warn('[Dialog] failed to save file copy:', error);
@@ -14620,10 +15672,12 @@ if (!gotTheLock) {
             retryable: false,
           };
         }
+        const lease = captureLibraryFileAccess(request.filePath, request.access);
         const dataUrl = await libraryThumbnailService.generate(request.filePath, {
           requestId: request.requestId,
           priority: request.priority,
         });
+        lease.assertAllowed();
         return { success: true, dataUrl };
       } catch (error) {
         const failure = getLibraryThumbnailFailureDetails(error);
@@ -14688,12 +15742,16 @@ if (!gotTheLock) {
   ipcMain.handle(ShellIpc.OpenPath, async (_event, filePath: string) => {
     try {
       const normalizedPath = normalizeWindowsShellPath(filePath);
+      captureLibraryFileAccess(normalizedPath);
       const result = await shell.openPath(normalizedPath);
       if (result) {
         return await getFailedShellPathStatus('open local path', normalizedPath, result);
       }
       return { success: true };
     } catch (error) {
+      if (error instanceof LibraryFileAccessError) {
+        return { success: false, error: error.message, reason: ShellOpenFailureReason.Unknown };
+      }
       const normalizedPath = normalizeWindowsShellPath(filePath);
       return await getFailedShellPathStatus(
         'open local path',
@@ -14706,6 +15764,7 @@ if (!gotTheLock) {
   ipcMain.handle(ShellIpc.ShowItemInFolder, async (_event, filePath: string) => {
     try {
       const normalizedPath = normalizeWindowsShellPath(filePath);
+      const lease = captureLibraryFileAccess(normalizedPath);
       try {
         await fs.promises.stat(normalizedPath);
       } catch (error) {
@@ -14716,6 +15775,7 @@ if (!gotTheLock) {
           reason: getFileAccessFailureReason(error),
         };
       }
+      lease.assertAllowed();
       shell.showItemInFolder(normalizedPath);
       return { success: true };
     } catch (error) {
@@ -14787,10 +15847,15 @@ if (!gotTheLock) {
   ipcMain.handle(ShellIpc.OpenPathWithApp, async (_event, filePath: string, appPath: string) => {
     const normalizedPath = normalizeWindowsShellPath(filePath);
     try {
+      const lease = captureLibraryFileAccess(normalizedPath);
       const { openFileWithApp } = await import('./shellApps');
+      lease.assertAllowed();
       await openFileWithApp(normalizedPath, appPath);
       return { success: true };
     } catch (error) {
+      if (error instanceof LibraryFileAccessError) {
+        return { success: false, error: error.message, reason: ShellOpenFailureReason.Unknown };
+      }
       return await getFailedShellPathStatus(
         'open local path with selected app',
         normalizedPath,
@@ -14838,6 +15903,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(ClipboardIpc.WriteImageFromFile, async (_event, filePath: string) => {
     try {
+      captureLibraryFileAccess(filePath);
       const image = nativeImage.createFromPath(filePath);
       if (image.isEmpty()) {
         return { success: false, error: 'Failed to read image file' };
@@ -14862,11 +15928,18 @@ if (!gotTheLock) {
     }
   });
 
-  registerAsrIpcHandlers({
+  const asrRealtimeWsOriginStripper = createAsrRealtimeWsOriginStripper();
+  const asrDeps = {
     getAuthTokens,
     fetchWithAuth,
     getServerApiBaseUrl,
-  });
+    onRealtimeSessionCreated: (wsUrl: string, webContentsId: number, expiresInSeconds?: number) => {
+      asrRealtimeWsOriginStripper.allow(wsUrl, webContentsId, expiresInSeconds);
+    },
+  };
+  createRealtimeAsrSessionForIm = (options?: AsrRealtimeSessionRequest) =>
+    createRealtimeAsrSession(asrDeps, options);
+  registerAsrIpcHandlers(asrDeps);
 
   const desktopLanguageClient = new CompanionLanguageClient({
     reportAnalytics: event => getMainLogReporter().report(event),
@@ -14892,13 +15965,23 @@ if (!gotTheLock) {
     getServerApiBaseUrl,
   });
 
-  registerMarkdownEditingHandlers(() => mainWindow);
-  officeEditing.register(() => mainWindow);
+  registerMarkdownEditingHandlers(() => mainWindow, captureLibraryFileAccess);
+  registerArtifactWorkspaceHandlers({
+    getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
+    capture: captureLibraryFileAccess,
+    getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
+  });
+  const wordPanel = registerWordPanelHandlers({
+    getWindow: () => mainWindow, capture: captureLibraryFileAccess, preload: path.join(__dirname, 'wordPanelPreload.js'),
+    pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
+  });
+  officeEditing.register(() => mainWindow, wordPanel, captureLibraryFileAccess);
 
   // ---- artifact file watching ----
   const artifactFileWatcher = new ArtifactFileWatcher<WebContents>({
     onChange: (filePath, owners) => {
       for (const owner of owners) {
+        try { captureLibraryFileAccess(filePath); } catch { continue; }
         if (!owner.isDestroyed()) owner.send(ArtifactPreviewIpc.FileChanged, { filePath });
       }
     },
@@ -14907,6 +15990,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(ArtifactPreviewIpc.WatchFile, (event, filePath: unknown) => {
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return;
+    try { captureLibraryFileAccess(filePath); } catch { return; }
     const owner = event.sender;
     if (!artifactFileWatchOwners.has(owner)) {
       artifactFileWatchOwners.add(owner);
@@ -14923,18 +16007,20 @@ if (!gotTheLock) {
     if (typeof filePath === 'string') artifactFileWatcher.unwatch(filePath, event.sender);
   });
 
-  ipcMain.handle(ArtifactPreviewIpc.CreateSession, async (_event, filePath: string) => {
+  ipcMain.handle(ArtifactPreviewIpc.CreateSession, async (_event, filePath: string, access?: ArtifactFileAccess) => {
     try {
-      const result = await createPreviewSession(filePath);
+      const lease = captureLibraryFileAccess(filePath, access);
+      const result = await createPreviewSession(filePath, lease.assertAllowed);
       return { success: true, ...result };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
     }
   });
 
-  ipcMain.handle(ArtifactPreviewIpc.CreateOfficeSession, async (_event, filePath: string) => {
+  ipcMain.handle(ArtifactPreviewIpc.CreateOfficeSession, async (_event, filePath: string, access?: ArtifactFileAccess) => {
     try {
-      const result = await createOfficePreviewSession(filePath);
+      const lease = captureLibraryFileAccess(filePath, access);
+      const result = await createOfficePreviewSession(filePath, lease.assertAllowed);
       return { success: true, ...result };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
@@ -15018,10 +16104,22 @@ if (!gotTheLock) {
   ipcMain.handle(
     LocalWebServicesIpc.List,
     async (_event, options?: ListLocalWebServicesOptions) => {
+      let ownDevServerPort: number | null = null;
+      if (isDev) {
+        try {
+          const parsed = new URL(DEV_SERVER_URL);
+          if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]') {
+            const parsedPort = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+            if (Number.isInteger(parsedPort) && parsedPort > 0) ownDevServerPort = parsedPort;
+          }
+        } catch {
+          ownDevServerPort = null;
+        }
+      }
       const preferredPorts = sanitizeLocalWebServicePorts(options?.preferredPorts);
-      const ports = Array.from(new Set([...preferredPorts, ...LOCAL_WEB_SERVICE_PORTS])).sort(
-        (a, b) => a - b,
-      );
+      const ports = Array.from(new Set([...preferredPorts, ...LOCAL_WEB_SERVICE_PORTS]))
+        .filter(port => port !== ownDevServerPort)
+        .sort((a, b) => a - b);
       const results = await Promise.all(ports.map(port => probeLocalWebService(port)));
       return results.filter((service): service is LocalWebService => service !== null);
     },
@@ -15045,7 +16143,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AppUpdateIpc.GetCompletedUpdate, async () => {
-    return { version: getAppUpdateCoordinator().consumeCompletedUpdateVersion() };
+    return getAppUpdateCoordinator().consumeCompletedUpdate();
   });
 
   // Installing quits the app, so the renderer asks before interrupting a
@@ -15362,11 +16460,18 @@ if (!gotTheLock) {
         return;
       }
 
+      // 跳过 Chromium 内置 PDF 查看器及其 chrome:// 资源，避免应用级 CSP 拦截 NativePdfSubRenderer
+      if (
+        details.url.startsWith('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/')
+        || details.url.startsWith('chrome://')
+      ) {
+        callback({ responseHeaders: details.responseHeaders });
+        return;
+      }
+
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5175';
-      const appDocumentUrl = isDev ? new URL(DEV_SERVER_URL).href
-        : pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
       // Local Word shaping needs WASM compilation, without enabling JavaScript eval.
-      const wordWasmSource = details.url === appDocumentUrl && details.webContentsId === mainWindow?.webContents.id
+      const wordWasmSource = wordPanel.isDocument(details.url, details.webContentsId)
         ? " 'wasm-unsafe-eval'" : '';
       const cspDirectives = [
         "default-src 'self'",
@@ -15422,7 +16527,7 @@ if (!gotTheLock) {
       ...(isMac
         ? {
             titleBarStyle: 'hiddenInset' as const,
-            trafficLightPosition: { x: 12, y: 20 },
+            trafficLightPosition: MAC_TRAFFIC_LIGHT_POSITION,
           }
         : isWindows
           ? {
@@ -15466,9 +16571,10 @@ if (!gotTheLock) {
     // 禁用窗口菜单
     mainWindow.setMenu(null);
     installEditContextMenu(mainWindow.webContents);
+    installMainWindowZoom(mainWindow, { isMac });
 
     // 处理 window.open 请求（企微 SDK 授权弹窗等）
-    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
       const safeUrl = openExternalSafe(url);
       if (!safeUrl.ok) {
         console.warn('[Shell] blocked window.open URL with unsupported protocol:', url);
@@ -15478,6 +16584,11 @@ if (!gotTheLock) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
+            ...(frameName === 'WecomAIBotAuthWindow' && {
+              parent: createdMainWindow,
+              modal: true,
+              show: true,
+            }),
             width: 950,
             height: 640,
             title: '企业微信授权',
@@ -15495,6 +16606,12 @@ if (!gotTheLock) {
     });
 
     mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+      const rawSrc = (params.src ?? '').trim();
+      const dshOrigin = dshBootstrap?.hostManager?.getStatus().origin ?? null;
+      const isDshEmbedWebview =
+        params.partition === DSH_ECOSYSTEM_PARTITION
+        && isAllowedDshEmbedWebviewUrl(rawSrc, dshOrigin);
+
       webPreferences.nodeIntegration = false;
       webPreferences.nodeIntegrationInSubFrames = false;
       webPreferences.contextIsolation = true;
@@ -15502,17 +16619,61 @@ if (!gotTheLock) {
       webPreferences.webSecurity = true;
       webPreferences.plugins = false;
       webPreferences.devTools = isDev;
-      webPreferences.partition = ArtifactBrowserPartition.Default;
       delete webPreferences.preload;
-      webPreferences.preload = BROWSER_ANNOTATION_PRELOAD_PATH;
 
-      params.partition = ArtifactBrowserPartition.Default;
-      params.allowpopups = 'false';
+      if (isDshEmbedWebview) {
+        webPreferences.partition = DSH_ECOSYSTEM_PARTITION;
+        webPreferences.preload = DSH_EMBED_CATALOG_PRELOAD_PATH;
+        params.partition = DSH_ECOSYSTEM_PARTITION;
+        params.allowpopups = 'true';
+      } else {
+        webPreferences.partition = ArtifactBrowserPartition.Default;
+        webPreferences.preload = BROWSER_ANNOTATION_PRELOAD_PATH;
+        params.partition = ArtifactBrowserPartition.Default;
+        // Keep allowpopups enabled so target="_blank" and window.open() reach
+        // guestWebContents.setWindowOpenHandler below, which always denies native
+        // windows and forwards valid http(s) URLs to open as a new browser tab.
+        params.allowpopups = 'true';
+      }
 
-      const src = (params.src ?? '').trim().toLowerCase();
+      const src = rawSrc.toLowerCase();
       if (src.startsWith('javascript:') || src.startsWith('data:') || src.startsWith('vbscript:')) {
         event.preventDefault();
       }
+    });
+
+    mainWindow.webContents.on('did-attach-webview', (_event, guestWebContents) => {
+      if (guestWebContents.session === session.fromPartition(DSH_ECOSYSTEM_PARTITION)) {
+        guestWebContents.ipc.on(SessionExtensionIpc.RuntimeCatalog, (ipcEvent, payload) => {
+          const dshOrigin = dshBootstrap?.hostManager?.getStatus().origin ?? null;
+          if (
+            !dshOrigin
+            || ipcEvent.sender !== guestWebContents
+            || ipcEvent.senderFrame !== guestWebContents.mainFrame
+            || !workbenchOriginMatches(guestWebContents.getURL(), dshOrigin)
+          ) {
+            return;
+          }
+          dshBootstrap?.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+        });
+        guestWebContents.setWindowOpenHandler(({ url }) => {
+          if (/^https?:\/\//i.test(url)) {
+            void shell.openExternal(url);
+          }
+          return { action: 'deny' };
+        });
+        guestWebContents.on('will-navigate', (navEvent, navUrl) => {
+          const dshOrigin = dshBootstrap?.hostManager?.getStatus().origin ?? null;
+          if (!isAllowedDshEmbedWebviewUrl(navUrl, dshOrigin)) {
+            navEvent.preventDefault();
+            if (/^https?:\/\//i.test(navUrl)) {
+              void shell.openExternal(navUrl);
+            }
+          }
+        });
+        return;
+      }
+      attachArtifactBrowserWindowOpenHandler(mainWindow.webContents, guestWebContents);
     });
 
     // 监听子窗口创建事件（企微授权弹窗安全限制）
@@ -15533,60 +16694,41 @@ if (!gotTheLock) {
 
     const markFirstFrameRendered = (source: string) => {
       hasRenderedFirstFrame = true;
+      releaseStartupHistory();
       if (pendingShowOnFirstFrame && mainWindow && !mainWindow.isDestroyed()) {
         pendingShowOnFirstFrame = false;
         focusMainWindow(`deferred activation (${source})`);
       }
     };
 
-    // Packaged builds keep the bounded watchdog for first launches delayed by
-    // antivirus scanning. Development uses an explicit-failure retry controller
-    // below so an actively loading Vite page is never cancelled by the watchdog.
-    const LOAD_WATCHDOG_DELAYS_MS = [30_000, 45_000, 60_000, 90_000];
-    let loadRecoveryAttempts = 0;
-    let loadWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const clearLoadWatchdog = () => {
-      if (loadWatchdogTimer) {
-        clearTimeout(loadWatchdogTimer);
-        loadWatchdogTimer = null;
-      }
-    };
-
-    const scheduleLoadWatchdog = () => {
-      clearLoadWatchdog();
-      const delay = LOAD_WATCHDOG_DELAYS_MS[
-        Math.min(loadRecoveryAttempts, LOAD_WATCHDOG_DELAYS_MS.length - 1)
-      ];
-      loadWatchdogTimer = setTimeout(() => {
-        loadWatchdogTimer = null;
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        if (hasRenderedFirstFrame) return;
-        if (!mainWindow.webContents.isLoadingMainFrame()) return;
-        if (loadRecoveryAttempts >= LOAD_WATCHDOG_DELAYS_MS.length) {
-          console.error(
-            `[Main] window still not loaded after ${loadRecoveryAttempts} reload attempts, giving up`,
-          );
-          return;
-        }
-        loadRecoveryAttempts++;
-        console.warn(
-          `[Main] window load watchdog: still loading after ${delay}ms, reload attempt ${loadRecoveryAttempts}/${LOAD_WATCHDOG_DELAYS_MS.length}`,
-        );
-        scheduleReload('load-watchdog');
-        scheduleLoadWatchdog();
-      }, delay);
-    };
-    if (!isDev) {
-      scheduleLoadWatchdog();
-    }
+    const packagedLoadRecovery = isDev ? null : createPackagedMainWindowLoadRecovery({
+      isTargetAvailable: () => !isQuitting && createdMainWindow === mainWindow && !createdMainWindow.isDestroyed(),
+      isLoadingMainFrame: () => createdMainWindow.webContents.isLoadingMainFrame(),
+      reloadDelayMs: windowReloadDelayMs,
+      reload: reason => scheduleReload(reason, createdMainWindow.webContents),
+    });
 
     // 兜底显示:首帧迟迟不来时,宁可让用户看到纯背景色的窗口,也不能看起来
     // "应用没打开"。开机自启保持仅托盘,不弹窗。
     const SHOW_FALLBACK_DELAY_MS = 10_000;
+    const READY_TO_SHOW_FALLBACK_DELAY_MS = 1_500;
+    const MainWindowReadySource = {
+      ReadyToShow: 'ready-to-show',
+      DidFinishLoadFallback: 'did-finish-load-fallback',
+    } as const;
+    type MainWindowReadySource = (typeof MainWindowReadySource)[keyof typeof MainWindowReadySource];
+    let hasCompletedInitialReady = false;
+    let readyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearReadyFallback = () => {
+      if (readyFallbackTimer) {
+        clearTimeout(readyFallbackTimer);
+        readyFallbackTimer = null;
+      }
+    };
     const showFallbackTimer = setTimeout(() => {
       if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isVisible() || hasRenderedFirstFrame) return;
+      // Development navigation has bounded recovery and a local error page.
+      if (isDev || mainWindow.isVisible() || hasCompletedInitialReady) return;
       if (isAutoLaunched()) return;
       console.warn(
         `[Main] window not ready after ${SHOW_FALLBACK_DELAY_MS}ms, showing it before first paint`,
@@ -15595,10 +16737,48 @@ if (!gotTheLock) {
       mainWindow.show();
     }, SHOW_FALLBACK_DELAY_MS);
 
+    const completeInitialReady = (source: MainWindowReadySource) => {
+      if (hasCompletedInitialReady) return;
+      hasCompletedInitialReady = true;
+      clearTimeout(showFallbackTimer);
+      clearReadyFallback();
+      if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+      if (source !== MainWindowReadySource.ReadyToShow) {
+        console.warn(`[Main] ready-to-show did not fire after did-finish-load, completing startup via ${source}`);
+      }
+      // 开机自启时不显示窗口，仅显示托盘图标
+      if (!isAutoLaunched() && !mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      markFirstFrameRendered(source);
+      // Initialize main-process i18n from stored language before creating UI elements.
+      const initLang = getStore().get<{ language?: string }>('app_config')?.language;
+      setLanguage(initLang === 'en' ? 'en' : 'zh');
+      // 窗口就绪后创建系统托盘
+      createTray(() => isQuitting ? null : mainWindow, {
+        isEnabled: () => desktopCompanionManager?.getState().preferences.enabled ?? false,
+        toggleEnabled: () => desktopCompanionManager?.setPreferences({
+          enabled: !desktopCompanionManager.getState().preferences.enabled,
+        }, CompanionAnalyticsSource.Tray),
+        openPanel: () => desktopCompanionManager?.togglePanel(),
+        isAuthGateBlocked,
+      });
+
+      // Start scheduler polling after the window is ready.
+      if (!isAuthGateBlocked()) {
+        try {
+          getCronJobService().startPolling();
+        } catch (err) {
+          console.warn('[Main] LobsterScheduler not available yet:', err);
+        }
+      }
+    };
+
     let hasOpenedDevelopmentTools = false;
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
           isTargetAvailable: () => !isQuitting && !createdMainWindow.isDestroyed(),
+          isWaitingForResponse: () => createdMainWindow.webContents.isWaitingForResponse(),
           loadDevelopmentUrl: () => createdMainWindow.loadURL(DEV_SERVER_URL),
           loadErrorPage: () => createdMainWindow.loadFile(
             path.join(__dirname, '../resources/error.html'),
@@ -15608,9 +16788,14 @@ if (!gotTheLock) {
 
     mainWindow.webContents.on('did-finish-load', () => {
       developmentLoadRecovery?.handleDidFinishLoad();
-      clearLoadWatchdog();
-      loadRecoveryAttempts = 0;
+      if (packagedLoadRecovery?.finished() === false) return;
       markFirstFrameRendered('did-finish-load');
+      if (!hasCompletedInitialReady && !readyFallbackTimer) {
+        readyFallbackTimer = setTimeout(() => {
+          readyFallbackTimer = null;
+          completeInitialReady(MainWindowReadySource.DidFinishLoadFallback);
+        }, READY_TO_SHOW_FALLBACK_DELAY_MS);
+      }
       if (
         shouldOpenDevTools
         && !hasOpenedDevelopmentTools
@@ -15620,10 +16805,10 @@ if (!gotTheLock) {
         createdMainWindow.webContents.openDevTools({ mode: 'detach', activate: false });
       }
       windowStatePersist.emitState();
-      if (openClawEngineManager && !mainWindow?.isDestroyed()) {
+      if (dshBootstrap && !mainWindow?.isDestroyed()) {
         mainWindow.webContents.send(
           OpenClawEngineIpc.OnProgress,
-          openClawEngineManager.getStatus(),
+          dshBootstrap.getEngineStatus(),
         );
       }
     });
@@ -15681,24 +16866,15 @@ if (!gotTheLock) {
           });
         } else {
           console.error('Page failed to load:', errorCode, errorDescription);
-          if (loadRecoveryAttempts >= LOAD_WATCHDOG_DELAYS_MS.length) return;
-          loadRecoveryAttempts++;
-          console.warn(
-            `[Main] retrying window load after failure (attempt ${loadRecoveryAttempts}/${LOAD_WATCHDOG_DELAYS_MS.length})`,
-          );
-          setTimeout(() => {
-            scheduleReload('did-fail-load');
-            scheduleLoadWatchdog();
-          }, 3_000);
+          packagedLoadRecovery?.failed();
         }
       },
     );
-    mainWindow.once('ready-to-show', () => {
-      developmentLoadRecovery?.handleFirstPaint();
-      clearLoadWatchdog();
-    });
+    mainWindow.webContents.on('did-navigate', () => packagedLoadRecovery?.progress('did-navigate'));
+    mainWindow.webContents.on('dom-ready', () => packagedLoadRecovery?.progress('dom-ready'));
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
+        packagedLoadRecovery?.start('did-start-navigation');
         isOpenSessionFromNotificationReady = false;
       }
       authCallbackRouter.handleNavigationStarted({ isMainFrame, isInPlace });
@@ -15707,6 +16883,7 @@ if (!gotTheLock) {
     if (isDev) {
       developmentLoadRecovery?.start();
     } else {
+      packagedLoadRecovery?.start('load-file');
       void createdMainWindow.loadFile(path.join(__dirname, '../dist/index.html')).catch(error => {
         console.error('[Main] failed to start loading the packaged renderer:', error);
       });
@@ -15715,8 +16892,9 @@ if (!gotTheLock) {
     // 当窗口关闭时，清除引用
     mainWindow.on('closed', () => {
       developmentLoadRecovery?.dispose();
-      clearLoadWatchdog();
+      packagedLoadRecovery?.dispose();
       clearTimeout(showFallbackTimer);
+      clearReadyFallback();
       windowStatePersist.cleanup();
       authCallbackRouter.markRendererUnavailable();
       isOpenSessionFromNotificationReady = false;
@@ -15728,56 +16906,8 @@ if (!gotTheLock) {
 
     // 等待内容加载完成后再显示窗口
     mainWindow.once('ready-to-show', () => {
-      clearTimeout(showFallbackTimer);
-      if (isQuitting) return;
-      // 开机自启时不显示窗口，仅显示托盘图标
-      if (!isAutoLaunched()) {
-        mainWindow?.show();
-      }
-      markFirstFrameRendered('ready-to-show');
-      // Initialize main-process i18n from stored language before creating UI elements.
-      const initLang = getStore().get<{ language?: string }>('app_config')?.language;
-      setLanguage(initLang === 'en' ? 'en' : 'zh');
-      // 窗口就绪后创建系统托盘
-      createTray(() => isQuitting ? null : mainWindow, {
-        isEnabled: () => desktopCompanionManager?.getState().preferences.enabled ?? false,
-        toggleEnabled: () => desktopCompanionManager?.setPreferences({
-          enabled: !desktopCompanionManager.getState().preferences.enabled,
-        }, CompanionAnalyticsSource.Tray),
-        openPanel: () => desktopCompanionManager?.togglePanel(),
-      });
-
-      // Start cron polling after the window is ready.
-      (async () => {
-        try {
-          getCronJobService().startPolling();
-        } catch (err) {
-          console.warn(
-            '[Main] CronJobService not available yet, will start polling when OpenClaw is ready:',
-            err,
-          );
-        }
-
-        // One-time migration: move tasks from legacy SQLite tables to OpenClaw gateway.
-        migrateScheduledTasksToOpenclaw({
-          db: getStore().getDatabase(),
-          getKv: key => getStore().get(key),
-          setKv: (key, value) => getStore().set(key, value),
-          cronJobService: getCronJobService(),
-        }).catch(err => {
-          console.warn('[Main] Scheduled tasks migration failed:', err);
-        });
-
-        // One-time migration: copy legacy run history to OpenClaw cron/runs/ JSONL files.
-        migrateScheduledTaskRunsToOpenclaw({
-          db: getStore().getDatabase(),
-          getKv: key => getStore().get(key),
-          setKv: (key, value) => getStore().set(key, value),
-          openclawStateDir: getOpenClawEngineManager().getStateDir(),
-        }).catch(err => {
-          console.warn('[Main] Scheduled task run history migration failed:', err);
-        });
-      })();
+      developmentLoadRecovery?.handleFirstPaint();
+      if (packagedLoadRecovery?.finished() !== false) completeInitialReady(MainWindowReadySource.ReadyToShow);
     });
   };
 
@@ -15792,168 +16922,6 @@ if (!gotTheLock) {
   let isCleanupFinished = false;
   let isCleanupInProgress = false;
 
-  const escapeDataMigrationHtml = (value: string): string => value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-
-  const showDataMigrationRestoreProgressWindow = async (): Promise<void> => {
-    if (dataMigrationRestoreWindow && !dataMigrationRestoreWindow.isDestroyed()) {
-      dataMigrationRestoreWindow.show();
-      dataMigrationRestoreWindow.focus();
-      return;
-    }
-
-    const dark = nativeTheme.shouldUseDarkColors;
-    const windowTitle = t('dataMigrationRestoreProgressTitle');
-    const title = escapeDataMigrationHtml(windowTitle);
-    const desc = escapeDataMigrationHtml(t('dataMigrationRestoreProgressDesc'));
-    const warning = escapeDataMigrationHtml(t('dataMigrationRestoreProgressWarning'));
-    const background = dark ? '#111827' : '#f8fafc';
-    const surface = dark ? '#1f2937' : '#ffffff';
-    const foreground = dark ? '#f9fafb' : '#111827';
-    const secondary = dark ? '#d1d5db' : '#4b5563';
-    const border = dark ? '#374151' : '#e5e7eb';
-    const primary = '#2563eb';
-    const html = `<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
-  <title>${title}</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: ${background};
-      color: ${foreground};
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    .panel {
-      width: min(360px, calc(100vw - 40px));
-      border: 1px solid ${border};
-      border-radius: 14px;
-      background: ${surface};
-      padding: 28px 24px;
-      text-align: center;
-      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.18);
-    }
-    .spinner {
-      width: 42px;
-      height: 42px;
-      margin: 0 auto 18px;
-      border-radius: 999px;
-      border: 4px solid rgba(37, 99, 235, 0.18);
-      border-top-color: ${primary};
-      animation: spin 0.9s linear infinite;
-    }
-    h1 {
-      margin: 0;
-      font-size: 17px;
-      line-height: 1.4;
-      font-weight: 650;
-    }
-    p {
-      margin: 12px 0 0;
-      color: ${secondary};
-      font-size: 13px;
-      line-height: 1.65;
-    }
-    .warning {
-      margin-top: 18px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      background: rgba(245, 158, 11, 0.12);
-      color: ${dark ? '#fde68a' : '#92400e'};
-      text-align: left;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-  </style>
-</head>
-<body>
-  <main class="panel">
-    <div class="spinner" aria-hidden="true"></div>
-    <h1>${title}</h1>
-    <p>${desc}</p>
-    <p class="warning">${warning}</p>
-  </main>
-</body>
-</html>`;
-
-    const progressWindow = new BrowserWindow({
-      width: 440,
-      height: 300,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      show: false,
-      title: windowTitle,
-      autoHideMenuBar: true,
-      backgroundColor: background,
-      webPreferences: {
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-        partition: `data-migration-restore-${Date.now()}`,
-      },
-    });
-    dataMigrationRestoreWindow = progressWindow;
-    progressWindow.setMenu(null);
-    progressWindow.on('closed', () => {
-      if (dataMigrationRestoreWindow === progressWindow) {
-        dataMigrationRestoreWindow = null;
-      }
-    });
-
-    try {
-      await progressWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
-    } catch (error) {
-      console.warn('[DataMigration] failed to load restore progress window:', error);
-    }
-    if (!progressWindow.isDestroyed()) {
-      progressWindow.show();
-      progressWindow.focus();
-    }
-  };
-
-  const releaseRendererWindowsForDataMigrationRestore = async (): Promise<void> => {
-    const windows = BrowserWindow.getAllWindows()
-      .filter(win => !win.isDestroyed() && win !== dataMigrationRestoreWindow);
-    if (windows.length === 0) {
-      return;
-    }
-
-    console.log(`[DataMigration] closing ${windows.length} renderer window(s) before restore.`);
-    await Promise.all(windows.map(win => new Promise<void>(resolve => {
-      let resolved = false;
-      let timeout: ReturnType<typeof setTimeout> | null = null;
-      const finish = () => {
-        if (resolved) return;
-        resolved = true;
-        if (timeout) clearTimeout(timeout);
-        resolve();
-      };
-      timeout = setTimeout(finish, 3_000);
-      win.once('closed', finish);
-      try {
-        win.destroy();
-      } catch (error) {
-        console.warn('[DataMigration] failed to destroy renderer window before restore:', error);
-        finish();
-      }
-    })));
-
-    // Give Chromium a short window to release LevelDB handles such as Local Storage on Windows.
-    await new Promise(resolve => { setTimeout(resolve, 500); });
-  };
-
   // Read by the quit watchdog to report which cleanup step was in flight when
   // it had to force-exit.
   let currentAppCleanupStep = 'not-started';
@@ -15964,6 +16932,35 @@ if (!gotTheLock) {
   ): Promise<void> => {
     const cleanupStartedAt = Date.now();
     console.log(`[Main] App cleanup started for ${reason}`);
+    remoteBridge?.beginShutdown();
+    mobileAccountFence.dispose();
+    remoteStartupReady = false;
+    remoteInitialization.dispose();
+    remoteSettingsController?.dispose();
+    const quittingSessions = coworkEngineRouter?.getActiveSessionIds() ?? [];
+    const confirmStops = reason === 'quit' && !options.requireGatewayStopped;
+    if (confirmStops) {
+      for (const id of quittingSessions) {
+        try { remoteSessionCommands?.recovery.rememberStop(id); }
+        catch (error) { console.warn('[RemoteControl] Could not persist shutdown stop intent', error); }
+      }
+      remoteBridge?.prioritizeRunUpdates(quittingSessions);
+    }
+    const gcStopped = remoteLocalGc?.stop().catch(error => console.warn('[RemoteGc] Interrupted cleanup', error));
+    const finishRemoteShutdown = async () => {
+      try {
+        coworkEngineRouter?.stopAllSessions();
+        if (confirmStops && quittingSessions.length) await remoteSessionCommands?.recovery.finishShutdown(quittingSessions, 1500);
+      } finally {
+        remoteSessionCommands?.recovery.dispose();
+        const stopped = remoteBridge?.dispose();
+        disposeRemoteSecurity?.();
+        remoteNetworkTransport.dispose();
+        await stopped;
+        remotePerformance.stop();
+      }
+    };
+    void remoteTelemetryRuntime?.dispose();
     currentAppCleanupStep = 'sync-teardown';
     // Tear down companion windows, shortcut and monitors before the first await
     // so nothing re-shows a window that hideAppWindowsForQuit() just hid.
@@ -15973,6 +16970,8 @@ if (!gotTheLock) {
     messageSpeechController = null;
     skillManager?.stopWatching();
     cancelAllMcpOAuthLogins();
+    void neteaseMailDesktop.connection.cancelAuthorization();
+    neteaseMailDesktop.host.invalidate();
     stopMediaPollTimer();
     pendingMediaTasks.clear();
     mediaTaskOwnerById.clear();
@@ -15982,11 +16981,11 @@ if (!gotTheLock) {
     mediaStatusPollCounts.clear();
     const browserHost = agentBrowserHost;
     agentBrowserHost = null;
-    // dsh is a plain child process, so nothing stops it when this process
-    // exits, and app.exit() below skips the `will-quit` hook its manager
-    // relies on. Signal it now so its own shutdown overlaps the steps below.
-    const dshStopped = stopDshFeatureRuntimes().catch(error => {
-      console.error('[DSH] Failed to stop the runtime on quit:', error);
+    await finishRemoteShutdown().catch(error => console.warn('[RemoteControl] Shutdown reconciliation deferred', error));
+    // Stop the primary DSH host child process in parallel with local cleanup.
+    const dshStopped = dshBootstrap?.stop().then((): null => null, error => {
+      console.error('[DSH] Failed to stop DSH host:', error);
+      return { error };
     });
 
     if (browserHost) {
@@ -15995,26 +16994,17 @@ if (!gotTheLock) {
         console.error('[AgentBrowserHost] Failed to flush persistent browser storage on quit:', error);
       });
     }
-
-    // Stop Cowork sessions without blocking shutdown.
-    if (coworkEngineRouter) {
-      console.log('[Main] Stopping cowork sessions...');
-      coworkEngineRouter.stopAllSessions();
-    }
-    if (openClawRuntimeAdapter) {
-      openClawRuntimeAdapter.disconnectGatewayClient();
+    if (externalBrowserHost) {
+      currentAppCleanupStep = 'external-browser';
+      await externalBrowserHost.dispose().catch(error => {
+        console.warn('[ExternalBrowserHost] Could not close on quit:', error);
+      });
+      externalBrowserHost = null;
     }
 
-    // Stop skill services.
-    currentAppCleanupStep = 'skill-services';
-    const skillServices = getSkillServiceManager();
-    await skillServices.stopAll();
+    // Dispose hidden in-app web search page.
+    currentAppCleanupStep = 'web-search-host';
     webSearchHost?.dispose();
-    try {
-      removeWebSearchBridgeFile(getWebSearchBridgeFilePath(app.getPath('userData')));
-    } catch (error) {
-      console.warn('[WebSearchHost] Failed to remove the search bridge endpoint file:', error);
-    }
 
     // Stop all IM gateways gracefully.
     if (imGatewayManager) {
@@ -16024,18 +17014,9 @@ if (!gotTheLock) {
       });
     }
 
-    // Stop the gateway before closing the local HTTP proxies below: the
-    // gateway is their client, and closing a server first would leave it
-    // draining the gateway's keep-alive sockets.
-    if (openClawEngineManager) {
-      currentAppCleanupStep = 'openclaw-gateway';
-      await openClawEngineManager.stopGateway().catch(error => {
-        console.error('[OpenClaw] Failed to stop gateway on quit:', error);
-        // A restore replaces gateway state. Never write over it while an old
-        // process still owns it, even if ordinary app exit is best-effort.
-        if (options.requireGatewayStopped) throw error;
-      });
-    }
+    currentAppCleanupStep = 'dsh-runtime';
+    const stopFailure = await dshStopped;
+    if (stopFailure && options.requireGatewayStopped) throw stopFailure.error;
 
     currentAppCleanupStep = 'copilot-loopback-proxy';
     await stopCopilotLoopbackProxy().catch(error => {
@@ -16047,10 +17028,7 @@ if (!gotTheLock) {
       console.error('[HtmlPreviewServer] Failed to stop:', error);
     });
 
-    stopOpenClawTokenProxy();
-
-    currentAppCleanupStep = 'dsh-runtime';
-    await dshStopped;
+    stopModelAuthProxy();
 
     // Stop the cron job polling
     currentAppCleanupStep = 'cron-and-store';
@@ -16060,17 +17038,29 @@ if (!gotTheLock) {
       // CronJobService may not have been initialized — safe to ignore.
     }
 
-    sqliteBackupManager?.stopPeriodicBackupLoop();
     unsubscribeLibrarySessionChanges?.();
     unsubscribeLibrarySessionChanges = null;
     libraryIndexService?.stop();
     libraryThumbnailRenderer.dispose();
 
+    // A restored core must never share an open projection or history sidecar from the displaced profile.
+    await gcStopped;
+    await coworkStore?.remote.closeSynchronization();
     // Close the SQLite database to flush the WAL and release the file lock.
     try {
+      if (reason === 'quit' && coworkStore) {
+        runPendingSqliteVacuum(coworkStore.remote.db);
+      }
       getStore().close();
     } catch {
       // Store may not have been initialized — safe to ignore.
+    }
+
+    // Ensure workspaces/memory-fts.sqlite WAL handle is also closed before exit or restore.
+    try {
+      dshBootstrap?.memoryService.close();
+    } catch {
+      // Memory service may not have been initialized or already closed — safe to ignore.
     }
 
     // Destroyed last so the tray icon keeps reflecting that the process is
@@ -16233,6 +17223,7 @@ if (!gotTheLock) {
           : undefined,
     });
     protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, {
+      captureAccess: captureLibraryFileAccess,
       resolveThumbnail: (filePath, stat, edge, fit) => localImageThumbnails.resolve(filePath, stat, edge, fit),
     }));
     setTimeout(() => {
@@ -16242,12 +17233,51 @@ if (!gotTheLock) {
     }, 60_000);
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
+    profiler.mark('legacyOpenClawMigrationV2');
+    runPreBootLegacyOpenClawMigration({
+      userDataDir: app.getPath('userData'),
+      sqlitePath: path.join(app.getPath('userData'), DB_FILENAME),
+    });
+    profiler.measure('legacyOpenClawMigrationV2');
+
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');
     store = await initStore();
+    refreshEndpointsTestMode(store);
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+    // Resolve and persist the durable installation auth access policy BEFORE
+    // startup writes keyfrom_attribution, enterprise_config, or auto-launch
+    // keys, so fresh installs are accurately classified as login_required.
+    const authAccessPolicyResult = resolveAndPersistAuthAccessPolicy(
+      store.getDatabase(),
+      store,
+      { userDataDir: app.getPath('userData') },
+    );
+    resolvedAuthAccessPolicy = authAccessPolicyResult.policy;
+    const cloudSyncDefaultPolicyResult = resolveAndPersistCloudSyncDefaultPolicy(
+      store.getDatabase(),
+      store,
+      { userDataDir: app.getPath('userData'), authAccessPolicyResult },
+    );
+    resolvedCloudSyncDefaultPolicy = cloudSyncDefaultPolicyResult.policy;
+    resolveAndPersistScheduledTaskRetentionPolicy(store.getDatabase(), {
+      userDataDir: app.getPath('userData'),
+      authAccessPolicyResult,
+      cloudSyncDefaultPolicyResult,
+    });
+    if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) {
+      await recoverStartupHistory(store.getDatabase(), {
+        appData: app.getPath('appData'), userData: app.getPath('userData'), cipher: safeStorage,
+        owner: getCurrentRemoteOwner, route: getServerApiBaseUrl,
+        authAccessPolicy: resolvedAuthAccessPolicy, cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
+      }).catch(error => console.warn('[RemoteSecurity] Startup history recovery deferred', error));
+    }
+    initializeSessionExecutionCore();
+    initializeRemoteControl();
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());
+    libraryFileAccess = new LibraryFileAccessPolicy(libraryLocalStore, getCurrentRemoteOwner,
+      () => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`);
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);
@@ -16266,6 +17296,9 @@ if (!gotTheLock) {
     });
     registerLibraryIpcHandlers({
       localStore: libraryLocalStore,
+      fileAccess: libraryFileAccess,
+      getFavoriteOwnerKey: () => getCurrentMediaAccountScope()?.ownerAccountKey ?? null,
+      getOwner: getCurrentRemoteOwner,
       indexService: libraryIndexService,
       getServerApiBaseUrl,
       fetchWithAuth: (url, options) => {
@@ -16273,30 +17306,8 @@ if (!gotTheLock) {
         return scopedFetch(url, options);
       },
     });
-    libraryIndexService.start();
-
-    reclaimOrphanedDshRuntimesOnStartup();
-
-    // Dev/E2E convenience: boot the dsh engine once the app is ready and the
-    // store can answer provider queries, so app-level checks can assert
-    // readiness from logs without driving the settings UI.
-    if (process.env.LOBSTERAI_DSH_AUTOSTART === '1') {
-      ensureDshEngineReady()
-        .then(url => console.log(`[DSH] Autostart ready at ${url}`))
-        .catch(error => console.error('[DSH] Autostart failed', error));
-    }
 
     initializeKeyfromAttribution(store);
-    refreshEndpointsTestMode(store);
-
-    startUninstallAnalytics({
-      isPackaged: app.isPackaged,
-      platform: process.platform,
-      executablePath: app.getPath('exe'),
-      userDataPath: app.getPath('userData'),
-      store,
-      captureContext: () => getMainLogReporter().captureContext(),
-    });
 
     // Background persistence services require the initialized store and restored endpoints.
     const usageTitleSync = new UsageTitleSync({
@@ -16313,71 +17324,63 @@ if (!gotTheLock) {
         signal: AbortSignal.timeout(10_000),
       }),
     });
-    usageTitleSync.start();
-    app.once('before-quit', () => usageTitleSync.stop());
+    processMemoryMonitor = createProcessMemoryMonitor({
+      getAppMetrics: () => app.getAppMetrics(),
+      getDshMemoryStats: () => dshBootstrap?.hostManager.getRuntimeMemoryStats() ?? Promise.resolve(null),
+      getDshTreeMemory: readProcessTreeMemory,
+      getMainDiagnostics: () => {
+        const adapterCounts = dshBootstrap?.runtimeAdapter.getDiagnosticCounts() ?? {};
+        let dshStreams = 0;
+        let dshQueuedFrames = 0;
+        try {
+          if (dshBootstrap?.hostManager.isReady()) {
+            const clientCounts = dshBootstrap.hostManager.getClient().getDiagnosticCounts();
+            dshStreams = clientCounts.activeStreams;
+            dshQueuedFrames = clientCounts.queuedFrames;
+          }
+        } catch {
+          // Host client may have closed concurrently.
+        }
+        return {
+          ...adapterCounts,
+          dshStreams,
+          dshQueuedFrames,
+          pendingMediaTasks: pendingMediaTasks.size,
+          windows: BrowserWindow.getAllWindows().length,
+        };
+      },
+      onHighWatermark: () => {
+        dshBootstrap?.hostManager.invalidatePluginModelsCache();
+      },
+      getSampleKey: () => getStore().get<string>(LogReporterStoreKey.InstallationUuid) ?? null,
+      report: event => getMainLogReporter().report(event),
+    });
+    processMemoryMonitor.start();
+    app.once('before-quit', () => {
+      processMemoryMonitor?.stop();
+      usageTitleSync.stop();
+      capabilityUsageStore?.flush();
+    });
     configureNativeUsageSessionTitleResolver((sessionKey, jobId) => {
+      const agentMatch = /^agent:([^:]+):/.exec(sessionKey);
       const sessionId = getCoworkStore().getSessionIdByScheduledTaskId(
-        jobId, extractAgentIdFromKey(sessionKey) ?? DEFAULT_MANAGED_AGENT_ID,
+        jobId, agentMatch?.[1] ?? AgentId.Main, getCurrentRemoteOwner(),
       );
-      return sessionId ? getCoworkStore().getSession(sessionId)?.title : undefined;
+      return sessionId && canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId)?.title : undefined;
     });
     configureUsageTitleReporter((sessionId, reportedTitle) => {
+      if (!isNativeUsageSessionId(sessionId) && !canViewCoworkSession(sessionId)) return;
       const title = reportedTitle ?? getCoworkStore().getSession(sessionId)?.title;
       if (!title) return;
       try { usageTitleSync.enqueue(sessionId, title); }
       catch { console.warn('[UsageTitle] could not persist pending title.'); }
     });
 
-    // Older builds kept request bodies inline in the intent index; compact it before any window
-    // opens so the one-time cost is not paid during a recovery tick while the user is typing.
-    try { getMediaTaskStore().intents(); }
-    catch (error) { console.warn('[MediaGeneration] Media intent index compaction failed:', error); }
-    // Same for task records whose saved assets older builds kept as inline images.
-    try { getMediaTaskStore().tasks(); }
-    catch (error) { console.warn('[MediaGeneration] Media task index compaction failed:', error); }
-    // Message rows from older builds hold generated images inline; rewrite them once, in the
-    // background, after startup work has settled. Progress is kept, so quitting only pauses it.
-    const MEDIA_METADATA_MIGRATION_IDLE_SECONDS = 3;
-    let mediaMetadataMigrationStopped = false;
-    app.once('before-quit', () => { mediaMetadataMigrationStopped = true; });
-    setTimeout(() => {
-      const startedAt = Date.now();
-      void migrateInlineMediaMetadata({
-        db: getStore().getDatabase(),
-        kv: getStore(),
-        recoveryDirectory: sessionId => path.join(app.getPath('userData'), 'generated-images', sessionId),
-        isIdle: () => powerMonitor.getSystemIdleTime() >= MEDIA_METADATA_MIGRATION_IDLE_SECONDS,
-        shouldStop: () => mediaMetadataMigrationStopped,
-      }).then((result) => {
-        if (result.compactedRows === 0 && result.skippedRows === 0) return;
-        console.log(`[MediaGeneration] compacted inline media in stored messages: ${result.compactedRows} rows, ${(result.bytesBefore / 1e6).toFixed(1)}MB -> ${(result.bytesAfter / 1e6).toFixed(1)}MB, ${result.rescuedImages} images restored to the recovery directory, ${result.skippedRows} rows left as-is, ${result.done ? 'finished' : 'paused'} after ${Date.now() - startedAt}ms.`);
-      }).catch(error => console.warn('[MediaGeneration] Stored message media compaction failed:', error));
-    }, 15_000);
-    let mediaRecoveryInFlight = false;
-    const mediaRecoveryTimer = setInterval(() => {
-      if (mediaRecoveryInFlight) return;
-      mediaRecoveryInFlight = true;
-      void recoverMediaTasks().catch(error => console.warn('[MediaGeneration] Recovery failed:', error))
-        .finally(() => { mediaRecoveryInFlight = false; });
-    }, 15_000);
-    app.once('before-quit', () => clearInterval(mediaRecoveryTimer));
-
-    sqliteBackupManager = new SqliteBackupManager(app.getPath('userData'));
-
-    const startSqliteBackupLoop = async (): Promise<void> => {
-      if (!sqliteBackupManager) return;
-      await sqliteBackupManager.startPeriodicBackupLoop(() => getStore().getDatabase());
-    };
-
-    const stopSqliteBackupLoop = (): void => {
-      sqliteBackupManager?.stopPeriodicBackupLoop();
-    };
-
-    if (getSqliteAutoBackupEnabledFromConfig(getStore().get<AppConfigSettings>('app_config'))) {
-      await startSqliteBackupLoop().catch(error => {
-        console.error('[SqliteBackup] Failed to start periodic backup loop:', error);
-      });
-    }
+    // Restore legacy media preferences synchronously (fast SQLite read).
+    const database = getStore().getDatabase();
+    const legacyKeys = database.prepare('SELECT key FROM kv WHERE key GLOB ?')
+      .all(MediaDefaultsProtocol.LegacyKey + ':*') as Array<{ key: string }>;
+    mediaDefaults.migrateLegacyPreferences(legacyKeys.map(row => row.key));
 
     // Defensive recovery: app may be force-closed during execution and leave
     // stale running flags in DB. Normalize them on startup.
@@ -16394,6 +17397,7 @@ if (!gotTheLock) {
     // gets a fresh token without blocking.
 
     setAuthTokensGetter(() => {
+      if (!remoteCredentialsAllowed) return null;
       const tokens = getAuthTokens();
       if (!tokens) return null;
       // Check if accessToken is close to expiry and trigger background refresh
@@ -16411,6 +17415,30 @@ if (!gotTheLock) {
       return tokens;
     });
     setServerBaseUrlGetter(() => getServerApiBaseUrl());
+
+    // Hydrate cached server models & quota gate synchronously from SQLite (<2ms)
+    // so window creation and DSH boot never wait on remote HTTPS round trips.
+    if (getAuthTokens()) {
+      const cachedAuthUser = getAuthUser();
+      const persistedStartupAuth = readStartupAuthCache(
+        getStore(),
+        extractAuthCacheUserId(cachedAuthUser),
+      );
+      if (persistedStartupAuth) {
+        if (persistedStartupAuth.subscriptionStatus) {
+          cachedSubscriptionStatus = persistedStartupAuth.subscriptionStatus;
+        }
+        if (typeof persistedStartupAuth.mediaGenerationEntitled === 'boolean') {
+          cachedMediaGenerationEntitled = persistedStartupAuth.mediaGenerationEntitled;
+        }
+        if (Array.isArray(persistedStartupAuth.serverModels) && persistedStartupAuth.serverModels.length > 0) {
+          updateServerModelMetadataFromResponse(persistedStartupAuth.serverModels);
+          console.log(
+            `[Main] startup cache hydrated ${persistedStartupAuth.serverModels.length} server model(s) from SQLite`,
+          );
+        }
+      }
+    }
 
     // Initialize Copilot token manager and restore token state if available
     initCopilotTokenManager(getStore);
@@ -16433,12 +17461,12 @@ if (!gotTheLock) {
         });
     }
 
-    // Start the lightweight token proxy before OpenClaw config sync so that
-    // lobsterai-server provider can use the proxy URL in its config.
-    profiler.mark('openClawTokenProxy');
+    // Start the unified model auth proxy before DSH starts so LobsterAI Plan,
+    // Copilot, Codex OAuth, and xAI OAuth route through loopback `/v1/<provider>`.
+    profiler.mark('modelAuthProxy');
     try {
-      const tokenProxy = await startOpenClawTokenProxy({
-        getAuthTokens,
+      const tokenProxy = await startModelAuthProxy({
+        getAuthTokens: () => remoteCredentialsAllowed ? getAuthTokens() : null,
         refreshToken: reason => authSessionManager.refresh(reason),
         getServerBaseUrl: getServerApiBaseUrl,
         getAccountContextHeaders: getEnterpriseAccountHeaders,
@@ -16448,6 +17476,12 @@ if (!gotTheLock) {
           void coworkTurnUsageService?.refreshExactTrace(origin).catch(error => {
             console.warn('[TurnUsage] failed to refresh completed background request usage.', error);
           });
+          void sideChatTurnUsageService?.refreshExactTrace(origin).catch(error => {
+            console.warn('[TurnUsage] failed to refresh completed side-chat request usage.', error);
+          });
+        },
+        onServerRequestFinished: () => {
+          broadcastAuthCreditsActivity();
         },
         getClientVersion: () => app.getVersion(),
         getEnterpriseAuthSessionSnapshot: captureEnterpriseAuthSessionSnapshot,
@@ -16461,11 +17495,11 @@ if (!gotTheLock) {
         getInboundAuthToken: () => getOpenClawLoopbackState().proxyToken,
       });
       getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.TokenProxy, tokenProxy.port);
-      console.log('[Main] OpenClaw token proxy started');
+      console.log('[Main] Model auth proxy started');
     } catch (err) {
-      console.warn('[Main] OpenClaw token proxy failed to start (non-fatal):', err);
+      console.warn('[Main] Model auth proxy failed to start (non-fatal):', err);
     }
-    profiler.measure('openClawTokenProxy');
+    profiler.measure('modelAuthProxy');
 
     // Enterprise config sync — must run before openclawConfigSync
     profiler.mark('enterpriseConfigSync');
@@ -16580,16 +17614,16 @@ if (!gotTheLock) {
     bindCoworkRuntimeForwarder();
     bindOpenClawStatusForwarder();
 
-    // Start proxy BEFORE config sync so proxy-dependent providers (e.g. copilot)
-    // get the correct baseURL on the first write, avoiding a mid-startup config
-    // overwrite that triggers unnecessary gateway hot-reload.
-    profiler.mark('applyProxyPreference');
+    // Resolve system proxy asynchronously so it never blocks createWindow();
+    // DSH bootstrap chains onto `proxyPreferenceReady` so the child still
+    // inherits resolved proxy env vars without delaying first paint.
     const appConfig = getStore().get<AppConfigSettings>('app_config');
-    await applyProxyPreference(getUseSystemProxyFromConfig(appConfig));
-    profiler.measure('applyProxyPreference');
+    const proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
+      console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
+    });
 
     profiler.mark('copilotLoopbackProxy');
-    // A stable port keeps the Copilot baseUrl rendered into openclaw.json the same.
+    // A stable port keeps the Copilot baseUrl rendered into provider sync consistent.
     await startCopilotLoopbackProxy({
       authToken: getOpenClawLoopbackState().proxyToken,
       preferredPort: getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.CopilotProxy),
@@ -16601,118 +17635,108 @@ if (!gotTheLock) {
     });
     profiler.measure('copilotLoopbackProxy');
 
-    // ── Pre-warm quota & model caches so provider resolution and config sync
-    // see real server data instead of empty defaults ──
-    if (getAuthTokens()) {
-      profiler.mark('startupCacheWarmup');
-      const warmupResult = await runStartupCacheWarmup({
-        serverBaseUrl: getServerApiBaseUrl(),
-        fetchWithAuth,
-        appendKeyfromQuery,
-        cachedSubscriptionStatus,
-        clientVersion: app.getVersion(),
-        t,
+    const runAgentModelMigration = () => {
+      const defaultAgentModelRef = resolveDefaultAgentModelRef();
+      const backfilledAgentModels = getCoworkStore().backfillEmptyAgentModels(defaultAgentModelRef);
+      const qualifiedAgentModels = migrateAgentModelRefs({
+        defaultModelRef: defaultAgentModelRef,
+        availableProviders: buildAvailableOpenClawProviders(),
+        agents: getAgentManager().listAgents(),
+        updateAgent: (id, patch) => getCoworkStore().updateAgent(id, patch),
       });
-      cachedSubscriptionStatus = warmupResult.subscriptionStatus;
-      cachedMediaGenerationEntitled = warmupResult.mediaGenerationEntitled;
-      profiler.measure('startupCacheWarmup');
-    }
+      if (backfilledAgentModels > 0 || qualifiedAgentModels > 0) {
+        console.log(
+          `[Main] migrated agent model bindings: backfilled=${backfilledAgentModels}, qualified=${qualifiedAgentModels}`,
+        );
+      }
+    };
 
-    // Agent model migration — runs after cache warmup so resolveMatchedProvider
-    // can match lobsterai-server models without falling back.
+    // Agent model migration — runs against hydrated SQLite server model cache (fast, ~3ms).
     profiler.mark('agentModelMigration');
-    const defaultAgentModelRef = resolveDefaultAgentModelRef();
-    const backfilledAgentModels = getCoworkStore().backfillEmptyAgentModels(defaultAgentModelRef);
-    const qualifiedAgentModels = migrateAgentModelRefs({
-      defaultModelRef: defaultAgentModelRef,
-      availableProviders: buildAvailableOpenClawProviders(),
-      agents: getAgentManager().listAgents(),
-      updateAgent: (id, patch) => getCoworkStore().updateAgent(id, patch),
-    });
-    if (backfilledAgentModels > 0 || qualifiedAgentModels > 0) {
-      console.log(
-        `[Main] migrated agent model bindings: backfilled=${backfilledAgentModels}, qualified=${qualifiedAgentModels}`,
-      );
-    }
+    runAgentModelMigration();
     profiler.measure('agentModelMigration');
 
-    // One-time migration: move main agent workspace files from the user's
-    // working directory to the fixed {STATE_DIR}/workspace-main/ path.
-    try {
-      // The engine manager is first constructed here.
-      profiler.mark('openClawEngineManagerInit');
-      const engineManager = getOpenClawEngineManager();
-      profiler.measure('openClawEngineManagerInit');
-      profiler.mark('mainWorkspaceMigration');
-      migrateMainAgentWorkspace(
-        engineManager.getStateDir(),
-        getCoworkStore().getConfig().workingDirectory,
-        getStore(),
-      );
-      profiler.measure('mainWorkspaceMigration');
-    } catch (err) {
-      console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
-    }
-
-    // One-time migration: existing installs switch to the in-app browser before
-    // the first config sync renders OpenClaw's browser profile.
+    // Preserve existing installs' browser mode and connection configuration.
     profiler.mark('browserDisplayModeMigration');
     try {
-      if (migrateBrowserDisplayModeToInApp(getStore())) {
-        console.log('[Browser] switched the browser display mode to in-app for an existing install.');
+      if (migrateBrowserDisplayMode(getStore())) {
+        console.log('[Browser] updated the persisted browser display settings.');
       }
     } catch (err) {
       console.warn('[Browser] browser display mode migration failed (non-fatal):', err);
     }
     profiler.measure('browserDisplayModeMigration');
 
-    // An interrupted Windows installer can leave an empty resources/cfmind
-    // directory plus win-resources.tar. Recover it before config sync because
-    // legacy plugins.installs migration needs the bundled OpenClaw CLI.
-    profiler.mark('prepareOpenClawRuntime');
-    await getOpenClawEngineManager().prepareRuntimeForStartupConfigSync();
-    profiler.measure('prepareOpenClawRuntime');
-
-    // The first persisted config must already carry the MCP bridge callback
-    // URLs. Otherwise the first gateway spawn (for example from IM channel
-    // sync) loads a config that the next sync changes, and it restarts twice
-    // right after launch.
     profiler.mark('startAskUserServer');
     await startAskUserServer().catch((err: unknown) => {
-      console.error('[OpenClaw] startup: AskUser server startup failed (non-fatal):', err);
+      console.error('[DSH] startup: AskUser server startup failed (non-fatal):', err);
     });
     profiler.measure('startAskUserServer');
 
-    profiler.mark('syncOpenClawConfig');
-    const startupSync = await syncOpenClawConfig({
-      reason: 'startup',
-      restartGatewayIfRunning: false,
-    }).finally(() => resolveOpenClawStartupConfigReady());
-    if (!startupSync.success) {
-      console.error('[OpenClaw] Startup config sync failed:', startupSync.error);
-    }
-    profiler.measure('syncOpenClawConfig');
-    void ensureOpenClawRunningForCowork()
-      .then(() => {
-        // Start cron polling once the gateway is confirmed running.
-        try {
-          getCronJobService().startPolling();
-        } catch (err) {
-          console.warn('[Main] CronJobService not available after OpenClaw startup:', err);
-        }
-        void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
-          console.warn('[Main] Scheduled task IM announce job migration failed:', err);
-        });
-      })
-      .catch(error => {
-        console.error('[OpenClaw] Failed to auto-start gateway on app startup:', error);
+    const startDshAndScheduler = async (reason: string): Promise<void> => {
+      await proxyPreferenceReady;
+      await remoteAccountTransition.wait();
+      if (isAuthGateBlocked()) return;
+      remoteStartupReady = true;
+      startRemoteForCurrentAccount();
+      await bootstrapOpenClawEngine({ reason });
+      await getCoworkEngineRouter().probeRemoteDecisions();
+      if (isAuthGateBlocked()) return;
+      remoteBridge?.runtimeCapabilitiesChanged();
+      remoteSessionCommands?.recovery.gatewayReady();
+      try {
+        getCronJobService().startPolling();
+      } catch (err) {
+        console.warn('[Main] LobsterScheduler start failed after DSH boot:', err);
+      }
+      void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
+        console.warn('[Main] Scheduled task IM announce job normalization failed:', err);
       });
+    };
 
-    // ── Step 1: Show window ASAP ──────────────────────────────────────
-    // CSP + createWindow moved before skill initialisation so the user
-    // sees the loading UI within ~1-2 s instead of waiting for the full
-    // skill bootstrap (~6-8 s previously).
+    authGateLifecycle = new AuthGateLifecycleCoordinator({
+      isBlocked: isAuthGateBlocked,
+      startDshAndScheduler: () => startDshAndScheduler('post-login'),
+      startImGateways: () => getIMGatewayManager().startAllEnabled(),
+      stopCoworkSessions: () => {
+        coworkEngineRouter?.stopAllSessions();
+      },
+      stopSchedulerPolling: () => {
+        try {
+          getCronJobService().stopPolling();
+        } catch {
+          // Scheduler may not be initialized yet.
+        }
+      },
+      stopImGateways: async () => {
+        await imGatewayManager?.stopAll();
+      },
+      suspendDsh: async () => {
+        if (dshBootstrap) {
+          await dshBootstrap.suspend();
+        }
+      },
+      setCompanionAuthBlocked: (blocked) => {
+        desktopCompanionManager?.setAuthGateBlocked(blocked);
+      },
+      refreshTrayMenu: () => {
+        updateTrayMenu(() => isQuitting ? null : mainWindow);
+      },
+      log: {
+        info: message => console.log(message),
+        warn: (message, error) => {
+          if (error === undefined) {
+            console.warn(message);
+          } else {
+            console.warn(message, error);
+          }
+        },
+      },
+    });
+
+    // ── Step 1: Show window ASAP (zero remote network gating) ─────────
     setContentSecurityPolicy();
+    asrRealtimeWsOriginStripper.attachToSession(session.defaultSession);
     registerRendererPermissionHandler({
       session: session.defaultSession,
       getMainWindow: () => mainWindow,
@@ -16731,11 +17755,23 @@ if (!gotTheLock) {
     console.log('[Main] initApp: creating window');
     createWindow();
     profiler.measure('createWindow');
+    if (isWindows && !isAutoLaunched() && !hasRenderedFirstFrame) deferStartupHistory();
+    if (!isAuthGateBlocked()) {
+      authGateLifecycle.markServicesActive(true);
+      void startDshAndScheduler('startup').catch(error => {
+        authGateLifecycle?.markServicesActive(false);
+        console.error('[DSH] Failed to auto-start DSH host on app startup:', error);
+      });
+    } else {
+      console.log('[AuthGate] Deferring DSH host, scheduler, and IM startup until authentication completes');
+    }
     desktopCompanionManager = new DesktopCompanionManager({
-      enginePhase: getOpenClawEngineManager().getStatus().phase,
+      enginePhase: getDshBootstrap().getEngineStatus().phase,
+      authGateBlocked: isAuthGateBlocked(),
       reportAnalytics: event => getMainLogReporter().report(event),
       getAnalyticsOwner: () => getStore().get<AppConfigSettings>('app_config')?.usageAnalyticsEnabled === false ? null : getAuthSessionKey() ?? '',
       getTaskInfo: sessionId => {
+        if (!canViewCoworkSession(sessionId)) return null;
         const task = getCoworkStore().getSession(sessionId, 1);
         return task ? { ...task, preview: getCompanionTaskPreview(task.messages.at(-1)) } : null;
       },
@@ -16744,6 +17780,7 @@ if (!gotTheLock) {
         beforeSpeech: () => messageSpeechController?.stop(),
         quickAnswer: new CompanionQuickAnswerService({ getSessionKey: getAuthSessionKey,
           getProxyToken: () => getOpenClawLoopbackState().proxyToken,
+          getProxyBaseUrl: getModelAuthProxyUrl,
           resolvePreset: (presetId, signal) => modelPresetClient.resolve(crypto.randomUUID(), presetId, false, signal),
           reportAnalytics: event => getMainLogReporter().report(event) }),
       },
@@ -16754,6 +17791,7 @@ if (!gotTheLock) {
       getMainWindow: () => mainWindow,
       onPreferencesChanged: () => updateTrayMenu(() => isQuitting ? null : mainWindow),
       openMain: sessionId => {
+        if (sessionId && !canViewCoworkSession(sessionId)) return;
         if (sessionId) pendingOpenSessionFromNotificationId = sessionId;
         focusMainWindowForReason('desktop companion');
         flushOpenSessionFromNotification();
@@ -16771,23 +17809,86 @@ if (!gotTheLock) {
     });
     console.log('[Main] initApp: window created');
 
-    // ── Step 2-4: Skill bootstrap (non-blocking) ────────────────────
+    // Run legacy experimental DSH model cleanup (stripping obsolete `lobsterai-*`
+    // routes from `~/.dsh` and `<userData>/dsh` while keeping those directories
+    // intact) before removing pure disposable caches, asynchronously after
+    // window creation so neither task ever blocks startup.
+    const deferredUserDataDir = app.getPath('userData');
+    void (async () => {
+      try {
+        await runDeferredLegacyExperimentalDshCleanup({
+          userDataDir: deferredUserDataDir,
+          db: getStore().getDatabase(),
+        });
+      } catch (error) {
+        console.warn('[MigrationV2] deferred experimental DSH cleanup failed (non-fatal):', error);
+      }
+      try {
+        const { dirsRemoved } = await cleanupLegacyOpenClawDisposableCaches(deferredUserDataDir);
+        if (dirsRemoved > 0) {
+          console.log(`[MigrationV2] deferred disposable cache cleanup removed ${dirsRemoved} dir(s)`);
+        }
+      } catch (error) {
+        console.warn('[MigrationV2] deferred disposable cache cleanup failed (non-fatal):', error);
+      }
+    })();
+
+    // Refresh quota & model caches in background (SWR) without delaying window or DSH spawn.
+    if (getAuthTokens()) {
+      const warmupGeneration = authAccountGeneration;
+      void runStartupCacheWarmup({
+        serverBaseUrl: getServerApiBaseUrl(),
+        fetchWithAuth,
+        appendKeyfromQuery,
+        cachedSubscriptionStatus,
+        clientVersion: app.getVersion(),
+        t,
+      }).then((warmupResult) => {
+        if (authAccountGeneration !== warmupGeneration || !getAuthTokens()) return;
+        const previousGateState = getAuthQuotaGateState();
+        cachedSubscriptionStatus = warmupResult.subscriptionStatus;
+        cachedMediaGenerationEntitled = warmupResult.mediaGenerationEntitled;
+        saveStartupAuthCachePatch(getStore(), extractAuthCacheUserId(getAuthUser()), {
+          subscriptionStatus: warmupResult.subscriptionStatus,
+          mediaGenerationEntitled: warmupResult.mediaGenerationEntitled,
+          ...(warmupResult.quota !== undefined ? { quota: warmupResult.quota } : {}),
+          ...(warmupResult.serverModels !== undefined ? { serverModels: warmupResult.serverModels } : {}),
+        });
+        if (warmupResult.modelsChanged) {
+          runAgentModelMigration();
+        }
+        const gateChanged = (
+          previousGateState.subscriptionStatus !== cachedSubscriptionStatus
+          || previousGateState.mediaGenerationEntitled !== cachedMediaGenerationEntitled
+        );
+        if ((warmupResult.modelsChanged || gateChanged) && dshBootstrap?.isReadyForTurns()) {
+          void syncOpenClawConfig({
+            reason: 'startup-cache-warmup-refresh',
+            restartGatewayIfRunning: false,
+          }).catch(error => {
+            console.warn('[Main] Failed to sync DSH config after background warmup refresh:', error);
+          });
+        }
+      }).catch(error => {
+        console.debug('[Main] background startup cache warmup failed (non-fatal):', error);
+      });
+    }
+
+    // ── Step 2: Skill bootstrap (deduplicated single sync) ───────────
     console.log('[Main] initApp: starting skill bootstrap');
     profiler.mark('skillManager');
     const manager = getSkillManager();
     console.log('[Main] initApp: getSkillManager done');
 
-    // When skills change (install/enable/disable/delete), re-sync AGENTS.md
-    // so OpenClaw's IM channel agents pick up the latest skill list.
+    // When skills change (install/enable/disable/delete), re-sync DSH skills policy.
     manager.onSkillsChanged(skillChangeBatch => {
+      if (isAuthGateBlocked()) return;
       syncOpenClawConfig({ reason: 'skills-changed', skillChangeBatch }).catch(error => {
         console.warn('[Main] Failed to sync OpenClaw config after skills change:', error);
       });
     });
 
-    // Parallelise independent skill sub-tasks (Step 4).
     await Promise.all([
-      // Group A: file-system skill operations (sync, must run in order)
       (async () => {
         profiler.mark('syncBundledSkills');
         try {
@@ -16804,16 +17905,8 @@ if (!gotTheLock) {
         } catch (error) {
           console.error('[Main] initApp: recoverInterruptedUpgrades failed:', error);
         }
-
-        try {
-          manager.startWatching();
-          console.log('[Main] initApp: startWatching done');
-        } catch (error) {
-          console.error('[Main] initApp: startWatching failed:', error);
-        }
       })(),
 
-      // Group B: python runtime (independent, async)
       (async () => {
         profiler.mark('pythonRuntime');
         try {
@@ -16830,25 +17923,6 @@ if (!gotTheLock) {
       })(),
     ]);
 
-    // Skill services (web-search bridge) — fire-and-forget (Step 2).
-    // No IPC handler or downstream init depends on this completing.
-    try {
-      const skillServices = getSkillServiceManager();
-      console.log('[Main] initApp: getSkillServiceManager done');
-      const t0 = performance.now();
-      void skillServices
-        .startAll()
-        .then(() => {
-          console.log(
-            `[Main] initApp: skill services started (background, ${(performance.now() - t0).toFixed(0)}ms)`,
-          );
-        })
-        .catch(error => {
-          console.error('[Main] initApp: skill services failed:', error);
-        });
-    } catch (error) {
-      console.error('[Main] initApp: skill services init failed:', error);
-    }
     profiler.measure('skillManager');
 
     console.log(profiler.summary());
@@ -16860,18 +17934,74 @@ if (!gotTheLock) {
       handleDeepLink(coldStartDeepLink);
     }
 
-    // Auto-reconnect IM bots that were enabled before restart
-    getIMGatewayManager()
-      .startAllEnabled()
-      .catch(error => {
-        console.error('[IM] Failed to auto-start enabled gateways:', error);
+    // Auto-reconnect IM bots (skipped if initial DSH bootstrap is already syncing IM in Phase 2).
+    if (!isAuthGateBlocked()) {
+      getIMGatewayManager()
+        .startAllEnabled()
+        .catch(error => {
+          console.error('[IM] Failed to auto-start enabled gateways:', error);
+        });
+    }
+
+    // ── Step 3: Stagger non-urgent background maintenance ────────────
+    // Avoid disk/CPU contention while Chromium first-paints and DSH cold-boots.
+    const deferredStartupTimer = setTimeout(() => {
+      if (isQuitting) return;
+      try {
+        manager.startWatching();
+        console.log('[Main] initApp: deferred skill watcher started');
+      } catch (error) {
+        console.error('[Main] initApp: startWatching failed:', error);
+      }
+
+      libraryIndexService?.start();
+      usageTitleSync.start();
+
+      startUninstallAnalytics({
+        isPackaged: app.isPackaged,
+        platform: process.platform,
+        executablePath: app.getPath('exe'),
+        userDataPath: app.getPath('userData'),
+        store: getStore(),
+        captureContext: () => getMainLogReporter().captureContext(),
       });
 
-    // Reconnect OpenClaw gateway WS after system wake from sleep/suspend
+      try { getMediaTaskStore().intents(); }
+      catch (error) { console.warn('[MediaGeneration] Media intent index compaction failed:', error); }
+      try { getMediaTaskStore().tasks(); }
+      catch (error) { console.warn('[MediaGeneration] Media task index compaction failed:', error); }
+
+      void migrateInlineMediaMetadata({
+        db: database,
+        kv: getStore(),
+        recoveryDirectory: (sessionId, type) => path.join(
+          app.getPath('userData'), type === MediaType.Video ? 'generated-videos' : 'generated-images', sessionId,
+        ),
+        pause: () => new Promise(resolve => setImmediate(resolve)),
+      }).catch(error => {
+        console.warn('[MediaGeneration] Deferred inline media migration failed:', error);
+      });
+
+      let mediaRecoveryInFlight = false;
+      const mediaRecoveryTimer = setInterval(() => {
+        if (mediaRecoveryInFlight) return;
+        mediaRecoveryInFlight = true;
+        void recoverMediaTasks().catch(error => console.warn('[MediaGeneration] Recovery failed:', error))
+          .finally(() => { mediaRecoveryInFlight = false; });
+      }, 15_000);
+      app.once('before-quit', () => clearInterval(mediaRecoveryTimer));
+    }, 2_500);
+    deferredStartupTimer.unref();
+    app.once('before-quit', () => clearTimeout(deferredStartupTimer));
+
+    powerMonitor.on('suspend', () => remoteBridge?.stop());
+    powerMonitor.on('lock-screen', () => remoteSettingsController?.setScreenLocked(true));
+    powerMonitor.on('unlock-screen', () => remoteSettingsController?.setScreenLocked(false));
     powerMonitor.on('resume', () => {
-      if (openClawRuntimeAdapter) {
-        openClawRuntimeAdapter.onSystemResume();
-      }
+      if (isQuitting || isAuthGateBlocked()) return;
+      remoteSettingsController?.restoreKeepAwake();
+      resumeMobileRemoteOnWake(remoteStartupReady && accountRuntimeReady, remoteBridge, startRemoteForCurrentAccount);
+      dshBootstrap?.scheduler.reconcileMissedJobs();
     });
 
     // macOS posts this for logout, restart, and shutdown right before it asks
@@ -16917,9 +18047,6 @@ if (!gotTheLock) {
     let lastUseSystemProxy = getUseSystemProxyFromConfig(
       getStore().get<AppConfigSettings>('app_config'),
     );
-    let lastSqliteAutoBackupEnabled = getSqliteAutoBackupEnabledFromConfig(
-      getStore().get<AppConfigSettings>('app_config'),
-    );
     getStore().onDidChange<AppConfigSettings>('app_config', (newConfig, oldConfig) => {
       if (newConfig?.usageAnalyticsEnabled === false) {
         mediaUsage.clear();
@@ -16943,34 +18070,19 @@ if (!gotTheLock) {
           `${gwDiagTs()} proxy setting changed: ${previousUseSystemProxy} -> ${currentUseSystemProxy}, will restart gateway if running`,
         );
         void applyProxyPreference(currentUseSystemProxy).then(() => {
-          if (getOpenClawEngineManager().getStatus().phase === 'running') {
+          if (getDshBootstrap().getEngineStatus().phase === 'running') {
             void syncOpenClawConfig({
               reason: 'system-proxy-changed',
               restartGatewayIfRunning: true,
             }).then((result) => {
               if (!result.success) {
-                console.error('[OpenClaw] Failed to sync config after system proxy change:', result.error);
+                console.error('[DSH] Failed to sync config after system proxy change:', result.error);
               }
             });
           }
         });
       }
       lastUseSystemProxy = currentUseSystemProxy;
-
-      const previousSqliteAutoBackupEnabled = oldConfig
-        ? getSqliteAutoBackupEnabledFromConfig(oldConfig)
-        : lastSqliteAutoBackupEnabled;
-      const currentSqliteAutoBackupEnabled = getSqliteAutoBackupEnabledFromConfig(newConfig);
-      if (currentSqliteAutoBackupEnabled !== previousSqliteAutoBackupEnabled) {
-        if (currentSqliteAutoBackupEnabled) {
-          void startSqliteBackupLoop().catch(error => {
-            console.error('[SqliteBackup] Failed to enable periodic backup loop:', error);
-          });
-        } else {
-          stopSqliteBackupLoop();
-        }
-      }
-      lastSqliteAutoBackupEnabled = currentSqliteAutoBackupEnabled;
     });
 
     // 在 macOS 上，当点击 dock 图标时显示已有窗口或重新创建
@@ -16992,7 +18104,13 @@ if (!gotTheLock) {
   };
 
   // 启动应用
-  initApp().catch(console.error);
+  initApp().catch((error) => {
+    console.error('[Main] initApp failed:', error);
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      console.error('[Main] Fatal startup error before main window was created; exiting to release single-instance lock.');
+      app.exit(1);
+    }
+  });
 
   // 当所有窗口关闭时退出应用
   app.on('window-all-closed', () => {

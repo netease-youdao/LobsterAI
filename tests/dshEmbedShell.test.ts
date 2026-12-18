@@ -1,0 +1,654 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import * as vm from 'vm';
+
+import { buildDshSessionViewHash, buildDshSessionViewTargetKey } from '../src/renderer/components/cowork/sessionObservability';
+import { BuiltinSessionViewId } from '../src/shared/dshEngine/sessionExtensions';
+
+const EMBED_SHELL_CLIENT_PATH = path.resolve(
+  __dirname,
+  '..',
+  'dsh-bundles',
+  'lobsterai-host',
+  'plugins',
+  'embed-shell',
+  'client.js',
+);
+
+interface MockSettingsState {
+  open: boolean;
+  activeId: string | undefined;
+}
+
+function createMockSettingsStore() {
+  let snapshot: MockSettingsState = { open: false, activeId: undefined };
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
+  const instance = {
+    getSnapshot: () => snapshot,
+    subscribe: (fn: () => void) => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    actions: {
+      open: vi.fn(() => {
+        snapshot = { ...snapshot, open: true };
+        notify();
+      }),
+      close: vi.fn(() => {
+        snapshot = { open: false, activeId: undefined };
+        notify();
+      }),
+      select: vi.fn((id: string) => {
+        snapshot = { ...snapshot, activeId: id };
+        notify();
+      }),
+      openSection: vi.fn((id: string) => {
+        snapshot = { open: true, activeId: id };
+        notify();
+      }),
+    },
+  };
+  return {
+    handle: { create: () => instance },
+    instance,
+  };
+}
+
+interface MockPluginsNavState {
+  tab: string;
+  view: { kind: string; name?: string; returnTab?: string };
+}
+
+function createMockPluginsNavigationStore() {
+  let snapshot: MockPluginsNavState = { tab: 'installed', view: { kind: 'list' } };
+  const instance = {
+    getSnapshot: () => snapshot,
+    actions: {
+      setTab: vi.fn((tab: string) => {
+        snapshot = { ...snapshot, tab };
+      }),
+      setView: vi.fn((view: { kind: string; name?: string; returnTab?: string }) => {
+        snapshot = { ...snapshot, view };
+      }),
+    },
+  };
+  return {
+    handle: { create: () => instance },
+    instance,
+  };
+}
+
+function createEmbedShellHarness(initialHash: string) {
+  const storage = new Map<string, string>();
+  const hashListeners = new Set<() => void>();
+  const slotEntries = new Map<string, Array<Record<string, unknown>>>();
+  const slotListeners = new Map<string, Set<() => void>>();
+  let activeMainPanelId: string | null = null;
+  let effectCleanup: (() => void) | undefined;
+  const services: Record<string, unknown> = {};
+  const injectionCleanups: Array<() => void> = [];
+  const stores = new Map<unknown, { instances: Map<string, unknown> }>();
+  const mounted = { sessionId: '', phase: 'active' };
+
+  const styleNodes = new Map<string, { id: string; textContent: string; parentNode: unknown }>();
+  const dataset: Record<string, string | undefined> = {};
+  const head = {
+    appendChild: vi.fn((node: { id: string; textContent: string; parentNode: unknown }) => {
+      node.parentNode = head;
+      styleNodes.set(node.id, node);
+    }),
+    removeChild: vi.fn((node: { id: string; parentNode: unknown }) => {
+      styleNodes.delete(node.id);
+      node.parentNode = null;
+    }),
+  };
+
+  const mockDocument = {
+    querySelector: () => mounted.sessionId ? {
+      getAttribute: (key: string) => key === 'data-conversation-session' ? mounted.sessionId : mounted.phase,
+    } : null,
+    head,
+    documentElement: {
+      dataset,
+      appendChild: head.appendChild,
+    },
+    getElementById: (id: string) => styleNodes.get(id) ?? null,
+    createElement: () => ({ id: '', textContent: '', parentNode: null }),
+  };
+
+  const mockWindow = {
+    location: { hash: initialHash },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storage.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storage.delete(key);
+      },
+    },
+    addEventListener: (event: string, listener: () => void) => {
+      if (event === 'hashchange') hashListeners.add(listener);
+    },
+    removeEventListener: (event: string, listener: () => void) => {
+      if (event === 'hashchange') hashListeners.delete(listener);
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  let loadedModule: {
+    inject: string[];
+    apply: (ctx: Record<string, unknown>) => void;
+  } | null = null;
+
+  const sandbox = {
+    window: {
+      ...mockWindow,
+      __ModuleLoader__: {
+        load: ({ factory }: { id: string; factory: () => typeof loadedModule }) => {
+          loadedModule = factory();
+        },
+      },
+    },
+    document: mockDocument,
+    performance,
+    URLSearchParams,
+  };
+  vm.runInNewContext(fs.readFileSync(EMBED_SHELL_CLIENT_PATH, 'utf8'), sandbox);
+  if (!loadedModule) {
+    throw new Error('Failed to load embed-shell client module');
+  }
+
+  const selectPanel = vi.fn((key: string | null) => {
+    activeMainPanelId = key;
+  });
+
+  const ctx = {
+    inject: (keys: string[], callback: (ctx: Record<string, unknown>) => () => void) => {
+      if (keys.every((key) => services[key])) injectionCleanups.push(callback(services));
+    },
+    slots: {
+      _stores: stores,
+      entriesOfSlot: (name: string) => slotEntries.get(name) ?? [],
+      entries: (name: string) => slotEntries.get(name) ?? [],
+      subscribe: (name: string, fn: () => void) => {
+        let listeners = slotListeners.get(name);
+        if (!listeners) {
+          listeners = new Set();
+          slotListeners.set(name, listeners);
+        }
+        listeners.add(fn);
+        return () => {
+          listeners!.delete(fn);
+        };
+      },
+    },
+    layout: {
+      panelInfo: {
+        getSnapshot: () => ({ activePanelId: activeMainPanelId }),
+      },
+      selectPanel,
+    },
+    effect: (fn: () => (() => void) | void) => {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') {
+        effectCleanup = cleanup;
+      }
+      return () => {
+        effectCleanup?.();
+      };
+    },
+  };
+
+  return {
+    apply: () => loadedModule!.apply(ctx),
+    services,
+    mounted,
+    stores,
+    setSlotEntries: (slotName: string, entries: Array<Record<string, unknown>>) => {
+      slotEntries.set(slotName, entries);
+      const listeners = slotListeners.get(slotName);
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          listener();
+        }
+      }
+    },
+    setHash: (nextHash: string) => {
+      sandbox.window.location.hash = nextHash;
+      for (const listener of [...hashListeners]) {
+        listener();
+      }
+    },
+    cleanup: () => {
+      effectCleanup?.();
+      injectionCleanups.forEach((dispose) => dispose());
+    },
+    dataset,
+    expire: () => vi.advanceTimersByTime(4000),
+    selectPanel,
+    getStyleText: () => styleNodes.get('lobsterai-dsh-embed-shell-style')?.textContent ?? '',
+  };
+}
+
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); });
+
+describe('lobster-embed-shell client.js', () => {
+  test('reports a missing target and accepts a late registration', () => {
+    const harness = createEmbedShellHarness('#lobster-embed=1&panel=late');
+    harness.apply();
+    harness.expire();
+    expect(harness.dataset.lobsterEmbedReady).toBe('missing');
+    expect(harness.dataset.lobsterEmbedTarget).toBeUndefined();
+    harness.setSlotEntries('main', [{ options: { key: 'late' } }]);
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:late');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+    harness.cleanup();
+  });
+
+  test('expands without reselecting a panel or reloading its draft', () => {
+    const hash = '#lobster-embed=1&panel=gallery';
+    const harness = createEmbedShellHarness(hash);
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    harness.apply();
+    harness.setHash(hash + '&full=1');
+    expect(harness.dataset.lobsterEmbed).toBeUndefined();
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    expect(harness.selectPanel).toHaveBeenCalledTimes(1);
+    harness.setHash(hash);
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+    expect(harness.dataset.lobsterEmbed).toBe('true');
+    harness.cleanup();
+  });
+
+  test('opens a settings.section plugin once sidebar.settings and settings.section register and keeps it open', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panel=pocket&panelKind=settings-section&theme=light&lang=zh',
+    );
+    const settingsShell = createMockSettingsStore();
+
+    harness.apply();
+    expect(harness.dataset.lobsterEmbed).toBe('true');
+    expect(harness.dataset.lobsterEmbedMode).toBe('settings');
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+    expect(harness.getStyleText()).toContain('[data-shortcut-modal="settings"]');
+
+    // Register sidebar.settings first; section is not yet mounted so it stays waiting.
+    harness.setSlotEntries('sidebar.settings', [{ store: settingsShell.handle }]);
+    expect(settingsShell.instance.actions.openSection).not.toHaveBeenCalled();
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+
+    // Register settings.section (`dsh-pocket`); embed shell opens it immediately.
+    harness.setSlotEntries('settings.section', [
+      { options: { id: 'general' } },
+      { options: { id: 'pocket' } },
+    ]);
+    expect(settingsShell.instance.actions.openSection).toHaveBeenCalledWith('pocket');
+    expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    // If Escape or a modal close handler closes SettingsPanel, the guard re-opens `pocket`.
+    settingsShell.instance.actions.close();
+    expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
+
+    harness.cleanup();
+    expect(harness.dataset.lobsterEmbed).toBeUndefined();
+    expect(harness.dataset.lobsterEmbedMode).toBeUndefined();
+  });
+
+  test('switches cleanly between settings-section and main panels via hashchange in the same webview', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panel=pocket&panelKind=settings-section&theme=dark&lang=zh',
+    );
+    const settingsShell = createMockSettingsStore();
+    harness.setSlotEntries('sidebar.settings', [{ store: settingsShell.handle }]);
+    harness.setSlotEntries('settings.section', [{ options: { id: 'pocket' } }]);
+    harness.setSlotEntries('main', [{ options: { key: 'media-desk' } }]);
+
+    harness.apply();
+    expect(harness.dataset.lobsterEmbedMode).toBe('settings');
+    expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
+
+    // Switch to a main panel (`media-desk`): closes settings shell and selects main panel.
+    harness.setHash('#lobster-embed=1&panel=media-desk&theme=dark&lang=zh');
+    expect(harness.dataset.lobsterEmbedMode).toBe('main');
+    expect(settingsShell.instance.getSnapshot()).toEqual({ open: false, activeId: undefined });
+    expect(harness.selectPanel).toHaveBeenCalledWith('media-desk');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    // Switch back to settings-section (`dsh-pocket` fuzzy-matches `pocket`).
+    harness.setHash('#lobster-embed=1&panel=dsh-pocket&panelKind=settings-section&theme=dark&lang=zh');
+    expect(harness.dataset.lobsterEmbedMode).toBe('settings');
+    expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    harness.cleanup();
+  });
+
+  test('opens a plugins.tab plugin chromelessly and preserves open package details', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panel=dsh-market&panelKind=plugins-tab&theme=light&lang=zh',
+    );
+    const pluginsNav = createMockPluginsNavigationStore();
+
+    harness.apply();
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+    expect(harness.getStyleText()).toContain('[data-plugin-bar]');
+
+    // Mount built-in `plugins` main panel first; wait until target `plugins.tab` registers.
+    harness.setSlotEntries('main', [{ options: { key: 'plugins' }, store: pluginsNav.handle }]);
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+
+    // Mount `plugins.tab` entry (`dsh-market`).
+    harness.setSlotEntries('plugins.tab', [{ options: { id: 'dsh-market' } }]);
+    expect(harness.selectPanel).toHaveBeenCalledWith('plugins');
+    expect(pluginsNav.instance.actions.setTab).toHaveBeenCalledWith('dsh-market');
+    expect(pluginsNav.instance.getSnapshot()).toEqual({ tab: 'dsh-market', view: { kind: 'list' } });
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    // If user clicks into a package detail opened from `dsh-market`, unrelated slot updates preserve it.
+    pluginsNav.instance.actions.setTab('installed');
+    pluginsNav.instance.actions.setView({ kind: 'package', name: 'dsh-context', returnTab: 'dsh-market' });
+    pluginsNav.instance.actions.setTab.mockClear();
+    pluginsNav.instance.actions.setView.mockClear();
+
+    harness.setSlotEntries('plugins.tab', [
+      { options: { id: 'dsh-market' } },
+      { options: { id: 'discover' } },
+    ]);
+    expect(pluginsNav.instance.actions.setTab).not.toHaveBeenCalled();
+    expect(pluginsNav.instance.actions.setView).not.toHaveBeenCalled();
+
+    harness.cleanup();
+  });
+
+  test('falls back from main panel to plugins.tab when main slot is gated off (dshmarket default)', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panel=dsh-market&theme=dark&lang=zh',
+    );
+    const pluginsNav = createMockPluginsNavigationStore();
+
+    harness.setSlotEntries('main', [{ options: { key: 'plugins' }, store: pluginsNav.handle }]);
+    harness.setSlotEntries('plugins.tab', [{ options: { id: 'dsh-market' } }]);
+
+    harness.apply();
+    expect(harness.selectPanel).toHaveBeenCalledWith('plugins');
+    expect(pluginsNav.instance.getSnapshot()).toEqual({ tab: 'dsh-market', view: { kind: 'list' } });
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    // Switching via hashchange to a dedicated main panel exits plugins-tab mode cleanly.
+    harness.setSlotEntries('main', [
+      { options: { key: 'plugins' }, store: pluginsNav.handle },
+      { options: { key: 'media-desk' } },
+    ]);
+    // Still steady on dsh-market while hash has not changed.
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+
+    harness.setHash('#lobster-embed=1&panel=media-desk&theme=dark&lang=zh');
+    expect(harness.dataset.lobsterEmbedMode).toBe('main');
+    expect(harness.selectPanel).toHaveBeenCalledWith('media-desk');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    harness.cleanup();
+  });
+});
+
+const sessionId = 'sess-1';
+const { Chat, Stats, Trajectory } = BuiltinSessionViewId;
+const customView = 'CustomView';
+const Phase = { Pending: 'pending', Ready: 'ready', Settling: 'settling', Active: 'active' } as const;
+const sessionHash = (view: string, id = sessionId) =>
+  `#${buildDshSessionViewHash({ sessionId: id, view, theme: 'light', language: 'zh' })}`;
+
+function createSessionHarness(view: string = Trajectory) {
+  const shell = createEmbedShellHarness(sessionHash(view));
+  const entry = { id: sessionId, retainedBy: { mainView: 0 } };
+  const catalog = { phase: Phase.Ready as string, byId: { [sessionId]: entry } as Record<string, typeof entry> };
+  const workspaces = { phase: Phase.Ready as string, archivedSessionIds: [] as string[] };
+  const listeners = new Set<() => void>();
+  const subscribe = (fn: () => void) => {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  };
+  const notify = () => [...listeners].forEach((fn) => fn());
+  const refresh = vi.fn(async () => {});
+  const openSession = vi.fn((id: string) => { shell.mounted.sessionId = id; });
+  const subagentAddress = vi.fn((): unknown => undefined);
+  const settings = { enabled: true, status: Phase.Ready as string, writable: true };
+  const settingsListeners = new Set<() => void>();
+  const notifySettings = () => [...settingsListeners].forEach((fn) => fn());
+  const setEnabled = vi.fn(async () => {});
+  const ensure = vi.fn(async () => {});
+  const store = { view: Chat as string };
+  const handle = {};
+  shell.stores.set(handle, { instances: new Map([[sessionId, {
+    getSnapshot: () => store,
+    actions: { setView: (id: string) => { store.view = id; } },
+  }]]) });
+  shell.setSlotEntries('conversation.session', [{ store: handle }]);
+  const registerViews = (...ids: string[]) => shell.setSlotEntries(
+    'conversation.view', ids.map((id) => ({ options: { id } })),
+  );
+  registerViews(Chat, Stats, Trajectory);
+  Object.assign(shell.services, {
+    sessions: {
+      list: { getSnapshot: () => catalog, subscribe },
+      binding: () => undefined,
+      subagentAddress,
+      refresh,
+    },
+    workspaces: { list: { getSnapshot: () => workspaces, subscribe } },
+    uiWorkspace: { openSession },
+    configForms: {
+      developerTools: { enabled: { getSnapshot: () => settings.enabled }, setEnabled },
+      get: () => ({
+        getSnapshot: () => settings,
+        subscribe: (fn: () => void) => {
+          settingsListeners.add(fn);
+          return () => settingsListeners.delete(fn);
+        },
+      }),
+      describe: () => ({ getSnapshot: () => ({ status: 'idle' }), ensure }),
+    },
+  });
+  return {
+    ...shell, catalog, entry, workspaces, notify, listeners, refresh, openSession, subagentAddress,
+    settings, settingsListeners, notifySettings, setEnabled, ensure, store, registerViews,
+  };
+}
+
+describe('session view navigation', () => {
+  test('waits for both catalogs without charging the registration timeout during cold startup', () => {
+    const h = createSessionHarness();
+    h.catalog.phase = Phase.Pending;
+    h.workspaces.phase = Phase.Pending;
+    h.apply();
+    for (let i = 0; i < 60; i++) {
+      h.setSlotEntries('sidebar.settings', []);
+      h.notify();
+    }
+    vi.advanceTimersByTime(8000);
+    expect(h.openSession).not.toHaveBeenCalled();
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    h.catalog.phase = Phase.Ready;
+    h.notify();
+    expect(h.openSession).not.toHaveBeenCalled();
+    h.workspaces.phase = Phase.Ready;
+    h.notify();
+    vi.advanceTimersByTime(250);
+    expect(h.openSession).toHaveBeenCalledExactlyOnceWith(sessionId);
+    expect(h.selectPanel).not.toHaveBeenCalled();
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, Trajectory));
+    h.cleanup();
+    expect(h.listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('handles synchronous retain notifications and retries a failed open with no mounted session', () => {
+    const h = createSessionHarness();
+    h.openSession.mockImplementationOnce(() => {
+      h.notify();
+      throw new Error('sessions.retain: unknown session');
+    });
+    h.apply();
+    vi.advanceTimersByTime(500);
+    expect(h.openSession).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(500);
+    expect(h.openSession).toHaveBeenCalledTimes(2);
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    h.cleanup();
+  });
+
+  test('bounds repeated failures and cancels pending work on target change and disposal', () => {
+    const h = createSessionHarness();
+    h.openSession.mockImplementation(() => { throw new Error('temporarily unavailable'); });
+    h.apply();
+    vi.advanceTimersByTime(12000);
+    expect(h.openSession).toHaveBeenCalledTimes(3);
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    expect(vi.getTimerCount()).toBe(0);
+    h.setHash(sessionHash(Stats));
+    expect(h.openSession).toHaveBeenCalledTimes(4);
+    h.setHash(sessionHash(Trajectory, 'other'));
+    vi.advanceTimersByTime(2000);
+    expect(h.openSession).toHaveBeenCalledTimes(4);
+    h.cleanup();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('refreshes a late target only once, skips archived sessions and supports subagent addresses', () => {
+    const h = createSessionHarness();
+    h.catalog.byId = {};
+    h.apply();
+    h.notify();
+    expect(h.refresh).toHaveBeenCalledTimes(1);
+    h.workspaces.archivedSessionIds.push(sessionId);
+    h.subagentAddress.mockReturnValue({ childSessionId: sessionId });
+    h.notify();
+    expect(h.openSession).not.toHaveBeenCalled();
+    h.workspaces.archivedSessionIds = [];
+    h.notify();
+    vi.advanceTimersByTime(200);
+    expect(h.openSession).toHaveBeenCalledExactlyOnceWith(sessionId);
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    h.cleanup();
+  });
+
+  test('a retained main view and long history replay do not reopen or report missing', () => {
+    const h = createSessionHarness();
+    h.entry.retainedBy.mainView = 1;
+    h.apply();
+    vi.advanceTimersByTime(1200);
+    h.mounted.sessionId = sessionId;
+    h.mounted.phase = Phase.Settling;
+    vi.advanceTimersByTime(6800);
+    expect(h.openSession).not.toHaveBeenCalled();
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    h.mounted.phase = Phase.Active;
+    vi.advanceTimersByTime(850);
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    h.cleanup();
+  });
+
+  test('counts elapsed time only after chat registers, scopes missing to its target and accepts late custom views', () => {
+    const h = createSessionHarness(customView);
+    h.registerViews();
+    h.apply();
+    vi.advanceTimersByTime(5000);
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    h.registerViews(Chat);
+    for (let i = 0; i < 60; i++) h.notify();
+    vi.advanceTimersByTime(3999);
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    vi.advanceTimersByTime(1);
+    expect(h.dataset.lobsterEmbedReady).toBe('missing');
+    expect(h.dataset.lobsterEmbedMissingTarget).toBe(buildDshSessionViewTargetKey(sessionId, customView));
+    expect(h.dataset.lobsterEmbedTarget).toBeUndefined();
+    h.registerViews(Chat, customView);
+    vi.advanceTimersByTime(200);
+    expect(h.store.view).toBe(customView);
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    expect(h.dataset.lobsterEmbedMissingTarget).toBeUndefined();
+    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, customView));
+    h.cleanup();
+  });
+
+  test('switching away from an unregistered view cancels its timer and stale missing result', () => {
+    const h = createSessionHarness(customView);
+    h.apply();
+    vi.advanceTimersByTime(3500);
+    h.setHash(sessionHash(Stats));
+    vi.advanceTimersByTime(5500);
+    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, Stats));
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    h.setHash(sessionHash(customView));
+    vi.advanceTimersByTime(4100);
+    expect(h.dataset.lobsterEmbedReady).toBe('missing');
+    h.setHash(sessionHash(Trajectory));
+    expect(h.dataset.lobsterEmbedMissingTarget).toBeUndefined();
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    expect(h.store.view).toBe(Trajectory);
+    h.cleanup();
+  });
+
+  test('trajectory waits for settings, retries an idle read once and never loops writes', async () => {
+    const h = createSessionHarness();
+    h.settings.enabled = false;
+    h.settings.status = 'loading';
+    h.apply();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(h.ensure).toHaveBeenCalledTimes(1);
+    expect(h.setEnabled).not.toHaveBeenCalled();
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    h.settings.status = 'unavailable';
+    h.notifySettings();
+    expect(h.setEnabled).not.toHaveBeenCalled();
+    h.setEnabled.mockRejectedValue(new Error('refused'));
+    h.settings.status = Phase.Ready;
+    h.notifySettings();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.setEnabled).toHaveBeenCalledExactlyOnceWith(true);
+    h.setHash(sessionHash(Stats));
+    expect(h.store.view).toBe(Stats);
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    h.settings.enabled = true;
+    h.setHash(sessionHash(Trajectory));
+    expect(h.store.view).toBe(Trajectory);
+    expect(h.setEnabled).toHaveBeenCalledTimes(1);
+    h.cleanup();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('late settings alone can reveal trajectory after a read-only preference becomes enabled', () => {
+    const h = createSessionHarness();
+    h.settings.enabled = false;
+    h.settings.writable = false;
+    h.apply();
+    vi.advanceTimersByTime(10000);
+    expect(h.setEnabled).not.toHaveBeenCalled();
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    expect(vi.getTimerCount()).toBe(0);
+    h.settings.enabled = true;
+    h.notifySettings();
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    expect(h.store.view).toBe(Trajectory);
+    expect(h.openSession).toHaveBeenCalledTimes(1);
+    h.cleanup();
+    expect(h.settingsListeners.size).toBe(0);
+  });
+});

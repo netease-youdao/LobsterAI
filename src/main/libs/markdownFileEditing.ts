@@ -10,6 +10,9 @@ import {
   MAX_EDITABLE_MARKDOWN_BYTES,
   type SaveMarkdownFileRequest,
 } from '../../shared/artifactPreview/markdownEditing';
+import type { LibraryFileAccessPolicy } from '../library/libraryFileAccess';
+
+type CaptureAccess = LibraryFileAccessPolicy['capture'];
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown']);
 const saveQueues = new Map<string, Promise<MarkdownFileResult>>();
@@ -75,18 +78,25 @@ async function readSnapshot(filePath: string): Promise<MarkdownFileSnapshot> {
   }
 }
 
-export async function readMarkdownFile(filePath: string): Promise<MarkdownFileResult> {
+export async function readMarkdownFile(filePath: string, capture?: CaptureAccess): Promise<MarkdownFileResult> {
   try {
-    return { success: true, file: await readSnapshot(await resolveMarkdownPath(filePath)) };
+    const access = capture?.(filePath);
+    const resolved = await resolveMarkdownPath(filePath);
+    access?.assertAllowed(resolved);
+    const file = await readSnapshot(resolved);
+    access?.assertAllowed(resolved);
+    return { success: true, file };
   } catch (error) {
     return failure(error);
   }
 }
 
-async function saveSnapshot(request: SaveMarkdownFileRequest, filePath: string): Promise<MarkdownFileResult> {
+async function saveSnapshot(request: SaveMarkdownFileRequest, filePath: string, assertAllowed?: (path: string) => void): Promise<MarkdownFileResult> {
   let temporaryPath: string | undefined;
   try {
+    assertAllowed?.(filePath);
     const current = await readSnapshot(filePath);
+    assertAllowed?.(filePath);
     // A retry after a lost IPC reply must also be safe.
     if (current.content === request.content) return { success: true, file: current };
     if (current.version !== request.expectedVersion) {
@@ -108,8 +118,10 @@ async function saveSnapshot(request: SaveMarkdownFileRequest, filePath: string):
       || (await readSnapshot(filePath)).version !== request.expectedVersion) {
       throw new MarkdownReadError(MarkdownFileError.Conflict, 'Markdown file changed while saving');
     }
+    assertAllowed?.(filePath);
     await fs.rename(temporaryPath, filePath);
     temporaryPath = undefined;
+    assertAllowed?.(filePath);
     return {
       success: true,
       file: {
@@ -125,7 +137,7 @@ async function saveSnapshot(request: SaveMarkdownFileRequest, filePath: string):
   }
 }
 
-export async function saveMarkdownFile(request: SaveMarkdownFileRequest): Promise<MarkdownFileResult> {
+export async function saveMarkdownFile(request: SaveMarkdownFileRequest, capture?: CaptureAccess): Promise<MarkdownFileResult> {
   try {
     if (!request || typeof request.content !== 'string' || typeof request.expectedVersion !== 'string'
       || !/^[a-f0-9]{64}$/.test(request.expectedVersion) || request.content.includes('\0')) {
@@ -134,9 +146,10 @@ export async function saveMarkdownFile(request: SaveMarkdownFileRequest): Promis
     if (Buffer.byteLength(request.content, 'utf8') > MAX_EDITABLE_MARKDOWN_BYTES) {
       throw new MarkdownReadError(MarkdownFileError.TooLarge, 'Markdown content exceeds the editing limit');
     }
+    const access = capture?.(request.filePath);
     const filePath = await resolveMarkdownPath(request.filePath);
     const previous = saveQueues.get(filePath);
-    const save = (previous ?? Promise.resolve()).then(() => saveSnapshot(request, filePath));
+    const save = (previous ?? Promise.resolve()).then(() => saveSnapshot(request, filePath, access?.assertAllowed));
     saveQueues.set(filePath, save);
     try {
       return await save;

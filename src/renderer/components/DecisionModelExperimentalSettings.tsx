@@ -1,16 +1,39 @@
-import { ChevronDownIcon, EyeIcon, EyeSlashIcon, XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
+import { ChevronDownIcon, EyeIcon, EyeSlashIcon, ScaleIcon, XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
-  type DecisionModelApiKeys,
-  type DecisionModelConfigUpdate,
   type DecisionModelConfigView,
-  DecisionModelErrorCode,
   DecisionModelProvider,
   type DecisionModelTestResult,
 } from '../../shared/decisionModel/constants';
+import {
+  canSaveDecisionModelEndpoint,
+  isActiveDecisionEndpointValid,
+} from '../../shared/decisionModel/endpoint';
+import { ModelDiscoveryErrorCode, type ProviderModelDiscoveryResult } from '../../shared/providers/modelDiscovery';
+import {
+  buildProviderChangePatch,
+  type DecisionModelDraft,
+  decisionModelService,
+  draftApiKey,
+  draftFromView,
+  draftModel,
+  formatDecisionModelTestResult,
+  hasSameDiscoverySource,
+  isConnectionDirty,
+  isDraftDirty,
+  resolveDecisionModelDiscoveryAvailability,
+} from '../services/decisionModel';
 import { i18nService } from '../services/i18n';
-import TypeSafeIcon from './icons/providers/TypeSafeIcon';
+import { formatModelDiscoveryError } from '../services/providerModelDiscovery';
+import { DecisionModelCombobox } from './settings/DecisionModelCombobox';
+import {
+  type RegisterSettingsDirtyGuard,
+  SETTINGS_FORM_SAVED_RESET_MS,
+  SettingsFormFooterMode,
+  SettingsFormStatus,
+} from './settings/settingsDirtyGuard';
+import { SettingsFormFooter } from './settings/SettingsFormFooter';
 import {
   SETTINGS_ACTION_BUTTON_CLASS,
   SettingsCard,
@@ -32,18 +55,10 @@ const API_KEY_URLS: Partial<Record<DecisionModelProvider, string>> = {
   [DecisionModelProvider.OpenRouter]: 'https://openrouter.ai/settings/keys',
 };
 
-const ERROR_LABEL_KEY: Record<DecisionModelErrorCode, string> = {
-  [DecisionModelErrorCode.MissingApiKey]: 'decisionModelErrorMissingApiKey',
-  [DecisionModelErrorCode.InvalidEndpoint]: 'decisionModelErrorInvalidEndpoint',
-  [DecisionModelErrorCode.InvalidInput]: 'decisionModelErrorInvalidInput',
-  [DecisionModelErrorCode.Unauthorized]: 'decisionModelErrorUnauthorized',
-  [DecisionModelErrorCode.InsufficientCredits]: 'decisionModelErrorInsufficientCredits',
-  [DecisionModelErrorCode.RateLimited]: 'decisionModelErrorRateLimited',
-  [DecisionModelErrorCode.Timeout]: 'decisionModelErrorTimeout',
-  [DecisionModelErrorCode.Cancelled]: 'decisionModelErrorTimeout',
-  [DecisionModelErrorCode.Network]: 'decisionModelErrorNetwork',
-  [DecisionModelErrorCode.UpstreamError]: 'decisionModelErrorUpstream',
-  [DecisionModelErrorCode.InvalidResponse]: 'decisionModelErrorUpstream',
+const MODEL_PLACEHOLDERS: Record<DecisionModelProvider, string> = {
+  [DecisionModelProvider.TypeSafe]: 'jev-latest',
+  [DecisionModelProvider.OpenRouter]: 'cloudflare/clef-flash',
+  [DecisionModelProvider.Compatible]: 'Clef',
 };
 
 const EXAMPLE_KEYS = ['decisionModelExample1', 'decisionModelExample2', 'decisionModelExample3'];
@@ -52,87 +67,111 @@ const EXAMPLE_KEYS = ['decisionModelExample1', 'decisionModelExample2', 'decisio
 const LABEL_CLASS = 'block text-xs font-medium text-foreground';
 const FIELD_CLASS =
   'block w-full rounded-xl bg-surface-inset border-border border focus:border-primary focus:ring-1 focus:ring-primary/30 text-foreground px-3 py-2 text-xs';
-const ICON_BUTTON_CLASS = 'p-0.5 rounded text-secondary hover:text-primary transition-colors';
-
-interface DecisionModelDraft {
-  enabled: boolean;
-  provider: DecisionModelProvider;
-  endpoint: string;
-  apiKeys: DecisionModelApiKeys;
-}
+const ICON_BUTTON_CLASS = 'p-0.5 rounded text-secondary hover:text-foreground transition-colors';
 
 interface DecisionModelExperimentalSettingsProps {
-  /**
-   * Unsaved edits. The Settings dialog owns them, so its Save button writes
-   * them in one go (restarting the engine at most once) and Cancel drops them.
-   */
-  draftRef: React.MutableRefObject<DecisionModelConfigUpdate | null>;
+  onRegisterDirtyGuard?: RegisterSettingsDirtyGuard;
 }
 
-const draftFromView = (view: DecisionModelConfigView): DecisionModelDraft => ({
-  enabled: view.enabled,
-  provider: view.provider,
-  endpoint: view.endpoint,
-  apiKeys: view.apiKeys,
-});
-
-const draftApiKey = (draft: DecisionModelDraft): string => draft.apiKeys[draft.provider] ?? '';
-
-const isDraftDirty = (draft: DecisionModelDraft, saved: DecisionModelConfigView): boolean => (
-  draft.enabled !== saved.enabled
-  || draft.provider !== saved.provider
-  || draft.endpoint.trim() !== saved.endpoint
-  || PROVIDER_OPTIONS.some(({ value }) => (draft.apiKeys[value] ?? '').trim() !== (saved.apiKeys[value] ?? ''))
-);
-
-function describeTestResult(result: DecisionModelTestResult): string {
-  if (result.ok) {
-    return i18nService
-      .t('decisionModelTestOk')
-      .replace('{model}', result.model ?? '')
-      .replace('{ms}', String(result.elapsedMs ?? 0));
-  }
-  const labelKey = result.errorCode ? ERROR_LABEL_KEY[result.errorCode] : undefined;
-  const reason = labelKey ? i18nService.t(labelKey) : (result.error ?? '');
-  return i18nService.t('decisionModelTestFailed').replace('{error}', reason);
-}
-
-export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperimentalSettingsProps> = ({ draftRef }) => {
+export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperimentalSettingsProps> = ({
+  onRegisterDirtyGuard,
+}) => {
   const [saved, setSaved] = useState<DecisionModelConfigView | null>(null);
   const [draft, setDraft] = useState<DecisionModelDraft | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<DecisionModelTestResult | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [discoveryResult, setDiscoveryResult] = useState<ProviderModelDiscoveryResult | null>(null);
+  const [discoveryOpenTrigger, setDiscoveryOpenTrigger] = useState(0);
   const [configOpen, setConfigOpen] = useState(false);
+  const [formStatus, setFormStatus] = useState<SettingsFormStatus>(SettingsFormStatus.Idle);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const savedTimerRef = useRef<number | null>(null);
+  const testRequestRef = useRef(0);
+  const discoveryRequestRef = useRef(0);
+
+  const clearSavedTimer = useCallback(() => {
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
-    void window.electron.decisionModel.getConfig()
+    void decisionModelService.getConfig()
       .then((view) => {
         if (!mountedRef.current) return;
+        const initialDraft = draftFromView(view);
         setSaved(view);
-        // Edits made before switching tabs survive until the dialog closes.
-        const restored = { ...draftFromView(view), ...draftRef.current };
-        setDraft(restored);
+        setDraft(initialDraft);
         // A working setup stays folded; one that still needs input opens.
-        setConfigOpen(Boolean(draftRef.current) || !draftApiKey(restored).trim());
+        setConfigOpen(
+          !draftApiKey(initialDraft).trim()
+          || !draftModel(initialDraft).trim()
+          || !canSaveDecisionModelEndpoint(initialDraft, view.endpoint),
+        );
       })
       .catch(() => {
         // Bridge unavailable (old main process) — keep the card hidden.
       });
     return () => {
       mountedRef.current = false;
+      clearSavedTimer();
     };
-  }, [draftRef]);
+  }, [clearSavedTimer]);
+
+  const persistConfig = useCallback(async (candidate: DecisionModelDraft): Promise<boolean> => {
+    if (
+      !saved
+      || !canSaveDecisionModelEndpoint(candidate, saved.endpoint)
+      || (candidate.enabled && !draftModel(candidate).trim())
+    ) {
+      return false;
+    }
+    clearSavedTimer();
+    setFormStatus(SettingsFormStatus.Saving);
+    setSaveError(null);
+    try {
+      const nextView = await decisionModelService.saveConfig(candidate);
+      if (!mountedRef.current) return true;
+      setSaved(nextView);
+      setDraft(draftFromView(nextView));
+      setFormStatus(SettingsFormStatus.Saved);
+      savedTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) {
+          setFormStatus(SettingsFormStatus.Idle);
+        }
+        savedTimerRef.current = null;
+      }, SETTINGS_FORM_SAVED_RESET_MS);
+      return true;
+    } catch (error) {
+      if (mountedRef.current) {
+        setFormStatus(SettingsFormStatus.Error);
+        setSaveError(error instanceof Error ? error.message : i18nService.t('failedToSaveSettings'));
+      }
+      return false;
+    }
+  }, [clearSavedTimer, saved]);
 
   const updateDraft = useCallback((patch: Partial<DecisionModelDraft>) => {
     if (!draft) return;
+    clearSavedTimer();
     const next = { ...draft, ...patch };
-    draftRef.current = next;
     setDraft(next);
+    testRequestRef.current += 1;
+    setTesting(false);
     setTestResult(null);
-  }, [draft, draftRef]);
+    if (!hasSameDiscoverySource(draft, next)) {
+      discoveryRequestRef.current += 1;
+      setFetchingModels(false);
+      setDiscoveryResult(null);
+    }
+    setSaveError(null);
+    setFormStatus(saved && isDraftDirty(next, saved) ? SettingsFormStatus.Dirty : SettingsFormStatus.Idle);
+  }, [clearSavedTimer, draft, saved]);
 
   // Each provider keeps its own key, so switching providers never overwrites another one.
   const updateApiKey = useCallback((apiKey: string) => {
@@ -140,74 +179,192 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
     updateDraft({ apiKeys: { ...draft.apiKeys, [draft.provider]: apiKey } });
   }, [draft, updateDraft]);
 
-  const handleTest = useCallback(async () => {
+  const updateModel = useCallback((model: string) => {
     if (!draft) return;
+    updateDraft({ modelIds: { ...draft.modelIds, [draft.provider]: model } });
+  }, [draft, updateDraft]);
+
+  const handleDiscard = useCallback(() => {
+    if (!saved) return;
+    clearSavedTimer();
+    setDraft(draftFromView(saved));
+    testRequestRef.current += 1;
+    discoveryRequestRef.current += 1;
+    setTesting(false);
+    setFetchingModels(false);
+    setTestResult(null);
+    setDiscoveryResult(null);
+    setSaveError(null);
+    setFormStatus(SettingsFormStatus.Idle);
+  }, [clearSavedTimer, saved]);
+
+  const handleSave = useCallback(async (): Promise<boolean> => {
+    if (!draft) return true;
+    return persistConfig(draft);
+  }, [draft, persistConfig]);
+
+  const handleTest = useCallback(async () => {
+    if (!draft || testing) return;
+    const requestId = ++testRequestRef.current;
     setTesting(true);
     setTestResult(null);
     try {
-      const result = await window.electron.decisionModel.testConnection({
-        provider: draft.provider,
-        endpoint: draft.endpoint,
-        apiKey: draftApiKey(draft),
-      });
-      if (mountedRef.current) setTestResult(result);
+      const result = await decisionModelService.testConnection(draft);
+      if (mountedRef.current && requestId === testRequestRef.current) setTestResult(result);
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && requestId === testRequestRef.current) {
         setTestResult({ ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     } finally {
-      if (mountedRef.current) setTesting(false);
+      if (mountedRef.current && requestId === testRequestRef.current) setTesting(false);
     }
-  }, [draft]);
+  }, [draft, testing]);
+
+  const handleDiscoverModels = useCallback(async () => {
+    if (!draft || fetchingModels) return;
+    const requestId = ++discoveryRequestRef.current;
+    setFetchingModels(true);
+    setDiscoveryResult(null);
+    try {
+      const result = await decisionModelService.discoverModels(draft);
+      if (mountedRef.current && requestId === discoveryRequestRef.current) {
+        setDiscoveryResult(result);
+        if (result.ok && result.models.length > 0) {
+          setDiscoveryOpenTrigger((prev) => prev + 1);
+        }
+      }
+    } catch {
+      if (mountedRef.current && requestId === discoveryRequestRef.current) {
+        setDiscoveryResult({
+          ok: false,
+          code: ModelDiscoveryErrorCode.NetworkError,
+          message: 'Model discovery could not reach the main process.',
+        });
+      }
+    } finally {
+      if (mountedRef.current && requestId === discoveryRequestRef.current) setFetchingModels(false);
+    }
+  }, [draft, fetchingModels]);
+
+  const dirty = Boolean(saved && draft && isDraftDirty(draft, saved));
+  const invalidEndpoint = Boolean(saved && draft && !canSaveDecisionModelEndpoint(draft, saved.endpoint));
+  const invalidActiveEndpoint = Boolean(draft && !isActiveDecisionEndpointValid(draft));
+  const invalidModel = Boolean(draft?.enabled && !draftModel(draft).trim());
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (dirty) {
+      onRegisterDirtyGuard({
+        isDirty: true,
+        canSave: !invalidEndpoint && !invalidModel,
+        save: handleSave,
+        discard: handleDiscard,
+      });
+    } else {
+      onRegisterDirtyGuard(null);
+    }
+    return () => {
+      onRegisterDirtyGuard(null);
+    };
+  }, [dirty, handleDiscard, handleSave, invalidEndpoint, invalidModel, onRegisterDirtyGuard]);
 
   if (!saved || !draft) return null;
 
   const apiKeyUrl = API_KEY_URLS[draft.provider];
   const apiKey = draftApiKey(draft);
-  const needsApiKey = draft.enabled && !apiKey.trim();
-  const dirty = isDraftDirty(draft, saved);
+  const model = draftModel(draft);
+  const discoveryAvailability = resolveDecisionModelDiscoveryAvailability(draft);
+  const discoveredModels = discoveryResult?.ok ? discoveryResult.models : [];
+  const needsSetup = draft.enabled && (!apiKey.trim() || invalidModel || invalidActiveEndpoint);
+  const isSaving = formStatus === SettingsFormStatus.Saving;
   const providerLabelKey = PROVIDER_OPTIONS.find(option => option.value === draft.provider)?.labelKey;
   const connectionSummary = [
     providerLabelKey ? i18nService.t(providerLabelKey) : draft.provider,
+    model.trim() || i18nService.t('decisionModelErrorMissingModel'),
     i18nService.t(apiKey.trim() ? 'decisionModelApiKeySet' : 'decisionModelErrorMissingApiKey'),
   ].join(' · ');
 
-  // Same precedence the old inline notes used: setup gaps first, then unsaved edits.
-  const statusBadge = needsApiKey
+  const resolvedFormStatus: SettingsFormStatus = isSaving
+    ? SettingsFormStatus.Saving
+    : formStatus === SettingsFormStatus.Error
+      ? SettingsFormStatus.Error
+      : dirty
+        ? SettingsFormStatus.Dirty
+        : formStatus === SettingsFormStatus.Saved
+          ? SettingsFormStatus.Saved
+          : SettingsFormStatus.Idle;
+
+  const statusBadge = isSaving
     ? (
       <SettingsStatusBadge
-        tone={SettingsStatusTone.Warning}
-        label={i18nService.t('decisionModelBadgeNeedsSetup')}
-        title={i18nService.t('decisionModelNeedsSetup')}
+        tone={SettingsStatusTone.Progress}
+        label={i18nService.t('saving')}
       />
     )
-    : dirty
+    : formStatus === SettingsFormStatus.Error
       ? (
         <SettingsStatusBadge
-          tone={SettingsStatusTone.Warning}
-          label={i18nService.t('decisionModelBadgeUnsaved')}
-          title={i18nService.t('decisionModelUnsavedHint')}
+          tone={SettingsStatusTone.Danger}
+          label={i18nService.t('settingsSaveFailedBadge')}
         />
       )
-      : saved.active
+      : needsSetup
         ? (
           <SettingsStatusBadge
-            tone={SettingsStatusTone.Success}
-            label={i18nService.t('decisionModelBadgeActive')}
-            title={i18nService.t('decisionModelActiveNote')}
+            tone={SettingsStatusTone.Warning}
+            label={i18nService.t('decisionModelBadgeNeedsSetup')}
+            title={i18nService.t('decisionModelNeedsSetup')}
           />
         )
-        : null;
+        : dirty
+          ? (
+            <SettingsStatusBadge
+              tone={SettingsStatusTone.Warning}
+              label={i18nService.t('decisionModelBadgeUnsaved')}
+              title={i18nService.t('decisionModelUnsavedHint')}
+            />
+          )
+          : formStatus === SettingsFormStatus.Saved
+            ? (
+              <SettingsStatusBadge
+                tone={SettingsStatusTone.Success}
+                label={i18nService.t('settingsSavedBadge')}
+              />
+            )
+            : saved.active
+              ? (
+                <SettingsStatusBadge
+                  tone={SettingsStatusTone.Success}
+                  label={i18nService.t('decisionModelBadgeActive')}
+                  title={i18nService.t('decisionModelActiveNote')}
+                />
+              )
+              : null;
 
   const handleToggleEnabled = () => {
+    if (isSaving) return;
     const enabled = !draft.enabled;
+    const nextDraft: DecisionModelDraft = { ...draft, enabled };
+    const connectionHasUnsavedChanges = isConnectionDirty(draft, saved);
+    const readyToEnable = Boolean(apiKey.trim() && model.trim()) && isActiveDecisionEndpointValid(nextDraft);
+
+    // If disabling, or enabling when an API key and model are already saved and
+    // no connection fields are dirty, save immediately so toggling feels instant.
+    if (!connectionHasUnsavedChanges && (!enabled || readyToEnable)) {
+      setDraft(nextDraft);
+      void persistConfig(nextDraft);
+      return;
+    }
+
     updateDraft({ enabled });
-    if (enabled && !apiKey.trim()) setConfigOpen(true);
+    if (enabled && !readyToEnable) setConfigOpen(true);
   };
+
+  const showFooter = dirty || formStatus === SettingsFormStatus.Saving || formStatus === SettingsFormStatus.Error;
 
   return (
     <SettingsSection
-      icon={<TypeSafeIcon />}
+      icon={<ScaleIcon className="h-4 w-4 text-foreground" />}
       title={i18nService.t('decisionModelSettingsTitle')}
       description={i18nService.t('decisionModelSettingsDesc')}
       action={statusBadge}
@@ -221,8 +378,9 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
               role="switch"
               aria-checked={draft.enabled}
               aria-label={i18nService.t('decisionModelEnableLabel')}
+              disabled={isSaving}
               onClick={handleToggleEnabled}
-              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
                 draft.enabled ? 'bg-primary' : 'bg-muted'
               }`}
             >
@@ -264,7 +422,11 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
               <select
                 id="decision-model-provider"
                 value={draft.provider}
-                onChange={(event) => updateDraft({ provider: event.target.value as DecisionModelProvider })}
+                disabled={isSaving}
+                onChange={(event) => {
+                  const nextProvider = event.target.value as DecisionModelProvider;
+                  updateDraft(buildProviderChangePatch(draft, nextProvider, saved));
+                }}
                 className={`${FIELD_CLASS} max-w-56`}
               >
                 {PROVIDER_OPTIONS.map(option => (
@@ -281,9 +443,11 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
                 <input
                   id="decision-model-endpoint"
                   type="text"
+                  aria-invalid={invalidActiveEndpoint}
+                  disabled={isSaving}
                   value={draft.endpoint}
                   onChange={(event) => updateDraft({ endpoint: event.target.value })}
-                  placeholder="https://example.com/v1/systemone"
+                  placeholder="https://developer.amd.com.cn/radeon/api/v1/systemone"
                   className={FIELD_CLASS}
                 />
                 <p className={`mt-1 ${SETTINGS_META_TEXT} text-secondary`}>{i18nService.t('decisionModelEndpointHint')}</p>
@@ -299,7 +463,7 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
                   <button
                     type="button"
                     onClick={() => void window.electron.shell.openExternal(apiKeyUrl)}
-                    className={`${SETTINGS_META_TEXT} text-claude-accent hover:underline transition-colors`}
+                    className={`${SETTINGS_META_TEXT} text-secondary hover:text-foreground underline underline-offset-2 transition-colors`}
                   >
                     {i18nService.t('getApiKey')} →
                   </button>
@@ -310,6 +474,7 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
                   id="decision-model-api-key"
                   type={showApiKey ? 'text' : 'password'}
                   autoComplete="off"
+                  disabled={isSaving}
                   value={apiKey}
                   onChange={(event) => updateApiKey(event.target.value)}
                   placeholder={i18nService.t('apiKeyPlaceholder')}
@@ -319,6 +484,7 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
                   {apiKey && (
                     <button
                       type="button"
+                      disabled={isSaving}
                       onClick={() => updateApiKey('')}
                       className={ICON_BUTTON_CLASS}
                       title={i18nService.t('clear') || 'Clear'}
@@ -338,24 +504,91 @@ export const DecisionModelExperimentalSettings: React.FC<DecisionModelExperiment
               </div>
             </div>
 
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-3">
+                <label htmlFor="decision-model-id" className={LABEL_CLASS}>
+                  {i18nService.t('decisionModelModelLabel')}
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleDiscoverModels()}
+                  disabled={fetchingModels || isSaving || !discoveryAvailability.available}
+                  title={!discoveryAvailability.available ? i18nService.t(discoveryAvailability.reasonKey) : undefined}
+                  aria-busy={fetchingModels}
+                  className={SETTINGS_ACTION_BUTTON_CLASS}
+                >
+                  {i18nService.t(fetchingModels ? 'decisionModelFetchingModels' : 'decisionModelFetchModels')}
+                </button>
+              </div>
+              <DecisionModelCombobox
+                id="decision-model-id"
+                value={model}
+                placeholder={MODEL_PLACEHOLDERS[draft.provider]}
+                disabled={isSaving}
+                invalid={invalidModel}
+                describedBy="decision-model-id-hint"
+                candidates={discoveredModels}
+                autoOpenTrigger={discoveryOpenTrigger}
+                onChange={updateModel}
+              />
+              <p id="decision-model-id-hint" className={`mt-1 ${SETTINGS_META_TEXT} text-secondary`}>
+                {i18nService.t('decisionModelModelHint')}
+              </p>
+              {invalidModel && !showFooter && (
+                <p className={`mt-1 ${SETTINGS_META_TEXT} text-red-500`}>
+                  {i18nService.t('decisionModelErrorMissingModel')}
+                </p>
+              )}
+              {discoveryResult && (
+                <p
+                  role="status"
+                  className={`mt-1 ${SETTINGS_META_TEXT} ${discoveryResult.ok ? 'text-secondary' : 'text-red-500'}`}
+                >
+                  {discoveryResult.ok
+                    ? i18nService.t(discoveryResult.models.length ? 'decisionModelModelsFetched' : 'decisionModelModelsEmpty')
+                      .replace('{count}', String(discoveryResult.models.length))
+                    : formatModelDiscoveryError(discoveryResult, key => i18nService.t(key))}
+                </p>
+              )}
+            </div>
+
             <div className="flex items-center gap-6">
               {testResult && (
                 <p
+                  role="status"
                   className={`min-w-0 flex-1 ${SETTINGS_META_TEXT} ${testResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'}`}
                   title={testResult.ok ? undefined : testResult.error}
                 >
-                  {describeTestResult(testResult)}
+                  {formatDecisionModelTestResult(testResult, key => i18nService.t(key))}
                 </p>
               )}
               <button
                 type="button"
                 onClick={() => void handleTest()}
-                disabled={testing}
+                disabled={testing || isSaving || invalidActiveEndpoint || !apiKey.trim() || !model.trim()}
+                aria-busy={testing}
                 className={`ml-auto ${SETTINGS_ACTION_BUTTON_CLASS}`}
               >
                 {testing ? i18nService.t('decisionModelTesting') : i18nService.t('decisionModelTest')}
               </button>
             </div>
+          </div>
+        )}
+
+        {showFooter && (
+          <div className="px-4 py-3">
+            <SettingsFormFooter
+              status={resolvedFormStatus}
+              mode={SettingsFormFooterMode.DirtyBar}
+              canSave={dirty && !invalidEndpoint && !invalidModel}
+              errorMessage={invalidEndpoint
+                ? i18nService.t('decisionModelErrorInvalidEndpoint')
+                : invalidModel
+                  ? i18nService.t('decisionModelErrorMissingModel')
+                  : saveError}
+              onSave={handleSave}
+              onDiscard={handleDiscard}
+            />
           </div>
         )}
       </SettingsCard>

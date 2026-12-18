@@ -10,6 +10,7 @@ vi.mock('../services/store', () => ({
   localStore: storeMock,
 }));
 
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
 import { type ClientBanner, isHtmlSidebarBanner } from './sidebarAdBannerState';
 import {
   createCachedBannerSchedule,
@@ -80,6 +81,38 @@ describe('sidebar banner schedule', () => {
     expect(schedule.banners.map(item => item.id)).toEqual([43, 45]);
     expect(isHtmlSidebarBanner(schedule.banners[0])).toBe(true);
     expect(isHtmlSidebarBanner(schedule.banners[1])).toBe(false);
+  });
+
+  test('keeps display-only banners with empty or missing linkUrl and rejects non-string links', () => {
+    const emptyLink = { ...banner(), id: 46, linkUrl: '   ' };
+    const missingLink = { ...banner(), id: 47, linkUrl: undefined as unknown as string };
+    const invalidLink = { ...banner(), id: 48, linkUrl: 123 as unknown as string };
+    const schedule = createCachedBannerSchedule({
+      serverTime: SERVER_TIME,
+      nextRefreshAt: null,
+      clientVersion: CLIENT_VERSION,
+      banners: [emptyLink, missingLink, invalidLink],
+    }, 1000)!;
+
+    expect(schedule.banners.map(item => ({ id: item.id, linkUrl: item.linkUrl }))).toEqual([
+      { id: 46, linkUrl: '' },
+      { id: 47, linkUrl: '' },
+    ]);
+    expect(getActiveCachedBanners(schedule, 1000).map(item => item.id)).toEqual([46, 47]);
+  });
+
+  test('respects the remote feature flag for active and cached promotions', () => {
+    const schedule = createCachedBannerSchedule({
+      serverTime: SERVER_TIME,
+      nextRefreshAt: null,
+      clientVersion: CLIENT_VERSION,
+      banners: [
+        { ...banner(), linkUrl: 'lobsterai://settings/remoteControl' },
+        { ...banner(), id: 43, linkUrl: 'lobsterai://settings/remoteDevices' },
+        { ...banner(), id: 44, linkUrl: 'lobsterai://settings/dataPrivacy' },
+      ],
+    }, 1000)!;
+    expect(getActiveCachedBanners(schedule, 1000).map(item => item.id)).toEqual(ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? [42, 43, 44] : [44]);
   });
 
   test('only reuses a cached schedule fetched for the same account', async () => {

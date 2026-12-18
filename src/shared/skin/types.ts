@@ -28,7 +28,7 @@ export interface PresentedSkin {
 }
 
 export type SkinGetActiveResponse =
-  | { success: true; activeSkin: PresentedSkin | null }
+  | { success: true; activeSkin: PresentedSkin | null; softwareCompositing?: boolean }
   | { success: false; error: string };
 
 export type SkinListResponse =
@@ -40,6 +40,10 @@ export type SkinApplyResponse =
   | { success: false; error: string };
 
 export type SkinBindThemeResponse =
+  | { success: true; skin: PresentedSkin }
+  | { success: false; error: string };
+
+export type SkinSetBackdropVisibilityResponse =
   | { success: true; skin: PresentedSkin }
   | { success: false; error: string };
 

@@ -1,4 +1,5 @@
-import type { SettingsOpenOptions } from '../components/Settings';
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
+import { normalizeSettingsTab, type SettingsTab, SettingsTabId } from '../components/settings/settingsTabs';
 import { MainView } from '../types/navigation';
 
 /**
@@ -7,42 +8,43 @@ import { MainView } from '../types/navigation';
  *   lobsterai://view/<view>     switches the main view
  * They are handled in the renderer; the OS-level lobsterai:// protocol still only serves auth callbacks.
  */
+export const RemoteControlDeepLink = 'remoteControl' as const;
+
 export const AppDeepLinkEvent = {
   Navigate: 'app:deepLinkNavigate',
 } as const;
 
-type SettingsTab = NonNullable<SettingsOpenOptions['initialTab']>;
+const SETTINGS_TABS: readonly SettingsTab[] = Object.values(SettingsTabId);
 
-const SETTINGS_TABS = [
-  'general', 'appearance', 'desktopCompanion', 'coworkAgentEngine', 'model', 'im',
-  'browserWebAccess', 'email', 'coworkMemory', 'coworkDreaming', 'plugins',
-  'experimental', 'shortcuts', 'help', 'about',
-] as const satisfies readonly SettingsTab[];
-
-const MAIN_VIEWS: readonly MainView[] = Object.values(MainView);
+const MAIN_VIEWS: readonly MainView[] = Object.values(MainView).filter(
+  (view) => view !== MainView.PluginPanel,
+);
 
 export type AppDeepLinkTarget =
+  | { kind: typeof RemoteControlDeepLink }
   | { kind: 'settings'; tab: SettingsTab }
   | { kind: 'view'; view: MainView };
 
 /** i18n keys of the names users know these destinations by (settings tab titles, sidebar entries). */
 const SETTINGS_LABEL_KEY = 'settings';
 const SETTINGS_TAB_LABEL_KEYS: Record<SettingsTab, string> = {
-  general: 'general',
-  appearance: 'appearance',
-  desktopCompanion: 'desktopCompanionTitle',
-  coworkAgentEngine: 'coworkAgentEngine',
-  model: 'settingsCustomModel',
-  im: 'imBot',
-  browserWebAccess: 'browserWebAccessTab',
-  email: 'emailTab',
-  coworkMemory: 'coworkMemoryTitle',
-  coworkDreaming: 'coworkMemoryTabDreaming',
-  plugins: 'pluginsTab',
-  experimental: 'experimentalTab',
-  shortcuts: 'shortcuts',
-  help: 'helpAndFeedback',
-  about: 'about',
+  [SettingsTabId.General]: 'general',
+  [SettingsTabId.Appearance]: 'appearance',
+  [SettingsTabId.DesktopCompanion]: 'desktopCompanionTitle',
+  [SettingsTabId.CoworkAgentEngine]: 'coworkAgentEngine',
+  [SettingsTabId.Model]: 'settingsCustomModel',
+  [SettingsTabId.Im]: 'imBot',
+  [SettingsTabId.RemoteDevices]: 'remoteDeviceManagement',
+  [SettingsTabId.BrowserWebAccess]: 'browserWebAccessTab',
+  [SettingsTabId.Email]: 'emailTab',
+  [SettingsTabId.CoworkMemory]: 'coworkMemoryTitle',
+  [SettingsTabId.CoworkDreaming]: 'coworkMemoryTabDreaming',
+  [SettingsTabId.Plugins]: 'pluginsTab',
+  [SettingsTabId.DataPrivacy]: 'dataPrivacyTab',
+  [SettingsTabId.Experimental]: 'experimentalTab',
+  [SettingsTabId.Shortcuts]: 'shortcuts',
+  [SettingsTabId.Help]: 'helpAndFeedback',
+  [SettingsTabId.About]: 'about',
 };
 const MAIN_VIEW_LABEL_KEYS: Record<MainView, string> = {
   [MainView.Cowork]: 'newChat',
@@ -52,6 +54,7 @@ const MAIN_VIEW_LABEL_KEYS: Record<MainView, string> = {
   [MainView.Connectors]: 'connectors',
   [MainView.ScheduledTasks]: 'scheduledTasks',
   [MainView.Library]: 'librarySidebarTitle',
+  [MainView.PluginPanel]: 'pluginsTab',
 };
 
 /**
@@ -62,6 +65,7 @@ export const describeAppDeepLinkTarget = (
   target: AppDeepLinkTarget,
   translate: (key: string) => string,
 ): string => {
+  if (target.kind === RemoteControlDeepLink) return translate('remoteTitle');
   if (target.kind === 'settings') {
     return `${translate(SETTINGS_LABEL_KEY)} · ${translate(SETTINGS_TAB_LABEL_KEYS[target.tab])}`;
   }
@@ -70,16 +74,23 @@ export const describeAppDeepLinkTarget = (
 
 const DEEP_LINK_PATTERN =/^lobsterai:\/\/([a-z]+)\/([A-Za-z]+)\/?$/;
 
+export const isDisabledRemoteLink = (url: string): boolean => {
+  if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) return false;
+  const match = DEEP_LINK_PATTERN.exec(url.trim());
+  return match?.[1] === 'settings' && (match[2] === RemoteControlDeepLink || match[2] === SettingsTabId.RemoteDevices);
+};
+
 export const isAppDeepLink = (url: string): boolean => /^lobsterai:\/\//i.test(url.trim());
 
 /** Returns null for web URLs and for in-app links this client version does not know. */
 export const parseAppDeepLink = (url: string): AppDeepLinkTarget | null => {
   const match = DEEP_LINK_PATTERN.exec(url.trim());
-  if (!match) return null;
+  if (!match || isDisabledRemoteLink(url)) return null;
   const [, kind, target] = match;
   if (kind === 'settings') {
+    if (target === RemoteControlDeepLink) return { kind: RemoteControlDeepLink };
     const tab = SETTINGS_TABS.find(item => item === target);
-    return tab ? { kind: 'settings', tab } : null;
+    return tab ? { kind: 'settings', tab: normalizeSettingsTab(tab) } : null;
   }
   if (kind === 'view') {
     const view = MAIN_VIEWS.find(item => item === target);

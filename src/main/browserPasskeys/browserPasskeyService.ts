@@ -86,6 +86,11 @@ export class BrowserPasskeyService {
     return webContents ? this.pages.get(webContents)?.notice : undefined;
   }
 
+  hasPendingRequest(webContents: WebContents): boolean {
+    const page = this.pages.get(webContents);
+    return Boolean(page && (page.notice?.status === BrowserPasskeyStatus.Waiting || page.dialogs.size > 0));
+  }
+
   resolve(webContents: WebContents, request: BrowserPasskeyRequest): void {
     const page = this.pages.get(webContents);
     if (!page?.notice || page.pageId !== request.pageId || page.notice.requestId !== request.requestId) return;
@@ -113,6 +118,7 @@ export class BrowserPasskeyService {
 
   private clearPage(page: WatchedPage): void {
     this.cancelPage(page);
+    if (!page.notice) return;
     page.notice = undefined;
     this.deps.onChanged();
   }

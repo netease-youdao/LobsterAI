@@ -15,13 +15,22 @@ import {
 import {
   COWORK_MESSAGE_PAGE_SIZE,
   COWORK_SESSION_PAGE_SIZE,
+  COWORK_TEMP_SESSION_ID_PREFIX,
   CoworkContextUsageRefreshMode,
   type CoworkContextUsageRefreshMode as CoworkContextUsageRefreshModeType,
   CoworkContextUsageSource,
+  type CoworkMemoryStatusFilter,
   CoworkOnboardingMessageKind,
   CoworkSessionErrorCode,
+  CoworkSubmissionReceiptState,
+  desktopSubmissionMessageId,
 } from '../../shared/cowork/constants';
-import { normalizeCoworkGoal } from '../../shared/cowork/goal';
+import {
+  type CoworkGoalActionRequest,
+  CoworkGoalErrorCode,
+  CoworkGoalStatus,
+  normalizeCoworkGoal,
+} from '../../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../../shared/cowork/llmTurnUsage';
 import type {
   CoworkMessageEditRequest,
@@ -35,11 +44,27 @@ import {
   type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
+import { isDshApprovalRequestId } from '../../shared/dshEngine/hostConstants';
 import { MediaProtocol } from '../../shared/media/constants';
 import type { ModelPresetId } from '../../shared/modelPresets/constants';
-import { OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import {
+  OpenClawEnginePhase,
+  OpenClawLoopbackRepairOutcome,
+} from '../../shared/openclawEngine/constants';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
+import {
+  getSessionRestoreWindow,
+  sessionViewportStore,
+} from '../components/cowork/conversationSessionScrollState';
+import { clearHeightCache } from '../components/cowork/LazyRenderTurn';
+import { hasPendingConversationSearch } from '../components/cowork/pendingConversationSearch';
+import {
+  hasTrailingRecoveryRequiredMessage,
+  resolveSessionRecoveryPresentation,
+  SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT,
+} from '../components/cowork/sessionRecoveryPresentation';
 import { store } from '../store';
+import { sameAccountContext } from '../store/accountSessionBoundary';
 import { clearSessionArtifacts } from '../store/slices/artifactSlice';
 import {
   addMessage,
@@ -48,6 +73,7 @@ import {
   appendBtwEntry,
   appendNewerMessages,
   appendSessions,
+  applyRemoteCompletionRead,
   clearCurrentSession,
   clearPendingPermissions,
   deleteSession as deleteSessionAction,
@@ -71,19 +97,24 @@ import {
   setMessageTurnUsage,
   setMessageWindow,
   setOpenClawRepairing,
+  setPermissionSubmissionState,
   setRemoteManaged,
   setSessions,
   setStreaming,
   settleBtwEntry,
   updateCurrentSessionModelOverride,
+  updateCurrentSessionRecoveryTokens,
   updateMessageContent,
+  updatePendingPermissionState,
   updateSessionGoal,
   updateSessionPinned,
+  updateSessionPlanState,
   updateSessionStatus,
   updateSessionTitle,
-  updateSteerStatus,
   updateToolUseMediaStatus,
 } from '../store/slices/coworkSlice';
+import { FollowUpPhase, markFollowUpUnsent, setFollowUpPhase } from '../store/slices/followUpSlice';
+import { clearParentSideChats } from '../store/slices/sideChatSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
 import type {
   CoworkConfigUpdate,
@@ -103,6 +134,9 @@ import type {
   OpenClawSessionPolicyConfig,
 } from '../types/cowork';
 import { CoworkSessionStatusValue } from '../types/cowork';
+import { getGoalStatusToast } from '../utils/goalSummary';
+import { clearSettledMessageMarkdown } from '../utils/settledMessageMarkdown';
+import { accountBoundRequest } from './accountBoundRequest';
 import { CoworkQueuedFollowUpCoordinator } from './coworkQueuedFollowUpCoordinator';
 import {
   getPreservedMessageWindow,
@@ -113,12 +147,14 @@ import { restoreNativeQuestionPermissions } from './nativeQuestionRecovery';
 import { reportOnboardingAction } from './onboardingAnalytics';
 import { isConfigApplyPendingStatus, resolveEngineNotReadyMessage } from './openclawEngineStatus';
 import { resolveOpenClawRepairHistoryWarning } from './openclawRepair';
+import { listenForSessionReads, recordSessionCompletion } from './remoteSessionReads';
 import { beginTaskSubmission, finishTaskSubmission, resetDraftAnalytics } from './usageAnalytics';
 
 const STREAM_ERROR_DUPLICATE_WINDOW_MS = 10_000;
 
 interface LoadMessageWindowAroundIndexOptions {
   pageSize?: number;
+  leadingContext?: number;
   expectedMessageId?: string;
   isRequestCurrent?: () => boolean;
 }
@@ -170,8 +206,7 @@ const hasRecentMatchingErrorMessage = (
   });
 };
 
-const CONTEXT_USAGE_REFRESH_DELAY_MS = 800;
-const FINAL_CONTEXT_USAGE_REFRESH_DELAYS_MS = [800, 2500, 6000, 12000] as const;
+const SESSION_ENTRY_CONTEXT_USAGE_REFRESH_COOLDOWN_MS = 1_500;
 const CONTEXT_USAGE_AUTO_SUPPRESSION_MS = 5 * 60 * 1000;
 const CONTEXT_USAGE_REFRESH_BACKOFF_MS = 30_000;
 const MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS = 130_000;
@@ -192,6 +227,7 @@ const restoreCurrentAgentDefaultSkills = (): void => {
 class CoworkService {
   private streamListenerCleanups: Array<() => void> = [];
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
   private openClawStatus: OpenClawEngineStatus | null = null;
   private openClawStatusListeners = new Set<(status: OpenClawEngineStatus) => void>();
   private openClawRepairPromise: Promise<OpenClawGatewayRepairResult> | null = null;
@@ -201,18 +237,33 @@ class CoworkService {
   // Only the current session can request a history window, so one monotonic
   // generation invalidates stale responses without retaining session ids.
   private messageWindowRequestGeneration = 0;
-  private contextUsageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Separate from messageWindowRequestGeneration so pagination jumps never
+  // discard an in-flight full rail index load.
+  private railIndexRequestGeneration = 0;
+  private railIndexInFlightBySessionId = new Map<string, Promise<CoworkMessageRailIndexItem[]>>();
   private contextUsageInFlightBySessionId = new Map<string, Promise<CoworkContextUsage | null>>();
   private contextUsageAutoSuppressedUntilBySessionId = new Map<string, number>();
   private contextUsageBackoffUntil = new Map<string, number>();
+  private sessionEntryContextUsageRefreshAt = new Map<string, number>();
   private contextCompactionWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
   private newUserWelcomeAnimationTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingStreamMessageUpdates = new Map<string, {
+    sessionId: string;
+    messageId: string;
+    content: string;
+    metadata?: Record<string, unknown>;
+  }>();
+  private streamMessageUpdateFlushHandle: { kind: 'raf' | 'timeout'; id: number } | null = null;
   private readonly btwAbortRunIds = new Set<string>();
   private readonly queuedFollowUpCoordinator = new CoworkQueuedFollowUpCoordinator({
     getState: () => store.getState(),
     dispatch: store.dispatch,
     continueSession: options => this.continueSession(options),
-    stopSession: sessionId => this.stopSessionRuntime(sessionId),
+    submitSteer: options => accountBoundRequest(() => {
+      const cowork = window.electron?.cowork;
+      if (!cowork?.submitSteer) throw new Error(i18nService.t('coworkSteerUnavailable'));
+      return cowork.submitSteer(options);
+    }),
     log: (level, message, error) => {
       this.logDiagnostic(level, `[CoworkSteer] ${message}`, error);
     },
@@ -260,41 +311,151 @@ class CoworkService {
     store.dispatch(setStreaming(isStreaming));
   }
 
+  private isLiveStreamingMessageUpdate(metadata?: Record<string, unknown>): boolean {
+    return metadata?.isFinal !== true
+      && metadata?.isStreaming !== false
+      && !Object.prototype.hasOwnProperty.call(metadata ?? {}, 'dshDelivery');
+  }
+
+  private applyStreamMessageUpdate(
+    update: {
+      sessionId: string;
+      messageId: string;
+      content: string;
+      metadata?: Record<string, unknown>;
+    },
+    options?: { markRunning?: boolean },
+  ): void {
+    const { sessionId, messageId, content, metadata } = update;
+    const session = store.getState().cowork.sessions.find(s => s.id === sessionId);
+    if (
+      options?.markRunning !== false
+      && this.isLiveStreamingMessageUpdate(metadata)
+      && session?.status !== 'completed'
+    ) {
+      store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
+      this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+    }
+    if (metadata?.isFinal === true && typeof metadata.model === 'string' && metadata.model.trim()) {
+      this.logDiagnostic(
+        'debug',
+        `received final message metadata for session ${sessionId}, message ${messageId}, model ${metadata.model}`,
+      );
+    }
+    store.dispatch(updateMessageContent({ sessionId, messageId, content, metadata }));
+  }
+
+  private schedulePendingStreamMessageUpdatesFlush(): void {
+    if (this.streamMessageUpdateFlushHandle) return;
+    const flush = () => {
+      this.streamMessageUpdateFlushHandle = null;
+      this.flushPendingStreamMessageUpdates();
+    };
+    if (
+      typeof window !== 'undefined'
+      && typeof window.requestAnimationFrame === 'function'
+      && (typeof document === 'undefined' || document.visibilityState === 'visible')
+    ) {
+      this.streamMessageUpdateFlushHandle = {
+        kind: 'raf',
+        id: window.requestAnimationFrame(flush),
+      };
+    } else {
+      this.streamMessageUpdateFlushHandle = {
+        kind: 'timeout',
+        id: globalThis.setTimeout(flush, 0) as unknown as number,
+      };
+    }
+  }
+
+  private cancelPendingStreamMessageUpdatesFlush(): void {
+    if (!this.streamMessageUpdateFlushHandle) return;
+    const handle = this.streamMessageUpdateFlushHandle;
+    this.streamMessageUpdateFlushHandle = null;
+    if (handle.kind === 'raf' && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(handle.id);
+    } else {
+      globalThis.clearTimeout(handle.id);
+    }
+  }
+
+  private flushPendingStreamMessageUpdates(
+    sessionId?: string,
+    options?: { markRunning?: boolean },
+  ): void {
+    if (this.pendingStreamMessageUpdates.size === 0) return;
+    for (const [key, update] of [...this.pendingStreamMessageUpdates.entries()]) {
+      if (sessionId !== undefined && update.sessionId !== sessionId) continue;
+      this.pendingStreamMessageUpdates.delete(key);
+      this.applyStreamMessageUpdate(update, options);
+    }
+    if (this.pendingStreamMessageUpdates.size === 0) {
+      this.cancelPendingStreamMessageUpdatesFlush();
+    }
+  }
+
+  private clearPendingStreamMessageUpdates(sessionId?: string): void {
+    if (sessionId === undefined) {
+      this.pendingStreamMessageUpdates.clear();
+      this.cancelPendingStreamMessageUpdatesFlush();
+      return;
+    }
+    for (const [key, update] of [...this.pendingStreamMessageUpdates.entries()]) {
+      if (update.sessionId === sessionId) {
+        this.pendingStreamMessageUpdates.delete(key);
+      }
+    }
+    if (this.pendingStreamMessageUpdates.size === 0) {
+      this.cancelPendingStreamMessageUpdatesFlush();
+    }
+  }
+
+  isInitialized(): boolean {
+    return this.initialized;
+  }
+
   async init(): Promise<void> {
     if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
 
-    // Attach listeners before reads so a slow initial snapshot cannot miss
-    // real-time events. Each snapshot is isolated and bounded: the Cowork view
-    // must never remain on a permanent loading screen because one IPC stalls.
-    this.setupStreamListeners();
-    this.setupOpenClawEngineListeners();
+    this.initPromise = (async () => {
+      // Attach listeners before reads so a slow initial snapshot cannot miss
+      // real-time events. Each snapshot is isolated and bounded: the Cowork view
+      // must never remain on a permanent loading screen because one IPC stalls.
+      this.setupStreamListeners();
+      this.setupOpenClawEngineListeners();
 
-    const runStage = async (label: string, task: () => Promise<unknown>): Promise<void> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          task(),
-          new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`${label} timed out after ${COWORK_INIT_STAGE_TIMEOUT_MS}ms`)),
-              COWORK_INIT_STAGE_TIMEOUT_MS,
-            );
-          }),
-        ]);
-      } catch (error) {
-        this.logDiagnostic('warn', `initialization stage ${label} failed: ${String(error)}`);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    };
+      const runStage = async (label: string, task: () => Promise<unknown>): Promise<void> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            task(),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`${label} timed out after ${COWORK_INIT_STAGE_TIMEOUT_MS}ms`)),
+                COWORK_INIT_STAGE_TIMEOUT_MS,
+              );
+            }),
+          ]);
+        } catch (error) {
+          this.logDiagnostic('warn', `initialization stage ${label} failed: ${String(error)}`);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
 
-    await Promise.all([
-      runStage('loadConfig', () => this.loadConfig()),
-      runStage('loadSessions', () => this.loadSessions()),
-      runStage('loadOpenClawEngineStatus', () => this.loadOpenClawEngineStatus()),
-    ]);
+      await Promise.all([
+        runStage('loadConfig', () => this.loadConfig()),
+        runStage('loadSessions', () => this.loadSessions()),
+        runStage('loadOpenClawEngineStatus', () => this.loadOpenClawEngineStatus()),
+      ]);
 
-    this.initialized = true;
+      this.initialized = true;
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
   }
 
   private setupStreamListeners(): void {
@@ -303,6 +464,11 @@ class CoworkService {
 
     // Clean up any existing listeners
     this.cleanupListeners();
+
+    this.streamListenerCleanups.push(listenForSessionReads(
+      window.electron.remote, () => store.getState().cowork.completedUnreadSessionIds,
+      sessionId => store.dispatch(applyRemoteCompletionRead(sessionId)),
+    ));
 
     // Message listener - also check if session exists (for IM-created sessions)
     const messageCleanup = cowork.onStreamMessage(async ({ sessionId, message, beforeMessageId }) => {
@@ -332,11 +498,12 @@ class CoworkService {
         console.log('[CoworkService] onStreamMessage: after loadSessions, sessionExists=', nowExists, 'totalSessions=', newState.sessions.length);
       }
 
+      this.flushPendingStreamMessageUpdates(sessionId);
       // A new user turn means this session is actively running again
       // (especially important for IM-triggered turns that do not call continueSession from renderer).
       if (message.type === 'user' || message.type === 'assistant' || message.type === 'tool_use' || message.type === 'tool_result') {
         store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, message.type === 'user' && !message.metadata?.steer);
       }
       if (beforeMessageId) {
         console.log('[ThinkingOrder] renderer received message with beforeMessageId=', beforeMessageId, 'messageId=', message.id, 'isThinking=', !!(message.metadata as any)?.isThinking);
@@ -345,20 +512,25 @@ class CoworkService {
     });
     this.streamListenerCleanups.push(messageCleanup);
 
+    const acceptedCleanup = cowork.onStreamSubmissionAccepted?.(({ sessionId, requestId }) => {
+      const submissionId = desktopSubmissionMessageId(requestId);
+      if (submissionId) store.dispatch(setFollowUpPhase({ sessionId, submissionId, phase: FollowUpPhase.Accepted }));
+    });
+    if (acceptedCleanup) this.streamListenerCleanups.push(acceptedCleanup);
+
     // Message update listener (for streaming content updates)
     const messageUpdateCleanup = cowork.onStreamMessageUpdate(({ sessionId, messageId, content, metadata }) => {
-      const session = store.getState().cowork.sessions.find(s => s.id === sessionId);
-      if (metadata?.isFinal !== true && session?.status !== 'completed') {
-        store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+      const updateKey = `${sessionId}:${messageId}`;
+      if (this.isLiveStreamingMessageUpdate(metadata)) {
+        this.pendingStreamMessageUpdates.set(updateKey, { sessionId, messageId, content, metadata });
+        this.schedulePendingStreamMessageUpdatesFlush();
+        return;
       }
-      if (metadata?.isFinal === true && typeof metadata.model === 'string' && metadata.model.trim()) {
-        this.logDiagnostic(
-          'debug',
-          `received final message metadata for session ${sessionId}, message ${messageId}, model ${metadata.model}`,
-        );
+      this.pendingStreamMessageUpdates.delete(updateKey);
+      if (this.pendingStreamMessageUpdates.size === 0) {
+        this.cancelPendingStreamMessageUpdatesFlush();
       }
-      store.dispatch(updateMessageContent({ sessionId, messageId, content, metadata }));
+      this.applyStreamMessageUpdate({ sessionId, messageId, content, metadata });
     });
     this.streamListenerCleanups.push(messageUpdateCleanup);
 
@@ -375,6 +547,9 @@ class CoworkService {
     }
 
     const sessionStatusCleanup = cowork.onStreamSessionStatus?.(({ sessionId, status }) => {
+      if (status !== CoworkSessionStatusValue.Running) {
+        this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
+      }
       const coworkState = store.getState().cowork;
       const previousStatus = coworkState.sessions.find(session => session.id === sessionId)?.status
         ?? (coworkState.currentSession?.id === sessionId ? coworkState.currentSession.status : undefined);
@@ -387,7 +562,7 @@ class CoworkService {
       store.dispatch(updateSessionStatus({ sessionId, status }));
       this.setCurrentSessionStreaming(sessionId, status === 'running', `stream_status_${status}`);
       if (status === CoworkSessionStatusValue.Running) {
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, previousStatus !== CoworkSessionStatusValue.Running);
       } else if (status === CoworkSessionStatusValue.Completed) {
         this.queuedFollowUpCoordinator.handleSessionCompleted(sessionId);
       } else if (status === CoworkSessionStatusValue.Error) {
@@ -418,6 +593,13 @@ class CoworkService {
     });
     if (goalCleanup) {
       this.streamListenerCleanups.push(goalCleanup);
+    }
+
+    const planCleanup = cowork.onStreamPlan?.(({ sessionId, plan }) => {
+      store.dispatch(updateSessionPlanState({ sessionId, plan }));
+    });
+    if (planCleanup) {
+      this.streamListenerCleanups.push(planCleanup);
     }
 
     const turnUsageCleanup = cowork.onStreamTurnUsage?.(({ sessionId, messageId, turnUsage }) => {
@@ -454,9 +636,10 @@ class CoworkService {
       this.streamListenerCleanups.push(btwResultCleanup);
     }
 
-    const contextMaintenanceCleanup = cowork.onStreamContextMaintenance?.(({ sessionId, active }) => {
+    const contextMaintenanceCleanup = cowork.onStreamContextMaintenance?.(event => {
+      const { sessionId, active } = event;
       console.log(`[CoworkService] received context maintenance ${active ? 'start' : 'end'} for session ${sessionId}.`);
-      store.dispatch(setContextMaintenance({ sessionId, active }));
+      store.dispatch(setContextMaintenance(event));
     });
     if (contextMaintenanceCleanup) {
       this.streamListenerCleanups.push(contextMaintenanceCleanup);
@@ -464,36 +647,80 @@ class CoworkService {
 
     // Permission request listener
     const permissionCleanup = cowork.onStreamPermission(({ sessionId, request }) => {
+      this.logDiagnostic('debug', `permission received requestId=${request.requestId} sessionId=${sessionId}`);
       store.dispatch(enqueuePendingPermission({
         sessionId,
         toolName: request.toolName,
         toolInput: request.toolInput,
         requestId: request.requestId,
         toolUseId: request.toolUseId ?? null,
+        approval: request.approval,
       }));
     });
     this.streamListenerCleanups.push(permissionCleanup);
 
+    const permissionStateCleanup = cowork.onStreamPermissionState?.(({ state: approval }) => {
+      store.dispatch(updatePendingPermissionState(approval));
+    });
+    if (permissionStateCleanup) this.streamListenerCleanups.push(permissionStateCleanup);
+
+    // Restore after renderer reload/account changes. Versioned state rejects a
+    // stale list response if a decision finished while this request was in flight.
+    let nativeQuestionCleanup = () => {};
+    const hydratePermissions = async (): Promise<void> => {
+      nativeQuestionCleanup();
+      nativeQuestionCleanup = restoreNativeQuestionPermissions({
+        getPendingQuestions: cowork.getPendingQuestions
+          ? () => accountBoundRequest(() => cowork.getPendingQuestions!())
+          : undefined,
+        onStreamPermissionDismiss: (listener) => cowork.onStreamPermissionDismiss(listener),
+      }, (request) => {
+        store.dispatch(enqueuePendingPermission(request));
+      });
+      if (!cowork.listPendingPermissions) return;
+      try {
+        const result = await accountBoundRequest(() => cowork.listPendingPermissions!());
+        if (result.success) for (const item of result.items) {
+          store.dispatch(enqueuePendingPermission({ ...item.request, sessionId: item.sessionId }));
+        }
+      } catch { /* A switched account or unavailable runtime must not restore old dialogs. */ }
+    };
+    this.streamListenerCleanups.push(() => nativeQuestionCleanup());
+    void hydratePermissions();
+    let permissionAccount = store.getState().auth;
+    this.streamListenerCleanups.push(store.subscribe(() => {
+      const current = store.getState().auth;
+      if (sameAccountContext(permissionAccount, current)) return;
+      permissionAccount = current;
+      void hydratePermissions();
+    }));
+
     // Permission dismiss listener (timeout or server-side resolution)
     const permissionDismissCleanup = cowork.onStreamPermissionDismiss(({ requestId }) => {
+      this.logDiagnostic('debug', `permission dismissed requestId=${requestId}`);
       store.dispatch(dequeuePendingPermission({ requestId }));
     });
     this.streamListenerCleanups.push(permissionDismissCleanup);
-    this.streamListenerCleanups.push(restoreNativeQuestionPermissions(cowork, (request) => {
-      store.dispatch(enqueuePendingPermission(request));
-    }));
 
     // Complete listener
-    const completeCleanup = cowork.onStreamComplete(({ sessionId }) => {
+    const completeCleanup = cowork.onStreamComplete(({ sessionId, remoteRunId }) => {
+      this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
       store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
+      if (recordSessionCompletion(sessionId, remoteRunId)) store.dispatch(applyRemoteCompletionRead(sessionId));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_complete');
-      this.scheduleFinalContextUsageRefresh(sessionId, true);
+      this.clearAutomaticContextUsageSuppression(sessionId);
+      this.contextUsageBackoffUntil.delete(sessionId);
       this.queuedFollowUpCoordinator.handleSessionCompleted(sessionId);
     });
     this.streamListenerCleanups.push(completeCleanup);
 
     // Error listener
     const errorCleanup = cowork.onStreamError(({ sessionId, error }) => {
+      const submitting = store.getState().followUps[sessionId]?.find(item => item.phase === FollowUpPhase.Sending);
+      if (submitting) {
+        store.dispatch(setFollowUpPhase({ sessionId, submissionId: submitting.submissionId, phase: FollowUpPhase.Checking }));
+        void this.checkFollowUpReceipt(sessionId, submitting.submissionId);
+      }
       if (this.isStillRunningError(error)) {
         store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
         this.setCurrentSessionStreaming(sessionId, true, 'stream_error_still_running');
@@ -503,6 +730,7 @@ class CoworkService {
         }));
         return;
       }
+      this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
       store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_error');
       this.queuedFollowUpCoordinator.handleSessionError(sessionId);
@@ -537,6 +765,12 @@ class CoworkService {
     // Sessions changed listener (new channel sessions discovered by polling,
     // or reconcileWithHistory replaced messages for a channel session)
     const sessionsChangedCleanup = cowork.onSessionsChanged((payload) => {
+      const deletedIds = payload?.deletedSessionIds || [];
+      if (deletedIds.length) {
+        ++this.latestLoadSessionRequestId; ++this.latestLoadSessionsRequestId; ++this.messageWindowRequestGeneration;
+        deletedIds.forEach(id => this.queuedFollowUpCoordinator.clearSession(id));
+        store.dispatch(deleteSessionsAction(deletedIds));
+      }
       const beforeState = store.getState().cowork;
       const changedSessionIds = Array.isArray(payload?.sessionIds) ? payload.sessionIds : [];
       const changeScope = changedSessionIds.length > 0
@@ -578,47 +812,11 @@ class CoworkService {
     return /session .* is still running/i.test(error);
   }
 
-  private scheduleContextUsageRefresh(
-    sessionId: string,
-    notifyCompaction: boolean,
-    delayMs = CONTEXT_USAGE_REFRESH_DELAY_MS,
-    mode: CoworkContextUsageRefreshModeType = CoworkContextUsageRefreshMode.Auto,
-  ): void {
-    const backoffUntil = this.contextUsageBackoffUntil.get(sessionId) ?? 0;
-    if (backoffUntil > Date.now()) {
-      return;
-    }
-    const timerKey = `${sessionId}:${delayMs}:${mode}`;
-    const existing = this.contextUsageRefreshTimers.get(timerKey);
-    if (existing) {
-      clearTimeout(existing);
-    }
-    const timer = setTimeout(() => {
-      this.contextUsageRefreshTimers.delete(timerKey);
-      void this.refreshContextUsage(sessionId, { notifyCompaction, mode });
-    }, delayMs);
-    this.contextUsageRefreshTimers.set(timerKey, timer);
-  }
-
-  private clearContextUsageRefreshTimers(sessionId: string): void {
-    for (const [timerKey, timer] of this.contextUsageRefreshTimers.entries()) {
-      if (!timerKey.startsWith(`${sessionId}:`)) {
-        continue;
-      }
-      clearTimeout(timer);
-      this.contextUsageRefreshTimers.delete(timerKey);
-    }
-  }
-
-  private scheduleFinalContextUsageRefresh(sessionId: string, notifyCompaction: boolean): void {
-    for (const delayMs of FINAL_CONTEXT_USAGE_REFRESH_DELAYS_MS) {
-      this.scheduleContextUsageRefresh(sessionId, notifyCompaction, delayMs, CoworkContextUsageRefreshMode.PostRun);
-    }
-  }
-
   private handleContextUsageUpdate(usage: CoworkContextUsage, notifyCompaction: boolean): void {
     const state = store.getState().cowork;
     const previous = state.contextUsageBySessionId[usage.sessionId];
+    this.clearAutomaticContextUsageSuppression(usage.sessionId);
+    this.contextUsageBackoffUntil.delete(usage.sessionId);
     store.dispatch(setContextUsage(usage));
 
     const nextCount = usage.compactionCount;
@@ -652,7 +850,6 @@ class CoworkService {
 
   private enterContextUsageBackoff(sessionId: string): void {
     this.contextUsageBackoffUntil.set(sessionId, Date.now() + CONTEXT_USAGE_REFRESH_BACKOFF_MS);
-    this.clearContextUsageRefreshTimers(sessionId);
   }
 
   async refreshContextUsage(
@@ -696,7 +893,7 @@ class CoworkService {
     let request: Promise<CoworkContextUsage | null>;
     request = (async (): Promise<CoworkContextUsage | null> => {
       try {
-        const result = await cowork.getContextUsage(sessionId);
+        const result = await accountBoundRequest(async () => cowork.getContextUsage(sessionId));
         if (result?.success && result.usage) {
           this.contextUsageBackoffUntil.delete(sessionId);
           this.clearAutomaticContextUsageSuppression(sessionId);
@@ -732,6 +929,25 @@ class CoworkService {
     return request;
   }
 
+  refreshContextUsageForSessionEntry(sessionId: string): void {
+    if (!sessionId || sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) return;
+    if (this.openClawStatus && this.openClawStatus.phase !== OpenClawEnginePhase.Running) {
+      return;
+    }
+
+    const now = Date.now();
+    const lastRefreshAt = this.sessionEntryContextUsageRefreshAt.get(sessionId) ?? 0;
+    if (now - lastRefreshAt < SESSION_ENTRY_CONTEXT_USAGE_REFRESH_COOLDOWN_MS) {
+      return;
+    }
+
+    this.sessionEntryContextUsageRefreshAt.set(sessionId, now);
+    void this.refreshContextUsage(sessionId, {
+      notifyCompaction: false,
+      mode: CoworkContextUsageRefreshMode.Auto,
+    });
+  }
+
   async compactContext(sessionId: string): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork?.compactContext) {
@@ -740,15 +956,17 @@ class CoworkService {
     }
 
     console.log(`[CoworkService] manual context compaction started for session ${sessionId}.`);
+    const startedAt = Date.now();
     store.dispatch(setContextCompacting({ sessionId, compacting: true }));
     this.clearContextCompactionWatchdog(sessionId);
-    this.contextCompactionWatchdogs.set(sessionId, setTimeout(() => {
+    const watchdog = setTimeout(() => {
       console.warn(`[CoworkService] manual context compaction watchdog cleared stale state for session ${sessionId}.`);
       store.dispatch(setContextCompacting({ sessionId, compacting: false }));
       this.contextCompactionWatchdogs.delete(sessionId);
-    }, MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS));
+    }, MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS);
+    this.contextCompactionWatchdogs.set(sessionId, watchdog);
     try {
-      const result = await cowork.compactContext(sessionId);
+      const result = await accountBoundRequest(async () => cowork.compactContext(sessionId, startedAt));
       if (result.success) {
         console.log(`[CoworkService] manual context compaction completed for session ${sessionId}, compacted=${result.compacted === true}.`);
         if (result.usage) {
@@ -756,25 +974,27 @@ class CoworkService {
         } else {
           await this.refreshContextUsage(sessionId);
         }
-        store.dispatch(addMessage({
-          sessionId,
-          message: {
-            id: `context-compaction-manual-${sessionId}-${Date.now()}`,
-            type: 'system',
-            content: result.compacted
-              ? i18nService.t('coworkContextManualCompacted')
-              : i18nService.t('coworkContextManualCompactNoop'),
-            timestamp: Date.now(),
-            metadata: {
-              kind: CoworkSystemMessageKind.ContextCompaction,
-              mode: ContextCompactionMode.Manual,
-              status: result.compacted
-                ? ContextCompactionStatus.Completed
-                : ContextCompactionStatus.Failed,
-              compacted: result.compacted === true,
+        // When compaction actually ran, main persists and streams the durable
+        // ContextCompaction message via `onStreamMessage`. Only append an
+        // ephemeral notice here for no-op attempts so live chats never show
+        // duplicate compaction dividers.
+        if (!result.compacted) {
+          store.dispatch(addMessage({
+            sessionId,
+            message: {
+              id: `context-compaction-manual-${sessionId}-${Date.now()}`,
+              type: 'system',
+              content: i18nService.t('coworkContextManualCompactNoop'),
+              timestamp: Date.now(),
+              metadata: {
+                kind: CoworkSystemMessageKind.ContextCompaction,
+                mode: ContextCompactionMode.Manual,
+                status: ContextCompactionStatus.Failed,
+                compacted: false,
+              },
             },
-          },
-        }));
+          }));
+        }
         return true;
       }
       console.warn(`[CoworkService] manual context compaction failed for session ${sessionId}: ${result.error ?? 'Unknown error'}`);
@@ -791,8 +1011,11 @@ class CoworkService {
       }));
       return false;
     } finally {
-      this.clearContextCompactionWatchdog(sessionId);
-      store.dispatch(setContextCompacting({ sessionId, compacting: false }));
+      // A retry after the timeout owns its own guard and click time.
+      if (this.contextCompactionWatchdogs.get(sessionId) === watchdog) {
+        this.clearContextCompactionWatchdog(sessionId);
+        store.dispatch(setContextCompacting({ sessionId, compacting: false }));
+      }
     }
   }
 
@@ -819,28 +1042,41 @@ class CoworkService {
     // Describes one refused request while the gateway keeps running; broadcasting
     // it as "starting" would pin the global startup overlay until a later event.
     if (isConfigApplyPendingStatus(status)) return;
+    const wasRunning = this.openClawStatus?.phase === OpenClawEnginePhase.Running;
     this.openClawStatus = status;
     this.openClawStatusListeners.forEach((listener) => {
       listener(status);
     });
+    if (!wasRunning && status.phase === OpenClawEnginePhase.Running) {
+      this.contextUsageAutoSuppressedUntilBySessionId.clear();
+      this.contextUsageBackoffUntil.clear();
+      this.sessionEntryContextUsageRefreshAt.clear();
+      const activeSessionId = store.getState().cowork.currentSession?.id;
+      if (activeSessionId && !activeSessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
+        this.refreshContextUsageForSessionEntry(activeSessionId);
+      }
+    }
   }
 
   private cleanupListeners(): void {
+    clearSettledMessageMarkdown();
+    this.clearPendingStreamMessageUpdates();
     this.streamListenerCleanups.forEach(cleanup => cleanup());
     this.streamListenerCleanups = [];
     this.openClawEngineListenerAttached = false;
-    this.contextUsageRefreshTimers.forEach(timer => clearTimeout(timer));
-    this.contextUsageRefreshTimers.clear();
     this.contextUsageInFlightBySessionId.clear();
     this.contextUsageAutoSuppressedUntilBySessionId.clear();
     this.contextUsageBackoffUntil.clear();
+    this.sessionEntryContextUsageRefreshAt.clear();
     this.messageWindowRequestGeneration += 1;
+    this.railIndexRequestGeneration += 1;
+    this.railIndexInFlightBySessionId.clear();
     this.btwAbortRunIds.clear();
   }
 
   async loadSessions(agentId?: string): Promise<void> {
     const requestId = ++this.latestLoadSessionsRequestId;
-    const result = await window.electron?.cowork?.listSessions({ limit: COWORK_SESSION_PAGE_SIZE, offset: 0, agentId });
+    const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({ limit: COWORK_SESSION_PAGE_SIZE, offset: 0, agentId }));
     if (result?.success && result.sessions) {
       // High-frequency IM traffic can trigger overlapping list refreshes.
       // Ignore stale responses so an older snapshot does not hide newer sessions.
@@ -925,10 +1161,10 @@ class CoworkService {
     }
 
     try {
-      const result = await cowork.seedNewUserWelcomeTask({
+      const result = await accountBoundRequest(async () => cowork.seedNewUserWelcomeTask({
         title: i18nService.t('newUserWelcomeTaskTitle'),
         content: i18nService.t('newUserWelcomeTaskContent'),
-      });
+      }));
 
       if (!result.success || !result.session) {
         const error = result.error || 'Failed to seed new user welcome task';
@@ -992,9 +1228,16 @@ class CoworkService {
     agentId: string,
     limit: number,
     offset: number,
+    showScheduled = true,
   ): Promise<CoworkSessionListResult> {
     try {
-      const result = await window.electron?.cowork?.listSessions({ limit, offset, agentId });
+      const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({
+        limit,
+        offset,
+        agentId,
+        pinnedFirst: false,
+        agentSidebar: !showScheduled,
+      }));
       const resolved = result ?? { success: false, error: 'Cowork IPC is unavailable' };
       if (!resolved.success) {
         this.logDiagnostic(
@@ -1031,11 +1274,11 @@ class CoworkService {
     });
 
     try {
-      const result = await window.electron?.cowork?.listSessions({
+      const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({
         limit,
         offset,
         ...(trimmedQuery ? { searchQuery: trimmedQuery } : {}),
-      });
+      }));
       const resolved = result ?? { success: false, error: 'Cowork IPC is unavailable' };
       console.debug('[CoworkSearch] task session request finished', {
         success: resolved.success,
@@ -1055,7 +1298,7 @@ class CoworkService {
 
   async listFilteredSessions(query: CoworkSessionFilterQuery): Promise<CoworkSessionListResult> {
     try {
-      const result = await window.electron?.cowork?.listFilteredSessions(query);
+      const result = await accountBoundRequest(async () => window.electron?.cowork?.listFilteredSessions(query));
       return result ?? { success: false, error: 'Cowork IPC is unavailable' };
     } catch (error) {
       console.warn('[CoworkSidebarFilter] filtered session request failed:', error);
@@ -1066,11 +1309,28 @@ class CoworkService {
     }
   }
 
+  async listPinnedSessions(): Promise<CoworkSessionListResult> {
+    return this.listFilteredSessions({ pinnedOnly: true });
+  }
+
+  async reorderPinnedSessions(sessionIds: string[]): Promise<CoworkSessionListResult> {
+    try {
+      const result = await window.electron?.cowork?.reorderPinnedSessions({ sessionIds });
+      return result ?? { success: false, error: 'Cowork IPC is unavailable' };
+    } catch (error) {
+      console.warn('[Cowork] failed to reorder pinned sessions:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to reorder pinned sessions',
+      };
+    }
+  }
+
   async searchSessionContent(query: string, limit?: number): Promise<CoworkSessionContentSearchResult> {
     const trimmedQuery = query.trim();
     if (!trimmedQuery) return { success: true, results: [] };
     try {
-      const result = await window.electron?.cowork?.searchSessionContent({ query: trimmedQuery, limit });
+      const result = await accountBoundRequest(async () => window.electron?.cowork?.searchSessionContent({ query: trimmedQuery, limit }));
       return result ?? { success: false, error: 'Cowork IPC is unavailable' };
     } catch (error) {
       console.warn('[CoworkSearch] session content search failed:', error);
@@ -1086,7 +1346,7 @@ class CoworkService {
     if (!state.hasMoreSessions) return false;
 
     const offset = state.sessions.length;
-    const result = await window.electron?.cowork?.listSessions({ limit: COWORK_SESSION_PAGE_SIZE, offset });
+    const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({ limit: COWORK_SESSION_PAGE_SIZE, offset }));
     if (result?.success && result.sessions) {
       store.dispatch(appendSessions({ sessions: result.sessions, hasMore: result.hasMore ?? false }));
       return true;
@@ -1129,22 +1389,23 @@ class CoworkService {
     return this.openClawStatus;
   }
 
-  async startSession(options: CoworkStartOptions): Promise<{ session: CoworkSession | null; error?: string; code?: string; engineStatus?: OpenClawEngineStatus }> {
+  async startSession(options: CoworkStartOptions): Promise<{ success: boolean; session: CoworkSession | null; error?: string; code?: string; engineStatus?: OpenClawEngineStatus }> {
     const cowork = window.electron?.cowork;
     if (!cowork) {
       console.error('Cowork API not available');
-      return { session: null, error: 'Cowork API not available', code: UsageFailureCode.ApiUnavailable };
+      return { success: false, session: null, error: 'Cowork API not available', code: UsageFailureCode.ApiUnavailable };
     }
 
     store.dispatch(setStreaming(true));
 
+    const account = store.getState().auth;
     const analytics = beginTaskSubmission(options.agentId);
     let result: Awaited<ReturnType<typeof cowork.startSession>>;
     try {
-      result = await cowork.startSession({ ...options, analytics });
+      result = await accountBoundRequest(() => cowork.startSession({ ...options, analytics, submissionId: crypto.randomUUID() }));
     } catch (error) {
       finishTaskSubmission(analytics, undefined, error);
-      store.dispatch(setStreaming(false));
+      if (sameAccountContext(account, store.getState().auth)) store.dispatch(setStreaming(false));
       throw error;
     }
     finishTaskSubmission(analytics, result.success ? result.session?.id : undefined, result.code ?? result.error);
@@ -1153,8 +1414,9 @@ class CoworkService {
       if (result.session.status !== 'running') {
         store.dispatch(setStreaming(false));
       }
-      return { session: result.session };
+      return { success: true, session: result.session };
     }
+    if (result.session) store.dispatch(addSession(result.session));
 
     if (result.engineStatus) {
       this.notifyOpenClawStatus(result.engineStatus);
@@ -1168,7 +1430,25 @@ class CoworkService {
 
     store.dispatch(setStreaming(false));
     console.error('Failed to start session:', result.error);
-    return { session: null, error: result.error, code: result.code, engineStatus: result.engineStatus };
+    return { success: false, session: result.session ?? null, error: result.error, code: result.code, engineStatus: result.engineStatus };
+  }
+
+  async checkFollowUpReceipt(sessionId: string, submissionId: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.getSubmissionReceipt) return;
+    const receipt = await accountBoundRequest(() => cowork.getSubmissionReceipt(sessionId, submissionId)).catch(() => null);
+    const item = store.getState().followUps[sessionId]?.find(row => row.submissionId === submissionId);
+    if (!receipt || !item || item.phase !== FollowUpPhase.Checking && item.phase !== FollowUpPhase.Sending) return;
+    if (receipt.message) {
+      const { id, content, metadata } = receipt.message;
+      store.dispatch(addMessage({ sessionId, message: receipt.message }));
+      if (metadata?.dshDelivery) store.dispatch(updateMessageContent({ sessionId, messageId: id, content, metadata }));
+    }
+    if (receipt.state === CoworkSubmissionReceiptState.Missing) {
+      store.dispatch(markFollowUpUnsent({ sessionId, submissionId }));
+    } else if (receipt.state === CoworkSubmissionReceiptState.Accepted) {
+      store.dispatch(setFollowUpPhase({ sessionId, submissionId, phase: FollowUpPhase.Accepted }));
+    }
   }
 
   async continueSession(options: CoworkContinueOptions): Promise<boolean> {
@@ -1187,15 +1467,22 @@ class CoworkService {
       return false;
     }
 
-    this.setCurrentSessionStreaming(options.sessionId, true, 'continue_session_requested');
-    store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'running' }));
+    sessionViewportStore.delete(options.sessionId);
+    if (!options.submissionId) {
+      this.setCurrentSessionStreaming(options.sessionId, true, 'continue_session_requested');
+      store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'running' }));
+    }
 
+    const account = store.getState().auth;
     const analytics = beginTaskSubmission(undefined, options.sessionId);
-    const result = await cowork.continueSession({
+    const result = await accountBoundRequest(() => cowork.continueSession({
+      retryMessageId: options.retryMessageId,
+      submissionId: options.submissionId ?? crypto.randomUUID(),
       analytics,
       sessionId: options.sessionId,
       prompt: options.prompt,
       systemPrompt: options.systemPrompt,
+      collaborationMode: options.collaborationMode,
       activeSkillIds: options.activeSkillIds,
       inheritedSkillIds: options.inheritedSkillIds,
       runtimeSkillIds: options.runtimeSkillIds,
@@ -1203,16 +1490,33 @@ class CoworkService {
       kitReferences: options.kitReferences,
       resolvedKitCapabilities: options.resolvedKitCapabilities,
       imageAttachments: options.imageAttachments,
+      localInput: options.localInput,
+      stagedAttachments: options.stagedAttachments,
       mediaSelection: options.mediaSelection,
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
-    }).catch(error => {
+    })).catch(async error => {
       finishTaskSubmission(analytics, undefined, error);
-      this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_failed');
+      if (sameAccountContext(account, store.getState().auth)) {
+        if (options.submissionId) {
+          const { sessionId, submissionId } = options;
+          store.dispatch(setFollowUpPhase({ sessionId, submissionId, phase: FollowUpPhase.Checking }));
+          await this.checkFollowUpReceipt(sessionId, submissionId);
+        } else this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_failed');
+      }
       throw error;
     });
     finishTaskSubmission(analytics, result.success ? options.sessionId : undefined, result.code ?? result.error);
+    if (result.cancelled) {
+      if (options.submissionId) {
+        store.dispatch(setFollowUpPhase({ sessionId: options.sessionId, submissionId: options.submissionId, phase: FollowUpPhase.Cancelled }));
+      } else {
+        // Stop publishes the authoritative outcome. Do not turn it into a send error.
+        this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_cancelled');
+      }
+      return false;
+    }
     if (!result.success) {
       this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_failed');
       if (result.engineStatus) {
@@ -1221,16 +1525,49 @@ class CoworkService {
       if (result.code !== 'ENGINE_NOT_READY') {
         store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'error' }));
         if (result.error) {
-          store.dispatch(addMessage({
-            sessionId: options.sessionId,
-            message: {
-              id: `error-${Date.now()}`,
-              type: 'system',
-              content: i18nService.t('coworkErrorSessionContinueFailed').replace('{error}', result.error),
-              timestamp: Date.now(),
-            },
-          }));
+          if (result.recoveryRequired) {
+            const activeSession = store.getState().cowork.currentSession;
+            const currentMatches = activeSession?.id === options.sessionId ? activeSession : null;
+            const recovery = currentMatches
+              ? resolveSessionRecoveryPresentation({
+                legacyContinuationToken: currentMatches.legacyContinuationToken,
+                historyRecoveryToken: currentMatches.historyRecoveryToken,
+              })
+              : null;
+            if (recovery?.hasAnyRecovery && recovery.primaryNoticeKey) {
+              window.dispatchEvent(new CustomEvent(SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT, {
+                detail: { sessionId: options.sessionId },
+              }));
+              window.dispatchEvent(new CustomEvent('app:showToast', {
+                detail: i18nService.t(recovery.primaryNoticeKey),
+              }));
+            } else if (!currentMatches || !hasTrailingRecoveryRequiredMessage(currentMatches.messages)) {
+              store.dispatch(addMessage({
+                sessionId: options.sessionId,
+                message: {
+                  id: `error-${Date.now()}`,
+                  type: 'system',
+                  content: i18nService.t('coworkErrorSessionContinueFailed').replace('{error}', result.error),
+                  timestamp: Date.now(),
+                  metadata: { isError: true, recoveryRequired: true },
+                },
+              }));
+            }
+          } else {
+            store.dispatch(addMessage({
+              sessionId: options.sessionId,
+              message: {
+                id: `error-${Date.now()}`,
+                type: 'system',
+                content: i18nService.t('coworkErrorSessionContinueFailed').replace('{error}', result.error),
+                timestamp: Date.now(),
+              },
+            }));
+          }
         }
+      }
+      if (result.recoveryRequired) {
+        void this.refreshSessionRecoveryTokens(options.sessionId);
       }
       // Show a user-visible error message in the session
       const errorContent = result.error
@@ -1265,16 +1602,23 @@ class CoworkService {
       return false;
     }
 
-    const text = options.text.trim();
-    if (!text) {
-      return false;
+    const { sessionId, clientSteerId, imageAttachments, stagedAttachments, selectedTextSnippets, browserAnnotations } = options;
+    if (store.getState().cowork.pendingSteers[sessionId]?.some(item => item.id === clientSteerId)) {
+      return this.submitQueuedFollowUp(sessionId, clientSteerId);
     }
+    const text = options.text.trim();
+    if (!text && !imageAttachments?.length && !stagedAttachments?.length && !selectedTextSnippets?.length
+      && !browserAnnotations?.length) return false;
 
     const now = Date.now();
     const authStateAtStart = store.getState().auth;
     store.dispatch(addPendingSteer({
-      id: options.clientSteerId,
-      sessionId: options.sessionId,
+      id: clientSteerId,
+      sessionId,
+      imageAttachments,
+      stagedAttachments,
+      selectedTextSnippets,
+      browserAnnotations,
       ownerAccountKey: authStateAtStart.ownerAccountKey,
       accountGeneration: authStateAtStart.accountGeneration,
       text,
@@ -1283,77 +1627,7 @@ class CoworkService {
       updatedAt: now,
     }));
 
-    this.logDiagnostic(
-      'debug',
-      `submitting steer ${options.clientSteerId} for session ${options.sessionId}; chars=${text.length}`,
-    );
-
-    try {
-      const result = await cowork.submitSteer({
-        ...options,
-        text,
-      });
-      const currentAuthState = store.getState().auth;
-      if (
-        currentAuthState.ownerAccountKey !== authStateAtStart.ownerAccountKey
-        || currentAuthState.accountGeneration !== authStateAtStart.accountGeneration
-      ) {
-        this.logDiagnostic(
-          'warn',
-          `discarded steer ${options.clientSteerId} response after the account changed`,
-        );
-        return false;
-      }
-      if (result?.success && result.status === CoworkSteerStatus.Accepted) {
-        store.dispatch(updateSteerStatus({
-          sessionId: options.sessionId,
-          steerId: options.clientSteerId,
-          status: CoworkSteerStatus.Accepted,
-        }));
-        this.logDiagnostic(
-          'debug',
-          `steer ${options.clientSteerId} accepted for session ${options.sessionId}`,
-        );
-        return true;
-      }
-
-      const error = result?.error || i18nService.t('coworkSteerRejected');
-      store.dispatch(updateSteerStatus({
-        sessionId: options.sessionId,
-        steerId: options.clientSteerId,
-        status: CoworkSteerStatus.Rejected,
-        error,
-        reason: result?.reason,
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error }));
-      this.logDiagnostic(
-        'warn',
-        `steer ${options.clientSteerId} rejected for session ${options.sessionId}; `
-        + `reason=${result?.reason ?? 'unknown'}; error=${error}`,
-      );
-      return false;
-    } catch (error) {
-      const currentAuthState = store.getState().auth;
-      if (
-        currentAuthState.ownerAccountKey !== authStateAtStart.ownerAccountKey
-        || currentAuthState.accountGeneration !== authStateAtStart.accountGeneration
-      ) {
-        return false;
-      }
-      const message = error instanceof Error ? error.message : 'Failed to submit steer input';
-      store.dispatch(updateSteerStatus({
-        sessionId: options.sessionId,
-        steerId: options.clientSteerId,
-        status: CoworkSteerStatus.Rejected,
-        error: message,
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
-      this.logDiagnostic(
-        'error',
-        `steer ${options.clientSteerId} failed for session ${options.sessionId}; error=${message}`,
-      );
-      return false;
-    }
+    return this.submitQueuedFollowUp(options.sessionId, options.clientSteerId);
   }
 
   async submitBtw(
@@ -1415,11 +1689,11 @@ class CoworkService {
     );
 
     try {
-      const result = await cowork.submitBtw({
+      const result = await accountBoundRequest(async () => cowork.submitBtw({
         sessionId: options.sessionId,
         runId: options.runId,
         question,
-      });
+      }));
       if (result.success) {
         return true;
       }
@@ -1505,7 +1779,7 @@ class CoworkService {
       `[CoworkBtw] stopping run ${options.runId} for session ${options.sessionId}`,
     );
     try {
-      const result = await cowork.abortBtw(options);
+      const result = await accountBoundRequest(async () => cowork.abortBtw(options));
       if (!result.success) {
         const message = result.error
           ? classifyError(result.error)
@@ -1569,11 +1843,6 @@ class CoworkService {
     const command = options.command.trim();
     const action = command.split(/\s+/, 2)[1] ?? 'status';
     const normalizedAction = action.toLowerCase();
-    const mayStartRun =
-      normalizedAction === 'start'
-      || normalizedAction === 'create'
-      || normalizedAction === 'set'
-      || normalizedAction === 'resume';
     this.logDiagnostic(
       'debug',
       `running goal command for session ${options.sessionId}, action ${action}`,
@@ -1586,14 +1855,24 @@ class CoworkService {
       session => session.id === options.sessionId,
     );
     const previousStatus = currentSessionBeforeGoalCommand?.status ?? listedSessionBeforeGoalCommand?.status;
+    const existingGoal = currentSessionBeforeGoalCommand?.goal ?? listedSessionBeforeGoalCommand?.goal ?? null;
+    const hasNonCompleteGoal = Boolean(existingGoal && existingGoal.status !== CoworkGoalStatus.Complete);
+    const isNonStartingAction =
+      normalizedAction === 'status'
+      || normalizedAction === 'pause'
+      || normalizedAction === 'clear'
+      || normalizedAction === 'edit';
+    const mayStartRun =
+      normalizedAction === 'resume'
+      || (!isNonStartingAction && !hasNonCompleteGoal);
     if (mayStartRun) {
       this.setCurrentSessionStreaming(options.sessionId, true, 'goal_command_requested');
       store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'running' }));
     }
-    const result = await cowork.runGoalCommand({
+    const result = await accountBoundRequest(async () => cowork.runGoalCommand({
       sessionId: options.sessionId,
       command,
-    });
+    }));
     if (!result.success) {
       if (mayStartRun) {
         this.setCurrentSessionStreaming(options.sessionId, false, 'goal_command_failed');
@@ -1606,14 +1885,110 @@ class CoworkService {
       }
       const errorContent = result.code === 'ENGINE_NOT_READY'
         ? resolveEngineNotReadyMessage(result.engineStatus)
-        : classifyError(result.error || 'Failed to run goal command');
+        : result.code === CoworkGoalErrorCode.NotFound
+          ? i18nService.t('coworkGoalNotSet')
+          : classifyError(result.error || 'Failed to run goal command');
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: errorContent }));
       console.error('[CoworkGoal] goal command failed:', result.error);
       return false;
     }
 
-    store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal: result.goal ?? null }));
+    const goal = normalizeCoworkGoal(result.goal);
+    store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal }));
+    if (normalizedAction === 'status' || command.toLowerCase() === '/goal') {
+      const detail = goal ? getGoalStatusToast(goal) : i18nService.t('coworkGoalNotSet');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+    }
+    if (mayStartRun && result.isRunning === false) {
+      const latestCoworkState = store.getState().cowork;
+      const latestStatus = latestCoworkState.currentSession?.id === options.sessionId
+        ? latestCoworkState.currentSession.status
+        : latestCoworkState.sessions.find(session => session.id === options.sessionId)?.status;
+      if (latestStatus === 'running') {
+        this.setCurrentSessionStreaming(options.sessionId, false, 'goal_command_no_turn');
+        store.dispatch(updateSessionStatus({
+          sessionId: options.sessionId,
+          status: previousStatus && previousStatus !== 'running' ? previousStatus : 'idle',
+        }));
+      }
+    }
     return true;
+  }
+
+  hasGoalActionApi(): boolean {
+    return typeof window.electron?.cowork?.runGoalAction === 'function';
+  }
+
+  async runGoalAction(options: CoworkGoalActionRequest): Promise<{ success: boolean; stale?: boolean; code?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.runGoalAction) {
+      return { success: false };
+    }
+    const result = await accountBoundRequest(async () => cowork.runGoalAction!(options));
+    if (result.goal !== undefined) {
+      store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal: normalizeCoworkGoal(result.goal) }));
+    }
+    if (!result.success) {
+      if (result.engineStatus) {
+        this.notifyOpenClawStatus(result.engineStatus);
+      }
+      const detail = result.stale
+        ? i18nService.t('coworkGoalStaleConflict')
+        : result.code === CoworkGoalErrorCode.InvalidTransition
+          ? (result.error || i18nService.t('coworkGoalRoundLimitReached'))
+          : result.code === 'ENGINE_NOT_READY'
+            ? resolveEngineNotReadyMessage(result.engineStatus)
+            : classifyError(result.error || 'Failed to run goal action');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+      return { success: false, stale: result.stale, code: result.code };
+    }
+    return { success: true };
+  }
+
+  async setPlanMode(options: { sessionId: string; active: boolean; silent?: boolean }): Promise<boolean> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.setPlanMode) return false;
+    const result = await accountBoundRequest(async () => cowork.setPlanMode!({
+      sessionId: options.sessionId,
+      active: options.active,
+    }));
+    if (!result.success) {
+      if (result.engineStatus) {
+        this.notifyOpenClawStatus(result.engineStatus);
+      }
+      const detail = result.code === 'ENGINE_NOT_READY'
+        ? resolveEngineNotReadyMessage(result.engineStatus)
+        : (result.error || 'Failed to update plan mode');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+      return false;
+    }
+    if (result.plan) {
+      store.dispatch(updateSessionPlanState({ sessionId: options.sessionId, plan: result.plan }));
+      if (!options.silent) {
+        const toastKey = result.plan.pending
+          ? (result.plan.active ? 'coworkPlanModeQueuedExitToast' : 'coworkPlanModeQueuedEnterToast')
+          : (result.plan.active ? 'coworkPlanModeEnabledToast' : 'coworkPlanModeDisabledToast');
+        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t(toastKey) }));
+      }
+    }
+    return true;
+  }
+
+  async hydrateSessionModes(sessionId: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.hydrateSessionModes) return;
+    try {
+      const result = await accountBoundRequest(async () => cowork.hydrateSessionModes!({ sessionId }));
+      if (!result?.success) return;
+      store.dispatch(updateSessionPlanState({ sessionId, plan: result.plan }));
+      const current = store.getState().cowork.currentSession;
+      const normalized = normalizeCoworkGoal(result.goal);
+      if (current?.id === sessionId || normalized !== null) {
+        store.dispatch(updateSessionGoal({ sessionId, goal: normalized }));
+      }
+    } catch {
+      // Non-fatal; projection control stream will refresh once DSH connects.
+    }
   }
 
   async stopSession(sessionId: string): Promise<boolean> {
@@ -1624,50 +1999,61 @@ class CoworkService {
     return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
   }
 
-  async interruptForQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
-    return this.queuedFollowUpCoordinator.interruptAndSubmit(sessionId, steerId);
-  }
-
   private async stopSessionRuntime(sessionId: string): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
+    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
+    if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
-    const result = await cowork.stopSession(sessionId);
-    if (result.success) {
-      this.setCurrentSessionStreaming(sessionId, false, 'stop_session_completed');
-      store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
-      this.queuedFollowUpCoordinator.handleSessionIdle(sessionId);
-      this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
-      return true;
+    const result = await accountBoundRequest(() => cowork.stopSession(sessionId)).catch((error: unknown) => ({
+      success: false, pending: false, error: String(error),
+    }));
+    if (!result.success || result.pending) {
+      this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
+      if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
+      return false;
     }
-
-    this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
-    return false;
+    // Main publishes the observed outcome. A late reply must not discard a successor's stream.
+    if (store.getState().cowork.stopRequests[sessionId]?.id === id) this.clearPendingStreamMessageUpdates(sessionId);
+    this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
+    return true;
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {
-    const cowork = window.electron?.cowork;
-    if (!cowork) return false;
+    return (await this.deleteSessionWithResult(sessionId)).success;
+  }
 
-    const result = await cowork.deleteSession(sessionId);
+  async deleteSessionWithResult(sessionId: string): Promise<{ success: boolean; error?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork) return { success: false, error: i18nService.t('deleteTaskFailed') };
+
+    const result = await accountBoundRequest(async () => cowork.deleteSession(sessionId));
     if (result.success) {
       this.queuedFollowUpCoordinator.clearSession(sessionId);
+      sessionViewportStore.delete(sessionId);
+      clearHeightCache(sessionId);
+      store.dispatch(clearParentSideChats(sessionId));
       store.dispatch(deleteSessionAction(sessionId));
-      return true;
+      return { success: true };
     }
 
     console.error('Failed to delete session:', result.error);
-    return false;
+    return { success: false, error: result.error || i18nService.t('deleteTaskFailed') };
   }
 
   async deleteSessions(sessionIds: string[]): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
-    const result = await cowork.deleteSessions(sessionIds);
+    const result = await accountBoundRequest(async () => cowork.deleteSessions(sessionIds));
     if (result.success) {
-      sessionIds.forEach(sessionId => this.queuedFollowUpCoordinator.clearSession(sessionId));
+      sessionIds.forEach(sessionId => {
+        this.queuedFollowUpCoordinator.clearSession(sessionId);
+        clearHeightCache(sessionId);
+        store.dispatch(clearParentSideChats(sessionId));
+      });
+      sessionViewportStore.deleteMany(sessionIds);
       store.dispatch(deleteSessionsAction(sessionIds));
       return true;
     }
@@ -1680,7 +2066,7 @@ class CoworkService {
     const cowork = window.electron?.cowork;
     if (!cowork?.deleteSubagentSession) return false;
 
-    const result = await cowork.deleteSubagentSession({ parentSessionId, runId });
+    const result = await accountBoundRequest(async () => cowork.deleteSubagentSession({ parentSessionId, runId }));
     if (result.success) {
       return result.deleted ?? true;
     }
@@ -1693,7 +2079,7 @@ class CoworkService {
     const cowork = window.electron?.cowork;
     if (!cowork?.setSessionPinned) return { success: false, pinOrder: null };
 
-    const result = await cowork.setSessionPinned({ sessionId, pinned });
+    const result = await accountBoundRequest(async () => cowork.setSessionPinned({ sessionId, pinned }));
     if (result.success) {
       const pinOrder = result.pinOrder ?? null;
       store.dispatch(updateSessionPinned({ sessionId, pinned, pinOrder }));
@@ -1711,7 +2097,7 @@ class CoworkService {
     const normalizedTitle = title.trim();
     if (!normalizedTitle) return false;
 
-    const result = await cowork.renameSession({ sessionId, title: normalizedTitle });
+    const result = await accountBoundRequest(async () => cowork.renameSession({ sessionId, title: normalizedTitle }));
     if (result.success) {
       store.dispatch(updateSessionTitle({ sessionId, title: normalizedTitle }));
       return true;
@@ -1728,20 +2114,31 @@ class CoworkService {
     action: () => Promise<CoworkMessageEditResult>,
     options: { keepLoadedRange?: boolean } = {},
   ): Promise<CoworkMessageEditResult> {
+    const account = store.getState().auth;
+    const accountIsCurrent = () => sameAccountContext(account, store.getState().auth);
     this.messageEditSessions.add(sessionId);
     // Fence already-running page refreshes before replacing the history projection.
     this.latestLoadSessionRequestId += 1;
     this.messageWindowRequestGeneration += 1;
+    this.railIndexRequestGeneration += 1;
+    this.railIndexInFlightBySessionId.delete(sessionId);
     try {
-      const result = await action();
+      const result = await accountBoundRequest(action);
       if (result.success || result.pending) {
         this.queuedFollowUpCoordinator.clearSession(sessionId);
         let invalidated = false;
         const invalidate = (railIndex?: CoworkMessageRailIndexItem[]) => {
-          if (invalidated) return;
+          if (invalidated || !accountIsCurrent()) return;
           invalidated = true;
+          this.clearAutomaticContextUsageSuppression(sessionId);
+          this.contextUsageBackoffUntil.delete(sessionId);
+          this.sessionEntryContextUsageRefreshAt.delete(sessionId);
           store.dispatch(invalidateEditedHistory(sessionId));
           store.dispatch(clearSessionArtifacts(sessionId));
+          clearHeightCache(sessionId);
+          if (!options.keepLoadedRange) {
+            sessionViewportStore.delete(sessionId);
+          }
           if (railIndex) store.dispatch(setMessageRailIndex({ sessionId, items: railIndex }));
         };
         const isCurrent = store.getState().cowork.currentSessionId === sessionId;
@@ -1751,7 +2148,9 @@ class CoworkService {
           const railIndex = await window.electron.cowork.getSessionMessageRailIndex?.(sessionId)
             .then(rail => rail.success ? rail.items : undefined)
             .catch((): undefined => undefined);
+          if (!accountIsCurrent()) throw new Error(i18nService.t('accountSessionChanged'));
           await this.loadSession(sessionId, {
+            isCurrent: accountIsCurrent,
             preserveLoadedRange: true, historyReplaced: true, beforeApply: () => invalidate(railIndex),
           });
           invalidate();
@@ -1793,6 +2192,53 @@ class CoworkService {
     return result;
   }
 
+  private async refreshSessionRecoveryTokens(sessionId: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.getSession) return;
+    try {
+      const result = await accountBoundRequest(() => cowork.getSession(sessionId));
+      if (!result.success || !result.session) return;
+      if (store.getState().cowork.currentSession?.id !== sessionId) return;
+      store.dispatch(updateCurrentSessionRecoveryTokens({
+        sessionId,
+        legacyContinuationToken: result.session.legacyContinuationToken,
+        historyRecoveryToken: result.session.historyRecoveryToken,
+      }));
+    } catch (error) {
+      console.debug('[CoworkService] Failed to refresh session recovery tokens:', error);
+    }
+  }
+
+  async continueLegacySession(id: string, token: string): Promise<void> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.continueLegacySession(id, token));
+      if (!result.success) throw new Error(result.error || i18nService.t('coworkForkFailed'));
+      if (store.getState().cowork.currentSession?.id === id) {
+        await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
+      }
+    } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed') }));
+    }
+  }
+
+  async createFromHistory(id: string, token: string): Promise<void> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.createFromHistory(id, token));
+      if (!result.success || !result.session) throw new Error(result.error || i18nService.t('coworkForkFailed'));
+      store.dispatch(addSession(result.session));
+    } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed'),
+      }));
+    }
+  }
+
   async forkSession(options: CoworkForkSessionOptions): Promise<{ session: CoworkSession | null; error?: string }> {
     const cowork = window.electron?.cowork;
     if (!cowork?.forkSession) {
@@ -1802,10 +2248,11 @@ class CoworkService {
 
     console.log(`[CoworkFork] requesting a local conversation fork for session ${options.sessionId}`);
     try {
-      const result = await cowork.forkSession(options);
+      const result = await accountBoundRequest(async () => cowork.forkSession(options));
       if (result.success && result.session) {
         store.dispatch(addSession(result.session));
         this.setCurrentSessionStreaming(result.session.id, false, 'fork_session_created');
+        await this.hydrateSessionModes(result.session.id);
         console.log(`[CoworkFork] renderer received forked session ${result.session.id} successfully`);
         window.dispatchEvent(new CustomEvent('app:showToast', {
           detail: i18nService.t('coworkForkCreated'),
@@ -1835,7 +2282,7 @@ class CoworkService {
     }
 
     try {
-      const result = await cowork.exportResultImage(options);
+      const result = await accountBoundRequest(async () => cowork.exportResultImage(options));
       return result ?? { success: false, error: 'Failed to export session image' };
     } catch (error) {
       return {
@@ -1854,7 +2301,7 @@ class CoworkService {
     }
 
     try {
-      const result = await cowork.captureImageChunk(options);
+      const result = await accountBoundRequest(async () => cowork.captureImageChunk(options));
       return result ?? { success: false, error: 'Failed to capture session image chunk' };
     } catch (error) {
       return {
@@ -1874,7 +2321,7 @@ class CoworkService {
     }
 
     try {
-      const result = await cowork.saveResultImage(options);
+      const result = await accountBoundRequest(async () => cowork.saveResultImage(options));
       return result ?? { success: false, error: 'Failed to save session image' };
     } catch (error) {
       return {
@@ -1893,7 +2340,7 @@ class CoworkService {
     }
 
     try {
-      const result = await cowork.exportSessionDiagnostics(options);
+      const result = await accountBoundRequest(async () => cowork.exportSessionDiagnostics(options));
       return result ?? { success: false, error: 'Failed to export session diagnostics' };
     } catch (error) {
       return {
@@ -1907,6 +2354,7 @@ class CoworkService {
     sessionId: string,
     options: {
       preserveLoadedRange?: boolean;
+      isCurrent?: () => boolean;
       /** The stored history itself changed, so the in-memory window is never the newer one. */
       historyReplaced?: boolean;
       /** Runs in the same tick as the session update, so both land in one render. */
@@ -1915,11 +2363,12 @@ class CoworkService {
   ): Promise<CoworkSession | null> {
     try {
       const cowork = window.electron?.cowork;
-      if (!cowork) return null;
+      if (!cowork || options.isCurrent?.() === false) return null;
       const requestId = ++this.latestLoadSessionRequestId;
       const previouslyLoadedSession = store.getState().cowork.currentSession;
 
-      const result = await cowork.getSession(sessionId);
+      const result = await accountBoundRequest(async () => cowork.getSession(sessionId));
+      if (options.isCurrent?.() === false) return null;
       if (result.success && result.session) {
         this.logDiagnostic(
           'info',
@@ -1944,10 +2393,10 @@ class CoworkService {
           if (preservedWindow) {
             let pageResult;
             try {
-              pageResult = await cowork.getSessionMessages({
+              pageResult = await accountBoundRequest(async () => cowork.getSessionMessages({
                 sessionId,
                 ...preservedWindow,
-              });
+              }));
             } catch (error) {
               this.logDiagnostic(
                 'warn',
@@ -1957,6 +2406,7 @@ class CoworkService {
               // A replaced history has no existing view worth keeping; fall back to the latest page.
               if (!options.historyReplaced) return previouslyLoadedSession;
             }
+            if (options.isCurrent?.() === false) return null;
             if (requestId !== this.latestLoadSessionRequestId) {
               this.logDiagnostic('debug', `ignored stale preserved session load result for session ${sessionId}.`);
               return session;
@@ -1964,6 +2414,8 @@ class CoworkService {
             if (pageResult?.success && pageResult.messages && pageResult.messages.length > 0) {
               const returnedOffset = pageResult.offset ?? preservedWindow.offset;
               const returnedEnd = returnedOffset + pageResult.messages.length;
+              const previouslyLoadedEnd =
+                previouslyLoadedSession.messagesOffset + previouslyLoadedSession.messages.length;
               const latestLoadedSession = store.getState().cowork.currentSession;
               const latestLoadedEnd = latestLoadedSession
                 ? latestLoadedSession.messagesOffset + latestLoadedSession.messages.length
@@ -1980,7 +2432,21 @@ class CoworkService {
                   'debug',
                   `kept a newer in-memory history window for session ${sessionId}; loaded offset=${latestLoadedSession.messagesOffset}, count=${latestLoadedSession.messages.length}; refresh offset=${returnedOffset}, count=${pageResult.messages.length}.`,
                 );
-                return latestLoadedSession;
+                const sessionAdvancedInFlight =
+                  latestLoadedSession.messagesOffset !== previouslyLoadedSession.messagesOffset
+                  || latestLoadedEnd !== previouslyLoadedEnd
+                  || latestLoadedSession.status !== previouslyLoadedSession.status;
+                if (!sessionAdvancedInFlight) {
+                  if (latestLoadedSession.status !== session.status) {
+                    store.dispatch(updateSessionStatus({ sessionId, status: session.status }));
+                  }
+                  this.setCurrentSessionStreaming(
+                    sessionId,
+                    session.status === CoworkSessionStatusValue.Running,
+                    'load_session_preserved_status_sync',
+                  );
+                }
+                return store.getState().cowork.currentSession ?? latestLoadedSession;
               }
               session = {
                 ...session,
@@ -2002,17 +2468,80 @@ class CoworkService {
               return previouslyLoadedSession;
             }
           }
+        } else if (
+          !options.historyReplaced
+          && previouslyLoadedSession?.id !== sessionId
+          && cowork.getSessionMessages
+          && !hasPendingConversationSearch(sessionId)
+        ) {
+          const savedViewport = sessionViewportStore.get(sessionId);
+          const defaultMessageIds = new Set(session.messages.map(message => message.id));
+          const restoreWindow = getSessionRestoreWindow(
+            savedViewport,
+            session.messagesOffset,
+            session.messages.length,
+            session.totalMessages,
+            defaultMessageIds,
+          );
+          if (restoreWindow) {
+            try {
+              const pageResult = await cowork.getSessionMessages({
+                sessionId,
+                offset: restoreWindow.offset,
+                limit: restoreWindow.limit,
+              });
+              if (requestId !== this.latestLoadSessionRequestId) {
+                this.logDiagnostic('debug', `ignored stale restored window load result for session ${sessionId}.`);
+                return session;
+              }
+              const containsExpected = !restoreWindow.expectedMessageId
+                || Boolean(pageResult?.messages?.some(message => message.id === restoreWindow.expectedMessageId));
+              if (pageResult?.success && pageResult.messages && pageResult.messages.length > 0 && containsExpected) {
+                session = {
+                  ...session,
+                  messages: pageResult.messages,
+                  messagesOffset: pageResult.offset ?? restoreWindow.offset,
+                  totalMessages: pageResult.total ?? session.totalMessages,
+                  leadingTurnStartTimestamp: pageResult.leadingTurnStartTimestamp ?? null,
+                  leadingTurnUsage: pageResult.leadingTurnUsage ?? null,
+                };
+                this.logDiagnostic(
+                  'debug',
+                  `restored saved history window for session ${sessionId}; returned ${session.messages.length} of ${session.totalMessages} messages from offset ${session.messagesOffset}.`,
+                );
+              } else if (pageResult?.success && restoreWindow.expectedMessageId && !containsExpected) {
+                this.logDiagnostic(
+                  'debug',
+                  `saved reading anchor for session ${sessionId} was no longer present in the restored window; falling back to latest page.`,
+                );
+                sessionViewportStore.delete(sessionId);
+              }
+            } catch (error) {
+              this.logDiagnostic(
+                'warn',
+                `failed to pre-fetch saved reading window for session ${sessionId}; falling back to latest page.`,
+                error,
+              );
+            }
+          }
         }
+        const currentSessionBeforeApply = store.getState().cowork.currentSession;
+        if (currentSessionBeforeApply?.id && currentSessionBeforeApply.id !== sessionId) {
+          sessionViewportStore.captureActiveViewport(currentSessionBeforeApply.id);
+        }
+        if (options.isCurrent && !options.isCurrent()) return null;
         options.beforeApply?.();
         store.dispatch(setCurrentSession(session));
         this.setCurrentSessionStreaming(sessionId, session.status === 'running', 'load_session_completed');
+        this.refreshContextUsageForSessionEntry(sessionId);
+        void this.hydrateSessionModes(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
         void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);
         });
 
-        const imResult = await cowork.remoteManaged(sessionId);
-        if (requestId === this.latestLoadSessionRequestId) {
+        const imResult = await accountBoundRequest(async () => cowork.remoteManaged(sessionId));
+        if (requestId === this.latestLoadSessionRequestId && options.isCurrent?.() !== false) {
           store.dispatch(setRemoteManaged(imResult?.remoteManaged ?? false));
         }
 
@@ -2027,37 +2556,45 @@ class CoworkService {
   }
 
   async loadSessionMessageRailIndex(sessionId: string): Promise<CoworkMessageRailIndexItem[]> {
-    const editGeneration = this.messageWindowRequestGeneration;
-    const cowork = window.electron?.cowork;
-    if (!cowork?.getSessionMessageRailIndex) return [];
+    const getSessionMessageRailIndex = window.electron?.cowork?.getSessionMessageRailIndex;
+    if (!getSessionMessageRailIndex) return [];
 
-    const state = store.getState().cowork;
-    if (state.messageRailIndexLoadingBySessionId[sessionId]) {
-      return state.messageRailIndexBySessionId[sessionId] ?? [];
+    const existingPromise = this.railIndexInFlightBySessionId.get(sessionId);
+    if (existingPromise) {
+      return existingPromise;
     }
 
+    const requestGeneration = this.railIndexRequestGeneration;
     store.dispatch(setMessageRailIndexLoading({ sessionId, loading: true }));
-    try {
-      const result = await cowork.getSessionMessageRailIndex(sessionId);
-      if (editGeneration !== this.messageWindowRequestGeneration) return [];
-      if (result.success && result.items) {
-        store.dispatch(setMessageRailIndex({ sessionId, items: result.items }));
+    const loadPromise = (async (): Promise<CoworkMessageRailIndexItem[]> => {
+      try {
+        const result = await accountBoundRequest(() => getSessionMessageRailIndex(sessionId));
+        if (requestGeneration !== this.railIndexRequestGeneration) return [];
+        if (result.success && result.items) {
+          store.dispatch(setMessageRailIndex({ sessionId, items: result.items }));
+          this.logDiagnostic(
+            'info',
+            `loaded message rail index for session ${sessionId}; received ${result.items.length} items.`,
+          );
+          return result.items;
+        }
+        this.logDiagnostic('warn', `failed to load message rail index for session ${sessionId}: ${result.error ?? 'unknown error'}`);
+      } catch (error) {
         this.logDiagnostic(
-          'info',
-          `loaded message rail index for session ${sessionId}; received ${result.items.length} items.`,
+          'warn',
+          `failed to load message rail index for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
         );
-        return result.items;
       }
-      this.logDiagnostic('warn', `failed to load message rail index for session ${sessionId}: ${result.error ?? 'unknown error'}`);
-    } catch (error) {
-      this.logDiagnostic(
-        'warn',
-        `failed to load message rail index for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    } finally {
+      return [];
+    })().finally(() => {
+      if (this.railIndexInFlightBySessionId.get(sessionId) === loadPromise) {
+        this.railIndexInFlightBySessionId.delete(sessionId);
+      }
       store.dispatch(setMessageRailIndexLoading({ sessionId, loading: false }));
-    }
-    return [];
+    });
+
+    this.railIndexInFlightBySessionId.set(sessionId, loadPromise);
+    return loadPromise;
   }
 
   async loadMessageWindowAroundIndex(
@@ -2080,9 +2617,13 @@ class CoworkService {
     const requestedPageSize = options.pageSize ?? 50;
     const safePageSize = Number.isFinite(requestedPageSize) ? Math.floor(requestedPageSize) : 50;
     const boundedPageSize = Math.max(COWORK_MESSAGE_PAGE_SIZE, Math.min(100, safePageSize));
+    const defaultLeadingContext = Math.floor(boundedPageSize / 2);
+    const resolvedLeadingContext = options.leadingContext !== undefined && Number.isFinite(options.leadingContext)
+      ? Math.max(0, Math.min(boundedPageSize - 1, Math.floor(options.leadingContext)))
+      : defaultLeadingContext;
     const offset = Math.max(0, Math.min(
       Math.max(0, totalMessages - boundedPageSize),
-      safeAbsoluteIndex - Math.floor(boundedPageSize / 2),
+      safeAbsoluteIndex - resolvedLeadingContext,
     ));
 
     this.logDiagnostic(
@@ -2090,7 +2631,7 @@ class CoworkService {
       `loading message window for session ${sessionId}; absoluteIndex=${safeAbsoluteIndex}, offset=${offset}, limit=${boundedPageSize}.`,
     );
 
-    const result = await cowork.getSessionMessages({ sessionId, limit: boundedPageSize, offset });
+    const result = await accountBoundRequest(async () => cowork.getSessionMessages({ sessionId, limit: boundedPageSize, offset }));
     if (result.success && result.messages && result.messages.length > 0) {
       if (
         store.getState().cowork.currentSession?.id !== sessionId
@@ -2132,17 +2673,18 @@ class CoworkService {
     return false;
   }
 
-  /** Load older messages for the current session (for scroll-up history). */
-  async loadMoreMessages(sessionId: string, beforePrepend?: (newOffset: number) => boolean | void): Promise<boolean> {
+  /** Fetch a page without changing the viewport. The consumer samples its anchor immediately before prepend. */
+  async prepareOlderMessages(sessionId: string) {
+    const account = store.getState().auth;
     const editGeneration = this.messageWindowRequestGeneration;
     const cowork = window.electron?.cowork;
-    if (!cowork?.getSessionMessages) return false;
+    if (!cowork?.getSessionMessages) return null;
 
     const state = store.getState().cowork;
-    if (state.currentSession?.id !== sessionId) return false;
+    if (state.currentSession?.id !== sessionId) return null;
 
     const currentOffset = state.currentSession.messagesOffset;
-    if (currentOffset <= 0) return false;
+    if (currentOffset <= 0) return null;
 
     const PAGE_SIZE = 50;
     const newOffset = Math.max(0, currentOffset - PAGE_SIZE);
@@ -2157,47 +2699,47 @@ class CoworkService {
       `loading older messages for session ${sessionId}; current view has ${currentMessageCount} of ${totalMessages} messages from offset ${currentOffset}.`,
     );
 
-    const result = await cowork.getSessionMessages({ sessionId, limit, offset: newOffset });
-    if (editGeneration !== this.messageWindowRequestGeneration) return false;
-    if (result.success && result.messages && result.messages.length > 0) {
-      const latestSession = store.getState().cowork.currentSession;
-      const latestFirstMessageId = latestSession?.messages[0]?.id ?? null;
-      if (
-        latestSession?.id !== sessionId
-        || latestSession.messagesOffset !== currentOffset
-        || latestSession.messages.length < currentMessageCount
-        || latestFirstMessageId !== expectedFirstMessageId
-        || (latestSession.messages[currentMessageCount - 1]?.id ?? null) !== expectedLastMessageId
-      ) {
+    const result = await accountBoundRequest(async () => cowork.getSessionMessages({ sessionId, limit, offset: newOffset }));
+    const messages = result.messages;
+    if (result.success && messages?.length) {
+      const isCurrent = () => {
+        const latest = store.getState();
+        const session = latest.cowork.currentSession;
+        return editGeneration === this.messageWindowRequestGeneration && sameAccountContext(account, latest.auth)
+          && session?.id === sessionId && session.messagesOffset === currentOffset
+          && session.messages.length >= currentMessageCount
+          && (session.messages[0]?.id ?? null) === expectedFirstMessageId
+          && (session.messages[currentMessageCount - 1]?.id ?? null) === expectedLastMessageId;
+      };
+      const prepend = (beforePrepend?: (newOffset: number) => boolean | void) => {
+        if (!isCurrent() || beforePrepend?.(newOffset) === false) return false;
+        store.dispatch(prependMessages({
+          sessionId,
+          messages,
+          newOffset,
+          leadingTurnStartTimestamp: result.leadingTurnStartTimestamp ?? null,
+          leadingTurnUsage: result.leadingTurnUsage ?? null,
+        }));
+        const nextCount = store.getState().cowork.currentSession?.messages.length ?? currentMessageCount;
         this.logDiagnostic(
-          'debug',
-          `ignored stale older message page for session ${sessionId}; requested offset=${newOffset}.`,
+          'info',
+          `prepended older messages for session ${sessionId}; added ${messages.length} messages from offset ${newOffset}, and the view now has ${nextCount} of ${result.total ?? totalMessages} messages.`,
         );
-        return false;
-      }
-      // The view may have cancelled its request while another navigation left
-      // the store on an otherwise matching window. Do not commit in that case.
-      if (beforePrepend?.(newOffset) === false) return false;
-      store.dispatch(prependMessages({
-        sessionId,
-        messages: result.messages,
-        newOffset,
-        leadingTurnStartTimestamp: result.leadingTurnStartTimestamp ?? null,
-        leadingTurnUsage: result.leadingTurnUsage ?? null,
-      }));
-      const nextCount = store.getState().cowork.currentSession?.messages.length ?? currentMessageCount;
-      this.logDiagnostic(
-        'info',
-        `prepended older messages for session ${sessionId}; added ${result.messages.length} messages from offset ${newOffset}, and the view now has ${nextCount} of ${result.total ?? totalMessages} messages.`,
-      );
-      return true;
+        return true;
+      };
+      return { messages, isCurrent, prepend };
     }
     if (result.success) {
       this.logDiagnostic('info', `older message page for session ${sessionId} was empty at offset ${newOffset}.`);
     } else {
       this.logDiagnostic('warn', `failed to load older messages for session ${sessionId}: ${result.error ?? 'unknown error'}`);
     }
-    return false;
+    return null;
+  }
+
+  async loadMoreMessages(sessionId: string, beforePrepend?: (newOffset: number) => boolean | void): Promise<boolean> {
+    const page = await this.prepareOlderMessages(sessionId);
+    return page?.prepend(beforePrepend) ?? false;
   }
 
   /** Load the page immediately after the active message window. */
@@ -2222,7 +2764,7 @@ class CoworkService {
       `loading newer messages for session ${sessionId}; current view has ${currentMessageCount} of ${totalMessages} messages from offset ${currentOffset}.`,
     );
 
-    const result = await cowork.getSessionMessages({ sessionId, limit, offset: nextOffset });
+    const result = await accountBoundRequest(async () => cowork.getSessionMessages({ sessionId, limit, offset: nextOffset }));
     if (editGeneration !== this.messageWindowRequestGeneration) return false;
     if (result.success && result.messages && result.messages.length > 0) {
       const latestSession = store.getState().cowork.currentSession;
@@ -2358,7 +2900,12 @@ class CoworkService {
 
   async selectSessionModelPreset(sessionId: string, presetId: ModelPresetId, thinkingLevel?: ModelThinkingLevel): Promise<CoworkSession> {
     const result = await window.electron.modelPresets.selectSession(sessionId, presetId, thinkingLevel);
-    if (!result.success || !result.data) throw new Error(result.error || i18nService.t('coworkModelSwitchFailed'));
+    if (!result.success || !result.data) {
+      if (store.getState().cowork.currentSessionId === sessionId) {
+        void this.refreshSessionRecoveryTokens(sessionId);
+      }
+      throw new Error(result.error || i18nService.t('coworkModelSwitchFailed'));
+    }
     if (store.getState().cowork.currentSessionId === sessionId) {
       store.dispatch(setCurrentSession(result.data));
     }
@@ -2372,7 +2919,7 @@ class CoworkService {
       return null;
     }
 
-    const result = await sessionApi.patch({ sessionId, patch });
+    const result = await accountBoundRequest(() => sessionApi.patch({ sessionId, patch }));
     if (result.success && result.session) {
       const currentSessionId = store.getState().cowork.currentSessionId;
       if (currentSessionId === sessionId) {
@@ -2383,22 +2930,62 @@ class CoworkService {
       return result.session;
     }
 
+    if (store.getState().cowork.currentSessionId === sessionId) {
+      void this.refreshSessionRecoveryTokens(sessionId);
+    }
     console.error('Failed to patch session:', result.error);
     return null;
   }
 
   async respondToPermission(requestId: string, result: CoworkPermissionResult): Promise<boolean> {
     const cowork = window.electron?.cowork;
-    if (!cowork) return false;
-
-    const response = await cowork.respondToPermission({ requestId, result });
-    if (response.success) {
-      store.dispatch(dequeuePendingPermission({ requestId }));
-      return true;
+    const permission = store.getState().cowork.pendingPermissions.find(item => item.requestId === requestId);
+    if (!cowork || !permission || permission.submissionState) return false;
+    const approval = permission.approval;
+    const approvalExpired = Boolean(
+      approval?.expiresAt
+      && !isDshApprovalRequestId(requestId)
+      && Date.parse(approval.expiresAt) <= Date.now(),
+    );
+    if (approval && (approval.status !== 'pending' || approval.resolution.phase !== 'idle'
+      || approvalExpired)) return false;
+    const account = store.getState().auth;
+    const metadata = approval ? { submissionId: crypto.randomUUID(), expectedVersion: approval.approvalVersion,
+      operationDigest: approval.operationDigest } : {};
+    store.dispatch(setPermissionSubmissionState({ requestId, phase: 'submitting' }));
+    const startedAt = Date.now();
+    const diagnostic = `permission response requestId=${requestId} sessionId=${permission.sessionId} behavior=${result.behavior}`;
+    this.logDiagnostic('debug', `${diagnostic} submitting`);
+    try {
+      const response = await accountBoundRequest(() => cowork.respondToPermission({ requestId, result, ...metadata }));
+      if (response.outcome && 'state' in response.outcome && response.outcome.state && 'approvalVersion' in response.outcome.state) {
+        store.dispatch(updatePendingPermissionState(response.outcome.state));
+      }
+      if (response.success && (!approval || response.outcome?.kind === 'confirmed')) {
+        this.logDiagnostic('debug', `${diagnostic} succeeded elapsedMs=${Date.now() - startedAt}`);
+        store.dispatch(dequeuePendingPermission({ requestId }));
+        return true;
+      }
+      const reason = response.error || (response.outcome && 'reason' in response.outcome ? response.outcome.reason : undefined);
+      const errorCode = typeof reason === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(reason) ? reason : 'UNCLASSIFIED';
+      this.logDiagnostic('warn', `${diagnostic} failed code=${errorCode} elapsedMs=${Date.now() - startedAt}`);
+      store.dispatch(setPermissionSubmissionState({ requestId,
+        phase: !approval || response.outcome?.kind === 'known_not_applied' ? undefined : 'unknown',
+        error: i18nService.t(!approval ? 'coworkQuestionSubmitFailed'
+          : response.outcome?.kind === 'known_not_applied' ? 'coworkApprovalNotApplied' : 'coworkApprovalUnknown'),
+      }));
+      return false;
+    } catch {
+      // IPC cancellation/disconnect is not evidence that the runtime did not apply it.
+      if (!sameAccountContext(account, store.getState().auth)) {
+        this.logDiagnostic('debug', `${diagnostic} discarded after account change`);
+        return false;
+      }
+      this.logDiagnostic('warn', `${diagnostic} IPC failed elapsedMs=${Date.now() - startedAt}`);
+      store.dispatch(setPermissionSubmissionState({ requestId, phase: approval ? 'unknown' : undefined,
+        error: i18nService.t(approval ? 'coworkApprovalUnknown' : 'coworkQuestionSubmitFailed') }));
+      return false;
     }
-
-    console.error('Failed to respond to permission:', response.error);
-    return false;
   }
 
   async updateConfig(config: CoworkConfigUpdate): Promise<boolean> {
@@ -2408,7 +2995,7 @@ class CoworkService {
     const currentConfig = store.getState().cowork.config;
     const engineChanged = config.agentEngine !== undefined
       && config.agentEngine !== currentConfig.agentEngine;
-    const result = await cowork.setConfig(config);
+    const result = await accountBoundRequest(async () => cowork.setConfig(config));
     if (result.success) {
       store.dispatch(setConfig({ ...currentConfig, ...config }));
       if (engineChanged) {
@@ -2448,72 +3035,108 @@ class CoworkService {
   }
 
   async listMemoryEntries(input: {
+    agentId?: string;
     query?: string;
+    status?: CoworkMemoryStatusFilter;
+    includeDeleted?: boolean;
     limit?: number;
     offset?: number;
-  }): Promise<CoworkUserMemoryEntry[]> {
+  } = {}): Promise<CoworkUserMemoryEntry[]> {
     const api = window.electron?.cowork?.listMemoryEntries;
     if (!api) return [];
-    const result = await api(input);
-    if (!result?.success || !result.entries) return [];
+    const result = await accountBoundRequest(() => api(input));
+    if (!result?.success || !result.entries) {
+      throw new Error(result?.error || 'Failed to list memory entries');
+    }
     return result.entries;
   }
 
   async createMemoryEntry(input: {
+    agentId?: string;
     text: string;
-  }): Promise<CoworkUserMemoryEntry | null> {
+    section?: string;
+  }): Promise<CoworkUserMemoryEntry> {
     const api = window.electron?.cowork?.createMemoryEntry;
-    if (!api) return null;
-    const result = await api(input);
-    if (!result?.success || !result.entry) return null;
+    if (!api) {
+      throw new Error('Memory API unavailable');
+    }
+    const result = await accountBoundRequest(() => api(input));
+    if (!result?.success || !result.entry) {
+      throw new Error(result?.error || 'Failed to create memory entry');
+    }
     return result.entry;
   }
 
   async updateMemoryEntry(input: {
+    agentId?: string;
     id: string;
     text: string;
-  }): Promise<CoworkUserMemoryEntry | null> {
+  }): Promise<CoworkUserMemoryEntry> {
     const api = window.electron?.cowork?.updateMemoryEntry;
-    if (!api) return null;
-    const result = await api(input);
-    if (!result?.success || !result.entry) return null;
+    if (!api) {
+      throw new Error('Memory API unavailable');
+    }
+    const result = await accountBoundRequest(() => api(input));
+    if (!result?.success || !result.entry) {
+      throw new Error(result?.error || 'Failed to update memory entry');
+    }
     return result.entry;
   }
 
-  async deleteMemoryEntry(input: { id: string }): Promise<boolean> {
+  async deleteMemoryEntry(input: { agentId?: string; id: string }): Promise<boolean> {
     const api = window.electron?.cowork?.deleteMemoryEntry;
-    if (!api) return false;
-    const result = await api(input);
-    return Boolean(result?.success);
+    if (!api) {
+      throw new Error('Memory API unavailable');
+    }
+    const result = await accountBoundRequest(() => api(input));
+    if (!result?.success) {
+      throw new Error(result?.error || 'Failed to delete memory entry');
+    }
+    return true;
   }
 
-  async getMemoryStats(): Promise<CoworkMemoryStats | null> {
+  async deleteMemoryEntries(input: { agentId?: string; ids: string[] }): Promise<number> {
+    const api = window.electron?.cowork?.deleteMemoryEntries;
+    if (!api) {
+      throw new Error('Memory API unavailable');
+    }
+    const result = await accountBoundRequest(() => api(input));
+    if (!result?.success) {
+      throw new Error(result?.error || 'Failed to delete memory entries');
+    }
+    return result.deletedCount ?? 0;
+  }
+
+  async getMemoryStats(options?: { agentId?: string }): Promise<CoworkMemoryStats | null> {
     const api = window.electron?.cowork?.getMemoryStats;
     if (!api) return null;
-    const result = await api();
+    const result = await accountBoundRequest(() => api(options));
     if (!result?.success || !result.stats) return null;
     return result.stats;
   }
 
-  async readMemoryFileRaw(): Promise<string | null> {
+  async readMemoryFileRaw(options?: { agentId?: string }): Promise<string | null> {
     const api = window.electron?.cowork?.readMemoryFileRaw;
     if (!api) return null;
-    const result = await api();
+    const result = await accountBoundRequest(() => api(options));
     if (!result?.success) return null;
     return result.content ?? '';
   }
 
-  async writeMemoryFileRaw(content: string): Promise<{ success: boolean; error?: string }> {
+  async writeMemoryFileRaw(
+    content: string,
+    options?: { agentId?: string },
+  ): Promise<{ success: boolean; error?: string }> {
     const api = window.electron?.cowork?.writeMemoryFileRaw;
     if (!api) return { success: false, error: 'Memory raw API unavailable' };
-    const result = await api({ content });
+    const result = await accountBoundRequest(() => api({ content, agentId: options?.agentId }));
     return result ?? { success: false };
   }
 
   async readBootstrapFile(filename: string, options?: { agentId?: string }): Promise<string> {
     const api = window.electron?.cowork?.readBootstrapFile;
     if (!api) return '';
-    const result = await api(filename, options);
+    const result = await accountBoundRequest(() => api(filename, options));
     if (!result?.success) {
       console.warn(`[CoworkService] readBootstrapFile: failed to read ${filename}`, result?.error);
       return '';
@@ -2524,7 +3147,7 @@ class CoworkService {
   async writeBootstrapFile(filename: string, content: string, options?: { agentId?: string }): Promise<boolean> {
     const api = window.electron?.cowork?.writeBootstrapFile;
     if (!api) return false;
-    const result = await api(filename, content, options);
+    const result = await accountBoundRequest(() => api(filename, content, options));
     return Boolean(result?.success);
   }
 
@@ -2671,6 +3294,10 @@ class CoworkService {
   }
 
   clearSession(options: { restoreAgentSkills?: boolean } = {}): void {
+    const activeSessionId = store.getState().cowork.currentSession?.id;
+    if (activeSessionId) {
+      sessionViewportStore.captureActiveViewport(activeSessionId);
+    }
     resetDraftAnalytics();
     // Invalidate an in-flight load so an old history/IM session cannot replace
     // the new-task view after the user has explicitly left that session.
@@ -2685,11 +3312,26 @@ class CoworkService {
     store.dispatch(finishSessionNavigationAction(sessionId));
   }
 
+  accountChanged(): void {
+    this.latestLoadSessionsRequestId += 1;
+    this.latestLoadSessionRequestId += 1;
+    this.clearNewUserWelcomeAnimation();
+    this.contextCompactionWatchdogs.forEach(timer => clearTimeout(timer));
+    this.contextCompactionWatchdogs.clear();
+    this.cleanupListeners();
+    if (this.initialized) {
+      this.setupStreamListeners();
+      this.setupOpenClawEngineListeners();
+    }
+  }
+
   destroy(): void {
     this.clearNewUserWelcomeAnimation();
     this.cleanupListeners();
+    this.openClawStatus = null;
     this.openClawStatusListeners.clear();
     this.initialized = false;
+    this.initPromise = null;
   }
 }
 

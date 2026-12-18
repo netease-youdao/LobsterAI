@@ -1,5 +1,6 @@
 interface DocxPaginationOptions {
   expectedPageCount?: number | null;
+  preserveSourcePages?: boolean;
 }
 
 interface DocxPaginationResult {
@@ -81,7 +82,8 @@ export function repaginateDocx(container: HTMLElement, options: DocxPaginationOp
   const fillRatio = resolvePageFillRatio(sourcePages.length, expectedPageCount);
   let lowFidelity = false;
 
-  for (const sourcePagesGroup of groupCompatibleSourcePages(sourcePages)) {
+  const groups = options.preserveSourcePages ? sourcePages.map(page => [page]) : groupCompatibleSourcePages(sourcePages);
+  for (const sourcePagesGroup of groups) {
     const source = createSourceFlow(sourcePagesGroup, fillRatio);
     if (!source) continue;
 

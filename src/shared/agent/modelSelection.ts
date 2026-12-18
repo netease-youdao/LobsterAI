@@ -7,6 +7,13 @@ export interface AgentModelSelection {
   thinkingLevel: ModelThinkingLevel | '';
 }
 
+/** Only an explicit Agent selection can override the application defaults. */
+export function explicitAgentModelSelection<T extends { modelSelectionMode?: AgentModelSelectionMode; model: string; thinkingLevel?: string }>(
+  agent: T | null | undefined,
+): T | undefined {
+  return agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit ? agent : undefined;
+}
+
 export function usesInheritedAgentModel(agent: {
   id: string;
   source: AgentSource;

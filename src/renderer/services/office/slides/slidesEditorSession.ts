@@ -1,19 +1,36 @@
 import type { OfficeOpenResult } from '../../../../shared/office/core/officeFile';
+import { SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
 import type { SlidesPackageInfo } from '../../../../shared/office/slides/slidesFile';
+import { PptPath, pptPathEnabled } from '../../../../shared/pptCreation/authoring';
 import { i18nService } from '../../i18n';
 import { themeColorGrid } from '../core/officeColors';
 import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
 import { OfficeEditorSession, type OfficeSessionContext } from '../core/officeEditorSession';
 import { prepareOfficeFonts } from '../core/officeFonts';
-import { applySlidesEdits, readSlides, type SlidesEditResult } from './slidesAgentOperations';
+import { applySlidesEdits, readSlides, slidesContent, type SlidesEditResult } from './slidesAgentOperations';
 import {
   addSlide, deleteSlide, duplicateSlide, layoutAfter, layoutOf, masterOf, moveSlide, notesText, setNotes, type SlideRef, slideRefs, SlidesEditError,
   slideSize, SlidesRefusal, themeOf,
 } from './slidesDeck';
+import { feedbackSnapshot, verifyFeedback } from './slidesFeedback';
 import { type HistoryEntry, SlidesHistory } from './slidesHistory';
+import {
+  extractEditedMetricNumber,
+  findLinkedInputAtLocation,
+  InlineLinkedMetricResultStatus,
+  type LinkedInputTarget,
+  type PendingLinkedMetricUpdate,
+} from './slidesInlineMetricPrompt';
+import {
+  resolveFitZoom, resolveSlidesThumbLayout, resolveStagePadding, SLIDES_ZOOM_LIMITS, SlidesThumbLayout,
+} from './slidesLayout';
+import { checkLinkedLayout, LinkedLayoutError } from './slidesMeasurement';
+import type { MetricChange } from './slidesMetricBindings';
 import { type Box, buildSlideView, fontsOf, type ShapeView, ShapeViewKind, type SlideView, type TextView } from './slidesModel';
 import { type PackageChange, SlidesPackage } from './slidesPackage';
 import { innerShapeElement, ownShapeElement, renderParagraphs, renderSlide, SlideElement, type SlideRenderLabels } from './slidesRender';
+import { blocksLinkedUpdate, reviewSlides, type SlidesReview } from './slidesReview';
+import { recordMetricPreview } from './slidesReviewedBatch';
 import {
   addTextBox, cellBody, deleteShape, ensureTextBody, findShape, setShapeBounds, shapeNameOf, shapeText, slideTree, textBodies,
 } from './slidesShapes';
@@ -30,15 +47,12 @@ const AUTOSAVE_DELAY_MS = 700;
 const TEXT_SYNC_DELAY_MS = 300;
 const NOTES_SYNC_DELAY_MS = 400;
 const HISTORY_LIMIT = 100;
-/** Room around the slide on the stage, in screen pixels. */
-const STAGE_PADDING = 24;
+/** Room around the slide on the stage defaults; adjusted dynamically by resolveStagePadding. */
 const DRAG_THRESHOLD_PX = 3;
 const MIN_SHAPE_PX = 4;
 /** Arrow keys move a shape this far at 100%; with Alt, Ctrl or Cmd one pixel. */
 const NUDGE_PX = 8;
-const ZOOM_LIMITS = { min: 0.25, max: 4 } as const;
-/** Fitting goes below the smallest zoom step, so a narrow stage still shows the whole slide. */
-const MIN_FIT_ZOOM = 0.1;
+const WHEEL_ZOOM_STEP = 0.1;
 const PX_PER_PT = 96 / 72;
 /** The theme colors in the order of Office's color menus. */
 const THEME_PALETTE = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6'];
@@ -95,6 +109,8 @@ interface TextEditing {
   composing: boolean;
   /** The history entry that inserted this text box; an empty box is taken out again when editing ends. */
   created?: HistoryEntry<ViewState>;
+  /** Bound input metric detected before editing, used to offer linked updates after commit. */
+  linkedMetric?: LinkedInputTarget;
 }
 
 interface EditOptions<T> {
@@ -107,7 +123,7 @@ interface EditOptions<T> {
 }
 
 const t = (key: string): string => i18nService.t(key);
-const clampZoom = (value: number): number => Math.max(ZOOM_LIMITS.min, Math.min(ZOOM_LIMITS.max, Math.round(value * 100) / 100));
+const clampZoom = (value: number): number => Math.max(SLIDES_ZOOM_LIMITS.min, Math.min(SLIDES_ZOOM_LIMITS.max, Math.round(value * 100) / 100));
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
   const created = document.createElement(tag);
@@ -172,21 +188,35 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   private notesTimer?: ReturnType<typeof setTimeout>;
   private images = new Map<string, { bytes: Uint8Array; url?: string }>();
   private chatHandler?: (reference: SlidesChatReference) => void;
+  private slideMenuHandler?: (index: number, anchor: { x: number; y: number }) => void;
   private listeners = new Set<() => void>();
   private version = 0;
   private selectionFrame = 0;
+  private editorWidth = 0;
+  private thumbLayoutState: SlidesThumbLayout = SlidesThumbLayout.Bottom;
+  private notesOpenState = false;
+  private notesPreviewValue = '';
+  private pendingLinkedMetricState?: PendingLinkedMetricUpdate;
   private readonly slideList = new SlidesThumbnailList({
     draw: (ref, frame) => this.drawThumbnail(ref, frame),
     select: index => this.selectSlide(index),
     move: (from, to) => this.moveSlide(from, to),
+    add: () => this.addSlide(),
     remove: () => this.deleteSlide(),
     editable: () => this.editable,
     toggle: () => this.toggleSlideList(),
+    openMenu: (index, anchor) => this.slideMenuHandler?.(index, anchor),
   });
+  /** Portal slot anchored directly over the active slide stage (format bar, hover nav arrows). */
+  readonly stageOverlaySlot = element('div', 'lobster-slides-stage-overlay');
+  /** Portal slot positioned between the stage/notes and the bottom thumbnail strip (or at bottom in wide mode). */
+  readonly controlsSlot = element('div', 'lobster-slides-controls-slot');
+  private readonly stageShell = element('div', 'lobster-slides-stage-shell');
   private readonly stage = element('div', 'lobster-slides-stage');
   private readonly canvas = element('div', 'lobster-slides-canvas');
   private readonly frame = element('div', 'lobster-slides-selection');
   private readonly chatButton = element('button', 'lobster-slides-chat-action');
+  private readonly notesPanel = element('div', 'lobster-slides-notes-panel');
   private readonly notes = element('textarea', 'lobster-slides-notes');
   private readonly empty = element('div', 'lobster-slides-empty');
   private slideElement?: HTMLDivElement;
@@ -195,6 +225,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   constructor(file: OfficeOpenResult<SlidesPackageInfo>, context: OfficeSessionContext<SlidesPackageInfo>) {
     super(file, context, { hostClassName: 'lobster-slides-workspace', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[SlidesDocument]' });
+    this.host.dataset.layout = this.thumbLayoutState;
     this.stage.tabIndex = 0;
     for (const handle of Object.keys(HANDLES) as Handle[]) {
       const knob = element('span', `lobster-slides-handle lobster-slides-handle-${handle}`);
@@ -209,13 +240,16 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.empty.hidden = true;
     this.canvas.append(this.frame, this.chatButton);
     this.stage.append(this.canvas, this.empty);
+    this.stageShell.append(this.stage, this.stageOverlaySlot);
     this.notes.spellcheck = false;
+    this.notesPanel.append(this.notes);
+    this.notesPanel.hidden = true;
     const main = element('div', 'lobster-slides-main');
-    main.append(this.stage, this.notes);
+    main.append(this.stageShell, this.notesPanel, this.controlsSlot);
     this.host.append(this.slideList.pane, main);
 
     this.resizeObserver = new ResizeObserver(entries => {
-      // The editor's width sizes the thumbnails; the stage's size, a fitted zoom.
+      // The editor's width picks the adaptive thumbnail layout; the stage's size computes fitted zoom.
       if (entries.some(entry => entry.target === this.host)) this.fitSlideList();
       if (this.zoomMode === SlidesZoomMode.Fit) this.applyZoom();
     });
@@ -223,6 +257,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.resizeObserver.observe(this.stage);
     this.stage.addEventListener('pointerdown', this.onStagePointerDown);
     this.stage.addEventListener('dblclick', this.onStageDoubleClick);
+    this.stage.addEventListener('wheel', this.onStageWheel, { passive: false });
     this.frame.addEventListener('pointerdown', this.onHandlePointerDown);
     this.chatButton.addEventListener('mousedown', event => event.preventDefault());
     this.chatButton.addEventListener('click', this.onChatClick);
@@ -250,7 +285,15 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   private applyLabels(): void {
     this.slideList.setLabels({
-      list: t('slidesList'), title: t('slidesPaneTitle'), show: t('slidesShowThumbnails'), hide: t('slidesHideThumbnails'),
+      list: t('slidesList'),
+      title: t('slidesPaneTitle'),
+      count: t('slidesCountLabel'),
+      show: t('slidesShowThumbnails'),
+      hide: t('slidesHideThumbnails'),
+      pin: t('slidesPinThumbnails'),
+      unpin: t('slidesUnpinThumbnails'),
+      addSlide: t('slidesNewSlide'),
+      slideActions: t('slidesSlideActions'),
     });
     this.stage.setAttribute('aria-label', t('slidesStage'));
     this.notes.placeholder = t('slidesNotesPlaceholder');
@@ -263,6 +306,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     return {
       titlePrompt: t('slidesPromptTitle'), subtitlePrompt: t('slidesPromptSubtitle'), textPrompt: t('slidesPromptText'),
       chart: t('slidesChart'), diagram: t('slidesDiagram'), object: t('slidesObject'), picture: t('slidesPicture'),
+      series: t('sheetChartSeries'),
     };
   }
 
@@ -281,6 +325,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.pkg = pkg;
     this.history.clear();
     this.notesPending = false;
+    this.pendingLinkedMetricState = undefined;
     if (!refs.some(ref => ref.id === this.currentSlideId)) this.currentSlideId = refs[0]?.id;
     this.selectedShapeId = undefined;
     const current = this.currentRef();
@@ -358,12 +403,48 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     return Boolean(this.editing);
   }
 
+  get hasSelectedShape(): boolean {
+    return Boolean(this.selectedShape());
+  }
+
   get canUndo(): boolean {
     return this.history.canUndo || Boolean(this.editing?.pending);
   }
 
   get canRedo(): boolean {
     return this.history.canRedo;
+  }
+
+  get width(): number {
+    return this.editorWidth;
+  }
+
+  get thumbLayout(): SlidesThumbLayout {
+    return this.thumbLayoutState;
+  }
+
+  get thumbnailsShown(): boolean {
+    return this.slideList.shown;
+  }
+
+  get notesOpen(): boolean {
+    return this.notesOpenState;
+  }
+
+  get notesPreview(): string {
+    return this.notesPreviewValue;
+  }
+
+  get pendingLinkedMetric(): PendingLinkedMetricUpdate | undefined {
+    const pending = this.pendingLinkedMetricState;
+    if (!pending) return undefined;
+    if (pending.afterRevision !== this.document.currentRevision) return undefined;
+    return pending;
+  }
+
+  /** Fonts used on the current slide so the font selector can list them. */
+  documentFonts(): string[] {
+    return this.view ? fontsOf(this.view) : [];
   }
 
   private currentRef(): SlideRef | undefined {
@@ -453,31 +534,52 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.slideList.redraw(slideId);
   }
 
-  /** Shows or hides the thumbnails for this presentation; every presentation opens with them shown. */
-  private toggleSlideList(): void {
+  /** Shows/docks or hides/collapses the thumbnails for the active layout mode. */
+  toggleSlideList(): void {
     const shown = !this.slideList.shown;
     // Focus in a list that goes away moves to the slide, so the arrow keys keep turning slides.
     const focused = !shown && this.slideList.element.contains(document.activeElement);
     this.slideList.setShown(shown);
     if (focused) this.stage.focus({ preventScroll: true });
+    this.bump();
   }
 
-  /** Thumbnails sized to the editor's width, so a narrow panel keeps most of it for the slide. */
+  setSlideMenuHandler(handler: ((index: number, anchor: { x: number; y: number }) => void) | undefined): void {
+    this.slideMenuHandler = handler;
+  }
+
+  setSlideMenuOpen(open: boolean): void {
+    this.slideList.setMenuOpen(open);
+  }
+
+  /** Adapt thumbnail orientation (`bottom` vs `left`) and dimensions to the editor's width. */
   private fitSlideList(): void {
     const width = this.host.clientWidth;
-    if (width > 0) this.slideList.fit(width);
+    if (width <= 0) return;
+    const nextLayout = resolveSlidesThumbLayout(width);
+    const changed = width !== this.editorWidth || nextLayout !== this.thumbLayoutState;
+    this.editorWidth = width;
+    this.thumbLayoutState = nextLayout;
+    this.host.dataset.layout = nextLayout;
+    this.slideList.fit(width, nextLayout);
+    if (changed) this.bump();
   }
 
   private fitZoom(): number | undefined {
     const view = this.view;
-    const width = this.stage.clientWidth - STAGE_PADDING * 2;
-    const height = this.stage.clientHeight - STAGE_PADDING * 2;
-    if (!view || width <= 0 || height <= 0) return undefined;
-    // Rounded down: a fit rounded up overflows the stage by a few pixels and shows scroll bars.
-    return Math.max(MIN_FIT_ZOOM, Math.min(ZOOM_LIMITS.max, Math.floor(Math.min(width / view.width, height / view.height) * 100) / 100));
+    if (!view) return undefined;
+    const padding = resolveStagePadding(this.stage.clientWidth);
+    return resolveFitZoom(
+      { width: view.width, height: view.height },
+      { width: this.stage.clientWidth, height: this.stage.clientHeight },
+      padding,
+    );
   }
 
   private applyZoom(): void {
+    const padding = resolveStagePadding(this.stage.clientWidth);
+    this.stage.style.setProperty('--lobster-slides-stage-pad-x', `${padding.x}px`);
+    this.stage.style.setProperty('--lobster-slides-stage-pad-y', `${padding.y}px`);
     if (this.zoomMode === SlidesZoomMode.Fit) {
       const fit = this.fitZoom();
       if (fit !== undefined && fit !== this.zoom) {
@@ -493,6 +595,13 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     }
     this.updateSelectionFrame();
   }
+
+  private onStageWheel = (event: WheelEvent): void => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    const delta = event.deltaY > 0 ? -WHEEL_ZOOM_STEP : WHEEL_ZOOM_STEP;
+    this.setZoom(this.zoom + delta);
+  };
 
   setZoom(value: number): void {
     this.zoomMode = SlidesZoomMode.Fixed;
@@ -704,7 +813,10 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   /** Keep a change for undo and tell the document; changes that change nothing are dropped. */
   private record(change: PackageChange, before: ViewState, key?: string): HistoryEntry<ViewState> | undefined {
     const entry = this.history.record(change, before, this.viewState(), key);
-    if (entry) this.document.changed();
+    if (entry) {
+      this.pendingLinkedMetricState = undefined;
+      this.document.changed();
+    }
     return entry;
   }
 
@@ -745,6 +857,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncNotes();
     const entry = this.pkg ? this.history.undo(this.pkg) : undefined;
     if (!entry) return;
+    this.pendingLinkedMetricState = undefined;
     this.restoreView(entry.before);
     this.document.changed();
     this.renderAll();
@@ -755,6 +868,7 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncNotes();
     const entry = this.pkg ? this.history.redo(this.pkg) : undefined;
     if (!entry) return;
+    this.pendingLinkedMetricState = undefined;
     this.restoreView(entry.after);
     this.document.changed();
     this.renderAll();
@@ -769,10 +883,11 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   // ---- Slides ---------------------------------------------------------------------------------
 
-  addSlide(): void {
+  addSlide(afterIndex?: number): void {
     const pkg = this.pkg;
     if (!pkg) return;
-    const ref = this.currentRef();
+    const refs = slideRefs(pkg);
+    const ref = afterIndex !== undefined ? refs[afterIndex] : this.currentRef();
     const layout = layoutAfter(pkg, ref?.part);
     if (!layout) {
       this.refuse(SlidesRefusal.Invalid);
@@ -782,23 +897,25 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.edit(() => addSlide(pkg, { layout, after: ref ? ref.index : -1 }), { redraw: 'all', select: created => ({ slideId: created.id }) });
   }
 
-  duplicateSlide(): void {
+  duplicateSlide(index?: number): void {
     const pkg = this.pkg;
-    const ref = this.currentRef();
+    const refs = pkg ? slideRefs(pkg) : [];
+    const ref = index !== undefined ? refs[index] : this.currentRef();
     if (!pkg || !ref) return;
     this.endTextEditing();
     this.edit(() => duplicateSlide(pkg, ref.index), { redraw: 'all', select: created => ({ slideId: created.id }) });
   }
 
-  deleteSlide(): void {
+  deleteSlide(index?: number): void {
     const pkg = this.pkg;
-    const ref = this.currentRef();
+    const refs = pkg ? slideRefs(pkg) : [];
+    const ref = index !== undefined ? refs[index] : this.currentRef();
     if (!pkg || !ref || this.slideCount <= 1) return;
     this.endTextEditing();
     this.syncNotes();
-    const refs = slideRefs(pkg);
     const neighbor = refs[ref.index + 1] ?? refs[ref.index - 1];
-    this.edit(() => deleteSlide(pkg, ref.index), { redraw: 'all', select: () => ({ slideId: neighbor?.id }) });
+    const nextSelected = ref.id === this.currentSlideId ? neighbor?.id : this.currentSlideId;
+    this.edit(() => deleteSlide(pkg, ref.index), { redraw: 'all', select: () => ({ slideId: nextSelected }) });
   }
 
   moveSlide(from: number, to: number): void {
@@ -845,9 +962,14 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     container.addEventListener('compositionend', this.onCompositionEnd);
     container.addEventListener('paste', this.onTextPaste);
     container.addEventListener('drop', this.onTextDrop);
+    const linkedMetric = pptPathEnabled[PptPath.Revision]
+      ? findLinkedInputAtLocation(this.pkg, readSlides(this.pkg), { slideId: ref.id, shapeId, cell: options.cell })
+      : undefined;
+    this.pendingLinkedMetricState = undefined;
     this.editing = {
       slideId: ref.id, part: ref.part, shapeId, container, shapeElement, key: `text:${++this.editCount}`, pending: false, composing: false,
       ...(options.cell ? { cell: options.cell } : {}),
+      ...(linkedMetric ? { linkedMetric } : {}),
     };
     const top = ownShapeElement(shapeElement)?.dataset.shapeId;
     this.selectedShapeId = top ?? shapeId;
@@ -922,11 +1044,89 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     if (!editing) return;
     editing.composing = false;
     this.syncTextEditing();
+    const nextLinkedPrompt = this.detectLinkedMetricUpdate(editing);
     this.dropTextEditing(true);
     if (editing.created && this.isEmptyText(editing)) this.revertTo(editing.created);
+    this.pendingLinkedMetricState = nextLinkedPrompt;
     this.renderStage();
     this.redrawThumbnail(editing.slideId);
     this.bump();
+  }
+
+  private detectLinkedMetricUpdate(editing: TextEditing): PendingLinkedMetricUpdate | undefined {
+    const target = editing.linkedMetric;
+    if (!target || !this.pkg || this.readOnly || !this.canUndo || !pptPathEnabled[PptPath.Revision]) return undefined;
+    try {
+      const shape = findShape(slideTree(this.pkg.xml(editing.part)), editing.shapeId);
+      const nextText = editing.cell
+        ? paragraphsOf(cellBody(shape, editing.cell.row, editing.cell.column)).map(paragraphText).join('\n')
+        : shapeText(shape);
+      const value = extractEditedMetricNumber(target, nextText);
+      if (value === undefined) return undefined;
+      return {
+        key: target.key,
+        label: target.label,
+        unit: target.unit,
+        expectedValue: target.expectedValue,
+        value,
+        otherTargetCount: target.otherTargetCount,
+        affectedSlides: target.affectedSlides,
+        afterRevision: this.document.currentRevision,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  dismissLinkedMetricPrompt(): void {
+    if (!this.pendingLinkedMetricState) return;
+    this.pendingLinkedMetricState = undefined;
+    this.bump();
+  }
+
+  applyPendingLinkedMetric(): { status: InlineLinkedMetricResultStatus; count?: number; slide?: number } {
+    const pending = this.pendingLinkedMetric;
+    const pkg = this.pkg;
+    if (!pending || !pkg || !this.editable || !this.canUndo || !pptPathEnabled[PptPath.Revision]) {
+      this.dismissLinkedMetricPrompt();
+      return { status: InlineLinkedMetricResultStatus.Stale };
+    }
+    this.pendingLinkedMetricState = undefined;
+    const undone = this.history.undo(pkg);
+    if (!undone) {
+      this.bump();
+      return { status: InlineLinkedMetricResultStatus.Stale };
+    }
+    this.document.changed();
+    const restoreManualEdit = () => {
+      this.history.redo(pkg);
+      this.document.changed();
+      this.renderAll();
+    };
+    try {
+      const review = reviewSlides(pkg, {
+        key: pending.key,
+        expectedValue: pending.expectedValue,
+        value: pending.value,
+      });
+      if (blocksLinkedUpdate(review) || !review.metrics?.changes.length || review.metrics.risks?.length) {
+        restoreManualEdit();
+        return { status: InlineLinkedMetricResultStatus.Blocked };
+      }
+      this.applyAgentEdits([{
+        type: SlidesEditType.SetMetric,
+        metricKey: pending.key,
+        expectedValue: pending.expectedValue,
+        value: pending.value,
+      }], this.document.currentRevision, [], true);
+      return { status: InlineLinkedMetricResultStatus.Applied, count: review.metrics.changes.length };
+    } catch (error) {
+      restoreManualEdit();
+      return {
+        status: InlineLinkedMetricResultStatus.Blocked,
+        ...(error instanceof LinkedLayoutError ? { slide: error.slide } : {}),
+      };
+    }
   }
 
   private isEmptyText(editing: TextEditing): boolean {
@@ -1102,11 +1302,31 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   // ---- Notes ----------------------------------------------------------------------------------
 
+  setNotesOpen(open: boolean, focus = false): void {
+    if (this.notesOpenState === open) {
+      if (open && focus && !this.notes.disabled) this.notes.focus({ preventScroll: true });
+      return;
+    }
+    this.notesOpenState = open;
+    this.notesPanel.hidden = !open;
+    if (!open) this.syncNotes();
+    else if (focus && !this.notes.disabled) {
+      requestAnimationFrame(() => this.notes.focus({ preventScroll: true }));
+    }
+    this.bump();
+  }
+
+  toggleNotes(focus = false): void {
+    this.setNotesOpen(!this.notesOpenState, focus);
+  }
+
   private syncNotesField(): void {
     if (document.activeElement === this.notes && this.notesSlideId === this.currentSlideId) return;
     const ref = this.currentRef();
-    this.notes.value = ref && this.pkg ? notesText(this.pkg, ref.part) : '';
+    const text = ref && this.pkg ? notesText(this.pkg, ref.part) : '';
+    this.notes.value = text;
     this.notes.disabled = !ref;
+    this.notesPreviewValue = text.trim();
   }
 
   private onNotesFocus = (): void => {
@@ -1116,8 +1336,10 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   private onNotesInput = (): void => {
     this.notesPending = true;
+    this.notesPreviewValue = this.notes.value.trim();
     clearTimeout(this.notesTimer);
     this.notesTimer = setTimeout(() => this.syncNotes(), NOTES_SYNC_DELAY_MS);
+    this.bump();
   };
 
   private syncNotes(): void {
@@ -1179,6 +1401,36 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     else if (key === 'Enter' || key === 'F2') { stop(); this.beginTextEditing(shape.id); }
   };
 
+  // ---- Presentation ---------------------------------------------------------------------------
+
+  /** Flush in-progress inline text and notes edits before entering presentation mode. */
+  prepareForPresentation(): void {
+    this.endTextEditing();
+    this.syncNotes();
+  }
+
+  /** Render one slide cleanly (without editing placeholders) for the fullscreen slideshow. */
+  renderPresentationSlide(index: number): { element: HTMLDivElement; width: number; height: number; notes: string } | undefined {
+    const pkg = this.pkg;
+    const ref = pkg ? slideRefs(pkg)[index] : undefined;
+    if (!pkg || !ref) return undefined;
+    try {
+      const view = buildSlideView(pkg, ref.part);
+      void prepareOfficeFonts(fontsOf(view));
+      const element = renderSlide(view, { image: this.imageUrl, editing: false, labels: this.labels() });
+      element.style.transformOrigin = '0 0';
+      return {
+        element,
+        width: view.width,
+        height: view.height,
+        notes: notesText(pkg, ref.part),
+      };
+    } catch (error) {
+      console.warn('[SlidesEditor] Could not render presentation slide:', error);
+      return undefined;
+    }
+  }
+
   // ---- Chat -----------------------------------------------------------------------------------
 
   setChatHandler(handler: ((reference: SlidesChatReference) => void) | undefined): void {
@@ -1209,6 +1461,20 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   // ---- Agent ----------------------------------------------------------------------------------
 
+  feedbackSnapshot() {
+    if (!this.pkg) throw new SlidesEditError('The presentation is still opening.');
+    this.syncTextEditing();
+    this.syncNotes();
+    return feedbackSnapshot(this.pkg, this.document.currentRevision);
+  }
+
+  presentationReview(update?: MetricChange): SlidesReview {
+    if (!this.pkg) throw new SlidesEditError('The presentation is still opening.');
+    this.syncTextEditing();
+    this.syncNotes();
+    return reviewSlides(this.pkg, update);
+  }
+
   /** ppt_read: the slides, with what the user has selected. */
   agentRead(args: Record<string, unknown>): Record<string, unknown> {
     const pkg = this.pkg;
@@ -1216,21 +1482,44 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncTextEditing();
     this.syncNotes();
     const ref = this.currentRef();
+    const summary = readSlides(pkg, { slides: args.slides });
+    const update = args.previewMetric as { metricKey: string; expectedValue: number; value: number } | undefined;
+    const change = update ? { key: update.metricKey, expectedValue: update.expectedValue, value: update.value } : undefined;
+    const review = args.review === true || update ? reviewSlides(pkg, change, args.slides ? undefined : summary) : undefined;
+    if (change) {
+      recordMetricPreview(this, this.document.currentRevision,
+        review?.metrics?.changes.length && !blocksLinkedUpdate(review) ? change : undefined);
+    }
     return {
-      ...readSlides(pkg, { slides: args.slides }),
+      ...(review ? { review } : {}),
+      preserveLayout: args.preserveLayout !== false,
+      ...(args.preserveLayout !== false ? slidesContent(summary) : summary),
       ...(ref ? { selection: { slide: ref.index + 1, ...(this.editing?.shapeId ?? this.selectedShapeId ? { shape: this.editing?.shapeId ?? this.selectedShapeId } : {}) } } : {}),
     };
   }
 
   /** ppt_edit: all edits as one undoable step, shown when done; nothing changes when one is refused. */
-  applyAgentEdits(edits: unknown, revision: number): SlidesEditResult {
+  applyAgentEdits(edits: unknown, revision: number, keepReferences?: unknown, preserveLayout = false, checkFeedback = false): SlidesEditResult {
     const pkg = this.pkg;
     if (!pkg) throw new SlidesEditError('The PowerPoint editor is still opening this presentation; try again.');
     this.endTextEditing();
     this.syncNotes();
+    if (this.readOnly || this.document.locked) throw new SlidesEditError('This presentation is read-only.');
     if (this.document.currentRevision !== revision) throw new SlidesEditError('The user edited the presentation while the change was prepared. Call ppt_read again.');
     const before = this.viewState();
-    const { result, change } = pkg.transaction(() => applySlidesEdits(pkg, edits));
+    const { result, change } = pkg.transaction(() => {
+      const original = checkFeedback && reviewSlides(pkg);
+      const outcome = applySlidesEdits(pkg, edits, keepReferences, preserveLayout);
+      if (original) {
+        verifyFeedback(original, reviewSlides(pkg));
+        checkLinkedLayout(pkg, outcome.changed, { image: this.imageUrl, editing: false, labels: this.labels() });
+      }
+      if (Array.isArray(edits) && edits[0]?.type === SlidesEditType.SetMetric) {
+        if (blocksLinkedUpdate(reviewSlides(pkg))) throw new SlidesEditError('The updated slides did not pass review. Nothing changed.');
+        checkLinkedLayout(pkg, outcome.changed, { image: this.imageUrl, editing: false, labels: this.labels() });
+      }
+      return outcome;
+    });
     const refs = slideRefs(pkg);
     const focus = result.focus ? refs[result.focus.slide - 1] : undefined;
     if (focus) this.currentSlideId = focus.id;
@@ -1259,3 +1548,4 @@ const registry = createOfficeEditorRegistry<SlidesPackageInfo, SlidesEditorSessi
 export const acquireSlidesEditor = registry.acquire;
 /** Route refreshes through the live session instead of replacing its artifact bytes. */
 export const refreshOpenSlidesEditor = registry.refresh;
+export const closeOpenSlidesEditor = registry.close;

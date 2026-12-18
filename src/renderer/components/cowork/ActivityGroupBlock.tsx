@@ -1,52 +1,30 @@
-import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useMemo, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
-import { ActivityStepLine } from './ActivityStepLine';
+import { ActivityDetailDisclosure, ActivityStepLine } from './ActivityStepLine';
+import { ActivityStepKind } from './constants';
 import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import {
   type ActivityChunkEntry,
-  type ConsolidatedItem,
   getActivityGroupHeaderLabel,
   getActivityGroupStepKind,
   getActivityGroupSummary,
+  getActivityStepKind,
   getConsolidatedItemKey,
   getLiveActivityWindow,
   isActivityItemLive,
+  shouldFoldActivityGroup,
 } from './messageDisplayUtils';
-import { type DiffStats, DiffStatsBadge, getToolGroupDiffStats } from './toolDiffStats';
-
-// Aggregate +N/-N line stats across the folded edit/write steps, shown on
-// the summary line like the Claude Code app. Null when no step changed
-// file content.
-const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null => {
-  let added = 0;
-  let removed = 0;
-  let hasStats = false;
-  for (const item of items) {
-    if (item.type !== 'tool_group') continue;
-    const stats = getToolGroupDiffStats(item.group);
-    if (!stats) continue;
-    added += stats.added;
-    removed += stats.removed;
-    hasStats = true;
-  }
-  return hasStats && (added > 0 || removed > 0) ? { added, removed } : null;
-};
 
 /**
  * One run of consecutive agent work items (tool calls, thinking) between
- * pieces of reply text, laid out WorkBuddy style as light step lines. While
+ * pieces of reply text, aligned with DSH's ChatGroupSeat presentation. While
  * the turn runs, its tail run adds each step on its own line as it happens,
- * but keeps only the latest few on screen: older ones fold behind a single
- * "显示更早的 N 步" line (Claude Code's "+N more tool uses"), and thoughts
- * or waits that have finished leave the window, so a model that calls tools
- * for minutes without writing a word no longer floods the conversation.
- * A finished run — one followed by reply text, or any run once the turn is
- * done — folds into a single summary line ("运行了 3 个命令、读取了 2 个
- * 文件") that opens back onto its step lines; a lone step keeps its own
- * line. Tool errors stay on their own step line (Codex app behavior); they
- * do not color or open the summary line.
+ * keeping only the latest few on screen behind a single "显示更早的 N 步" line.
+ * A finished run with multiple tool steps folds into a single summary line
+ * ("运行了 3 个命令、读取了 2 个文件") that expands flush-left without tree
+ * indentation, so thoughts and tool rows keep the same visual hierarchy; a run
+ * with only thinking or a single tool step renders directly without a wrapper.
  */
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
@@ -54,7 +32,7 @@ const ActivityGroupBlock: React.FC<{
   isLiveRun?: boolean;
   /** The tail's streaming text stopped growing, so its step no longer reads as live. */
   isTailStalled?: boolean;
-  renderEntry: (entry: ActivityChunkEntry, isLive: boolean) => React.ReactNode;
+  renderEntry: (entry: ActivityChunkEntry, isLive: boolean, expandFileDetails?: boolean) => React.ReactNode;
 }> = ({ entries, isLiveRun = false, isTailStalled = false, renderEntry }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [isEarlierExpanded, setIsEarlierExpanded] = useState(false);
@@ -63,12 +41,15 @@ const ActivityGroupBlock: React.FC<{
     () => (isLiveRun ? getLiveActivityWindow(entries) : null),
     [entries, isLiveRun],
   );
-  const isFolded = !isLiveRun && entries.length > 1;
+  const entryItems = useMemo(() => entries.map((entry) => entry.item), [entries]);
+  const isFolded = !isLiveRun && shouldFoldActivityGroup(entryItems);
   const folded = useMemo(() => (isFolded ? entries : []), [entries, isFolded]);
   const visible = isFolded ? [] : entries;
-  const foldedItems = useMemo(() => folded.map((entry) => entry.item), [folded]);
+  const foldedItems = useMemo(() => (isFolded ? entryItems : []), [entryItems, isFolded]);
   const summary = useMemo(() => getActivityGroupSummary(foldedItems), [foldedItems]);
-  const diffStats = useMemo(() => getActivityGroupDiffStats(foldedItems), [foldedItems]);
+  const fileSteps = foldedItems.filter((item) => getActivityStepKind(item) === ActivityStepKind.Edit);
+  const hasFileError = fileSteps.some((item) => item.type === 'tool_group'
+    && Boolean(item.group.toolResult?.metadata?.isError || item.group.toolResult?.metadata?.error));
 
   const lastEntry = entries[entries.length - 1];
   // Only the running turn's tail run has live steps; its last step stops
@@ -80,7 +61,7 @@ const ActivityGroupBlock: React.FC<{
   );
   const renderStep = (entry: ActivityChunkEntry) => (
     <React.Fragment key={getConsolidatedItemKey(entry.item)}>
-      {renderEntry(entry, isEntryLive(entry))}
+      {renderEntry(entry, isEntryLive(entry), isFolded && getActivityStepKind(entry.item) === ActivityStepKind.Edit)}
     </React.Fragment>
   );
 
@@ -126,17 +107,13 @@ const ActivityGroupBlock: React.FC<{
               label={i18nService.t(earlierLabelKey).replace('{count}', String(earlierStepCount))}
               isExpanded={isEarlierExpanded}
               onToggle={handleEarlierToggle}
-              trailing={(
-                <ChevronRightIcon
-                  className={`h-[0.9em] w-[0.9em] flex-shrink-0 transition-transform duration-200 ${
-                    isEarlierExpanded ? 'rotate-90' : ''
-                  }`}
-                  aria-hidden="true"
-                />
-              )}
+              trailing={<ActivityDetailDisclosure isExpanded={isEarlierExpanded} />}
             />
             {isEarlierExpanded && (
-              <div className="ml-[0.5em] mt-1 space-y-1 border-l border-border pl-3 text-sm" data-activity-folded-steps>
+              <div
+                className="mt-2 max-h-[min(400px,50vh)] space-y-1 overflow-y-auto overscroll-y-auto text-sm"
+                data-activity-folded-steps
+              >
                 {earlier.map(renderStep)}
               </div>
             )}
@@ -154,12 +131,16 @@ const ActivityGroupBlock: React.FC<{
           <ActivityStepLine
             kind={getActivityGroupStepKind(foldedItems)}
             label={getActivityGroupHeaderLabel(foldedItems)}
+            hasError={hasFileError}
             isExpanded={isExpanded}
             onToggle={handleToggle}
-            trailing={diffStats && <DiffStatsBadge stats={diffStats} className="text-sm" />}
+            trailing={<ActivityDetailDisclosure isExpanded={isExpanded} />}
           />
           {isExpanded && (
-            <div className="ml-[0.5em] mt-1 space-y-1 border-l border-border pl-3 text-sm" data-activity-folded-steps>
+            <div
+              className="mt-2 max-h-[min(400px,50vh)] space-y-1 overflow-y-auto overscroll-y-auto text-sm"
+              data-activity-folded-steps
+            >
               {folded.map(renderStep)}
             </div>
           )}

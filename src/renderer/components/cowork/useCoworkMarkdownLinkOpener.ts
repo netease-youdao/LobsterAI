@@ -7,6 +7,7 @@ import {
   LocalFileLinkTargetKind,
   resolveLocalFileLinkTarget,
 } from '../../services/artifactLinkOpen';
+import { isDelimitedTextFile } from '../../services/office/sheet/sheetPreview';
 import { addLinkedFileArtifact, openArtifactPreviewTab } from '../../store/slices/artifactSlice';
 import { type Artifact, ArtifactTypeValue } from '../../types/artifact';
 import { ArtifactPreviewActionSource, reportArtifactPreviewAction } from '../artifacts/artifactAnalytics';
@@ -63,7 +64,8 @@ export const useCoworkMarkdownLinkOpener = ({
         const { cwd: sessionCwd, sessionArtifacts: artifacts } = latestRef.current;
         const target = resolveLocalFileLinkTarget(filePath, artifacts, { sessionId, cwd: sessionCwd });
         if (!target) return false;
-        if (target.kind === LocalFileLinkTargetKind.Existing) {
+        const needsDelimitedBytes = !target.artifact.content && isDelimitedTextFile(target.artifact.filePath ?? '');
+        if (target.kind === LocalFileLinkTargetKind.Existing && !needsDelimitedBytes) {
           showArtifact(target.artifact);
           return true;
         }
@@ -72,7 +74,7 @@ export const useCoworkMarkdownLinkOpener = ({
         if (!targetPath) return false;
         const stat = await window.electron?.dialog?.statFile(targetPath);
         if (!stat?.success || !stat.isFile) return false;
-        const loaded = await loadDetectedFileArtifact(target.artifact, sessionCwd);
+        const loaded = await loadDetectedFileArtifact(target.artifact, sessionCwd, stat);
         if (!loaded) return false;
         dispatch(addLinkedFileArtifact({ sessionId, artifact: loaded }));
         showArtifact(loaded);

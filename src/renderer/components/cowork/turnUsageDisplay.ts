@@ -13,6 +13,45 @@ export const getConversationTurnUsage = (turn: ConversationTurn): CoworkTurnUsag
   getCoworkTurnUsage(turn.userMessage?.metadata) ?? turn.inheritedTurnUsage?.turnUsage ?? null
 );
 
+/**
+ * Whether a persisted usage snapshot is only an empty failed placeholder from a
+ * turn where zero model requests completed (as opposed to a user-stopped turn
+ * whose billing may still land later).
+ */
+export const isEmptyZeroCompletionFailedTurnUsage = (
+  usage: CoworkTurnUsage | null | undefined,
+): boolean => Boolean(
+  usage
+  && usage.status === CoworkTurnUsageStatus.Failed
+  && usage.requestCount === 0
+  && usage.creditsUsed === 0
+  && usage.totalTokens === 0
+  && !usage.modelUsage?.length
+  && !usage.mediaPending
+  && (usage.observedCompletedRequests ?? 0) === 0
+  && usage.observedRequests === undefined,
+);
+
+const turnHasBillableWorkItems = (turn: ConversationTurn): boolean => (
+  turn.assistantItems.some(item => (
+    item.type === 'assistant'
+    || item.type === 'tool_group'
+    || item.type === 'tool_result'
+  ))
+);
+
+/** Conversation turn usage that should be rendered in the turn's footer/meta row. */
+export const getDisplayableConversationTurnUsage = (
+  turn: ConversationTurn,
+): CoworkTurnUsage | null => {
+  const usage = getConversationTurnUsage(turn);
+  if (!usage) return null;
+  if (isEmptyZeroCompletionFailedTurnUsage(usage) && !turnHasBillableWorkItems(turn)) {
+    return null;
+  }
+  return usage;
+};
+
 export const TurnUsageTokenRowKey = {
   UncachedInput: 'uncachedInput',
   CacheRead: 'cacheRead',

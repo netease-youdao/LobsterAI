@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self'; base-uri 'none'">
+  <title>LobsterAI</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #0a0e13;
+      color: #f4f7fa;
+      -webkit-font-smoothing: antialiased;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .page { min-height: 100vh; min-height: 100svh; display: grid; grid-template-rows: auto 1fr; }
+    .wrap { width: min(calc(100% - 80px), 1000px); margin-inline: auto; }
+    header { height: 78px; display: flex; align-items: center; border-bottom: 1px solid #202832; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 650; letter-spacing: -.65px; }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+    main { display: grid; place-items: center; padding: 42px 24px clamp(42px, 9vh, 96px); }
+    .card {
+      width: min(100%, 510px); position: relative; isolation: isolate; overflow: hidden;
+      padding: 48px 32px 35px; text-align: center; border: 1px solid #293441;
+      border-radius: 18px; background: #0f151d; box-shadow: 0 20px 64px #0003;
+    }
+    .card::before {
+      content: ""; position: absolute; inset: 0 0 auto; height: 185px; z-index: -1; pointer-events: none;
+      background: radial-gradient(ellipse at 50% 30%, #15324c95, transparent 70%);
+    }
+    .mark {
+      position: relative; width: 150px; height: 116px; display: grid; place-items: center;
+      margin: 0 auto 17px;
+    }
+    .mark::before, .mark::after {
+      content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      width: 101px; height: 101px; border: 1px solid #34537080; border-radius: 50%; z-index: -1;
+    }
+    .mark::after { width: 139px; height: 139px; border-color: #2b435844; }
+    .app-icon { position: relative; display: block; width: 65px; height: 65px; }
+    .app-icon img {
+      display: block; width: 100%; height: 100%; border-radius: 17px;
+      box-shadow: 0 6px 24px #00172999; background: #0387ff;
+    }
+    .approved {
+      position: absolute; right: -6px; bottom: -5px; width: 25px; height: 25px;
+      border: 3px solid #13202c; border-radius: 50%; background: #5ee0b4; display: grid; place-items: center;
+    }
+    .approved::before {
+      content: ""; width: 8px; height: 4px; border: solid #073d32; border-width: 0 0 2px 2px;
+      transform: translateY(-1px) rotate(-45deg);
+    }
+    h1 { margin: 0; font-size: clamp(27px, 4vw, 34px); line-height: 1.35; letter-spacing: -.8px; font-weight: 660; }
+    .message { margin: 12px auto 0; color: #b6c2d0; font-size: 15px; line-height: 1.8; text-wrap: balance; }
+    .actions { margin: 31px auto 0; width: min(100%, 232px); }
+    button {
+      display: block; width: 100%; border: 1px solid #408bff; border-radius: 8px;
+      padding: 11px 18px; font: inherit; font-weight: 600; font-size: 15px; line-height: 1.4;
+      color: white; background: #1766ce; cursor: pointer;
+    }
+    button:hover { background: #1b70dc; }
+    button:active { background: #155cb8; }
+    button:focus-visible { outline: 2px solid #9cd6ff; outline-offset: 4px; }
+    .countdown {
+      margin: 16px 0 0; min-height: 20px; display: flex; gap: 7px; align-items: center; justify-content: center;
+      color: #96a6b8; font-size: 13px; font-variant-numeric: tabular-nums;
+    }
+    .ring {
+      --remaining: 1turn; width: 13px; height: 13px; flex: none; border-radius: 50%;
+      background: conic-gradient(#72b8ff var(--remaining), #314253 0);
+      mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 0);
+    }
+    @media (prefers-reduced-motion: reduce) { .ring { display: none; } }
+    @media (max-width: 520px) {
+      .wrap { width: calc(100% - 36px); } header { height: 62px; }
+      main { padding: 28px 16px; } .card { padding: 32px 18px 28px; }
+      .mark { margin-bottom: 14px; }
+    }
+    @media (max-height: 520px) and (min-width: 521px) {
+      header { height: 52px; } main { padding: 20px; }
+      .card { padding-block: 20px; } .mark { height: 86px; } .actions { margin-top: 20px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="wrap">
+      <div class="brand"><img src="lobsterai-mark.png" alt="">LobsterAI</div>
+    </header>
+    <main>
+      <section class="card" aria-labelledby="title">
+        <div class="mark" aria-hidden="true"><span class="app-icon"><img src="qichacha-mark.png" alt=""><span class="approved"></span></span></div>
+        <h1 id="title"></h1>
+        <p class="message"></p>
+        <div class="actions">
+          <button type="button" id="action"></button>
+          <p class="countdown"><span class="ring" aria-hidden="true"></span><span role="status" id="status"></span></p>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="qichacha-success.js"></script>
+</body>
+</html>

@@ -18,6 +18,7 @@ import {
 import ComposeIcon from '../icons/ComposeIcon';
 import SearchIcon from '../icons/SearchIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
+import { MAC_TRAFFIC_LIGHT_INSET_CLASS } from '../window/windowZoom';
 import AllRunsHistory from './AllRunsHistory';
 import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import DeleteConfirmModal from './DeleteConfirmModal';
@@ -27,6 +28,7 @@ import TaskList from './TaskList';
 import type { ScheduledTaskTemplate } from './taskTemplates';
 
 interface ScheduledTasksViewProps {
+  navigation?: { ids?: string[]; nonce: number };
   isSidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
   onNewChat?: () => void;
@@ -47,6 +49,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   onToggleSidebar,
   onNewChat,
   updateBadge,
+  navigation,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
@@ -57,7 +60,9 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   const taskListStatus = useSelector((state: RootState) => state.scheduledTask.taskListStatus);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const selectedTask = selectedTaskId ? (tasks.find(t => t.id === selectedTaskId) ?? null) : null;
-  const [activeTab, setActiveTab] = useState<TabType>('tasks');
+  const [activeTab, setActiveTab] = useState<TabType>(navigation?.ids ? 'history' : 'tasks');
+  const [historyTarget, setHistoryTarget] = useState(navigation);
+  const handledNavigation = useRef<number>();
   const [searchText, setSearchText] = useState('');
   const [createTemplate, setCreateTemplate] = useState<ScheduledTaskTemplate | null>(null);
   const [deleteTaskInfo, setDeleteTaskInfo] = useState<DeleteTaskInfo | null>(null);
@@ -81,13 +86,13 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
     setDeleteTaskInfo({ id: taskId, name: taskName, source, analyticsParams });
   }, [activeTab, availableModels, tasks, viewMode]);
 
-  const handleConfirmDelete = useCallback(async () => {
+  const handleConfirmDelete = useCallback(async (deleteSessions: boolean) => {
     if (!deleteTaskInfo) return;
     const taskId = deleteTaskInfo.id;
     const { analyticsParams, source } = deleteTaskInfo;
     setDeleteTaskInfo(null);
     try {
-      await scheduledTaskService.deleteTask(taskId);
+      await scheduledTaskService.deleteTask(taskId, { deleteSessions });
       reportScheduledTaskAction('delete_success', {
         source,
         activeTab,
@@ -146,6 +151,18 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
     }
   }, [activeTab, viewMode]);
 
+  useEffect(() => {
+    if (!navigation || navigation.nonce === handledNavigation.current) return;
+    handledNavigation.current = navigation.nonce;
+    requestLeave(() => {
+      setCreateTemplate(null);
+      setSearchText('');
+      dispatch(selectTask(null));
+      setHistoryTarget(navigation);
+      setActiveTab(navigation.ids ? 'history' : 'tasks');
+    });
+  }, [navigation, dispatch, requestLeave]);
+
   const handleBackToList = () => {
     const action = () => {
       setCreateTemplate(null);
@@ -196,6 +213,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
     });
     setActiveTab(tab);
     if (tab === 'tasks') {
+      setHistoryTarget(undefined);
       dispatch(selectTask(null));
       dispatch(setViewMode('list'));
     }
@@ -213,7 +231,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
       <div className="draggable flex h-12 items-center justify-between px-4 border-b border-border shrink-0">
         <div className="flex items-center space-x-3 h-8">
           {isSidebarCollapsed && !isWindows && (
-            <div className={`non-draggable flex items-center gap-1 ${isMac ? 'pl-[68px]' : ''}`}>
+            <div className={`non-draggable flex items-center gap-1 ${isMac ? MAC_TRAFFIC_LIGHT_INSET_CLASS : ''}`}>
               <button
                 type="button"
                 onClick={onToggleSidebar}
@@ -283,7 +301,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
                     type="button"
                     onClick={handleCreateNew}
                     disabled={taskListStatus !== ScheduledTaskDataStatus.Ready}
-                    className="h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-xl transition-colors bg-neutral-900 text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-500 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-xl transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <PlusIcon className="h-5 w-5" aria-hidden="true" />
                     <span>{i18nService.t('scheduledTasksNewTask')}</span>
@@ -322,7 +340,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
               </div>
 
               {activeTab === 'history' ? (
-                <AllRunsHistory searchText={searchText} />
+                <AllRunsHistory key={historyTarget?.nonce} runIds={historyTarget?.ids} searchText={searchText} />
               ) : (
                 <TaskList
                   searchText={searchText}

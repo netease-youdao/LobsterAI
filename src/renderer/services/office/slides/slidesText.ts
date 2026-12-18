@@ -215,6 +215,28 @@ export function replaceRange(paragraph: Element, start: number, end: number, rep
   if (!replacement) remove(runs[0]);
 }
 
+export interface TextReplacement {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** Spans are offsets in formatLines(). Walking backwards preserves run formatting outside each replacement. */
+export function replaceBodyRanges(body: Element, ranges: TextReplacement[]) {
+  let offset = 0;
+  const paragraphs = paragraphsOf(body).map(paragraph => {
+    const start = offset + paragraphLevel(paragraph);
+    const end = start + paragraphText(paragraph).length;
+    offset = end + 1;
+    return { paragraph, start, end };
+  });
+  for (const range of ranges.slice().reverse()) {
+    const line = paragraphs.find(p => p.start <= range.start && p.end >= range.end);
+    if (!line) throw new Error('Linked text no longer matches its paragraph.');
+    replaceRange(line.paragraph, range.start - line.start, range.end - line.start, range.text);
+  }
+}
+
 /** Set run properties on [start, end) of a paragraph, or the whole paragraph. */
 export function formatRange(paragraph: Element, change: TextStyleChange, start = 0, end = Number.POSITIVE_INFINITY): void {
   const runs = isolate(paragraph, start, end);

@@ -3,7 +3,7 @@ import {
   type ApiFormat,
   type ModelCapabilityOverrides,
   normalizeGeminiApiBaseUrl,
-  type OpenAIApiMode,
+  OpenAIApiMode,
   type ProviderConfig,
   ProviderName,
   ProviderRegistry,
@@ -107,6 +107,7 @@ export type ServerModelMetadata = {
   presetContextWindows?: Partial<Record<ModelPresetId, number | null>>;
   maxTokens?: number;
   explicitContextCache?: boolean;
+  accessible?: boolean;
 };
 
 type CachedServerModelMetadata = Omit<ServerModelMetadata, 'modelId'> & {
@@ -233,6 +234,7 @@ const serializeServerModelMetadata = (
       presetContextWindowOptions: model.presetContextWindowOptions,
       maxTokens: model.maxTokens,
       explicitContextCache: model.explicitContextCache,
+      accessible: model.accessible,
     }))
     .sort((a, b) => a.modelId.localeCompare(b.modelId)),
 );
@@ -258,6 +260,7 @@ const getComparableServerModelMetadata = (
   presetContextWindowOptions: meta.presetContextWindowOptions,
   maxTokens: meta.maxTokens,
   explicitContextCache: meta.explicitContextCache,
+  accessible: meta.accessible,
 }));
 
 export function updateServerModelMetadata(models: ServerModelMetadataInput[]): boolean {
@@ -313,6 +316,7 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
       presetContextWindowOptions: model.presetContextWindowOptions,
       maxTokens: runtimeMetadata.maxTokens,
       explicitContextCache: model.explicitContextCache,
+      accessible: model.accessible,
     });
   }
   const next = serializeServerModelMetadata(getComparableServerModelMetadata(nextCache));
@@ -363,6 +367,7 @@ export function getAllServerModelMetadata(): ServerModelMetadata[] {
     presetContextWindowOptions: meta.presetContextWindowOptions,
     maxTokens: meta.maxTokens,
     explicitContextCache: meta.explicitContextCache,
+    accessible: meta.accessible,
   }));
 }
 
@@ -390,6 +395,7 @@ export function getServerModelMetadata(modelId: string): ServerModelMetadata | n
     presetContextWindowOptions: metadata.presetContextWindowOptions,
     maxTokens: metadata.maxTokens,
     explicitContextCache: metadata.explicitContextCache,
+    accessible: metadata.accessible,
   };
 }
 
@@ -535,7 +541,16 @@ type MatchedProvider = {
 };
 
 function getEffectiveProviderApiFormat(providerName: string, apiFormat: unknown): AnthropicApiFormat {
-  if (providerName === ProviderName.OpenAI || providerName === ProviderName.Gemini || providerName === ProviderName.Xai || providerName === ProviderName.StepFun || providerName === ProviderName.Youdaozhiyun || providerName === ProviderName.Copilot) {
+  if (
+    providerName === ProviderName.OpenAI
+    || providerName === ProviderName.Gemini
+    || providerName === ProviderName.Xai
+    || providerName === ProviderName.StepFun
+    || providerName === ProviderName.Youdaozhiyun
+    || providerName === ProviderName.Copilot
+    || providerName === ProviderName.Nvidia
+    || ProviderRegistry.isCatalogRouted(providerName)
+  ) {
     return 'openai';
   }
   // Like the built-in Gemini provider: not Anthropic; native routing is
@@ -727,11 +742,13 @@ function resolveMatchedProvider(appConfig: AppConfig): { matched: MatchedProvide
     apiFormat = resolved.effectiveFormat;
   }
 
-  if (!baseURL) {
+  const isCatalogRouted = ProviderRegistry.isCatalogRouted(providerName);
+  if (!baseURL && !isCatalogRouted) {
     const serverFallback = tryLobsteraiServerFallback(modelId);
     if (serverFallback) return { matched: serverFallback };
     return { matched: null, error: `Provider ${providerName} is missing base URL.` };
   }
+  const resolvedBaseURL = baseURL ?? '';
 
    // Check for API key or OAuth credentials
   const hasApiKey = providerConfig.apiKey?.trim();
@@ -756,7 +773,7 @@ function resolveMatchedProvider(appConfig: AppConfig): { matched: MatchedProvide
       },
       modelId,
       apiFormat,
-      baseURL,
+      baseURL: resolvedBaseURL,
       supportsImage: matchedModel?.supportsImage,
       supportsVideo: matchedModel?.supportsVideo,
       supportsThinking: matchedModel?.supportsThinking,
@@ -1000,6 +1017,7 @@ export function resolveAllEnabledProviderConfigs(): ProviderRawConfig[] {
         baseURL,
         apiKey: '',
         apiType: 'openai',
+        openaiApiMode: OpenAIApiMode.Responses,
         authType: 'oauth',
         codingPlanEnabled: false,
         models,
@@ -1043,7 +1061,7 @@ export function resolveAllEnabledProviderConfigs(): ProviderRawConfig[] {
       effectiveApiFormat = resolved.effectiveFormat;
     }
 
-    if (!effectiveBaseURL) continue;
+    if (!effectiveBaseURL && !ProviderRegistry.isCatalogRouted(providerName)) continue;
 
     const models = normalizeProviderModels(providerName, providerConfig.models);
     if (models.length === 0) continue;

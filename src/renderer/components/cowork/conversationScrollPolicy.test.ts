@@ -6,6 +6,7 @@ import {
   CONVERSATION_AUTO_SCROLL_THRESHOLD,
   CONVERSATION_PAGINATION_EDGE_THRESHOLD,
   isAtConversationSessionBottom,
+  isMovingTowardConversationBottom,
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
   shouldKeepBottomOnViewportResize,
@@ -18,14 +19,29 @@ describe('conversationScrollPolicy', () => {
     expect(shouldAutoScrollForPosition(CONVERSATION_AUTO_SCROLL_THRESHOLD + 1, false)).toBe(false);
   });
 
-  test('does not reattach a user who scrolled upward until reaching the bottom', () => {
-    expect(shouldAutoScrollForPosition(CONVERSATION_AUTO_SCROLL_THRESHOLD, true)).toBe(false);
-    expect(shouldAutoScrollForPosition(CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD + 1, true)).toBe(false);
-    expect(shouldAutoScrollForPosition(CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD, true)).toBe(true);
+  test('keeps following off during a fractional upward gesture, even inside the bottom tolerance', () => {
+    for (const distance of [0, 0.5, 1, CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD]) {
+      expect(shouldAutoScrollForPosition(distance, true, false, false)).toBe(false);
+    }
+  });
+
+  test('distinguishes a return scroll from prepending history or resizing the viewport', () => {
+    const previous = { top: 150, distanceToBottom: 1 };
+    expect(isMovingTowardConversationBottom(null, previous)).toBe(false);
+    expect(isMovingTowardConversationBottom(previous, { top: 149.5, distanceToBottom: 1.5 })).toBe(false);
+    expect(isMovingTowardConversationBottom(previous, { top: 250, distanceToBottom: 1 })).toBe(false);
+    expect(isMovingTowardConversationBottom(previous, { top: 150, distanceToBottom: 0 })).toBe(false);
+    expect(isMovingTowardConversationBottom(previous, { top: 150.5, distanceToBottom: 0.5 })).toBe(true);
+  });
+
+  test('reattaches only when returning within the fractional bottom tolerance', () => {
+    expect(shouldAutoScrollForPosition(CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD + 1, true, false, true)).toBe(false);
+    expect(shouldAutoScrollForPosition(CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD, true, false, true)).toBe(true);
+    expect(shouldAutoScrollForPosition(0, true, false, true)).toBe(true);
   });
 
   test('keeps auto-scroll disabled while programmatic navigation owns the viewport', () => {
-    expect(shouldAutoScrollForPosition(0, true, true)).toBe(false);
+    expect(shouldAutoScrollForPosition(0, true, true, true)).toBe(false);
     expect(shouldAutoScrollForPosition(0, false, true)).toBe(false);
   });
 
@@ -35,6 +51,7 @@ describe('conversationScrollPolicy', () => {
     expect(shouldKeepBottomOnViewportResize(false, -64, false, false)).toBe(true);
     expect(shouldKeepBottomOnViewportResize(false, CONVERSATION_AUTO_SCROLL_THRESHOLD + 1, false, false)).toBe(false);
     // A reader who scrolled up on purpose, or a locked search viewport, stays where it is.
+    expect(shouldKeepBottomOnViewportResize(false, 0.5, true, false)).toBe(false);
     expect(shouldKeepBottomOnViewportResize(false, CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD + 1, true, false)).toBe(false);
     expect(shouldKeepBottomOnViewportResize(false, 0, false, true)).toBe(false);
   });

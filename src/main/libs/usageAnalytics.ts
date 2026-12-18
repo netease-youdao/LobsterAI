@@ -1,13 +1,14 @@
 import { randomUUID } from 'crypto';
 
 import { AgentId, AgentSource } from '../../shared/agent/constants';
-import { LogReporterAction } from '../../shared/analytics/constants';
+import { LogReporterAction, LogReporterSource, PromptAnalyticsConversationState } from '../../shared/analytics/constants';
 import {
   catalogAnalyticsId,
   readUsageContext,
   UsageAnalytics,
   type UsageContext,
   UsageEntry,
+  UsageFailureCode,
   usageFailureCode,
   usageFailureDetails,
   UsageOrigin,
@@ -22,6 +23,7 @@ import {
   CapabilityKind,
   classifyCapability,
   resourceAnalyticsId,
+  SkillLoadTool,
 } from './capabilityUsage';
 import type { MainLogEventParams } from './mainLogReporter';
 
@@ -53,7 +55,18 @@ export interface UsageAnalyticsDeps {
   updateMessage: (sessionId: string, id: string, metadata: Record<string, unknown>) => void;
   now?: () => number;
   getSkills?: () => AnalyticsSkill[];
+  getMcpServerNames?: () => Iterable<string>;
   getResourceSalt?: () => string;
+}
+
+const usageFailureCodes = new Set<unknown>(Object.values(UsageFailureCode));
+
+function toolFailureDetails(metadata: Record<string, unknown>, content?: string) {
+  if (usageFailureCodes.has(metadata.toolFailureCode)) {
+    return { failureCode: metadata.toolFailureCode as UsageFailureCode };
+  }
+  const error = metadata.error ?? metadata.toolResult;
+  return error == null ? usageFailureDetails(content, true) : usageFailureDetails(error);
 }
 
 /** Runtime observer: counts only live turns, never history loads or streaming chunks. */
@@ -71,7 +84,6 @@ export class TaskUsageAnalytics {
     sessionId: string,
     options: CoworkStartOptions,
     continuing: boolean,
-    origin: UsageOrigin = UsageOrigin.Desktop,
   ): boolean {
     let started = false;
     this.safe(() => {
@@ -112,7 +124,7 @@ export class TaskUsageAnalytics {
         sessionId,
         context,
         owner,
-        origin,
+        origin: options.imPlatform ? UsageOrigin.Im : UsageOrigin.Desktop,
         startedAt: this.now(),
         firstResponse: false,
         timedOut: false,
@@ -141,6 +153,15 @@ export class TaskUsageAnalytics {
         kitCount: options.kitIds?.length ?? 0,
         mediaMode: options.mediaSelection?.mode ?? 'none',
       });
+      if (options.imPlatform) {
+        this.emit(turn, LogReporterAction.ImPromptSubmit, UsageStage.Submit, {
+          source: LogReporterSource.DshChannel,
+          platform: options.imPlatform,
+          agentId: session.agentId,
+          isMainAgent: session.agentId === AgentId.Main,
+          conversationState: continuing ? PromptAnalyticsConversationState.ContinueSession : PromptAnalyticsConversationState.NewTask,
+        });
+      }
       // These are supplied capabilities, not evidence that a skill or kit was executed.
       const salt = this.deps.getResourceSalt?.() || this.fallbackSalt;
       for (const [kind, ids] of [
@@ -175,7 +196,7 @@ export class TaskUsageAnalytics {
       if (previous && previous.turnId !== turn.context.turnId) return;
       turn.messages.add(message.id);
       this.annotate(turn, message);
-      this.observe(turn, message.type, message.id, message.metadata ?? {});
+      this.observe(turn, message.type, message.id, message.metadata ?? {}, message.content);
     });
   }
 
@@ -294,6 +315,7 @@ export class TaskUsageAnalytics {
     type: string,
     messageId: string,
     metadata: Record<string, unknown>,
+    content?: string,
   ): void {
     if (metadata.isTimeout === true) turn.timedOut = true;
     if (
@@ -313,12 +335,14 @@ export class TaskUsageAnalytics {
       !turn.tools.has(toolKey)
     ) {
       const name = typeof metadata.toolName === 'string' ? metadata.toolName : '';
-      if (name.toLowerCase() === 'read') turn.skills ??= this.deps.getSkills?.() ?? [];
+      const normalized = name.toLowerCase();
+      if (normalized === SkillLoadTool.Read || normalized === SkillLoadTool.Skill) turn.skills ??= this.deps.getSkills?.() ?? [];
       const fields = classifyCapability(
         name,
         metadata.toolInput,
         turn.skills ?? [],
         this.deps.getResourceSalt?.() || this.fallbackSalt,
+        this.deps.getMcpServerNames,
       );
       const tool = { id: randomUUID(), startedAt: this.now(), fields, ended: false };
       turn.tools.set(toolKey, tool);
@@ -342,7 +366,7 @@ export class TaskUsageAnalytics {
         callId: tool.id,
         ...tool.fields,
         outcome: metadata.isError === true ? UsageOutcome.Failed : UsageOutcome.Succeeded,
-        ...(metadata.isError === true ? usageFailureDetails(metadata.error ?? metadata.toolResult) : {}),
+        ...(metadata.isError === true ? toolFailureDetails(metadata, content) : {}),
         durationMs: Math.max(0, this.now() - tool.startedAt),
       });
     }

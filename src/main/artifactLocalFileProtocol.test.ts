@@ -8,11 +8,15 @@ import {
   createLocalFileProtocolResponse,
   getLocalFileProtocolPath,
   parseByteRange,
+  revalidateLocalFileProtocolStreams,
 } from './artifactLocalFileProtocol';
 
 let tempDir: string | undefined;
+const originalPlatform = process.platform;
 
 afterEach(() => {
+  Object.defineProperty(process, 'platform', { value: originalPlatform });
+  vi.restoreAllMocks();
   if (tempDir) {
     fs.rmSync(tempDir, { recursive: true, force: true });
     tempDir = undefined;
@@ -92,6 +96,79 @@ describe('artifact local file protocol', () => {
     expect(await response.text()).toBe('');
   });
 
+  test('preserves encoded query/hash characters in filenames while parsing the access grant', async () => {
+    const filePath = createTempFile('preview?#.mp4', '0123456789');
+    const access = { itemId: 'item-a', accountEpoch: 'epoch-a' };
+    const url = `${toLocalFileUrl(filePath)}?access=${encodeURIComponent(JSON.stringify(access))}`;
+    const assertAllowed = vi.fn();
+    const captureAccess = vi.fn(() => ({ assertAllowed }));
+    expect(getLocalFileProtocolPath(url)).toBe(filePath);
+    const response = await createLocalFileProtocolResponse(new Request(url, {
+      headers: { Range: 'bytes=2-5' },
+    }), { captureAccess });
+    expect(response.status).toBe(206);
+    expect(await response.text()).toBe('2345');
+    expect(captureAccess).toHaveBeenCalledWith(filePath, access);
+    expect(assertAllowed).toHaveBeenCalledWith(filePath);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
+  test.each(['GET', 'HEAD'])('denies hidden files before exposing metadata for %s requests', async (method) => {
+    const filePath = createTempFile('hidden.mp4', 'secret');
+    const captureAccess = () => { throw new Error('Not found'); };
+    const response = await createLocalFileProtocolResponse(new Request(toLocalFileUrl(filePath), {
+      method, headers: { Range: 'bytes=0-1' },
+    }), { captureAccess });
+    expect(response.status).toBe(404);
+    expect(response.headers.get('content-range')).toBeNull();
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.text()).toBe('Not found');
+  });
+
+  test('rejects invalid access JSON without exposing file content', async () => {
+    const filePath = createTempFile('hidden.mp4', 'secret');
+    const captureAccess = vi.fn(() => ({ assertAllowed: vi.fn() }));
+    const response = await createLocalFileProtocolResponse(new Request(`${toLocalFileUrl(filePath)}?access=invalid`), { captureAccess });
+    expect(response.status).toBe(404);
+    expect(captureAccess).not.toHaveBeenCalled();
+  });
+
+  test('revalidates a captured grant after asynchronous file metadata lookup', async () => {
+    const filePath = createTempFile('preview.mp4', 'secret');
+    const originalStat = fs.promises.stat.bind(fs.promises);
+    let allowed = true;
+    vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async (target) => {
+      const stat = await originalStat(target);
+      allowed = false;
+      return stat;
+    });
+    const response = await createLocalFileProtocolResponse(new Request(toLocalFileUrl(filePath)), { captureAccess: () => ({
+      assertAllowed: () => {
+        if (!allowed) throw new Error('Not found');
+      },
+    }) });
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('Not found');
+  });
+
+  test('account changes terminate an in-flight localfile stream', async () => {
+    const filePath = createTempFile('preview.mp4', '');
+    fs.writeFileSync(filePath, Buffer.alloc(16 * 1024 * 1024, 'a'));
+    let epoch = 1;
+    const response = await createLocalFileProtocolResponse(new Request(toLocalFileUrl(filePath)), { captureAccess: () => ({
+      assertAllowed: () => {
+        if (epoch !== 1) throw new Error('Not found');
+      },
+    }) });
+    const reader = response.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    epoch++;
+    revalidateLocalFileProtocolStreams();
+    await expect((async () => {
+      while (!(await reader.read()).done) { /* Drain bytes already delivered before revocation. */ }
+    })()).rejects.toThrow('Not found');
+  });
+
   test('serves a thumbnail only when one is asked for and available', async () => {
     const filePath = createTempFile('generated.png', 'original-bytes');
     const thumbnailPath = path.join(tempDir!, 'thumbnail.jpg');
@@ -114,5 +191,81 @@ describe('artifact local file protocol', () => {
     const failed = await request('?v=1&thumb=512');
     expect(failed.headers.get('content-type')).toBe('image/png');
     expect(await failed.text()).toBe('original-bytes');
+  });
+
+  test('refuses documents and files of unknown type', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    createTempFile('placeholder.png', '');
+    for (const fileName of ['page.html', 'page.htm', 'notes.md', 'notes.txt', 'report.pdf', 'id_rsa', 'data.json']) {
+      const filePath = path.join(tempDir!, fileName);
+      fs.writeFileSync(filePath, 'secret');
+      const response = await createLocalFileProtocolResponse(new Request(toLocalFileUrl(filePath)));
+      expect(response.status, fileName).toBe(403);
+      expect(await response.text(), fileName).not.toContain('secret');
+    }
+  });
+
+  test('serves every response as a sandboxed page without CORS access', async () => {
+    const filePath = createTempFile('drawing.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    const url = toLocalFileUrl(filePath);
+    const responses = [
+      await createLocalFileProtocolResponse(new Request(url)),
+      await createLocalFileProtocolResponse(new Request(url, { headers: { Range: 'bytes=0-3' } })),
+      await createLocalFileProtocolResponse(new Request(url, { headers: { Range: 'bytes=900-' } })),
+    ];
+
+    expect(responses.map(response => response.status)).toEqual([200, 206, 416]);
+    for (const response of responses) {
+      expect(response.headers.get('content-security-policy')).toMatch(/^sandbox;/);
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('access-control-allow-origin')).toBeNull();
+    }
+    expect(responses[0].headers.get('content-type')).toBe('image/svg+xml');
+  });
+
+  test('refuses Windows network and device paths before touching the disk', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stat = vi.spyOn(fs.promises, 'stat').mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+    for (const url of [
+      'localfile://local//attacker.example/share/a.png',
+      'localfile://local//%3F/C:/Users/me/a.png',
+      'localfile://local//./C:/Users/me/a.png',
+    ]) {
+      expect((await createLocalFileProtocolResponse(new Request(url))).status, url).toBe(403);
+    }
+    expect(stat).not.toHaveBeenCalled();
+
+    expect((await createLocalFileProtocolResponse(new Request('localfile://local/C%3A/Users/me/a.png'))).status).toBe(404);
+    expect((await createLocalFileProtocolResponse(new Request('localfile://c/Users/me/a.png'))).status).toBe(404);
+    expect(stat.mock.calls.map(([filePath]) => filePath)).toEqual(['C:\\Users\\me\\a.png', 'c:\\Users\\me\\a.png']);
+  });
+
+  test('serves extensionless raster images by sniffing magic bytes while keeping sandbox headers', async () => {
+    const webpHeader = Buffer.alloc(30);
+    webpHeader.write('RIFF', 0, 'ascii');
+    webpHeader.write('WEBP', 8, 'ascii');
+    webpHeader.write('VP8X', 12, 'ascii');
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-localfile-'));
+    const blobPath = path.join(tempDir, 'a'.repeat(64));
+    fs.writeFileSync(blobPath, webpHeader);
+
+    const response = await createLocalFileProtocolResponse(new Request(toLocalFileUrl(blobPath)));
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('image/webp');
+    expect(response.headers.get('content-security-policy')).toMatch(/^sandbox;/);
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(webpHeader);
+  });
+
+  test('refuses paths that are not absolute', async () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stat = vi.spyOn(fs.promises, 'stat');
+
+    const response = await createLocalFileProtocolResponse(new Request('localfile://local/MEDIA%3A%20generated.png'));
+    expect(response.status).toBe(403);
+    expect(stat).not.toHaveBeenCalled();
   });
 });

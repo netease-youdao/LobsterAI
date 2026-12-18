@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Profile-only latitude/longitude globe, matching the iOS system globe structure. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000"
+        android:strokeWidth="1.7" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M2,12a10,10 0,1 0,20 0a10,10 0,1 0,-20 0M12,2a4.8,10 0,1 0,0 20a4.8,10 0,1 0,0 -20M12,2v20 M2,12h20M4.2,5.8Q12,9.5 19.8,5.8M4.2,18.2Q12,14.5 19.8,18.2" />
+</vector>

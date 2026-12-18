@@ -1,8 +1,9 @@
 import { ImageCreation, type ImageExampleReference } from '../../shared/imageCreation/constants';
 import { store } from '../store';
+import { sameAccountContext } from '../store/accountSessionBoundary';
 import {
   setDraftAttachments, setDraftBrowserAnnotationBatches, setDraftCollaborationMode, setDraftKitIds,
-  setDraftPrompt, setDraftSelectedTextSnippets, setDraftSkillIds,
+  setDraftPrompt, setDraftSelectedTextSnippets, setDraftSkillIds, setHomeDraftDirectory,
 } from '../store/slices/coworkSlice';
 import { setActiveKitIds } from '../store/slices/kitSlice';
 import { setActiveSkillIds } from '../store/slices/skillSlice';
@@ -15,7 +16,7 @@ export function captureImageCreationDraft() {
   const key = ImageCreation.HomeDraft;
   return {
     owner: state.auth.ownerAccountKey, generation: state.auth.accountGeneration,
-    agentId: state.agent.currentAgentId,
+    agentId: state.agent.currentAgentId, homeDirectory: state.cowork.homeDraftDirectory,
     prompt: state.cowork.draftPrompts[key] ?? '',
     attachments: state.cowork.draftAttachments[key] ?? [],
     snippets: state.cowork.draftSelectedTextSnippets[key] ?? [],
@@ -63,7 +64,12 @@ export async function prepareImageCreationDraft(
   presetId: string, prompt: string, reference: ImageExampleReference | undefined, isCurrent: () => boolean,
 ): Promise<ImageCreationDraftBackup | null> {
   const backup = captureImageCreationDraft();
-  const agent = await agentService.addPreset(presetId);
+  const account = store.getState().auth;
+  const agent = await agentService.addPreset(presetId).catch(error => {
+    if (!sameAccountContext(account, store.getState().auth)) return null;
+    throw error;
+  });
+  if (!sameAccountContext(account, store.getState().auth)) return null;
   if (!agent) throw new Error('Image expert preparation failed');
   const staged = reference ? await stageImageCreationReference(reference, agent.workingDirectory) : undefined;
   // Installing an expert can take a while. Never overwrite a draft edited, sent,
@@ -88,6 +94,7 @@ export function restoreImageCreationDraft(backup: ImageCreationDraftBackup): boo
   agentService.switchAgent(backup.agentId);
   store.dispatch(setDraftPrompt({ sessionId: draftKey, draft: backup.prompt }));
   store.dispatch(setDraftAttachments({ draftKey, attachments: backup.attachments }));
+  store.dispatch(setHomeDraftDirectory(backup.homeDirectory));
   store.dispatch(setDraftSelectedTextSnippets({ draftKey, snippets: backup.snippets }));
   store.dispatch(setDraftBrowserAnnotationBatches({ draftKey, batches: backup.annotations }));
   store.dispatch(setDraftKitIds({ draftKey, kitIds: backup.kitIds }));

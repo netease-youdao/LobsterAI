@@ -64,7 +64,12 @@ export interface Artifact {
   mediaOrigin?: GeneratedVideoArtifactOrigin;
   legacyGeneratedVideoCandidate?: boolean;
   source?: ArtifactSource;
+  explicitDelivery?: true;
   createdAt: number;
+}
+
+export function isConversationPreview(artifact: Artifact): boolean {
+  return PREVIEWABLE_ARTIFACT_TYPES.has(artifact.type) || (artifact.type === 'code' && artifact.explicitDelivery === true);
 }
 
 export interface ArtifactMarker {

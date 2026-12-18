@@ -10,6 +10,14 @@ export const AppUpdateStatus = {
 
 export type AppUpdateStatus = typeof AppUpdateStatus[keyof typeof AppUpdateStatus];
 
+export const AppUpdateInstallStage = {
+  Verifying: 'verifying',
+  Installing: 'installing',
+  Relaunching: 'relaunching',
+} as const;
+
+export type AppUpdateInstallStage = typeof AppUpdateInstallStage[keyof typeof AppUpdateInstallStage];
+
 export const AppUpdateSource = {
   Auto: 'auto',
   Manual: 'manual',
@@ -84,6 +92,8 @@ export interface AppUpdateRuntimeState {
   readyFilePath: string | null;
   readyFileHash: string | null;
   errorMessage: string | null;
+  /** Real-time sub-stage while verifying and installing a ready update package. */
+  installStage?: AppUpdateInstallStage | null;
   /** True when a previous install attempt quit the app but never completed. */
   installIncomplete?: boolean;
 }
@@ -93,6 +103,15 @@ export interface AppUpdateCheckResult {
   state: AppUpdateRuntimeState;
   updateFound: boolean;
   error?: string;
+}
+
+/**
+ * An update that finished installing right before this launch. `info` carries
+ * the release notes captured when the package was downloaded, when available.
+ */
+export interface AppUpdateCompletedUpdate {
+  version: string | null;
+  info: AppUpdateInfo | null;
 }
 
 /**

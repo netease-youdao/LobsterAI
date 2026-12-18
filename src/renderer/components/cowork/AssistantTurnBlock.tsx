@@ -1,9 +1,9 @@
-import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, FolderIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
-import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
+import { ContextCompactionStatus, CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
 import {
   type CoworkErrorDetail,
@@ -12,6 +12,7 @@ import {
   parseCoworkErrorDetail,
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
+import { gatewayFailureLabel, getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { hasLayerDecompositionWarning } from '../../../shared/media/warnings';
 import purchaseOfferFirstBadge from '../../assets/purchase-offer-first.svg';
 import purchaseOfferLimitedBadge from '../../assets/purchase-offer-limited.svg';
@@ -31,18 +32,25 @@ import type { RootState } from '../../store';
 import type { LowCreditPurchaseOffer } from '../../store/slices/authSlice';
 import { type Artifact, ArtifactTypeValue } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
-import { revealLocalPathWithToast } from '../../utils/localFileActions';
-import { ArtifactPreviewCard } from '../artifacts';
+import { ArtifactPreviewCard, InlineVideoGallery } from '../artifacts';
+import { ArtifactPreviewCardVariant } from '../artifacts/ArtifactPreviewCard';
 import InlineImageGallery from '../artifacts/imageEditor/InlineImageGallery';
+import { partitionTurnMediaForDisplay } from '../artifacts/inlineVideoLayout';
+import { partitionTurnFileArtifactsForDisplay } from '../artifacts/turnFileDeliverables';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
 import InformationCircleIcon from '../icons/InformationCircleIcon';
+import NeteaseMailToolResult, { buildNeteaseMailPresentations } from '../mail/NeteaseMailToolResult';
 import MarkdownContent from '../MarkdownContent';
 import PurchaseOfferCountdown from '../PurchaseOfferCountdown';
 import { useLowCreditOfferExposure } from '../useLowCreditOfferExposure';
 import ActivityGroupBlock from './ActivityGroupBlock';
 import { ActivityStepLine } from './ActivityStepLine';
-import AssistantMessageItem from './AssistantMessageItem';
+import AssistantMessageItem, {
+  AssistantMessageMeta,
+  getAssistantMessageCopyContent,
+  getGoalCompletionLabel,
+} from './AssistantMessageItem';
 import AssistantTurnFooter from './AssistantTurnFooter';
 import { ActivityEntryVariant } from './constants';
 import { reportConversationBlockAction } from './conversationAnalytics';
@@ -82,6 +90,7 @@ import {
   getTurnEndTimestamp,
   getTurnReplyMessageIds,
   getTurnStartTimestamp,
+  getTurnTrailingReplyMessageIds,
   getVideoPathArtifacts,
   getVisibleAssistantItems,
   hasText,
@@ -92,15 +101,16 @@ import {
   isDuplicateGeneratedVideoAssistantMessage,
   isModelChangeMessage,
   isModelReconnectMessage,
+  isSessionResetMessage,
+  resolveTurnModelMetadata,
   type ToolGroupItem,
-  withTurnModelPreset,
 } from './messageDisplayUtils';
 import ModelChangeDivider from './ModelChangeDivider';
 import ModelReconnectStatusLine from './ModelReconnectStatusLine';
 import ThinkingBlock from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
 import TurnUsageChip from './TurnUsageChip';
-import { getConversationTurnUsage } from './turnUsageDisplay';
+import { getDisplayableConversationTurnUsage } from './turnUsageDisplay';
 import { useStreamStall } from './useStreamStall';
 
 // ── ContextCompressionIcon ───────────────────────────────────────────────────
@@ -425,7 +435,7 @@ const CreditQuotaExhaustedBanner: React.FC<{ offer: LowCreditPurchaseOffer | nul
         <button
           type="button"
           onClick={handlePurchase}
-          className="ml-2 inline-flex h-8 shrink-0 items-center justify-center rounded-full bg-foreground px-5 text-xs font-medium text-background transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+          className="ml-2 inline-flex h-8 shrink-0 items-center justify-center rounded-full bg-action px-5 text-xs font-medium text-action-foreground transition-colors hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
         >
           {i18nService.t('coworkCreditQuotaBannerAction')}
         </button>
@@ -504,37 +514,6 @@ const SystemErrorTechnicalDetail: React.FC<{ detail: CoworkErrorDetail }> = ({ d
   );
 };
 
-// ── VideoArtifactPathList ────────────────────────────────────────────────────
-
-const VideoArtifactPathList: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) => {
-  if (artifacts.length === 0) return null;
-
-  const getDisplayPath = (filePath: string): string => {
-    const lastSlash = filePath.lastIndexOf('/');
-    return lastSlash >= 0 ? filePath.slice(lastSlash + 1) : filePath;
-  };
-
-  return (
-    <div className="space-y-1">
-      {artifacts.map(artifact => (
-        <div
-          key={artifact.id}
-          className="flex items-center gap-2 text-xs text-secondary"
-        >
-          <span className="truncate">{getDisplayPath(artifact.filePath!)}</span>
-          <button
-            className="flex items-center gap-1 text-primary hover:underline flex-shrink-0"
-            onClick={() => void revealLocalPathWithToast(artifact.filePath!)}
-          >
-            <FolderIcon className="h-3.5 w-3.5" />
-            <span>{i18nService.t('showInFolder')}</span>
-          </button>
-        </div>
-      ))}
-    </div>
-  );
-};
-
 // ── AssistantTurnBlock ───────────────────────────────────────────────────────
 
 const AssistantTurnBlock: React.FC<{
@@ -555,23 +534,27 @@ const AssistantTurnBlock: React.FC<{
   /** Replaces a tool_group's rendering entirely (e.g. subagent spawn cards). */
   renderToolGroupOverride?: (group: ToolGroupItem) => React.ReactNode;
   showActivityIndicator?: boolean;
+  activityStartedAt?: number;
   activityStatusOverride?: string | null;
   /** The session's start request is still in flight (optimistic temp session). */
   awaitingRunStart?: boolean;
   showCopyButtons?: boolean;
   enableMessageSpeech?: boolean;
+  /** Keep the reply meta row minimal (copy + speech + overflow popover for time/model/credits). */
+  compactMeta?: boolean;
   completedGoal?: CoworkGoal | null;
   hiddenSystemMessageId?: string | null;
-  modelSwitchNoticeMessageId?: string | null;
-  onDismissModelSwitchNotice?: () => void;
   searchTargetMessageId?: string | null;
   /** True when this turn is the one currently streaming; keeps the latest activity step visible. */
   isStreamingTurn?: boolean;
   /** True while subagents spawned in this turn are still running; keeps the process unfolded. */
   hasRunningSubagents?: boolean;
-  /** Error message whose card offers to continue a turn cut short by a dropped model stream. */
-  streamInterruptedErrorMessageId?: string | null;
-  onContinueAfterStreamInterruption?: () => void;
+  /** Only the latest interrupted turn can offer a manual continuation. */
+  continuationMessageId?: string | null;
+  onContinueGeneration?: (messageId: string, prompt: string) => void;
+  onSwitchModel?: () => void;
+  /** Hide transient recoveryRequired system cards when the docked SessionRecoveryNotice is shown. */
+  hideRecoveryErrorMessages?: boolean;
 }> = ({
   turn,
   mediaTaskPresentations,
@@ -589,31 +572,36 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupOverride,
   showActivityIndicator = false,
+  activityStartedAt,
   activityStatusOverride = null,
   awaitingRunStart = false,
   showCopyButtons = true,
   enableMessageSpeech = false,
+  compactMeta = false,
   completedGoal,
   hiddenSystemMessageId,
-  modelSwitchNoticeMessageId,
-  onDismissModelSwitchNotice,
   searchTargetMessageId,
   isStreamingTurn = false,
   hasRunningSubagents = false,
-  streamInterruptedErrorMessageId,
-  onContinueAfterStreamInterruption,
+  continuationMessageId,
+  onContinueGeneration,
+  onSwitchModel,
+  hideRecoveryErrorMessages = false,
 }) => {
   const creditQuotaSnapshot = useSelector((state: RootState) => state.auth.creditQuotaSnapshot);
   const hideCreditQuotaBanner = !creditQuotaSnapshot || creditQuotaSnapshot.creditsRemaining > 0;
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
+  const [processFilesExpanded, setProcessFilesExpanded] = useState(false);
   const [processExpanded, setProcessExpanded] = useState(false);
   const visibleAssistantItems = useMemo(
     () => getVisibleAssistantItems(turn.assistantItems).filter(item => {
       if (!isStreamingTurn && isAbandonedToolPlaceholder(item)) return false;
-      if (!hideCreditQuotaBanner || item.type !== 'system') return true;
+      if (item.type !== 'system') return true;
+      if (hideRecoveryErrorMessages && item.message.metadata?.recoveryRequired === true) return false;
+      if (!hideCreditQuotaBanner) return true;
       return !isCreditQuotaExhaustedKey(getSystemMessageErrorKey(item.message, item.message.content));
     }),
-    [turn.assistantItems, hideCreditQuotaBanner, isStreamingTurn],
+    [turn.assistantItems, hideCreditQuotaBanner, hideRecoveryErrorMessages, isStreamingTurn],
   );
   const taskPresentations = useMemo(
     () => mediaTaskPresentations ?? buildMediaTaskPresentations([turn]),
@@ -623,19 +611,25 @@ const AssistantTurnBlock: React.FC<{
     () => consolidateMediaPolling(visibleAssistantItems, taskPresentations),
     [visibleAssistantItems, taskPresentations],
   );
+  const mailPresentations = useMemo(() => buildNeteaseMailPresentations(consolidatedItems), [consolidatedItems]);
   const toolGroupOverrides = useMemo(() => {
     const overrides = new Map<string, React.ReactNode>();
-    if (!renderToolGroupOverride) return overrides;
     for (const item of consolidatedItems) {
       if (item.type !== 'tool_group') continue;
-      const override = renderToolGroupOverride(item.group);
+      const mail = mailPresentations.get(item.group.toolUse.id);
+      const override = renderToolGroupOverride?.(item.group)
+        ?? (mail ? <NeteaseMailToolResult group={item.group} presentation={mail} /> : null);
       if (override) overrides.set(item.group.toolUse.id, override);
     }
     return overrides;
-  }, [consolidatedItems, renderToolGroupOverride]);
+  }, [consolidatedItems, renderToolGroupOverride, mailPresentations]);
   const videoPathArtifacts = useMemo(
     () => getVideoPathArtifacts(artifacts),
     [artifacts],
+  );
+  const trailingReplyMessageIds = useMemo(
+    () => getTurnTrailingReplyMessageIds(turn),
+    [turn],
   );
   const artifactCards = useMemo(
     () => artifacts
@@ -650,19 +644,51 @@ const AssistantTurnBlock: React.FC<{
       : [],
     [artifacts, localServiceDirectory, turn],
   );
-  // Raster images are shown in the conversation itself; the remaining artifacts keep their file cards.
+  // Raster images and videos show inline in the conversation; the remaining artifacts keep their file cards.
   const imageArtifacts = useMemo(
     () => artifactCards.filter(artifact => artifact.type === ArtifactTypeValue.Image),
     [artifactCards],
   );
-  const fileArtifactCards = useMemo(
-    () => artifactCards.filter(artifact => artifact.type !== ArtifactTypeValue.Image),
+  const videoArtifacts = useMemo(
+    () => artifactCards.filter(artifact => artifact.type === ArtifactTypeValue.Video),
     [artifactCards],
   );
+  const mediaPartition = useMemo(
+    () => partitionTurnMediaForDisplay({
+      videoArtifacts,
+      imageArtifacts,
+      rawArtifacts: artifacts ?? [],
+      turnItems: turn.assistantItems,
+      trailingReplyMessageIds,
+    }),
+    [artifacts, imageArtifacts, trailingReplyMessageIds, turn.assistantItems, videoArtifacts],
+  );
+  const fileArtifactCards = useMemo(
+    () => artifactCards.filter(artifact => (
+      artifact.type !== ArtifactTypeValue.Image && artifact.type !== ArtifactTypeValue.Video
+    )),
+    [artifactCards],
+  );
+  const filePartition = useMemo(
+    () => partitionTurnFileArtifactsForDisplay({
+      fileArtifacts: fileArtifactCards,
+      rawArtifacts: artifacts ?? [],
+      turnItems: turn.assistantItems,
+      trailingReplyMessageIds,
+    }),
+    [artifacts, fileArtifactCards, trailingReplyMessageIds, turn.assistantItems],
+  );
+  const COLLAPSED_ARTIFACT_CARD_COUNT = 3;
   const visibleArtifactCards = useMemo(() => {
-    return artifactCardsExpanded ? fileArtifactCards : fileArtifactCards.slice(0, 3);
-  }, [fileArtifactCards, artifactCardsExpanded]);
-  const hiddenArtifactCardCount = Math.max(0, fileArtifactCards.length - visibleArtifactCards.length);
+    return artifactCardsExpanded
+      ? filePartition.primaryFiles
+      : filePartition.primaryFiles.slice(0, COLLAPSED_ARTIFACT_CARD_COUNT);
+  }, [filePartition.primaryFiles, artifactCardsExpanded]);
+  const hiddenArtifactCardCount = Math.max(0, filePartition.primaryFiles.length - visibleArtifactCards.length);
+  const processFileCards = filePartition.processFiles;
+  const processFilesLabel = processFileCards.length === 1
+    ? i18nService.t('artifactPreviewCardProcessFilesOne')
+    : i18nService.t('artifactPreviewCardProcessFilesMany').replace('{count}', String(processFileCards.length));
   const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
   const currentMediaPollCounts = useMemo(
     () => collectMediaPollCounts(consolidatedItems),
@@ -680,10 +706,12 @@ const AssistantTurnBlock: React.FC<{
     retainedMediaPollCountsRef.current = retainedMediaPollCounts;
   }, [retainedMediaPollCounts]);
 
+  const presentationId = turn.presentationId ?? turn.id;
   useEffect(() => {
     setArtifactCardsExpanded(false);
+    setProcessFilesExpanded(false);
     setProcessExpanded(false);
-  }, [turn.id]);
+  }, [presentationId]);
 
   const turnStartTimestamp = getTurnStartTimestamp(turn);
   const turnEndTimestamp = getTurnEndTimestamp(turn);
@@ -691,7 +719,7 @@ const AssistantTurnBlock: React.FC<{
     ? turnEndTimestamp - turnStartTimestamp
     : null;
   // The user message may be outside the loaded page of a long turn.
-  const turnUsage = isStreamingTurn ? null : getConversationTurnUsage(turn);
+  const turnUsage = isStreamingTurn ? null : getDisplayableConversationTurnUsage(turn);
   const turnUsageMessageId = turn.userMessage?.id ?? turn.inheritedTurnUsage?.userMessageId;
   const turnUsageSlot = showCopyButtons && turnUsage && turnUsageMessageId ? (
     <TurnUsageChip
@@ -700,30 +728,57 @@ const AssistantTurnBlock: React.FC<{
       durationMs={processDurationMs}
     />
   ) : null;
+  const hasTurnArtifacts = videoArtifacts.length > 0
+    || imageArtifacts.length > 0
+    || fileArtifactCards.length > 0;
+  const isRenderedAssistantReply = (message: CoworkMessage): boolean => {
+    if (message.metadata?.isThinking) return false;
+    if (isDuplicateGeneratedVideoAssistantMessage(message, videoPathArtifacts)) return false;
+    // A message that only carries MEDIA tokens has nothing to say: its images show in the turn's gallery.
+    const hasInlineImage = artifacts?.some(artifact => (
+      artifact.type === ArtifactTypeValue.Image && artifact.messageId === message.id
+    ));
+    if (hasInlineImage && !message.content.replace(/\s*MEDIA\s*/gi, '').trim()) return false;
+    return true;
+  };
   // Prefer the final visible text reply; interrupted turns may need a footer.
+  let finalTrailingReplyMessage: CoworkMessage | null = null;
   let turnUsageReplyId: string | null = null;
   for (let index = consolidatedItems.length - 1; index >= 0; index--) {
     const item = consolidatedItems[index];
     if (item.type === 'tool_group' || item.type === 'media_polling_group') break;
-    if (item.type !== 'assistant' || item.message.metadata?.isThinking
-      || isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) continue;
-    const hasInlineImage = artifacts?.some(artifact => artifact.type === 'image' && artifact.messageId === item.message.id);
-    if (hasInlineImage && !item.message.content.replace(/\s*MEDIA\s*/gi, '').trim()) continue;
-    const content = mapDisplayText ? mapDisplayText(item.message.content) : item.message.content;
-    if (hasText(getAssistantMessageDisplayText(content))) {
-      turnUsageReplyId = item.message.id;
-      break;
+    if (item.type !== 'assistant' || !isRenderedAssistantReply(item.message)) continue;
+    if (!finalTrailingReplyMessage) {
+      finalTrailingReplyMessage = item.message;
     }
+    if (turnUsageReplyId === null) {
+      const content = mapDisplayText ? mapDisplayText(item.message.content) : item.message.content;
+      if (hasText(getAssistantMessageDisplayText(content))) {
+        turnUsageReplyId = item.message.id;
+      }
+    }
+    if (finalTrailingReplyMessage && turnUsageReplyId !== null) break;
   }
+  // A stopped turn may end on a tool step or before any text reply, leaving no reply to carry its usage.
+  const trailingTurnUsageSlot = turnUsageSlot && !turnUsageReplyId ? turnUsageSlot : null;
+  // Place result deliverables (files, images, videos) above the final reply's time/model/credits row.
+  const deferredReplyMetaMessage = showCopyButtons && hasTurnArtifacts && !trailingTurnUsageSlot
+    ? finalTrailingReplyMessage
+    : null;
 
   const renderSystemMessage = (message: CoworkMessage) => {
     if (isModelChangeMessage(message) && message.metadata?.modelChange) {
+      return <ModelChangeDivider change={message.metadata.modelChange} />;
+    }
+    if (isSessionResetMessage(message)) {
       return (
-        <ModelChangeDivider
-          change={message.metadata.modelChange}
-          showNotice={message.id === modelSwitchNoticeMessageId}
-          onDismissNotice={onDismissModelSwitchNotice}
-        />
+        <div className="py-2 text-xs text-muted" role="status">
+          <div className="flex items-center gap-3">
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+            <span className="truncate text-secondary">{i18nService.t('coworkSessionContextResetDivider')}</span>
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+          </div>
+        </div>
       );
     }
     if (message.id === hiddenSystemMessageId) {
@@ -733,6 +788,7 @@ const AssistantTurnBlock: React.FC<{
       return (
         <ModelReconnectStatusLine
           label={getModelReconnectMessageLabel(message)}
+          gateway={!!getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode)}
           status={message.metadata?.status}
         />
       );
@@ -756,7 +812,10 @@ const AssistantTurnBlock: React.FC<{
         ? null
         : <CreditQuotaExhaustedBanner offer={creditQuotaSnapshot.purchaseOffer} creditsRemaining={creditQuotaSnapshot.creditsRemaining} />;
     }
-    const displayContent = getSystemMessageDisplayContent(message, normalizedContent);
+    const gatewayCode = getGatewayErrorCode(message.metadata);
+    const displayContent = gatewayCode
+      ? gatewayFailureLabel(gatewayCode, message.metadata?.errorDetail?.retryAttempts, key => i18nService.t(key))
+      : getSystemMessageDisplayContent(message, normalizedContent);
     const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
     if (!content.trim() && !isContextCompactionMessage(message)) return null;
 
@@ -776,8 +835,16 @@ const AssistantTurnBlock: React.FC<{
     return (
       <div className="rounded-lg border border-border bg-background px-3 py-2">
         <div className="flex items-center gap-2">
-          {isError
-            ? <ExclamationTriangleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
+          {isError || message.metadata?.recoveryRequired
+            ? (
+              <ExclamationTriangleIcon
+                className={`h-4 w-4 flex-shrink-0 ${
+                  message.metadata?.recoveryRequired
+                    ? 'text-amber-600 dark:text-amber-300'
+                    : 'text-secondary'
+                }`}
+              />
+            )
             : <InformationCircleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
           }
           <div className="min-w-0 text-xs text-secondary">
@@ -791,15 +858,28 @@ const AssistantTurnBlock: React.FC<{
           <div className="mt-1 pl-6 text-xs text-muted">{errorModelLine}</div>
         )}
         {errorDetail && <SystemErrorTechnicalDetail detail={errorDetail} />}
-        {onContinueAfterStreamInterruption && message.id === streamInterruptedErrorMessageId && (
-          <div className="mt-2 pl-6">
+        {onContinueGeneration && message.id === continuationMessageId && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 pl-6">
             <button
               type="button"
-              onClick={onContinueAfterStreamInterruption}
+              onClick={() => onContinueGeneration(message.id, i18nService.t(
+                gatewayCode ? 'coworkGatewayContinuePrompt' : 'coworkModelReconnectContinuePrompt',
+              ))}
               className="inline-flex h-7 items-center justify-center rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.98]"
             >
-              {i18nService.t('coworkModelReconnectContinueAction')}
+              {message.metadata?.kind === CoworkSystemMessageKind.OutputLimit
+                ? i18nService.t('coworkOutputLimitContinueAction')
+                : i18nService.t(gatewayCode ? 'coworkGatewayContinue' : 'coworkModelReconnectContinueAction')}
             </button>
+            {gatewayCode && onSwitchModel && (
+              <button
+                type="button"
+                onClick={onSwitchModel}
+                className="inline-flex h-7 items-center rounded-lg px-3 text-xs font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/30"
+              >
+                {i18nService.t('coworkModelSwitchConfirmAction')}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -884,6 +964,7 @@ const AssistantTurnBlock: React.FC<{
     index: number,
     displayVariant: 'timeline' | ActivityEntryVariant = 'timeline',
     isLive?: boolean,
+    expandFileDetails?: boolean,
   ): React.ReactNode => {
     // A step line inside an activity run has no timeline connector to draw.
     const isGroupEntry = displayVariant !== 'timeline';
@@ -919,24 +1000,18 @@ const AssistantTurnBlock: React.FC<{
         );
       }
 
+      if (!isRenderedAssistantReply(item.message)) {
+        return null;
+      }
+
       const hasToolGroupAfter = consolidatedItems
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group');
       const isLastAssistant = showCopyButtons && !hasToolGroupAfter;
+      const showInlineMeta = isLastAssistant && deferredReplyMetaMessage?.id !== item.message.id;
       const hasAssistantAfter = consolidatedItems
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'assistant');
-      if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) {
-        return null;
-      }
-
-      // A message that only carries MEDIA tokens has nothing to say: its images show in the turn's gallery.
-      const hasMessageImages = artifacts?.some(a =>
-        a.type === ArtifactTypeValue.Image && a.messageId === item.message.id,
-      );
-      if (hasMessageImages && !item.message.content.replace(/\s*MEDIA\s*/gi, '').trim()) {
-        return null;
-      }
 
       return (
         <AssistantMessageItem
@@ -944,21 +1019,24 @@ const AssistantTurnBlock: React.FC<{
           message={item.message}
           resolveLocalFilePath={resolveLocalFilePath}
           mapDisplayText={mapDisplayText}
-          showCopyButton={isLastAssistant}
-          enableMessageSpeech={enableMessageSpeech && isLastAssistant && planConfirmationMessageId !== item.message.id}
-          onFork={isLastAssistant ? onForkMessage : undefined}
-          turnMetadata={isLastAssistant
-            ? withTurnModelPreset(
+          showCopyButton={showInlineMeta}
+          enableMessageSpeech={enableMessageSpeech && showInlineMeta && planConfirmationMessageId !== item.message.id}
+          compactMeta={compactMeta}
+          onFork={showInlineMeta ? onForkMessage : undefined}
+          turnMetadata={showInlineMeta
+            ? resolveTurnModelMetadata(
               item.message.metadata as CoworkMessageMetadata,
               turn.userMessage?.metadata as CoworkMessageMetadata | undefined,
+              turnUsage,
             )
             : undefined}
-          completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
-          turnUsageSlot={item.message.id === turnUsageReplyId ? turnUsageSlot : null}
+          completedGoal={showInlineMeta && !hasAssistantAfter ? completedGoal : null}
+          turnUsageSlot={showInlineMeta && item.message.id === turnUsageReplyId ? turnUsageSlot : null}
           planConfirmationMessageId={planConfirmationMessageId}
           onConfirmPlan={onConfirmPlan}
           onAdjustPlan={onAdjustPlan}
           forceSearchExpanded={searchTargetMessageId === item.message.id}
+          isStreaming={isStreamingTurn && Boolean(item.message.metadata?.isStreaming)}
         />
       );
     }
@@ -983,6 +1061,7 @@ const AssistantTurnBlock: React.FC<{
           retainedMediaPollCounts={retainedMediaPollCounts}
           variant={displayVariant}
           isLive={isLive}
+          defaultExpanded={expandFileDetails}
         />
       );
     }
@@ -1027,11 +1106,12 @@ const AssistantTurnBlock: React.FC<{
         entries={chunk.entries}
         isLiveRun={isStreamingTurn && chunkIndex === renderChunks.length - 1}
         isTailStalled={isTailTextStalled}
-        renderEntry={(entry, isLive) => renderConsolidatedItem(
+        renderEntry={(entry, isLive, expandFileDetails) => renderConsolidatedItem(
           entry.item,
           entry.index,
           ActivityEntryVariant.Row,
           isLive,
+          expandFileDetails,
         )}
       />
     );
@@ -1104,10 +1184,7 @@ const AssistantTurnBlock: React.FC<{
     setProcessExpanded(nextExpanded);
   };
 
-  // A stopped turn may end on a tool step or before any text reply, leaving no reply to carry its usage.
-  const trailingTurnUsageSlot = turnUsageSlot && !turnUsageReplyId ? turnUsageSlot : null;
-
-  if (renderChunks.length === 0 && !showActivityIndicator && !artifacts?.length && !trailingTurnUsageSlot) {
+  if (renderChunks.length === 0 && !showActivityIndicator && !hasTurnArtifacts && !trailingTurnUsageSlot) {
     return null;
   }
 
@@ -1134,6 +1211,10 @@ const AssistantTurnBlock: React.FC<{
                   )}
                 />
                 {isProcessExpanded && processChunks.map((chunk, index) => renderChunk(chunk, index))}
+                {/* Mail cards and quota notices remain visible when the process is folded. */}
+                {!isProcessExpanded && processChunks.map((chunk, index) => chunk.kind === 'item'
+                  && chunk.item.type === 'tool_group' && mailPresentations.has(chunk.item.group.toolUse.id)
+                  ? renderChunk(chunk, index) : null)}
                 {answerChunks.map((chunk, index) => renderChunk(chunk, answerStartIndex + index))}
               </>
             ) : (
@@ -1142,24 +1223,31 @@ const AssistantTurnBlock: React.FC<{
             {showActivityIndicator && (activityStatusOverride || !isLiveMediaPlaceholder) && (
               <ActivityIndicator
                 fingerprint={getTurnActivityFingerprint(turn)}
-                startTimestamp={getTurnStartTimestamp(turn)}
+                startTimestamp={activityStartedAt ?? getTurnStartTimestamp(turn)}
                 statusTextOverride={activityStatusOverride}
                 liveStatusText={liveStatusText}
                 hasContent={visibleAssistantItems.length > 0}
                 awaitingRunStart={awaitingRunStart}
               />
             )}
-            {artifacts && artifacts.length > 0 && (
+            {hasTurnArtifacts && (
               <div className="space-y-2 pt-1">
-                <VideoArtifactPathList artifacts={videoPathArtifacts} />
-                <InlineImageGallery artifacts={imageArtifacts} editable={!onOpenArtifactPreview} />
+                <InlineVideoGallery
+                  key={presentationId}
+                  videos={mediaPartition.primaryVideos}
+                  processVideos={mediaPartition.secondaryVideos}
+                  processImages={mediaPartition.secondaryImages}
+                  editable={!onOpenArtifactPreview}
+                />
+                <InlineImageGallery artifacts={mediaPartition.primaryImages} editable={!onOpenArtifactPreview} />
                 {fileArtifactCards.length > 0 && (
-                  <div className="artifact-preview-card-group w-full overflow-hidden rounded-lg border border-border">
-                    <div className="divide-y divide-border">
+                  <div className="artifact-preview-card-group artifact-deliverable-grid">
+                    <div className="artifact-deliverable-cards">
                       {visibleArtifactCards.map(artifact => (
                         <ArtifactPreviewCard
                           key={artifact.id}
                           artifact={artifact}
+                          variant={ArtifactPreviewCardVariant.Primary}
                           localServiceDirectory={localServiceDirectory}
                           onOpenLocalService={onOpenLocalService}
                           onDeployLocalService={onDeployLocalService}
@@ -1168,26 +1256,58 @@ const AssistantTurnBlock: React.FC<{
                         />
                       ))}
                     </div>
-                    {(hiddenArtifactCardCount > 0 || (artifactCardsExpanded && fileArtifactCards.length > 3)) && (
-                      <div className="border-t border-border px-4 py-2 text-center">
+                    {(hiddenArtifactCardCount > 0 || (artifactCardsExpanded && filePartition.primaryFiles.length > COLLAPSED_ARTIFACT_CARD_COUNT)) && (
+                      <div className="flex justify-start">
                         {hiddenArtifactCardCount > 0 ? (
                           <button
                             type="button"
                             onClick={() => setArtifactCardsExpanded(true)}
-                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
+                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-secondary transition-colors hover:bg-black/[0.045] hover:text-foreground dark:hover:bg-white/[0.06]"
                           >
                             <span>{i18nService.t('artifactPreviewCardShowMore').replace('{count}', String(hiddenArtifactCardCount))}</span>
-                            <ChevronDownIcon className="h-4 w-4" />
+                            <ChevronDownIcon className="h-3.5 w-3.5" />
                           </button>
                         ) : (
                           <button
                             type="button"
                             onClick={() => setArtifactCardsExpanded(false)}
-                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
+                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-secondary transition-colors hover:bg-black/[0.045] hover:text-foreground dark:hover:bg-white/[0.06]"
                           >
                             <span>{i18nService.t('artifactPreviewCardShowLess')}</span>
-                            <ChevronUpIcon className="h-4 w-4" />
+                            <ChevronUpIcon className="h-3.5 w-3.5" />
                           </button>
+                        )}
+                      </div>
+                    )}
+                    {processFileCards.length > 0 && (
+                      <div className="space-y-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setProcessFilesExpanded(value => !value)}
+                          aria-expanded={processFilesExpanded}
+                          className="inline-flex items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                        >
+                          <ChevronRightIcon
+                            className={`h-3.5 w-3.5 flex-shrink-0 transition-transform duration-200 ${processFilesExpanded ? 'rotate-90' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{processFilesLabel}</span>
+                        </button>
+                        {processFilesExpanded && (
+                          <div className="artifact-deliverable-process-list">
+                            {processFileCards.map(artifact => (
+                              <ArtifactPreviewCard
+                                key={artifact.id}
+                                artifact={artifact}
+                                variant={ArtifactPreviewCardVariant.Process}
+                                localServiceDirectory={localServiceDirectory}
+                                onOpenLocalService={onOpenLocalService}
+                                onDeployLocalService={onDeployLocalService}
+                                onOpenHtmlFile={onOpenHtmlFile}
+                                onOpenPreview={onOpenArtifactPreview}
+                              />
+                            ))}
+                          </div>
                         )}
                       </div>
                     )}
@@ -1195,12 +1315,33 @@ const AssistantTurnBlock: React.FC<{
                 )}
               </div>
             )}
+            {deferredReplyMetaMessage && (
+              <AssistantMessageMeta
+                message={deferredReplyMetaMessage}
+                copyContent={getAssistantMessageCopyContent(
+                  mapDisplayText
+                    ? mapDisplayText(deferredReplyMetaMessage.content)
+                    : deferredReplyMetaMessage.content,
+                )}
+                turnMetadata={resolveTurnModelMetadata(
+                  deferredReplyMetaMessage.metadata as CoworkMessageMetadata,
+                  turn.userMessage?.metadata as CoworkMessageMetadata | undefined,
+                  turnUsage,
+                )}
+                turnUsageSlot={deferredReplyMetaMessage.id === turnUsageReplyId ? turnUsageSlot : null}
+                onFork={onForkMessage}
+                enableMessageSpeech={enableMessageSpeech && planConfirmationMessageId !== deferredReplyMetaMessage.id}
+                compactMeta={compactMeta}
+                goalCompletionLabel={getGoalCompletionLabel(completedGoal)}
+              />
+            )}
             {trailingTurnUsageSlot && (
               <AssistantTurnFooter
                 turn={turn}
                 turnUsageSlot={trailingTurnUsageSlot}
                 mapDisplayText={mapDisplayText}
                 onForkMessage={onForkMessage}
+                compactMeta={compactMeta}
               />
             )}
           </div>

@@ -1,5 +1,8 @@
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { isPptOutlineSystemPrompt } from '../../../shared/pptCreation/outline';
 import type { CoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
 import {
   CoworkCollaborationMode,
@@ -26,7 +29,24 @@ export const COWORK_START_BLOCK_MESSAGE_KEYS: Record<CoworkStartBlock, string> =
 
 export function isOpenClawReadyForSession(status: OpenClawEngineStatus | null): boolean {
   if (!status) return false;
-  return status.phase === 'running' || status.phase === 'ready';
+  // Cold start runs the engine in the background; submitting a prompt during
+  // 'starting' enters main-process ensureOpenClawRunningForCowork() cleanly.
+  return (
+    status.phase === OpenClawEnginePhase.Running
+    || status.phase === OpenClawEnginePhase.Ready
+    || status.phase === OpenClawEnginePhase.Starting
+  );
+}
+
+/**
+ * Whether CoworkView should render a floating amber notice for the engine.
+ * Cold start (`starting`), idle auto-start (`ready`), and `running` stay silent
+ * so startup never flashes infrastructure chrome; blocking `error` states are
+ * owned globally by EngineFailureOverlay.
+ */
+export function shouldShowCoworkEngineNotice(status: OpenClawEngineStatus | null): boolean {
+  if (!status) return false;
+  return !isOpenClawReadyForSession(status) && status.phase !== OpenClawEnginePhase.Error;
 }
 
 /** An unknown engine status does not block: the start request reports its own failure. */
@@ -58,6 +78,8 @@ export interface CoworkStartRequestInput {
   modelPresetId?: CoworkStartOptions['modelPresetId'];
   thinkingLevel?: CoworkStartOptions['thinkingLevel'];
   imageAttachments?: CoworkImageAttachment[];
+  localInput?: CoworkStartOptions['localInput'];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   mediaSelection?: CoworkStartOptions['mediaSelection'];
   mediaReferences?: MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -79,15 +101,23 @@ export interface CoworkStartPlan {
 /** Builds the startSession request a home composer submits. */
 export function buildCoworkStartPlan(input: CoworkStartRequestInput): CoworkStartPlan {
   const { directSkillIds, runtimeSkillIds, kitReferences, resolvedKitCapabilities } = input.capabilities;
-  const isPlanMode = input.collaborationMode === CoworkCollaborationMode.Plan;
+  const isPptOutline = Boolean(input.skillPrompt && isPptOutlineSystemPrompt(input.skillPrompt));
+  const isPlanMode = input.collaborationMode === CoworkCollaborationMode.Plan || isPptOutline;
   const displayKitIds = input.kitIds;
-  const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
+  // Native DSH Plan Mode approves and executes in the next step of the same turn,
+  // so keep selected skills available (DSH `plan:policy` constrains them to planning).
+  // Decoupled PPT outline mode keeps suppressing skills for its outline-only turn.
+  const suppressSkills = isPptOutline;
+  const effectiveRuntimeSkillIds = suppressSkills ? [] : runtimeSkillIds;
+  const nativeCollaborationMode = !isPptOutline && input.collaborationMode === CoworkCollaborationMode.Plan
+    ? CoworkCollaborationMode.Plan
+    : CoworkCollaborationMode.Default;
   return {
     isPlanMode,
     displaySkillIds: directSkillIds,
     displayKitIds,
     runtimeSkillIds: effectiveRuntimeSkillIds,
-    suppressedCapabilities: isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || displayKitIds.length > 0),
+    suppressedCapabilities: suppressSkills && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || displayKitIds.length > 0),
     options: {
       prompt: input.prompt,
       title: input.title,
@@ -95,9 +125,12 @@ export function buildCoworkStartPlan(input: CoworkStartRequestInput): CoworkStar
       // OpenClaw loads skills natively via skills.load.extraDirs, so only the
       // selected skills' prompt is combined with the configured system prompt.
       systemPrompt: buildCoworkSystemPrompt(input.skillPrompt, input.configSystemPrompt),
+      ...(nativeCollaborationMode === CoworkCollaborationMode.Plan
+        ? { collaborationMode: nativeCollaborationMode }
+        : {}),
       activeSkillIds: directSkillIds.length > 0 ? directSkillIds : undefined,
       inheritedSkillIds: input.inheritedSkillIds,
-      runtimeSkillIds: isPlanMode ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
+      runtimeSkillIds: suppressSkills ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
       kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
       kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
       resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -106,6 +139,8 @@ export function buildCoworkStartPlan(input: CoworkStartRequestInput): CoworkStar
       modelPresetId: input.modelPresetId,
       thinkingLevel: input.thinkingLevel,
       imageAttachments: input.imageAttachments,
+      localInput: input.localInput,
+      stagedAttachments: input.stagedAttachments,
       mediaSelection: input.mediaSelection,
       mediaReferences: input.mediaReferences,
       selectedTextSnippets: input.selectedTextSnippets,

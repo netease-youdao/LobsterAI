@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path
+        name="camera_attachments"
+        path="camera-attachments/" />
+    <cache-path
+        name="remote_downloads"
+        path="remote-downloads/" />
+    <cache-path name="usage_shares" path="usage-shares/" />
+    <cache-path name="conversation_shares" path="conversation-shares/" />
+</paths>

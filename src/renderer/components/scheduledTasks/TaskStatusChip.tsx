@@ -10,10 +10,13 @@ const chipClasses: Record<TaskDisplayStatus, string> = {
     'bg-surface-raised text-secondary',
   [TaskDisplayStatus.Success]:
     'bg-green-500/10 text-green-600 dark:text-green-400',
+  [TaskDisplayStatus.DeliveryFailed]:
+    'bg-amber-500/10 text-amber-600 dark:text-amber-400',
   [TaskDisplayStatus.Error]:
     'bg-red-500/10 text-red-600 dark:text-red-400',
   [TaskDisplayStatus.Skipped]:
     'bg-yellow-500/10 text-yellow-600 dark:text-yellow-400',
+  [TaskDisplayStatus.Stopped]: 'bg-surface-raised text-secondary',
   [TaskDisplayStatus.Never]:
     'bg-surface-raised text-secondary',
 };
@@ -22,8 +25,10 @@ const dotClasses: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]: 'bg-blue-500',
   [TaskDisplayStatus.Paused]: 'bg-gray-400 dark:bg-gray-500',
   [TaskDisplayStatus.Success]: 'bg-green-500',
+  [TaskDisplayStatus.DeliveryFailed]: 'bg-amber-500',
   [TaskDisplayStatus.Error]: 'bg-red-500',
   [TaskDisplayStatus.Skipped]: 'bg-yellow-500',
+  [TaskDisplayStatus.Stopped]: 'bg-gray-400 dark:bg-gray-500',
   [TaskDisplayStatus.Never]: 'bg-gray-400 dark:bg-gray-500',
 };
 

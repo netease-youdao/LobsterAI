@@ -25,8 +25,9 @@
  *   { slide, placeholders } where placeholders is an array of { id, x, y, w, h }
  */
 
-const { chromium } = require('playwright');
+const launchHeadlessBrowser = require('./launchHeadlessBrowser');
 const path = require('path');
+const { fileURLToPath, pathToFileURL } = require('node:url');
 const sharp = require('sharp');
 
 const PT_PER_PX = 0.75;
@@ -120,8 +121,8 @@ function validateTextBoxPosition(slideData, bodyDimensions) {
 // Helper: Add background to slide
 async function addBackground(slideData, targetSlide, tmpDir) {
   if (slideData.background.type === 'image' && slideData.background.path) {
-    let imagePath = slideData.background.path.startsWith('file://')
-      ? slideData.background.path.replace('file://', '')
+    const imagePath = slideData.background.path.startsWith('file://')
+      ? fileURLToPath(slideData.background.path)
       : slideData.background.path;
     targetSlide.background = { path: imagePath };
   } else if (slideData.background.type === 'color' && slideData.background.value) {
@@ -133,9 +134,11 @@ async function addBackground(slideData, targetSlide, tmpDir) {
 function addElements(slideData, targetSlide, pres) {
   for (const el of slideData.elements) {
     if (el.type === 'image') {
-      let imagePath = el.src.startsWith('file://') ? el.src.replace('file://', '') : el.src;
+      const imagePath = el.src.startsWith('file://') ? fileURLToPath(el.src) : el.src;
       targetSlide.addImage({
         path: imagePath,
+        // The writer otherwise uses the absolute source path as the picture description.
+        altText: el.alt || 'Illustration',
         x: el.position.x,
         y: el.position.y,
         w: el.position.w,
@@ -581,6 +584,7 @@ async function extractSlideData(page) {
           elements.push({
             type: 'image',
             src: el.src,
+            alt: el.alt.trim(),
             position: {
               x: pxToInch(rect.left),
               y: pxToInch(rect.top),
@@ -900,28 +904,22 @@ async function html2pptx(htmlFile, pres, options = {}) {
   } = options;
 
   try {
-    // Use Chrome on macOS, default Chromium on Unix
-    const launchOptions = { env: { TMPDIR: tmpDir } };
-    if (process.platform === 'darwin') {
-      launchOptions.channel = 'chrome';
-    }
-
-    const browser = await chromium.launch(launchOptions);
-
     let bodyDimensions;
     let slideData;
 
     const filePath = path.isAbsolute(htmlFile) ? htmlFile : path.join(process.cwd(), htmlFile);
     const validationErrors = [];
 
+    const browser = options.browser || await launchHeadlessBrowser({ env: { TMPDIR: tmpDir } });
+    let page;
     try {
-      const page = await browser.newPage();
+      page = await browser.newPage();
       page.on('console', (msg) => {
         // Log the message text to your test runner's console
         console.log(`Browser console: ${msg.text()}`);
       });
 
-      await page.goto(`file://${filePath}`);
+      await page.goto(pathToFileURL(filePath).href);
 
       bodyDimensions = await getBodyDimensions(page);
 
@@ -932,7 +930,8 @@ async function html2pptx(htmlFile, pres, options = {}) {
 
       slideData = await extractSlideData(page);
     } finally {
-      await browser.close();
+      if (options.browser) await page?.close();
+      else await browser.close();
     }
 
     // Collect all validation errors
@@ -977,3 +976,4 @@ async function html2pptx(htmlFile, pres, options = {}) {
 }
 
 module.exports = html2pptx;
+module.exports.launchHeadlessBrowser = launchHeadlessBrowser;

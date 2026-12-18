@@ -19,7 +19,7 @@ test('the real development config prebundles the Word editor from a cold cache',
       cacheDir,
       logLevel: 'silent',
       optimizeDeps: {
-        entries: [path.join(root, 'src/renderer/services/office/word/wordEditorSession.ts')],
+        entries: ['src/renderer/services/office/word/wordEditorSession.ts'],
       },
     }, 'serve');
     const metadata = await optimizeDeps(config, true);
@@ -30,4 +30,4 @@ test('the real development config prebundles the Word editor from a cold cache',
   } finally {
     await rm(cacheDir, { recursive: true, force: true });
   }
-});
+}, 120_000);

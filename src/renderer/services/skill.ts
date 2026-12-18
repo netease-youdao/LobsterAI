@@ -131,10 +131,10 @@ class SkillService {
     }
   }
 
-  async setSkillEnabled(id: string, enabled: boolean): Promise<Skill[]> {
+  async setSkillEnabled(id: string, enabled: boolean, options?: { disconnectConnector: boolean }): Promise<Skill[]> {
     try {
       const previousSkill = this.skills.find(skill => skill.id === id);
-      const result = await window.electron.skills.setEnabled({ id, enabled });
+      const result = await window.electron.skills.setEnabled({ id, enabled, ...options });
       if (result.success && result.skills) {
         this.skills = result.skills;
         const updatedSkill = this.skills.find(skill => skill.id === id) ?? previousSkill;

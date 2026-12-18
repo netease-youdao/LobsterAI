@@ -1,4 +1,4 @@
-import { XMarkIcon } from '@heroicons/react/24/outline';
+import { LightBulbIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 import { createPortal } from 'react-dom';
 
@@ -115,7 +115,8 @@ const McpDetailModal: React.FC<McpDetailModalProps> = ({
 
       {examples && examples.length > 0 && (
         <>
-          <h3 className={`mb-2 ${MANAGEMENT_BODY_TEXT} font-semibold text-foreground ${description ? 'mt-5' : ''}`}>
+          <h3 className={`mb-2 flex items-center gap-1.5 ${MANAGEMENT_BODY_TEXT} font-semibold text-foreground ${description ? 'mt-5' : ''}`}>
+            <LightBulbIcon aria-hidden="true" className="h-4 w-4 shrink-0 text-secondary" />
             {i18nService.t('mcpDetailExamples')}
           </h3>
           <ul className="space-y-1.5">

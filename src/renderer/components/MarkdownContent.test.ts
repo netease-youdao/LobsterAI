@@ -2,13 +2,19 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { getLocalFileProtocolPath } from '../../main/artifactLocalFileProtocol';
+import {
+  MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD,
+} from '../utils/markdownBlocks';
+import { clearSettledMessageMarkdown, getCachedMessageSpeechAvailability, getSettledMessageMarkdown } from '../utils/settledMessageMarkdown';
+import { parseUserMessageForDisplay } from '../utils/userMessageDisplay';
 import MarkdownContent, {
   convertLatexMathDelimiters,
-  getLargeMarkdownPreview,
   isInternalHref,
+  MARKDOWN_COMPONENTS,
   normalizeMarkdownLocalFilePath,
+  prepareHistoryMarkdown,
   safeUrlTransform,
-  shouldUseLargeMarkdownPreview,
 } from './MarkdownContent';
 
 const renderMarkdown = (content: string): string =>
@@ -17,6 +23,41 @@ const renderMarkdown = (content: string): string =>
 const countKatex = (html: string): number => html.split('class="katex"').length - 1;
 
 const texAnnotation = (tex: string): string => `<annotation encoding="application/x-tex">${tex}</annotation>`;
+
+test('history preparation and remount share sanitized syntax, including across chunks and message revisions', () => {
+  const messageId = 'prepared-answer';
+  const source = Array.from({ length: 36 }, (_, i) => `Paragraph ${i} [doc][ref]`).join('\n\n')
+    + '\n\n[ref]: https://example.com/old';
+  const render = (content: string) => renderToStaticMarkup(React.createElement(MarkdownContent, { messageId, content }));
+  const doc = getSettledMessageMarkdown(messageId, source)!;
+  expect(doc.blocks.length).toBeGreaterThan(1);
+  const work = prepareHistoryMarkdown(messageId, source);
+  work.next();
+  expect(doc.blocks[0].tree).toBeDefined();
+  expect(doc.blocks[1].tree).toBeUndefined();
+  Array.from(work);
+  const trees = doc.blocks.map(block => block.tree);
+  expect(render(source)).toBe(renderMarkdown(source));
+  expect(render(source)).toContain('href="https://example.com/old"');
+  doc.blocks.forEach((block, index) => expect(block.tree).toBe(trees[index]));
+  expect(getCachedMessageSpeechAvailability(messageId, source)).toBe(true);
+
+  const edited = '![only an image](https://example.com/img.png)';
+  expect(render(edited)).not.toContain('example.com/old');
+  expect(getCachedMessageSpeechAvailability(messageId, edited)).toBe(false);
+  expect(getCachedMessageSpeechAvailability(messageId, source)).toBeUndefined();
+  clearSettledMessageMarkdown();
+});
+
+test('the history cache evicts older syntax and leaves live tails and oversized documents out', () => {
+  const first = getSettledMessageMarkdown('old', 'x'.repeat(30_000));
+  for (let i = 0; i < 10; i++) getSettledMessageMarkdown(String(i), 'y'.repeat(30_000));
+  expect(getSettledMessageMarkdown('old', 'x'.repeat(30_000))).not.toBe(first);
+  expect(getSettledMessageMarkdown('giant', 'x'.repeat(100_000))).toBeUndefined();
+  renderToStaticMarkup(React.createElement(MarkdownContent, { content: 'still streaming', messageId: 'live', isStreaming: true }));
+  expect(getCachedMessageSpeechAvailability('live', 'still streaming')).toBeUndefined();
+  clearSettledMessageMarkdown();
+});
 
 test('normalizes macOS, Windows drive, and UNC file links for local actions', () => {
   expect(normalizeMarkdownLocalFilePath('file:///Users/test/My%20File.md'))
@@ -29,43 +70,103 @@ test('normalizes macOS, Windows drive, and UNC file links for local actions', ()
     .toBe('/Users/test/name with spaces.md');
 });
 
-test('large markdown preview threshold only applies to oversized content', () => {
-  expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024))).toBe(false);
-  expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024 + 1))).toBe(true);
+test('many short paragraphs (e.g. 6 KB / 126 blocks) render completely in content-visibility chunks without folding UI', () => {
+  const content = Array.from({ length: 126 }, (_, i) => (
+    i % 4 === 0
+      ? `### ${i / 4 + 1}. 心理效应`
+      : `第 ${i + 1} 段：挑一个你受众本来就爱的世界，使用**清晰对比**呈现。`
+  )).join('\n\n');
+  expect(content.length).toBeLessThan(8 * 1024);
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  expect(html).toContain('class="markdown-content-chunk"');
+  expect(html).toContain('contain-intrinsic-block-size:auto');
+  expect(html).toContain('第 126 段');
+  expect(html).not.toMatch(/已显示前|继续加载|展开全部|Load more|Show all/);
+  expect(html).not.toContain('data-markdown-deferred-tail');
 });
 
-test('large markdown preview keeps the head and latest tail', () => {
-  const content = `head-${'x'.repeat(8 * 1024)}-middle-${'y'.repeat(8 * 1024)}-tail`;
-  const preview = getLargeMarkdownPreview(content);
+test('normal long markdown replies (e.g. 14 KB release notes) render completely without manual folding', () => {
+  const sections = Array.from({ length: 20 }, (_, i) => (
+    `## Section ${i + 1}\n\nThis is **formatted** prose with \`inline-code\`.\n\n${'word '.repeat(140)}`
+  )).join('\n\n');
+  expect(sections.length).toBeGreaterThan(14 * 1024);
 
-  expect(preview.startsWith('head-')).toBe(true);
-  expect(preview).toContain('\n...\n');
-  expect(preview.endsWith('-tail')).toBe(true);
-  expect(preview.length).toBeLessThan(content.length);
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content: sections }));
+  expect(html).toContain('<h2');
+  expect(html).toContain('<strong');
+  expect(html).toContain('Section 20');
+  expect(html).not.toMatch(/已显示前|内容较大|Large content|继续加载|Load more|展开全部/);
+  expect(html).not.toContain('data-markdown-deferred-tail');
 });
 
-test('large markdown preview can be disabled for full document renderers', () => {
-  const content = `# Full file\n\n${'x'.repeat(8 * 1024 + 1)}`;
+test('genuinely giant settled markdown (> 80 KB) uses seamless auto-hydration sentinel without manual fold buttons', () => {
+  const sectionCount = 45;
+  const content = Array.from({ length: sectionCount }, (_, i) => (
+    `## Heading ${i + 1}\n\nParagraph ${i + 1} with **bold** ${'x'.repeat(2400)}`
+  )).join('\n\n');
+  expect(content.length).toBeGreaterThan(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD);
+
   const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
   const fullHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     enableLargePreview: false,
   }));
+  const streamingHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content,
+    isStreaming: true,
+  }));
 
-  expect(defaultHtml).toMatch(/内容较大|Large content/);
-  expect(fullHtml).not.toMatch(/内容较大|Large content/);
-  expect(fullHtml).toContain('Full file');
+  expect(defaultHtml).toContain('<h2');
+  expect(defaultHtml).toContain('<strong');
+  expect(defaultHtml).toContain('Heading 1');
+  expect(defaultHtml).not.toContain(`Heading ${sectionCount}`);
+  expect(defaultHtml).toContain('data-markdown-deferred-tail="true"');
+  expect(defaultHtml).not.toMatch(/已显示前|继续加载|展开全部|Load more|Show all/);
+
+  expect(fullHtml).toContain(`Heading ${sectionCount}`);
+  expect(fullHtml).not.toContain('data-markdown-deferred-tail');
+
+  // Streaming replies render all live chunks without deferred placeholders.
+  expect(streamingHtml).toContain(`Heading ${sectionCount}`);
+  expect(streamingHtml).not.toContain('data-markdown-deferred-tail');
 });
 
-test('large markdown preview can be temporarily expanded by a controlled caller', () => {
-  const content = `# Search target\n\n${'x'.repeat(8 * 1024 + 1)}\nneedle`;
+test('giant settled markdown expands synchronously when requested by conversation search (forceExpanded)', () => {
+  const sectionCount = 45;
+  const content = `${Array.from({ length: sectionCount }, (_, i) => (
+    `## Section ${i + 1}\n\n${'x'.repeat(2400)}`
+  )).join('\n\n')}\n\nneedle-at-tail`;
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     forceExpanded: true,
   }));
 
-  expect(html).not.toMatch(/内容较大|Large content/);
-  expect(html).toContain('needle');
+  expect(html).not.toContain('data-markdown-deferred-tail');
+  expect(html).toContain('needle-at-tail');
+});
+
+test('invalid LaTeX inside math delimiters degrades gracefully without crashing the frozen processor', () => {
+  const html = renderMarkdown('公式 $\\invalidcommand{a}$ 后面的正文依然渲染。');
+  expect(html).toContain('后面的正文依然渲染。');
+});
+
+test('defers KaTeX on an unclosed display math tail block while streaming and renders once settled', () => {
+  const partial = 'Before\n\n$$\n\\frac{a';
+  const streamingHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: partial,
+    isStreaming: true,
+  }));
+  expect(streamingHtml).not.toContain('katex-error');
+  expect(streamingHtml).toContain('\\frac{a');
+
+  const completed = 'Before\n\n$$\n\\frac{a}{b}\n$$';
+  const settledHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: completed,
+    isStreaming: false,
+  }));
+  expect(settledHtml).toContain('katex-display');
+  expect(settledHtml).toContain(texAnnotation('\\frac{a}{b}'));
 });
 
 test('compact spacing reduces list margins for user message rendering', () => {
@@ -227,4 +328,38 @@ test('kit links are treated as safe internal links', () => {
 
 test('unsafe markdown protocols are still stripped', () => {
   expect(safeUrlTransform('javascript:alert(1)')).toBe('');
+});
+
+test('localMediaAttachments file:// images with spaces (macOS Application Support) do not double-encode to %2520', () => {
+  const localPath = '/Users/demo/Library/Application Support/LobsterAI/cowork-image-originals/sess/img.png';
+  const markdown = parseUserMessageForDisplay('', {
+    localMediaAttachments: [{ localPath, mimeType: 'image/png', name: 'weixin-image-1.png' }],
+  });
+  const html = renderMarkdown(markdown);
+  const srcMatch = /<img[^>]*src="([^"]+)"/.exec(html);
+
+  expect(srcMatch).not.toBeNull();
+  const imgSrc = srcMatch![1];
+  expect(imgSrc).toBe('localfile:///Users/demo/Library/Application%20Support/LobsterAI/cowork-image-originals/sess/img.png');
+  expect(imgSrc).not.toContain('%2520');
+  expect(getLocalFileProtocolPath(imgSrc)).toBe(localPath);
+});
+
+test('markdown component map stays referentially stable while dynamic props flow via context', () => {
+  expect(typeof MARKDOWN_COMPONENTS.pre).toBe('function');
+  expect(typeof MARKDOWN_COMPONENTS.code).toBe('function');
+  expect(typeof MARKDOWN_COMPONENTS.img).toBe('function');
+  expect(typeof MARKDOWN_COMPONENTS.a).toBe('function');
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '> 引用\n\n![diagram](diagram.png)\n\n[spec](notes/spec.md)',
+    spacing: 'compact',
+    resolveLocalFilePath: (href) => `/workspace/${href}`,
+    onImageClick: () => undefined,
+  }));
+
+  expect(html).toContain('my-1.5');
+  expect(html).toContain('src="localfile:///workspace/diagram.png"');
+  expect(html).toContain('data-markdown-preview-image="true"');
+  expect(html).toContain('href="file:///workspace/notes/spec.md"');
 });

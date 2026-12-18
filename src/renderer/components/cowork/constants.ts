@@ -46,7 +46,7 @@ export const ActivityEntryVariant = {
 
 export type ActivityEntryVariant = typeof ActivityEntryVariant[keyof typeof ActivityEntryVariant];
 
-/** What a step line's leading icon depicts; thinking lines carry no icon. */
+/** What a step line's leading icon depicts. */
 export const ActivityStepKind = {
   Thinking: 'thinking',
   Command: 'command',

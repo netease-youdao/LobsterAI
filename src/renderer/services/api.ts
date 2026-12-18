@@ -111,7 +111,10 @@ class ApiService {
   }
 
   private shouldUseOpenAIResponsesApi(provider: string, config?: ApiConfig): boolean {
-    return provider === 'openai' || config?.openaiApiMode === OpenAIApiMode.Responses;
+    if (provider === 'openai') {
+      return config?.openaiApiMode !== OpenAIApiMode.ChatCompletions;
+    }
+    return config?.openaiApiMode === OpenAIApiMode.Responses;
   }
 
   private buildImageHint(images?: ImageAttachment[]): string {
@@ -275,7 +278,7 @@ class ApiService {
     if (
       normalizedHint
       && (
-        ['openai', 'deepseek', 'moonshot', 'zhipu', 'minimax', 'youdaozhiyun', 'qwen', 'openrouter', 'gemini', 'anthropic', 'xiaomi', 'stepfun', 'volcengine', 'github-copilot', 'ollama', 'lm-studio'].includes(normalizedHint)
+        ['openai', 'deepseek', 'moonshot', 'zhipu', 'minimax', 'youdaozhiyun', 'qwen', 'openrouter', 'nvidia', 'opencode', 'opencode-go', 'gemini', 'anthropic', 'xiaomi', 'stepfun', 'volcengine', 'github-copilot', 'ollama', 'lm-studio'].includes(normalizedHint)
         || normalizedHint.startsWith('custom_')
       )
     ) {
