@@ -3008,6 +3008,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         onCommit: (String, String?) -> Unit,
         agentSettings: Boolean = false,
         allowsInheritedOverride: Boolean = false,
+        cachedModelForSwitch: ((RemoteModelCatalogItem) -> String?)? = null,
     ) {
         val pricing = rememberPickerPricing(pricingState)
         val initialModel = (if (initialModelKey == aliasKey) resolvedAliasModel
@@ -3043,19 +3044,33 @@ class MainActivity : AdaptiveOrientationActivity() {
         val hasCustomModels = visibleModels.any { it.source == RemoteModelSource.CUSTOM }
         val tokens = search.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
         val sourceModels = visibleModels.filter { it.source == (if (hasCustomModels) selectedSource else RemoteModelSource.SUBSCRIPTION) }
-        val activeKey = if (draftModelKey == aliasKey && aliasSelectsResolvedModel) resolvedAliasModel?.key else draftModelKey
+        var pendingSwitch by remember(initialModelKey) { mutableStateOf<PendingModelSwitch?>(null) }
+        val activeKey = if (pendingSwitch != null) initialModel?.key
+            else if (draftModelKey == aliasKey && aliasSelectsResolvedModel) resolvedAliasModel?.key else draftModelKey
         val displayedModels = sourceModels.filter { model -> tokens.all { token ->
             listOfNotNull(model.displayName, model.providerLabel, model.modelId).any { it.contains(token, ignoreCase = true) }
         } }.sortedByDescending { tokens.isEmpty() && it.key == activeKey && it.available }
         val canCommit = (aliasKey != null && draftModelKey == aliasKey && aliasAvailable) ||
             models.any { it.key == draftModelKey && it.available }
-        fun commit(key: String, level: String?) {
+        fun applySelection(key: String, level: String?) {
             val selected = models.firstOrNull { it.key == key }
             AppAnalytics.record(RLogAction.MODEL,
                 "page" to if (aliasKey == "__keep_session__") "conversation" else "new_task",
                 "model_source" to (selected?.source?.name?.lowercase(java.util.Locale.ROOT) ?: "unknown"),
                 "selection_mode" to if (key == "__keep_session__") "keep" else if (key == aliasKey) "inherit" else "selected")
             onCommit(key, level)
+        }
+        fun commit(key: String, level: String?) {
+            val target = models.firstOrNull { it.key == key && it.available }
+            if (target != null && initialModel != null && cachedModelForSwitch != null &&
+                !getSharedPreferences("remote_device_preferences_v1", MODE_PRIVATE).getBoolean(SKIP_MODEL_SWITCH_CONFIRM, false)) {
+                val cached = cachedModelForSwitch(target)
+                if (cached != null) {
+                    pendingSwitch = PendingModelSwitch(cached, target, level)
+                    return
+                }
+            }
+            applySelection(key, level)
         }
         val tabTrack = if (isLobsterInDarkTheme()) Color(0xFF151821) else Color(0xFFF1F2F7)
 
@@ -3220,6 +3235,19 @@ class MainActivity : AdaptiveOrientationActivity() {
                     level = it
                     lastEnabled = it
                 }
+            }
+        }
+        pendingSwitch?.let { change ->
+            RemoteModelSwitchDialog(change, onCancel = onDismiss) { skip ->
+                pendingSwitch = null
+                val target = change.target
+                if (models.none { it.available && it.key == target.key && it.source == target.source }) {
+                    onDismiss()
+                    return@RemoteModelSwitchDialog
+                }
+                if (skip) getSharedPreferences("remote_device_preferences_v1", MODE_PRIVATE)
+                    .edit().putBoolean(SKIP_MODEL_SWITCH_CONFIRM, true).apply()
+                applySelection(target.key, change.thinking)
             }
         }
         models.firstOrNull { it.key == restrictedModelKey && it.isSubscriptionLocked }?.let { model ->
@@ -8256,6 +8284,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (showDetailModelPicker) {
             val currentSessionModel = RemoteInputModelSelection.effectiveSessionModel(session.inputModel, availableModels)
+            fun selection(key: String): RemoteLocalModelChanges.Selection? {
+                if (key == "__keep_session__") return session.inputModel?.let {
+                    RemoteLocalModelChanges.Selection(it.ref,
+                        it.source ?: currentSessionModel?.source?.name?.lowercase().orEmpty(), it.displayName)
+                }
+                return availableModels.firstOrNull { it.key == key }?.let {
+                    RemoteLocalModelChanges.Selection(it.ref, it.source.name.lowercase(), it.displayName)
+                }
+            }
+            val previous = selection(selectedDetailModelKey)
             ModelPickerSheet(
                 models = remoteDetailMetadata?.models.orEmpty().filter { it.isVisibleInPicker },
                 initialModelKey = selectedDetailModelKey,
@@ -8269,19 +8307,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                 resolvedAliasModel = currentSessionModel,
                 aliasSelectsResolvedModel = true,
                 onDismiss = { showDetailModelPicker = false },
+                cachedModelForSwitch = { model ->
+                    val next = selection(model.key)
+                    if (previous == null || next == null) null else localModelChanges.cachedModelRequiringConfirmation(
+                        previous, next, RemoteActivityPresentation.latestUserMessage(remoteMessages)?.id,
+                        !remoteMessagesCursor.isNullOrBlank(),
+                    )?.name
+                },
                 onCommit = commit@{ modelKey, thinking ->
                     if (modelKey != "__keep_session__" &&
                         remoteDetailMetadata?.models.orEmpty().none { it.key == modelKey && it.available }) return@commit
-                    fun selection(key: String): RemoteLocalModelChanges.Selection? {
-                        if (key == "__keep_session__") return session.inputModel?.let {
-                            RemoteLocalModelChanges.Selection(it.ref,
-                                it.source ?: currentSessionModel?.source?.name?.lowercase().orEmpty(), it.displayName)
-                        }
-                        return availableModels.firstOrNull { it.key == key }?.let {
-                            RemoteLocalModelChanges.Selection(it.ref, it.source.name.lowercase(), it.displayName)
-                        }
-                    }
-                    val previous = selection(selectedDetailModelKey)
                     val next = selection(modelKey)
                     val ordinal = remoteMessages.map { it.displayOrdinal ?: it.ordinal }
                         .maxWithOrNull { a, b -> RemoteLocalModelChanges.compareOrdinal(a, b) }

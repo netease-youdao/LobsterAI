@@ -1531,6 +1531,10 @@
 
 
 "remote.model.change.pending" = "Model changed from %@ to %@";
+"remote.model.switch.title" = "Switch model?";
+"remote.model.switch.message" = "This conversation is cached for %@. If you switch to %@, LobsterAI will reread the entire conversation when you send your next message. This will increase usage.";
+"remote.model.switch.skip" = "Don't ask again";
+"remote.model.switch.confirm" = "Switch model";
 
 "修改内容" = "Changes";
 

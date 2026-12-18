@@ -17,6 +17,8 @@ import { interfaceText } from '../model/InterfaceText';
 import { DesktopModelList } from './DesktopModelList';
 import { ModelThinkingSheet, modelThinkingHeight } from './ModelThinkingSheet';
 import { NoticeDialog } from './NoticeDialog';
+import { CompactConfirmationDialog } from './CompactConfirmationDialog';
+import { preferences } from '@kit.ArkData';
 import { SheetIconButton, sheetHandle } from './SheetIconButton';
 import { sameBusinessLogin } from '../model/BusinessIdentity';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
@@ -37,6 +39,7 @@ import { AttachmentImport, fitSelection, readSelection } from '../model/HomeAtta
 import { HomeAttachment, readHomeAttachment, attachmentIcon, attachmentColor } from '../model/HomeAttachment';
 
 const microphoneDenied = '未获得麦克风权限，请在系统设置中允许 LobsterAI 使用麦克风。';
+const skipSwitchKey = 'lobsterai.skip-model-switch-confirm';
 
 interface EditorTouchLayout { epoch:number; height:number; showResize:boolean }
 
@@ -127,6 +130,8 @@ export struct HomeComposer {
   @Prop inheritedRef:string = '';
   @Prop inheritedVersion:string = '';
   onModel:(value:ModelChoice)=>void = () => {};
+  cachedModelForSwitch:(value:ModelChoice)=>string = () => '';
+  private switchDialog?:CustomDialogController;
   @Prop inheritedThinking:string = '';
   @State @Watch('modelSheetChanged') modelSheet:boolean = false;
   @State @Watch('syncComposerBars') parametersOpen:boolean = false;
@@ -142,6 +147,8 @@ export struct HomeComposer {
   }
   private modelSheetChanged():void {
     if (!this.modelSheet) {
+      this.switchDialog?.close();
+      this.switchDialog = undefined;
       this.parametersOpen = false;
       this.parameterModel = undefined;
     }
@@ -159,13 +166,58 @@ export struct HomeComposer {
     if (!next || !next.thinking?.options.length) this.parametersOpen = false;
     this.parameterModel = next;
   }
-  private commitModel(m:SettingsModel,level:string):void {
-    const current = this.modelOptions.find(row => row.available && row.modelRef === m.modelRef && row.version === m.version);
+  private skipModelSwitchConfirmation():boolean {
+    try {
+      const store = preferences.getPreferencesSync(this.getUIContext().getHostContext()!,{name:'home_models'});
+      return store.getSync(skipSwitchKey,false) === true;
+    } catch { return false; }
+  }
+  private commitModel(m:SettingsModel,level:string,confirmedSkip?:boolean):void {
+    const current = this.modelOptions.find(row => row.available && row.modelRef === m.modelRef &&
+      row.version === m.version && row.source === m.source);
     if (!this.modelSheet || !current || (level && !current.thinking?.options.includes(level))) return;
+    const value:ModelChoice = {ref:m.modelRef,version:m.version,thinking:level};
+    if (this.remoteDetail && confirmedSkip === undefined) {
+      const cached = this.cachedModelForSwitch(value);
+      if (cached && !this.skipModelSwitchConfirmation()) {
+        this.confirmModelSwitch(cached,current,level);
+        return;
+      }
+    }
+    if (confirmedSkip) {
+      try {
+        const store = preferences.getPreferencesSync(this.getUIContext().getHostContext()!,{name:'home_models'});
+        store.putSync(skipSwitchKey,true);
+        store.flush().catch(() => {});
+      } catch { /* The selection can still be applied if preferences are unavailable. */ }
+    }
     analytics.record('model_selected',{page:this.remoteDetail ? 'conversation' : 'new_task',
       model_source:['subscription','custom'].includes(m.source) ? m.source : 'unknown',selection_mode:'selected'});
-    this.onModel({ref:m.modelRef,version:m.version,thinking:level});
+    this.onModel(value);
     this.parametersOpen = false; this.modelSheet = false;
+  }
+  private confirmModelSwitch(cached:string,model:SettingsModel,level:string):void {
+    if (this.switchDialog) return;
+    this.parametersOpen = false;
+    const generation = this.generation;
+    const dialogBars = new SystemBarLayer();
+    const message = this.tr('此会话已为 %1$s 缓存。切换到 %2$s 后，LobsterAI 会在您发送下一条消息时重新读取整个会话，这会消耗更多用量。')
+      .replace(/%[12]\$s/g,(key:string) => key === '%1$s' ? cached : model.displayName || this.tr('未命名模型'));
+    this.switchDialog = new CustomDialogController({
+      onWillDisappear:() => dialogBars.hide(),
+      onDidDisappear:() => { this.switchDialog = undefined; },
+      builder:CompactConfirmationDialog({bars:dialogBars,title:this.tr('切换模型？'),message:message,
+        checkboxLabel:this.tr('不再询问'),cancelLabel:this.tr('取消'),confirmLabel:this.tr('切换模型'),
+        cancelId:'model-switch-cancel',confirmId:'model-switch-confirm',
+        cancelAction:() => { this.modelSheet = false; },
+        confirmAction:(checked:boolean) => {
+          if (this.generation === generation && this.remoteDetail) this.commitModel(model,level,checked);
+        }}),
+      cancel:() => { this.modelSheet = false; },
+      alignment:DialogAlignment.Center,customStyle:true,autoCancel:false,width:'100%',
+      maskColor:$r('app.color.modal_scrim')
+    });
+    this.switchDialog.open();
   }
   @Builder
   parameters() {
@@ -390,6 +442,7 @@ export struct HomeComposer {
   }
   aboutToDisappear():void {
     this.mounted = false;
+    this.switchDialog?.close();
     this.onReadBlocked?.(false);
     this.closeAttachmentMenu();
     this.editorBars.hide(); this.parameterBars.hide(); this.modelBars.hide();

@@ -33,6 +33,57 @@ class RemoteModelChangeNoticeTest {
     @Test fun lightInlineTipExpiresWithoutReopeningAndExitClearsRecord() = verify(false)
     @Test fun darkInlineTipMatchesLightBehavior() = verify(true)
 
+    @Test fun switchingRequiresConfirmationAndOnlyConfirmedOptOutPersists() {
+        val activity = foregroundUiTestActivity()
+        val prefs = activity.getSharedPreferences("remote_device_preferences_v1", android.content.Context.MODE_PRIVATE)
+        val original = prefs.all[SKIP_MODEL_SWITCH_CONFIRM] as? Boolean
+        val models = listOf("快速", "DeepSeek-Flash").map {
+            RemoteModelCatalogItem(it, "1", RemoteModelSource.SUBSCRIPTION, it, null, true, true, true,
+                listOf("off", "high"), "high")
+        }
+        try {
+            prefs.edit().remove(SKIP_MODEL_SWITCH_CONFIRM).commit()
+            inst.runOnMainSync {
+                activity.setContent {
+                    L10n.configure(AppLanguage.SIMPLIFIED_CHINESE)
+                    LobsterTheme {
+                        var picker by remember { mutableStateOf(false) }
+                        var selected by remember { mutableStateOf(models.first()) }
+                        Button(onClick = { picker = true }, modifier = Modifier.systemBarsPadding()) {
+                            Text("当前：" + selected.displayName)
+                        }
+                        if (picker) activity.ModelPickerSheet(
+                            models, selected.key, "high", "__keep_session__", null,
+                            onDismiss = { picker = false },
+                            onCommit = { key, _ -> selected = models.first { it.key == key }; picker = false },
+                            cachedModelForSwitch = { target -> selected.displayName.takeIf { target.key != selected.key } },
+                        )
+                    }
+                }
+            }
+            tap("当前：快速")
+            tap("DeepSeek-Flash")
+            await("切换模型？")
+            tap("不再询问")
+            tap("取消")
+            assertFalse(prefs.getBoolean(SKIP_MODEL_SWITCH_CONFIRM, false))
+            tap("当前：快速")
+            tap("DeepSeek-Flash")
+            await("切换模型？")
+            screenshot("model-switch.png")
+            tap("不再询问")
+            tap("切换模型")
+            tap("当前：DeepSeek-Flash")
+            tap("快速")
+            await("当前：快速")
+        } finally {
+            prefs.edit().apply {
+                if (original == null) remove(SKIP_MODEL_SWITCH_CONFIRM) else putBoolean(SKIP_MODEL_SWITCH_CONFIRM, original)
+            }.commit()
+            inst.runOnMainSync { activity.finish() }
+        }
+    }
+
     private fun verify(dark: Boolean) {
         val activity = foregroundUiTestActivity()
         try {

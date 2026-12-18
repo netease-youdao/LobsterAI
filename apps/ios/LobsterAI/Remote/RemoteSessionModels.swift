@@ -1158,11 +1158,25 @@ struct RemoteLocalModelChanges {
     private(set) var notices: [Notice] = []
     private var pendingID: UUID?
 
+    private func pendingNotice(latestUserID: String?) -> Notice? {
+        guard let last = notices.last, last.id == pendingID, last.latestUserID == latestUserID else { return nil }
+        return last
+    }
+
+    /// Before the next send, the cache still belongs to the first model in a series of edits.
+    func cachedModelRequiringConfirmation(
+        previous: Selection, next: Selection, latestUserID: String?, hasEarlierMessages: Bool
+    ) -> Selection? {
+        guard latestUserID != nil || hasEarlierMessages, !previous.matches(next) else { return nil }
+        let cached = pendingNotice(latestUserID: latestUserID)?.previous ?? previous
+        return cached.matches(next) ? nil : cached
+    }
+
     mutating func record(previous: Selection, next: Selection, afterOrdinal: String, latestUserID: String?) -> UUID? {
         guard !previous.matches(next) else { return nil }
         var original = previous
         var anchor = afterOrdinal
-        if let last = notices.last, last.id == pendingID, last.latestUserID == latestUserID {
+        if let last = pendingNotice(latestUserID: latestUserID) {
             original = last.previous
             anchor = last.afterOrdinal
             notices.removeLast()

@@ -51,7 +51,7 @@ import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
 import { artifactDetailPath, resolveRemoteArtifact, remoteArtifactFile } from '../model/Artifacts';
 import { uploadInputs } from '../model/RemoteInputUpload';
-import { effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
+import { cachedModelRequiringConfirmation, effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
 import { InputCaps,InputServerCaps,detailModelNotice,supportsInputAttachments,ModelSelectionUnavailable,PendingText,HomeSelection,ModelChoice,restoreHomeModel,AttachmentSubmission,confirmedDraftIds,canCreate,canContinue,commandErrorMessage,parseSend,prepareText } from '../model/RemoteContinue';
 import { recoverDesktopSend, UnsentCommand } from '../model/DesktopSendRecovery';
 import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
@@ -382,6 +382,14 @@ struct Index {
     const explicit = this.detailChoice.ref ? this.detailIdentity(this.detailChoice) : undefined;
     const model = explicit || this.detailIdentity({ref:'',version:'',thinking:''});
     return model ? [model.name,explicit ? this.detailChoice.thinking : this.liveControl?.modelThinking].filter(s => !!s).join(' · ') : this.tr('选择模型');
+  }
+  private cachedModelForSwitch(value:ModelChoice):string {
+    if (!this.detailChoice.ref && !this.sessionDefault()) return '';
+    const previous = this.detailIdentity(this.detailChoice);
+    const next = this.detailIdentity(value);
+    if (!previous || !next) return '';
+    return cachedModelRequiringConfirmation(this.detailChanges,previous,next,
+      this.current()?.messages || [],!!this.beforeMessage)?.name || '';
   }
   private chooseDetail(value:ModelChoice):void {
     if (!this.liveControl || this.liveControl.session !== this.currentId || this.sendingText && !this.pendingText) { return; }
@@ -4086,6 +4094,7 @@ struct Index {
         inheritedRef:this.currentId ? this.sessionDefault()?.modelRef || '' : this.activeAgent()?.defaultInput?.modelRef || '',
         inheritedVersion:this.currentId ? this.sessionDefault()?.version || '' : this.activeAgent()?.defaultInput?.modelVersion || '',
         inheritedThinking:this.currentId ? this.liveControl?.modelThinking || '' : this.activeAgent()?.defaultInput?.thinkingLevel || '',
+        cachedModelForSwitch:(value:ModelChoice) => this.cachedModelForSwitch(value),
         onModel:(v:ModelChoice) => { if (this.currentId) { this.chooseDetail(v); } else { this.storeHomeModel(v); } },openAgent:() => this.showAgentPicker(),generation:this.editorGeneration, deviceLabel:this.current()?.deviceName || this.selectedDesktopName() || '', openDevices:() => this.openLocation(), generating:this.remoteIds.has(this.currentId) ? this.showRemoteStop() : this.streaming(),stopEnabled:!this.remoteIds.has(this.currentId) || this.stopAllowed(), onStop: () => { this.stopReply(); }, allowSend:this.remoteIds.has(this.currentId) ? this.remoteTextEnabled() : !this.currentId && this.selectedDesktop && this.historyScope ? this.homeRemoteEnabled() : localPreview && !this.desktopLock() && !this.streaming() && !this.sessionReadOnly() && (!!this.currentId || !this.agentCatalog || this.agentCatalog.syncStatus !== 'ready' || !!this.activeAgent() && usableAgent(this.activeAgent()!)), onSend: (dictated:boolean) => { if (this.remoteIds.has(this.currentId) || !this.currentId && this.selectedDesktop && this.historyScope) { this.submitText(false,false,dictated); } else { this.sendLocal(); } }, visibleHeight: this.visibleHeight, draft: $draft, editing: $editing, attachments: $attachments, openLogin: () => { this.openLogin(); } })
         .visibility(this.hideDesktopComposer() ? Visibility.None : Visibility.Visible)
         .onAreaChange((_,area) => { if (Number(area.height)>0) this.composerHeight = Number(area.height); })

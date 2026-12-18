@@ -15,9 +15,20 @@ internal data class RemoteLocalModelChanges(
         val afterOrdinal: String, val latestUserId: String?,
     )
 
+    private fun pendingNotice(latestUserId: String?) =
+        notices.lastOrNull()?.takeIf { it.id == pendingId && it.latestUserId == latestUserId }
+
+    fun cachedModelRequiringConfirmation(
+        previous: Selection, next: Selection, latestUserId: String?, hasEarlierMessages: Boolean,
+    ): Selection? {
+        if (latestUserId == null && !hasEarlierMessages || previous.matches(next)) return null
+        val cached = pendingNotice(latestUserId)?.previous ?: previous
+        return cached.takeUnless { it.matches(next) }
+    }
+
     fun record(previous: Selection, next: Selection, afterOrdinal: String, latestUserId: String?): RemoteLocalModelChanges {
         if (previous.matches(next)) return this
-        val pending = notices.lastOrNull()?.takeIf { it.id == pendingId && it.latestUserId == latestUserId }
+        val pending = pendingNotice(latestUserId)
         val original = pending?.previous ?: previous
         val remaining = if (pending == null) notices else notices.dropLast(1)
         if (original.matches(next)) return RemoteLocalModelChanges(remaining)

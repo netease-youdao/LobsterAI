@@ -23,22 +23,39 @@ export interface ModelIdentity { ref:string; source:string; name:string }
 export interface ModelChange { id:string; previous:ModelIdentity; next:ModelIdentity; after:string; user:string }
 export interface ModelChanges { notices:ModelChange[]; pending:string }
 function same(a:ModelIdentity,b:ModelIdentity):boolean { return a.ref === b.ref && a.source === b.source; }
-export function recordModelChange(state:ModelChanges,previous:ModelIdentity,next:ModelIdentity,messages:ConversationMessage[],id:string):ModelChanges {
-  if (same(previous,next)) { return state; }
+interface ModelChangeAnchor { after:string; user:string; pending?:ModelChange }
+function modelChangeAnchor(state:ModelChanges,messages:ConversationMessage[]):ModelChangeAnchor {
   let after = '', user = '', userOrdinal = '';
   for (const message of messages) {
     const ordinal = message.displayOrdinal ?? message.ordinal;
     if (!ordinal || !/^\d+$/.test(ordinal)) { continue; }
     if (!after || compareRevision(ordinal,after) > 0) { after = ordinal; }
-    if (message.role === 'user' && (!userOrdinal || compareRevision(ordinal,userOrdinal) > 0)) { userOrdinal = ordinal; user = message.messageId; }
+    if (message.type !== 'reference' && message.role === 'user' && (!userOrdinal || compareRevision(ordinal,userOrdinal) > 0)) {
+      userOrdinal = ordinal;
+      user = message.messageId;
+    }
   }
-  if (!after) { return state; }
   const last = state.notices[state.notices.length-1];
-  const replace = !!last && last.id === state.pending && last.user === user;
-  const original = replace ? last.previous : previous;
-  const notices = replace ? state.notices.slice(0,-1) : state.notices.slice();
+  return {after,user,pending:last && last.id === state.pending && last.user === user ? last : undefined};
+}
+
+export function cachedModelRequiringConfirmation(state:ModelChanges, previous:ModelIdentity, next:ModelIdentity,
+  messages:ConversationMessage[], hasEarlierMessages:boolean):ModelIdentity | undefined {
+  if (same(previous,next)) return undefined;
+  const anchor = modelChangeAnchor(state,messages);
+  if (!anchor.user && !hasEarlierMessages) return undefined;
+  const cached = anchor.pending?.previous ?? previous;
+  return same(cached,next) ? undefined : cached;
+}
+
+export function recordModelChange(state:ModelChanges,previous:ModelIdentity,next:ModelIdentity,messages:ConversationMessage[],id:string):ModelChanges {
+  if (same(previous,next)) { return state; }
+  const anchor = modelChangeAnchor(state,messages);
+  if (!anchor.after) { return state; }
+  const original = anchor.pending?.previous ?? previous;
+  const notices = anchor.pending ? state.notices.slice(0,-1) : state.notices.slice();
   if (same(original,next)) { return {notices,pending:''}; }
-  notices.push({id,previous:original,next,after:replace ? last.after : after,user});
+  notices.push({id,previous:original,next,after:anchor.pending?.after ?? anchor.after,user:anchor.user});
   return {notices,pending:id};
 }
 

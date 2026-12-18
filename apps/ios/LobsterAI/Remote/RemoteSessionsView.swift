@@ -1424,9 +1424,11 @@ private struct RemoteConversationDetail: View {
                         viewModel: self.viewModel,
                         device: device,
                         session: self.currentSession,
+                        modelChanges: self.localModelChanges,
                         dismiss: { self.isModelPickerPresented = false },
                         didSelect: self.recordModelChange
                     )
+                    .id(self.currentSession.sessionId)
                 }
             }
             .sheet(item: self.$permissionTarget) { target in
@@ -4856,11 +4858,21 @@ private struct RemoteModelTipShape: Shape {
 }
 
 private struct RemoteSessionModelPicker: View {
+    private struct PendingSwitch: Identifiable {
+        let id = UUID()
+        let cached: RemoteLocalModelChanges.Selection
+        let next: RemoteLocalModelChanges.Selection
+    }
+
     @ObservedObject var viewModel: RemoteSessionsViewModel
     let device: RemoteDesktopDevice
     let session: RemoteSessionSummary
+    let modelChanges: RemoteLocalModelChanges
     let dismiss: () -> Void
     let didSelect: (RemoteLocalModelChanges.Selection, RemoteLocalModelChanges.Selection) -> Void
+    @AppStorage("lobsterai.skip-model-switch-confirm") private var skipConfirmation = false
+    @State private var pendingSwitch: PendingSwitch?
+    @State private var dontAskAgain = false
     @State private var selectedSource: RemoteModelSource
     @State private var draftModelKey: String
     @State private var draftThinkingLevels: [String: String]
@@ -4868,12 +4880,13 @@ private struct RemoteSessionModelPicker: View {
 
     init(
         viewModel: RemoteSessionsViewModel, device: RemoteDesktopDevice,
-        session: RemoteSessionSummary, dismiss: @escaping () -> Void,
+        session: RemoteSessionSummary, modelChanges: RemoteLocalModelChanges, dismiss: @escaping () -> Void,
         didSelect: @escaping (RemoteLocalModelChanges.Selection, RemoteLocalModelChanges.Selection) -> Void
     ) {
         self.viewModel = viewModel
         self.device = device
         self.session = session
+        self.modelChanges = modelChanges
         self.dismiss = dismiss
         self.didSelect = didSelect
         let selectedKey = viewModel.selectedSessionModelKey(sessionId: session.sessionId)
@@ -4903,9 +4916,22 @@ private struct RemoteSessionModelPicker: View {
             thinkingEnabledBinding: thinkingEnabledBinding(for:),
             effectiveThinkingLevel: effectiveThinkingLevel(for:),
             selectThinking: selectThinking(_:for:),
-            done: commitAndDismiss,
+            done: requestSwitch,
             canConfirm: draftModelKey == "__keep_session__" || models.contains(where: { $0.id == draftModelKey && $0.available })
         )
+        .lobsterAlert(item: $pendingSwitch) { change in
+            var alert = LobsterAlert(
+                title: Text(L10n.text("remote.model.switch.title")),
+                message: Text(L10n.text("remote.model.switch.message", change.cached.name, change.next.name)),
+                primaryButton: .default(Text(L10n.text("remote.model.switch.confirm"))) {
+                    commitAndDismiss(rememberChoice: dontAskAgain)
+                },
+                secondaryButton: .cancel(action: dismiss)
+            )
+            alert.usesLeadingTextAlignment = true
+            alert.checkbox = (Text(L10n.text("remote.model.switch.skip")), $dontAskAgain)
+            return alert
+        }
     }
 
     private var models: [RemoteModelCatalogItem] { viewModel.modelPickerItems(on: device) }
@@ -4939,6 +4965,9 @@ private struct RemoteSessionModelPicker: View {
     }
 
     private func isSelected(modelKey: String) -> Bool {
+        if pendingSwitch != nil {
+            return viewModel.effectiveSessionModel(for: session, on: device)?.id == modelKey
+        }
         if draftModelKey == modelKey { return true }
         guard draftModelKey == "__keep_session__" else { return false }
         return RemoteInputModelSelection.effectiveSessionModel(
@@ -4965,8 +4994,25 @@ private struct RemoteSessionModelPicker: View {
         return .init(modelRef: model.modelRef, source: model.source.rawValue, name: model.displayName)
     }
 
-    private func commitAndDismiss() {
+    private func requestSwitch() {
+        if !skipConfirmation, let cache = viewModel.detail, cache.session.sessionId == session.sessionId,
+           viewModel.effectiveSessionModel(for: session, on: device) != nil,
+           let previous = selection(for: viewModel.selectedSessionModelKey(sessionId: session.sessionId)),
+           let next = selection(for: draftModelKey),
+           let cached = modelChanges.cachedModelRequiringConfirmation(
+               previous: previous, next: next,
+               latestUserID: RemoteActivityPresentation.latestUserMessage(in: cache.messages)?.messageId,
+               hasEarlierMessages: cache.messagesBeforeCursor != nil
+           ) {
+            pendingSwitch = PendingSwitch(cached: cached, next: next)
+            return
+        }
+        commitAndDismiss(rememberChoice: false)
+    }
+
+    private func commitAndDismiss(rememberChoice: Bool) {
         guard draftModelKey == "__keep_session__" || viewModel.availableModels(on: device).contains(where: { $0.id == draftModelKey }) else { return }
+        if rememberChoice { skipConfirmation = true }
         let previous = selection(for: viewModel.selectedSessionModelKey(sessionId: session.sessionId))
         let next = selection(for: draftModelKey)
         viewModel.selectSessionModel(draftModelKey, sessionId: session.sessionId, device: device)

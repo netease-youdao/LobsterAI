@@ -1531,6 +1531,10 @@
 
 
 "remote.model.change.pending" = "模型已从 %@ 更改为 %@";
+"remote.model.switch.title" = "切换模型？";
+"remote.model.switch.message" = "此会话已为 %@ 缓存。切换到 %@ 后，LobsterAI 会在您发送下一条消息时重新读取整个会话，这会消耗更多用量。";
+"remote.model.switch.skip" = "不再询问";
+"remote.model.switch.confirm" = "切换模型";
 
 "修改内容" = "修改内容";
 
