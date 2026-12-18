@@ -222,6 +222,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const continuationNotices = new Map();
   let policyName, expectedNotice, expectedJobNotice, expectedContinuation;
   let policyNoticeInTurn = false;
+  let localOnlyNoticeInTurn = false;
+  const pendingPolicyMessages = new Set();
   const activeChildren = new Set();
   const queuedSettlements = new Map();
   const queuedRelays = new Map();
@@ -291,10 +293,19 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
         return;
       }
     }
-    if (policyNotices.has(message.id)) {
-      if (matchesPolicyNotice(message, policyNotices.get(message.id))) {
+    const policy = policyNotices.get(message.id);
+    if (policy) {
+      if (matchesPolicyNotice(message, policy.text)) {
         policyNoticeInTurn = true;
-        return;
+        if (!policy.idle) localOnlyNoticeInTurn = true;
+        if (inboxTarget === 'next-step' && !pendingPolicyMessages.has(message.id)) {
+          pendingPolicyMessages.add(message.id);
+          return;
+        }
+        if (!inboxTarget && pendingPolicyMessages.delete(message.id)) {
+          policyNotices.delete(message.id);
+          return;
+        }
       }
       sharedTurn = true;
       foreignInput = true;
@@ -302,7 +313,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     }
     if (jobNotices.has(message.id)) {
       if (matchesJobNotice(message, jobNotices.get(message.id))) {
-        policyNoticeInTurn = true;
+        localOnlyNoticeInTurn = true;
         return;
       }
       sharedTurn = true;
@@ -369,7 +380,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     }
     if (!inherited && expectedNotice && expectedNotice.seq === seq && type === 'agent/inbox/spliced' && data.target === 'next-step'
       && !data.removedCount && data.inserted?.length === 1 && matchesPolicyNotice(data.inserted[0], expectedNotice.text)) {
-      policyNotices.set(data.inserted[0].id, expectedNotice.text);
+      const id = data.inserted[0].id;
+      if (!inheritedIds.has(id) && !policyNotices.has(id)) {
+        policyNotices.set(id, { text: expectedNotice.text, idle: openTurn === null });
+      }
     }
     expectedNotice = undefined;
     if (!inherited && expectedJobNotice && expectedJobNotice.seq === seq && type === 'agent/inbox/spliced'
@@ -526,6 +540,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       claimedSteers.clear();
       onlyLinkedSteps = true;
       policyNoticeInTurn = false;
+      localOnlyNoticeInTurn = false;
+      pendingPolicyMessages.clear();
       sharedTurn = false;
       foreignInput = false;
       consumedOwnMessage = false;
@@ -587,7 +603,13 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   }
   const queued = [...queues['next-turn'], ...queues['next-step']];
   const pending = queued.filter(owns);
-  const interactionOwned = !!interaction && !policyNoticeInTurn && (interaction.childId
+  // An idle preset switch contributes only a fixed notice to the next prompt.
+  // Require its complete inbox/message pair and the original root input before
+  // attributing a pending call. Background jobs and mid-turn switches stay local.
+  const restrictedNotice = policyNoticeInTurn || localOnlyNoticeInTurn;
+  const interactionOwned = !!interaction && !localOnlyNoticeInTurn
+    && (!policyNoticeInTurn || !interaction.childId && consumedOwnMessage && pendingPolicyMessages.size === 0)
+    && (interaction.childId
     ? !ambiguousChildren && !sharedTurn && !externalChildren.has(interaction.childId) && activeChildren.has(interaction.childId) && status === 'running'
     : !ambiguousChildren && openTurn !== null && ownedTurn === openTurn && !sharedTurn && !!interaction.callId
       && pendingCalls.get(interaction.callId) === interaction.toolName);
@@ -596,7 +618,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const localSteps = linkedStepTurn();
   const localTurn = desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
     && (ownedTurn === openTurn || consumedLocalSteer) && (!sharedTurn || !turnChildren.size || localSteps);
-  const mayCancelChildren = (!policyNoticeInTurn || localTurn) && !ambiguousChildren && (!sharedTurn || desktopStop && localSteps)
+  const mayCancelChildren = (!restrictedNotice || localTurn) && !ambiguousChildren && (!sharedTurn || desktopStop && localSteps)
     && (openTurn === null || openTurn === ownedTurn)
     && !queued.some(message => !attestedContext(message, passiveIds, originalInputs)
       && !isVerifiedContinuation(message, continuationNotices)
@@ -619,7 +641,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       ? [...turnForeignSources] : undefined;
   return { status: finalStatus, accepted, ...(resolvedUnknownReason ? { unknownReason: resolvedUnknownReason } : {}), ...(resolvedForeignSources ? { foreignSourceKinds: resolvedForeignSources } : {}), ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
     hasActiveRun: openTurn !== null || queued.length > 0 || activeChildren.size > 0,
-    canCancel: (localTurn || !policyNoticeInTurn && !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
+    canCancel: (localTurn || !restrictedNotice && !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
       && (!activeChildren.size || mayCancelChildren && ![...activeChildren].some(id => externalChildren.has(id))),
     cancellableChildren: mayCancelChildren ? [...activeChildren].filter(id => !externalChildren.has(id)) : [],
     ...(stoppedNotices ? { _stoppedNotices: queued } : {}),
