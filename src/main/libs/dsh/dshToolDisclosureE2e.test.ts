@@ -876,7 +876,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed direct
   await expect(tool.execute(args, exec)).rejects.toThrow('Bash working directory changed after approval');
 });
 
-test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox escalation for mobile approval and executes once approved', async () => {
+test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermissionPreset.ReadOnly])(
+  'real owner host exposes attested write sandbox escalation for mobile approval under %s', async preset => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-approval-'));
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-outside-'));
   const targetFile = path.join(outsideDir, 'lobster_write_probe.md');
@@ -886,7 +887,9 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox es
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
       const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Done'));
+      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool' || !JSON.stringify(body.messages).includes('Write probe file.')) {
+        return sendSseChunks(res, makeFinalTextSse('Done'));
+      }
       sendSseChunks(res, makeToolCallSse('write-call', 'write', {
         file_path: targetFile,
         content,
@@ -920,22 +923,33 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox es
       }],
     });
     const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
-    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    if (preset === DshPermissionPreset.ReadOnly) {
+      await manager.setPermissionPreset(DshPermissionPreset.FullAccess, sessionId, () => {}, true);
+      const previous = { sessionId, requestId: 'previous' };
+      await client.promptSession({ ...previous, content: [{ type: 'text', text: 'Prepare.' }], mode: 'queue' });
+      await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, previous)).status,
+        { timeout: 15_000 }).toBe('succeeded');
+    }
+    await manager.setPermissionPreset(preset, sessionId, () => {}, true);
     await manager.bindSessionContext({
       sessionId,
       agentId: 'main',
       coworkSessionId: 'cw',
       remoteRequestId: 'turn',
-      permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      permissionPreset: preset,
       remoteAllowedAgentIds: [],
     });
-    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
     const question = Promise.withResolvers<DshWaterfallEvent>();
     const answer = Promise.withResolvers<DshWaterfallOutcome>();
     client.onWaterfall('approval/request', event => { question.resolve(event); return answer.promise; });
     await client.promptSession({ sessionId, requestId: 'turn', content: [{ type: 'text', text: 'Write probe file.' }], mode: 'queue' });
     const event = await question.promise;
     expect(event.request.callId).toBe('write-call');
+    expect(await client.callOps(DshOpsAction.InspectRemoteTurn, {
+      sessionId, requestId: 'turn', interaction: { toolName: 'write', callId: event.request.callId },
+    })).toMatchObject({ interactionOwned: true });
+    expect(fs.existsSync(targetFile)).toBe(false);
     const proof = manager.consumeApprovalCallContext('write-call');
     expect(proof).toMatchObject({
       nativeSessionId: sessionId,

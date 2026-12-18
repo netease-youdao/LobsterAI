@@ -740,6 +740,17 @@ test('a verified approval policy notice preserves the request outcome and allows
   expect(inspectRemoteTurn(events, 0, 'scheduled')).toMatchObject({ canCancel: false });
   const shell = row(10, 'tool/call', { name: 'bash', callId: 'feishu-command' });
   const journal = [...events, shell];
+  const interaction = { toolName: 'bash', callId: 'feishu-command' };
+  const ownsCall = (rows: typeof journal) => inspectRemoteTurn(rows, 0, 'scheduled', undefined, interaction).interactionOwned;
+  expect(ownsCall(journal)).toBe(true);
+  expect(ownsCall([...journal, row(11, 'tool/result', { callId: interaction.callId })])).toBe(false);
+  expect(ownsCall(journal.filter(event => event.seq !== 7))).toBe(false);
+  expect(ownsCall(journal.filter(event => event.seq !== 8))).toBe(false);
+  expect(ownsCall([...journal, row(11, 'user/message', notice)])).toBe(false);
+  const midTurn = [policy(0, 'ask'), inbox(1, [input('scheduled')]), start(2, 1), inbox(3, [], 1),
+    row(4, 'user/message', input('scheduled')), policy(5, 'never'), step(6, [notice]), step(7, [], 1),
+    row(8, 'user/message', notice), events[9], shell];
+  expect(ownsCall(midTurn)).toBe(false);
   const cancel = vi.fn(() => journal.push(row(11, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })));
   const agent = { session: { inheritedEventCount: 0, snapshotEvents: () => journal }, cancel };
   const context = { get: () => ({ get: () => agent }) };
@@ -756,6 +767,7 @@ test('a verified approval policy notice preserves the request outcome and allows
     [...events.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'another request' }] }]), ...events.slice(3)],
     [...events, row(10, 'user/message', input('unrelated'))],
   ]) {
+    expect(ownsCall([...untrusted, row(11, 'tool/call', shell.data)])).toBe(false);
     expect(inspectRemoteTurn(untrusted, 0, 'scheduled', undefined, undefined, undefined, true).canCancel).toBe(false);
     expect(inspectRemoteTurn([...untrusted, end(11, 1)], 0, 'scheduled', -1)).toMatchObject({ status: 'unknown', records: [] });
   }
