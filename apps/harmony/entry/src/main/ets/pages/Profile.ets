@@ -509,7 +509,7 @@ struct Profile {
       Image(icon).width(16).height(16)
       Text(label).fontSize(14).lineHeight('20fp').fontWeight(500).fontColor($r('app.color.ink'))
     }.width(this.fontScale >= 1.4 ? '100%' : 'calc(50% - 5vp)').constraintSize({minHeight:48})
-      .justifyContent(FlexAlign.Center).backgroundColor($r('app.color.profile_canvas')).borderRadius(12)
+      .justifyContent(FlexAlign.Center).backgroundColor($r('app.color.profile_open_source_button')).borderRadius(12)
       .id('about-'+label.toLowerCase()).accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
       .onClick(() => this.openAboutLink(uri))
   }

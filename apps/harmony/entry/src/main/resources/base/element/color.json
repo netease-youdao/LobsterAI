@@ -14,6 +14,7 @@
     { "name": "share_navigation_border", "value": "#E5E5E9" },
     { "name": "share_step_fill", "value": "#EEF0FF" },
     { "name": "profile_canvas", "value": "#F5F6FA" },
+    { "name": "profile_open_source_button", "value": "#1F007AFF" },
     { "name": "table_reader_card", "value": "#FFFFFF" },
     { "name": "table_reader_border", "value": "#E6E8EE" },
     { "name": "table_export_scrim", "value": "#70000000" },

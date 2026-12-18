@@ -159,7 +159,8 @@ internal fun ProfileOpenSourceCard(language: AppLanguage, openLink: (String) -> 
 
 @Composable
 private fun OpenSourceButton(title: String, @DrawableRes icon: Int, tint: Color, modifier: Modifier, onClick: () -> Unit) {
-    Row(modifier.clip(RoundedCornerShape(12.dp)).background(profileCanvas())
+    val background = if (isLobsterInDarkTheme()) profileCanvas() else LobsterColors.SwitchOn.copy(alpha = .12f)
+    Row(modifier.clip(RoundedCornerShape(12.dp)).background(background)
         .clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically) {
