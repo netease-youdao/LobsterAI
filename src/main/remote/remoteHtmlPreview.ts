@@ -103,6 +103,7 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
   const pending = [fileName];
   const isMedia = (name: string): boolean => /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|woff2?|ttf|otf)$/iu.test(name);
   let omittedOptional = false;
+  let hasInlineStyles = false;
   function omit(name: string): void {
     if (isMedia(name)) omittedOptional = true;
     else complete = false;
@@ -132,17 +133,15 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
       if (!/\.(?:html?|css|m?js|svg)$/iu.test(name)) continue;
       const refs = await scanRemoteHtmlSnapshot(name, member, assert);
       if (!refs) { complete = false; continue; }
-      if (name === fileName) base = documentBase(fileName, refs.baseHref);
+      if (refs.omittedVisuals) omittedOptional = true;
+      if (name === fileName) {
+        base = documentBase(fileName, refs.baseHref);
+        hasInlineStyles = Boolean(refs.hasInlineStyles);
+      }
       for (const [from, references] of [[name, refs.fileReferences], [base, refs.documentReferences]] as const) {
         for (const reference of references) {
           const raw = reference.trim();
           if (!raw || /^(?:#|\?|data:)/iu.test(raw)) continue;
-          if (/^(?:https?:)?\/\//iu.test(raw)) {
-            const urlPath = raw.split(/[?#]/u, 1)[0];
-            if (/\.css$/iu.test(urlPath)) omittedOptional = true;
-            else omit(urlPath);
-            continue;
-          }
           const resolved = from === null ? null : relativePath(from, reference);
           if (!resolved || !validName(resolved) || isBlockedStaticPath(root, path.join(root, resolved))) { complete = false; continue; }
           if (names.has(resolved)) continue;
@@ -159,7 +158,7 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
       }
     }
     const watch = { names: [...stamps.keys()].sort(), signature: watchSignature(stamps), mode };
-    const hasStyles = [...files.keys()].some(name => /\.css$/iu.test(name));
+    const hasStyles = hasInlineStyles || [...files.keys()].some(name => /\.css$/iu.test(name));
     if (!complete || files.size < 2 || (omittedOptional && !hasStyles)) return { watch };
     assert();
     const entries = [...files.keys()].sort().map(name => ({ name, snapshot: files.get(name)! }));
@@ -167,7 +166,7 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
     if (!bundle && hasStyles) {
       // ZIP headers can push otherwise fitting snapshots over the limit.
       const required = entries.filter(entry => !isMedia(entry.name));
-      if (required.length < entries.length) {
+      if (required.length > 1 && required.length < entries.length) {
         bundle = await sealRemoteHtmlBundle(context.cacheRoot, context.owner, required, budget, assert);
       }
     }
