@@ -36,8 +36,7 @@ type Deps = {
   ready: () => boolean;
   emit: <K extends keyof CoworkRuntimeEvents>(event: K, ...args: Parameters<CoworkRuntimeEvents[K]>) => void;
 };
-const REMOTE_APPROVAL_TTL_MS = 60 * 60_000;
-const QUESTION_TTL_MS = 15 * 60_000;
+const REMOTE_INTERACTION_TTL_MS = 60 * 60_000;
 const CANONICAL_QUESTION_ID = /^[a-z][a-z0-9_]*$/u;
 const receiptKey = (id: string) => `dshDecisionReceipt:${id}`;
 
@@ -488,7 +487,7 @@ export class DshRemoteInteractions {
           } : {}),
           ...(item.nativeApproval?.workspaceDeletion ? { deletionFingerprint: item.nativeApproval.workspaceDeletion.fingerprint } : {}),
         },
-        createdAtMs: now, expiresAtMs: now + REMOTE_APPROVAL_TTL_MS,
+        createdAtMs: now, expiresAtMs: now + REMOTE_INTERACTION_TTL_MS,
       });
       if (!state) return false;
       request.approval = state;
@@ -505,7 +504,7 @@ export class DshRemoteInteractions {
       const { items, rawIdByWireId } = normalized;
       wireIdByRawId = normalized.wireIdByRawId;
       const state = this.questions.register({
-        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, remoteOnlyExpiry: true, questions: items,
+        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + REMOTE_INTERACTION_TTL_MS, remoteOnlyExpiry: true, questions: items,
         resolve: async (response, submissionId) => {
           const answers = items.map(q => {
             const values = response.answers[q.questionId] ?? [];

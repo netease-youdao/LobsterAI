@@ -350,7 +350,28 @@ test.each([
   expect(live.request.approval?.remoteAllowed).toBe(allowed);
 });
 
-test('mobile approval lasts one hour while questions still expire after 15 minutes', () => {
+test.each([false, true])('mobile answers at 59 minutes apply once unless cancelled (cancelled: %s)', async cancelled => {
+  const { decisions, live, delivery, resolve } = setup();
+  live.request.toolInput = { questions: [{ id: 'choice', question: 'Pick one?', options: [{ label: 'A' }] }] };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const state = decisions.questions.getState('req')!;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 59 * 60_000);
+  onTestFinished(() => clock.mockRestore());
+  decisions.expire();
+  expect(decisions.questions.getState('req')?.remoteAllowed).toBe(true);
+  if (cancelled) decisions.cancel(live.request.requestId);
+  const answer = (submissionId: string) => decisions.submitQuestion(state.questionId,
+    { behavior: 'allow', updatedInput: { answers: { choice: ['A'] } } },
+    { source: 'mobile', submissionId, expectedVersion: state.questionVersion,
+      operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  const first = answer('first');
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await first).kind).toBe(cancelled ? 'known_not_applied' : 'confirmed');
+  expect((await answer('second')).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+});
+
+test('mobile approvals and questions both expire after one hour', () => {
   const start = Date.now();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
   try {
@@ -359,21 +380,21 @@ test('mobile approval lasts one hour while questions still expire after 15 minut
     question.live.request.toolInput = { questions: [{ id: 'choice', question: 'Pick one?' }] };
     expect(approval.decisions.register(approval.live, 'approval', 'turn')).toBe(true);
     expect(question.decisions.register(question.live, 'user-questions', 'turn')).toBe(true);
-    const questionDeadline = start + 15 * 60_000;
-    const approvalDeadline = start + 60 * 60_000;
-    expect(Date.parse(question.decisions.questions.getState('req')!.expiresAt)).toBe(questionDeadline);
-    expect(Date.parse(approval.decisions.approvals.getState('req')!.expiresAt!)).toBe(approvalDeadline);
+    const deadline = start + 60 * 60_000;
+    expect(Date.parse(question.decisions.questions.getState('req')!.expiresAt)).toBe(deadline);
+    expect(Date.parse(approval.decisions.approvals.getState('req')!.expiresAt!)).toBe(deadline);
 
-    clock.mockReturnValue(questionDeadline);
+    clock.mockReturnValue(deadline - 1);
     question.decisions.expire();
     approval.decisions.expire();
-    expect(question.decisions.questions.getState('req')?.requiresLocalAction).toBe(true);
+    expect(question.decisions.questions.getState('req')?.remoteAllowed).toBe(true);
     expect(approval.decisions.approvals.getState('req')?.remoteAllowed).toBe(true);
-    clock.mockReturnValue(approvalDeadline - 1);
+    clock.mockReturnValue(deadline);
+    question.decisions.expire();
     approval.decisions.expire();
-    expect(approval.decisions.approvals.getState('req')?.remoteAllowed).toBe(true);
-    clock.mockReturnValue(approvalDeadline);
-    approval.decisions.expire();
+    expect(question.decisions.questions.getState('req')).toMatchObject({
+      status: 'pending', remoteAllowed: false, requiresLocalAction: true,
+    });
     expect(approval.decisions.approvals.getState('req')).toMatchObject({
       status: 'pending', remoteAllowed: false, requiresLocalAction: true,
     });
