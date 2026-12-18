@@ -1424,9 +1424,11 @@ private struct RemoteConversationDetail: View {
                         viewModel: self.viewModel,
                         device: device,
                         session: self.currentSession,
+                        modelChanges: self.localModelChanges,
                         dismiss: { self.isModelPickerPresented = false },
                         didSelect: self.recordModelChange
                     )
+                    .id(self.currentSession.sessionId)
                 }
             }
             .sheet(item: self.$permissionTarget) { target in
@@ -3033,6 +3035,7 @@ private struct RemoteConversationDetail: View {
             .buttonStyle(PlainButtonStyle())
             .accessibility(label: Text(L10n.source("查看图片")))
         } else {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             let label = VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     if let iconStyle = attachment.userAttachmentIconStyle {
@@ -3068,6 +3071,11 @@ private struct RemoteConversationDetail: View {
                         .padding(.leading, 22)
                 }
             }
+            .padding(10)
+            .frame(minHeight: 44)
+            .background(shape.fill(Color(dynamicLight: 0xFFFFFF, dark: 0x383C49)))
+            .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+            .contentShape(shape)
             Group {
                 if attachment.type == "attachment",
                    attachment.mimeType?.hasPrefix("image/") != true,
@@ -3084,7 +3092,6 @@ private struct RemoteConversationDetail: View {
                     label
                 }
             }
-            .padding(.vertical, 2)
             .onAppear {
                 viewModel.loadAttachmentImage(
                     attachment,
@@ -3230,10 +3237,13 @@ private struct RemoteConversationDetail: View {
     }
 
     private func artifactCards(
-        _ values: [RemoteContentBlock],
+        _ blocks: [RemoteContentBlock],
         messageIDs: Set<String> = [],
         trailingReplyTexts: [String] = []
     ) -> some View {
+        let values = RemoteConversationArtifacts.cards(
+            blocks, sessionId: currentSession.sessionId, messageIDs: messageIDs, manifests: viewModel.artifacts
+        )
         let byID = Dictionary(values.map { ($0.artifactId ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { remoteDeliverableItem(for: $0, messageIDs: messageIDs) }
         return ConversationDeliverablesSection(
@@ -4738,6 +4748,39 @@ private struct RemoteModelChangeNotice: View {
     let nextName: String
     let showsExplanation: Bool
     let dismiss: () -> Void
+    @State private var showsHint = false
+
+    @ViewBuilder private var infoButton: some View {
+        let hint = L10n.text("remote.model.change.hint")
+        let button = Button {
+            showsHint = true
+        } label: {
+            LobsterIcon(.infoCircle, size: 14)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(hint))
+        .accessibilityIdentifier("remote.model.change.info")
+
+        if #available(iOS 16.4, *) {
+            button.popover(isPresented: $showsHint, arrowEdge: .bottom) {
+                Text(hint)
+                    .lobsterFont(.secondaryBody)
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 280)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            button.alert(L10n.text("remote.model.change.pending", previousName, nextName), isPresented: $showsHint) {
+                Button(L10n.text("common.confirm"), role: .cancel) {}
+            } message: {
+                Text(hint)
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -4781,10 +4824,9 @@ private struct RemoteModelChangeNotice: View {
                     .lobsterFont(.caption)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                LobsterIcon(.infoCircle, size: 14)
-                    .accessibilityHidden(false)
-                    .accessibilityLabel(Text(L10n.text("remote.model.change.hint")))
-                    .accessibilityIdentifier("remote.model.change.info")
+                infoButton
+                    .padding(.horizontal, -15)
+                    .padding(.vertical, -8)
                 Rectangle().fill(LobsterTheme.Colors.subtleBorder)
                     .frame(minWidth: 12, maxWidth: 28, maxHeight: 1)
                     .accessibilityHidden(true)
@@ -4819,11 +4861,21 @@ private struct RemoteModelTipShape: Shape {
 }
 
 private struct RemoteSessionModelPicker: View {
+    private struct PendingSwitch: Identifiable {
+        let id = UUID()
+        let cached: RemoteLocalModelChanges.Selection
+        let next: RemoteLocalModelChanges.Selection
+    }
+
     @ObservedObject var viewModel: RemoteSessionsViewModel
     let device: RemoteDesktopDevice
     let session: RemoteSessionSummary
+    let modelChanges: RemoteLocalModelChanges
     let dismiss: () -> Void
     let didSelect: (RemoteLocalModelChanges.Selection, RemoteLocalModelChanges.Selection) -> Void
+    @AppStorage("lobsterai.skip-model-switch-confirm") private var skipConfirmation = false
+    @State private var pendingSwitch: PendingSwitch?
+    @State private var dontAskAgain = false
     @State private var selectedSource: RemoteModelSource
     @State private var draftModelKey: String
     @State private var draftThinkingLevels: [String: String]
@@ -4831,12 +4883,13 @@ private struct RemoteSessionModelPicker: View {
 
     init(
         viewModel: RemoteSessionsViewModel, device: RemoteDesktopDevice,
-        session: RemoteSessionSummary, dismiss: @escaping () -> Void,
+        session: RemoteSessionSummary, modelChanges: RemoteLocalModelChanges, dismiss: @escaping () -> Void,
         didSelect: @escaping (RemoteLocalModelChanges.Selection, RemoteLocalModelChanges.Selection) -> Void
     ) {
         self.viewModel = viewModel
         self.device = device
         self.session = session
+        self.modelChanges = modelChanges
         self.dismiss = dismiss
         self.didSelect = didSelect
         let selectedKey = viewModel.selectedSessionModelKey(sessionId: session.sessionId)
@@ -4866,9 +4919,22 @@ private struct RemoteSessionModelPicker: View {
             thinkingEnabledBinding: thinkingEnabledBinding(for:),
             effectiveThinkingLevel: effectiveThinkingLevel(for:),
             selectThinking: selectThinking(_:for:),
-            done: commitAndDismiss,
+            done: requestSwitch,
             canConfirm: draftModelKey == "__keep_session__" || models.contains(where: { $0.id == draftModelKey && $0.available })
         )
+        .lobsterAlert(item: $pendingSwitch) { change in
+            var alert = LobsterAlert(
+                title: Text(L10n.text("remote.model.switch.title")),
+                message: Text(L10n.text("remote.model.switch.message", change.cached.name, change.next.name)),
+                primaryButton: .default(Text(L10n.text("remote.model.switch.confirm"))) {
+                    commitAndDismiss(rememberChoice: dontAskAgain)
+                },
+                secondaryButton: .cancel(action: dismiss)
+            )
+            alert.usesLeadingTextAlignment = true
+            alert.checkbox = (Text(L10n.text("remote.model.switch.skip")), $dontAskAgain)
+            return alert
+        }
     }
 
     private var models: [RemoteModelCatalogItem] { viewModel.modelPickerItems(on: device) }
@@ -4902,6 +4968,9 @@ private struct RemoteSessionModelPicker: View {
     }
 
     private func isSelected(modelKey: String) -> Bool {
+        if pendingSwitch != nil {
+            return viewModel.effectiveSessionModel(for: session, on: device)?.id == modelKey
+        }
         if draftModelKey == modelKey { return true }
         guard draftModelKey == "__keep_session__" else { return false }
         return RemoteInputModelSelection.effectiveSessionModel(
@@ -4928,8 +4997,25 @@ private struct RemoteSessionModelPicker: View {
         return .init(modelRef: model.modelRef, source: model.source.rawValue, name: model.displayName)
     }
 
-    private func commitAndDismiss() {
+    private func requestSwitch() {
+        if !skipConfirmation, let cache = viewModel.detail, cache.session.sessionId == session.sessionId,
+           viewModel.effectiveSessionModel(for: session, on: device) != nil,
+           let previous = selection(for: viewModel.selectedSessionModelKey(sessionId: session.sessionId)),
+           let next = selection(for: draftModelKey),
+           let cached = modelChanges.cachedModelRequiringConfirmation(
+               previous: previous, next: next,
+               latestUserID: RemoteActivityPresentation.latestUserMessage(in: cache.messages)?.messageId,
+               hasEarlierMessages: cache.messagesBeforeCursor != nil
+           ) {
+            pendingSwitch = PendingSwitch(cached: cached, next: next)
+            return
+        }
+        commitAndDismiss(rememberChoice: false)
+    }
+
+    private func commitAndDismiss(rememberChoice: Bool) {
         guard draftModelKey == "__keep_session__" || viewModel.availableModels(on: device).contains(where: { $0.id == draftModelKey }) else { return }
+        if rememberChoice { skipConfirmation = true }
         let previous = selection(for: viewModel.selectedSessionModelKey(sessionId: session.sessionId))
         let next = selection(for: draftModelKey)
         viewModel.selectSessionModel(draftModelKey, sessionId: session.sessionId, device: device)

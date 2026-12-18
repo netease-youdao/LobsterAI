@@ -23,7 +23,7 @@ class ModelPickerParityTest {
   fun all():List<AccessibilityNodeInfo> {if (android.os.Build.VERSION.SDK_INT >= 33) automation.clearCache();return nodes(automation.rootInActiveWindow)}
   fun matches(node: AccessibilityNodeInfo, label: String) =
    node.text?.lines()?.any { it.trim() == label } == true || node.contentDescription?.toString() == label
-  fun click(label: String) {
+  fun click(label: String, beforeClick: (AccessibilityNodeInfo) -> Unit = {}) {
    val deadline = SystemClock.uptimeMillis() + 5000
    var match = all().firstOrNull { matches(it, label) }
    while (match == null && SystemClock.uptimeMillis() < deadline) {
@@ -32,6 +32,7 @@ class ModelPickerParityTest {
    }
    var node = requireNotNull(match) { "Missing '$label' in: " + all().mapNotNull { it.contentDescription ?: it.text } }
    while (!node.isClickable) node = node.parent ?: error(label)
+   beforeClick(node)
    assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
    inst.waitForIdleSync()
    SystemClock.sleep(350)
@@ -121,8 +122,23 @@ class ModelPickerParityTest {
    assertTrue(disabled.performAction(AccessibilityNodeInfo.ACTION_CLICK))
    awaitSwitch(true, high)
    click(strength)
-   click(maximum)
-   awaitSwitch(true, maximum)
+   inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+   awaitSwitch(true, high)
+   val beforeSelection = committedThinking
+   click(strength)
+   click(maximum) { option ->
+    val bounds = android.graphics.Rect().also(option::getBoundsInScreen)
+    val density = activity.resources.displayMetrics.density
+    assertTrue("Effort options must align with the value side of the row: $initialBounds, $bounds",
+        kotlin.math.abs(bounds.right - initialBounds.right) <= density * 2)
+    if (activity.resources.configuration.smallestScreenWidthDp < 600) {
+     assertEquals("Phone effort menu width", 240f, bounds.width() / density, 2f)
+    }
+   }
+   val afterSelection = settledSwitch(true, maximum)
+   assertEquals(beforeSelection, committedThinking)
+   val afterBounds = android.graphics.Rect().also(afterSelection::getBoundsInScreen)
+   assertTrue(kotlin.math.abs(initialBounds.top - afterBounds.top) <= context.resources.displayMetrics.density)
    val image=inst.uiAutomation.takeScreenshot()
    File(context.cacheDir,"model-picker-parity.png").outputStream().use {image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()
    click(L10n.source("完成"));assertEquals(models.last().key,committed)

@@ -60,6 +60,16 @@ class RemoteDeviceMenuTest {
         assertEquals(16, place(768, LayoutDirection.Ltr).y)
     }
 
+    @Test fun thinkingOptionsOpenAboveTheSheetAndAlignWithItsInsetValue() {
+        val placement = DeviceMenuPosition(circleInset = 5, margin = 12, anchorGap = 6, trailingInset = 20)
+        val sheet = IntRect(0, 540, 390, 810)
+        fun place(direction: LayoutDirection) = placement.calculatePosition(
+            sheet, IntSize(390, 844), direction, IntSize(240, 120))
+        assertEquals(IntOffset(130, 414), place(LayoutDirection.Ltr))
+        assertEquals(IntOffset(20, 414), place(LayoutDirection.Rtl))
+        assertTrue(placement.opensAbove)
+    }
+
     @Test fun insetWindowUsesActualSafeFrameOriginForBottomAnchor() {
         val placement = DeviceMenuPosition(13, 42) { IntRect(0, 132, 1080, 2274) }
         assertEquals(IntOffset(408, 1693), placement.calculatePosition(IntRect(922, 2116, 1038, 2232),

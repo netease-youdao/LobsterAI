@@ -156,6 +156,7 @@ internal object L10n {
     private val placeholder = Regex("%(?:lld|@)")
 
     private val chinese = mapOf(
+        "profile.logout.progress" to "正在退出...",
         "login.method.other" to "其他登录方式",
         "login.method.employee" to "网易员工登录",
         "login.employee.cancel" to "取消等待登录",
@@ -195,6 +196,7 @@ internal object L10n {
     )
 
     private val english = mapOf(
+        "profile.logout.progress" to "Logging Out...",
         "login.method.other" to "Other sign-in options",
         "login.method.employee" to "NetEase Employee Sign In",
         "login.employee.cancel" to "Cancel Pending Sign-In",
@@ -977,6 +979,10 @@ internal object L10n {
         "选择模型" to "Choose Model",
         "模型已从 %1\$s 更改为 %2\$s" to "Model changed from %1\$s to %2\$s",
         "在对话中途切换模型可能影响回答效果，并增加积分消耗。" to "Switching models during a conversation may affect response quality and increase credit usage.",
+        "切换模型？" to "Switch model?",
+        "此会话已为 %1\$s 缓存。切换到 %2\$s 后，LobsterAI 会在您发送下一条消息时重新读取整个会话，这会消耗更多用量。" to "This conversation is cached for %1\$s. If you switch to %2\$s, LobsterAI will reread the entire conversation when you send your next message. This will increase usage.",
+        "不再询问" to "Don't ask again",
+        "切换模型" to "Switch model",
         "切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。" to "Switching models may invalidate the context cache and increase credit usage. A different context window may require compressing conversation history, which can affect response quality.",
         "模型列表已更新，草稿已保留，请重新选择模型后发送。" to "The model list has changed. Your draft is saved. Select a model again before sending.",
         "思考档位已更新，草稿已保留，请重新选择后发送。" to "The thinking options have changed. Your draft is saved. Select an option again before sending.",

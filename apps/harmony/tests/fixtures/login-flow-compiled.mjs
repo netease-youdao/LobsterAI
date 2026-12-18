@@ -35,7 +35,7 @@ function fixture(accepted = false) {
     return instance;
   }
   const fields = { step: Step.Phone, phone: '10000000000', code:'', error:'', agreed:true,
-    seconds:0, active:true, busy:false, sendingCode:false, challenge:undefined, previewFlow:false, methodsOpen:false, touchGuide:false, readMotionPreference() {},
+    seconds:0, active:true, busy:false, logoutPending:false, sendingCode:false, challenge:undefined, previewFlow:false, methodsOpen:false, touchGuide:false, readMotionPreference() {},
     employeeTarget:false, employeeConfirmation:'', loginLanguage:'zh-Hans', employeeWaiting:false, employeeFailed:false,
     challengeError:'', challengeNumber:'', cooldowns:new LoginCodeCooldowns(), prefix:'86', regionMenuOpen:false, timer:-1, getUIContext: () => ({ getHostContext: () => ({}) }) };
   return { events:analytics.events, flow:component(LoginFlow, fields), page:component(LoginMethod, fields), accountService, Step, state, advance: ms => { now += ms; } };
@@ -130,6 +130,15 @@ test('upstream challenge keeps its origin on cancel or system Back and has indep
     assert.equal(page.step, origin);
     assert.equal(page.challenge, undefined);
   }
+});
+
+test('Back stays on the login page while local logout is pending', () => {
+  const {page, Step} = fixture();
+  page.step = Step.Method;
+  page.logoutPending = true;
+  assert.equal(page.onBackPress(),true);
+  page.logoutPending = false;
+  assert.equal(page.onBackPress(),false);
 });
 
 test('Back closes overlays before leaving pages and clears errors between forms', () => {

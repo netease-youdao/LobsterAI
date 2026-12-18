@@ -54,7 +54,13 @@ export struct MessageAttachmentLabel {
       if (this.file.availability === 'desktop_only' && this.largeText) {
         Row() { this.desktopHint() }.padding({left:22})
       }
-    }.alignItems(HorizontalAlign.Start).padding({top:2,bottom:2}).onAreaChange(() => this.updateScale())
+    }.alignItems(HorizontalAlign.Start)
+      .justifyContent(FlexAlign.Center)
+      .padding(10)
+      .constraintSize({minHeight:44})
+      .backgroundColor($r('app.color.chat_attachment'))
+      .border({width:0.5,color:$r('app.color.border'),radius:12})
+      .onAreaChange(() => this.updateScale())
   }
 
   build() {

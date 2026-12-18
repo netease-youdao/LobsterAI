@@ -17,7 +17,7 @@ import androidx.compose.ui.window.DialogProperties
 
 /** Uses the app's modal surface, scrim and shared indicator, matching iOS deletion feedback. */
 @Composable
-internal fun RemoteSessionDeletionLoadingDialog(label: String) {
+internal fun ModalLoadingDialog(label: String) {
     LobsterDialog(
         onDismissRequest = {},
         properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),

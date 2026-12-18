@@ -16,6 +16,14 @@ test('connection list prioritizes online computers and keeps stable order withou
   assert.equal(rows[0].deviceId,'locked');
   assert.equal(orderedDevices(rows,new Map())[0],ready);
 });
+test('only the current readable computer is pinned, even when offline',()=>{
+  const rows=Object.freeze([offline,ready,unpaired,{...ready,deviceId:'another'}]);
+  const order=selected=>orderedDevices(rows,new Map(),selected).map(d=>d.deviceId);
+  assert.deepEqual(order('another'),['another','ready','unpaired','history']);
+  assert.deepEqual(order('ready'),['ready','another','unpaired','history']);
+  assert.deepEqual(order('history'),['history','ready','another','unpaired']);
+  assert.deepEqual(order('unpaired'),order(''));
+});
 test('transient disconnect follows displayed presence without permitting sends',()=>{
   const rows=[unpaired,offline,ready];
   assert.deepEqual(ids(rows,new Map([['history','online']])),['ready','history','unpaired']);

@@ -21,6 +21,7 @@ enum ProfileEntry: Equatable {
 
 struct ProfileView: View {
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -44,7 +45,6 @@ struct ProfileView: View {
     @State private var activeAlert: ProfileAlert?
     @State private var showLogoutConfirmation = false
     @State private var showClearCacheConfirmation = false
-    @State private var isLoggingOut = false
     @State private var isThemeMenuPresented = false
     @State private var themeRowFrame: CGRect = .zero
     @State private var cacheBreakdown: ProfileCacheBreakdown?
@@ -815,9 +815,7 @@ struct ProfileView: View {
             Button(action: { showLogoutConfirmation = true }) {
                 HStack(spacing: 14) {
                     monochromeSymbolIcon("rectangle.portrait.and.arrow.right")
-                    Text(isLoggingOut
-                        ? L10n.text("profile.logout.progress")
-                        : L10n.text("profile.logout.action"))
+                    Text(L10n.text("profile.logout.action"))
                         .lobsterFont(size: 15, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                     Spacer(minLength: 8)
@@ -835,7 +833,6 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
-            .disabled(isLoggingOut)
 
             if let errorMessage = viewModel.actionErrorMessage {
                 Text(errorMessage)
@@ -1318,7 +1315,10 @@ struct ProfileView: View {
             }
             .lobsterFont(.emphasis)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                colorScheme == .light ? LobsterTheme.Colors.switchOn.opacity(0.12) : LobsterTheme.Colors.secondarySurface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
         }
         .buttonStyle(HomeRecentTaskButtonStyle())
     }
@@ -1374,11 +1374,8 @@ struct ProfileView: View {
     }
 
     private func logout() {
-        guard !isLoggingOut else { return }
-        isLoggingOut = true
         viewModel.setActionError(nil)
         loginClient.logout { result in
-            isLoggingOut = false
             switch result {
             case .success:
                 close()

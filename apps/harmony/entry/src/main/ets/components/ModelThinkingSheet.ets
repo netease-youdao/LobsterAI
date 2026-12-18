@@ -1,6 +1,6 @@
 import { SettingsModel, thinkingLabel } from '../model/AgentSettings';
 import { interfaceText } from '../model/InterfaceText';
-import { glassControl, glassMenu } from './GlassSurface';
+import { glassControl } from './GlassSurface';
 import { SheetIconButton } from './SheetIconButton';
 import { ProfileSwitchVisual } from './ProfileSwitch';
 import { iconTint } from './IconTint';
@@ -33,6 +33,7 @@ export struct ModelThinkingSheet {
   commit:(level:string)=>void = () => {};
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @State level:string = '';
+  @State effortOpen:boolean = false;
   private lastEnabled:string = '';
   private tr(value:string):string { return interfaceText(value,this.language); }
   private options():string[] { return thinkingOptions(this.model); }
@@ -57,6 +58,7 @@ export struct ModelThinkingSheet {
     if (!this.enabledLevels().includes(option)) return;
     this.level = option;
     this.lastEnabled = option;
+    this.effortOpen = false;
   }
   private resetLevel():void {
     // The empty draft removes the explicit override on Done, even if a default is displayed.
@@ -65,9 +67,9 @@ export struct ModelThinkingSheet {
   }
   @Builder
   efforts() {
-    Menu() {
-      ForEach(this.enabledLevels(),(option:string) => {
-        MenuItem() {
+    Scroll() {
+      Column() {
+        ForEach(this.enabledLevels(),(option:string) => {
           Row({space:8}) {
             Column() {
               Text(option === this.model.thinking?.default ? this.tr('%@（默认）').replace('%@',this.tr(thinkingLabel(option))) : this.tr(thinkingLabel(option))).fontSize(16).lineHeight('24fp').fontColor($r('app.color.ink'))
@@ -75,11 +77,12 @@ export struct ModelThinkingSheet {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             if (this.effective(this.level) === option) { Image($r('app.media.device_check')).width(16.8).height(16.8).colorFilter(iconTint($r('app.color.ink'))) }
           }.width('100%').constraintSize({minHeight:48}).padding({left:16,right:16,top:6,bottom:6})
-        }.id('effort-'+option).accessibilitySelected(this.effective(this.level) === option).onClick(() => this.chooseLevel(option))
-      },(option:string) => option)
-    }.width(240).constraintSize({maxWidth:'calc(100% - 24vp)'})
-      .attributeModifier(glassMenu)
-      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:26}).borderRadius(26)
+            .id('effort-'+option).accessibilityRole(AccessibilityRoleType.BUTTON)
+            .accessibilitySelected(this.effective(this.level) === option).onClick(() => this.chooseLevel(option))
+        },(option:string) => option)
+      }.width('100%').padding({top:8,bottom:8})
+    }.width(240).constraintSize({maxWidth:'calc(100% - 24vp)',maxHeight:360})
+      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:26}).borderRadius(26).clip(true)
   }
   build() {
     Column() {
@@ -117,7 +120,7 @@ export struct ModelThinkingSheet {
                 Image($r('app.media.profile_chevrons')).width(12).height(12).colorFilter(iconTint($r('app.color.supporting_icon')))
               }
             }.padding({top:8,bottom:8}).id('effort-options').width('100%').constraintSize({minHeight:56})
-              .accessibilityRole(AccessibilityRoleType.BUTTON).bindMenu(this.efforts(),{placement:Placement.BottomRight,showInSubWindow:false})
+              .accessibilityRole(AccessibilityRoleType.BUTTON).onClick(() => { this.effortOpen = true; })
           }
           if (this.allowReset) {
             Divider().strokeWidth(0.5)
@@ -127,5 +130,11 @@ export struct ModelThinkingSheet {
         }.width('100%').padding({left:20,right:20,top:4,bottom:64})
       }.width('100%').layoutWeight(1).align(Alignment.Top)
     }.width('100%').height('100%')
+      .bindPopup(this.effortOpen,{
+        builder:this.efforts,placement:Placement.TopRight,offset:{x:-20,y:0},targetSpace:6,
+        enableArrow:false,mask:true,autoCancel:true,showInSubWindow:false,radius:26,
+        popupColor:$r('app.color.action_menu_fill'),backgroundBlurStyle:BlurStyle.Thin,
+        onStateChange:event => { this.effortOpen = event.isVisible; }
+      })
   }
 }

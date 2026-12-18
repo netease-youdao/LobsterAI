@@ -1687,7 +1687,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.PROFILE_FEEDBACK -> ProfileFeedbackScreen()
                                 Screen.PROFILE_ABOUT -> ProfileAboutScreen()
                                 Screen.LEGAL_DOCUMENT -> LegalDocumentScreen()
-                                Screen.LOGIN_METHOD -> LoginMethodScreen()
+                                Screen.LOGIN_METHOD -> LogoutCleanupGate { LoginMethodScreen() }
                                 Screen.LOGIN_PHONE -> LoginPhoneScreen()
                                 Screen.LOGIN_CODE -> LoginCodeScreen()
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
@@ -1726,7 +1726,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         }
         if (remoteSessionDeleting) {
-            RemoteSessionDeletionLoadingDialog(t("任务正在删除"))
+            ModalLoadingDialog(t("任务正在删除"))
         }
         if (screen == Screen.LOGIN_PHONE || screen == Screen.LOGIN_CODE) upstreamSms?.let { challenge ->
             LoginSmsDialog(challenge, busy, upstreamSmsError,
@@ -1740,7 +1740,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 onCancel = { showLogoutConfirmation = false },
                 onConfirm = {
                     showLogoutConfirmation = false
-                    AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") { clearSignedInState() }
+                    AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") {
+                        clearSignedInState(manualLogout = true)
+                    }
                     screen = Screen.HOME
                 })
         }
@@ -3008,6 +3010,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         onCommit: (String, String?) -> Unit,
         agentSettings: Boolean = false,
         allowsInheritedOverride: Boolean = false,
+        cachedModelForSwitch: ((RemoteModelCatalogItem) -> String?)? = null,
     ) {
         val pricing = rememberPickerPricing(pricingState)
         val initialModel = (if (initialModelKey == aliasKey) resolvedAliasModel
@@ -3036,24 +3039,40 @@ class MainActivity : AdaptiveOrientationActivity() {
         LaunchedEffect(models) {
             if (models.none { it.key == parameterKey && it.available }) parameterKey = null
         }
-        val largeModelText = LocalConfiguration.current.fontScale >= 1.5f
+        val configuration = LocalConfiguration.current
+        val largeModelText = configuration.fontScale >= 1.5f
         val visibleModels = models.filter { it.isVisibleInPicker }
+        val showsSearch = visibleModels.size >= 4 || search.isNotEmpty()
         val hasCustomModels = visibleModels.any { it.source == RemoteModelSource.CUSTOM }
         val tokens = search.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
         val sourceModels = visibleModels.filter { it.source == (if (hasCustomModels) selectedSource else RemoteModelSource.SUBSCRIPTION) }
-        val activeKey = if (draftModelKey == aliasKey && aliasSelectsResolvedModel) resolvedAliasModel?.key else draftModelKey
+        var pendingSwitch by remember(initialModelKey) { mutableStateOf<PendingModelSwitch?>(null) }
+        val activeKey = if (pendingSwitch != null) initialModel?.key
+            else if (draftModelKey == aliasKey && aliasSelectsResolvedModel) resolvedAliasModel?.key else draftModelKey
         val displayedModels = sourceModels.filter { model -> tokens.all { token ->
             listOfNotNull(model.displayName, model.providerLabel, model.modelId).any { it.contains(token, ignoreCase = true) }
         } }.sortedByDescending { tokens.isEmpty() && it.key == activeKey && it.available }
         val canCommit = (aliasKey != null && draftModelKey == aliasKey && aliasAvailable) ||
             models.any { it.key == draftModelKey && it.available }
-        fun commit(key: String, level: String?) {
+        fun applySelection(key: String, level: String?) {
             val selected = models.firstOrNull { it.key == key }
             AppAnalytics.record(RLogAction.MODEL,
                 "page" to if (aliasKey == "__keep_session__") "conversation" else "new_task",
                 "model_source" to (selected?.source?.name?.lowercase(java.util.Locale.ROOT) ?: "unknown"),
                 "selection_mode" to if (key == "__keep_session__") "keep" else if (key == aliasKey) "inherit" else "selected")
             onCommit(key, level)
+        }
+        fun commit(key: String, level: String?) {
+            val target = models.firstOrNull { it.key == key && it.available }
+            if (target != null && initialModel != null && cachedModelForSwitch != null &&
+                !getSharedPreferences("remote_device_preferences_v1", MODE_PRIVATE).getBoolean(SKIP_MODEL_SWITCH_CONFIRM, false)) {
+                val cached = cachedModelForSwitch(target)
+                if (cached != null) {
+                    pendingSwitch = PendingModelSwitch(cached, target, level)
+                    return
+                }
+            }
+            applySelection(key, level)
         }
         val tabTrack = if (isLobsterInDarkTheme()) Color(0xFF151821) else Color(0xFFF1F2F7)
 
@@ -3063,7 +3082,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                     Spacer(Modifier.size(40.dp, 4.dp).background(modalBorderColor(), CircleShape))
                 }
             }) {
-            Column(Modifier.fillMaxWidth().fillMaxHeight(.94f)) {
+            // Read the sheet window's IME insets. Material already subtracts them from its height.
+            val compactSearch = showsSearch && !largeModelText && configuration.screenWidthDp >= 600 &&
+                configuration.screenWidthDp > configuration.screenHeightDp &&
+                WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            Column(Modifier.fillMaxWidth().fillMaxHeight(if (compactSearch) 1f else .94f)) {
                 if (agentSettings) {
                     val changed = draftModelKey != initialModelKey ||
                         draftThinkingLevels[draftModelKey] != initialThinking || (allowsInheritedOverride && confirmedModel)
@@ -3071,19 +3094,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                         changed && canCommit, onDismiss, iconCancel = true) {
                         if (canCommit) onCommit(draftModelKey, draftThinkingLevels[draftModelKey])
                     }
-                } else {
+                } else if (!compactSearch) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(48.dp),
                         contentAlignment = Alignment.Center) {
                         Text(t("模型"), style = LobsterTypography.NavigationTitle)
                         LobsterSheetCloseButton(t("关闭"), onDismiss, Modifier.align(Alignment.CenterStart))
                     }
                 }
-                if (!largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
-                if (hasCustomModels) {
+                val sourceTabs: @Composable (Modifier) -> Unit = { modifier ->
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-                            .background(tabTrack, CircleShape)
-                            .padding(horizontal = 3.dp),
+                        modifier.background(tabTrack, CircleShape).padding(horizontal = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ModelSourceTab("套餐模型", RemoteModelSource.SUBSCRIPTION, selectedSource,
@@ -3092,12 +3112,25 @@ class MainActivity : AdaptiveOrientationActivity() {
                             Modifier.weight(1f)) { selectedSource = it }
                     }
                 }
+                if (showsSearch && !largeModelText) {
+                    // Keep the text field in the same composition slot as the keyboard opens.
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (compactSearch && !agentSettings) {
+                            LobsterSheetCloseButton(t("关闭"), onDismiss, Modifier.padding(start = 8.dp))
+                        }
+                        Box(Modifier.weight(1f)) { ModelSearchField(search, { search = it }) }
+                        if (compactSearch && hasCustomModels) sourceTabs(Modifier.weight(1f).padding(end = 16.dp))
+                    }
+                }
+                if (!compactSearch && hasCustomModels) {
+                    sourceTabs(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp))
+                }
                 Column(
                     Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
                         .padding(top = if (hasCustomModels) 4.dp else 16.dp,
                             bottom = 24.dp),
                 ) {
-                    if (largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
+                    if (largeModelText && showsSearch) ModelSearchField(search, { search = it })
                     if (tokens.isNotEmpty() && displayedModels.isEmpty()) ModelSearchEmpty { search = "" }
                     else if (tokens.isNotEmpty()) Text(t("搜索结果"), Modifier.padding(horizontal = 20.dp).semantics { heading() },
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
@@ -3154,6 +3187,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         models.firstOrNull { it.key == parameterKey && it.available }?.let { model ->
             var level by remember(model.key, model.thinkingOptions) { mutableStateOf(model.effectiveThinkingLevel(draftThinkingLevels[model.key])) }
             var lastEnabled by remember(model.key) { mutableStateOf(level?.takeUnless { it == "off" } ?: model.preferredEnabledThinkingLevel) }
+            var effortOpen by remember(model.key, model.thinkingOptions) { mutableStateOf(false) }
             LobsterBottomSheet(
                 onDismissRequest = { parameterKey = null },
                 shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
@@ -3188,10 +3222,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (model.enabledThinkingOptions.isNotEmpty() &&
                         (model.enabledThinkingOptions.size > 1 || !model.supportsThinkingToggle)) {
                         if (model.supportsThinkingToggle) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                        ThinkingLevelControl(model, model.effectiveThinkingLevel(level)) {
-                            level = it
-                            lastEnabled = it
-                        }
+                        ThinkingLevelControl(model.effectiveThinkingLevel(level)) { effortOpen = true }
                     }
                     if (agentSettings && model.key == activeKey) {
                         HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
@@ -3201,6 +3232,24 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }, contentAlignment = Alignment.CenterStart) { Text(t("恢复默认")) }
                     }
                 }
+                // Anchor to the sheet, outside the scrolling rows, so opening options keeps both sheets in place.
+                ThinkingLevelMenu(model, model.effectiveThinkingLevel(level), effortOpen, { effortOpen = false }) {
+                    level = it
+                    lastEnabled = it
+                }
+            }
+        }
+        pendingSwitch?.let { change ->
+            RemoteModelSwitchDialog(change, onCancel = onDismiss) { skip ->
+                pendingSwitch = null
+                val target = change.target
+                if (models.none { it.available && it.key == target.key && it.source == target.source }) {
+                    onDismiss()
+                    return@RemoteModelSwitchDialog
+                }
+                if (skip) getSharedPreferences("remote_device_preferences_v1", MODE_PRIVATE)
+                    .edit().putBoolean(SKIP_MODEL_SWITCH_CONFIRM, true).apply()
+                applySelection(target.key, change.thinking)
             }
         }
         models.firstOrNull { it.key == restrictedModelKey && it.isSubscriptionLocked }?.let { model ->
@@ -3345,34 +3394,43 @@ class MainActivity : AdaptiveOrientationActivity() {
     )
 
     @Composable
-    private fun ThinkingLevelControl(model: RemoteModelCatalogItem, current: String?, onSelect: (String) -> Unit) {
-        var expanded by remember(model.key) { mutableStateOf(false) }
+    private fun ThinkingLevelControl(current: String?, onOpen: () -> Unit) {
         val title = L10n.text("modelPicker.params.effort", languageStore.language)
         val value = t(remoteThinkingLevelLabel(current ?: "off"))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) { expanded = true }
-                .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(title, Modifier.weight(1f), style = LobsterTypography.Body)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(value, style = LobsterTypography.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
-                }
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onOpen)
+            .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, Modifier.weight(1f), style = LobsterTypography.Body)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(value, style = LobsterTypography.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
             }
-            LobsterActionMenu(expanded, { expanded = false }) {
-                model.enabledThinkingOptions.forEach { option ->
-                    val name = t(remoteThinkingLevelLabel(option))
-                    val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
-                    DropdownMenuItem(text = {
-                        Column {
-                            Text(label, style = LobsterTypography.Body)
-                            thinkingOptionDescriptions[option]?.let { Text(t(it), style = LobsterTypography.Caption,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                    }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
-                        modifier = Modifier.semantics { selected = current == option },
-                        onClick = { onSelect(option); expanded = false })
-                }
+        }
+    }
+
+    @Composable
+    private fun ThinkingLevelMenu(
+        model: RemoteModelCatalogItem,
+        current: String?,
+        expanded: Boolean,
+        onDismiss: () -> Unit,
+        onSelect: (String) -> Unit,
+    ) {
+        val width = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) 250.dp else 240.dp
+        LobsterActionMenu(expanded, onDismiss, Modifier.width(width),
+            positionProvider = deviceMenuPosition(outsideAnchor = true, trailingInset = 20.dp)) {
+            model.enabledThinkingOptions.forEach { option ->
+                val name = t(remoteThinkingLevelLabel(option))
+                val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
+                DropdownMenuItem(text = {
+                    Column {
+                        Text(label, style = LobsterTypography.Body)
+                        thinkingOptionDescriptions[option]?.let { Text(t(it), style = LobsterTypography.Caption,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
+                    modifier = Modifier.semantics { selected = current == option },
+                    onClick = { onSelect(option); onDismiss() })
             }
         }
     }
@@ -6424,13 +6482,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         }
                                     }
-                                    RemoteDeviceRows(devices, ::remoteDevicePresentation) { device, presentation ->
+                                    RemoteDeviceRows(
+                                        devices = devices,
+                                        currentDeviceId = if (workspace?.cloud == true) null else selectedRemoteDeviceId,
+                                        presentationFor = ::remoteDevicePresentation,
+                                    ) { (device, presentation, isCurrentSelected) ->
                                         val connection = remoteConnectionSnapshot?.connections?.firstOrNull {
                                             it.deviceId == device.id
                                         }
                                         val presentationColor = remoteDeviceStatusColor(presentation)
                                         val isOnlineConnected = presentation.isOnlineConnected
-                                        val isCurrentSelected = workspace?.cloud != true && device.id == selectedRemoteDeviceId && device.hasReadAccess
                                         val managementPosition = deviceMenuPosition()
                                         var managementExpanded by remember(device.id) { mutableStateOf(false) }
                                         val removed = presentation == RemoteDesktopVisualState.REMOVED
@@ -8225,6 +8286,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (showDetailModelPicker) {
             val currentSessionModel = RemoteInputModelSelection.effectiveSessionModel(session.inputModel, availableModels)
+            fun selection(key: String): RemoteLocalModelChanges.Selection? {
+                if (key == "__keep_session__") return session.inputModel?.let {
+                    RemoteLocalModelChanges.Selection(it.ref,
+                        it.source ?: currentSessionModel?.source?.name?.lowercase().orEmpty(), it.displayName)
+                }
+                return availableModels.firstOrNull { it.key == key }?.let {
+                    RemoteLocalModelChanges.Selection(it.ref, it.source.name.lowercase(), it.displayName)
+                }
+            }
+            val previous = selection(selectedDetailModelKey)
             ModelPickerSheet(
                 models = remoteDetailMetadata?.models.orEmpty().filter { it.isVisibleInPicker },
                 initialModelKey = selectedDetailModelKey,
@@ -8238,19 +8309,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                 resolvedAliasModel = currentSessionModel,
                 aliasSelectsResolvedModel = true,
                 onDismiss = { showDetailModelPicker = false },
+                cachedModelForSwitch = { model ->
+                    val next = selection(model.key)
+                    if (previous == null || next == null) null else localModelChanges.cachedModelRequiringConfirmation(
+                        previous, next, RemoteActivityPresentation.latestUserMessage(remoteMessages)?.id,
+                        !remoteMessagesCursor.isNullOrBlank(),
+                    )?.name
+                },
                 onCommit = commit@{ modelKey, thinking ->
                     if (modelKey != "__keep_session__" &&
                         remoteDetailMetadata?.models.orEmpty().none { it.key == modelKey && it.available }) return@commit
-                    fun selection(key: String): RemoteLocalModelChanges.Selection? {
-                        if (key == "__keep_session__") return session.inputModel?.let {
-                            RemoteLocalModelChanges.Selection(it.ref,
-                                it.source ?: currentSessionModel?.source?.name?.lowercase().orEmpty(), it.displayName)
-                        }
-                        return availableModels.firstOrNull { it.key == key }?.let {
-                            RemoteLocalModelChanges.Selection(it.ref, it.source.name.lowercase(), it.displayName)
-                        }
-                    }
-                    val previous = selection(selectedDetailModelKey)
                     val next = selection(modelKey)
                     val ordinal = remoteMessages.map { it.displayOrdinal ?: it.ordinal }
                         .maxWithOrNull { a, b -> RemoteLocalModelChanges.compareOrdinal(a, b) }
@@ -8500,7 +8568,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         ConversationGeneratedFiles {
             val session = selectedSession?.takeIf { it.id == sessionId }
             val client = remoteClient
-            val files = artifacts.map { resolveArtifactBlock(sessionId, it, messageIds) }
+            val files = RemoteArtifactPolicy.resolveForReply(artifacts, sessionId, remoteArtifacts, messageIds)
             DeliverableRows(files, reply, { it.name.orEmpty() },
                 { session != null && canReadRemoteArtifactBlock(session, it, allowWhileBusy = true) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
                 { block -> InlineArtifactImage(listOf(user?.userId, sessionId, block), block.name.orEmpty(),
@@ -9032,23 +9100,28 @@ class MainActivity : AdaptiveOrientationActivity() {
             )
             return
         }
+        val shape = RoundedCornerShape(12.dp)
+        val card = Modifier.clip(shape)
+            .background(if (isLobsterInDarkTheme()) Color(0xFF383C49) else Color.White)
+            .border(.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+            .heightIn(min = 44.dp)
         if (attachment.availability == "desktop_only") {
             RemoteDesktopAttachmentLabel(
                 name = attachment.name ?: t(fallbackLabel),
                 mimeType = attachment.mimeType,
                 desktopHint = t("电脑查看"),
-                modifier = Modifier.padding(vertical = 2.dp),
+                modifier = card.padding(10.dp),
             )
             return
         }
         Row(
-            modifier = Modifier.clickable(
+            modifier = card.clickable(
                 enabled = if (imageAttachment) key != null && key in remoteAttachmentImageErrors
                     else attachment.availability == "ready" && attachment.assetId != null && attachment.version != null,
             ) {
                 if (imageAttachment && key != null) loadRemoteAttachmentImage(attachment, sessionId, messageId, key, retry = true)
                 else downloadRemoteInputAttachment(attachment, sessionId, messageId)
-            }.padding(vertical = 2.dp),
+            }.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -12728,7 +12801,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
-    private fun clearRemoteDevices() {
+    private fun clearRemoteDevices(projectionDetached: Boolean = false) {
         completedUnreadSessionIDs = emptySet()
         partialReadReply = null
         displayedReadSeq = null
@@ -12749,7 +12822,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         remoteRefreshDevicesPending = false
         remoteRefreshSessionsPending = false
         remoteRefreshDetailPending = false
-        remoteClient?.clearCachedProjection()
+        if (!projectionDetached) remoteClient?.clearCachedProjection()
         remoteClient?.clearSession()
         remoteClient = null
         remoteSnapshot = null
@@ -13089,7 +13162,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         checkInLoginEnvironment = null
     }
 
-    private fun clearSignedInState(logoutProvider: Boolean = true) {
+    private fun clearSignedInState(logoutProvider: Boolean = true, manualLogout: Boolean = false) {
         code = ""
         agreed = false
         searchReturnSession = null
@@ -13101,19 +13174,27 @@ class MainActivity : AdaptiveOrientationActivity() {
         AppAnalytics.record(RLogAction.AUTH, "operation" to "clear_session")
         cancelVoiceInput()
         cancelPendingDraftSave()
-        user?.let {
-            runCatching { remoteCommandStore.clearOwner(it.userId) }
-            runCatching { remoteClient?.clearInputRecovery(it.userId) }
-            runCatching { remoteClient?.clearProtectedDownloads(it.userId) }
-        }
+        val owner = user?.userId
+        val client = remoteClient
+        val commands = remoteCommandStore
+        user = null
         if (logoutProvider) runCatching { LoginGateway.logout(this@MainActivity) }
         accounts.clear()
+        val deleteProjection = if (manualLogout && owner != null) client?.detachCachedProjection() else null
         clearHomeAttachments()
-        user = null
         feedbackState.configure(null)
         FeedbackDiagnostics.configure(applicationContext, null)
         resetProfile()
-        clearRemoteDevices()
+        clearRemoteDevices(projectionDetached = deleteProjection != null)
+        if (owner != null) {
+            val cleanup: () -> Unit = {
+                runCatching { commands.clearOwner(owner) }
+                runCatching { client?.clearInputRecovery(owner) }
+                runCatching { client?.clearProtectedDownloads(owner) }
+                deleteProjection?.invoke()
+            }
+            if (manualLogout) LogoutCleanup.start(cleanup) else cleanup()
+        }
     }
 
     private fun drawerPlanName(): String? {

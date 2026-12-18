@@ -2861,6 +2861,31 @@ final class RemoteSessionModelsTests: XCTestCase {
               thinking: .init(options: options, default: options.first))
     }
 
+    func testModelSwitchConfirmationUsesCachedModelUntilNextTurn() {
+        var state = RemoteLocalModelChanges()
+        let fast = RemoteLocalModelChanges.Selection(modelRef: "fast", source: "subscription", name: "快速")
+        let flash = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "subscription", name: "DeepSeek-Flash")
+        let custom = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "custom", name: "DeepSeek-Flash")
+        func cached(_ current: RemoteLocalModelChanges.Selection, _ next: RemoteLocalModelChanges.Selection,
+                    user: String? = "u1", earlier: Bool = false) -> RemoteLocalModelChanges.Selection? {
+            state.cachedModelRequiringConfirmation(previous: current, next: next, latestUserID: user, hasEarlierMessages: earlier)
+        }
+
+        XCTAssertNil(cached(fast, flash, user: nil))
+        XCTAssertEqual(cached(fast, flash, user: nil, earlier: true), fast)
+        XCTAssertNil(cached(fast, fast))
+        XCTAssertEqual(cached(fast, flash), fast)
+        XCTAssertTrue(state.notices.isEmpty)
+
+        _ = state.record(previous: fast, next: flash, afterOrdinal: "1", latestUserID: "u1")
+        XCTAssertNil(cached(flash, fast))
+        XCTAssertNil(cached(flash, flash))
+        XCTAssertEqual(cached(flash, custom), fast)
+        XCTAssertEqual(cached(flash, fast, user: "u2"), flash)
+        state.seal()
+        XCTAssertEqual(cached(flash, fast), flash)
+    }
+
     func testLocalModelChangesMergeUntilNextMessageAndCancelWhenReverted() {
         var state = RemoteLocalModelChanges()
         let a = RemoteLocalModelChanges.Selection(modelRef: "a", source: "subscription", name: "A")
@@ -5818,6 +5843,33 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
     }
 
+    func testPPTXPreviewRequiresMatchingLocalPresentation() {
+        let url = URL(fileURLWithPath: "/tmp/content.PPTX")
+        XCTAssertTrue(PPTXPreview.supports(url, fileExtension: "pptx"))
+        XCTAssertFalse(PPTXPreview.supports(URL(string: "https://example.org/content.pptx")!, fileExtension: "pptx"))
+        for ext in ["ppt", "docx", "xlsx", "csv", "pdf", "key"] {
+            let other = URL(fileURLWithPath: "/tmp/content.\(ext)")
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: ext))
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: "pptx"))
+            XCTAssertFalse(PPTXPreview.supports(url, fileExtension: ext))
+        }
+    }
+
+    @MainActor
+    func testPPTXPreviewOnlyServesBundledReaderAndSelectedDeck() throws {
+        let deck = URL(fileURLWithPath: "/tmp/content.pptx")
+        let reader = PPTXPreview.Coordinator(url: deck) { XCTFail("Unexpected failure") }
+        let root = PPTXPreview.Coordinator.entry.deletingLastPathComponent()
+        XCTAssertEqual(reader.resource(for: root.appendingPathComponent("deck.pptx"))?.file, deck)
+        for name in ["index.html", "viewer.js", "pptx-renderer.min.js"] {
+            let resource = try XCTUnwrap(reader.resource(for: root.appendingPathComponent(name)))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: resource.file.path))
+        }
+        XCTAssertNil(reader.resource(for: root.appendingPathComponent("another.pptx")))
+        XCTAssertNil(reader.resource(for: deck))
+        XCTAssertNil(reader.resource(for: URL(string: "https://preview/deck.pptx")!))
+    }
+
     func testSpreadsheetPreviewOnlyUsesMatchingLocalRepresentations() {
         typealias Format = SpreadsheetPreview.Format
         let file = URL(fileURLWithPath: "/tmp/content.XLSX")
@@ -6120,6 +6172,28 @@ final class RemoteSessionModelsTests: XCTestCase {
         {"blockId":"b3","type":"artifact","artifactId":"local-1","name":"report.pdf","availability":"desktop_only","reason":"UPLOAD_PENDING"}
         """.utf8))
         XCTAssertTrue(ready.canPromotePlaceholder(uploadPendingPlaceholder, inMessageIDs: ["m1"]))
+
+        func cards(_ blocks: [RemoteContentBlock], messageIDs: Set<String> = ["m1", "m2"]) -> [RemoteContentBlock] {
+            RemoteConversationArtifacts.cards(blocks, sessionId: "s1", messageIDs: messageIDs, manifests: [ready])
+        }
+        let published = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b4","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"latest","artifactVersion":"1"}
+        """.utf8))
+        let other = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b5","type":"artifact","artifactId":"srv-2","name":"report.pdf","availability":"ready"}
+        """.utf8))
+        let pinned = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b6","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"pinned","artifactVersion":"2"}
+        """.utf8))
+        XCTAssertEqual(cards([placeholder, published]), [published])
+        XCTAssertEqual(cards([published, placeholder]), [published])
+        XCTAssertEqual(cards([placeholder, other, published]), [published, other])
+        XCTAssertEqual(cards([placeholder]), [placeholder])
+        XCTAssertEqual(cards([placeholder, pinned]), [placeholder, pinned])
+        XCTAssertEqual(cards([failedPlaceholder, published]), [failedPlaceholder, published])
+        XCTAssertEqual(cards([placeholder, published], messageIDs: ["m0"]), [placeholder, published])
 
         // Case-insensitive upload/sync pending reason normalization.
         XCTAssertEqual(

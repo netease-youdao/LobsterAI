@@ -26,6 +26,19 @@ test('thinking sheet sizes only the available controls and omits duplicate or ma
   }
 });
 
+test('selecting effort closes only the options and keeps the new level as a draft',()=>{
+  const page=open(['off','high','max'],'high');
+  page.close=()=>assert.fail('closed the parameter sheet');
+  page.commit=()=>assert.fail('committed before Done');
+  page.effortOpen=true;
+  page.chooseLevel('max');
+  assert.equal(page.effortOpen,false);
+  assert.equal(page.level,'max');
+  page.toggleThinking();
+  page.toggleThinking();
+  assert.equal(page.level,'max');
+});
+
 test('thinking toggle remembers the last enabled choice and reset removes the explicit override',()=>{
   const page=open(['off','low','high'],'high','low');
   page.toggleThinking();

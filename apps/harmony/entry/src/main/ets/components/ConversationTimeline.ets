@@ -44,7 +44,27 @@ import { ReplyBlockRequest, blockContentKey, displayMessageBlocks, replyTime, re
 import { CloudMessageReference } from './CloudMessageReference';
 import { ReplyMarkdown } from './ReplyMarkdown';
 import { ConversationMessage, visibleText } from '../model/Conversation';
-import { HomeAttachment, attachmentIcon, attachmentColor } from '../model/HomeAttachment';
+import { HomeAttachment } from '../model/HomeAttachment';
+
+@Component
+struct ModelChangeInfoButton {
+  @Prop hint: string;
+  @State open: boolean = false;
+
+  build() {
+    Button({ type: ButtonType.Circle, stateEffect: false }) {
+      Image($r('app.media.notice_info_circle')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
+    }
+    .width(14).height(14).padding(0).backgroundColor(Color.Transparent)
+    .responseRegion({ x: -15, y: -15, width: 44, height: 44 })
+    .accessibilityText(this.hint)
+    .onClick(() => { this.open = true; })
+    .bindPopup(this.open, {
+      message: this.hint, placement: Placement.Top, autoCancel: true,
+      onStateChange: event => { this.open = event.isVisible; }
+    })
+  }
+}
 
 @Component
 export struct ConversationTimeline {
@@ -574,10 +594,7 @@ export struct ConversationTimeline {
           .borderRadius(10).id('chat-photo-' + file.id).accessibilityText(file.label)
           .onClick(() => { playTapFeedback('primary'); this.beginFilePresentation(); this.photoUri = file.uri; this.photoOpen = true; })
       } else {
-        Row({ space: 8 }) {
-          Image(attachmentIcon(file.label)).width(22).height(22).colorFilter(iconTint(attachmentColor(file.label)))
-          Text(file.label).fontSize(14).maxLines(2)
-        }
+        MessageAttachmentLabel({file:{type:'attachment',name:file.label}})
       }
     }, (file: HomeAttachment) => file.id)
     ForEach((message.blocks ?? []).filter((b: ToolBlock) => b.type === 'attachment' || b.type === 'artifact'),
@@ -609,8 +626,9 @@ export struct ConversationTimeline {
         Divider().width(28).color($r('app.color.border'))
         Text(interfaceText('模型已从 %1$s 更改为 %2$s',this.appLanguage).replace(/%[12]\$s/g,(key:string) => key === '%1$s' ? change.previous.name : change.next.name))
           .fontSize(12).lineHeight('16fp').flexShrink(1).textAlign(TextAlign.Center).fontColor($r('app.color.secondary'))
-        Image($r('app.media.notice_info_circle')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-          .accessibilityText(interfaceText('切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。',this.appLanguage))
+        ModelChangeInfoButton({
+          hint: interfaceText('切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。', this.appLanguage)
+        })
         Divider().width(28).color($r('app.color.border'))
       }.width('100%').constraintSize({minHeight:28}).justifyContent(FlexAlign.Center)
     }.width('100%')
