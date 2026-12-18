@@ -6,6 +6,7 @@ import { SheetIconButton } from './SheetIconButton';
 import { ProfileSwitchVisual } from './ProfileSwitch';
 import { iconTint } from './IconTint';
 
+const effortMenuBorder = 0.75;
 const descriptions:Record<string,string> = {
   'minimal':'轻量思考，几乎不增加等待时间', 'low':'基础推理，兼顾速度与准确度', 'medium':'均衡深度推理，适合大多数任务',
   'high':'深度链式推理，适合复杂编码与分析', 'xhigh':'极深推理，消耗更多时间与积分', 'max':'最大思考预算，适合高难度复杂问题'
@@ -22,7 +23,10 @@ export function modelThinkingHeight(model:SettingsModel | undefined,reset:boolea
   const levels = options.filter(level => level !== 'off');
   const toggle = options.includes('off') && levels.length > 0;
   const menu = levels.length > 1 || !toggle && levels.length > 0;
-  return 142 + 57 * (Number(toggle) + Number(menu) + Number(reset));
+  // Leave room below the first choice for the next option and the gesture navigation inset.
+  // The reset row already provides this space in agent settings.
+  const menuClearance = levels.length > 1 && !reset ? 44 : 0;
+  return 142 + 57 * (Number(toggle) + Number(menu) + Number(reset)) + menuClearance;
 }
 
 @Component
@@ -79,8 +83,21 @@ export struct ModelThinkingSheet {
     const center = this.effortRow.y - this.viewport.y + this.effortRow.height/2;
     return Math.max(12,Math.min(center-this.selectedCenter,this.viewport.height-12-this.menuHeight));
   }
-  private bounds(area:Area):MenuViewport {
-    return {x:Number(area.globalPosition.x),y:Number(area.globalPosition.y),width:Number(area.width),height:Number(area.height)};
+  private windowBounds(id:string):MenuViewport | undefined {
+    const ui = this.getUIContext();
+    const node = ui.getAttachedFrameNodeById(id);
+    if (!node) return undefined;
+    // bindSheet translates its content after layout. Use the rendered window position for both layers.
+    const position = node.getPositionToWindowWithTransform();
+    const size = node.getMeasuredSize();
+    return {x:position.x,y:position.y,width:ui.px2vp(size.width),height:ui.px2vp(size.height)};
+  }
+  private updatePlacement():void {
+    const row = this.windowBounds('effort-options');
+    const overlay = this.windowBounds('effort-overlay');
+    if (!row || !overlay) return;
+    this.effortRow = row;
+    this.viewport = overlay;
   }
   @Builder
   efforts() {
@@ -98,7 +115,7 @@ export struct ModelThinkingSheet {
             .onAreaChange((_,area) => {
               const current = this.effective(this.level);
               if (option === (current === 'off' ? this.enabledLevels()[0] : current)) {
-                this.selectedCenter = Number(area.position.y) + Number(area.height)/2;
+                this.selectedCenter = effortMenuBorder + Number(area.position.y) + Number(area.height)/2;
               }
             })
             .accessibilitySelected(this.effective(this.level) === option).onClick(() => this.chooseLevel(option))
@@ -106,7 +123,7 @@ export struct ModelThinkingSheet {
       }.width('100%').padding({top:8,bottom:8})
     }.width(240).constraintSize({maxWidth:'calc(100% - 24vp)',maxHeight:Math.min(360,this.viewport.height-24)})
       .backgroundBlurStyle(BlurStyle.Thin).backgroundColor($r('app.color.action_menu_fill'))
-      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:26}).borderRadius(26).clip(true)
+      .border({width:effortMenuBorder,color:$r('app.color.action_menu_border'),radius:26}).borderRadius(26).clip(true)
       .onAreaChange((_,area) => { this.menuHeight = Number(area.height); })
       .position({x:this.menuLeft(),y:this.menuTop()})
       .opacity(this.menuHeight > 0 && this.selectedCenter > 0 ? 1 : 0)
@@ -117,7 +134,7 @@ export struct ModelThinkingSheet {
       Column().width('100%').height('100%').backgroundColor(Color.Transparent)
         .accessibilityText(this.tr('关闭')).onClick(() => { this.effortOpen = false; })
       if (this.viewport.height > 24) { this.efforts() }
-    }.width('100%').height('100%').onAreaChange((_,area) => { this.viewport = this.bounds(area); })
+    }.id('effort-overlay').width('100%').height('100%').onAreaChange(() => this.updatePlacement())
   }
   build() {
     Column() {
@@ -155,8 +172,9 @@ export struct ModelThinkingSheet {
                 Image($r('app.media.profile_chevrons')).width(12).height(12).colorFilter(iconTint($r('app.color.supporting_icon')))
               }
             }.padding({top:8,bottom:8}).id('effort-options').width('100%').constraintSize({minHeight:56})
-              .onAreaChange((_,area) => { this.effortRow = this.bounds(area); })
+              .onAreaChange(() => { if (this.effortOpen) this.updatePlacement(); })
               .accessibilityRole(AccessibilityRoleType.BUTTON).onClick(() => {
+                this.viewport = {x:0,y:0,width:0,height:0};
                 this.selectedCenter = 0;
                 this.effortOpen = true;
               })
