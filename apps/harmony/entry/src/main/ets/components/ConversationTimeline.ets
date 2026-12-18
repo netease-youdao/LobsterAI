@@ -44,7 +44,7 @@ import { ReplyBlockRequest, blockContentKey, displayMessageBlocks, replyTime, re
 import { CloudMessageReference } from './CloudMessageReference';
 import { ReplyMarkdown } from './ReplyMarkdown';
 import { ConversationMessage, visibleText } from '../model/Conversation';
-import { HomeAttachment, attachmentIcon, attachmentColor } from '../model/HomeAttachment';
+import { HomeAttachment } from '../model/HomeAttachment';
 
 @Component
 export struct ConversationTimeline {
@@ -574,10 +574,7 @@ export struct ConversationTimeline {
           .borderRadius(10).id('chat-photo-' + file.id).accessibilityText(file.label)
           .onClick(() => { playTapFeedback('primary'); this.beginFilePresentation(); this.photoUri = file.uri; this.photoOpen = true; })
       } else {
-        Row({ space: 8 }) {
-          Image(attachmentIcon(file.label)).width(22).height(22).colorFilter(iconTint(attachmentColor(file.label)))
-          Text(file.label).fontSize(14).maxLines(2)
-        }
+        MessageAttachmentLabel({file:{type:'attachment',name:file.label}})
       }
     }, (file: HomeAttachment) => file.id)
     ForEach((message.blocks ?? []).filter((b: ToolBlock) => b.type === 'attachment' || b.type === 'artifact'),

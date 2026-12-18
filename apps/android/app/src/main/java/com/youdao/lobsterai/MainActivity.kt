@@ -9035,23 +9035,28 @@ class MainActivity : AdaptiveOrientationActivity() {
             )
             return
         }
+        val shape = RoundedCornerShape(12.dp)
+        val card = Modifier.clip(shape)
+            .background(if (isLobsterInDarkTheme()) Color(0xFF383C49) else Color.White)
+            .border(.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+            .heightIn(min = 44.dp)
         if (attachment.availability == "desktop_only") {
             RemoteDesktopAttachmentLabel(
                 name = attachment.name ?: t(fallbackLabel),
                 mimeType = attachment.mimeType,
                 desktopHint = t("电脑查看"),
-                modifier = Modifier.padding(vertical = 2.dp),
+                modifier = card.padding(10.dp),
             )
             return
         }
         Row(
-            modifier = Modifier.clickable(
+            modifier = card.clickable(
                 enabled = if (imageAttachment) key != null && key in remoteAttachmentImageErrors
                     else attachment.availability == "ready" && attachment.assetId != null && attachment.version != null,
             ) {
                 if (imageAttachment && key != null) loadRemoteAttachmentImage(attachment, sessionId, messageId, key, retry = true)
                 else downloadRemoteInputAttachment(attachment, sessionId, messageId)
-            }.padding(vertical = 2.dp),
+            }.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
