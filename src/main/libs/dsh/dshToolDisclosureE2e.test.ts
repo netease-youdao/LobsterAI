@@ -608,6 +608,57 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host scopes mobile permission changes 
   } finally { await manager.stop(); }
 }, 90_000);
 
+test.skipIf(!HAS_DSH_RUNTIME)('a moved session can continue and new sessions run after duplicate workspace recovery', async () => {
+  const cwd = fs.realpathSync(createTempDir('lobsterai-dsh-workspace-'));
+  const old = path.join(cwd, 'old');
+  fs.mkdirSync(old);
+  const { origin } = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => sendSseChunks(res, makeFinalTextSse('Received')));
+  });
+  const manager = new DshHostManager({ userDataDir: cwd, skillsDir: path.join(cwd, 'skills'), runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  const file = path.join(manager.getStatus().dshHomeDir, 'storages', 'workspace.json');
+  const selection = { provider: 'mock-openai', model: 'mock-gpt' };
+  const send = async (sessionId: string, requestId: string) => {
+    const client = manager.getClient();
+    await client.selectModel({ sessionId, ...selection });
+    expect(await client.promptSession({ sessionId, requestId, content: [{ type: 'text', text: 'Test' }], mode: 'queue' })).toEqual({ accepted: true });
+    await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId })).status,
+      { timeout: 15_000 }).toBe('succeeded');
+  };
+  try {
+    await manager.start();
+    await manager.syncProviders({ providers: [{ id: selection.provider, displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: selection.model, name: 'Mock' }] }] });
+    const create = async () => (await manager.getClient().createSession({ cwd, agentPreset: 'lobsterai' })).sessionId;
+    const moved = await create();
+    const stale = await create();
+    await send(moved, 'original');
+    await send(stale, 'before-move');
+    await manager.stop();
+    const record = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    const archived = 'offline-session';
+    const global = { initialized: true, workspaceIds: ['old', 'current'], pinnedSessionIds: [moved], archivedSessionIds: [archived] };
+    fs.writeFileSync(file, JSON.stringify({ unit: { name: 'workspace', version: 2 }, global, tables: { workspaces: {
+      old: { ...record, path: old, title: 'Old', sessionIds: [moved, archived, stale] },
+      current: { ...record, path: cwd, title: 'Current', sessionIds: [moved, moved] },
+    } } }));
+    await manager.start();
+    await manager.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: stale, cwd }]);
+    const repaired = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(repaired.global).toMatchObject(global);
+    expect(repaired.tables.workspaces.old.sessionIds).toEqual([archived]);
+    expect(repaired.tables.workspaces.current.sessionIds).toEqual([stale, moved]);
+    await send(moved, 'continued');
+    await send(await create(), 'fresh');
+    const beforeRestart = fs.readFileSync(file, 'utf8');
+    await manager.restart();
+    expect((await manager.getClient().listSessions()).items.some(row => row.sessionId === moved)).toBe(true);
+    expect(fs.readFileSync(file, 'utf8')).toBe(beforeRestart);
+  } finally { await manager.stop(); }
+}, 120_000);
+
 test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and rejected operations across restart', async () => {
   const temp = createTempDir('lobsterai-dsh-model-receipt-');
   const budgets: number[] = [];
@@ -661,6 +712,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and
     await manager.stop();
     await manager.start();
     const restarted = manager.getClient();
+    expect(await restarted.callOps(DshOpsAction.InspectModelOperation, { ...request('never-received'), confirmNotReceived: true }))
+      .toMatchObject({ knownNotApplied: true });
     for (const [original, outcome] of [
       [applied, { matched: true, reasoningFallback: true }], [context, { matched: true }],
       [refused, { matched: false, knownNotApplied: true }], [unavailable, { matched: false, knownNotApplied: true }],

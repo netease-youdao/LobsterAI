@@ -25,8 +25,8 @@ import { prepareHlgPreview,removeHlgPreview } from '../model/HlgVideoPreview';
 import { fileIo } from '@kit.CoreFileKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { webview } from '@kit.ArkWeb';
-import { Artifact, ArtifactLoader, representation, exportFile, isPreviewCopy, exportUnavailable, audioPreview, artifactKind, artifactSize, ext, previewKind, safeName } from '../model/Artifacts';
-import { saveArtifactPhoto, exportArtifact, openArtifact, shareArtifact } from '../model/ArtifactFiles';
+import { Artifact, ArtifactLoader, representation, exportFile, isPreviewCopy, exportUnavailable, audioPreview, artifactKind, artifactSize, ext, officePreviewName, previewKind, safeName } from '../model/Artifacts';
+import { saveArtifactPhoto, exportArtifact, openArtifact, previewOffice, shareArtifact } from '../model/ArtifactFiles';
 import { ReplyMarkdown } from './ReplyMarkdown';
 import { ArtifactIcon } from './ArtifactIcon';
 
@@ -58,6 +58,7 @@ export struct ArtifactPreview {
   @State csvFailed: boolean = false;
   @State content: string = '';
   @State ready: boolean = false;
+  @State private openingOffice: boolean = false;
   @State failed: boolean = false;
   @State bitmap?:image.PixelMap = undefined;
   private decodeGeneration:number = 0;
@@ -119,6 +120,19 @@ export struct ArtifactPreview {
     }).catch(() => {});
     if (this.invalidWebsite) { return; }
     if (this.website) { this.ready = true; return; }
+    const officeName = officePreviewName(this.file);
+    if (officeName) {
+      this.openingOffice = true;
+      const generation = this.decodeGeneration;
+      const current = ():boolean => this.openingOffice && this.visible && generation === this.decodeGeneration;
+      previewOffice(officeName,this.path,this.ctx(),current).then(opened => {
+        if (!current()) return;
+        this.openingOffice = false;
+        if (opened) this.close();
+        else this.ready = true;
+      });
+      return;
+    }
     if (['text','external'].includes(previewKind(this.file)) && videoCandidate(this.file.name || '')) {
       this.checkVideo(++this.decodeGeneration);
       return;
@@ -181,6 +195,11 @@ export struct ArtifactPreview {
         } finally { await source.release(); }
       } finally { await fileIo.close(file); }
     } catch (_) { if (generation===this.decodeGeneration) this.failed = true; }
+  }
+  private dismissPreview(): void {
+    // The cover's exit animation can outlast Preview Kit's pending availability check.
+    this.openingOffice = false;
+    this.close();
   }
   aboutToDisappear(): void {
     this.codeBars.hide();
@@ -395,7 +414,7 @@ export struct ArtifactPreview {
             .fontColor($r('app.color.ink')).fontWeight(600).id('preview-title')
           Row({space:4}) {
             Button({ type: ButtonType.Circle, stateEffect: false }) { glassBackFace() }
-              .id('preview-back').padding(0).width(44).height(44).backgroundColor(Color.Transparent).accessibilityText(this.tr('返回')).onClick(this.close)
+              .id('preview-back').padding(0).width(44).height(44).backgroundColor(Color.Transparent).accessibilityText(this.tr('返回')).onClick(() => this.dismissPreview())
             Blank()
             if (this.canShowSource()) {
               Button({type:ButtonType.Normal,stateEffect:false}) {
@@ -421,7 +440,7 @@ export struct ArtifactPreview {
             } else {
               Button({type:ButtonType.Circle,stateEffect:false}) { this.shareButton() }
                 .id('artifact-share').width(44).height(44).backgroundColor(Color.Transparent).accessibilityText(this.tr('分享'))
-                .enabled(!this.exporting).bindMenu(this.actions(),{placement:Placement.BottomRight,showInSubWindow:false})
+                .enabled(!this.exporting && !this.openingOffice).bindMenu(this.actions(),{placement:Placement.BottomRight,showInSubWindow:false})
             }
           }.width('100%')
         }.width('100%').height(54).padding(navigationPadding(44))
@@ -492,7 +511,7 @@ export struct ArtifactPreview {
         PanGesture({direction:PanDirection.Horizontal}).onActionUpdate(e => {
           this.backOffset = Math.min(this.viewportWidth,Math.max(0,e.offsetX));
         }).onActionEnd(e => {
-          if (this.backOffset >= this.viewportWidth * 0.23 || e.velocityX >= 900) { this.close(); }
+          if (this.backOffset >= this.viewportWidth * 0.23 || e.velocityX >= 900) { this.dismissPreview(); }
           else { animateTo({duration:180},() => { this.backOffset = 0; }); }
         }).onActionCancel(() => { this.backOffset = 0; }))
     }.width('100%').height('100%').clip(true)

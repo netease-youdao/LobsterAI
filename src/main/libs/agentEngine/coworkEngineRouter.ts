@@ -247,9 +247,9 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.patchRemoteSession(sessionId, patch, beforeDispatch, operationId, () => { this.assertSessionAccess(sessionId); check(); }, localWhenUnbound);
   }
 
-  async queryModelOperation(...[sessionId, operationId, proof]: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>) {
-    this.assertSessionAccess(sessionId);
-    return this.runtime.queryModelOperation?.(sessionId, operationId, proof) ?? false;
+  async queryModelOperation(...args: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>) {
+    this.assertSessionAccess(args[0]);
+    return this.runtime.queryModelOperation?.(...args) ?? false;
   }
 
   async patchSession(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult | void> {
