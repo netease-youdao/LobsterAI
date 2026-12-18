@@ -1,4 +1,5 @@
 import AVFoundation
+import QuickLook
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
@@ -5858,6 +5859,16 @@ final class RemoteSessionModelsTests: XCTestCase {
         let splitEntries = split.conversationEntries
         XCTAssertEqual(splitEntries.count, 4)
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
+    }
+
+    @MainActor
+    func testQuickLookUsesArtifactTitle() {
+        let url = URL(fileURLWithPath: "/tmp/content.pptx")
+        let title = "AI发展：三次跃迁与下一个十年.pptx"
+        let source = RemoteQuickLookPreview(url: url, title: title).makeCoordinator()
+        let item = source.previewController(QLPreviewController(), previewItemAt: 0)
+        XCTAssertEqual(item.previewItemURL, url)
+        XCTAssertEqual(item.previewItemTitle ?? nil, title)
     }
 
     func testPPTXPreviewRequiresMatchingLocalPresentation() {
