@@ -163,3 +163,58 @@ test('keeps a definition written while the watchers for a new directory are atta
   await vi.waitFor(() => expect(notified).toHaveBeenCalledTimes(1), { timeout: 2000 });
   expect(notified.mock.calls[0][0].source).toBe(SkillChangeSource.Watcher);
 });
+
+test.each(['root', 'definition'] as const)('ignores a queued %s callback after stopWatching', async (scope) => {
+  manager.stopWatching();
+  const captured: Array<{ target: string; listener: WatchListener }> = [];
+  const watching = vi.spyOn(fs, 'watch').mockImplementation(((target: fs.PathLike, listener: WatchListener) => {
+    captured.push({ target: String(target), listener });
+    return { close: vi.fn() } as unknown as fs.FSWatcher;
+  }) as unknown as typeof fs.watch);
+  manager.startWatching();
+  await pause(400);
+  const target = scope === 'root' ? root : path.dirname(definition);
+  const stale = captured.find(watcher => watcher.target === target);
+  expect(stale).toBeDefined();
+  const attached = watching.mock.calls.length;
+
+  manager.stopWatching();
+  notified.mockClear();
+  fs.writeFileSync(definition, fs.readFileSync(definition, 'utf8').replace('First', 'After'));
+  // A callback already queued by the old native watcher may arrive after close.
+  stale?.listener('change', scope === 'root' ? 'sample' : 'SKILL.md');
+  await pause(400);
+
+  expect(watching).toHaveBeenCalledTimes(attached);
+  expect(notified).not.toHaveBeenCalled();
+});
+
+test.each(['root', 'definition'] as const)('ignores a previous %s watcher generation after restart', async (scope) => {
+  manager.stopWatching();
+  const captured: Array<{ target: string; listener: WatchListener }> = [];
+  vi.spyOn(fs, 'watch').mockImplementation(((target: fs.PathLike, listener: WatchListener) => {
+    captured.push({ target: String(target), listener });
+    return { close: vi.fn() } as unknown as fs.FSWatcher;
+  }) as unknown as typeof fs.watch);
+  manager.startWatching();
+  await pause(400);
+  const target = scope === 'root' ? root : path.dirname(definition);
+  const stale = captured.find(watcher => watcher.target === target);
+  expect(stale).toBeDefined();
+
+  captured.length = 0;
+  manager.startWatching();
+  await pause(400);
+  const current = captured.find(watcher => watcher.target === target);
+  expect(current).toBeDefined();
+  notified.mockClear();
+  fs.writeFileSync(definition, fs.readFileSync(definition, 'utf8').replace('First', 'Other'));
+  const filename = scope === 'root' ? 'sample' : 'SKILL.md';
+  stale?.listener('change', filename);
+  await pause(400);
+  expect(notified).not.toHaveBeenCalled();
+
+  current?.listener('change', filename);
+  await vi.waitFor(() => expect(notified).toHaveBeenCalledTimes(1), { timeout: 2000 });
+  expect(notified.mock.calls[0][0].source).toBe(SkillChangeSource.Watcher);
+});
