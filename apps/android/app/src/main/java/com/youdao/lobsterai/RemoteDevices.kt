@@ -1660,16 +1660,24 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             }
         }
     } }
-    fun clearCachedProjection() { synchronized(cacheLock) {
+    fun clearCachedProjection() = synchronized(cacheLock) { detachCachedProjection().invoke() }
+
+    // Invalidate readers under the lock. Logout can then delete the captured scope on an IO thread.
+    fun detachCachedProjection(): () -> Unit = synchronized(cacheLock) {
         cacheGeneration++
-        cacheScope?.let { sessionReads.forget(it); runCatching { sessionCache.deleteScope(it) } }
+        val scope = cacheScope
+        scope?.let { sessionReads.forget(it) }
         backgroundActivity.forget()
         sessionReadScope = null
         sessionReads.configure(null)
-        cacheOwnerId?.let { cacheScopes.edit().remove("${baseUrl.host}|$it").commit() }
+        cacheOwnerId?.let { cacheScopes.edit().remove("${baseUrl.host}|$it").apply() }
         cacheOwnerId = null
         cacheScope = null
-    } }
+        return@synchronized {
+            if (scope != null) runCatching { sessionCache.deleteScope(scope) }
+            Unit
+        }
+    }
 
     fun connectionTicket(): String {
         val data = post("/api/remote/v1/connection-tickets", JSONObject()

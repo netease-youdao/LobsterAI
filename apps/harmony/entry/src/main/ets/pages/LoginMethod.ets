@@ -1,3 +1,4 @@
+import { ActivityIndicator } from '../components/ActivityIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { LoginBrandMotion } from '../components/LoginBrandMotion';
 import { iconTint } from '../components/IconTint';
@@ -527,6 +528,9 @@ struct LoginFlow {
 @Entry
 @Component
 struct LoginMethod {
+  @StorageProp('logoutPending') logoutPending:boolean = false;
+  @StorageProp('logoutProgress') logoutProgress:boolean = false;
+  @StorageProp('appLanguage') language:string = 'zh-Hans';
   private mandatory: boolean = AppStorage.get<boolean>('mandatoryLogin') === true;
   private async completeLogin():Promise<void> {
     const params = router.getParams() as LoginReturn;
@@ -598,7 +602,7 @@ struct LoginMethod {
   }
 
   onBackPress(): boolean {
-    if (this.busy) { return true; }
+    if (this.busy || this.logoutPending) { return true; }
     if (this.regionMenuOpen) { this.regionMenuOpen = false; return true; }
     if (this.methodsOpen) { this.methodsOpen = false; return true; }
     if (this.employeeConfirmation || this.employeeFailed || (this.step === Step.Method && this.error)) {
@@ -617,8 +621,17 @@ struct LoginMethod {
   }
 
   build() {
-    Column() {
+    Stack() {
       LoginFlow({ methodsOpen: $methodsOpen, regionMenuOpen: $regionMenuOpen, error: $error, busy: $busy, sendingCode: $sendingCode, challenge: $challenge, step: $step, visiblePage: this.visiblePage, mandatory:this.mandatory, onSuccess:() => this.completeLogin().catch(() => console.warn('Login navigation interrupted')), onClose: () => { accountService.browser?.cancel(this.getUIContext().getHostContext() as common.UIAbilityContext); router.back(); } })
+        .enabled(!this.logoutPending)
+        .accessibilityLevel(this.logoutPending ? 'no-hide-descendants' : 'auto')
+      if (this.logoutPending && this.logoutProgress) {
+        Column().width('100%').height('100%').backgroundColor($r('app.color.modal_scrim'))
+        Column({space:16}) {
+          ActivityIndicator()
+          Text(interfaceText('正在退出...',this.language)).fontSize(15).fontColor($r('app.color.ink'))
+        }.padding(24).borderRadius(16).backgroundColor($r('app.color.surface')).id('profile.logout.progress')
+      }
     }.width('100%').height('100%')
   }
 }

@@ -1687,7 +1687,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.PROFILE_FEEDBACK -> ProfileFeedbackScreen()
                                 Screen.PROFILE_ABOUT -> ProfileAboutScreen()
                                 Screen.LEGAL_DOCUMENT -> LegalDocumentScreen()
-                                Screen.LOGIN_METHOD -> LoginMethodScreen()
+                                Screen.LOGIN_METHOD -> LogoutCleanupGate { LoginMethodScreen() }
                                 Screen.LOGIN_PHONE -> LoginPhoneScreen()
                                 Screen.LOGIN_CODE -> LoginCodeScreen()
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
@@ -1726,7 +1726,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         }
         if (remoteSessionDeleting) {
-            RemoteSessionDeletionLoadingDialog(t("任务正在删除"))
+            ModalLoadingDialog(t("任务正在删除"))
         }
         if (screen == Screen.LOGIN_PHONE || screen == Screen.LOGIN_CODE) upstreamSms?.let { challenge ->
             LoginSmsDialog(challenge, busy, upstreamSmsError,
@@ -1740,7 +1740,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 onCancel = { showLogoutConfirmation = false },
                 onConfirm = {
                     showLogoutConfirmation = false
-                    AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") { clearSignedInState() }
+                    AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") {
+                        clearSignedInState(manualLogout = true)
+                    }
                     screen = Screen.HOME
                 })
         }
@@ -12799,7 +12801,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
-    private fun clearRemoteDevices() {
+    private fun clearRemoteDevices(projectionDetached: Boolean = false) {
         completedUnreadSessionIDs = emptySet()
         partialReadReply = null
         displayedReadSeq = null
@@ -12820,7 +12822,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         remoteRefreshDevicesPending = false
         remoteRefreshSessionsPending = false
         remoteRefreshDetailPending = false
-        remoteClient?.clearCachedProjection()
+        if (!projectionDetached) remoteClient?.clearCachedProjection()
         remoteClient?.clearSession()
         remoteClient = null
         remoteSnapshot = null
@@ -13160,7 +13162,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         checkInLoginEnvironment = null
     }
 
-    private fun clearSignedInState(logoutProvider: Boolean = true) {
+    private fun clearSignedInState(logoutProvider: Boolean = true, manualLogout: Boolean = false) {
         code = ""
         agreed = false
         searchReturnSession = null
@@ -13172,19 +13174,27 @@ class MainActivity : AdaptiveOrientationActivity() {
         AppAnalytics.record(RLogAction.AUTH, "operation" to "clear_session")
         cancelVoiceInput()
         cancelPendingDraftSave()
-        user?.let {
-            runCatching { remoteCommandStore.clearOwner(it.userId) }
-            runCatching { remoteClient?.clearInputRecovery(it.userId) }
-            runCatching { remoteClient?.clearProtectedDownloads(it.userId) }
-        }
+        val owner = user?.userId
+        val client = remoteClient
+        val commands = remoteCommandStore
+        user = null
         if (logoutProvider) runCatching { LoginGateway.logout(this@MainActivity) }
         accounts.clear()
+        val deleteProjection = if (manualLogout && owner != null) client?.detachCachedProjection() else null
         clearHomeAttachments()
-        user = null
         feedbackState.configure(null)
         FeedbackDiagnostics.configure(applicationContext, null)
         resetProfile()
-        clearRemoteDevices()
+        clearRemoteDevices(projectionDetached = deleteProjection != null)
+        if (owner != null) {
+            val cleanup: () -> Unit = {
+                runCatching { commands.clearOwner(owner) }
+                runCatching { client?.clearInputRecovery(owner) }
+                runCatching { client?.clearProtectedDownloads(owner) }
+                deleteProjection?.invoke()
+            }
+            if (manualLogout) LogoutCleanup.start(cleanup) else cleanup()
+        }
     }
 
     private fun drawerPlanName(): String? {

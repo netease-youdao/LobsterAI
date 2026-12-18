@@ -2264,11 +2264,44 @@ struct InstallationConsentRootView: View {
 
 private struct MandatoryLoginRootHostView: View {
     @ObservedObject var loginClient: LoginClient
+    @State private var showLogoutProgress = false
 
     var body: some View {
         MandatoryLoginControllerContainer(loginClient: loginClient)
             .background(LobsterTheme.Colors.surface.ignoresSafeArea())
             .accessibilityIdentifier("app.mandatoryLoginRoot")
+            .allowsHitTesting(!loginClient.isLoggingOut)
+            .accessibilityHidden(loginClient.isLoggingOut)
+            .overlay {
+                if loginClient.isLoggingOut && showLogoutProgress { logoutProgress }
+            }
+            .task(id: loginClient.isLoggingOut) {
+                showLogoutProgress = false
+                guard loginClient.isLoggingOut else { return }
+                do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+                showLogoutProgress = true
+            }
+    }
+
+    private var logoutProgress: some View {
+        ZStack {
+            LobsterTheme.Colors.overlay.ignoresSafeArea()
+                .accessibilityHidden(true)
+            VStack(spacing: 16) {
+                ProgressView().progressViewStyle(.circular).accessibilityHidden(true)
+                Text(L10n.text("profile.logout.progress"))
+                    .lobsterFont(.secondaryBody)
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(24)
+            .lobsterModalSurface(cornerRadius: 16)
+            .padding(.horizontal, 32)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isModal)
+            .accessibilityIdentifier("profile.logout.progress")
+        }
     }
 }
 
