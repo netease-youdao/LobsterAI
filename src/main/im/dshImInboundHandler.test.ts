@@ -1072,6 +1072,52 @@ describe('DshImInboundHandler', () => {
     expect(String((sendReply.mock.calls[1]?.[0] as { text?: string })?.text)).toMatch(/^⚠️ /);
   });
 
+  test('transcribes POPO voice attachments and dispatches transcript to runtime', async () => {
+    const transcribeVoice = vi.fn(async () => '帮我整理今天的待办事项');
+    const { handler, runtime, sendReply, pushMessage } = createFixture({ transcribeVoice });
+
+    runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
+      pushMessage(sessionId, { id: 'a1', type: 'assistant', content: '好的，已为你整理待办事项。' });
+      runtime.emit('complete', sessionId);
+    });
+
+    const parsed = parseDshImInboundEvent({
+      platform: 'popo',
+      instanceId: 'popo-1',
+      chatId: 'alice@corp.netease.com',
+      senderId: 'alice@corp.netease.com',
+      text: '',
+      attachments: [
+        {
+          kind: DshImAttachmentKind.Voice,
+          dataBase64: Buffer.from('#!AMR\n\x04\x00\x00\x00', 'binary').toString('base64'),
+        },
+      ],
+      messageId: 'popo-voice-1',
+      replyContext: { replyToMessageId: 'popo-voice-1', senderId: 'alice@corp.netease.com', isGroup: false },
+    });
+    expect(parsed).not.toBeNull();
+
+    await handler.enqueue(parsed!);
+
+    expect(transcribeVoice).toHaveBeenCalledWith({
+      dataBase64: Buffer.from('#!AMR\n\x04\x00\x00\x00', 'binary').toString('base64'),
+      encodeType: undefined,
+      sampleRate: undefined,
+    });
+    expect(runtime.startSession).toHaveBeenCalledWith(
+      'cowork-session-1',
+      '帮我整理今天的待办事项',
+      expect.objectContaining({ imPlatform: 'popo' }),
+    );
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({
+      platform: 'popo',
+      instanceId: 'popo-1',
+      chatId: 'alice@corp.netease.com',
+      text: '好的，已为你整理待办事项。',
+    }));
+  });
+
   test('a Weixin ID-only quote includes the original local file in the prompt and desktop message', async () => {
     const { handler, imStore, runtime, pushMessage } = createFixture();
     const file = { localPath: '/workspace/notes.txt', name: 'notes.txt', mimeType: 'text/plain' };
