@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -136,9 +137,12 @@ internal fun TaskSearchScreen(owner: String, language: AppLanguage, client: Remo
     }
     DisposableEffect(Unit) { onDispose { state.opening = null } }
 
+    val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val contentWidth = Modifier.widthIn(max = 760.dp).fillMaxWidth()
+    val headerInset = if (tablet) 20.dp else 16.dp
     NavigationGlassScaffold(containerColor = surface, topBar = {
-        Column {
-            Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp).heightIn(min = 56.dp),
+        Column(if (tablet) Modifier.fillMaxWidth().wrapContentWidth().then(contentWidth) else Modifier) {
+            Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = headerInset).heightIn(min = 56.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(onClick = { dismissKeyboard(); onBack() }, modifier = Modifier.size(40.dp)) {
                     ProfileNavigationIcon(LobsterIconName.ChevronLeft, t("返回"))
@@ -179,7 +183,7 @@ internal fun TaskSearchScreen(owner: String, language: AppLanguage, client: Remo
                     } else Spacer(Modifier.width(12.dp))
                 }
             }
-            if (both) Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (both) Row(Modifier.padding(start = headerInset, end = headerInset, top = 4.dp, bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TaskSource.entries.forEach { source ->
                     val selected = state.scope == source
                     val scopeDescription = t("筛选任务") + " · " + t(source.label)
@@ -206,7 +210,7 @@ internal fun TaskSearchScreen(owner: String, language: AppLanguage, client: Remo
         }
     }) { glassPadding ->
     Column(Modifier.fillMaxSize().padding(bottom = glassPadding.calculateBottomPadding()), horizontalAlignment = Alignment.CenterHorizontally) {
-        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().weight(1f)) {
+        Column(contentWidth.weight(1f)) {
             LazyColumn(state = state.list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = glassPadding.calculateTopPadding())) {
                 if (rows.isNotEmpty() && showsCloud && cloud?.listError == true) item(key = "search.cloud.error") {
                     TaskSyncNotice("云端任务暂未同步", cloud.listBusy) { coroutine.launch { cloud.retryList() } }
