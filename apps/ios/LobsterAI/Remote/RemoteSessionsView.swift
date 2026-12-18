@@ -3033,6 +3033,7 @@ private struct RemoteConversationDetail: View {
             .buttonStyle(PlainButtonStyle())
             .accessibility(label: Text(L10n.source("查看图片")))
         } else {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             let label = VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     if let iconStyle = attachment.userAttachmentIconStyle {
@@ -3068,6 +3069,11 @@ private struct RemoteConversationDetail: View {
                         .padding(.leading, 22)
                 }
             }
+            .padding(10)
+            .frame(minHeight: 44)
+            .background(shape.fill(Color(dynamicLight: 0xFFFFFF, dark: 0x383C49)))
+            .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+            .contentShape(shape)
             Group {
                 if attachment.type == "attachment",
                    attachment.mimeType?.hasPrefix("image/") != true,
@@ -3084,7 +3090,6 @@ private struct RemoteConversationDetail: View {
                     label
                 }
             }
-            .padding(.vertical, 2)
             .onAppear {
                 viewModel.loadAttachmentImage(
                     attachment,
