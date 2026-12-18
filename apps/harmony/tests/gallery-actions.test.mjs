@@ -19,6 +19,53 @@ function method(component,name,globals) {
   return runInNewContext(stripTypeScriptTypes('new class {\n'+lines.slice(i,lines.indexOf('  }',i+1)+1).join('\n')+'\n}'),globals);
 }
 
+test('Office preview spaces concurrent launches and drops a request closed during the wait',async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:5000});
+  const launches = [];
+  const preview = runInNewContext(stripTypeScriptTypes(files)+'\npreviewOffice',{
+    ...artifacts,fileIo:{access:async () => true},protectCacheFile:()=>{},
+    fileUri:{getUriFromPath:path=>path},systemDateTime:{getUptime:Date.now,TimeType:{}},setTimeout,
+    filePreview:{canPreview:async () => true,openPreview:async (_,file) => launches.push([file.title,Date.now()])}
+  });
+  const show = (name,current=()=>true) => preview(name,'/cache/original',{},current);
+  await show('a.pptx');
+  let active = true;
+  const pending = [show('closed.pptx',()=>active),show('b.docx'),show('c.xlsx')];
+  await new Promise(resolve=>setImmediate(resolve));
+  active = false;
+  t.mock.timers.tick(1000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(launches,[['a.pptx',5000],['b.docx',6000]]);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(await Promise.all(pending),[false,true,true]);
+  assert.deepEqual(launches.at(-1),['c.xlsx',7000]);
+});
+
+test('Office preview handles unsupported devices, dismissed requests and a failed system launch',async () => {
+  const opened = [];
+  const filePreview = {
+    canPreview:async () => false,
+    openPreview:async (_,file) => { opened.push(file); }
+  };
+  const preview = runInNewContext(stripTypeScriptTypes(files)+'\npreviewOffice',{
+    ...artifacts,filePreview,fileIo:{access:async () => true},protectCacheFile:()=>{},
+    fileUri:{getUriFromPath:path=>'file://'+path},systemDateTime:{getUptime:Date.now,TimeType:{}},setTimeout
+  });
+  let active = true;
+  const open = () => preview('报告.pptx','/cache/original',{},() => active);
+  assert.equal(await open(),false);
+  filePreview.canPreview = async () => { active = false; return true; };
+  assert.equal(await open(),false);
+  assert.equal(opened.length,0);
+  active = true;
+  filePreview.canPreview = async () => true;
+  assert.equal(await open(),true);
+  assert.equal(opened[0].uri,'file:///cache/shared/报告.pptx');
+  assert.equal(opened[0].title,'报告.pptx');
+  filePreview.openPreview = async () => { throw Error('permission denied'); };
+  assert.equal(await open(),false);
+});
+
 test('gallery publication submits source bytes once with an image extension, including a nameless JPEG',async t => {
   const root = await mkdtemp(join(tmpdir(),'gallery-action-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
