@@ -24,7 +24,8 @@ function fixture(messageCount = 17, sessionCount = 1) {
   let context: AvailabilityContext = { scope: 'target:1:personal:desktop', owner, deviceId: 'desktop', generation: '1', supported: true };
   let admitted = true;
   const request = vi.fn(async () => { throw new Error('An acknowledged scan must not send HTTP'); });
-  const publisher = new RemoteAvailabilityPublisher({ store, context: () => context, admitted: () => admitted, request });
+  const admission = vi.fn(() => admitted);
+  const publisher = new RemoteAvailabilityPublisher({ store, context: () => context, admitted: admission, request });
   cleanup.push(() => publisher.dispose());
   const initialContext = context;
   for (let session = 0; session < sessionCount; session++) {
@@ -45,9 +46,51 @@ function fixture(messageCount = 17, sessionCount = 1) {
   }
   const recorded = vi.spyOn(health, 'recordAvailabilityObjectHealth');
   const live = (): Promise<void> => (publisher as any).live(initialContext);
-  return { db, store, publisher, request, recorded, live, context: initialContext,
+  return { db, store, publisher, request, recorded, live, admission, context: initialContext,
     setContext: (value: AvailabilityContext) => { context = value; }, setAdmitted: (value: boolean) => { admitted = value; } };
 }
+
+describe('availability session admission', () => {
+  it.each(['controls', 'live', 'history'] as const)('skips a session frozen mid-scan in %s and revisits it after migration', async method => {
+    const f = fixture(0, 2);
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    f.admission.mockImplementationOnce(() => {
+      clock += 9;
+      return false;
+    });
+    const freeze = f.db.prepare("UPDATE remote_sync SET migration_frozen=? WHERE local_id='local-1'");
+    const session = vi.spyOn(f.publisher.ledger, 'session');
+    const scan = () => (f.publisher as any)[method](f.context);
+    const change = new Promise<void>(resolve => setImmediate(() => {
+      freeze.run(1);
+      resolve();
+    }));
+    await scan();
+    await change;
+    expect(session).not.toHaveBeenCalledWith(f.context.scope, 'local-1');
+    expect(f.request).not.toHaveBeenCalled();
+
+    freeze.run(0);
+    await scan();
+    expect(session).toHaveBeenCalledWith(f.context.scope, 'local-1');
+  });
+
+  it.each(['controls', 'live', 'history'] as const)('yields during %s even if every session is excluded', async method => {
+    const f = fixture(0, 17);
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    f.admission.mockImplementation(() => {
+      clock += 9;
+      return false;
+    });
+    const firstYield = new Promise<number>(resolve => setImmediate(() => resolve(f.admission.mock.calls.length)));
+    await (f.publisher as any)[method](f.context);
+    expect(await firstYield).toBe(1);
+    expect(f.admission).toHaveBeenCalledTimes(17);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+});
 
 describe('availability live scan cooperative turns', () => {
   it('lets an event-loop callback run after eight objects and visits every unchanged ACK exactly once', async () => {

@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import WebKit
 
@@ -97,5 +98,36 @@ struct PPTXPreview: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onFailure() }
+    }
+}
+
+/// Supply the display name separately because downloaded files use a generic cache URL.
+struct RemoteQuickLookPreview: UIViewControllerRepresentable {
+    let url: URL
+    let title: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(url: url, title: title) }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewItem {
+        let previewItemURL: URL?
+        let previewItemTitle: String?
+
+        init(url: URL, title: String) {
+            previewItemURL = url
+            previewItemTitle = title
+        }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(
+            _ controller: QLPreviewController, previewItemAt index: Int
+        ) -> QLPreviewItem { self }
     }
 }

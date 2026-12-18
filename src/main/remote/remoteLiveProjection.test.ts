@@ -69,7 +69,7 @@ describe('live projections with bounded metadata', () => {
       toolResultDetails: { diff: '中'.repeat(11000), patch: '文'.repeat(11000) } });
     const result = projectLiveMessage(f.db, f.input)!;
     expect(result).toMatchObject({ representation: 'complete', toolSource: { messageId: 'message', toolId: 'call', sourceRevision: '2' },
-      payload: { runId: 'run', role: 'tool', status: 'complete', blocks: [{ type: 'tool_output', toolCallId: 'call', text: 'Saved.' }] } });
+      payload: { runId: 'run', role: 'tool', status: 'complete', preview: '', blocks: [{ type: 'tool_output', toolCallId: 'call', text: 'Saved.' }] } });
     expect(result.payload).not.toHaveProperty('toolSource');
     expect(result.payload).not.toHaveProperty('encodingStats');
     const rawBytes = (f.db.prepare('SELECT octet_length(metadata) AS bytes FROM cowork_messages').get() as { bytes: number }).bytes;
@@ -85,9 +85,19 @@ describe('live projections with bounded metadata', () => {
     f.message(metadata, 'tool_use', 'Edit');
     const result = projectLiveMessage(f.db, f.input)!;
     const original = replyBlocks({ id: 'message', type: 'tool_use', content: 'Edit' }, metadata);
-    expect(result).toMatchObject({ representation: 'desktop_only', payload: { contentState: 'desktop_only', blocks: [], contentUnavailableReason: 'CONTENT_LIMIT_EXCEEDED' } });
+    expect(result).toMatchObject({ representation: 'desktop_only', payload: { contentState: 'desktop_only', preview: '', blocks: [], contentUnavailableReason: 'CONTENT_LIMIT_EXCEEDED' } });
     expect(result.payload.originalContentBytes).toBe(String(Buffer.byteLength(stableJson(original))));
     expect(result.payload.originalContentBytes).not.toBe(String(Buffer.byteLength(JSON.stringify(metadata))));
+  });
+
+  it('omits raw file contents from the preview when a tool result exceeds the block budget', () => {
+    const f = fixture();
+    f.message({ toolUseId: 'read' }, 'tool_result', '<path>filler.txt</path>\n' + 'x'.repeat(Limits.InlineBytes));
+    const result = projectLiveMessage(f.db, f.input)!;
+    expect(result).toMatchObject({
+      toolSource: { toolId: 'read' },
+      payload: { role: 'tool', contentState: 'desktop_only', blocks: [], preview: '' },
+    });
   });
 
   it('retains the inline block budget and degrades oversized content cleanly to desktop_only with a bounded redacted preview', () => {

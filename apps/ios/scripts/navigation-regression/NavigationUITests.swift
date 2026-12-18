@@ -881,7 +881,8 @@ final class NavigationUITests: XCTestCase {
             XCTAssertTrue(effortButton.waitForExistence(timeout: 3))
             XCTAssertEqual(effortButton.value as? String, "关闭")
             thinkingSwitch.switches.firstMatch.tap()
-            XCTAssertEqual(thinkingSwitch.value as? String, "1")
+            let switchedOn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1'"), object: thinkingSwitch)
+            XCTAssertEqual(XCTWaiter.wait(for: [switchedOn], timeout: 3), .completed)
             let originalFrame = effortButton.frame
             effortButton.tap()
             let twoLevels = flags.contains("--two-thinking-levels")
@@ -890,6 +891,7 @@ final class NavigationUITests: XCTestCase {
             XCTAssertTrue(menuItem.waitForExistence(timeout: 3))
             if twoLevels {
                 XCTAssertTrue(app.buttons["高"].isSelected)
+                XCTAssertEqual(app.buttons["高"].frame.midY, originalFrame.midY, accuracy: 2)
                 screenshot("thinking-mode-sheet-options-open")
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
                 XCTAssertFalse(menuItem.exists)
@@ -901,7 +903,15 @@ final class NavigationUITests: XCTestCase {
             let updatedEffort = NSPredicate(format: "value == %@", targetLabel)
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: updatedEffort, object: effortButton)], timeout: 3), .completed)
             XCTAssertEqual(effortButton.frame, originalFrame)
-            if twoLevels { screenshot("thinking-mode-two-levels") }
+            if twoLevels {
+                screenshot("thinking-mode-two-levels")
+                effortButton.tap()
+                XCTAssertTrue(menuItem.waitForExistence(timeout: 3))
+                XCTAssertTrue(menuItem.isSelected)
+                XCTAssertEqual(menuItem.frame.midY, originalFrame.midY, accuracy: 2)
+                screenshot("thinking-mode-max-options-open")
+                menuItem.tap()
+            }
             if flags.contains("--many-thinking-levels") { screenshot("thinking-mode-many-levels") }
             thinkingSwitch.switches.firstMatch.tap()
             XCTAssertEqual(thinkingSwitch.value as? String, "0")

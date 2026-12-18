@@ -1650,7 +1650,7 @@ private struct ConversationArtifactReader: View {
             } else if !presentationFailed, PPTXPreview.supports(item.url, fileExtension: descriptor.fileExtension) {
                 PPTXPreview(url: item.url) { presentationFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
-                RemoteQuickLookPreview(url: item.url)
+                RemoteQuickLookPreview(url: item.url, title: item.name)
             } else {
                 unsupportedExportView
             }
