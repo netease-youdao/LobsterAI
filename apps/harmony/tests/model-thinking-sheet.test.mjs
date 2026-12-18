@@ -26,6 +26,22 @@ test('thinking sheet sizes only the available controls and omits duplicate or ma
   }
 });
 
+test('effort menu aligns the selected option to the row inside the visible window',()=>{
+  const page=open(['off','high','max'],'high');
+  page.viewport={x:40,y:32,width:390,height:844};
+  page.effortRow={x:60,y:712,width:350,height:56};
+  page.menuHeight=120;
+  page.selectedCenter=34;
+  assert.equal(page.menuLeft(),130);
+  assert.equal(page.menuTop(),674);
+  page.selectedCenter=86;
+  assert.equal(page.menuTop(),622);
+  page.effortRow.y=810;
+  assert.equal(page.menuTop(),712);
+  page.effortRow.y=40;
+  assert.equal(page.menuTop(),12);
+});
+
 test('selecting effort closes only the options and keeps the new level as a draft',()=>{
   const page=open(['off','high','max'],'high');
   page.close=()=>assert.fail('closed the parameter sheet');
