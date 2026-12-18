@@ -4743,6 +4743,39 @@ private struct RemoteModelChangeNotice: View {
     let nextName: String
     let showsExplanation: Bool
     let dismiss: () -> Void
+    @State private var showsHint = false
+
+    @ViewBuilder private var infoButton: some View {
+        let hint = L10n.text("remote.model.change.hint")
+        let button = Button {
+            showsHint = true
+        } label: {
+            LobsterIcon(.infoCircle, size: 14)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(hint))
+        .accessibilityIdentifier("remote.model.change.info")
+
+        if #available(iOS 16.4, *) {
+            button.popover(isPresented: $showsHint, arrowEdge: .bottom) {
+                Text(hint)
+                    .lobsterFont(.secondaryBody)
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 280)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            button.alert(L10n.text("remote.model.change.pending", previousName, nextName), isPresented: $showsHint) {
+                Button(L10n.text("common.confirm"), role: .cancel) {}
+            } message: {
+                Text(hint)
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -4786,10 +4819,9 @@ private struct RemoteModelChangeNotice: View {
                     .lobsterFont(.caption)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                LobsterIcon(.infoCircle, size: 14)
-                    .accessibilityHidden(false)
-                    .accessibilityLabel(Text(L10n.text("remote.model.change.hint")))
-                    .accessibilityIdentifier("remote.model.change.info")
+                infoButton
+                    .padding(.horizontal, -15)
+                    .padding(.vertical, -8)
                 Rectangle().fill(LobsterTheme.Colors.subtleBorder)
                     .frame(minWidth: 12, maxWidth: 28, maxHeight: 1)
                     .accessibilityHidden(true)

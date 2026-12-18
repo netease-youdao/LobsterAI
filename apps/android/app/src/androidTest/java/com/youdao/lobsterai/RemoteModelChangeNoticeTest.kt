@@ -3,6 +3,7 @@ package com.youdao.lobsterai
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -26,6 +27,7 @@ class RemoteModelChangeNoticeTest {
     @get:org.junit.Rule val installation = ComposerAcceptedInstallationRule()
     private val inst get() = InstrumentationRegistry.getInstrumentation()
     private val warning = "在对话中途切换模型可能影响回答效果，并增加积分消耗。"
+    private val hint = "切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。"
     private val label = "模型已从 yd-fast 更改为 Qwen3.8-Flash"
 
     @Test fun lightInlineTipExpiresWithoutReopeningAndExitClearsRecord() = verify(false)
@@ -58,13 +60,16 @@ class RemoteModelChangeNoticeTest {
             screenshot(if (dark) "model-change-inline-dark.png" else "model-change-inline-light.png")
             await(warning, false)
             await(label)
-            val info = nodes(inst.uiAutomation.rootInActiveWindow).firstOrNull {
-                it.contentDescription?.contains("上下文缓存") == true
+            repeat(2) {
+                val info = nodes(inst.uiAutomation.rootInActiveWindow).first { it.contentDescription?.toString() == hint }
+                assertTrue(info.isClickable)
+                assertTrue(info.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                await(hint)
+                inst.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                await(label)
+                assertFalse(has(hint))
+                assertFalse(has(warning))
             }
-            assertNotNull(info)
-            assertFalse("Info icon must not reopen the tip", info!!.isClickable)
-            info.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            assertFalse(has(warning))
             tap("发送")
             await(label)
             await("继续拆分执行步骤")

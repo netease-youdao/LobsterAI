@@ -4,11 +4,16 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Size
@@ -60,9 +65,18 @@ internal fun RemoteModelChangeNotice(
             Text(String.format(L10n.source("模型已从 %1\$s 更改为 %2\$s"), previousName, nextName),
                 modifier = Modifier.weight(8f, fill = false), style = LobsterTypography.Caption,
                 textAlign = TextAlign.Center, color = secondary)
-            // Informational only: tapping never reopens the transient tip.
-            LobsterIcon(LobsterIconName.InfoCircle, 14.dp, modifier = Modifier.testTag("remote.model.change.info"),
-                tint = secondary, contentDescription = L10n.source("切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。"))
+            val hint = L10n.source("切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。")
+            var showsHint by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { showsHint = true }, modifier = Modifier.size(28.dp).testTag("remote.model.change.info")) {
+                    LobsterIcon(LobsterIconName.InfoCircle, 14.dp, tint = secondary, contentDescription = hint)
+                }
+                DropdownMenu(expanded = showsHint, onDismissRequest = { showsHint = false },
+                    modifier = Modifier.widthIn(max = 280.dp), containerColor = modalSurfaceColor()) {
+                    Text(hint, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                        style = LobsterTypography.SecondaryBody, color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
             Box(Modifier.weight(1f).widthIn(max = 28.dp).height(1.dp).background(border))
         }
     }
