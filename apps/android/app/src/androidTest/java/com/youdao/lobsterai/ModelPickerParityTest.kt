@@ -122,17 +122,23 @@ class ModelPickerParityTest {
    assertTrue(disabled.performAction(AccessibilityNodeInfo.ACTION_CLICK))
    awaitSwitch(true, high)
    click(strength)
+   inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+   awaitSwitch(true, high)
+   val beforeSelection = committedThinking
+   click(strength)
    click(maximum) { option ->
     val bounds = android.graphics.Rect().also(option::getBoundsInScreen)
     val density = activity.resources.displayMetrics.density
-    if (activity.resources.configuration.smallestScreenWidthDp >= 600) {
-     assertTrue("Effort options must align with the value side of the row: $initialBounds, $bounds",
-         kotlin.math.abs(bounds.right - initialBounds.right) <= density * 2)
-    } else {
+    assertTrue("Effort options must align with the value side of the row: $initialBounds, $bounds",
+        kotlin.math.abs(bounds.right - initialBounds.right) <= density * 2)
+    if (activity.resources.configuration.smallestScreenWidthDp < 600) {
      assertEquals("Phone effort menu width", 240f, bounds.width() / density, 2f)
     }
    }
-   awaitSwitch(true, maximum)
+   val afterSelection = settledSwitch(true, maximum)
+   assertEquals(beforeSelection, committedThinking)
+   val afterBounds = android.graphics.Rect().also(afterSelection::getBoundsInScreen)
+   assertTrue(kotlin.math.abs(initialBounds.top - afterBounds.top) <= context.resources.displayMetrics.density)
    val image=inst.uiAutomation.takeScreenshot()
    File(context.cacheDir,"model-picker-parity.png").outputStream().use {image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()
    click(L10n.source("完成"));assertEquals(models.last().key,committed)

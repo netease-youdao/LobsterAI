@@ -1131,6 +1131,7 @@ private struct ModelParametersSheet: View {
     @State private var draftLevel: String
     @State private var lastEnabledLevel: String
     @State private var didResetToDefault = false
+    @State private var showsEffortOptions = false
     @State private var dragOffset: CGFloat = 0
 
     init(
@@ -1239,6 +1240,14 @@ private struct ModelParametersSheet: View {
             )
             .offset(y: max(0, dragOffset))
             .gesture(dismissDragGesture)
+            .accessibilityHidden(showsEffortOptions)
+            .frame(maxHeight: .infinity, alignment: .bottom)
+            .overlay {
+                // A system Menu can temporarily hide the presenting model sheet on iPhone.
+                if showsEffortOptions {
+                    effortOptionsOverlay
+                }
+            }
             .accessibilityAddTraits(.isModal)
     }
 
@@ -1318,21 +1327,8 @@ private struct ModelParametersSheet: View {
     }
 
     private var effortPickerRow: some View {
-        Menu {
-            ForEach(model.thinking.enabledOptions, id: \.self) { level in
-                Button {
-                    LobsterHaptics.play(.selectionChanged)
-                    didResetToDefault = false
-                    draftLevel = level
-                    lastEnabledLevel = level
-                } label: {
-                    effortOptionLabel(
-                        level: level,
-                        isSelected: isThinkingOn && draftLevel == level,
-                        isDefault: model.thinking.default == level
-                    )
-                }
-            }
+        Button {
+            showsEffortOptions = true
         } label: {
             HStack(spacing: 12) {
                 Text(L10n.text("modelPicker.params.effort"))
@@ -1363,27 +1359,81 @@ private struct ModelParametersSheet: View {
         .accessibilityIdentifier("modelPicker.params.effort")
     }
 
-    @ViewBuilder private func effortOptionLabel(level: String, isSelected: Bool, isDefault: Bool) -> some View {
-        let title = isDefault
-            ? L10n.text("modelPicker.params.defaultOption", remoteThinkingLevelLabel(level))
-            : remoteThinkingLevelLabel(level)
-        if #available(iOS 16.0, *), let desc = Self.thinkingLevelDescription(level) {
-            if isSelected {
-                Label {
-                    Text(title)
-                    Text(desc)
-                } icon: {
-                    Image(systemName: "checkmark")
+    private var effortOptionsOverlay: some View {
+        GeometryReader { geometry in
+            let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+            // Keep the controls visible when there is room above the parameter sheet.
+            let bottomInset = min(resolvedSheetHeight + 8, max(12, geometry.size.height - 260))
+            ZStack(alignment: .bottomTrailing) {
+                Color.clear
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { showsEffortOptions = false }
+                    .accessibilityHidden(true)
+
+                Group {
+                    if #available(iOS 16.0, *) {
+                        ViewThatFits(in: .vertical) {
+                            effortOptions
+                            ScrollView { effortOptions }
+                        }
+                    } else {
+                        ScrollView { effortOptions }
+                    }
                 }
-            } else {
-                Text(title)
-                Text(desc)
+                .frame(maxWidth: 320)
+                .clipShape(shape)
+                .lobsterGlassControl(in: shape, interactive: false)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, bottomInset)
+                .accessibilityAction(.escape) { showsEffortOptions = false }
             }
-        } else if isSelected {
-            Label(title, systemImage: "checkmark")
-        } else {
-            Text(title)
         }
+    }
+
+    private var effortOptions: some View {
+        VStack(spacing: 0) {
+            ForEach(model.thinking.enabledOptions, id: \.self) { level in
+                let selected = draftLevel == level
+                let title = model.thinking.default == level
+                    ? L10n.text("modelPicker.params.defaultOption", remoteThinkingLevelLabel(level))
+                    : remoteThinkingLevelLabel(level)
+                let description = Self.thinkingLevelDescription(level)
+                Button {
+                    LobsterHaptics.play(.selectionChanged)
+                    didResetToDefault = false
+                    draftLevel = level
+                    lastEnabledLevel = level
+                    showsEffortOptions = false
+                } label: {
+                    HStack(spacing: 8) {
+                        ModelPickerFlatCheckmark().opacity(selected ? 1 : 0)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title)
+                                .lobsterFont(size: 16, weight: .regular)
+                                .foregroundColor(LobsterTheme.Colors.titleText)
+                            if let description {
+                                Text(description)
+                                    .lobsterFont(.caption)
+                                    .foregroundColor(LobsterTheme.Colors.secondaryText)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ModelPickerFlatRowButtonStyle())
+                .accessibilityLabel(Text(title))
+                .accessibilityHint(Text(description ?? ""))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     private var resetRow: some View {
