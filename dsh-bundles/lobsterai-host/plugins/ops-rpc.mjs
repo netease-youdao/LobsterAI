@@ -394,7 +394,7 @@ export function apply(ctx) {
               bootedAt: state.bootedAt,
               remoteTurnEvidenceVersion: 1,
               desktopTurnStopVersion: 1,
-              remoteModelReceiptVersion: 1,
+              remoteModelReceiptVersion: ctx.get('sessionController') ? 1 : 0,
               pluginsReady: { ...state.pluginsReady },
               providers: llm ? llm.listProviders() : [],
               mcpServers: [
@@ -626,8 +626,15 @@ export function apply(ctx) {
             });
           }
 
-          case 'inspectModelOperation':
-            return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+          case 'inspectModelOperation': {
+            const id = payload?.sessionId;
+            if (!payload?.confirmNotReceived) return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { matched: false } });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload, true) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'applyModelOperation': {
             const id = payload?.sessionId;
             if (modelWrites.has(id)) throw new Error('Model selection already pending');

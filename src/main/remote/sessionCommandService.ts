@@ -247,7 +247,11 @@ export class SessionCommandService {
     try {
       if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION) {
         if (!fence.proof || !fence.target || !this.runtime.queryModelOperation || this.runtime.isSessionActive?.(sessionId)) return false;
-        const matched = await this.runtime.queryModelOperation(sessionId, fence.operationId, fence.proof).catch(() => false);
+        const confirmNotReceived = fence.schemaVersion === 2 && fence.phase === RemoteInputOperationPhase.Dispatched
+          && !!fence.preparedProcessId && fence.preparedProcessId !== inputPreparationProcessId
+          && !fence.syncTargetId && !fence.remoteRunId && !mapping && (!run || terminal.has(run.status))
+          && this.store.remote.get(`runCommand:${sessionId}`) === null;
+        const matched = await this.runtime.queryModelOperation(sessionId, fence.operationId, fence.proof, confirmNotReceived).catch(() => false);
         if (!matched || generation !== this.ownershipOptions.getGeneration?.()
           || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)
           || this.store.remote.run(sessionId)?.runId !== run?.runId

@@ -16,7 +16,7 @@ function lookup(events, request) {
     knownNotApplied: sameTarget && phase === Phase.Rejected, reasoningFallback: sameTarget && record.data.reasoningFallback === true };
 }
 
-export async function inspectModelOperation(ctx, request) {
+export async function inspectModelOperation(ctx, request, confirmNotReceived = false) {
   if (!valid(request)) return { matched: false };
   const sessions = ctx.get('sessions');
   const live = sessions?.get(request.sessionId);
@@ -29,6 +29,23 @@ export async function inspectModelOperation(ctx, request) {
   if (!persistence) throw new Error('Session persistence unavailable');
   let handle;
   try {
+    // Every selection/context change first flushes Pending. Only a previous
+    // process's operation can be ruled out by an exclusive, complete journal.
+    if (confirmNotReceived) {
+      handle = await persistence.open(request.sessionId, 'write');
+      const { events } = await handle.read(0);
+      if (handle.id !== request.sessionId || handle.access !== 'write' || !sessions || sessions.get(request.sessionId)
+        || ctx.get('agents')?.get(request.sessionId) || !events.length || !events.every((event, index) => event.seq === index)
+        || !Number.isSafeInteger(handle.inheritedEventCount) || handle.inheritedEventCount < 0 || handle.inheritedEventCount > events.length) {
+        return { matched: false };
+      }
+      const found = lookup(events.slice(handle.inheritedEventCount), request);
+      if (found.exists) return found;
+      // The JSONL writer can return a contiguous prefix even when its last frame is torn.
+      if (handle.state?.tornTruncateTo !== undefined || handle.state?.recoveredTail?.length) return { matched: false };
+      if (events.some(row => row.type === receiptType && row.data?.operationId === request.operationId)) return { matched: false };
+      return { matched: false, knownNotApplied: true };
+    }
     handle = await persistence.open(request.sessionId, 'read');
     return lookup((await handle.read(handle.inheritedEventCount)).events, request);
   } catch (error) {

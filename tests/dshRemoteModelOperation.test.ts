@@ -5,6 +5,36 @@ import { expect, test, vi } from 'vitest';
 
 const plugin = await import(pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-model.mjs')).href);
 
+test('only an exclusive contiguous journal can prove a previous desktop model operation never reached the host', async () => {
+  const request = { sessionId: 'native', operationId: 'lost', targetHash: 'a'.repeat(64) };
+  const events: object[] = [];
+  const state: { tornTruncateTo?: number } = {};
+  const handle = { id: request.sessionId, access: 'write', state, inheritedEventCount: 0, read: async () => ({ events }), close: vi.fn() };
+  const open = vi.fn(async () => handle);
+  const ctx = { get: (key: string) => ({
+    sessions: { get: () => undefined }, sessionPersistence: { open },
+  })[key] };
+  const inspect = () => plugin.inspectModelOperation(ctx, request, true);
+  expect((await inspect()).knownNotApplied).toBeFalsy();
+  events.push({ seq: 1 });
+  expect((await inspect()).knownNotApplied).toBeFalsy();
+  events.unshift({ seq: 0 });
+  expect((await plugin.inspectModelOperation(ctx, request)).knownNotApplied).toBeFalsy();
+  expect(await inspect()).toMatchObject({ matched: false, knownNotApplied: true });
+  expect(open).toHaveBeenLastCalledWith(request.sessionId, 'write');
+  state.tornTruncateTo = 120;
+  expect((await inspect()).knownNotApplied).toBeFalsy();
+  delete state.tornTruncateTo;
+  handle.access = 'read';
+  expect((await inspect()).knownNotApplied).toBeFalsy();
+  handle.access = 'write';
+  events.push({ seq: 2, type: 'plugin:lobsterai/remote-model', ignorable: true, data: { ...request, phase: 'pending' } });
+  expect((await inspect()).knownNotApplied).toBeFalsy();
+  handle.inheritedEventCount = 3;
+  expect((await inspect()).knownNotApplied).toBeFalsy();
+  expect(handle.close).toHaveBeenCalledTimes(8);
+});
+
 test('a lost native acknowledgement recovers the flushed original selection across restart without selecting twice', async () => {
   const log: object[] = [];
   let persisted: object[] = [];
