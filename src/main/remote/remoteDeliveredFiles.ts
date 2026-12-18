@@ -126,7 +126,7 @@ export function newWebsiteDirectory(baseline: DeliveryBaseline, dir: string): bo
 /** A nested output needs evidence for the named file because the baseline does not scan subdirectories. */
 export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath: string, finishedAt: number,
   current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic, nested?: 'created' | 'written',
-  proof?: PartialDeliveryProof): Promise<{
+  proof?: PartialDeliveryProof | { identity: string }): Promise<{
     filePath: string; identity: string; sizeBytes: string; directories: Array<{ path: string; identity: string }>;
   } | null> {
   const active = (): boolean => permitted(baseline.current) && permitted(current);
@@ -171,7 +171,12 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
       || stat.size < 1 || stat.size > limit || stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt)
       return reportDeliveryRejection(diagnostic, !active() ? 'RECEIPT_CONTEXT_EXPIRED' : stat.size < 1 || stat.size > limit ? 'FILE_SIZE_INVALID'
         : stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt ? 'FILE_CHANGED_AFTER_FINISH' : 'FILE_NOT_PLAIN_REGULAR');
-    if (!inventory || parts.length && !allowUnchanged) {
+    const identity = fileIdentity(stat);
+    // An exact version can predate an incomplete scan on a follow-up. The
+    // collector also checks its digest after sealing the bytes.
+    if (typeof proof === 'object') {
+      if (identity !== proof.identity) return reportDeliveryRejection(diagnostic, 'FILE_RECHECK_FAILED');
+    } else if (!inventory || parts.length && !allowUnchanged) {
       const start = directory.scannedAt ?? Infinity;
       const newDirectory = inventory?.existingNames && !inventory.existingNames.has(parts[0].normalize('NFC').toLowerCase());
       // An existing directory has no per-file baseline. Reject ambiguous creation times in the dispatch millisecond.
@@ -179,7 +184,6 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
       const written = (nested === 'written' || proof === PartialDeliveryProof.Written) && Math.floor(stat.mtimeMs) > start;
       if (!(created || written)) return reportDeliveryRejection(diagnostic, 'LINK_FILE_UNCHANGED');
     }
-    const identity = fileIdentity(stat);
     if (inventory?.path === root && Object.prototype.hasOwnProperty.call(inventory.files, name)
       && (inventory.files[name] === null || !allowUnchanged && inventory.files[name] === identity))
       return reportDeliveryRejection(diagnostic, inventory.files[name] === null ? 'BASELINE_FILE_NOT_REGULAR' : 'LINK_FILE_UNCHANGED');
