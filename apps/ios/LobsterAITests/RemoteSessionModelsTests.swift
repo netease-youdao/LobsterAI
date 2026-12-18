@@ -6146,6 +6146,28 @@ final class RemoteSessionModelsTests: XCTestCase {
         """.utf8))
         XCTAssertTrue(ready.canPromotePlaceholder(uploadPendingPlaceholder, inMessageIDs: ["m1"]))
 
+        func cards(_ blocks: [RemoteContentBlock], messageIDs: Set<String> = ["m1", "m2"]) -> [RemoteContentBlock] {
+            RemoteConversationArtifacts.cards(blocks, sessionId: "s1", messageIDs: messageIDs, manifests: [ready])
+        }
+        let published = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b4","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"latest","artifactVersion":"1"}
+        """.utf8))
+        let other = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b5","type":"artifact","artifactId":"srv-2","name":"report.pdf","availability":"ready"}
+        """.utf8))
+        let pinned = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b6","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"pinned","artifactVersion":"2"}
+        """.utf8))
+        XCTAssertEqual(cards([placeholder, published]), [published])
+        XCTAssertEqual(cards([published, placeholder]), [published])
+        XCTAssertEqual(cards([placeholder, other, published]), [published, other])
+        XCTAssertEqual(cards([placeholder]), [placeholder])
+        XCTAssertEqual(cards([placeholder, pinned]), [placeholder, pinned])
+        XCTAssertEqual(cards([failedPlaceholder, published]), [failedPlaceholder, published])
+        XCTAssertEqual(cards([placeholder, published], messageIDs: ["m0"]), [placeholder, published])
+
         // Case-insensitive upload/sync pending reason normalization.
         XCTAssertEqual(
             RemoteMarkdownArtifactLinkContext.Availability.remoteFile("desktop_only", reason: "UPLOAD_PENDING"),

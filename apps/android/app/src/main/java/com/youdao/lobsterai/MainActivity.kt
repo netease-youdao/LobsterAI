@@ -8568,7 +8568,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         ConversationGeneratedFiles {
             val session = selectedSession?.takeIf { it.id == sessionId }
             val client = remoteClient
-            val files = artifacts.map { resolveArtifactBlock(sessionId, it, messageIds) }
+            val files = RemoteArtifactPolicy.resolveForReply(artifacts, sessionId, remoteArtifacts, messageIds)
             DeliverableRows(files, reply, { it.name.orEmpty() },
                 { session != null && canReadRemoteArtifactBlock(session, it, allowWhileBusy = true) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
                 { block -> InlineArtifactImage(listOf(user?.userId, sessionId, block), block.name.orEmpty(),

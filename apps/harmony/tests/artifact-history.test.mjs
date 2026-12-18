@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {sessionArtifacts} from '../entry/src/main/ets/model/ArtifactHistory.ts';
+import {displayMessageBlocks, timelineParts} from '../entry/src/main/ets/model/ToolCalls.ts';
+
+test('a generated image and its local placeholder appear once per reply in either order', async () => {
+  const {resolveReplyArtifacts} = await import('../entry/src/main/ets/model/ArtifactHistory.ts');
+  const local = {type:'artifact', artifactId:'local', name:'cat.jpg', availability:'desktop_only'};
+  const ready = {...local, artifactId:'published', availability:'ready', artifactVersion:'1', referenceMode:'latest'};
+  const manifest = {id:'published', localId:'local', messageId:'answer', versions:[ready]};
+  const tool = {role:'assistant', messageId:'tool', runId:'run', blocks:[local]};
+  const answer = {role:'assistant', messageId:'answer', runId:'run', blocks:[ready]};
+  function images(messages) {
+    const resolved = resolveReplyArtifacts(messages, [manifest]);
+    const displayed = resolved.map(message => displayMessageBlocks(message, new Map()));
+    return timelineParts(displayed, [], []).flatMap(row => row.artifacts ?? []).map(file => file.artifactId);
+  }
+  assert.deepEqual(images([tool, answer]), ['published']);
+  assert.deepEqual(images([answer, tool]), ['published']);
+  const other = {...ready, artifactId:'other'};
+  assert.deepEqual(images([tool, {...answer, blocks:[other, ready]}]), ['published', 'other']);
+});
 
 test('history groups by artifact identity and returns the metadata for each exact revision', () => {
   const first = {type:'artifact',referenceMode:'pinned',artifactId:'a',artifactVersion:'1',name:'old.md',originalAvailable:false};

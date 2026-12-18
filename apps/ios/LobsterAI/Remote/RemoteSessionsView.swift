@@ -3237,10 +3237,13 @@ private struct RemoteConversationDetail: View {
     }
 
     private func artifactCards(
-        _ values: [RemoteContentBlock],
+        _ blocks: [RemoteContentBlock],
         messageIDs: Set<String> = [],
         trailingReplyTexts: [String] = []
     ) -> some View {
+        let values = RemoteConversationArtifacts.cards(
+            blocks, sessionId: currentSession.sessionId, messageIDs: messageIDs, manifests: viewModel.artifacts
+        )
         let byID = Dictionary(values.map { ($0.artifactId ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { remoteDeliverableItem(for: $0, messageIDs: messageIDs) }
         return ConversationDeliverablesSection(
