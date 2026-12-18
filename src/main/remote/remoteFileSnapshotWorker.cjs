@@ -147,8 +147,9 @@ parentPort.on('message', async ({ id, kind, args, cancel }) => {
       const { load } = require('cheerio/slim');
       if (hash(args.snapshot.path, cancel, args.snapshot.cacheIdentity) !== args.snapshot.sha256) fail('FILE_SOURCE_CHANGED');
       const text = fs.readFileSync(args.snapshot.path, 'utf8');
-      const refs = scanEmbeddedReferences(args.name, text, load);
-      const names = refs.documentReferences.concat(refs.fileReferences);
+      const { externalVisuals = [], ...refs } = scanEmbeddedReferences(args.name, text, load);
+      const names = refs.documentReferences.concat(refs.fileReferences, externalVisuals);
+      refs.omittedVisuals = externalVisuals.length > 0;
       value = names.length > 16000 || names.reduce((bytes, name) => bytes + Buffer.byteLength(name), 0) > 1024 * 1024 ? null : refs;
       check(cancel);
     } else fail('FILE_TRANSFER_BUSY');
