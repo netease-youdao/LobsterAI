@@ -476,6 +476,34 @@ it.each([false, true])('clears an implicit effort rejected by the selected model
   expect(f.remote.get('inputFence:task')).toBeNull();
 });
 
+it('requires a previous desktop process and exclusive journal evidence to release a missing model operation', async () => {
+  const f = fixture();
+  const proof = { nativeId: 'native', targetHash: 'a'.repeat(64) };
+  const inspect = vi.fn<NonNullable<CoworkRuntime['queryModelOperation']>>(async (_id, _operation, _proof, confirm) =>
+    confirm ? RemoteInputOperationPhase.KnownNotApplied : false);
+  Object.assign(f.runtime, {
+    queryModelOperation: inspect,
+    patchRemoteSession: async (_id: string, _patch: unknown, before: (evidence: CoworkModelOperationProof) => void) => {
+      before(proof);
+      throw new Error('session controller unavailable');
+    },
+  });
+  await expect(f.service.patchConfiguration('task', { model: 'provider/new' })).rejects.toThrow('session controller unavailable');
+  expect(await f.service.reconcileSession('task')).toBe(false);
+  const prior = { ...f.remote.get<Record<string, unknown>>('inputFence:task'), preparedProcessId: 'previous-process' };
+  f.remote.put('inputFence:task', { ...prior, syncTargetId: 'remote' });
+  expect(await f.service.reconcileSession('task')).toBe(false);
+  f.remote.put('inputFence:task', prior);
+  f.remote.beginRun('task', 'old-run');
+  f.remote.prepareLocalDispatch('task');
+  expect(f.remote.settleUndispatchedRun('task', 'old-run')).toBe(true);
+  const dispatch = vi.fn(async () => ({ success: true }));
+  expect(await f.createService().submit({ sessionId: 'task' }, false, dispatch)).toEqual({ success: true });
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(f.store.getSession('task')?.modelOverride).toBe('provider/old');
+  expect(f.remote.get('inputFence:task')).toBeNull();
+});
+
 it('settles only the original model refusal without changing the previous selection', async () => {
   const f = fixture();
   const proof: CoworkModelOperationProof = { nativeId: 'native', targetHash: 'b'.repeat(64) };

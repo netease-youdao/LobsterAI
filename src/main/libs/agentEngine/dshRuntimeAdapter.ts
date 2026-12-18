@@ -1675,14 +1675,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     };
   }
 
-  async queryModelOperation(...[sessionId, operationId, proof]: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>): ReturnType<NonNullable<CoworkRuntime['queryModelOperation']>> {
+  async queryModelOperation(...[sessionId, operationId, proof, confirmNotReceived]: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>): ReturnType<NonNullable<CoworkRuntime['queryModelOperation']>> {
     if (!this.hostManager.isReady()) return false;
     const boundId = () => this.resolveExistingDshSessionId(sessionId)
       ?? pendingModelBinding(this.store.remote, sessionId, this.store.getSession(sessionId, 0)?.claudeSessionId).read();
     const nativeId = boundId();
     if (nativeId !== proof.nativeId) return false;
     const receipt = await this.hostManager.getClient().callOps(DshOpsAction.InspectModelOperation,
-      { sessionId: nativeId, operationId, targetHash: proof.targetHash }, AbortSignal.timeout(4_000));
+      { sessionId: nativeId, operationId, targetHash: proof.targetHash, confirmNotReceived }, AbortSignal.timeout(4_000));
     if (boundId() !== nativeId) return false;
     if (receipt.knownNotApplied === true) return RemoteInputOperationPhase.KnownNotApplied;
     if (receipt.matched === true && receipt.reasoningFallback === true) return { matched: true, reasoningFallback: true };
