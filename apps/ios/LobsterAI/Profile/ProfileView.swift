@@ -21,6 +21,7 @@ enum ProfileEntry: Equatable {
 
 struct ProfileView: View {
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1318,7 +1319,10 @@ struct ProfileView: View {
             }
             .lobsterFont(.emphasis)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                colorScheme == .light ? LobsterTheme.Colors.switchOn.opacity(0.12) : LobsterTheme.Colors.secondarySurface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
         }
         .buttonStyle(HomeRecentTaskButtonStyle())
     }
