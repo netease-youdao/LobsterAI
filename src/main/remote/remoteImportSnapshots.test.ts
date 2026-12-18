@@ -83,6 +83,46 @@ function buildCapturedSnapshot(f: ReturnType<typeof fixture>, identity: ImportSn
 }
 
 describe('immutable import snapshot worker', () => {
+  it('waits for a stable local snapshot before polling sync state and rechecks after the reply', async () => {
+    const f = bridgeFixture();
+    f.bridge.retentionSupported = true;
+    const read = vi.spyOn(f.bridge, 'readSyncState').mockResolvedValue(null);
+    const run = () => f.bridge.importSession(f.store.sync('task'), null, true);
+    const markDirty = () => f.db.prepare('INSERT INTO remote_dirty VALUES (?)').run('task');
+    markDirty();
+    await expect(run()).rejects.toThrow('REMOTE_IMPORT_CONTEXT_CHANGED');
+    expect(read).not.toHaveBeenCalled();
+
+    f.db.prepare('DELETE FROM remote_dirty WHERE session_id=?').run('task');
+    read.mockImplementationOnce(async () => {
+      markDirty();
+      return null;
+    });
+    await expect(run()).rejects.toThrow('REMOTE_IMPORT_CONTEXT_CHANGED');
+    expect(read).toHaveBeenCalledOnce();
+    expect(f.store.get('import:task')).toBeNull();
+    expect(f.request).not.toHaveBeenCalled();
+
+    f.db.prepare('DELETE FROM remote_dirty WHERE session_id=?').run('task');
+    const epoch = randomUUID();
+    f.request.mockImplementation(async (_actor, pathname) => {
+      const pending = f.store.get<any>('import:task');
+      const receipt = {
+        sessionId: pending.sessionId, importId: pending.importId, manifestHash: pending.manifest.manifestHash,
+        syncProtocolVersion: RemoteRetention.Version, targetStreamEpoch: epoch,
+      };
+      if (pathname.endsWith('/sync/imports')) return ok({ ...receipt, state: 'uploading', stateVersion: '1' });
+      if (pathname.includes('/parts/')) return ok({});
+      return ok({ ...receipt, state: 'committed', streamEpoch: epoch, committedSourceSeq: pending.baseSourceSeq,
+        committedSeq: '1', sourcePurgeSeq: pending.baseSourceSeq, eventPurgeSeq: '0' });
+    });
+    await f.bridge.importSession(f.store.sync('task'), null);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(f.request.mock.calls.filter(([, pathname]) => pathname.endsWith('/sync/imports'))).toHaveLength(1);
+    expect(f.store.get('import:task')).toBeNull();
+    expect(f.store.sync('task')).toMatchObject({ stream_epoch: epoch, migration_frozen: 0, needs_snapshot: 0 });
+  });
+
   it('keeps the original frozen file and receipt when the outer recovery transaction rolls back', async () => {
     const f = bridgeFixture(), identity = f.identity();
     const frozen = await f.snapshots.create(randomUUID(), identity, () => true);
