@@ -75,12 +75,16 @@ export function normalizeBindResult(raw: unknown): NimQrLoginCredentials {
   if (candidate.code !== 200) {
     throw new Error(typeof candidate.msg === 'string' ? candidate.msg : NimQrLoginErrorCode.RequestFailed);
   }
-  if (payload?.appkey && payload?.accid && payload?.token) {
-    return {
-      appKey: String(payload.appkey).trim(),
-      account: String(payload.accid).trim(),
-      token: String(payload.token).trim(),
-    };
+  const readField = (value: unknown): string => (
+    typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))
+      ? String(value).trim()
+      : ''
+  );
+  const appKey = readField(payload?.appkey);
+  const account = readField(payload?.accid);
+  const token = readField(payload?.token);
+  if (appKey && account && token) {
+    return { appKey, account, token };
   }
   throw new Error(NimQrLoginErrorCode.InvalidPayload);
 }
