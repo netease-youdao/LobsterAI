@@ -35,6 +35,23 @@ class RemoteDeviceListTest {
         assertEquals(listOf(ready, other, viewer, offline, locked, unpaired), RemoteDeviceSelection.sortedForSwitcher(devices))
     }
 
+    @Test fun onlyCurrentReadableComputerIsPinnedEvenWhenOffline() {
+        val other = ready.copy(id = "another")
+        val devices = listOf(offline, ready, unpaired, other)
+        fun order(currentId: String?) = orderedDeviceList(devices, currentId) {
+            when (it) {
+                offline -> RemoteDesktopVisualState.OFFLINE_AUTHORIZED
+                unpaired -> RemoteDesktopVisualState.NEEDS_ACCESS
+                else -> RemoteDesktopVisualState.AVAILABLE
+            }
+        }.map { it.device }
+
+        assertEquals(listOf(other, ready, unpaired, offline), order(other.id))
+        assertEquals(listOf(ready, other, unpaired, offline), order(ready.id))
+        assertEquals(listOf(offline, ready, other, unpaired), order(offline.id))
+        assertEquals(order(null), order(unpaired.id))
+    }
+
     @Test fun transientOfflineUsesDisplayedPresenceWithoutAllowingCommands() {
         val dropped = ready.copy(connectionStatus = "offline")
         val devices = listOf(unpaired, dropped)
