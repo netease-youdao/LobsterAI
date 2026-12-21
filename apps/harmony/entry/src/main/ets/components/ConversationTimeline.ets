@@ -780,6 +780,7 @@ export struct ConversationTimeline {
     if (this.readPlaceholder && !this.rows.length) {
       DesktopDetailPlaceholder({state:this.readPlaceholder,busy:this.refreshingDevice || this.readBusy,retry:()=>this.recheck()}).padding({top:this.navigationInset})
     } else {
+    // Extend the scroll viewport through the reading column's side insets so the scrollbar clears the messages.
     Refresh({refreshing:$$this.pullingHistory,builder:refreshIndicator}) {
     Scroll(this.scroller) {
       Column() {
@@ -822,7 +823,9 @@ export struct ConversationTimeline {
           }.width('100%').padding({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
         }
         if (!this.runState.banner && (this.readOffline ? !this.rows.length : !!this.readError)) { this.readRetryNotice() }
-      }.id('desktop-timeline-content').bindContentCover($$this.inputOpen,this.inputViewer()).width('100%').constraintSize({ maxWidth: 720 }).padding({ top: this.navigationInset + 12, bottom: 8 })
+      }.id('desktop-timeline-content').bindContentCover($$this.inputOpen,this.inputViewer())
+        .width(`calc(100% - ${2 * ConversationMessageSpacing.desktopSideInset}vp)`).constraintSize({ maxWidth: 720 })
+        .padding({ top: this.navigationInset + 12, bottom: 8 })
       .onAreaChange((_old: Area, area: Area) => this.contentChanged(Number(area.height)))
     }.width('100%').height('100%').align(Alignment.Top)
       .bindContentCover($$this.photoOpen,this.photoViewer())
@@ -831,7 +834,7 @@ export struct ConversationTimeline {
       .onWillScroll((_x: number, y: number, _state: ScrollState, source: ScrollSource) => this.trackScroll(y,source))
       .onScrollStop(() => this.scrollSettled())
       .onReachEnd(() => { if (!this.userScrolling && !this.historyAnchor) { this.followTail = true; this.showBottom = false; } })
-    }.width('100%').height('100%')
+    }.width(`calc(100% + ${2 * ConversationMessageSpacing.desktopSideInset}vp)`).height('100%')
       .pullToRefresh(this.pullingHistory || (this.earlier && this.historyEnabled && !this.readOffline && !this.readBusy))
       .onRefreshing(() => this.pullHistory())
     if (this.showBottom) {

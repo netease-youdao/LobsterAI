@@ -4109,7 +4109,10 @@ struct Index {
         conversationDisclaimer(this.language,12)
       }
       }
-    }.id('home-reading-column').padding({ left: 16, right: 16, bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12 })
+    }.id('home-reading-column').padding({
+      left: ConversationMessageSpacing.desktopSideInset, right: ConversationMessageSpacing.desktopSideInset,
+      bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12
+    })
       .width('100%').constraintSize({maxWidth:conversationPageMaxWidth}).height('100%')
       .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
   }
