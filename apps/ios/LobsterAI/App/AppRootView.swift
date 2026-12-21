@@ -371,7 +371,7 @@ struct AppRootView: View {
         }
     }
 
-    var body: some View {
+    private var presentedContent: some View {
         rootContentStack
             .modifier(AppUpdatePresenter(state: $appUpdate, isPresented: showsAppUpdate))
             .task(id: canPresentAppUpdate) {
@@ -444,6 +444,10 @@ struct AppRootView: View {
         .environment(\.locale, languageStore.locale)
         .environment(\.appSystemSizeCategory, systemSize)
         .environment(\.sizeCategory, appearance.contentSize(system: systemSize))
+    }
+
+    private var accountContent: some View {
+        presentedContent
         .onAppear {
             AppAnalytics.start(user: loginClient.currentUser)
             AppDiagnostics.recordLaunch()
@@ -530,6 +534,10 @@ struct AppRootView: View {
             profileViewModel.loadIfNeeded(for: user)
             AppleIAPCoordinator.shared.configure(user: user)
         }
+    }
+
+    private var remoteContent: some View {
+        accountContent
         .onReceive(remoteCoordinator.$state) { state in
             guard let user = loginClient.currentUser else { return }
             if case .ready(let capabilities, let localDevice) = state {
@@ -578,6 +586,10 @@ struct AppRootView: View {
             isShowingManualDisconnectAlert = true
             os_log("Remote mobile connection manual disconnect presented", log: AppLog.renderer, type: .info)
         }
+    }
+
+    var body: some View {
+        remoteContent
         .onChange(of: remoteSessionsViewModel.navigationSessionId) { sessionID in
             let retained = AppConversationAttachmentScope.retainingCurrent(conversationAttachments, sessionID: sessionID)
             if retained.count != conversationAttachments.count {
