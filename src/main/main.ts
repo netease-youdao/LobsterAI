@@ -384,6 +384,7 @@ import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/histo
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
 import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
+import { registerRecoveredSteers } from './ipcHandlers/cowork/recoveredSteers';
 import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
@@ -12936,6 +12937,8 @@ if (!gotTheLock) {
 
   registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
     () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
+  registerRecoveredSteers(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch, () => mainWindow?.webContents,
+    { ...buildMessageEditAttachmentDeps(), discard: ids => getAttachmentStageService().discardMany(ids) });
 
   ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
     try {

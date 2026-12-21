@@ -448,6 +448,63 @@ test.skipIf(!HAS_DSH_RUNTIME)('sensitive plugin calls require a fresh local conf
   } finally { await manager.stop(); }
 }, 60_000);
 
+test.skipIf(!HAS_DSH_RUNTIME)('a failed native turn releases only the unconsumed steer and keeps its two image occurrences', async () => {
+  const temp = createTempDir('lobsterai-dsh-steer-e2e-');
+  const skillsDir = path.join(temp, 'skills');
+  fs.mkdirSync(skillsDir);
+  const first = Promise.withResolvers<http.ServerResponse>();
+  const requests: string[] = [];
+  const { origin } = await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!body.tools?.length) return sendSseChunks(res, makeFinalTextSse('Sample'));
+      requests.push(JSON.stringify(body.messages));
+      if (requests.length === 1) first.resolve(res);
+      else sendSseChunks(res, makeFinalTextSse('Finished'));
+    });
+  });
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: 'mock-gpt', name: 'Mock', supportsImage: true,
+        input: ['text', 'image'], contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'cw' });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const params = { sessionId, requestId: 'root', localSteerIds: ['linked'] };
+    const inspect = () => client.callOps(DshOpsAction.InspectRemoteTurn, params);
+    await client.promptSession({ sessionId, requestId: 'root', mode: 'queue', content: [{ type: 'text', text: 'First prompt' }] });
+    const response = await first.promise;
+    const image = { type: 'image' as const, mediaType: 'image/png',
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' };
+    await client.promptSession({ sessionId, requestId: 'linked', mode: 'steer',
+      content: [{ type: 'text', text: 'pending-steer-fixture' }, image, image] });
+    response.writeHead(400, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ error: { message: 'fixture failure', type: 'invalid_request_error' } }));
+    await expect.poll(async () => (await inspect()).stranded, { timeout: 15_000 }).toHaveLength(1);
+    const { stranded } = await inspect();
+    expect(stranded).toMatchObject([{ rpcId: 'linked', content: [
+      { type: 'text', text: 'pending-steer-fixture' }, { type: 'image' }, { type: 'image' },
+    ] }]);
+    const release = () => client.callOps(DshOpsAction.RecoverDesktopSteers, { ...params, expected: stranded });
+    expect(await release()).toBe(true);
+    expect(await release()).toBe(true);
+    expect(await inspect()).toMatchObject({ status: 'failed', hasActiveRun: false });
+    expect(requests).toHaveLength(1);
+    await client.promptSession({ sessionId, requestId: 'new', mode: 'queue', content: [{ type: 'text', text: 'Independent follow-up' }] });
+    await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId: 'new' })).status,
+      { timeout: 15_000 }).toBe('succeeded');
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).not.toContain('pending-steer-fixture');
+    expect(requests[1]).not.toContain('image_url');
+  } finally { await manager.stop(); }
+}, 90_000);
+
 test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellation, and a waterfall receipt across restart', async () => {
   const temp = createTempDir('lobsterai-dsh-remote-e2e-');
   const skillsDir = path.join(temp, 'skills');

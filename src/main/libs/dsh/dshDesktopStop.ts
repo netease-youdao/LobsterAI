@@ -4,6 +4,7 @@ import { DshOpsAction, DshRemoteTurnUnknownReason } from '../../../shared/dshEng
 import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/constants';
 import { sameOwner } from '../../remote/canonical';
 import type { RemoteStore } from '../../remote/remoteStore';
+import type { SteerEvidence } from './dshRecoveredSteers';
 import { type DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurnEvidence';
 import type { DshTypertClient } from './dshTypertClient';
 
@@ -11,7 +12,7 @@ const prefix = 'desktopStop:';
 const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as const;
 type End = typeof terminal[number];
 type Intent = { requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
-type Status = { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
+type Status = SteerEvidence & { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
   unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
 
 export class DshDesktopStop {
@@ -229,6 +230,22 @@ export class DshDesktopStop {
       for (;;) {
         check();
         if (terminal.includes(observation.status as End)) {
+          // Finish a previously requested desktop stop after a crash, using
+          // the same exclusive terminal proof as normal steer recovery. The
+          // stop intent deliberately cancels the pending input.
+          if (observation.stranded?.length && params.localSteerIds?.length) {
+            const guardStop = () => {
+              check();
+              if (store.get('runCommand:' + id) !== null || store.get('inputFence:' + id)) throw new Error('Desktop stop ownership changed');
+            };
+            guardStop();
+            if (await client.callOps<boolean>(DshOpsAction.RecoverDesktopSteers,
+              { ...params, expected: observation.stranded }, signal, guardStop) !== true) return false;
+            guardStop();
+            observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, guardStop);
+            guardStop();
+            if (!terminal.includes(observation.status as End) || observation.hasActiveRun !== false) return false;
+          }
           // A successor visible in the native session owns its own status and controls.
           if (observation.hasActiveRun === true) return false;
           if (observation.recoveredCompletedCua) {

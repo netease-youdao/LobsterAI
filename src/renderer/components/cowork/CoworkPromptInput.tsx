@@ -253,6 +253,7 @@ import {
   PromptHistoryDirection,
   resolvePromptHistoryStep,
 } from './promptHistory';
+import { RecoveredSteers } from './RecoveredSteers';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
@@ -4346,6 +4347,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && compactAttachmentPreview}
       {!isLarge && selectedTextSnippetPreview}
       {!isLarge && browserAnnotationPreview}
+      {isRealSession && sessionId && !remoteManaged && <RecoveredSteers key={`${authAccountGeneration}:${sessionId}`}
+        sessionId={sessionId} disabled={disabled || sessionModelBusy || submitDisabled || modelChangePending} />}
       {!isLarge && steerPreview}
       {stopPhase && (
         <div role="status" className={`px-4 py-1.5 text-xs ${stopping ? 'text-secondary' : 'text-warning'}`}>
