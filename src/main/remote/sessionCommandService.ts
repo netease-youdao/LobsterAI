@@ -820,7 +820,7 @@ export class SessionCommandService {
       this.observeRun(id, status, status === 'failed' ? remoteRunFailureMessage(failure) : undefined, gatewayRunId));
     runtime.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, (id, requestId) => {
       this.observeRun(id, 'reconciling', undefined, requestId);
-      this.recovery.gatewayReady();
+      this.recovery.requestReconciliation(id);
     });
     store.remote.setApprovalLifecycle({
       expire: now => runtime.expirePermissions?.(now),

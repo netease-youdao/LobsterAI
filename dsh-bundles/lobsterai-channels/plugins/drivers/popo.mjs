@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BaseChannelDriver, ReplyPhase } from './base-driver.mjs';
-import { downloadFileAttachment } from './media-utils.mjs';
+import { downloadFileAttachment, fetchBinaryWithLimit } from './media-utils.mjs';
 import { PopoApi, popoMessage, readMercuryEvent, stompFrame } from './popo-protocol.mjs';
 import { listenPopoWebhook } from './popo-webhook.mjs';
 
@@ -137,7 +137,8 @@ export class PopoChannelDriver extends BaseChannelDriver {
 
   async handleEvent(event) {
     const msg = popoMessage(event, this.robotUid);
-    if (!msg || this.abortController?.signal.aborted || !this.abortController) return;
+    if (!msg || !this.abortController || this.abortController.signal.aborted) return;
+    const signal = this.abortController.signal;
     if (msg.messageId) {
       if (this.seen.has(msg.messageId)) return;
       this.seen.add(msg.messageId);
@@ -149,6 +150,7 @@ export class PopoChannelDriver extends BaseChannelDriver {
     const allowed = allow.includes('*') || allow.includes(msg.senderId) || (group && allow.includes(msg.chatId));
     if (policy === 'pairing' && !group && !allowed) {
       const result = await this.requestPairing?.(msg.senderId);
+      if (signal.aborted) return;
       if (!result?.approved) {
         if (result?.message) await this.sendMessage({ chatId: msg.chatId, text: result.message });
         return;
@@ -156,11 +158,27 @@ export class PopoChannelDriver extends BaseChannelDriver {
     } else if (policy !== 'open' && !(policy === 'allowlist' && allowed) && !(policy === 'pairing' && allowed)) {
       return;
     }
-    const { files = [], mentionUids, ...message } = msg;
+    const { files = [], audio, mentionUids, ...message } = msg;
     const attachments = [];
+    if (audio) {
+      if (audio.url) {
+        try {
+          const { buffer } = await fetchBinaryWithLimit(audio.url, { signal });
+          attachments.push({ kind: 'voice', dataBase64: buffer.toString('base64') });
+        } catch (err) {
+          if (signal.aborted) return;
+          const errMessage = err instanceof Error ? err.message : String(err);
+          console.warn('[POPO] Voice download failed:', errMessage);
+          attachments.push({ kind: 'voice', error: errMessage });
+        }
+      } else {
+        attachments.push({ kind: 'voice', error: audio.error || 'POPO audio message missing voiceContent and url' });
+      }
+    }
     for (const file of files) {
       attachments.push(await downloadFileAttachment(file.name, () => this.api.downloadFile(file.fileId)));
     }
+    if (signal.aborted) return;
     await this.onInbound({ ...message,
       replyContext: { replyToMessageId: message.messageId, senderId: message.senderId, isGroup: message.chatType === 'group',
         ...(mentionUids?.length ? { popoMentionUids: mentionUids } : {}) },
