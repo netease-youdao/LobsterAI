@@ -14,8 +14,10 @@ struct UsageView: View {
     @State private var hideTitles = true
     @State private var showRecordsInfo = false
     @State private var hasCompletedInitialLoad = false
+    @State private var pendingPurchaseRefresh = false
     private let initialBalanceText: String?
     private let isFreeUser: Bool
+    private let showsTrial: Bool
     private let onUpgrade: (() -> Void)?
 
     private static let canvasBackground = Color(dynamicLight: 0xF5F6FA, dark: 0x0B0C10)
@@ -24,6 +26,7 @@ struct UsageView: View {
          loginClient: LoginClient,
          initialBalanceText: String? = nil,
          isFreeUser: Bool = false,
+         showsTrial: Bool = false,
          onUpgrade: (() -> Void)? = nil,
          onBalanceUpdated: ((Decimal) -> Void)? = nil) {
         let model = UsageViewModel(user: user)
@@ -32,6 +35,7 @@ struct UsageView: View {
         self.loginClient = loginClient
         self.initialBalanceText = initialBalanceText
         self.isFreeUser = isFreeUser
+        self.showsTrial = showsTrial
         self.onUpgrade = onUpgrade
     }
 
@@ -80,6 +84,15 @@ struct UsageView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refreshCredits() }
         }
+        .onReceive(AppleIAPCoordinator.shared.$accountRefreshRevision.dropFirst()) { _ in
+            // A foreground refresh may already be reading the pre-purchase balance.
+            pendingPurchaseRefresh = true
+        }
+        .onChange(of: pendingPurchaseRefresh && !model.loading && model.retrying.isEmpty) { ready in
+            guard ready else { return }
+            pendingPurchaseRefresh = false
+            Task { await model.refreshCredits() }
+        }
         .onAppear {
             AppAnalytics.record(.usage, [.operation: "view"])
             os_log("Usage screen appeared", log: AppLog.renderer, type: .info)
@@ -91,41 +104,70 @@ struct UsageView: View {
         }
     }
 
+    private var displayedBalance: String {
+        model.balance.map { UsageFormat.credits($0.totalCreditsRemaining) } ?? initialBalanceText ?? "—"
+    }
+
+    private var balanceAmount: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.text("purchase.balance.title"))
+                .lobsterFont(.secondaryBody)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+            Text(displayedBalance)
+                .lobsterFont(.displayTitle)
+                .foregroundColor(LobsterTheme.Colors.titleText)
+                .monospacedDigit()
+                .minimumScaleFactor(0.7)
+                .lineLimit(1)
+        }
+    }
+
+    private var balanceRow: some View {
+        HStack(spacing: 0) {
+            balanceAmount
+            Spacer(minLength: 12)
+            if showsTrial {
+                TrialEntryButton(placement: .usage)
+            } else if isFreeUser, let onUpgrade {
+                Button {
+                    LobsterHaptics.play(.primaryAction)
+                    onUpgrade()
+                } label: {
+                    Text(L10n.source("升级"))
+                        .lobsterFont(size: 14, weight: .semibold)
+                        .foregroundColor(LobsterTheme.Colors.primaryActionText)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 36)
+                        .background(Capsule().fill(LobsterTheme.Colors.primaryActionSurface))
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LobsterScalePressStyle())
+            }
+        }
+    }
+
+    private var stackedTrial: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            balanceAmount
+            TrialEntryButton(placement: .usage)
+        }
+    }
+
     private var balanceCard: some View {
-        let displayedBalance = model.balance.map { UsageFormat.credits($0.totalCreditsRemaining) } ?? initialBalanceText ?? "—"
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.text("purchase.balance.title"))
-                        .lobsterFont(.secondaryBody)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Text(displayedBalance)
-                        .lobsterFont(.displayTitle)
-                        .foregroundColor(LobsterTheme.Colors.titleText)
-                        .monospacedDigit()
-                        .minimumScaleFactor(0.7)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: 14) {
+            if showsTrial, #available(iOS 16.0, *) {
+                ViewThatFits(in: .horizontal) {
+                    balanceRow
+                    stackedTrial
                 }
-                Spacer(minLength: 8)
-                if isFreeUser, let onUpgrade {
-                    Button {
-                        LobsterHaptics.play(.primaryAction)
-                        onUpgrade()
-                    } label: {
-                        Text(L10n.source("升级"))
-                            .lobsterFont(size: 14, weight: .semibold)
-                            .foregroundColor(LobsterTheme.Colors.primaryActionText)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 36)
-                            .background(Capsule().fill(LobsterTheme.Colors.primaryActionSurface))
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(LobsterScalePressStyle())
-                }
+            } else if showsTrial && (sizeCategory > .large || displayedBalance.count > 5) {
+                stackedTrial
+            } else {
+                balanceRow
             }
 
-            if isFreeUser, let onUpgrade {
+            if !showsTrial, isFreeUser, let onUpgrade {
                 Button {
                     LobsterHaptics.play(.primaryAction)
                     onUpgrade()

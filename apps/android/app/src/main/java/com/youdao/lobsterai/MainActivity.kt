@@ -217,7 +217,7 @@ private val LocalCompactActivityRows = androidx.compose.runtime.staticCompositio
 class MainActivity : AdaptiveOrientationActivity() {
     private val accountClosureModel: AccountClosureModel by viewModels()
     private val accountClosure get() = accountClosureModel.state
-    private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL, SCHEDULES }
+    private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_TRIAL, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL, SCHEDULES }
     private data class LegalDocument(val title: String, val url: String, val returnScreen: Screen)
     private data class HomeAttachment(val id: String, val label: String, val isImage: Boolean,
         val uri: Uri? = null, val previewBitmap: Bitmap? = null, val temporary: Boolean = false,
@@ -296,7 +296,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             set(destination) {
                 val value = if (requiresLogin && destination !in setOf(Screen.LOGIN_METHOD, Screen.LOGIN_PHONE,
                         Screen.LOGIN_CODE, Screen.LEGAL_DOCUMENT, Screen.ACCOUNT_CLOSURE)) Screen.LOGIN_METHOD
-                    else if (destination == Screen.PROFILE_PURCHASE && !BuildConfig.SUBSCRIPTIONS_ENABLED) Screen.PROFILE
+                    else if ((destination == Screen.PROFILE_PURCHASE || destination == Screen.PROFILE_TRIAL) && !BuildConfig.SUBSCRIPTIONS_ENABLED) Screen.PROFILE
                     else destination
                 if (state.value != value) {
                     mediaPermissionNotice = null
@@ -926,7 +926,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 else -> Screen.HOME
             }
             screen = runCatching { Screen.valueOf(state.getString("screen") ?: "HOME") }.getOrDefault(Screen.HOME)
-            if (screen in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK, Screen.PROFILE_ABOUT) && user == null) screen = Screen.HOME
+            if (screen in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK, Screen.PROFILE_ABOUT) && user == null) screen = Screen.HOME
             if (screen == Screen.ACCOUNT_CLOSURE && accountClosure.owner == null) screen = if (user == null) Screen.HOME else Screen.PROFILE
             if (screen in setOf(Screen.DEVICES, Screen.SESSIONS, Screen.SESSION_DETAIL, Screen.CLOUD_DETAIL) ||
                 screen == Screen.SCHEDULES && user == null) screen = Screen.HOME
@@ -958,7 +958,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }.getOrDefault(Screen.HOME)
                 val safeReturnScreen = returnScreen.takeUnless { it == Screen.LEGAL_DOCUMENT ||
                     (it == Screen.ACCOUNT_CLOSURE && accountClosure.owner == null) }
-                    ?.takeUnless { user == null && it in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK,
+                    ?.takeUnless { user == null && it in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK,
                         Screen.PROFILE_ABOUT) }
                     ?: Screen.HOME
                 legalDocument = if (title.isNotBlank() && LegalDocumentUrl.isAllowed(url)) {
@@ -1310,6 +1310,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @Composable
     private fun AppContent() {
+        val promotions = rememberMobilePromotions(user, testModeEnabled, profileHttp)
         val drawerState = remember { RevealDrawerState() }
         LaunchedEffect(openHistoryDrawer, screen) {
             if (openHistoryDrawer && screen == Screen.HOME) {
@@ -1683,7 +1684,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         }
                                     } else LaunchedEffect(Unit) { agentSettingsRequest = null; screen = Screen.HOME }
                                 }
-                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen, checkInState, scope,
+                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen, checkInState, scope, promotions,
                                     availableVersion?.takeIf { !updateDismissed && drawerState.isClosedAndSettled &&
                                         !openHistoryDrawer && !drawerNavigationPending }) { updateDismissed = true }
                                 Screen.SCHEDULES -> if (cloudWorkspace != null) {
@@ -1712,19 +1713,33 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             onFailed = { if (screen == Screen.ACCOUNT_CLOSURE) screen = if (user == null) Screen.HOME else Screen.PROFILE })
                                     }
                                 }
-                                Screen.PROFILE -> ProfileScreen(availableVersion)
+                                Screen.PROFILE -> ProfileScreen(availableVersion, promotions)
+                                Screen.PROFILE_TRIAL -> Box(Modifier.fillMaxSize().trialBackground()) {
+                                    PageScaffold(promotionText("新用户专享", "New user offer"), onBack = ::back,
+                                        centered = true, compactProfileHeader = true, containerColor = Color.Transparent,
+                                        navigationGlass = false, scrollBehindNavigation = false) { modifier ->
+                                        val offer = promotions.trial ?: promotions.openedTrial?.copy(available = false)
+                                        TrialActivityPage(modifier, offer, user, testModeEnabled) { owner ->
+                                            subscriptionBenefitsChanged(owner, promotions)
+                                        }
+                                    }
+                                }
                                 Screen.PROFILE_PRICING -> ProfilePricingScreen()
                                 Screen.PROFILE_BILLING -> ProfileBillingScreen()
-                                Screen.PROFILE_USAGE -> ProfileUsageScreen()
-                                Screen.PROFILE_USAGE_ACTIVITY -> ProfileUsageScreen(activityOnly = true)
+                                Screen.PROFILE_USAGE -> ProfileUsageScreen(promotions)
+                                Screen.PROFILE_USAGE_ACTIVITY -> ProfileUsageScreen(promotions, activityOnly = true)
                                 Screen.PROFILE_PURCHASE -> PageScaffold(t("升级套餐"), onBack = ::back, centered = true, compactProfileHeader = true) { modifier ->
                                     androidx.compose.foundation.layout.Box(modifier) {
                                         LaunchedEffect(user?.userId) { user?.let(::reloadProfile) }
-                                        val checkout = rememberSubscriptionCheckout(user, testModeEnabled) { owner ->
-                                            user?.takeIf { it.ownerId == owner }?.let(::reloadProfile)
+                                        var prices by remember(user?.ownerId, testModeEnabled, LoginGateway.sessionGeneration()) {
+                                            mutableStateOf<Map<String, SubscriptionPrice>?>(null)
+                                        }
+                                        val checkout = rememberSubscriptionCheckout(user, testModeEnabled, onPrices = { prices = it }) { owner ->
+                                            subscriptionBenefitsChanged(owner, promotions)
                                         }
                                         PurchaseContent(profileContent?.creditsBalance, profilePlanName(),
-                                            currentPlanId = profileContent?.subscription?.planId, wechatCheckout = checkout) { title, url ->
+                                            currentPlanId = profileContent?.subscription?.planId, wechatCheckout = checkout,
+                                            checkoutPrices = if (checkout == null) emptyMap() else prices) { title, url ->
                                             openPolicy(title, url)
                                         }
                                     }
@@ -1743,7 +1758,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
                                 Screen.SESSIONS -> if (historyCloud && workspace != null) CloudHistory() else RemoteSessionsScreen()
                                 Screen.CLOUD_DETAIL -> androidx.compose.runtime.key(workspace, workspace?.taskId) {
-                                    CloudDetail(openDrawer, drawerState.isOpen)
+                                    CloudDetail(openDrawer, drawerState.isOpen, promotions)
                                 }
                                 Screen.TASK_SEARCH -> {
                                     val owner = user?.userId
@@ -1762,7 +1777,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         })
                                 }
-                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen)
+                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen, promotions)
                             }
                             }
                             if (screen == Screen.PROFILE_PURCHASE) {
@@ -1774,6 +1789,18 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }
         }
+        }
+        if (readForeground && !imeVisible && !requiresLogin && !busy &&
+            drawerState.isClosedAndSettled && !drawerNavigationPending && !openHistoryDrawer &&
+            screen in setOf(Screen.HOME, Screen.CLOUD_DETAIL, Screen.SESSION_DETAIL) &&
+            (screen != Screen.HOME || availableVersion == null || updateDismissed) &&
+            !remoteSessionDeleting && !showHomeDevicePicker && !showAttachmentMenu &&
+            !showRemoteSessionMenu && !showRemoteDeleteConfirmation && !showRemoteArtifactsSheet &&
+            !showDetailModelPicker && !showRemoteDetailAttachmentMenu && previewRemoteAttachment == null &&
+            selectedRecommendation == null && !showHomeModelPicker && !showLogoutConfirmation && !showLeaveConfirmation &&
+            remoteConversationAlert == null && homeAlertMessage == null && voiceErrorMessage == null &&
+            mediaPermissionNotice == null && voicePhase == VoiceInputPhase.IDLE) {
+            MobilePromotionSheet(promotions) { openPromotion(promotions, it) }
         }
         if (remoteSessionDeleting) {
             ModalLoadingDialog(t("任务正在删除"))
@@ -2229,7 +2256,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun HomeScreen(openDrawer: () -> Unit, isActive: Boolean, checkInState: DailyCheckInState?,
-        claimScope: kotlinx.coroutines.CoroutineScope, pendingUpdate: String?, dismissUpdate: () -> Unit) {
+        claimScope: kotlinx.coroutines.CoroutineScope, promotions: MobilePromotions, pendingUpdate: String?, dismissUpdate: () -> Unit) {
         var editing by remember { mutableStateOf(false) }
         val homeDensity = LocalDensity.current
         val homeImeInsets = WindowInsets.ime
@@ -2274,6 +2301,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         DrawerMenuIcon(t("打开菜单"), badge = badge)
                     }
                 }
+                    if (!keyboardVisible) MobileTopBanner(promotions) { openPromotion(promotions, it) }
                     if (!awaitingCloudInitialTarget && availability?.placeholder != null) {
                         val cloud = workspace?.canSelectCloud == true
                         val other = remoteSnapshot?.items.orEmpty().any { it.id != device?.id && it.availableForHomeTask }
@@ -4614,7 +4642,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean) {
+    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
         val ws = workspace ?: return
         val id = ws.taskId ?: return
         val scope = rememberCoroutineScope()
@@ -4894,33 +4922,36 @@ class MainActivity : AdaptiveOrientationActivity() {
             }, onDismiss = { shareRequest = null })
         }
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
-            val showsMenu = cloudOrigin == Screen.HOME
-            ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
-                title = {
-                    val run = ws.run
-                    val status = run?.field("status")
-                    val owner = run?.field("id")
-                    val tools = ws.snapshot?.optJSONObject("tools")?.cloudRows("items").orEmpty()
-                        .filter { it.field("runId") == owner && it.field("outcome") == null }
-                    val latest = rows.lastOrNull { it.field("role") == "assistant" && it.field("runId") == owner }
-                    val phase = when (status) {
-                        "starting_sandbox", "preparing" -> RemoteAgentActivityPhase.QUEUED
-                        "persisting" -> RemoteAgentActivityPhase.EXECUTING
-                        else -> RemoteAgentActivityPhase.resolve(status, false, !networkAvailable,
-                            latest?.cloudRows("blocks")?.lastOrNull()?.field("type"), tools.mapNotNull { it.field("status") },
-                            latest?.field("status") == "streaming")
-                    }
-                    val label = when {
-                        phase == RemoteAgentActivityPhase.EXECUTING -> tools.lastOrNull { it.isExecutingCloudTool() }?.liveToolLabel()
-                        status == "waiting_user" -> "待回答"
-                        else -> null
-                    }
-                    ConversationAgentTitle((ws.task ?: ws.tasks.firstOrNull { it.field("id") == id })?.field("title").orEmpty().ifBlank { t("未命名会话") },
-                        null, false, id, RemoteAgentActivitySnapshot(owner, phase, label), idleSubtitle = t("云端运行"), cloud = true)
-                }, moreEnabled = ws.snapshot != null && busyFile == null && !cloudSubmitting,
-                onMore = { menu = true }) {
-                    if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
-                        onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
+            Column {
+                val showsMenu = cloudOrigin == Screen.HOME
+                ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
+                    title = {
+                        val run = ws.run
+                        val status = run?.field("status")
+                        val owner = run?.field("id")
+                        val tools = ws.snapshot?.optJSONObject("tools")?.cloudRows("items").orEmpty()
+                            .filter { it.field("runId") == owner && it.field("outcome") == null }
+                        val latest = rows.lastOrNull { it.field("role") == "assistant" && it.field("runId") == owner }
+                        val phase = when (status) {
+                            "starting_sandbox", "preparing" -> RemoteAgentActivityPhase.QUEUED
+                            "persisting" -> RemoteAgentActivityPhase.EXECUTING
+                            else -> RemoteAgentActivityPhase.resolve(status, false, !networkAvailable,
+                                latest?.cloudRows("blocks")?.lastOrNull()?.field("type"), tools.mapNotNull { it.field("status") },
+                                latest?.field("status") == "streaming")
+                        }
+                        val label = when {
+                            phase == RemoteAgentActivityPhase.EXECUTING -> tools.lastOrNull { it.isExecutingCloudTool() }?.liveToolLabel()
+                            status == "waiting_user" -> "待回答"
+                            else -> null
+                        }
+                        ConversationAgentTitle((ws.task ?: ws.tasks.firstOrNull { it.field("id") == id })?.field("title").orEmpty().ifBlank { t("未命名会话") },
+                            null, false, id, RemoteAgentActivitySnapshot(owner, phase, label), idleSubtitle = t("云端运行"), cloud = true)
+                    }, moreEnabled = ws.snapshot != null && busyFile == null && !cloudSubmitting,
+                    onMore = { menu = true }) {
+                        if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
+                            onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
+                }
+                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             Column {
@@ -5841,8 +5872,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (!openAppUpdatePage(this)) toast("无法打开链接")
     }
 
+    private fun subscriptionBenefitsChanged(owner: String, promotions: MobilePromotions) {
+        val account = user?.takeIf { it.ownerId == owner } ?: return
+        promotions.invalidateTrial()
+        reloadProfile(account)
+    }
+
+    private fun trialEntry(promotions: MobilePromotions): (() -> Unit)? {
+        if (promotions.trial?.visibleInAccount(profileContent?.subscription) != true) return null
+        return { openPromotion(promotions, MobileRoute.TRIAL) }
+    }
+
     @Composable
-    private fun ProfileScreen(availableVersion: String?) {
+    private fun ProfileScreen(availableVersion: String?, promotions: MobilePromotions) {
         val account = user
         LaunchedEffect(account?.userId) {
             if (account == null) resetProfile() else reloadProfile(account)
@@ -5860,6 +5902,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     purchaseReturnScreen = Screen.PROFILE
                     requireLogin(Screen.PROFILE_PURCHASE)
                 }) else null,
+                onTrial = trialEntry(promotions),
                 onBilling = { requireLogin(Screen.PROFILE_BILLING) },
                 onUsage = { usageReturnScreen = Screen.PROFILE; requireLogin(Screen.PROFILE_USAGE) },
                 onLanguage = { recordNavigation(RLogContract.page(Screen.PROFILE_LANGUAGE.name), "profile"); screen = Screen.PROFILE_LANGUAGE },
@@ -6027,7 +6070,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     @Composable
-    private fun ProfileUsageScreen(activityOnly: Boolean = false) {
+    private fun ProfileUsageScreen(promotions: MobilePromotions, activityOnly: Boolean = false) {
         val account = user ?: return
         val owner = account.ownerId to AppConfiguration.capture()
         val page = remember(owner, activityOnly) {
@@ -6054,6 +6097,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (profileOwnerId == account.userId) profileContent = profileContent?.copy(creditsBalance = value)
                 },
                 initialBalance = profileContent?.creditsBalance,
+                onTrial = if (activityOnly) null else trialEntry(promotions),
                 onUpgrade = if (BuildConfig.SUBSCRIPTIONS_ENABLED && profileContent?.subscription?.isTrial == true) ({
                     purchaseReturnScreen = Screen.PROFILE_USAGE
                     requireLogin(Screen.PROFILE_PURCHASE)
@@ -7344,7 +7388,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean) {
+    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
         val session = selectedSession ?: return
         conversationShareRequest?.takeIf { it.session.id == session.id }?.let { request ->
             ConversationShareScreen(request,
@@ -7866,42 +7910,45 @@ class MainActivity : AdaptiveOrientationActivity() {
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottomBarLimit = (maxHeight - 96.dp).coerceAtLeast(maxHeight / 2)
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
-            val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
-            ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
-                title = {
-                    val agentCatalog = remoteDetailMetadata?.agents
-                    val defaultId = agentCatalog?.defaultAgentId ?: "main"
-                    val headerId = session.agentId ?: defaultId
-                    val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
-                    val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
-                        AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
-                    ConversationAgentTitle(session.displayTitle,
-                        headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
-                        sessionId = session.id, isForked = session.isForked,
-                        activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
-                            pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
-                            interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
-                                !allowsLiveActivity || remoteMessagesError != null || remoteControlStateStale,
-                            stopping = isStoppingRun, deliveryLabel = deliveryLabel),
-                        idleSubtitle = detailDevice?.displayName ?: session.deviceName.ifBlank { headerAgent?.name ?: session.agentName.orEmpty() })
-                }, onMore = {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                    if (!isOptimisticCreate) recordRemoteSessionDeletionAccess(remoteSessionDeletionCheck(session, detailDevice))
-                    showRemoteSessionMenu = true
-                }) {
-                    if (showRemoteSessionMenu) ConversationMenu(!isOptimisticCreate && canDeleteSession, { showRemoteSessionMenu = false },
-                        canShowFiles = !isOptimisticCreate,
-                        onFiles = {
-                                                recordNavigation("artifacts", "conversation")
-                                                showRemoteArtifactsSheet = true
-                                                if (remoteArtifacts.isEmpty() && !remoteArtifactsLoading) {
-                                                    val client = remoteClient
-                                                    val ownerId = user?.userId
-                                                    if (client != null && ownerId != null)
-                                                        refreshRemoteArtifacts(session, client, ownerId)
-                                                }
-                        }, onDelete = { showRemoteDeleteConfirmation = true })
+            Column {
+                val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
+                ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
+                    title = {
+                        val agentCatalog = remoteDetailMetadata?.agents
+                        val defaultId = agentCatalog?.defaultAgentId ?: "main"
+                        val headerId = session.agentId ?: defaultId
+                        val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
+                        val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
+                            AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
+                        ConversationAgentTitle(session.displayTitle,
+                            headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
+                            sessionId = session.id, isForked = session.isForked,
+                            activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
+                                pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
+                                interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
+                                    !allowsLiveActivity || remoteMessagesError != null || remoteControlStateStale,
+                                stopping = isStoppingRun, deliveryLabel = deliveryLabel),
+                            idleSubtitle = detailDevice?.displayName ?: session.deviceName.ifBlank { headerAgent?.name ?: session.agentName.orEmpty() })
+                    }, onMore = {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        if (!isOptimisticCreate) recordRemoteSessionDeletionAccess(remoteSessionDeletionCheck(session, detailDevice))
+                        showRemoteSessionMenu = true
+                    }) {
+                        if (showRemoteSessionMenu) ConversationMenu(!isOptimisticCreate && canDeleteSession, { showRemoteSessionMenu = false },
+                            canShowFiles = !isOptimisticCreate,
+                            onFiles = {
+                                                    recordNavigation("artifacts", "conversation")
+                                                    showRemoteArtifactsSheet = true
+                                                    if (remoteArtifacts.isEmpty() && !remoteArtifactsLoading) {
+                                                        val client = remoteClient
+                                                        val ownerId = user?.userId
+                                                        if (client != null && ownerId != null)
+                                                            refreshRemoteArtifacts(session, client, ownerId)
+                                                    }
+                            }, onDelete = { showRemoteDeleteConfirmation = true })
+                }
+                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             val hasDecision = pendingQuestion != null || activeApproval != null
@@ -13529,6 +13576,22 @@ class MainActivity : AdaptiveOrientationActivity() {
         Log.i("LobsterRenderer", "History opened; computer_filter=all agent_filter=all")
     }
 
+    private fun openPromotion(promotions: MobilePromotions, link: String) {
+        when (link) {
+            MobileRoute.TRIAL -> {
+                if (!promotions.openTrial()) return
+                purchaseReturnScreen = screen
+                requireLogin(Screen.PROFILE_TRIAL)
+            }
+            MobileRoute.PURCHASE -> { purchaseReturnScreen = screen; requireLogin(Screen.PROFILE_PURCHASE) }
+            MobileRoute.PROFILE -> { profileReturnScreen = screen; requireLogin(Screen.PROFILE) }
+            MobileRoute.USAGE -> { usageReturnScreen = screen; requireLogin(Screen.PROFILE_USAGE) }
+            else -> if (MobileRoute.web(link)) runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link).normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE))
+            }.onFailure { toast(promotionText("无法打开链接", "Unable to open link")) }
+        }
+    }
+
     private fun requireLogin(target: Screen) {
         if (user == null) screen = Screen.LOGIN_METHOD
         else {
@@ -13578,7 +13641,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun backPreviewScreen(): Screen? = when (screen) {
         Screen.PROFILE -> profileReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
         Screen.AGENT_SETTINGS -> agentSettingsReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
-        Screen.PROFILE_PURCHASE -> purchaseReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
+        Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL -> purchaseReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
         Screen.PROFILE_USAGE -> usageReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
         Screen.PROFILE_PRICING, Screen.PROFILE_BILLING, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE,
         Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_ABOUT -> Screen.PROFILE
@@ -13627,7 +13690,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
             Screen.SCHEDULES -> screen = Screen.HOME
             Screen.SESSION_DETAIL -> leaveRemoteSessionDetail()
-            Screen.PROFILE_PURCHASE -> screen = purchaseReturnScreen.takeUnless {
+            Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL -> screen = purchaseReturnScreen.takeUnless {
                 it == Screen.SESSION_DETAIL && selectedSession == null
             } ?: Screen.HOME
             Screen.PROFILE_USAGE -> screen = backPreviewScreen() ?: Screen.PROFILE

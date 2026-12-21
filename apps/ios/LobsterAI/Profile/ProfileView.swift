@@ -20,6 +20,7 @@ enum ProfileEntry: Equatable {
 }
 
 struct ProfileView: View {
+    @Environment(\.mobilePromotion) private var promotion
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.lobsterDuoEnabled) private var duo
@@ -206,7 +207,7 @@ struct ProfileView: View {
         case .billing, .usage, .usageActivity:
             if let user = loginClient.currentUser {
                 if destination == .billing {
-                    BillingView(service: BillingService(user: user, client: loginClient)) {
+                    BillingView(service: BillingService(user: user, client: loginClient), purchases: subscription) {
                         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                             loginClient.login { continuation.resume(with: $0) }
                         }
@@ -220,6 +221,7 @@ struct ProfileView: View {
                         loginClient: loginClient,
                         initialBalanceText: viewModel.content.creditsBalance,
                         isFreeUser: isFreeUser,
+                        showsTrial: showsTrial,
                         onUpgrade: { navigate(to: .purchase) }
                     ) { balance in
                         viewModel.updateCreditsBalance(balance, for: user)
@@ -451,6 +453,24 @@ struct ProfileView: View {
         subscription.entitlements?.membership.active != true
     }
 
+    private var showsTrial: Bool {
+        loginClient.currentUser != nil && (subscription.trialOffer != nil || promotion.canPreviewTrial)
+    }
+
+    private var planActionTitle: String {
+        if subscription.offers.contains(where: { $0.employeeRegularProduct != nil }) {
+            return L10n.text("iap.employee.label")
+        }
+        if let plan = subscription.offers.first(where: {
+            subscription.canApplyEmployeeRenewal($0.id) && !subscription.isDowngradeAwaitingSchedule($0.id)
+        }) {
+            if subscription.employeePriceEnding(plan.id) { return L10n.text("iap.employee.extend") }
+            if subscription.employeeTrialPending(plan.id) { return L10n.text("iap.employee.apply") }
+            return L10n.text("iap.employee.label")
+        }
+        return isFreeUser ? L10n.source("升级") : L10n.text("purchase.entry.title")
+    }
+
     /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
     private var accountPlanCard: some View {
         let displayName = loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName
@@ -477,7 +497,7 @@ struct ProfileView: View {
                             )
                             .lineLimit(1)
                     }
-                    if isFreeUser {
+                    if isFreeUser && !showsTrial {
                         Text(L10n.source("升级解锁更多积分与权益"))
                             .lobsterFont(.caption)
                             .foregroundColor(LobsterTheme.Colors.secondaryText)
@@ -492,7 +512,7 @@ struct ProfileView: View {
                     os_log("Profile purchase screen opened; source=plan_row", log: AppLog.renderer, type: .info)
                     navigate(to: .purchase)
                 } label: {
-                    Text(isFreeUser ? L10n.source("升级") : L10n.text("purchase.entry.title"))
+                    Text(planActionTitle)
                         .lobsterFont(size: 14, weight: .semibold)
                         .foregroundColor(
                             isFreeUser
@@ -550,6 +570,9 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
+            if showsTrial {
+                TrialEntryButton(placement: .settings)
+            }
         }
     }
 
@@ -950,6 +973,13 @@ struct ProfileView: View {
                         .padding(.top, 2)
                 }
 
+                if loginClient.currentUser != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        privacySectionHeader(L10n.text("iap.refund.section"))
+                        profileCard { refundConsentRow }
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 8) {
                     privacySectionHeader(L10n.text("profile.privacy.analytics_section_title"))
 
@@ -1025,6 +1055,48 @@ struct ProfileView: View {
             return L10n.text("profile.permission.settings")
         @unknown default:
             return L10n.text("profile.permission.settings")
+        }
+    }
+
+    private var refundConsentRow: some View {
+        let session = subscription.refundSession
+        return VStack(alignment: .leading, spacing: 8) {
+            if let review = subscription.refundReview {
+                // Allow opting out before the first purchase as well as withdrawing later.
+                Toggle(isOn: Binding(get: { review.checkoutConsentSelected }, set: { allowed in
+                    guard allowed != review.checkoutConsentSelected else { return }
+                    let change = IAPRefundChange.consent(allowed: allowed, revision: review.consentRevision, entryPoint: .settings)
+                    Task { await subscription.updateRefund(change, session: session) }
+                })) {
+                    Text(L10n.text("iap.refund.settings_title"))
+                        .lobsterFont(size: 15, weight: .regular)
+                        .foregroundColor(LobsterTheme.Colors.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .lobsterSwitch()
+                .frame(minHeight: 44)
+                .disabled(subscription.updatingRefund || subscription.purchaseInProgress)
+                .accessibilityIdentifier("profile.refund.consent")
+            } else if let error = subscription.refundError {
+                HStack {
+                    Text(error).lobsterFont(.caption)
+                    Spacer()
+                    Button(L10n.text("common.retry")) { Task { await subscription.updateRefund(session: session) } }
+                        .lobsterFont(.secondaryBody).frame(minHeight: 44)
+                }
+            } else {
+                LobsterActivityIndicator().frame(maxWidth: .infinity, minHeight: 44)
+            }
+            Text(L10n.text("iap.refund.privacy"))
+                .lobsterFont(.caption)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .task(id: session) { await subscription.updateRefund(session: session) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task { await subscription.updateRefund(session: session) }
         }
     }
 

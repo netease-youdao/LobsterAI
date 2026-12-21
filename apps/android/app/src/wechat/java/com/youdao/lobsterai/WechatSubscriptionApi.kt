@@ -23,7 +23,27 @@ internal fun JSONObject.rows(key: String): List<JSONObject> {
     return (0 until array.length()).map(array::getJSONObject)
 }
 
-internal data class WechatPlanCatalog(val plans: List<JSONObject>, val pendingPurchase: JSONObject?)
+internal data class WechatPlanCatalog(val plans: List<JSONObject>, val pendingPurchase: JSONObject?) {
+    val prices: Map<String, SubscriptionPrice> = plans.mapNotNull { item ->
+        if (item.value("currency") != "CNY" || item.value("billingPeriod") != "monthly" ||
+            item.value("paymentChannel") != "wechat") return@mapNotNull null
+        val id = item.value("planId") ?: return@mapNotNull null
+        val fen = item.amountFen("monthlyAmountFen")?.takeIf { it > 0 } ?: return@mapNotNull null
+        id to SubscriptionPrice(fen, EmployeeSubscriptionDiscount.read(item, fen),
+            trialUpgradeSamePlan = item.optBoolean("trialUpgradeable") && item.optBoolean("trialUpgradeSamePlan"))
+    }.toMap()
+
+    fun upgradeCancellationId(planId: String): String? {
+        if (pendingPurchase != null || planId !in prices) return null
+        val plan = plans.singleOrNull { it.value("planId") == planId } ?: return null
+        if (plan.optBoolean("upgradeable") || plan.optBoolean("purchasable") ||
+            plan.optBoolean("trialUpgradeable") || plan.optBoolean("grantUpgradeable")) return null
+        return when (plan.value("upgradeUnavailableReason")) {
+            "upgrade_template_conflict", "upgrade_renewal_scheduled" -> plan.value("upgradeCancellationId")
+            else -> null
+        }
+    }
+}
 
 internal fun interface WechatPaymentTransport {
     suspend fun send(path: String, body: JSONObject?): JSONObject
@@ -60,6 +80,12 @@ internal class WechatSubscriptionApi(
             val summary = JSONObject().put("renewalAmountFen", acceptedQuote.amountFen("renewalAmountFen"))
                 .put("termsVersion", acceptedQuote.value("termsVersion"))
                 .put("termsUrl", acceptedQuote.value("termsUrl")?.takeIf(LegalDocumentUrl::isAllowed))
+            if (acceptedQuote.value("operation") == "trial_upgrade") {
+                summary.put("planId", acceptedQuote.value("planId"))
+                    .put("firstChargeAmountFen", acceptedQuote.amountFen("firstChargeAmountFen"))
+                    .put("trialEndsAt", acceptedQuote.value("trialEndsAt"))
+                    .put("cancelBeforeSign", acceptedQuote.opt("cancelBeforeSign"))
+            }
             edit.putString(prefix + "acceptedTerms", summary.toString())
         }
         check(edit.commit())
@@ -95,10 +121,11 @@ internal class WechatSubscriptionApi(
         .put("planId", plan).put("billingPeriod", "monthly").put("paymentChannel", "wechat").put("operation", operation)
         .put("replaceOrderNo", replaceOrderNo))
 
-    suspend fun create(quote: JSONObject): JSONObject {
+    suspend fun create(quote: JSONObject, agreementAccepted: Boolean): JSONObject {
+        require(agreementAccepted) { "Subscription terms must be accepted before creating an order" }
         val id = quote.getString("quoteId")
         return request("orders", JSONObject().put("quoteId", id).put("requestId", operationId("create", id))
-            .put("termsVersion", quote.getString("termsVersion")).put("agreementAccepted", true)).also {
+            .put("termsVersion", quote.getString("termsVersion")).put("agreementAccepted", agreementAccepted)).also {
             rememberOrder(it.getString("orderNo"), quote)
             forget("create", id)
         }
@@ -109,6 +136,9 @@ internal class WechatSubscriptionApi(
         return "orders/" + Uri.encode(number)
     }
     suspend fun order(number: String) = request(orderPath(number))
+    suspend fun cancelPurchase(number: String) = request(orderPath(number) + "/cancel",
+        JSONObject().put("requestId", operationId("cancel_order", number))).also { forget("cancel_order", number) }
+
     suspend fun action(number: String): JSONObject {
         val body = JSONObject().put("requestId", operationId("action", number))
         return try { request(orderPath(number) + "/action", body).also { forget("action", number) } }

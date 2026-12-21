@@ -201,12 +201,14 @@ private fun RenewalDetails(item: RenewalAgreement, singleAgreement: Boolean, ena
         item.data.value("nextDeductAt")?.let { runCatching { renewalDate(Instant.parse(it)) }.getOrNull() }?.let {
             SubscriptionDetailRow(checkoutLabel("下次扣费日期", "Next charge date"), it)
         }
-        val amount = item.data.amountFen("nextDeductAmountFen")?.let(::checkoutMoney)
+        val nextFen = item.data.amountFen("nextDeductAmountFen")
+        val amount = nextFen?.let(::checkoutMoney)
         val status = item.data.value("amountStatus")
         if (amount != null && status in setOf("fixed", "estimated")) {
             val label = if (status == "estimated") checkoutLabel("预计下次扣费", "Estimated next charge")
                 else checkoutLabel("下次扣费金额", "Next charge amount")
-            SubscriptionDetailRow(label, amount)
+            val discount = EmployeeSubscriptionDiscount.read(item.data, nextFen)
+            SubscriptionDetailRow(label, renewalPrice(amount, discount))
         }
     }
     item.endAt?.let { SubscriptionDetailRow(checkoutLabel("权益有效期至", "Benefits valid through"), renewalDate(it)) }

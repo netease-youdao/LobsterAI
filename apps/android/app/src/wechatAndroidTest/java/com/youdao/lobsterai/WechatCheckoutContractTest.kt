@@ -32,6 +32,7 @@ class WechatCheckoutContractTest {
                     order
                 }
                 "orders/test-order" -> order
+                "orders/test-order/cancel" -> order
                 "orders/test-order/action" -> when (calls.count { it.first == path }) {
                     1 -> throw IOException("Signing response lost")
                     2 -> throw CheckoutError("presign_rejected")
@@ -48,9 +49,11 @@ class WechatCheckoutContractTest {
                 first.quote("3", operation)
                 assertEquals(operation, calls.last().second!!.getString("operation"))
             }
-            assertTrue(runCatching { first.create(quote) }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { first.create(quote, agreementAccepted = false) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(calls.none { it.first == "orders" })
+            assertTrue(runCatching { first.create(quote, agreementAccepted = true) }.exceptionOrNull() is IOException)
             val retry = client()
-            retry.create(quote)
+            retry.create(quote, agreementAccepted = true)
             val bodies = calls.filter { it.first == "orders" }.map { it.second!! }
             assertEquals(bodies[0].getString("requestId"), bodies[1].getString("requestId"))
             assertTrue(bodies[1].getBoolean("agreementAccepted"))
@@ -66,6 +69,9 @@ class WechatCheckoutContractTest {
             assertEquals("processing", retry.action("test-order").getString("actionStatus"))
             assertNotEquals(firstSigningId, calls.last().second!!.getString("requestId"))
             assertNotEquals(bodies[1].getString("requestId"), calls.last().second!!.getString("requestId"))
+            retry.cancelPurchase("test-order")
+            assertEquals("orders/test-order/cancel", calls.last().first)
+            assertFalse(calls.last().second!!.has("managementId"))
             retry.cancelRenewal("agreement-fixture")
             assertEquals("agreement-fixture", calls.last().second!!.getString("managementId"))
             retry.rememberOrder("another-order")
@@ -74,6 +80,60 @@ class WechatCheckoutContractTest {
             first.rememberOrder(null)
             AppConfiguration.select(original)
         }
+    }
+
+    @Test fun upgradeCancellationRequiresTheSameBlockedPlanAndNoPendingPurchase() {
+        val plan = JSONObject().put("planId", "3").put("monthlyAmountFen", 6900).put("currency", "CNY")
+            .put("billingPeriod", "monthly").put("paymentChannel", "wechat").put("upgradeCancellationId", "contract")
+        fun catalog() = WechatPlanCatalog(listOf(plan), null)
+        for (reason in listOf("upgrade_template_conflict", "upgrade_renewal_scheduled")) {
+            plan.put("upgradeUnavailableReason", reason)
+            assertEquals("contract", catalog().upgradeCancellationId("3"))
+            assertNull(catalog().upgradeCancellationId("4"))
+            assertNull(WechatPlanCatalog(listOf(plan), JSONObject()).upgradeCancellationId("3"))
+        }
+        plan.put("upgradeUnavailableReason", "cancellation_pending")
+        assertNull(catalog().upgradeCancellationId("3"))
+        plan.put("trialUpgradeable", true).put("trialUpgradeSamePlan", true)
+        assertTrue(catalog().prices.getValue("3").trialUpgradeSamePlan)
+        assertNull(catalog().upgradeCancellationId("3"))
+    }
+
+    @Test fun pennyTrialRenewsAtTheAccountMonthlyPriceFromTheFirstPayment() {
+        val data = JSONObject().put("operation", "trial").put("trialDays", 7).put("currency", "CNY")
+            .put("campaignCode", "standard-week").put("firstRenewalDate", "2026-12-22")
+            .put("firstChargeAmountFen", 1).put("firstRenewalAmountFen", 6900).put("renewalAmountFen", 6900)
+            .put("credits", JSONObject().put("base", "1000").put("bonus", "0"))
+        assertTrue(verifiedTrial(data, "firstChargeAmountFen"))
+        assertFalse(verifiedTrial(data.put("firstRenewalAmountFen", 3450), "firstChargeAmountFen"))
+        assertTrue(verifiedTrial(data.put("firstRenewalAmountFen", 4800).put("renewalAmountFen", 4800), "firstChargeAmountFen"))
+        assertFalse(verifiedTrial(data.put("firstChargeAmountFen", 4800), "firstChargeAmountFen"))
+    }
+
+    @Test fun newTrialUpgradeUsesMonthlyPriceAndOnlyExistingOrdersMayKeepTheirOldDiscount() {
+        val data = JSONObject().put("operation", "trial_upgrade").put("planId", "3")
+            .put("currency", "CNY").put("paymentScene", "android_app").put("paymentChannel", "wechat")
+            .put("billingPeriod", "monthly").put("firstChargeAmountFen", 3450).put("renewalAmountFen", 4800)
+            .put("trialEndsAt", "2026-12-22T15:59:59Z").put("cancelBeforeSign", true)
+            .put("credits", JSONObject().put("base", "6000").put("bonus", "500"))
+        assertFalse(verifiedTrialUpgrade(data, "firstChargeAmountFen"))
+        assertTrue(verifiedTrialUpgrade(data.put("amountFen", 3450), "amountFen"))
+        data.put("firstChargeAmountFen", 4800).put("amountFen", 4800)
+        assertTrue(verifiedTrialUpgrade(data, "firstChargeAmountFen"))
+        val accepted = JSONObject(data.toString())
+        data.put("awaitingTrialCancellation", false)
+        assertTrue(trialUpgradeOrderMatches(data, accepted))
+        assertTrue(trialUpgradeOrderMatches(data, null))
+        assertFalse(trialUpgradeOrderMatches(data.put("cancelBeforeSign", false), accepted))
+        data.put("cancelBeforeSign", true)
+        assertFalse(trialUpgradeOrderMatches(data.put("renewalAmountFen", 6900), accepted))
+        data.put("renewalAmountFen", 4800)
+        assertFalse(verifiedTrialUpgrade(data.put("amountFen", 4900), "amountFen"))
+        assertFalse(verifiedTrialUpgrade(data.put("upgradeSettlement", JSONObject()), "firstChargeAmountFen"))
+        data.remove("upgradeSettlement")
+        data.remove("cancelBeforeSign")
+        assertFalse(verifiedTrialUpgrade(data, "firstChargeAmountFen"))
+        assertFalse(verifiedTrialUpgrade(data.put("cancelBeforeSign", false).put("operation", "trial"), "firstChargeAmountFen"))
     }
 
     @Test fun signingActionRequiresOurAppFreshDeadlineAndExplicitReady() {
