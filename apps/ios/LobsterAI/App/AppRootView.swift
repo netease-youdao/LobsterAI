@@ -1181,6 +1181,7 @@ struct AppRootView: View {
 
     private func openCreditsFromHome() {
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
+        if user.enterpriseID != nil { openProfile(); return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "home_credits"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
@@ -1394,6 +1395,7 @@ struct AppRootView: View {
 
     private func openPurchasePageFromOffer() {
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
+        if user.enterpriseID != nil { openProfile(); return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "account_offer"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
@@ -1488,7 +1490,7 @@ struct AppRootView: View {
         closeDrawer()
         AppAnalytics.record(.navigation, [.page: "usage", .entry: entry])
         profileViewModel.loadIfNeeded(for: user)
-        profileEntry = .credits
+        profileEntry = user.enterpriseID == nil ? .credits : .settings
         isShowingProfile = true
     }
 
@@ -2280,10 +2282,17 @@ private struct MandatoryLoginRootHostView: View {
 
     var body: some View {
         MandatoryLoginControllerContainer(loginClient: loginClient)
+            .id(loginClient.loginScreenID)
             .background(LobsterTheme.Colors.surface.ignoresSafeArea())
             .accessibilityIdentifier("app.mandatoryLoginRoot")
-            .allowsHitTesting(!loginClient.isLoggingOut)
-            .accessibilityHidden(loginClient.isLoggingOut)
+            .allowsHitTesting(!loginClient.isLoggingOut && loginClient.teamStage == nil)
+            .accessibilityHidden(loginClient.isLoggingOut || loginClient.teamStage != nil)
+            .overlay {
+                if let stage = loginClient.teamStage {
+                    TeamLoginOverlay(stage: stage, choose: loginClient.selectTeam,
+                                     retry: loginClient.retryTeamLogin, cancel: loginClient.cancelTeamLogin)
+                }
+            }
             .overlay {
                 if loginClient.isLoggingOut && showLogoutProgress { logoutProgress }
             }

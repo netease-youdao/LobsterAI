@@ -10,6 +10,18 @@
 "common.reload" = "Reload";
 "common.back" = "Back";
 
+"team.choose" = "Choose an identity";
+"team.personal" = "Personal account";
+"team.admin" = "Super admin";
+"team.member" = "Member";
+"team.unnamed" = "Team %@";
+"team.loading" = "Signing in";
+"team.failed" = "Couldn’t sign in. Please try again.";
+"team.name" = "Team";
+"team.quota" = "My quota";
+"team.credits" = "%@ / %@ credits";
+"team.console" = "Team console";
+"team.usage" = "Usage overview";
 "login.title" = "Phone Sign-In";
 "login.headline" = "Welcome to LobsterAI";
 "login.phone.placeholder" = "Phone number";

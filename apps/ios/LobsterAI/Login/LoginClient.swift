@@ -5,6 +5,7 @@ import os.log
 
 struct LoginUser {
     var usesBrowserSession = false
+    var enterpriseID: Int64? = nil
     let userID: String
     let ydUserID: String?
     let phone: String?
@@ -86,7 +87,7 @@ final class UnavailableLoginProvider: LoginProviding {
     }
 }
 
-#if LOBSTER_REQUIRE_ACCOUNT_LOGIN && (!canImport(LobsterNativeLogin) || REMOTE_UNIT_TESTS)
+#if LOBSTER_REQUIRE_ACCOUNT_LOGIN && !REMOTE_UNIT_TESTS && !canImport(LobsterNativeLogin)
 #error("This build requires the native account provider. Install the account extension and build the app workspace.")
 #endif
 
@@ -118,16 +119,19 @@ enum LoginError: LocalizedError {
 }
 
 final class LoginClient: ObservableObject, AccountSessionRefreshing {
-    static let shared = LoginClient()
+    static let shared = LoginClient(teamLogin: TeamLogin())
     static let loginStateDidChangeNotification = Notification.Name("LoginClientLoginStateDidChangeNotification")
 
     @Published var isAccountClosurePresented = false
     @Published private(set) var isClosingAccount = false
     @Published private(set) var isLoggingOut = false
+    // Published observers may request credentials synchronously before currentUser's setter returns.
+    private(set) var activeOwner: String?
     @Published private(set) var currentUser: LoginUser? {
         willSet {
+            activeOwner = newValue.map(RemoteAuthService.ownerKey)
             AppAnalytics.selectUser(newValue)
-            DiagnosticLog.configureAccount(newValue.map(RemoteAuthService.ownerKey))
+            DiagnosticLog.configureAccount(activeOwner)
         }
     }
     @Published private(set) var isLoginInProgress = false
@@ -140,10 +144,31 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     private var loginStateObservers: [NSObjectProtocol] = []
     private let provider: LoginProviding
 
-    init(provider: LoginProviding = LoginProviderFactory.makeProvider()) {
+    @Published private(set) var teamStage: TeamLogin.Stage?
+    @Published private(set) var loginScreenID = UUID()
+    private let teamLogin: TeamLogin?
+    private var loginRevision = AppConfiguration.requestRevision
+
+    init(provider: LoginProviding = LoginProviderFactory.makeProvider(), teamLogin: TeamLogin? = nil) {
+        self.teamLogin = teamLogin
         self.provider = provider
-        currentUser = provider.currentUser
-        DiagnosticLog.configureAccount(currentUser.map(RemoteAuthService.ownerKey))
+        if let account = provider.currentUser, let teamLogin {
+            currentUser = teamLogin.restoredUser(account)
+        } else {
+            currentUser = provider.currentUser
+        }
+        teamLogin?.provider = provider
+        teamLogin?.update = { [weak self] stage in self?.teamStage = stage }
+        teamLogin?.completed = { [weak self] user in
+            guard let self, self.provider.currentUser.map(RemoteAuthService.accountKey) == RemoteAuthService.accountKey(for: user) else { return }
+            self.teamStage = nil
+            self.currentUser = user
+            self.errorMessage = nil
+            self.isSessionExpired = false
+            if self.isLoginInProgress { self.finishLogin(success: true) }
+        }
+        activeOwner = currentUser.map(RemoteAuthService.ownerKey)
+        DiagnosticLog.configureAccount(activeOwner)
         var notificationNames = [Self.loginStateDidChangeNotification]
         notificationNames.append(contentsOf: provider.stateChangeNotifications)
 
@@ -218,6 +243,8 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     func logout(completion: @escaping (Result<Void, LoginError>) -> Void) {
         performOnMain { [self] in
             guard !isLoggingOut else { completion(.failure(.cancelledOrFailed)); return }
+            teamLogin?.cancel()
+            teamStage = nil
             sessionGeneration += 1
             let stamp = sessionGeneration
             isSessionExpired = false
@@ -364,7 +391,11 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
         os_log("Login presentation requested", log: AppLog.account, type: .info)
         provider.login { [weak self] success in
             self?.performOnMain {
-                self?.finishLogin(success: success)
+                if success {
+                    self?.synchronizeCurrentUser()
+                    if self?.teamStage != nil { return }
+                }
+                if self?.isLoginInProgress == true { self?.finishLogin(success: success) }
             }
         }
     }
@@ -405,6 +436,7 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     private func completeMandatoryLogin(success: Bool) {
         if success {
             synchronizeCurrentUser()
+            if teamStage != nil { return }
             if isLoggedIn {
                 isSessionExpired = false
                 errorMessage = nil
@@ -417,10 +449,53 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
         os_log("Mandatory login did not produce a signed-in user", log: AppLog.account, type: .error)
     }
 
+    func selectTeam(_ id: Int64?) { teamLogin?.choose(id) }
+
+    func retryTeamLogin() {
+        guard let account = teamLogin?.candidate else { return }
+        teamLogin?.start(account)
+    }
+
+    func cancelTeamLogin() {
+        guard teamStage != nil else { return }
+        teamLogin?.cancel()
+        teamStage = nil
+        provider.invalidateLocalSession { [weak self] _ in
+            guard let self else { return }
+            self.loginScreenID = UUID()
+            if self.isLoginInProgress { self.finishLogin(success: false) }
+        }
+    }
+
     private func synchronizeCurrentUser() {
         guard !isLoggingOut else { return }
         let wasLoggedIn = currentUser != nil
-        currentUser = provider.currentUser
+        var next = provider.currentUser
+        if let teamLogin {
+            let changedEnvironment = loginRevision != AppConfiguration.requestRevision
+            loginRevision = AppConfiguration.requestRevision
+            if let account = next {
+                let key = RemoteAuthService.accountKey(for: account)
+                if !changedEnvironment, let currentUser, RemoteAuthService.accountKey(for: currentUser) == key {
+                    next?.enterpriseID = currentUser.enterpriseID
+                } else if account.usesBrowserSession {
+                    teamLogin.cancel()
+                    teamStage = nil
+                    // Portal already selected the identity before returning the browser callback.
+                    next = teamLogin.restoredUser(account)
+                } else {
+                    if changedEnvironment || teamLogin.candidate.map(RemoteAuthService.accountKey) != key {
+                        if wasLoggedIn { currentUser = nil }
+                        teamLogin.start(account)
+                    }
+                    return
+                }
+            } else {
+                teamLogin.cancel()
+                teamStage = nil
+            }
+        }
+        currentUser = next
         if currentUser != nil {
             errorMessage = nil
             isSessionExpired = false

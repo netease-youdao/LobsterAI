@@ -301,6 +301,8 @@ struct RemoteAuthExchangeData: Decodable {
 }
 
 struct RemoteAuthenticatedUser: Decodable {
+    let accountMode: AccountMode?
+    let enterpriseId: Int64?
     let userId: String
     let yid: String?
     let nickname: String?

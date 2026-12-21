@@ -15,8 +15,8 @@ final class NativeLoginProviderAdapter: LoginProviding {
             let revision = AppConfiguration.requestRevision
             return LobsterBrowserSessionConfiguration(baseURL: AppConfiguration.apiBaseURL, revision: revision) { id, access, refresh in
                 guard AppConfiguration.requestRevision == revision else { throw AccountSessionRefreshError.cancelled }
-                try RemoteCredentialStore.shared.save(authSession: RemoteAuthSession(
-                    ownerKey: RemoteAuthService.browserOwnerKey(id), accessToken: access, refreshToken: refresh))
+                try RemoteCredentialStore.shared.save(authSession: .browserSession(
+                    id: id, access: access, refresh: refresh))
             }
         }
         login.diagnosticHandler = { DiagnosticLog.record($0) }

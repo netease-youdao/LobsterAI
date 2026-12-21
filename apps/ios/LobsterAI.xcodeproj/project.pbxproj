@@ -28,6 +28,7 @@
 		A10000000000000000000021 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* AppDelegate.swift */; };
 		A10000000000000000000023 /* LoginClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* LoginClient.swift */; };
 		A10000000000000000000024 /* LoginIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* LoginIntegration.swift */; };
+		BD7200000000000000000024 /* TeamLoginOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7200000000000000000014 /* TeamLoginOverlay.swift */; };
 		A20000000000000000000001 /* AppRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AppRootView.swift */; };
 		A20000000000000000000002 /* LobsterTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LobsterTheme.swift */; };
 		A20000000000000000000003 /* LobsterIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* LobsterIcon.swift */; };
@@ -87,7 +88,9 @@
 		AA0100000000000000000003 /* AppAppearanceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0100000000000000000011 /* AppAppearanceStore.swift */; };
 		AA0100000000000000000004 /* AppAppearanceStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0100000000000000000014 /* AppAppearanceStoreTests.swift */; };
 		AB1500000000000000000001 /* RemoteAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1500000000000000000010 /* RemoteAuthService.swift */; };
+		BD7100000000000000000001 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
 		AB1500000000000000000002 /* RemoteAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1500000000000000000010 /* RemoteAuthService.swift */; };
+		BD7100000000000000000002 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
 		AB1500000000000000000003 /* RemoteCredentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000013 /* RemoteCredentials.swift */; };
 		AB1500000000000000000004 /* LoginClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* LoginClient.swift */; };
 		AB1500000000000000000005 /* AccountSessionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1500000000000000000011 /* AccountSessionRecoveryTests.swift */; };
@@ -253,6 +256,7 @@
 		A10000000000000000000011 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		A10000000000000000000013 /* LoginClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginClient.swift; sourceTree = "<group>"; };
 		A10000000000000000000014 /* LoginIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginIntegration.swift; sourceTree = "<group>"; };
+		BD7200000000000000000014 /* TeamLoginOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLoginOverlay.swift; sourceTree = "<group>"; };
 		A10000000000000000000015 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000016 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = LaunchScreen.storyboard; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		A1000000000000000000001C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -308,6 +312,7 @@
 		AA0100000000000000000012 /* ProfileFontSizeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileFontSizeView.swift; sourceTree = "<group>"; };
 		AA0100000000000000000014 /* AppAppearanceStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAppearanceStoreTests.swift; sourceTree = "<group>"; };
 		AB1500000000000000000010 /* RemoteAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAuthService.swift; sourceTree = "<group>"; };
+		BD7100000000000000000010 /* TeamLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLogin.swift; sourceTree = "<group>"; };
 		AB1500000000000000000011 /* AccountSessionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountSessionRecoveryTests.swift; sourceTree = "<group>"; };
 		AC7100000000000000000011 /* RemoteActivityTimingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteActivityTimingStore.swift; sourceTree = "<group>"; };
 		AC7100000000000000000012 /* RemoteActiveProcessIndicator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteActiveProcessIndicator.swift; sourceTree = "<group>"; };
@@ -495,6 +500,7 @@
 			children = (
 				A10000000000000000000013 /* LoginClient.swift */,
 				A10000000000000000000014 /* LoginIntegration.swift */,
+				BD7200000000000000000014 /* TeamLoginOverlay.swift */,
 			);
 			path = Login;
 			sourceTree = "<group>";
@@ -579,6 +585,7 @@
 				A70000000000000000000013 /* RemoteCredentials.swift */,
 				A70000000000000000000014 /* RemoteBootstrapCoordinator.swift */,
 				AB1500000000000000000010 /* RemoteAuthService.swift */,
+				BD7100000000000000000010 /* TeamLogin.swift */,
 				A70000000000000000000015 /* RemoteDeviceModels.swift */,
 				A70000000000000000000016 /* RemoteDeviceService.swift */,
 				A70000000000000000000017 /* RemoteDevicesView.swift */,
@@ -979,6 +986,7 @@
 				A70000000000000000000003 /* RemoteCredentials.swift in Sources */,
 				A70000000000000000000004 /* RemoteBootstrapCoordinator.swift in Sources */,
 				AB1500000000000000000001 /* RemoteAuthService.swift in Sources */,
+				BD7100000000000000000001 /* TeamLogin.swift in Sources */,
 				A70000000000000000000005 /* RemoteDeviceModels.swift in Sources */,
 				A70000000000000000000006 /* RemoteDeviceService.swift in Sources */,
 				A70000000000000000000007 /* RemoteDevicesView.swift in Sources */,
@@ -1016,6 +1024,7 @@
 				D10000000000000000000001 /* RemoteMathPlaceholderProcessor.swift in Sources */,
 				A10000000000000000000023 /* LoginClient.swift in Sources */,
 				A10000000000000000000024 /* LoginIntegration.swift in Sources */,
+				BD7200000000000000000024 /* TeamLoginOverlay.swift in Sources */,
 				C5E1BEC63A850F1F216F7BC1 /* AccountClosureModel.swift in Sources */,
 				61B13AAD98F6727F34B51EF1 /* AccountClosureView.swift in Sources */,
 				53E0B61EBD57DD685191B443 /* RemoteTaskSearchView.swift in Sources */,
@@ -1077,6 +1086,7 @@
 				D1A600000000000000000002 /* DiagnosticLogStore.swift in Sources */,
 				D1A600000000000000000003 /* DiagnosticLogStoreTests.swift in Sources */,
 				AB1500000000000000000002 /* RemoteAuthService.swift in Sources */,
+				BD7100000000000000000002 /* TeamLogin.swift in Sources */,
 				AA000000000000000000CF03 /* CloudWorkspace.swift in Sources */,
 				AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */,
 				AA000000000000000000CF33 /* CloudFiles.swift in Sources */,
@@ -1293,7 +1303,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1313,7 +1323,7 @@
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1332,7 +1342,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1352,7 +1362,7 @@
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

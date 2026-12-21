@@ -131,7 +131,7 @@ struct ProfileView: View {
             viewModel.setActionError(nil)
             if let user = loginClient.currentUser {
                 viewModel.refresh(for: user)
-                if subscription.entitlements == nil { subscription.refresh() }
+                if user.enterpriseID == nil, subscription.entitlements == nil { subscription.refresh() }
             }
             refreshCacheSummary()
         }
@@ -283,9 +283,17 @@ struct ProfileView: View {
                 ScrollView(showsIndicators: false) {
                     LobsterAdaptiveColumns(split: split, spacing: split ? 20 : 0) {
                         VStack(spacing: 16) {
-                            accountPlanCard
+                            if let id = loginClient.currentUser?.enterpriseID {
+                                if let team = viewModel.content.team, team.identity.id == id {
+                                    teamAccountCard(team)
+                                } else if viewModel.isLoading {
+                                    ProgressView().padding()
+                                }
+                            } else {
+                                accountPlanCard
+                            }
 
-                            if let errorMessage = viewModel.errorMessage ?? subscription.entitlementError {
+                            if let errorMessage = viewModel.errorMessage ?? (loginClient.currentUser?.enterpriseID == nil ? subscription.entitlementError : nil) {
                                 ProfileErrorView(message: errorMessage, retry: reloadAccountContent)
                             }
                         }
@@ -303,8 +311,10 @@ struct ProfileView: View {
                             }
 
                             profileCard {
-                                menuRow(title: L10n.text("billing.title"), symbol: "doc.text", action: { navigate(to: .billing) })
-                                profileDivider()
+                                if loginClient.currentUser?.enterpriseID == nil {
+                                    menuRow(title: L10n.text("billing.title"), symbol: "doc.text", action: { navigate(to: .billing) })
+                                    profileDivider()
+                                }
                                 menuRow(title: L10n.text("profile.privacy.title"), symbol: "lock", action: { navigate(to: .privacy) })
                                 profileDivider()
                                 menuRow(title: L10n.text("help.title"), symbol: "questionmark.circle", action: { navigate(to: .help) })
@@ -452,6 +462,59 @@ struct ProfileView: View {
     }
 
     /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
+    @ViewBuilder private func teamAccountCard(_ team: TeamContext) -> some View {
+        let quota = team.memberQuota
+        let remaining = APIProfileContentProvider.formattedCredits(quota.remaining)
+        let limit = APIProfileContentProvider.formattedCredits(quota.limit)
+        profileCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: "person.circle")
+                        .font(.system(size: 38))
+                        .foregroundColor(LobsterTheme.Colors.secondaryText)
+                        .accessibilityHidden(true)
+                    Text(loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName)
+                        .lobsterFont(size: 19, weight: .semibold)
+                }
+                HStack {
+                    Text(L10n.text("team.name"))
+                        .foregroundColor(LobsterTheme.Colors.secondaryText)
+                    Text(team.identity.name)
+                    Text(team.identity.roleTitle)
+                        .lobsterFont(size: 12, weight: .medium)
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .lobsterFont(size: 15, weight: .regular)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            profileDivider(inset: 18)
+            VStack(spacing: 12) {
+                HStack {
+                    Text(L10n.text("team.quota"))
+                    Spacer()
+                    Text(L10n.text("team.credits", remaining, limit)).monospacedDigit()
+                }
+                .lobsterFont(size: 15, weight: .medium)
+                ProgressView(value: quota.limit > 0 ? min(1, max(0, NSDecimalNumber(decimal: quota.remaining / quota.limit).doubleValue)) : 0)
+                    .tint(.blue)
+                    .accessibilityHidden(true)
+            }
+            .padding(18)
+        }
+        profileCard {
+            if let url = team.portalURL(.console) {
+                menuRow(title: L10n.text("team.console"), symbol: "building.2") { openURL(url) }
+                profileDivider()
+            }
+            if let url = team.portalURL(.usage) {
+                menuRow(title: L10n.text("team.usage"), symbol: "chart.bar") { openURL(url) }
+            }
+        }
+    }
+
     private var accountPlanCard: some View {
         let displayName = loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName
         return profileCard {
@@ -580,7 +643,7 @@ struct ProfileView: View {
 
     private func reloadAccountContent() {
         viewModel.load()
-        subscription.refresh()
+        if loginClient.currentUser?.enterpriseID == nil { subscription.refresh() }
     }
 
     private func monochromeSymbolIcon(_ systemName: String) -> some View {

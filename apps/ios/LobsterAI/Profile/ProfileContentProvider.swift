@@ -60,6 +60,7 @@ struct ProfileSummaryResponse: Decodable {
     let nickname: String?
     var avatarUrl: String? = nil
     let totalCreditsRemaining: Decimal?
+    var enterpriseContext: TeamContext? = nil
 }
 
 final class APIProfileContentProvider: ProfileContentProviding {
@@ -104,12 +105,16 @@ final class APIProfileContentProvider: ProfileContentProviding {
         completion: @escaping (Result<ProfileContent, Error>) -> Void
     ) {
         api.get(
-            path: "/api/user/profile-summary",
+            path: user.enterpriseID == nil ? "/api/user/profile-summary" : "/api/user/profile",
             accessToken: accessToken
         ) { [weak self] (result: Result<ProfileSummaryResponse, RemoteAPIError>) in
             guard let self = self else { return }
             switch result {
             case .success(let summary):
+                guard summary.enterpriseContext?.identity.id == user.enterpriseID else {
+                    completion(.failure(RemoteAPIError.invalidResponse))
+                    return
+                }
                 completion(.success(Self.makeContent(from: summary, user: user)))
             case .failure(let error) where error.requiresProfileAuthentication && mayRefreshToken:
                 self.auth.refreshAccessToken(for: user) { [weak self] refreshResult in
@@ -146,7 +151,8 @@ final class APIProfileContentProvider: ProfileContentProviding {
         return ProfileContent(
             navigationTitle: L10n.text("profile.title"),
             identity: ProfileIdentity(displayName: displayName, avatarText: "", avatarURL: avatarURL),
-            creditsBalance: summary.totalCreditsRemaining.map(formattedCredits)
+            creditsBalance: (summary.enterpriseContext?.memberQuota.remaining ?? summary.totalCreditsRemaining).map(formattedCredits),
+            team: summary.enterpriseContext
         )
     }
 

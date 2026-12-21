@@ -36,7 +36,7 @@ final class ProfileViewModel: ObservableObject {
     }
 
     func updateCreditsBalance(_ balance: Decimal, for user: LoginUser) {
-        guard ownerKey == RemoteAuthService.ownerKey(for: user) else { return }
+        guard user.enterpriseID == nil, ownerKey == RemoteAuthService.ownerKey(for: user) else { return }
         balanceRevision += 1
         content = ProfileContent(navigationTitle: content.navigationTitle, identity: content.identity,
                                  creditsBalance: APIProfileContentProvider.formattedCredits(balance))
@@ -69,7 +69,8 @@ final class ProfileViewModel: ObservableObject {
                     self.content = ProfileContent(
                         navigationTitle: content.navigationTitle, identity: content.identity,
                         creditsBalance: requestedBalanceRevision == self.balanceRevision
-                            ? content.creditsBalance : self.content.creditsBalance)
+                            ? content.creditsBalance : self.content.creditsBalance,
+                        team: content.team)
                     self.loadError = nil
                     os_log("Profile content load succeeded", log: AppLog.profile, type: .info)
                 case .failure(let error):
