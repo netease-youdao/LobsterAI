@@ -1,3 +1,5 @@
+import { ProviderName } from '@shared/providers';
+
 import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import type { CoworkModelChange } from '../../../shared/cowork/modelChange';
 import {
@@ -5,10 +7,12 @@ import {
   modelPresetModelId,
   parseModelPresetModelId,
 } from '../../../shared/modelPresets/constants';
+import { i18nService } from '../../services/i18n';
 import { modelPresetName } from '../../services/modelPresets';
 import type { Model } from '../../store/slices/modelSlice';
 import type { CoworkSession } from '../../types/cowork';
 import { matchesOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
+import { formatModelProviderLabel } from '../modelSelector/modelProviderGrouping';
 
 export const MODEL_SWITCH_CONFIRM_SKIP_STORAGE_KEY = 'lobsterai.skip-model-switch-confirm';
 const SKIP_CONFIRM_VALUE = '1';
@@ -63,6 +67,29 @@ export function setModelSwitchConfirmSkipped(skipped: boolean): void {
   }
 }
 
+function resolveModelChangeProviderTag(
+  modelRef: string,
+  model: Model | undefined,
+): string {
+  if (model) {
+    if (model.isServerModel || model.providerKey === ProviderName.LobsteraiServer) {
+      return i18nService.t('modelGroupServer');
+    }
+    const formatted = formatModelProviderLabel(model);
+    if (formatted) return formatted;
+    if (model.providerKey?.trim()) return model.providerKey.trim();
+  }
+  const slashIndex = modelRef.indexOf('/');
+  if (slashIndex > 0) {
+    const refProvider = modelRef.slice(0, slashIndex).trim();
+    if (refProvider === ProviderName.LobsteraiServer) {
+      return i18nService.t('modelGroupServer');
+    }
+    return refProvider;
+  }
+  return '';
+}
+
 export function resolveModelChangeDisplayName(
   modelRef: string,
   models: readonly Model[],
@@ -73,6 +100,68 @@ export function resolveModelChangeDisplayName(
   if (resolvedPresetId) return modelPresetName(resolvedPresetId);
   const model = models.find(candidate => !candidate.presetId && matchesOpenClawModelRef(modelRef, candidate));
   return model?.name ?? (modelRef.includes('/') ? modelRef.slice(modelRef.indexOf('/') + 1) : modelRef);
+}
+
+/**
+ * Resolves display names for a model-switch pair (confirmation dialog and
+ * in-thread divider). When both sides share the exact same display name across
+ * different providers, appends each side's provider label so switches never
+ * read as "Model A → Model A".
+ */
+export function resolveModelChangePairDisplayNames(options: {
+  previousModelRef: string;
+  nextModelRef: string;
+  models: readonly Model[];
+  previousPresetId?: ModelPresetId | null;
+  nextPresetId?: ModelPresetId | null;
+  nextModel?: Model | null;
+}): { previousModelName: string; nextModelName: string } {
+  const {
+    previousModelRef,
+    nextModelRef,
+    models,
+    previousPresetId,
+    nextPresetId,
+    nextModel,
+  } = options;
+  const resolvedPrevPresetId = previousPresetId ?? parseModelPresetModelId(previousModelRef);
+  const resolvedNextPresetId = nextPresetId ?? parseModelPresetModelId(nextModelRef);
+  const previousMatched = resolvedPrevPresetId
+    ? undefined
+    : models.find(candidate => !candidate.presetId && matchesOpenClawModelRef(previousModelRef, candidate));
+  const nextMatched = resolvedNextPresetId
+    ? undefined
+    : (nextModel && !nextModel.presetId
+      ? nextModel
+      : models.find(candidate => !candidate.presetId && matchesOpenClawModelRef(nextModelRef, candidate)));
+
+  const previousBaseName = resolvedPrevPresetId
+    ? modelPresetName(resolvedPrevPresetId)
+    : (previousMatched?.name ?? (previousModelRef.includes('/') ? previousModelRef.slice(previousModelRef.indexOf('/') + 1) : previousModelRef));
+  const nextBaseName = resolvedNextPresetId
+    ? modelPresetName(resolvedNextPresetId)
+    : (nextMatched?.name || (nextModelRef.includes('/') ? nextModelRef.slice(nextModelRef.indexOf('/') + 1) : nextModelRef));
+
+  if (
+    previousBaseName
+    && previousBaseName === nextBaseName
+    && !resolvedPrevPresetId
+    && !resolvedNextPresetId
+  ) {
+    const previousTag = resolveModelChangeProviderTag(previousModelRef, previousMatched);
+    const nextTag = resolveModelChangeProviderTag(nextModelRef, nextMatched);
+    if ((previousTag || nextTag) && previousTag !== nextTag) {
+      return {
+        previousModelName: previousTag ? `${previousBaseName} (${previousTag})` : previousBaseName,
+        nextModelName: nextTag ? `${nextBaseName} (${nextTag})` : nextBaseName,
+      };
+    }
+  }
+
+  return {
+    previousModelName: previousBaseName,
+    nextModelName: nextBaseName,
+  };
 }
 
 function isSameSelection(a: ModelSelectionIdentity, b: ModelSelectionIdentity): boolean {
@@ -176,14 +265,14 @@ export function resolveModelSwitchConfirmation({
     return null;
   }
 
-  const previousModelName = resolveModelChangeDisplayName(
-    cachedSelection.modelRef,
-    availableModels,
-    cachedSelection.presetId,
-  );
-  const nextModelName = nextModel.presetId
-    ? modelPresetName(nextModel.presetId)
-    : (nextModel.name || resolveModelChangeDisplayName(nextSelection.modelRef, availableModels, null));
+  const { previousModelName, nextModelName } = resolveModelChangePairDisplayNames({
+    previousModelRef: cachedSelection.modelRef,
+    nextModelRef: nextSelection.modelRef,
+    models: availableModels,
+    previousPresetId: cachedSelection.presetId,
+    nextPresetId: nextSelection.presetId,
+    nextModel,
+  });
 
   if (!previousModelName || !nextModelName) {
     return null;
