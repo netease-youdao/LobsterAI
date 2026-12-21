@@ -2133,20 +2133,27 @@ export class RemoteAvailabilityPublisher {
         WHERE t.session_id=? AND t.tool_id=? ORDER BY m.sequence DESC LIMIT 1`).get(localId, request.body.objectId) as { created_at: number } | undefined)?.created_at;
     return createdAt !== undefined && isInheritedTaskUsage(createdAt, forkedAt);
   }
-  private enqueueMissingControlRun(localId: string, runId: string): void {
-    const objectKey = `run.updated:${runId}`;
-    const alreadyPending = this.deps.store.db.prepare(
-      'SELECT 1 FROM remote_control_pending WHERE session_id=? AND object_key=?',
-    ).get(localId, objectKey);
-    if (alreadyPending) return;
-    const dedupeKey = `${localId}:${runId}`;
+  private enqueueMissingControlRun(context: AvailabilityContext, request: AvailabilityRequest, runId: string): void {
+    const { localId } = request;
+    const state = this.ledger.session(context.scope, localId);
+    if (!state || state.sessionId !== request.body.sessionId || state.writerGeneration !== request.body.writerGeneration
+      || !this.activeWriter(context, state)) return;
+    const dedupeKey = stableJson([context.scope, localId, state.sessionId, state.writerGeneration, state.controlEpoch, runId]);
     if (this.requeuedControlRuns.has(dedupeKey)) return;
-    if (this.requeuedControlRuns.size >= 512) this.requeuedControlRuns.delete(this.requeuedControlRuns.keys().next().value!);
-    this.requeuedControlRuns.add(dedupeKey);
+
+    // The server explicitly needs this fact. An identical cached hash would let facts()
+    // discard even an already pending run without publishing it.
+    const objectKey = `run.updated:${runId}`;
+    if (Object.hasOwn(state.records, objectKey)) {
+      delete state.records[objectKey];
+      this.ledger.saveSession(state);
+    }
     this.deps.store.db.transaction(() => {
       touchAvailabilityControl(this.deps.store.db, localId);
       markAvailabilityControl(this.deps.store.db, localId, objectKey);
     })();
+    if (this.requeuedControlRuns.size >= 512) this.requeuedControlRuns.delete(this.requeuedControlRuns.keys().next().value!);
+    this.requeuedControlRuns.add(dedupeKey);
     this.wake();
   }
   private async publishHistory(context: AvailabilityContext, state: AvailabilitySession, drafts: AvailabilityRequest[]): Promise<void> {
@@ -2194,7 +2201,7 @@ export class RemoteAvailabilityPublisher {
         const runId = request.body.payload?.runId;
         if (typeof runId === 'string' && runId) {
           if (this.hasVisibleLocalRun(request.localId, runId)) {
-            this.enqueueMissingControlRun(request.localId, runId);
+            this.enqueueMissingControlRun(context, request, runId);
             throw error;
           }
           // Server rejected this runId and local core has no owned run/runHistory fact to publish.
