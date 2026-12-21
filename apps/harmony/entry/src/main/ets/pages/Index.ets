@@ -211,11 +211,16 @@ struct Index {
     return downloadInputFile(this.getUIContext().getHostContext()!,connection,session,message,block);
   }
 
+  private artifactSessionReady(session:string):boolean {
+    return this.liveControl?.session === session && !this.liveStale && !this.messageReadFailed &&
+      this.currentId === session && this.pageVisible;
+  }
+
   private async resolveArtifact(file:Artifact,session:string):Promise<Artifact> {
     if (!this.remoteIds.has(session) && localPreview) return file;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
     const generation = cacheGeneration();
-    const current = ():boolean => this.liveControl?.session === session && !this.liveStale && !this.messageReadFailed && this.currentId === session && this.pageVisible && generation === cacheGeneration() &&
+    const current = ():boolean => this.artifactSessionReady(session) && generation === cacheGeneration() &&
       this.remoteIds.has(session) && conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
       !!conn && this.historyScope === JSON.stringify([conn.origin,conn.owner]);
     if (!conn || !current()) throw new Error('会话已切换，请重试');
@@ -3968,6 +3973,7 @@ struct Index {
                 readSerial:this.visibleRead(session),
                 onDisplayed:(serial:number,messages:ConversationMessage[],loaded:LoadedBlock) => this.acknowledgeRead(session,serial,messages,loaded),
                 readOffline:!this.pickerOnline && this.remoteIds.has(session),
+                thumbnailsEnabled:this.remoteIds.has(session) ? this.artifactSessionReady(session) && this.pickerOnline : localPreview,
                 readPlaceholder:this.detailPlaceholder(),recheck:()=>this.recheckDetail(session),
                 controlNotice:this.detailControlState(),refreshingDevice:this.catalogBusy,
                 refreshDevice:()=>{ if (this.currentId===session && !this.catalogBusy) this.refreshCatalog(); },

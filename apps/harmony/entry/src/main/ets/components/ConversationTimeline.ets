@@ -274,6 +274,7 @@ export struct ConversationTimeline {
   }
 
   resolveFile?:ArtifactResolver;
+  @Prop thumbnailsEnabled:boolean = false;
   loader: ArtifactLoader = async () => { throw new Error('offline'); };
   @Prop @Watch('project') manifests:ArtifactHistory[] = [];
   private fileMessages:ConversationMessage[] = [];
@@ -697,6 +698,7 @@ export struct ConversationTimeline {
         })
     } else if (part.artifacts) {
       ArtifactGroup({ resolveFile:this.resolveFile,files: this.rows[index].artifacts!, reply: this.rows[index].text ?? '', loader: this.loader,
+        thumbnailsEnabled:this.thumbnailsEnabled,
         beginPresentation:() => this.beginFilePresentation() })
     } else if (part.thought !== undefined) {
       ThinkingCard({ body: thinkingBody(this.rows[index].thought ?? ''), active: !this.runState.paused && !!this.rows[index].thinkingLive,

@@ -3,11 +3,29 @@ import { util } from '@kit.ArkTS';
 import { common, wantConstant } from '@kit.AbilityKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
+import { previewDecodeSize } from './ImageTransform';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
 import { filePreview } from '@kit.PreviewKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { Artifact, ext, safeName } from './Artifacts';
+
+export async function decodeArtifactImage(path:string, current:() => boolean, maxEdge?:number):Promise<image.PixelMap | undefined> {
+  const file = await fileIo.open(path,fileIo.OpenMode.READ_ONLY);
+  try {
+    const source = image.createImageSource(file.fd);
+    try {
+      const info = await source.getImageInfo();
+      if (!current()) return undefined;
+      const desiredSize = previewDecodeSize(info.size.width,info.size.height,maxEdge);
+      const bitmap = await source.createPixelMap({desiredSize});
+      if (current()) return bitmap;
+      await bitmap.release();
+      return undefined;
+    } finally { await source.release(); }
+  } finally { await fileIo.close(file); }
+}
 
 export async function exportArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext): Promise<boolean> {
   const uris = await new picker.DocumentViewPicker(ctx).save({ newFileNames: [safeName(file.name)] });

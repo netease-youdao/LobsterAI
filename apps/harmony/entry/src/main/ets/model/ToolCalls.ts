@@ -2,6 +2,7 @@
 import { type ActivityStep, editTools, stepSummary, transientStep } from './ActivitySteps.ts';
 import type { Artifact } from './Artifacts';
 import { type DesktopRun, terminalRunStatuses } from './DesktopRunPresentation.ts';
+import { generatedImageNames, isImageDeliveryNotice, replacesImagePlaceholder, withoutImageMediaLines } from './GeneratedImagePresentation.ts';
 import type { ModelChange } from './SessionModelSelection';
 import type { ContentPointer } from './ShareReplyContent';
 
@@ -291,17 +292,30 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
   messages.forEach((m,index) => {
     if (m.role === 'user' && (lastUser < 0 || later(order(m,index),order(messages[lastUser],lastUser)))) { lastUser = index; }
   });
-  const seenFiles = new Set<string>();
+  const files = new Map<string, Artifact>();
   let fileRow: TimelinePart | undefined = undefined;
   let replyText = '';
   let start = 0;
   let rowStart = 0;
   const finishFiles = (end: number): void => {
-    if (fileRow?.artifacts) {
+    if (fileRow) {
+      fileRow.artifacts = Array.from(files.values());
       const names = fileRow.artifacts.map(file => file.name || '').filter(name => !!name);
-      for (let i=rowStart;i<rows.length;i++) {
-        if (messages[rows[i].source]?.role==='assistant') rows[i].displayedFileNames = names;
+      const images = generatedImageNames(fileRow.artifacts);
+      // Notices can precede publication by several messages. Clean only the completed group of rows.
+      for (let i = rows.length - 1; i >= rowStart; i--) {
+        const row = rows[i];
+        const role = messages[row.source].role;
+        if (role === 'assistant') row.displayedFileNames = names;
+        if (!images.size || role === 'user' || row.pending) continue;
+        if (row.notice && isImageDeliveryNotice(row.notice, images)) {
+          rows.splice(i, 1);
+        } else if (row.text && role === 'assistant') {
+          row.text = withoutImageMediaLines(row.text, images);
+          if (!row.text.trim() && !row.showActivity) rows.splice(i, 1);
+        }
       }
+      files.clear();
     }
     const group = messages.slice(start,end);
     const matchesRun = !!run?.id && group.some(m => m.role !== 'user' && m.runId === run.id);
@@ -338,14 +352,14 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
   messages.forEach((message: ToolMessage, source: number) => {
     if (message.type === 'reference') {
       finishFiles(source);
-      seenFiles.clear(); currentRun = undefined;
+      currentRun = undefined;
       rows.push({key:'message:'+message.messageId+':reference:'+message.revision,source,reference:true,showActivity:false});
       start = source+1; rowStart = rows.length;
       return;
     }
     const blocks = message.blocks ?? [];
     if (message.role === 'user' || (currentRun && message.runId && message.runId !== currentRun)) {
-      finishFiles(source); seenFiles.clear(); currentRun = undefined;
+      finishFiles(source); currentRun = undefined;
     }
     if (message.runId) { currentRun = message.runId; }
     // Older desktop versions sent raw tool output in the preview.
@@ -432,20 +446,16 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       rows.push({key:base + ':body',source,text:message.text,showActivity:false});
     }
     if (hasFiles) {
-      const fresh: Artifact[] = [];
       blocks.forEach((b: ToolBlock, i: number) => {
         if (b.type !== 'artifact') { return; }
         const id = b.artifactId || b.blockId || base + ':' + i;
-        if (!seenFiles.has(id)) { fresh.push(b); seenFiles.add(id); }
-      });
-      if (fresh.length) {
-        if (fileRow) {
-          fileRow.artifacts = (fileRow.artifacts ?? []).concat(fresh);
-        } else {
-          fileRow = { key: base + ':files', source: source, artifacts: fresh, showActivity: false };
-
+        const previous = files.get(id);
+        // Keep the first position but prefer the published block over a promoted placeholder.
+        if (!previous || replacesImagePlaceholder(previous, b)) {
+          files.set(id, b);
         }
-      }
+      });
+      if (!fileRow) fileRow = { key: base + ':files', source, showActivity: false };
     }
     if (streaming && message.role === 'assistant' && source === messages.length-1) {
       if (rows.length && rows[rows.length - 1].source === source && rows[rows.length - 1].errorText === undefined && !rows[rows.length - 1].unsupported && !rows[rows.length - 1].notice && !rows[rows.length - 1].attachment && !rows[rows.length - 1].call && rows[rows.length - 1].thought === undefined) {
