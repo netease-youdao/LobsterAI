@@ -1331,6 +1331,7 @@ interface IElectronAPI {
     }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     getSession: (
       sessionId: string,
+      options?: { awaitRecovery?: boolean },
     ) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     markSessionViewed: (
       sessionId: string,

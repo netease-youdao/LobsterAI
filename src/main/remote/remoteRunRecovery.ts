@@ -64,6 +64,7 @@ export class RemoteRunRecovery {
   private confirmStop(id: string, timeoutMs?: number): Promise<boolean> {
     const intent = this.intent(id);
     if (!intent) return Promise.resolve(false);
+    if (this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId === intent.runId) return Promise.resolve(false);
     const pending = this.stops.get(id);
     if (pending) return pending.runId === intent.runId ? pending.work : Promise.resolve(false);
     const generation = this.options.generation();
@@ -73,6 +74,7 @@ export class RemoteRunRecovery {
     const current = (): boolean => generation === this.options.generation()
       && sameActor(intent.owner, this.options.owner()) && intent.targetId === this.options.targetId()
       && this.store.remote.run(id)?.runId === intent.runId
+      && this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId !== intent.runId
       && payloadHash(this.store.remote.get(stopKey(id))) === payloadHash(intent)
       && binding === payloadHash(this.store.remote.get(`gatewayRun:${id}`))
       && guard === this.store.remote.deletionGuard(id).version;

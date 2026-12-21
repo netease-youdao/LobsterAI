@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 const unflushed = new WeakSet();
 
 export const hasUnflushedDesktopInput = agent => unflushed.has(agent.session);
+export const markUnflushedDesktopInput = agent => unflushed.add(agent.session);
 
 export async function flushDesktopInput(ctx, agent) {
   if (await ctx.get('sessions')?.flush(agent.session) !== true) return false;
@@ -92,7 +93,7 @@ export async function confirmReturnedDesktopInput(ctx, payload, inspect, analyze
       const proof = plan(events, session.inheritedEventCount);
       if (!proof || signal.aborted || agents.get(sessionId) !== agent || session.seq !== events.length
         || inbox.nextStep.length || inbox.nextTurn.length !== 1 || !isDeepStrictEqual(inbox.nextTurn[0], proof.item)) return unknown;
-      unflushed.add(session);
+      markUnflushedDesktopInput(agent);
       if (!inbox.remove(itemId)) return unknown;
       ctx.get('fileUploads')?.retirePrompt(agent, requestId);
       if (!await flushDesktopInput(ctx, agent) || signal.aborted || agents.get(sessionId) !== agent || inbox.hasPending) return unknown;

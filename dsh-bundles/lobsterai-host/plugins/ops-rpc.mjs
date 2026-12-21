@@ -683,14 +683,16 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result: { requested, status } });
           }
           case 'inspectDesktopTurn':
-            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, false, true) });
           case 'cancelDesktopTurn': {
-            if (!payload?.confirmReturnedInput) return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+            const cancel = action === 'cancelDesktopTurn';
+            if (!payload?.confirmReturnedInput && !payload?.confirmChildren) {
+              return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
+            }
             const id = payload.sessionId;
             if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { status: 'unknown' } });
             modelWrites.add(id);
             try {
-              return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+              return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
             } finally { modelWrites.delete(id); }
           }
           case 'inspectUserTerminal': {

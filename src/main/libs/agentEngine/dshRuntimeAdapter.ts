@@ -2852,8 +2852,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   async querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
     if (requestId && beforeApply && !this.isSessionActive(sessionId)) {
-      const pending = this.desktopStops.resumePending(sessionId, requestId, beforeApply);
-      if (pending) await pending;
+      const pending = this.desktopStops.observePending(sessionId, requestId, beforeApply);
+      if (pending) {
+        await pending;
+        return null; // The stop worker commits and publishes its own terminal result.
+      }
     }
     return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply, true);
   }
@@ -4766,7 +4769,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       if (turn.turnAborted && this.desktopStops.isPending(sessionId)) return;
       if (submissionEvidence && !turn.detachedForHostStop) {
         const evidence = await this.remoteEvidence.query(sessionId, requestId, undefined, false, () => turn.checkAccess?.()).catch((): null => null);
-        if (evidence && evidence.hasActiveRun !== true && isDshTerminalTurnStatus(evidence.status)) {
+        if (evidence && evidence.hasActiveRun === false && isDshTerminalTurnStatus(evidence.status)) {
           if (evidence.status === DshRemoteTurnStatus.Failed && turn.turnError) {
             this.emit('runTermination', sessionId, requestId, evidence.status, turn.turnError);
           } else {

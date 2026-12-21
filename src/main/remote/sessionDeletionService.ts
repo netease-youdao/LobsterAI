@@ -56,7 +56,18 @@ export class SessionDeletionService {
     };
     for (const sessionId of ids) {
       assertCurrentTargets();
-      const run = this.store.remote.run(sessionId);
+      let run = this.store.remote.run(sessionId);
+      if (this.reconcileSession && run?.status === RemoteRunStatus.Reconciling
+        && this.runtime.isSessionActive?.(sessionId) === false && this.store.remote.get(`runCommand:${sessionId}`) === null
+        && classifyPersistedRunBinding(this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`), run.runId)
+          === LegacyRunClassification.ActiveDshBinding) {
+        await this.reconcileSession(sessionId).catch(() => false);
+        assertCurrentTargets();
+        run = this.store.remote.run(sessionId);
+        if (run && !terminal.has(run.status) && this.store.remote.get<{ runId: string }>(`desktopStop:${sessionId}`)?.runId === run.runId) {
+          throw new Error(t('sessionDeletionStopUnconfirmed'));
+        }
+      }
       if (this.runtime.isSessionActive?.(sessionId) === true || run && !terminal.has(run.status)) {
         const confirmed = await this.runtime.cancelSessionConfirmed?.(sessionId);
         // A stop response must not mutate a replaced run or a later account generation.

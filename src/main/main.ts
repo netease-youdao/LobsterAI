@@ -12940,7 +12940,7 @@ if (!gotTheLock) {
   registerRecoveredSteers(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch, () => mainWindow?.webContents,
     { ...buildMessageEditAttachmentDeps(), discard: ids => getAttachmentStageService().discardMany(ids) });
 
-  ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string, options?: { awaitRecovery?: boolean }) => {
     try {
       try {
         await dshBootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId);
@@ -12950,7 +12950,13 @@ if (!gotTheLock) {
       const store = getCoworkStore();
       const readOnly = store.remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       // Opening history must not wait for remote transport or even a degraded local Gateway.
-      if (!readOnly && !isQuitting && !isDataMigrationRestoreInProgress) void remoteSessionCommands?.reconcileSession(sessionId).catch((): void => undefined);
+      if (!readOnly && !isQuitting && !isDataMigrationRestoreInProgress) {
+        const recovery = remoteSessionCommands?.reconcileSession(sessionId).catch(() => false);
+        if (options?.awaitRecovery === true) {
+          await recovery;
+          store.remote.assertActor(sessionId, getCurrentRemoteOwner());
+        }
+      }
       const session = store.getSession(sessionId);
       if (session) {
         console.log(
