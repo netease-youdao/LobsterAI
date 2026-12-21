@@ -6,14 +6,19 @@ import type { CoworkModelChange } from '../../../shared/cowork/modelChange';
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
-import { resolveModelChangeDisplayName } from './modelSwitchConfirm';
+import { resolveModelChangePairDisplayNames } from './modelSwitchConfirm';
 
 const ModelChangeDivider: React.FC<{
   change: CoworkModelChange;
 }> = ({ change }) => {
   const models = useSelector((state: RootState) => state.model.availableModels);
-  const previousName = resolveModelChangeDisplayName(change.previousModelRef, models, change.previousPresetId);
-  const nextName = resolveModelChangeDisplayName(change.nextModelRef, models, change.nextPresetId);
+  const { previousModelName: previousName, nextModelName: nextName } = resolveModelChangePairDisplayNames({
+    previousModelRef: change.previousModelRef,
+    nextModelRef: change.nextModelRef,
+    models,
+    previousPresetId: change.previousPresetId,
+    nextPresetId: change.nextPresetId,
+  });
   const label = i18nService.t('coworkModelChanged')
     .replace('{previous}', () => previousName)
     .replace('{next}', () => nextName);

@@ -65,6 +65,10 @@ const PROVIDER_ICON_MAP: Record<string, React.ReactNode> = {
   [ProviderName.Qianfan]:      <QianfanIcon />,
 };
 
+export function hasProviderIcon(id: string): boolean {
+  return Object.prototype.hasOwnProperty.call(PROVIDER_ICON_MAP, id);
+}
+
 export function getProviderIcon(id: string): React.ReactNode {
   return PROVIDER_ICON_MAP[id] ?? <CustomProviderIcon />;
 }
