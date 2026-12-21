@@ -256,6 +256,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     feishuVerifyFailed: '验证失败',
 
     // Cowork working directory checks
+    workspaceSessionUnavailable: '无法使用此会话的工作目录，请检查当前账号和会话状态。',
+    workspaceDirectoryInvalid: '工作目录无效，请重新选择文件夹。',
+    workspaceDirectoryMissing: '找不到文件夹，请检查磁盘连接或重新选择文件夹。',
+    workspaceDirectoryPermissionDenied: '权限不足，请检查文件夹的访问权限。',
+    workspaceDirectoryOutsideRoot: '只能浏览当前工作目录内的文件夹。',
+    workspaceDirectoryReadFailed: '无法读取文件夹，请检查工作目录后重试。',
+    workspaceCreateDocumentFailed: '无法新建文档，请检查工作目录后重试。',
     coworkWorkingDirectoryMissing:
       '工作目录不可用：{path}。外接磁盘可能未连接，或文件夹已被移动、重命名或删除。请重新连接磁盘或恢复该文件夹，或改用其他文件夹。',
     coworkWorkingDirectoryNotFolder: '所选工作目录是文件而不是文件夹：{path}。请选择其他文件夹。',
@@ -896,6 +903,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     feishuVerifyFailed: 'Verification failed',
 
     // Cowork working directory checks
+    workspaceSessionUnavailable: 'This session’s working folder is unavailable. Check your account and session.',
+    workspaceDirectoryInvalid: 'The working folder is invalid. Choose another folder.',
+    workspaceDirectoryMissing: 'Folder not found. Check the drive connection or choose another folder.',
+    workspaceDirectoryPermissionDenied: 'Access denied. Check the folder permissions.',
+    workspaceDirectoryOutsideRoot: 'Choose a folder within the current workspace.',
+    workspaceDirectoryReadFailed: 'Cannot read the folder. Check the working folder and try again.',
+    workspaceCreateDocumentFailed: 'Cannot create the document. Check the working folder and try again.',
     coworkWorkingDirectoryMissing:
       'The working folder is unavailable: {path}. An external drive may be disconnected, or the folder was moved, renamed or deleted. Reconnect the drive or restore the folder, or use a different folder.',
     coworkWorkingDirectoryNotFolder: 'The selected working folder is a file, not a folder: {path}. Choose another folder.',

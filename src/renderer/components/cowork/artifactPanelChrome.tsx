@@ -7,10 +7,7 @@ import {
   MIN_PANEL_WIDTH,
 } from '../../store/slices/artifactSlice';
 
-export const CoworkArtifactScope = {
-  Home: '__home__',
-} as const;
-export type CoworkArtifactScope = typeof CoworkArtifactScope[keyof typeof CoworkArtifactScope];
+export { CoworkArtifactScope } from '../../types/artifact';
 
 export const ARTIFACT_PANEL_TRANSITION_MS = 200;
 /** Width of the right-side panel controls (expand + toggle + right gutter) while transitioning. */

@@ -13,7 +13,7 @@ export interface LibraryFileAccessLease {
 }
 
 export class LibraryFileAccessError extends Error {
-  constructor() {
+  constructor(readonly fsCode?: string) {
     super(t('libraryFileUnavailable'));
   }
 }
@@ -70,7 +70,10 @@ export class LibraryFileAccessPolicy {
 
   private realPath(filePath: string): string {
     try { return fs.realpathSync.native(filePath); }
-    catch { return this.unavailable(); }
+    catch (error) {
+      // Preserve the system code for local diagnostics without exposing the path or error text.
+      throw new LibraryFileAccessError((error as NodeJS.ErrnoException).code);
+    }
   }
 
   private unavailable(): never {
