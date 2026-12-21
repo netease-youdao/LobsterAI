@@ -102,7 +102,7 @@ struct CloudTaskRows: View {
         let status = task.run?.status.lowercased()
         let needsAttention = task.run?.needsAttention == true
         let loading = task.run?.isRunning == true
-        let row = DrawerTimelineRowLabel(title: task.title, selected: selected) {
+        let row = DrawerTimelineRowLabel(title: task.title, selected: selected, isScheduledTask: task.isScheduledTask) {
             DrawerTaskStatusIcon(
                 loading: loading, needsAttention: needsAttention, unread: false, isActive: isActive,
                 statusLabel: needsAttention
@@ -390,6 +390,20 @@ struct CloudTaskDetailView: View {
     var isActive = true
     let usesDrawer: Bool
     let leadingAction: () -> Void
+    var scheduleTarget: String?
+    var scheduleVisible = true
+    var showSchedule: ((String) -> Void)?
+    @State private var viewingLatest = false
+    @State private var searchStopped = false
+    @State private var searchBudget = 3
+    @State private var seenCursors = Set<String>()
+    @State private var foundResult = false
+    @State private var snapshotIDs = Set<String>()
+
+    private var readingEarlierRun: Bool {
+        guard let scheduleTarget, !viewingLatest else { return false }
+        return cloud.snapshot?.run?.id != scheduleTarget
+    }
     @State private var followup = ""
     @State private var voiceInput = VoiceInputController()
     @State private var showsAttachments = false
@@ -484,7 +498,9 @@ struct CloudTaskDetailView: View {
                             .padding(.top, 6).padding(.bottom, 8)
                         }
                     if let snapshot = cloud.snapshot, snapshot.task.id == task.id {
-                        if snapshot.allowsComposing {
+                        if readingEarlierRun {
+                            scheduleNavigation(snapshot)
+                        } else if snapshot.allowsComposing {
                             followupComposer(snapshot)
                         }
                     } else if cloud.detailLoading && task.allowsComposingPreview {
@@ -631,7 +647,10 @@ struct CloudTaskDetailView: View {
             cloud.clearPreview()
         }
         .onReceive(cloud.$acceptedFollowup.compactMap { $0 }) { accepted in
-            if accepted == submittedID { resetFollowup() }
+            if accepted == submittedID {
+                if scheduleTarget != nil { viewingLatest = true }
+                resetFollowup()
+            }
             DispatchQueue.main.async { cloud.clearAcceptedFollowup() }
         }
         .onChange(of: cloud.snapshot?.canSendFollowup) { canSend in
@@ -668,7 +687,7 @@ struct CloudTaskDetailView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             guard !applicationActive else { return }
             applicationActive = true
-            if let task = cloud.openedTask { cloud.open(task) }
+            if let task = cloud.openedTask { cloud.open(task, requireFreshSnapshot: scheduleTarget != nil) }
         }
     }
 
@@ -682,7 +701,7 @@ struct CloudTaskDetailView: View {
     }
 
     private var presentedQuestion: CloudTaskSnapshot.Item? {
-        guard isActive, let question = pendingQuestion, deferredQuestion != question.questionKey,
+        guard isActive, !readingEarlierRun, let question = pendingQuestion, deferredQuestion != question.questionKey,
               taskAction == nil, !showsAttachments, !showsTurnOptions, conversationShare == nil,
               picker == nil, cloud.previewFile == nil, cloud.previewTarget == nil else { return nil }
         return question
@@ -810,6 +829,9 @@ struct CloudTaskDetailView: View {
         if let snapshot = cloud.snapshot, snapshot.task.id == task.id {
             let entries = snapshot.conversationEntries
             let lastAssistantRowByRun = snapshot.lastVisibleAssistantRowIDByRun(entries: entries, runs: cloud.previousRuns)
+            let target = scheduleTarget.flatMap { id in
+                snapshot.scheduleEntryID(runID: id, entries: entries, assistantRows: lastAssistantRowByRun)
+            }
             let hasInlineStatus: Bool = {
                 guard case .response(_, let runID, _, _)? = entries.last,
                       let run = snapshot.run, !run.isTerminal else { return false }
@@ -832,7 +854,11 @@ struct CloudTaskDetailView: View {
                 },
                 showsBottomFade: snapshot.allowsComposing,
                 waitsForInitialReveal: !entries.isEmpty,
-                spinnerGraceDelay: cloud.wasRestoredFromMemoryCache(task.id) ? 0.16 : 0
+                spinnerGraceDelay: cloud.wasRestoredFromMemoryCache(task.id) ? 0.16 : 0,
+                startsInHistory: readingEarlierRun,
+                initialEntryID: searchStopped ? nil : target,
+                onHistoryInteraction: { searchStopped = true },
+                onReturnToLatest: { viewingLatest = true }
             ) {
                 timeline(
                     snapshot,
@@ -867,6 +893,15 @@ struct CloudTaskDetailView: View {
             }
             .buttonStyle(.borderless)
             .id(task.id)
+            .task(id: searchKey(snapshot, target: target)) {
+                guard readingEarlierRun, isActive, applicationActive, !searchStopped, !cloud.detailLoading else { return }
+                if target != nil {
+                    foundResult = true
+                    if let run = scheduleTarget, cloud.turnUsage(for: run) == nil {
+                        cloud.refreshTurnUsage(for: run, taskID: task.id, runIsTerminal: true)
+                    }
+                } else if !foundResult { seekEarlierResult(snapshot) }
+            }
         } else if cloud.detailLoading {
             ConversationLoadingCurtain(spinnerGraceDelay: 0)
         } else if let error = cloud.detailError {
@@ -881,6 +916,42 @@ struct CloudTaskDetailView: View {
         } else {
             ConversationLoadingCurtain(spinnerGraceDelay: 0)
         }
+    }
+
+    @ViewBuilder private func scheduleNavigation(_ snapshot: CloudTaskSnapshot) -> some View {
+        VStack(spacing: 6) {
+            if foundResult { Text(L10n.text("cloud.schedule.followupHint")) }
+            else if searchStopped || searchBudget == 0 {
+                Text(L10n.text("cloud.schedule.notLocated"))
+                if !searchStopped && searchBudget == 0 {
+                    Button(L10n.text("cloud.schedule.searchMore")) { searchBudget = 3 }
+                }
+            } else { ProgressView() }
+            Button(L10n.text("cloud.schedule.latest")) { viewingLatest = true }.frame(minHeight: 44)
+        }.lobsterFont(size: 14).padding(.horizontal, 16)
+    }
+
+    private func searchKey(_ snapshot: CloudTaskSnapshot, target: String?) -> String? {
+        guard readingEarlierRun, isActive, applicationActive, !cloud.detailLoading, !searchStopped else { return nil }
+        return [snapshot.snapshotId, snapshot.snapshotSeq, target ?? "", String(searchBudget)].joined(separator: "/")
+    }
+
+    private func seekEarlierResult(_ snapshot: CloudTaskSnapshot) {
+        guard searchBudget > 0, cloud.openedTask?.id == snapshot.task.id else { return }
+        snapshotIDs.insert(snapshot.snapshotId)
+        guard snapshotIDs.count <= 2 else { searchStopped = true; return }
+        typealias Page = WritableKeyPath<CloudTaskSnapshot, CloudTaskSnapshot.Page>
+        let sections: [(String, Page)] = [("messages", \.messages), ("questions", \.questions),
+                                           ("artifacts", \.artifacts), ("tools", \.tools)]
+        for (path, key) in sections {
+            guard let cursor = snapshot[keyPath: key].cursor else { continue }
+            let identity = snapshot.snapshotId + "/" + path + "/" + cursor
+            guard seenCursors.insert(identity).inserted else { searchStopped = true; return }
+            if cloud.more(path, key, history: true, onFailure: { searchStopped = true }) { searchBudget -= 1 }
+            else { searchStopped = true }
+            return
+        }
+        searchStopped = true
     }
 
     private func hasImageTool(_ run: String, in snapshot: CloudTaskSnapshot) -> Bool {
@@ -903,6 +974,7 @@ struct CloudTaskDetailView: View {
                 let isRunning = run.status == "running"
                 let overrideLabel: String? = {
                     if isRunning { return nil }
+                    if run.phase == "retry_wait" { return L10n.text("cloud.schedule.retryWait") }
                     return run.status == "queued" ? (run.queueInfo?.label ?? status) : status
                 }()
                 let hasContent = isRunning && snapshot.hasVisibleRunContent(for: run)
@@ -1053,7 +1125,14 @@ struct CloudTaskDetailView: View {
                 },
                 submitRemoteTask: { text, _, attempt in sendFollowup(task, text: text, analytics: attempt) },
                 stopControl: running ? TaskComposerStopControl(isEnabled: available && !cloud.detailLoading && snapshot.run?.status != "cancelling",
-                    isStopping: snapshot.run?.status == "cancelling", action: { cloud.control(.cancel) }) : nil,
+                    isStopping: snapshot.run?.status == "cancelling", action: {
+                        guard !readingEarlierRun, cloud.snapshot?.task.id == snapshot.task.id,
+                              cloud.snapshot?.run?.id == snapshot.run?.id, cloud.snapshot?.run?.version == snapshot.run?.version else {
+                            showComposerFeedback(L10n.text("cloud.turn.changed"))
+                            return
+                        }
+                        cloud.control(.cancel)
+                    }) : nil,
                 authorizeSend: cloud.authorizeSharing, analyticsPage: "cloud_followup", showsAttachmentButton: limit > 0,
                 progressLabel: uploadStatus ?? (cloud.sending && cloud.hasPendingTurn ? L10n.text("cloud.turn.sending") : nil),
                 inlineModelChip: modelChip
@@ -1107,7 +1186,7 @@ struct CloudTaskDetailView: View {
     }
 
     private func sendFollowup(_ task: CloudTaskSummary, text: String, analytics: AnalyticsOperation) -> Bool {
-        guard uploadStatus == nil, !cloud.sending, cloud.snapshot?.task.id == task.id,
+        guard !readingEarlierRun, uploadStatus == nil, !cloud.sending, cloud.snapshot?.task.id == task.id,
               cloud.snapshot?.canSendFollowup == true else { return false }
         let draft = draftID, identity = cloud.identityGeneration, request = UUID()
         let selected = files
@@ -1309,6 +1388,7 @@ struct CloudTaskDetailView: View {
             if case .response = $0 { return true }
             return false
         })?.id
+        let cards = ScheduleCardReference.grouped(in: snapshot)
         ForEach(Array(entries.enumerated()), id: \.element.id) { entryIndex, entry in
             Group {
                 switch entry {
@@ -1396,6 +1476,15 @@ struct CloudTaskDetailView: View {
                 }
             }
             .id(entry.id)
+            if let run = entry.runId, let receipts = cards[run],
+               entryIndex + 1 == entries.count || entries[entryIndex + 1].runId != run {
+                ForEach(receipts) { card in
+                    ScheduleAgentCard(cloud: cloud, reference: card,
+                                      visible: scheduleVisible && applicationActive && isActive && !readingEarlierRun,
+                                      showSchedule: showSchedule)
+                        .remoteConversationRow()
+                }
+            }
             if let id = entry.runId, id != snapshot.run?.id,
                (entryIndex + 1 == entries.count || entries[entryIndex + 1].runId != id),
                let run = cloud.previousRuns[id] {
@@ -1603,7 +1692,7 @@ struct CloudTaskDetailView: View {
     }
 
     private func copyUserMessage(_ row: CloudTaskSnapshot.Row) {
-        let text = row.item.displayText
+        let text = ScheduleAgentDraft.untag(row.item.displayText) ?? row.item.displayText
         guard !text.isEmpty else { return }
         UIPasteboard.general.string = text
         AppAnalytics.record(.conversation, [.operation: "copy_user_message", .page: "cloud_conversation"])
@@ -1768,7 +1857,13 @@ struct CloudTaskDetailView: View {
                 .foregroundColor(LobsterTheme.Colors.accent)
                 .frame(minHeight: 44).disabled(cloud.detailLoading)
         } else if !item.displayText.isEmpty {
-            if item.role == "user" { ConversationUserMessageText(source: item.displayText) }
+            if item.role == "user", let text = ScheduleAgentDraft.untag(item.displayText) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(L10n.text("cloud.schedule.title"), systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ConversationUserMessageText(source: text)
+                }
+            } else if item.role == "user" { ConversationUserMessageText(source: item.displayText) }
             else {
                 RemoteMarkdownView(
                     source: item.displayText,

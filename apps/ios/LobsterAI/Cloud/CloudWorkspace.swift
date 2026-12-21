@@ -10,7 +10,18 @@ struct CloudAvailability: Decodable {
 }
 
 struct CloudCapabilities: Decodable {
-    struct Features: Decodable { let turnSelection, fileUpload, inputAttachmentHistory, activityTaskList, mainAgent, turnCredits, uploadTargetPolicy, activityNotifications: Bool?; var imageGeneration: Bool? }
+    struct Features: Decodable { let turnSelection, fileUpload, inputAttachmentHistory, activityTaskList, mainAgent, turnCredits, uploadTargetPolicy, activityNotifications: Bool?; var imageGeneration, scheduledTasks: Bool? }
+    var schedulePolicy: CloudSchedulePolicy?
+    var supportsScheduleAgent: Bool {
+        features.scheduledTasks == true && schedulePolicy?.supportsAgentTools == true
+    }
+
+    func scheduleTimeZone(_ zone: TimeZone = .current) -> String? {
+        guard supportsScheduleAgent else { return nil }
+        if zone.identifier == "GMT" || zone.identifier == "UTC" { return "UTC" }
+        // Never send an offset-only identifier the server cannot schedule against.
+        return zone.identifier.contains("/") ? zone.identifier : nil
+    }
     var errorContractVersions: [Int]?
     var messageProjectionVersions: [Int]?
     let protocolVersions: [Int]
@@ -152,6 +163,16 @@ struct CloudTaskSummary: Codable, Identifiable {
     var updatedAt: String?
     var latestMessagePreview: String?
     var preview: String?
+    var scheduledOrigin: Bool?
+
+    // Older servers mark automatic and manual schedule launches only on the first run.
+    fileprivate static func isScheduledRun(_ id: String?) -> Bool {
+        id?.hasPrefix("run_sch_") == true
+    }
+
+    var isScheduledTask: Bool {
+        scheduledOrigin ?? (Self.isScheduledRun(latestRunId) || Self.isScheduledRun(run?.runId))
+    }
 
     var recoveryAllowsFollowup: Bool {
         canContinue && (recoveryState == nil || recoveryState == "ready")
@@ -174,6 +195,7 @@ struct CloudTaskSummary: Codable, Identifiable {
 extension CloudTaskSummary {
     private enum CodingKeys: String, CodingKey {
         case id, title, version, canContinue, agentProfile, recoveryState, run, latestRunId, updatedAt, latestMessagePreview, preview
+        case isScheduledTask
     }
 
     init(from decoder: Decoder) throws {
@@ -187,6 +209,7 @@ extension CloudTaskSummary {
         run = try fields.decodeIfPresent(Activity.self, forKey: .run)
         runWasOmitted = !fields.contains(.run)
         latestRunId = try fields.decodeIfPresent(String.self, forKey: .latestRunId)
+        scheduledOrigin = try fields.decodeIfPresent(Bool.self, forKey: .isScheduledTask)
         updatedAt = try fields.decodeIfPresent(String.self, forKey: .updatedAt)
         latestMessagePreview = try fields.decodeIfPresent(String.self, forKey: .latestMessagePreview)
         preview = try fields.decodeIfPresent(String.self, forKey: .preview)
@@ -202,6 +225,7 @@ extension CloudTaskSummary {
         try fields.encodeIfPresent(recoveryState, forKey: .recoveryState)
         if run != nil || !runWasOmitted { try fields.encode(run, forKey: .run) }
         try fields.encodeIfPresent(latestRunId, forKey: .latestRunId)
+        try fields.encodeIfPresent(scheduledOrigin, forKey: .isScheduledTask)
         try fields.encodeIfPresent(updatedAt, forKey: .updatedAt)
         try fields.encodeIfPresent(latestMessagePreview, forKey: .latestMessagePreview)
         try fields.encodeIfPresent(preview, forKey: .preview)
@@ -212,6 +236,8 @@ extension CloudTaskSummary {
         let knownIsNewer = RemoteDecimalString.compare(known.version, version) == .orderedDescending
         var row = knownIsNewer ? known : self
         let other = knownIsNewer ? self : known
+        row.scheduledOrigin = row.scheduledOrigin ?? other.scheduledOrigin
+        if row.scheduledOrigin == nil, other.isScheduledTask { row.scheduledOrigin = true }
         if let terminal = other.run, terminal.isTerminal, let runID = terminal.runId,
            runID == (row.run?.runId ?? row.latestRunId),
            row.runWasOmitted || row.run?.isTerminal == false {
@@ -230,6 +256,13 @@ struct CloudTaskList: Decodable, TaskHistoryPage {
 struct CloudTaskSnapshot: Decodable {
     func listSummary(keeping row: CloudTaskSummary?) -> CloudTaskSummary {
         var summary = task
+        let known = row?.id == task.id ? row : nil
+        summary.scheduledOrigin = task.scheduledOrigin ?? known?.scheduledOrigin
+        if summary.scheduledOrigin == nil,
+           task.isScheduledTask || known?.isScheduledTask == true
+           || messages.items.contains(where: { CloudTaskSummary.isScheduledRun($0.runId) }) {
+            summary.scheduledOrigin = true
+        }
         summary.run = run.map { .init(status: $0.status, phase: $0.phase, runId: $0.id) }
         summary.runWasOmitted = false
         summary.preview = summary.preview ?? row?.preview
@@ -459,6 +492,7 @@ struct CloudTaskSnapshot: Decodable {
         }
         var text: String?
         var mediaOperationId: String?
+        var schedule: ScheduleAgentEnvelope?
         var modelLabel: String?
         let role, name, summary, status, fileName, prompt, outcome: String?
         let inputSummary, outputSummary, reason: String?
@@ -518,6 +552,7 @@ struct CloudInput: Codable {
     let text: String
     let assets: [Asset]
     let preferredSkills: [CloudCatalog.Skill]?
+    var scheduleTimeZone: String?
 }
 
 struct CloudTurnRequest: Codable {
@@ -731,7 +766,10 @@ final class CloudWorkspace: ObservableObject {
     private(set) var identityGeneration = UUID()
     private(set) var appliedEventSeq: String?
     private let activityStream = CloudTaskStream(activityList: true)
+    var activitySubscribed: Bool { activityStream.subscribed }
     private var activityDirty = false
+    @Published private(set) var activityRevision: UInt64 = 0
+    let taskRetired = PassthroughSubject<String, Never>()
 
     func stopActivityStream() {
         activityStream.stop()
@@ -740,7 +778,7 @@ final class CloudWorkspace: ObservableObject {
 
     func maintainActivityStream() {
         guard capabilities?.features.activityNotifications == true else { stopActivityStream(); return }
-        activityStream.onActivityChange = { [weak self] in self?.activityDirty = true }
+        activityStream.onActivityChange = { [weak self] in self?.activityDirty = true; self?.activityRevision &+= 1 }
         activityStream.maintain(task: "", afterSeq: "", origin: AppConfiguration.apiBaseURL) { completion in
             self.authorized({ api, token, headers, reply in
                 api.post(path: "/api/cloud/v1/connection-tickets", body: CloudTaskStream.TicketRequest(),
@@ -767,6 +805,7 @@ final class CloudWorkspace: ObservableObject {
     private var pending: URLSessionDataTask?
     private(set) var preferenceKey: String?
     private var user: LoginUser?
+    var scheduleOwner: String? { user.map(RemoteAuthService.ownerKey) }
     private var manualDesktop = false
 
     init(auth: RemoteAuthenticating = RemoteAuthService.shared, client: RemoteAPIClient? = nil,
@@ -1120,6 +1159,32 @@ final class CloudWorkspace: ObservableObject {
         id.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil
     }
 
+    func decideSchedule(_ reference: ScheduleCardReference, approve: Bool,
+                        completion: @escaping (Result<ScheduleAgentResult,RemoteAPIError>) -> Void) {
+        struct Decision: Encodable { let approve: Bool; let revision: String }
+        guard capabilities?.supportsScheduleAgent == true,
+              openedTask?.id == reference.task, snapshot?.task.id == reference.task,
+              snapshot?.run?.id == reference.run, snapshot?.run?.status == "succeeded",
+              snapshot?.tools.items.contains(where: { reference.matches($0) }) == true,
+              !sending, !hasPendingTurn, pendingControl == nil else {
+            completion(.failure(.invalidConfiguration))
+            return
+        }
+        let path = "/api/cloud/v1/tasks/\(reference.task)/runs/\(reference.run)/tools/\(reference.call)/schedule-confirm"
+        authorized({ api, token, headers, reply in
+            api.post(path: path, body: Decision(approve: approve, revision: reference.revision),
+                     accessToken: token, additionalHeaders: headers, completion: reply)
+        }, completion: { [weak self] (result: Result<ScheduleAgentResult,RemoteAPIError>) in
+            if case .success(let receipt) = result, let self,
+               self.snapshot?.task.id == reference.task,
+               let index = self.snapshot?.tools.items.firstIndex(where: reference.matches) {
+                // Stream/snapshot reconciliation advances the revision and event cursor together.
+                self.snapshot?.tools.items[index].schedule = ScheduleAgentEnvelope(receipt)
+            }
+            completion(result)
+        })
+    }
+
     func wasRestoredFromMemoryCache(_ taskID: String) -> Bool {
         restoredCachedTaskID == taskID
     }
@@ -1135,9 +1200,13 @@ final class CloudWorkspace: ObservableObject {
         }
     }
 
-    func open(_ task: CloudTaskSummary) {
+    func open(_ task: CloudTaskSummary, requireFreshSnapshot: Bool = false) {
         guard task.id.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil else { return }
         eventReadID = nil
+        if requireFreshSnapshot {
+            snapshot = nil
+            restoredCachedTaskID = nil
+        }
         if openedTask?.id != task.id {
             if freshlyCreatedTaskID != task.id { freshlyCreatedTaskID = nil }
             bufferedStreamEvents.removeAll()
@@ -1153,7 +1222,7 @@ final class CloudWorkspace: ObservableObject {
             cancelTurnUsageRetries()
             lastTerminalCheck = .distantPast
             clearPreview()
-            if let cached = snapshotCache[task.id],
+            if !requireFreshSnapshot, let cached = snapshotCache[task.id],
                cached.task.version == task.version,
                cached.run?.isTerminal == true,
                !cached.messages.items.isEmpty {
@@ -1300,7 +1369,11 @@ final class CloudWorkspace: ObservableObject {
 
     func recordTurnUsage(_ usage: CloudTurnUsage?, for runID: String, taskID: String, runIsTerminal: Bool) {
         guard Self.validID(runID), let valid = usage?.validated else { return }
-        if turnUsages[runID]?.status == "settled", valid.status == "pending" {
+        guard turnUsageTaskMap[runID].map({ $0 == taskID }) ?? true else { return }
+        if let scope = preferenceKey?.split(separator: "|").last {
+            guard (scope.hasPrefix("enterprise.") ? "enterprise" : "personal") == valid.billingScope else { return }
+        }
+        if turnUsages[runID]?.status == "settled", valid.status != "settled" {
             return
         }
         turnUsages[runID] = valid
@@ -1316,15 +1389,16 @@ final class CloudWorkspace: ObservableObject {
     func refreshTurnUsage(for runID: String, taskID: String, runIsTerminal: Bool, resetRetries: Bool = false) {
         guard supportsTurnCredits, Self.validID(runID), !inFlightTurnUsageRuns.contains(runID) else { return }
         struct RunTurnUsagePayload: Decodable {
-            let id: String?
+            let id, taskId: String?
             let status: String?
             let turnUsage: CloudTurnUsage?
 
-            private enum CodingKeys: String, CodingKey { case id, status, turnUsage }
+            private enum CodingKeys: String, CodingKey { case id, taskId, status, turnUsage }
 
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 id = try? c.decodeIfPresent(String.self, forKey: .id)
+                taskId = try? c.decodeIfPresent(String.self, forKey: .taskId)
                 status = try? c.decodeIfPresent(String.self, forKey: .status)
                 turnUsage = (try? c.decodeIfPresent(CloudTurnUsage.self, forKey: .turnUsage))?.validated
             }
@@ -1347,6 +1421,7 @@ final class CloudWorkspace: ObservableObject {
             guard self.identityGeneration == identity, self.turnUsageGeneration[runID] == nextGen else { return }
             switch result {
             case .success(let run):
+                guard run.id == runID, run.taskId == nil || run.taskId == taskID else { return }
                 let terminal = run.status != nil ? run.isTerminal : runIsTerminal
                 RemoteSyncDiagnostics.record("cloud_turn_usage run=\(DiagnosticLog.artifactField(runID)) status=\(DiagnosticLog.artifactField(run.turnUsage?.status)) has_amount=\(run.turnUsage?.displayCreditsUsed != nil)")
                 if let usage = run.turnUsage {
@@ -1468,6 +1543,7 @@ final class CloudWorkspace: ObservableObject {
     }
 
     func retireTask(_ id: String) {
+        taskRetired.send(id)
         snapshotCache.removeValue(forKey: id)
         snapshotCacheOrder.removeAll { $0 == id }
         clearTurnUsages(forTask: id)
@@ -1593,7 +1669,8 @@ final class CloudWorkspace: ObservableObject {
         let selected = capabilities?.features.turnSelection == true ? skills.sorted { $0.id < $1.id } : []
         let request = CloudTurnRequest(requestId: UUID().uuidString.lowercased(), catalogVersion: catalog.catalogVersion,
             executionMode: creationMode == "file_processing" ? creationMode : nil, expert: nil, model: .init(modelRef: model.modelRef, version: model.version),
-            expectedVersion: nil, input: .init(text: text, assets: assets, preferredSkills: selected.isEmpty ? nil : selected))
+            expectedVersion: nil, input: .init(text: text, assets: assets, preferredSkills: selected.isEmpty ? nil : selected,
+                scheduleTimeZone: creationMode == "standard" ? capabilities?.scheduleTimeZone() : nil))
         return submit(CloudPendingTurn(supportsImageGeneration: capabilities?.features.imageGeneration == true && creationOptions?.imageGeneration?.available == true, taskID: nil, request: request), analytics: analytics)
     }
 

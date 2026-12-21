@@ -35,7 +35,7 @@ enum L10n {
         return String(format: localized, locale: language.locale, arguments: arguments)
     }
 
-    private static func localizedValue(for key: String, language: AppLanguage) -> String {
+    static func localizedValue(for key: String, language: AppLanguage) -> String {
         let selected = bundle(for: language).localizedString(forKey: key, value: nil, table: nil)
         if selected != key { return selected }
 

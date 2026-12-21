@@ -482,6 +482,7 @@ struct AppDrawer: View {
     @Namespace private var agentDockSelectionNamespace
     @ObservedObject private var subscription = AppleIAPCoordinator.shared
     let content: HomeContent
+    var openSchedules: (() -> Void)?
     let device: RemoteDesktopDevice?
     let openDevices: () -> Void
     let currentUser: LoginUser?
@@ -723,6 +724,11 @@ struct AppDrawer: View {
         return VStack(alignment: .leading, spacing: 2) {
             ForEach(navItems) { item in
                 if item.id == "devices" {
+                    if let openSchedules {
+                        DrawerPrimaryNavRow(icon: .activitySchedule, title: L10n.text("cloud.schedule.title"),
+                                            isSelected: selectedMenuID == "schedules", action: openSchedules)
+                            .accessibilityIdentifier("drawer.menu.schedules")
+                    }
                     connectComputerNavRow(item)
                 } else {
                     // "New Task" is a quick action trigger rather than a persistent destination highlight,
@@ -1886,7 +1892,8 @@ struct AppDrawer: View {
             let row = DrawerTimelineRowLabel(
                 title: task.title,
                 selected: selected,
-                sourceIsCloud: showsSourceIcon ? true : nil
+                sourceIsCloud: showsSourceIcon ? true : nil,
+                isScheduledTask: task.isScheduledTask
             ) {
                 DrawerTaskStatusIcon(
                     loading: loading, needsAttention: needsAttention, unread: false, isActive: isActive,
@@ -2741,21 +2748,45 @@ private struct DrawerAgentDockCard: View {
 }
 
 /// Clean single-line recent task row aligned with the desktop sidebar (`AgentTaskRow`):
-/// pure typography on the left (with an optional muted source glyph in unified "All" mode),
+/// optional source and schedule glyphs share a leading slot,
 /// compact inline status indicator on the trailing edge.
 struct DrawerTimelineRowLabel<StatusIcon: View>: View {
     let title: String
     var isForked = false
     let selected: Bool
     var sourceIsCloud: Bool? = nil
+    var isScheduledTask = false
     @ViewBuilder let statusIcon: () -> StatusIcon
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.isSessionListMenuPreview) private var isPreview
 
+    @ViewBuilder private var scheduleIcon: some View {
+        if sourceIsCloud == true {
+            // Cut out the cloud behind the clock, including on selected and menu preview surfaces.
+            ZStack(alignment: .bottomTrailing) {
+                ExecutionLocationIcon(isCloud: true, size: 12.5)
+                    .frame(width: 22, height: 18, alignment: .topLeading)
+                Image(systemName: "clock.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .background(Circle().inset(by: -1).blendMode(.destinationOut))
+            }
+            .compositingGroup()
+        } else {
+            LobsterIcon(.activitySchedule, size: 16)
+        }
+    }
+
     var body: some View {
         let iconTint = selected || sourceIsCloud == nil ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.tertiaryText
         HStack(alignment: .center, spacing: 0) {
-            if let sourceIsCloud {
+            if isScheduledTask {
+                scheduleIcon
+                    .foregroundColor(selected ? LobsterTheme.Colors.titleText : LobsterTheme.Colors.secondaryText)
+                    .frame(width: 16)
+                    .padding(.trailing, 8)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(L10n.text("cloud.schedule.title")))
+            } else if let sourceIsCloud {
                 ExecutionLocationIcon(isCloud: sourceIsCloud, size: 12.5)
                     .foregroundColor(iconTint)
                     .frame(width: 16, alignment: .center)
