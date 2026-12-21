@@ -289,7 +289,7 @@ export class RemoteStore {
   private approvalLifecycle: { expire(now: number): void; close(sessionId: string, runId: string, status: string): void } | null = null;
   private advanceCheckpoint: (() => number) | null = null;
   private enabledOwner: RemoteOwner | null = null;
-  private wake: (urgent?: boolean) => void = () => undefined;
+  private wake: (urgent?: boolean, localId?: string) => void = () => undefined;
   private urgentReplyChange = false;
   private agentSummary: ((sessionId: string, owner: RemoteOwner) => RemoteAgentSummary | null) | null = null;
 
@@ -751,7 +751,10 @@ export class RemoteStore {
       DO UPDATE SET revision=excluded.revision,record_json=excluded.record_json WHERE excluded.revision>=remote_object_state.revision`)
       .run(sessionId, row.object_key, row.revision, stableJson(record));
   }
-  setWake(listener: (urgent?: boolean) => void): void { this.wake = listener; }
+  setWake(listener: (urgent?: boolean, localId?: string) => void): void { this.wake = listener; }
+  hintLiveSession(localId: string): void {
+    this.afterCommit(() => this.wake(false, localId));
+  }
   setFileTerminalBoundary(listener: NonNullable<RemoteStore['fileTerminalBoundary']>): void { this.fileTerminalBoundary = listener; }
   setFileEnvironment(environment: string): void { this.fileEnvironment = environment; }
   setArtifactProjectionResolver(resolver: NonNullable<RemoteStore['artifactProjection']>): void { this.artifactProjection = resolver; }
@@ -1582,6 +1585,7 @@ export class RemoteStore {
       if (target) this.put(`syncRunTarget:${runId}`, target.targetId);
       this.put(`runCommand:${sessionId}`, commandId);
       this.put(`runPublished:${runId}`, commandId === null);
+      this.hintLiveSession(sessionId);
       this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
     });
@@ -1746,6 +1750,7 @@ export class RemoteStore {
         this.afterCommit(() => this.fileTerminalBoundary?.(sessionId, previous.runId, userStopped));
       }
       this.put(`runHistory:${sessionId}:${previous.runId}`, this.run(sessionId));
+      this.hintLiveSession(sessionId);
       this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
     });
