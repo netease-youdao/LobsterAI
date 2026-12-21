@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0, str(repo / "scripts"))
 from expert_avatar_regression_support import prepare_offline_expert_avatars
 prepare_offline_expert_avatars(repo, root)
-paths = ['DesignSystem/LobsterHaptics.swift', 'Profile/PurchaseView.swift', 'DesignSystem/LobsterTheme.swift', 'DesignSystem/LobsterIcon.swift',
+paths = ['DesignSystem/LobsterHaptics.swift', 'Profile/PurchaseView.swift', 'Profile/AppleRefundReviewView.swift', 'DesignSystem/LobsterTheme.swift', 'DesignSystem/LobsterIcon.swift',
          'App/AppAppearanceStore.swift', 'Localization/AppLanguage.swift', 'Localization/AppLanguageStore.swift',
          'Localization/L10n.swift', 'Analytics/RLogEvent.swift']
 paths += ['Purchase/' + name for name in ['AppleIAPModels.swift', 'AppleIAPCoordinator.swift', 'AppleIAPRecoveryStore.swift', 'AppleIAPStore.swift']]

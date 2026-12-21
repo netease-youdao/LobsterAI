@@ -677,6 +677,8 @@ class WechatCheckoutUiTest {
             await("订阅套餐")
             assertNull(find("刷新"))
             assertNull(find("续费管理"))
+            assertFalse(await("我已阅读并同意").isChecked)
+            tap("我已阅读并同意")
             tap("订阅套餐")
             await("¥19.9")
             if (prechecked) {
@@ -707,10 +709,11 @@ class WechatCheckoutUiTest {
             await("隐私政策")
             if (prechecked) swipeFromLeft() else tap("返回")
             await("微信支付 ¥9.9")
+            assertTrue(await("我已阅读并同意").isChecked)
             if (prechecked) {
-                tap("我已阅读并同意")
                 tap("微信支付 ¥9.9")
             } else {
+                tap("我已阅读并同意")
                 tap("微信支付 ¥9.9")
                 await("同意授权协议")
                 val promptLinks = await("我已阅读并同意 服务协议、隐私政策、订阅服务条款、自动续费规则")
@@ -817,6 +820,8 @@ class WechatCheckoutUiTest {
                 cancellation.set("confirmed")
                 await("订阅套餐")
                 assertNull(api.savedOrder())
+                assertFalse(await("我已阅读并同意").isChecked)
+                tap("我已阅读并同意")
                 tap("订阅套餐")
                 await("微信支付 ¥19.9")
                 assertEquals(1, created)

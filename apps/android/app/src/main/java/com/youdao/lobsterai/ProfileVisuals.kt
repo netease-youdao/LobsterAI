@@ -177,7 +177,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
-    beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null,
+    beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null, onTrial: (() -> Unit)? = null,
     balance: @Composable () -> Unit) {
     val colors = drawerPalette()
     val secondaryText = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
@@ -201,7 +201,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                                 modifier = Modifier.background(if (isFreeUser) profileCanvas() else purchaseBadgeText().copy(alpha = .12f),
                                     RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 3.dp))
                         }
-                        if (isFreeUser && onPurchase != null) Text(storageText("升级解锁更多积分与权益", "Upgrade for more credits and benefits", languageCode),
+                        if (isFreeUser && onPurchase != null && onTrial == null) Text(storageText("升级解锁更多积分与权益", "Upgrade for more credits and benefits", languageCode),
                             color = colors.secondary, style = LobsterTypography.Caption)
                     }
                     onPurchase?.let { purchase ->
@@ -223,6 +223,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     balance()
                     if (onUsage != null) ProfileDisclosure(colors.tertiary)
                 }
+                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.profileCard()) {
