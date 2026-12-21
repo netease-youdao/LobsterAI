@@ -117,6 +117,55 @@ class CloudScheduleStoreTest {
         assertFalse(api.requests.contains("POST schedules/sch/resume"))
     }
 
+    @Test fun onlyUncertainTogglesShowARecoveryCardAndItStaysWhileChecking() = runBlocking {
+        val api = Fixture()
+        val store = api.open()
+        api.handler = { path, _, _ ->
+            assertEquals("schedules/sch/pause", path)
+            assertTrue(store.locked("sch"))
+            assertTrue(store.pendingNotices.isEmpty())
+            throw IOException("Response lost")
+        }
+        val failure = runCatching { store.send(ScheduleOperation.PAUSE, store.plans.single()) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        val intent = store.pendingNotices.single()
+        assertEquals(ScheduleStatus.ACTIVE, store.plans.single().status)
+        api.handler = { path, _, _ ->
+            assertEquals("schedule-requests/${intent.id}/resolve", path)
+            assertEquals(intent, store.pendingNotices.single())
+            assertTrue(intent.id in store.submitting)
+            cloudObject("resolution" to "applied", "receipt" to cloudObject("commandId" to intent.id,
+                "scheduleId" to "sch", "status" to "paused", "version" to "5"))
+        }
+        store.resolve(intent)
+        assertEquals(ScheduleStatus.PAUSED, store.plans.single().status)
+        assertFalse(store.locked("sch"))
+        assertTrue(store.pendingNotices.isEmpty())
+        assertEquals(1, api.requests.count { it == "POST schedules/sch/pause" })
+    }
+
+    @Test fun choosingAnotherRowDiscardsAnOlderResumePreview() = runBlocking {
+        plan.put("status", "paused")
+        val api = Fixture()
+        val store = api.open()
+        val first = store.plans.single()
+        val second = first.copy(id = "second", title = "Second")
+        val preview = CompletableDeferred<JSONObject>()
+        api.handler = { path, _, _ -> if (path == "schedules/preview") preview.await() else null }
+        val actions = ScheduleActions(store, ScheduleNavigation(), this) {}
+        actions.toggle(first)
+        yield()
+        assertFalse(actions.enabled(first))
+        assertTrue(actions.enabled(second))
+        actions.delete(second)
+        preview.complete(cloudObject("serverNow" to now, "fireTimes" to JSONArray().put(next), "warnings" to JSONArray()))
+        yield()
+        assertEquals(second.title, actions.confirmation?.title)
+        assertTrue(actions.confirmation?.destructive == true)
+        assertTrue(actions.enabled(first))
+        assertTrue(api.writes.isEmpty())
+    }
+
     @Test fun resumingWithReviewAndReauthorizationRequiresBothConfirmations() = runBlocking {
         plan.put("status", "blocked").put("needsReview", true).put("needsReauthorization", true)
         val api = Fixture()

@@ -407,6 +407,7 @@ internal data class SchedulePreview(val serverNow: String, val fireTimes: List<S
 internal enum class ScheduleOperation(val rawValue: String) {
     CREATE("create"), UPDATE("update"), PAUSE("pause"), RESUME("resume"), DELETE("delete"), RUN_NOW("run_now");
 
+    val isToggle get() = this == PAUSE || this == RESUME
     val path get() = if (this == RUN_NOW) "run-now" else rawValue
     val label get() = when (this) {
         CREATE -> scheduleText("创建并启用", "Create and enable")

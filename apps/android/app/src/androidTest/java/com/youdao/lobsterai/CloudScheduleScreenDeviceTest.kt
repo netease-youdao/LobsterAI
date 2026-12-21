@@ -1,5 +1,9 @@
 package com.youdao.lobsterai
 
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.imePadding
@@ -13,7 +17,11 @@ import org.junit.Rule
 import org.junit.Test
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -35,6 +43,105 @@ class CloudScheduleScreenDeviceTest {
                             compose = {}, open = open)
                     }
                 }
+            }
+        }
+    }
+
+    @Test fun listSwitchStaysVisibleAndRowsStayPutDuringPauseAndResume() {
+        val requests = LinkedBlockingQueue<String>()
+        val release = Semaphore(0)
+        fun hold(step: String) {
+            requests.add(step)
+            release.acquire()
+        }
+        val version = AtomicInteger(1)
+        val writes = CopyOnWriteArrayList<JSONObject>()
+        val zone = ZoneId.systemDefault()
+        fun plan(other: Boolean = false): JSONObject {
+            val revision = if (other) 1 else version.get()
+            val next = Instant.parse(first).plusSeconds(if (other) 3600L else 0L)
+            val localRule = cloudObject("frequency" to "daily", "timeZone" to zone.id,
+                "localTime" to next.atZone(zone).toLocalTime().toString())
+            return cloudObject("id" to if (other) "other" else "plan", "title" to if (other) "Second" else "First",
+                "version" to revision.toString(), "serverNow" to now, "rule" to localRule,
+                "status" to if (revision == 2) "paused" else "active", "nextFireAt" to next.toString().takeIf { revision != 2 })
+        }
+        withScheduleWorkspace({ path, body ->
+            when (path) {
+                "schedules" -> {
+                    if (version.get() == 2) hold("refresh")
+                    cloudObject("serverNow" to now, "items" to JSONArray().put(plan()).put(plan(other = true)))
+                }
+                "schedule-occurrences" -> cloudObject("items" to JSONArray())
+                "schedules/plan" -> plan()
+                "schedules/preview" -> {
+                    hold("preview")
+                    cloudObject("serverNow" to now, "fireTimes" to JSONArray().put(first), "warnings" to JSONArray())
+                }
+                "schedules/plan/pause", "schedules/plan/resume" -> {
+                    val command = requireNotNull(body)
+                    writes.add(command)
+                    hold(path.substringAfterLast('/'))
+                    version.incrementAndGet()
+                    plan().put("scheduleId", "plan").put("commandId", command.getString("commandId"))
+                }
+                else -> error("Unexpected schedule request $path")
+            }
+        }) { activity, ws ->
+            fun AccessibilityNodeInfo.bounds() = Rect().also { getBoundsInScreen(it) }
+            val positions = mutableMapOf<String, Rect>()
+            var initialIndicators: List<Rect>? = null
+            fun checkRows(checked: Boolean, busy: Boolean): AccessibilityNodeInfo {
+                val nodes = scheduleDeviceNodes().filter { it.isVisibleToUser }.toList()
+                fun control(title: String): AccessibilityNodeInfo {
+                    val node = checkNotNull(nodes.singleOrNull { it.isCheckable && it.contentDescription?.startsWith(title) == true }) {
+                        "Expected a visible switch for $title"
+                    }
+                    assertEquals(title, positions.getOrPut(title) { node.bounds() }, node.bounds())
+                    return node
+                }
+                val target = control("First")
+                @Suppress("DEPRECATION")
+                val isOn = if (Build.VERSION.SDK_INT >= 36) target.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE else target.isChecked
+                assertEquals(checked, isOn)
+                assertEquals(!busy, target.isEnabled)
+                assertTrue(control("Second").isEnabled)
+                // PullToRefreshBox can expose its idle indicator even before the first tap.
+                val indicators = nodes.filter {
+                    (it.className == "android.widget.ProgressBar" || it.contentDescription == L10n.source("正在加载")) &&
+                        !target.bounds().contains(it.bounds())
+                }.map { it.bounds() }
+                if (initialIndicators == null) initialIndicators = indicators
+                assertEquals("Global loading indicators changed", initialIndicators, indicators)
+                return target
+            }
+            fun checkRequest(step: String, checked: Boolean) {
+                assertEquals(step, requests.poll(10, TimeUnit.SECONDS))
+                SystemClock.sleep(500) // Keep the request pending past the delayed progress indicator.
+                val target = checkRows(checked, busy = step != "refresh")
+                if (step != "refresh") target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                release.release()
+            }
+            try {
+                show(activity, ws)
+                scheduleDeviceLabel("Second")
+                assertTrue(checkRows(checked = true, busy = false).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                checkRequest("pause", checked = true)
+                checkRequest("refresh", checked = false)
+                assertTrue(checkRows(checked = false, busy = false).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                checkRequest("preview", checked = false)
+                val confirm = scheduleText("确认恢复", "Confirm resume")
+                scheduleDeviceLabel(confirm)
+                assertEquals("1", writes.single().getString("expectedVersion"))
+                click(confirm)
+                checkRequest("resume", checked = false)
+                scheduleDeviceLabel(ScheduleStatus.ACTIVE.label + " 2")
+                checkRows(checked = true, busy = false)
+                assertEquals(2, writes.size)
+                assertEquals("2", writes.last().getString("expectedVersion"))
+                assertEquals(first, writes.last().getString("confirmedNextFireAt"))
+            } finally {
+                release.release(4)
             }
         }
     }

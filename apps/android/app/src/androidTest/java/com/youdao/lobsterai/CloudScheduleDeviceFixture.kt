@@ -53,19 +53,24 @@ internal fun withScheduleWorkspace(
     }
 }
 
+internal fun scheduleDeviceNodes(): Sequence<AccessibilityNodeInfo> {
+    val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+    if (android.os.Build.VERSION.SDK_INT >= 33) automation.clearCache()
+    fun nodes(node: AccessibilityNodeInfo?): Sequence<AccessibilityNodeInfo> = sequence {
+        if (node == null || android.os.Build.VERSION.SDK_INT < 33 && !node.refresh()) return@sequence
+        yield(node)
+        for (i in 0 until node.childCount) yieldAll(nodes(node.getChild(i)))
+    }
+    return nodes(automation.rootInActiveWindow)
+}
+
 internal fun scheduleDeviceLabel(label: String, click: Boolean = false) {
     val inst = InstrumentationRegistry.getInstrumentation()
-    fun find(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (android.os.Build.VERSION.SDK_INT < 33 && !node.refresh()) return null
-        if (node.contentDescription?.toString() == label || node.text?.toString()?.lineSequence()?.contains(label) == true) return node
-        for (i in 0 until node.childCount) find(node.getChild(i))?.let { return it }
-        return null
-    }
     val deadline = SystemClock.elapsedRealtime() + 10_000
     do {
-        if (android.os.Build.VERSION.SDK_INT >= 33) inst.uiAutomation.clearCache()
-        var node = find(inst.uiAutomation.rootInActiveWindow)
+        var node = scheduleDeviceNodes().firstOrNull {
+            it.contentDescription?.toString() == label || it.text?.toString()?.lineSequence()?.contains(label) == true
+        }
         if (node != null && !click) return
         while (node != null && !node.isClickable) node = node.parent
         if (node != null && node.isEnabled && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {

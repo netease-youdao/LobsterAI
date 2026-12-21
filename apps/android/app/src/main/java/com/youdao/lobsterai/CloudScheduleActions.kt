@@ -42,7 +42,7 @@ internal class ScheduleActions(
 
     val full get() = store.plans.size >= (store.policy?.maxSchedules ?: 20)
     val canCreate get() = store.allowsActivation && !full && !store.locked(null) && fetching == null
-    fun enabled(item: CloudSchedule) = store.canManage && fetching == null && !store.locked(item.id) &&
+    fun enabled(item: CloudSchedule) = store.canManage && fetching != item.id && !store.locked(item.id) &&
         item.status != ScheduleStatus.UNKNOWN && item.rule.frequency != ScheduleFrequency.UNKNOWN
 
     fun dismiss() {
@@ -114,7 +114,8 @@ internal class ScheduleActions(
     }
 
     private fun fetch(id: String, block: suspend (CloudSchedule) -> Unit) {
-        if (fetching != null || !store.canManage) return
+        if (fetching == id || !store.canManage) return
+        // A newer selection supersedes an older preview, without disabling unrelated rows.
         val token = ++revision
         fetching = id
         scope.launch {
@@ -134,6 +135,8 @@ internal class ScheduleActions(
     }
 
     fun delete(item: CloudSchedule) {
+        revision++
+        fetching = null
         val hint = if (item.inFlight != null) "\n" + scheduleStopHint else ""
         confirmation = ScheduleConfirmation(item.title, scheduleDeleteMessage + hint, ScheduleOperation.DELETE.label, true) {
             submit(item, ScheduleOperation.DELETE)
@@ -192,8 +195,10 @@ internal class ScheduleActions(
     private fun submit(item: CloudSchedule, operation: ScheduleOperation, body: JSONObject = JSONObject()) {
         if (!enabled(item)) return
         val token = revision
-        if (store.detailId == null && store.filter == null && order.isEmpty() &&
-            operation in setOf(ScheduleOperation.PAUSE, ScheduleOperation.RESUME)) order = store.plans.map { it.id }
+        if (store.detailId == null && store.filter == null && operation.isToggle) {
+            val ids = store.plans.map { it.id }
+            if (order.toSet() != ids.toSet()) order = ids
+        }
         scope.launch {
             try {
                 val receipt = store.send(operation, item, body)

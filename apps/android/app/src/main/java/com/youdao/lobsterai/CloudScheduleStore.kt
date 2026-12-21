@@ -213,7 +213,11 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
     var feed by mutableStateOf(SchedulePageState()); private set
     var history by mutableStateOf(SchedulePageState()); private set
     var pending by mutableStateOf(emptyList<ScheduleIntent>()); private set
-    var submitting by mutableStateOf(emptySet<String>()); private set
+    private enum class RequestPhase { SENDING, RESOLVING }
+    private var requests by mutableStateOf(emptyMap<String, RequestPhase>())
+    val submitting get() = requests.keys
+    // Switches show progress inline. Keep the recovery card mounted throughout a manual check.
+    val pendingNotices get() = pending.filterNot { it.operation.isToggle && requests[it.id] == RequestPhase.SENDING }
     var online by mutableStateOf(true)
     var visible by mutableStateOf(false); private set
     var clock by mutableStateOf<ScheduleClock?>(null); private set
@@ -333,7 +337,7 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
         filter = null
         focusedOccurrence = null
         pending = emptyList()
-        submitting = emptySet()
+        requests = emptyMap()
         needsDiscovery = false
         retryAt = 0L
         announced.clear()
@@ -617,7 +621,7 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
         val intent = ScheduleIntent.create(operation, target, command)
         // Lock synchronously, before suspending for durable storage or touching the network.
         pending += if (command.has("reauthorizationToken")) intent.redacted else intent
-        submitting += intent.id
+        requests += intent.id to RequestPhase.SENDING
         if (closedDraft?.scheduleId == target?.id) closedDraft = null
         try {
             try {
@@ -653,7 +657,7 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
             settle(identity, intent, value)
             return value
         } finally {
-            submitting -= intent.id
+            requests -= intent.id
             if (scope == identity) requestRefresh()
         }
     }
@@ -661,7 +665,7 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
     suspend fun resolve(intent: ScheduleIntent): ScheduleReceipt? {
         check(visible && supported && online && waitMs == 0L && intent in pending && intent.id !in submitting)
         val identity = checkNotNull(scope)
-        submitting += intent.id
+        requests += intent.id to RequestPhase.RESOLVING
         try {
             checkWrite(identity, intent)
             val response = source.json("schedule-requests/" + intent.id + "/resolve", intent.check)
@@ -682,7 +686,7 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
             notice = if (error is CloudFailure) error.scheduleMessage else pendingMessage
             throw error
         } finally {
-            submitting -= intent.id
+            requests -= intent.id
             if (scope == identity) requestRefresh()
         }
     }
@@ -707,7 +711,7 @@ internal class CloudScheduleStore(private val source: ScheduleSource, private va
             invalidateReads()
             removePlan(value.scheduleId)
             if (detailId == value.scheduleId) closeDetail()
-        } else if (intent.operation == ScheduleOperation.PAUSE || intent.operation == ScheduleOperation.RESUME) {
+        } else if (intent.operation.isToggle) {
             plans = plans.map { it.toggled(value, intent.operation) }.sortedWith(CloudSchedule.ordered)
             detail = detail?.toggled(value, intent.operation)
         }

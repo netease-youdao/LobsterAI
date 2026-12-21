@@ -232,7 +232,7 @@ private fun ScheduleList(
     val notice = store.notice
     val warning = store.detailFailure ?: store.failure ?: store.activationMessage
     val completed = store.completed
-    val pending = store.pending.filter { !detail || it.scheduleId == store.detailId }
+    val pending = store.pendingNotices.filter { !detail || it.scheduleId == store.detailId }
     val recovery = store.closedDraft?.takeIf { !detail || it.scheduleId == store.detailId }
     val limit = actions.full && (!detail || store.detail?.status == ScheduleStatus.FINISHED)
     val plans = remember(store.plans, store.filter, actions.order) {
@@ -356,11 +356,16 @@ internal fun ScheduleRetry(message: String, retry: () -> Unit) {
 }
 
 @Composable
-internal fun ScheduleLoading() {
+private fun showScheduleProgress(): Boolean {
     var display by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { delay(250); display = true }
+    return display
+}
+
+@Composable
+internal fun ScheduleLoading() {
     Box(Modifier.fillMaxWidth().height(52.dp), contentAlignment = Alignment.Center) {
-        if (display) LobsterActivityIndicator()
+        if (showScheduleProgress()) LobsterActivityIndicator()
     }
 }
 
@@ -420,25 +425,21 @@ private fun CloudSchedule.nextLabel(store: CloudScheduleStore, compact: Boolean)
 @Composable
 private fun SchedulePlanCard(plan: CloudSchedule, actions: ScheduleActions) {
     val store = actions.store
-    val enabled = actions.enabled(plan)
+    val busy = actions.fetching == plan.id || store.pending.any { it.scheduleId == plan.id && it.id in store.submitting }
     val flight = plan.inFlight
     Column(Modifier.fillMaxWidth().profileCard().testTag("schedule.card." + plan.id)
-        .clickable(enabled = store.online && actions.fetching == null) { actions.detail(plan.id) }
+        .clickable(enabled = store.online && !busy) { actions.detail(plan.id) }
         .padding(start = 16.dp, end = 10.dp, top = 7.dp, bottom = 4.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             LobsterIcon(LobsterIconName.Cloud, 19.dp, contentDescription = scheduleText("云端运行", "Runs in the cloud"))
             Text(plan.title, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = LobsterTypography.CardTitle)
             when {
-                actions.fetching == plan.id || store.pending.any { it.scheduleId == plan.id && it.id in store.submitting } ->
-                    LobsterActivityIndicator()
                 plan.status == ScheduleStatus.FINISHED || plan.status == ScheduleStatus.UNKNOWN -> Unit
-                plan.requiresAttention -> TextButton({ actions.detail(plan.id) }, enabled = store.online) {
+                plan.requiresAttention -> TextButton({ actions.detail(plan.id) }, enabled = store.online && !busy) {
                     Text(scheduleText("去处理", "Review"))
                 }
-                else -> Switch(checked = plan.status == ScheduleStatus.ACTIVE, onCheckedChange = { actions.toggle(plan) },
-                    enabled = enabled && (plan.status == ScheduleStatus.ACTIVE || store.allowsActivation && plan.lastOccurrence?.unknownState != true),
-                    modifier = Modifier.testTag("schedule.switch." + plan.id).semantics { contentDescription = plan.title })
+                else -> ScheduleSwitch(plan, actions, busy)
             }
         }
         plan.promptPreview?.let { Text(it, Modifier.padding(end = 6.dp), style = LobsterTypography.SecondaryBody,
@@ -453,6 +454,35 @@ private fun SchedulePlanCard(plan: CloudSchedule, actions: ScheduleActions) {
         if (flight != null && flight.waitingForAnswer && flight.canOpen) {
             TextButton({ actions.open(flight) }, enabled = store.online) { Text(flight.openLabel) }
         }
+    }
+}
+
+@Composable
+private fun ScheduleSwitch(plan: CloudSchedule, actions: ScheduleActions, busy: Boolean) {
+    val checked = plan.status == ScheduleStatus.ACTIVE
+    val progress = busy && showScheduleProgress()
+    val colors = SwitchDefaults.colors()
+    // Preserve the thumb, track and title width while waiting for the server to confirm the change.
+    Box(contentAlignment = Alignment.Center) {
+        Switch(
+            checked = checked,
+            onCheckedChange = { actions.toggle(plan) },
+            enabled = actions.enabled(plan) && (checked || actions.store.allowsActivation && plan.lastOccurrence?.unknownState != true),
+            modifier = Modifier.testTag("schedule.switch." + plan.id).semantics { contentDescription = plan.title },
+            colors = if (!busy) colors else colors.copy(
+                disabledCheckedThumbColor = colors.checkedThumbColor,
+                disabledCheckedTrackColor = colors.checkedTrackColor,
+                disabledCheckedBorderColor = colors.checkedBorderColor,
+                disabledUncheckedThumbColor = colors.uncheckedThumbColor,
+                disabledUncheckedTrackColor = colors.uncheckedTrackColor,
+                disabledUncheckedBorderColor = colors.uncheckedBorderColor,
+            ),
+        )
+        // Overlay the free end of the track. A thumb icon resizes the thumb and splits the switch's semantics.
+        if (progress) LobsterActivityIndicator(
+            Modifier.offset(x = if (checked) (-11).dp else 11.dp).size(14.dp),
+            if (checked) colors.checkedThumbColor else colors.uncheckedThumbColor,
+        )
     }
 }
 
