@@ -18,7 +18,7 @@ import { type QuestionDecisionOutcome, RemoteQuestion } from '../../shared/remot
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
 import { lookupTranslation, t } from '../i18n';
-import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type PermissionRequest } from '../libs/agentEngine/types';
+import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type CoworkSessionRecoverySnapshot, type PermissionRequest } from '../libs/agentEngine/types';
 import { inLocalGoalCommand, isGoalCommandPrompt, preparingLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
@@ -79,6 +79,8 @@ interface InputFence extends CoworkModelProjection {
 interface RecoverySnapshotDiagnostic {
   runId: string | null;
   snapshotStatus: string;
+  hasActiveRun?: boolean;
+  activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason: DshRemoteTurnUnknownReason | null;
   foreignSourceKinds: string[] | null;
 }
@@ -574,6 +576,8 @@ export class SessionCommandService {
         this.recordRecoveryDiagnostic(sessionId, {
           runId: current?.runId ?? null,
           snapshotStatus: snapshot.status,
+          hasActiveRun: snapshot.hasActiveRun,
+          activity: snapshot.activity,
           unknownReason: snapshot.unknownReason ?? null,
           foreignSourceKinds,
         });
@@ -583,6 +587,7 @@ export class SessionCommandService {
           runStatus: current?.status ?? null,
           snapshotStatus: snapshot.status,
           snapshotHasActiveRun: snapshot.hasActiveRun ?? null,
+          snapshotActivity: snapshot.activity ?? null,
           snapshotUnknownReason: snapshot.unknownReason ?? null,
           snapshotForeignSourceKinds: foreignSourceKinds,
           gatewayRunIdMatched: Boolean(gatewayRunId && snapshot.runId === gatewayRunId),
@@ -596,7 +601,7 @@ export class SessionCommandService {
     }
   }
 
-  private logRecoveryBlocked(sessionId: string, action: 'submit' | 'patchConfiguration'): void {
+  private recoveryBlockedMessage(sessionId: string, action: 'submit' | 'patchConfiguration'): string {
     const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
     const run = this.store.remote.run(sessionId);
     const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string }>(`gatewayRun:${sessionId}`);
@@ -628,9 +633,14 @@ export class SessionCommandService {
       dispatchOrigin: dispatch?.origin ?? null,
       dispatchPhase: dispatch?.phase ?? null,
       snapshotStatus: matchedDiagnostic?.snapshotStatus ?? null,
+      snapshotHasActiveRun: matchedDiagnostic?.hasActiveRun ?? null,
+      snapshotActivity: matchedDiagnostic?.activity ?? null,
       snapshotUnknownReason: matchedDiagnostic?.unknownReason ?? null,
       snapshotForeignSourceKinds: matchedDiagnostic?.foreignSourceKinds ?? null,
     });
+    if (fence) return t('remoteSessionRecoveryRequired');
+    if (action === 'submit' && matchedDiagnostic?.hasActiveRun && terminal.has(matchedDiagnostic.snapshotStatus)) return t('remoteTurnStillActive');
+    return t('remoteTurnRecoveryRequired');
   }
 
   /** Only a new-format fence written before the real dispatch boundary proves no RPC was sent. */
@@ -723,8 +733,7 @@ export class SessionCommandService {
     const run = this.store.remote.run(sessionId);
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId) || preparingLocalGoalCommand(sessionId) || this.runtime.isSessionActive?.(sessionId)) throw new RemoteInputError(RemoteInputReason.Busy);
     if (this.store.remote.get(`inputFence:${sessionId}`) || run?.status === 'reconciling') {
-      this.logRecoveryBlocked(sessionId, 'patchConfiguration');
-      const error = new RemoteInputError(RemoteInputReason.Busy); error.message = t('remoteSessionRecoveryRequired'); throw error;
+      const error = new RemoteInputError(RemoteInputReason.Busy); error.message = this.recoveryBlockedMessage(sessionId, 'patchConfiguration'); throw error;
     }
     if (run && !terminal.has(run.status)) throw new RemoteInputError(RemoteInputReason.Busy);
     const token = randomUUID(); this.configurationLane.set(sessionId, token);
@@ -878,8 +887,7 @@ export class SessionCommandService {
           return { success: false, error: t('dshStopAwaitingConfirmation'), recoveryRequired: true };
         }
         if (this.store.remote.get(`inputFence:${id}`) || status === RemoteRunStatus.Reconciling) {
-          this.logRecoveryBlocked(id, 'submit');
-          return { success: false, error: t('remoteSessionRecoveryRequired'), recoveryRequired: true };
+          return { success: false, error: this.recoveryBlockedMessage(id, 'submit'), recoveryRequired: true };
         }
         if (closing && (!closing.current() || status !== RemoteRunStatus.Succeeded)) return busy();
         if (preparingLocalGoalCommand(id) || this.runtime.isSessionActive?.(id)) return busy();

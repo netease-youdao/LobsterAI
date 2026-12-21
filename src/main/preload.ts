@@ -1093,6 +1093,14 @@ contextBridge.exposeInMainWorld('electron', {
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.RenameSession, options),
     continueLegacySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.ContinueLegacySession, id, token),
+    listRecoveredSteers: (id: string) => ipcRenderer.invoke(CoworkIpcChannel.ListRecoveredSteers, id),
+    prepareRecoveredSteer: (sessionId: string, id: string) => ipcRenderer.invoke(CoworkIpcChannel.PrepareRecoveredSteer, sessionId, id),
+    deleteRecoveredSteer: (sessionId: string, id: string) => ipcRenderer.invoke(CoworkIpcChannel.DeleteRecoveredSteer, sessionId, id),
+    onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, id: string, clientIds: string[]) => callback(id, clientIds);
+      ipcRenderer.on(CoworkIpcChannel.RecoveredSteersChanged, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.RecoveredSteersChanged, handler);
+    },
     createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
     forkSession: (options: {
       sessionId: string;

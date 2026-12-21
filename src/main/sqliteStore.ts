@@ -23,6 +23,7 @@ import { withTrustedAgentWrite } from './agentOwnership';
 import { DB_FILENAME } from './appConstants';
 import { initializeLibraryTables } from './library/libraryMigrations';
 import { repairForkedSessionToolUseIds } from './libs/coworkForkToolUseIds';
+import { ensureRecoveredSteersTable } from './libs/dsh/dshRecoveredSteers';
 import { ensureTranscriptPageIndexes } from './libs/dsh/dshTranscriptPageRows';
 import { ensureLocalDshSessionBindingsTable } from './libs/dsh/localDshSessionBindingStore';
 import { migrateAgentCollaboration } from './migration/agentCollaborationMigration';
@@ -210,6 +211,7 @@ export class SqliteStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id);
     `);
+    ensureRecoveredSteersTable(this.db);
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cowork_session_capsules (

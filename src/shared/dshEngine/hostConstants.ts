@@ -145,6 +145,7 @@ export const DshOpsAction = {
   InspectUserTerminal: 'inspectUserTerminal',
   InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
+  RecoverDesktopSteers: 'recoverDesktopSteers',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',

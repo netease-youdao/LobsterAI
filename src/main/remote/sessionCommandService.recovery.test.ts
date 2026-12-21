@@ -826,6 +826,24 @@ it('Tier 2 preserves fail-closed barriers for mobile commands, non-idle hosts, i
   expect(fSwitch.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
 });
 
+it('distinguishes a failed turn with pending work from model configuration recovery and reports only counts', async () => {
+  const f = fixture();
+  f.pendingRun();
+  const activity = { nextStep: 2, nextTurn: 1, children: 0, linkedSteps: 0 };
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'failed', hasActiveRun: true, activity }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const send = vi.fn();
+    const blocked = await f.service.submit({ sessionId: 'task' }, false, send);
+    expect(blocked.recoveryRequired).toBe(true);
+    expect(blocked.error).toMatch(/待处理|pending/i);
+    expect(blocked.error).not.toMatch(/模型|model/i);
+    expect(send).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('[SessionCommand] Blocked by pending recovery',
+      expect.objectContaining({ snapshotHasActiveRun: true, snapshotStatus: 'failed', snapshotActivity: activity }));
+  } finally { warn.mockRestore(); }
+});
+
 it('forwards unknownReason diagnostics through DshRemoteTurnEvidence into blocked recovery warnings and clears them on settlement', async () => {
   const f = fixture();
   const run = f.remote.beginRun('task', 'diag-run');

@@ -411,6 +411,7 @@ function buildResolvedProfile(
     const preserveCatalogCompat = Boolean(
       reusingCatalogProvider && catalogModel && !rawBaseURL && !hasExplicitModelBaseUrl,
     );
+    const route = { provider, model: modelId };
     const compat = resolveModelCompat(
       modelApi,
       modelBaseUrl,
@@ -418,10 +419,10 @@ function buildResolvedProfile(
       rawModel.compat,
       api,
       catalogCompat,
-      { provider, model: modelId },
+      route,
       preserveCatalogCompat,
     );
-    const catalogExtras = extractCatalogModelExtras(catalogModel);
+    const catalogExtras = extractCatalogModelExtras(catalogModel, route);
     const thinkingLevelMap = resolveModelThinkingLevelMap(rawModel, reasoning, catalogModel);
     if (hasVerifiedModelThinkingLevels(rawModel, reasoning, catalogModel)) {
       verifiedThinkingModels.add(modelId);

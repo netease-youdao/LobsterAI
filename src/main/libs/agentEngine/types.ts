@@ -282,6 +282,7 @@ export interface CoworkSessionRecoverySnapshot {
   sessionKey: string;
   runId?: string;
   hasActiveRun?: boolean;
+  activity?: { nextStep?: number; nextTurn?: number; linkedSteps?: number; children?: number; agentRunning?: boolean };
   status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
   unknownReason?: DshRemoteTurnUnknownReason;
   foreignSourceKinds?: string[];

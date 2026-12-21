@@ -243,6 +243,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   // Require both native next-step admission and consumption in the owned turn.
   const stepSteers = new Map();
   const claimedSteers = new Set();
+  const admissions = new Set();
+  const duplicateSteers = new Set();
+  const deliveredSteers = new Set();
+  const discardedSteers = [];
   let onlyLinkedSteps = true;
   let lastTurn;
   let ambiguousChildren = false;
@@ -491,10 +495,21 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
         if (typeof message?.id === 'string') {
           queuedSettlements.delete(message.id);
           queuedRelays.delete(message.id);
+          // DSH also clears the pending inbox when disposing an idle agent.
+          // A post-terminal discard has no user/message. Preserve the original
+          // content for a previous desktop that died before it could save it.
+          if (data.outcome === 'canceled' && !data.inserted.length && data.target === 'next-step' && openTurn === null
+            && stepSteers.has(message.id) && stepSteers.get(message.id) === sourceId(message)) {
+            discardedSteers.push({ id: message.id, rpcId: sourceId(message), content: message.content });
+          }
           if (data.outcome) stepSteers.delete(message.id);
         }
       }
       for (const message of data.inserted) {
+        if (linkedSteers.has(sourceId(message))) {
+          if (admissions.has(sourceId(message))) duplicateSteers.add(sourceId(message));
+          admissions.add(sourceId(message));
+        }
         if (data.target === 'next-step' && openTurn !== null && ownedTurn === openTurn && hasMessageId(message)
           && message.source?.kind === 'user' && linkedSteers.has(sourceId(message)) && !inheritedIds.has(message.id)) {
           stepSteers.set(message.id, sourceId(message));
@@ -513,6 +528,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
       if (data.inserted.some(owns)) { accepted = true; status = 'queued'; unknownReason = undefined; unknownForeignSources = undefined; }
     } else if (type === 'user/message') {
+      if (linkedSteers.has(sourceId(data))) deliveredSteers.add(sourceId(data));
       if (!inherited && !inheritedIds.has(data.id) && !planNotices.has(data.id)
         && matchesPlanNotice(data, stepPlanMode)) {
         stepPlanMode = undefined;
@@ -537,6 +553,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       openTurn = data.turn;
       lastTurn = openTurn;
       stepSteers.clear();
+      discardedSteers.length = 0;
       claimedSteers.clear();
       onlyLinkedSteps = true;
       policyNoticeInTurn = false;
@@ -632,6 +649,30 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     && ownedTurn !== null && ownedTurn === openTurn && !activeChildren.size && queued.length === 0;
   const stoppedNotices = desktopStop && onlyStoppedNotices(queued);
   const finalStatus = localTurn ? 'running' : status;
+  // A failed parent can leave a next-step input behind indefinitely. Only a
+  // consumed root and the last, closed turn can prove that it was never used.
+  const failedTurn = ['failed', 'interrupted', CANCELLED].includes(finalStatus);
+  const closed = accepted && consumedOwnMessage && openTurn === null && ownedTurn !== null && ownedTurn === lastTurn
+    && !ambiguousChildren && !foreignInput && (!sharedTurn || localSteps) && !queues['next-turn'].length
+    && !activeChildren.size && !queuedSettlements.size && !queuedRelays.size && !pendingCalls.size
+    && !registeredJobs.size && !claimedSteers.size && !pendingPolicyMessages.size
+    && (failedTurn || finalStatus === 'succeeded');
+  const passive = item => hasMessageId(item) && !inheritedIds.has(item.id) && !claimedMessages.has(item.id)
+    && (matchesPlanNotice(item, planNotices.get(item.id)?.active)
+      || matchesPolicyNotice(item, policyNotices.get(item.id)?.text)
+      || matchesJobNotice(item, jobNotices.get(item.id))
+      || ['working-directory', 'skill-catalog', 'model-selection', 'tool-jobs'].includes(item.source?.kind)
+        && attestedContext(item, passiveIds, originalInputs));
+  const unused = item => !duplicateSteers.has(item.rpcId) && !deliveredSteers.has(item.rpcId) && !claimedMessages.has(item.id);
+  const stranded = [];
+  const recoverable = closed && new Set(queued.map(item => item.id)).size === queued.length && queued.every(item => {
+    if (passive(item)) return true;
+    const rpcId = sourceId(item);
+    if (!failedTurn || !rpcId || item.source.kind !== 'user' || stepSteers.get(item.id) !== rpcId || !unused({ id: item.id, rpcId })) return false;
+    stranded.push({ id: item.id, rpcId, content: item.content });
+    return true;
+  });
+  const passiveOnly = recoverable && queued.length > 0 && !stranded.length;
   const resolvedUnknownReason = finalStatus === UNKNOWN
     ? (unknownReason ?? (!accepted ? REMOTE_TURN_UNKNOWN_REASON.NotAccepted : undefined))
     : undefined;
@@ -640,7 +681,12 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     : desktopStop && finalStatus === 'running' && openTurn === ownedTurn && foreignInput && turnForeignSources.size
       ? [...turnForeignSources] : undefined;
   return { status: finalStatus, accepted, ...(resolvedUnknownReason ? { unknownReason: resolvedUnknownReason } : {}), ...(resolvedForeignSources ? { foreignSourceKinds: resolvedForeignSources } : {}), ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
-    hasActiveRun: openTurn !== null || queued.length > 0 || activeChildren.size > 0,
+    hasActiveRun: openTurn !== null || queued.length > 0 && !passiveOnly || activeChildren.size > 0,
+    ...(queued.length || activeChildren.size ? { activity: { nextTurn: queues['next-turn'].length,
+      nextStep: queues['next-step'].length, children: activeChildren.size, linkedSteps: recoverable ? stranded.length : 0 } } : {}),
+    ...(recoverable && queued.length ? { _closedQueue: queued } : {}),
+    ...(recoverable && stranded.length ? { stranded } : {}),
+    ...(failedTurn && recoverable && discardedSteers.length ? { discardedSteers: discardedSteers.filter(unused) } : {}),
     canCancel: (localTurn || !restrictedNotice && !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
       && (!activeChildren.size || mayCancelChildren && ![...activeChildren].some(id => externalChildren.has(id))),
     cancellableChildren: mayCancelChildren ? [...activeChildren].filter(id => !externalChildren.has(id)) : [],
@@ -766,8 +812,8 @@ async function allChildrenEnded(ctx, parentId, childIds, desktopStop = false, de
 }
 
 function stripInternal(evidence) {
-  if (!evidence || (!evidence._pendingChildren && !evidence._parentTerminal && !evidence._mayRepair && !evidence._stoppedNotices)) return evidence;
-  const { _pendingChildren, _parentTerminal, _mayRepair, _stoppedNotices, ...clean } = evidence;
+  if (!evidence || (!evidence._pendingChildren && !evidence._parentTerminal && !evidence._mayRepair && !evidence._stoppedNotices && !evidence._closedQueue)) return evidence;
+  const { _pendingChildren, _parentTerminal, _mayRepair, _stoppedNotices, _closedQueue, ...clean } = evidence;
   return clean;
 }
 
@@ -868,6 +914,75 @@ function recoverCompletedStop(events, inheritedCount, payload, evidence, cancel)
   return { status: 'succeeded', turn: evidence.turn, accepted: true, hasActiveRun: false, canCancel: false, recoveredCompletedCua: true };
 }
 
+function matchesClosedQueue(agent, evidence) {
+  return agent.status === 'idle' && agent.inbox?.nextTurn?.length === 0
+    && JSON.stringify(agent.inbox.nextStep) === JSON.stringify(evidence._closedQueue);
+}
+
+// The desktop has either reserved these drafts or recorded an explicit stop.
+// Re-read without the replay cache under exclusive ownership. Never wake a
+// cold agent, cancel a turn, or change a next-turn input.
+export async function recoverDesktopSteers(ctx, payload) {
+  const { sessionId, requestId, localSteerIds, expected } = payload ?? {};
+  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId
+    || !Array.isArray(expected) || !expected.length || !Array.isArray(localSteerIds)
+    || expected.some(item => !item?.id || !item.rpcId || !localSteerIds.includes(item.rpcId) || !Array.isArray(item.content))) return false;
+  const sessions = ctx.get('sessions');
+  const agents = ctx.get('agents');
+  const agent = agents?.get(sessionId);
+  const plan = (events, inherited) => {
+    if (!events.length || !Number.isSafeInteger(inherited) || inherited < 0 || inherited > events.length
+      || !events.every((row, index) => row.seq === index) || !Number.isFinite(events.at(-1).time)) return;
+    const inspect = rows => inspectRemoteTurn(rows, inherited, requestId, undefined, undefined, localSteerIds);
+    const proof = inspect(events);
+    // A lost reply or a crash between two live removals can leave all or part
+    // of a prepared batch already discarded. Require each durable receipt.
+    const pending = expected.filter(item => !proof.discardedSteers?.some(row => JSON.stringify(row) === JSON.stringify(item)));
+    if (JSON.stringify(proof.stranded ?? []) !== JSON.stringify(pending)) return;
+    const changes = [];
+    for (const item of [...pending].reverse()) {
+      const start = proof._closedQueue.findIndex(message => message.id === item.id);
+      changes.push({ type: 'agent/inbox/spliced', seq: events.length + changes.length, time: events.at(-1).time,
+        data: { target: 'next-step', start, inserted: [], removedCount: 1, outcome: 'canceled' } });
+    }
+    const after = inspect(events.concat(changes));
+    if (after.hasActiveRun !== false || after.status !== proof.status ||
+      !expected.every(item => after.discardedSteers?.some(row => row.id === item.id && row.rpcId === item.rpcId))) return;
+    return { proof, changes, pending };
+  };
+  if (agent) {
+    if (agent.status !== 'idle' || !agent.runMaintenance || !sessions?.flush) return false;
+    return agent.runMaintenance(async signal => {
+      const seq = agent.session.seq;
+      const events = agent.session.snapshotEvents(0);
+      if (seq !== events.length) return false;
+      const batch = plan(events, agent.session.inheritedEventCount);
+      if (!batch || signal.aborted || agents.get(sessionId) !== agent || agent.session.seq !== seq
+        || (batch.proof._closedQueue ? !matchesClosedQueue(agent, batch.proof) : agent.inbox.hasPending)) return false;
+      for (const item of [...batch.pending].reverse()) {
+        if (!agent.inbox.remove(item.id)) return false;
+        ctx.get('fileUploads')?.retirePrompt(agent, item.rpcId);
+      }
+      return await sessions.flush(agent.session) === true && !signal.aborted && agents.get(sessionId) === agent;
+    });
+  }
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence || !sessions || !agents) return false;
+  const handle = await persistence.open(sessionId, 'write');
+  try {
+    const { events } = await handle.read(0);
+    if (handle.id !== sessionId || handle.access !== 'write' || sessions.get(sessionId) || agents.get(sessionId)
+      || handle.state?.tornTruncateTo !== undefined || handle.state?.recoveredTail?.length) return false;
+    const batch = plan(events, handle.inheritedEventCount);
+    if (!batch) return false;
+    if (batch.changes.length) await handle.append(batch.changes);
+    await handle.flush();
+    return true;
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.InvalidPayload };
@@ -933,7 +1048,11 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       if (evidence.interactionOwned && payload.interaction?.childId) {
         evidence.interactionOwned = originalChild(ctx.get('agents')?.get(payload.interaction.childId), sessionId, { interaction: payload.interaction })?.active === true;
       }
-      return agent.status === 'running' || agent.inbox?.hasPending ? { ...evidence, hasActiveRun: true } : evidence;
+      if (agent.status === 'running' || (evidence._closedQueue ? !matchesClosedQueue(agent, evidence) : agent.inbox?.hasPending)) {
+        return { ...evidence, hasActiveRun: true, stranded: undefined, discardedSteers: undefined,
+          activity: { ...evidence.activity, agentRunning: agent.status === 'running' } };
+      }
+      return evidence;
     };
     let evidence = inspect();
     if (evidence._stoppedNotices && agent.status === 'idle') {
@@ -951,7 +1070,7 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       }
       return stripInternal(inspect());
     }
-    if (desktopStop && cancel && evidence.accepted && Array.isArray(payload.localSteerIds) && agent.inbox) {
+    if (desktopStop && cancel && evidence.accepted && evidence.status === 'running' && Array.isArray(payload.localSteerIds) && agent.inbox) {
       const linked = new Set(payload.localSteerIds);
       for (const item of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
         if (item.source?.kind === 'user' && linked.has(item.source.rpcId)) agent.inbox.remove(item.id);
