@@ -68,7 +68,7 @@ interface DeliveryCheckpoint extends DeliveryScope {
   directories: Array<Omit<DeliveryBaseline['directories'][number], 'existingNames'> & { existingNames: string[] }>;
 }
 const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted]);
-const DeliveryTool = { Write: 'write', Result: 'tool_result', Call: 'tool_use' } as const;
+const DeliveryTool = { Write: 'write', Edit: 'edit', Result: 'tool_result', Call: 'tool_use' } as const;
 
 function canCollect(run: RemoteRun, entry: PendingRun): boolean {
   return run.status === RemoteRunStatus.Succeeded || (run.status === RemoteRunStatus.Cancelled && entry.userStopped === true);
@@ -420,18 +420,24 @@ export class RemoteDeliveredFileSync {
     return row.matches === 2;
   }
 
-  private writtenEntry(messages: DeliveryMessage[], filePath: string, cwd?: string) {
+  private completedMutation(messages: DeliveryMessage[], filePath: string, cwd: string | undefined,
+    tool: typeof DeliveryTool.Write | typeof DeliveryTool.Edit) {
     const call = messages.find(message => {
-      if (message.type !== DeliveryTool.Call || message.metadata.toolName !== DeliveryTool.Write) return false;
+      if (message.type !== DeliveryTool.Call || message.metadata.toolName !== tool) return false;
       const input = message.metadata.toolInput as { file_path?: unknown; content?: unknown } | undefined;
-      if (typeof input?.file_path !== 'string' || typeof input.content !== 'string') return false;
+      if (typeof input?.file_path !== 'string' || (tool === DeliveryTool.Write && typeof input.content !== 'string')) return false;
       return input.file_path === filePath || !!cwd && !path.isAbsolute(input.file_path) && path.resolve(cwd, input.file_path) === filePath;
     });
-    if (!call || typeof call.metadata.toolUseId !== 'string') return;
+    if (!call || typeof call.metadata.toolUseId !== 'string' || !call.metadata.toolUseId) return;
     const result = messages.find(message =>
-      message.type === DeliveryTool.Result && message.metadata.toolUseId === call.metadata.toolUseId &&
-      message.metadata.isFinal === true && replyToolState(message.type, message.metadata) === RemoteRunStatus.Succeeded);
-    if (!result) return;
+      message.type === DeliveryTool.Result && message.metadata.toolUseId === call.metadata.toolUseId);
+    if (result && completedToolEvidence(result)) return { call, result };
+  }
+
+  private writtenEntry(messages: DeliveryMessage[], filePath: string, cwd?: string) {
+    const mutation = this.completedMutation(messages, filePath, cwd, DeliveryTool.Write);
+    if (!mutation) return;
+    const { call, result } = mutation;
     const content = (call.metadata.toolInput as { content: string }).content;
     return { call, result, content, digest: createHash('sha256').update(content).digest('hex') };
   }
@@ -617,6 +623,11 @@ export class RemoteDeliveredFileSync {
         const proof = verifiedWrite ? PartialDeliveryProof.Written : output ? PartialDeliveryProof.Produced
           : parentCurrent ? PartialDeliveryProof.Attachment : undefined;
         const partial = proof && !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep));
+        // A nested file has no per-file baseline. Only an exact successful edit can
+        // use its modification time instead of creation time in an inventoried root.
+        const edit = !entry.userStopped && !explicitMedia && !verifiedWrite && !output && !ledgerReceipt
+          && entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep) && path.dirname(filePath) !== dir.path)
+          ? this.completedMutation(messages, filePath, entry.cwd, DeliveryTool.Edit) : undefined;
         let usedWitness = false;
         let usedLedger = false;
         let resumed: { digest: string; current: () => boolean } | undefined;
@@ -629,6 +640,7 @@ export class RemoteDeliveredFileSync {
           && this.declarationCurrent(sessionId, run.runId, final)
           && (!partial || !this.claimedByAnotherTask(sessionId, filePath))
           && (!parentCurrent || parentCurrent())
+          && (!edit || (!this.claimedByAnotherTask(sessionId, filePath) && this.toolOutputCurrent(sessionId, edit.call, edit.result)))
           && (!verifiedWrite || this.toolOutputCurrent(sessionId, verifiedWrite.call, verifiedWrite.result))
           && (!output || this.toolOutputCurrent(sessionId, output.call, output.result, output.renderContent));
         const linkAttachments = (): void => {
@@ -676,7 +688,7 @@ export class RemoteDeliveredFileSync {
           }
           if (!receipt && (explicitMedia || producedFile || output)) {
             receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia || continuedWebsite && !!verifiedWrite,
-              reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile ? 'written' : 'created', proof);
+              reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile || edit ? 'written' : 'created', proof);
           }
           if (!receipt && canResume) {
             history ??= this.deliveryHistory(sessionId, entry);
@@ -747,7 +759,9 @@ export class RemoteDeliveredFileSync {
           if (usedWitness && (!witness?.sha256 || snapshot.sha256 !== witness.sha256)) {
             unavailable(RemoteFileReason.Source); continue;
           }
-          if (verifiedWrite && (entry.userStopped || partial || continuedWebsite) && snapshot.sha256 !== verifiedWrite.digest) {
+          // A verified edit receipt covers the final bytes even if write produced an earlier draft.
+          const sealedEdit = usedLedger && ledgerReceipt?.sourceKind === DeliveryReceiptSource.HookEdit;
+          if (!sealedEdit && verifiedWrite && (entry.userStopped || partial || continuedWebsite) && snapshot.sha256 !== verifiedWrite.digest) {
             unavailable(RemoteFileReason.Source);
             remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'WRITE_CONTENT_CHANGED' }); continue;
           }
