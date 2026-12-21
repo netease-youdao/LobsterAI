@@ -32,6 +32,19 @@ test('plan selection and checkout use the same themed Android check circle', () 
   }
 });
 
+test('the About You icon uses the settings foreground for both filled paths in each theme', () => {
+  const read = path => readFileSync(new URL('../entry/src/main/resources/' + path, import.meta.url), 'utf8');
+  const paths = [];
+  for (const theme of ['base', 'dark']) {
+    const colors = JSON.parse(read(theme + '/element/color.json')).color;
+    const ink = colors.find(color => color.name === 'ink').value;
+    const icon = read(theme + '/media/settings_user.svg');
+    assert.deepEqual(Array.from(icon.matchAll(/fill="([^"]+)"/g), match => match[1]), [ink, ink]);
+    paths.push(Array.from(icon.matchAll(/<path d="([^"]+)"/g), match => match[1]));
+  }
+  assert.deepEqual(paths[0], paths[1]);
+});
+
 test('the directory keeps the Android pin and clear silhouettes filled in both themes', () => {
   const asset=(theme,file)=>readFileSync(new URL('../entry/src/main/resources/'+theme+'/media/'+file+'.svg',import.meta.url),'utf8');
   const paths=svg=>Array.from(svg.matchAll(/<path d="([^"]+)"/g),m=>m[1]);
