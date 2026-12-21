@@ -648,8 +648,8 @@ struct AgentSettings {
         Column({space:10}) {
           Row({space:10}) {
             if (this.savedOverview && !this.isSaving()) {
-              Image($r('app.media.device_check_circle_filled')).width(16.8).height(16.8)
-                .colorFilter(iconTint($r('app.color.history_success'))).accessibilityLevel('no')
+              Image($r('app.media.feedback_check_circle')).width(16.8).height(16.8)
+                .accessibilityLevel('no')
               Text(this.tr('设置已保存')).id('settings-saved').fontSize(14).lineHeight('20fp').layoutWeight(1)
             } else if (this.isSaving() || this.busy) {
               ActivityIndicator({diameter:16})

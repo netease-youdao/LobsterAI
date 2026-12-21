@@ -320,7 +320,7 @@ struct ReplyContent {
       Row({space:12}) {
         Stack() {
           Rect().width(40).height(40).radius(10).foregroundColor($r('app.color.file_table')).opacity(0.14)
-          Image($r('app.media.attachment_table')).width(23.1).height(23.1).colorFilter(iconTint($r('app.color.file_table')))
+          Image($r('app.media.attachment_table')).width(23.1).height(23.1)
         }.width(40).height(40)
         Column({space:2}) {
           Text(this.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))

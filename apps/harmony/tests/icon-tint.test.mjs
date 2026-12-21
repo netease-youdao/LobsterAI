@@ -49,6 +49,32 @@ test('About You and Connect Computer filled icons use the foreground color in ea
   }
 });
 
+test('filled controls have visible theme colors even when the platform skips the image filter', () => {
+  const read = path => readFileSync(new URL('../entry/src/main/' + path, import.meta.url), 'utf8');
+  const tokens = {
+    composer_attachment_remove: 'supporting_icon',
+    feedback_check_circle: 'history_success',
+    drawer_filter_active: 'drawer_account_accent',
+    permission_folder: 'ink',
+    permission_command_line: 'ink',
+    profile_appearance: 'ink',
+    activity_agent: 'process_text',
+    send: 'primary_action_text',
+    send_disabled: 'disabled_arrow'
+  };
+  const composer = read('ets/components/HomeComposer.ets');
+  assert.match(composer, /Image\(\$r\('app\.media\.composer_attachment_remove'\)\)/);
+  for (const theme of ['base', 'dark']) {
+    const palette = JSON.parse(read('resources/' + theme + '/element/color.json')).color;
+    for (const [name, token] of Object.entries(tokens)) {
+      const tint = palette.find(entry => entry.name === token).value;
+      const svg = read('resources/' + theme + '/media/' + name + '.svg');
+      const paints = Array.from(svg.matchAll(/(?:fill|stroke)="(?!none)([^"]+)"/g), match => match[1]);
+      assert.deepEqual([...new Set(paints)], [tint], theme + '/' + name);
+    }
+  }
+});
+
 test('the directory keeps the Android pin and clear silhouettes filled in both themes', () => {
   const asset=(theme,file)=>readFileSync(new URL('../entry/src/main/resources/'+theme+'/media/'+file+'.svg',import.meta.url),'utf8');
   const paths=svg=>Array.from(svg.matchAll(/<path d="([^"]+)"/g),m=>m[1]);

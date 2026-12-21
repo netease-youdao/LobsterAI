@@ -224,15 +224,25 @@ test('a sync-only computer uses a toast without opening a modal or launching a p
   assert.deepEqual(view.attachments.map(a=>a.id),['prior']);
 });
 
-test('attachment preview icons and colors use the final extension, never a bare filename',()=>{
-  const icons=execute(home.slice(home.indexOf('export function attachmentIcon'))+'\n({attachmentIcon,attachmentColor})',{$r:name=>name});
-  for(const [name,icon,color='default'] of [
-    ['csv','document_filled'],['mp4','document_filled'],['file.PDF','document_filled','pdf'],
-    ['file.CSV','table','table'],['file.pptx','presentation','slides'],['file.zip','archive'],
-    ['file.mp3','waveform'],['file.M4V','video'],['file.M4V.txt','document_filled']
-  ]){
-    assert.equal(icons.attachmentIcon(name),'app.media.attachment_'+icon);
-    assert.equal(icons.attachmentColor(name),'app.color.file_'+color);
+test('draft file icons follow Android extension and theme colors', () => {
+  const icon = execute(home.slice(home.indexOf('export function attachmentIcon')) + '\nattachmentIcon', { $r: name => name });
+  const resource = path => readFileSync(new URL('../entry/src/main/resources/' + path, import.meta.url), 'utf8');
+  assert.match(composer, /attachmentIcon\(this\.item\.fileName \|\| this\.item\.label\)/);
+  for (const theme of ['base', 'dark']) {
+    const palette = JSON.parse(resource(theme + '/element/color.json')).color;
+    for (const [name, kind, color = 'default'] of [
+      ['csv','document_filled'], ['mp4','document_filled'], ['file.PDF','pdf','pdf'],
+      ['file.md','document_filled'], ['file.docx','document_filled'], ['photo.PNG','document_filled'],
+      ['file.CSV','table','table'], ['file.pptx','presentation','slides'], ['file.zip','archive'],
+      ['file.mp3','waveform'], ['file.M4V','video'], ['file.M4V.txt','document_filled']
+    ]) {
+      assert.equal(icon(name), 'app.media.attachment_' + kind);
+      const svg = resource(theme + '/media/attachment_' + kind + '.svg');
+      const tint = palette.find(c => c.name === 'file_' + color).value;
+      const filled = kind === 'document_filled' || kind === 'pdf';
+      assert.ok(svg.includes((filled ? 'fill' : 'stroke') + '="' + tint + '"'), theme + '/' + name);
+      if (!filled) assert.doesNotMatch(svg, /fill="(?!none)/);
+    }
   }
 });
 

@@ -623,7 +623,7 @@ struct Billing {
       if (this.submitted && !this.panel) {
         Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
         Row({space:12}) {
-          Image($r('app.media.feedback_check_circle')).width(23.1).height(23.1).colorFilter(iconTint($r('app.color.history_success')))
+          Image($r('app.media.feedback_check_circle')).width(23.1).height(23.1)
           Column({space:4}) {
             Text(this.tr('开票申请已提交')).fontSize(14).fontWeight(FontWeight.Medium)
             Text(this.tr('发票开具后将发送至你填写的邮箱。')).fontSize(12.5).fontColor($r('app.color.secondary'))
