@@ -8098,7 +8098,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         {recoveryPresentation.primaryNoticeKey && recoveryActions && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
             <SessionRecoveryNotice
+              key={currentSession.id}
               noticeKey={recoveryPresentation.primaryNoticeKey}
+              onCheck={recoveryPresentation.hasHistoryRecovery && !recoveryPresentation.hasLegacyContinuation
+                ? () => coworkService.refreshSessionRecoveryTokens(currentSession.id, true) : undefined}
               onContinueLegacy={recoveryActions.onContinueLegacy}
               onCreateFromHistory={recoveryActions.onCreateFromHistory}
               busy={recoveryActions.busy}

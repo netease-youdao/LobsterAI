@@ -8,6 +8,7 @@ import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
 import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
+import { isIdleChildCandidate } from './dshDesktopChildRecovery';
 import { recoverDesktopSteers, type SteerEvidence } from './dshRecoveredSteers';
 import type { DshTypertClient } from './dshTypertClient';
 
@@ -331,6 +332,34 @@ export class DshRemoteTurnEvidence {
       if (proof.recoveredCompletedCua && proof.turn === evidence.turn && proof.hasActiveRun === false && canRecoverReset()
         && proof.status === DshRemoteTurnStatus.Succeeded) evidence = proof;
     }
+    // Keep the ordinary remote outcome unknown. Only the local recovery
+    // transaction can consume this additional, read-only proof of inactivity.
+    let idleChildrenConfirmed = false;
+    const canInspectChildren = () => {
+      const status = store?.run(sessionId)?.status;
+      // A completed stream needs no transcript replay and may have no replay guard.
+      return status === RemoteRunStatus.Running
+        ? cowork.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed
+        : !!beforeApply && (status === RemoteRunStatus.Reconciling || status === RemoteRunStatus.WaitingLocal);
+    };
+    if (repairInterrupted && store && !binding.localSteerIds?.length
+      && evidence.status === DshRemoteTurnStatus.Unknown && isIdleChildCandidate(evidence) && canInspectChildren()
+      && store.get(`desktopStop:${sessionId}`) === null
+      && store.get(`runCommand:${sessionId}`) === null && store.get(`inputFence:${sessionId}`) === null) {
+      const check = () => {
+        beforeApply?.();
+        const current = this.binding(sessionId, binding.runId);
+        if (this.getClient() !== client || this.getStore().remote !== store || current?.sessionKey !== binding.sessionKey
+          || current.remoteRunId !== binding.remoteRunId || current.localSteerIds?.length) throw new Error('Desktop binding changed');
+      };
+      check();
+      const proof = await client.callOps<Evidence & { idleChildrenConfirmed?: boolean }>(DshOpsAction.InspectDesktopTurn, {
+        sessionId: binding.sessionKey, requestId: binding.runId, confirmChildren: { turn: evidence.turn },
+      }, AbortSignal.timeout(4_000), check);
+      check();
+      idleChildrenConfirmed = proof.idleChildrenConfirmed === true && proof.status === DshRemoteTurnStatus.Interrupted
+        && proof.turn === evidence.turn && proof.hasActiveRun === false;
+    }
     const status = evidence.status === DshRemoteTurnStatus.Queued ? DshRemoteTurnStatus.Running : evidence.status;
     // An accepted turn can disappear with a damaged journal tail. Only a previous
     // desktop that explicitly recorded "before POST" can corroborate an absent request.
@@ -358,6 +387,7 @@ export class DshRemoteTurnEvidence {
       sessionKey: binding.sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: binding.runId,
       // A proven admission failure ends only the desktop dispatch. No native turn exists to replay.
       status: finalStatus,
+      ...(idleChildrenConfirmed ? { idleChildrenConfirmed } : {}),
       ...(typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
       ...(evidence.activity ? { activity: evidence.activity } : {}),
       ...(unknownReason ? { unknownReason } : {}),
@@ -382,7 +412,7 @@ export class DshRemoteTurnEvidence {
     const params = { sessionId: binding.sessionKey, requestId: binding.runId };
     const stillBound = () => {
       const current = this.binding(sessionId, binding.runId);
-      return current?.sessionKey === binding.sessionKey && current.remoteRunId === binding.remoteRunId;
+      return this.getClient() === client && current?.sessionKey === binding.sessionKey && current.remoteRunId === binding.remoteRunId;
     };
     const check = () => {
       signal.throwIfAborted();
@@ -397,7 +427,7 @@ export class DshRemoteTurnEvidence {
     // Inspect first, so a late recovery request never cancels a different input.
     const initial = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, params, signal);
     if (!stillBound()) return false;
-    if (initial.status === DshRemoteTurnStatus.Cancelled) return true;
+    if (initial.status === DshRemoteTurnStatus.Cancelled) return initial.hasActiveRun === false;
     if (initial.status !== DshRemoteTurnStatus.Queued && initial.status !== DshRemoteTurnStatus.Running) return false;
     let evidence = await cancel();
     let attemptedTurn = evidence.turn;
@@ -411,6 +441,6 @@ export class DshRemoteTurnEvidence {
         evidence = await cancel();
       }
     }
-    return stillBound() && evidence.status === DshRemoteTurnStatus.Cancelled;
+    return stillBound() && evidence.status === DshRemoteTurnStatus.Cancelled && evidence.hasActiveRun === false;
   }
 }
