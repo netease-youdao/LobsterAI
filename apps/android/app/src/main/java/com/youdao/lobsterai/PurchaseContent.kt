@@ -196,6 +196,7 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
         })
     }
     val planIndex = tiers.indexOfFirst { it.key == selectedTier }.takeIf { it >= 0 }
+        ?: tiers.indexOfFirst { tier -> tier.options.any { it.checkoutPrice?.trialUpgradeSamePlan == true } }.takeIf { it >= 0 }
         ?: tiers.indexOfFirst { it.key == "advanced" }.coerceAtLeast(0)
     val cardPlans = tiers.map { it.selected(choices[it.key], currentPlanId) }
     var agreed by remember { mutableStateOf(false) }

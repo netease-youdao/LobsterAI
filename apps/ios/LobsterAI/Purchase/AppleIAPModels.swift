@@ -30,7 +30,7 @@ struct IAPRefundReview: Decodable {
     let offsetsEnabled: Bool
     let cases: [Item]
 
-    // Only a new account's checkout defaults to selected. Reading the page never grants consent.
+    // Checkout and Settings share the same initial selection. Reads never grant consent.
     var checkoutConsentSelected: Bool { allowed || consentRevision == "0" }
 
     struct Item: Decodable, Identifiable {
@@ -49,16 +49,17 @@ struct IAPRefundReview: Decodable {
 }
 
 enum IAPRefundChange {
-    case consent(allowed: Bool, revision: String)
+    enum EntryPoint: String { case purchase, settings }
+    case consent(allowed: Bool, revision: String, entryPoint: EntryPoint = .purchase)
     case adjust(item: IAPRefundReview.Item, action: Action, reason: String? = nil)
     enum Action: String { case authorize, pause, appeal }
 
     func encoded() throws -> (String, Data) {
         switch self {
-        case let .consent(allowed, revision):
+        case let .consent(allowed, revision, entryPoint):
             return ("refund-review/consent", try JSONSerialization.data(withJSONObject: [
                 "allowed": allowed, "consentRevision": revision, "policyVersion": 1,
-                "entryPoint": "purchase"
+                "entryPoint": entryPoint.rawValue
             ] as [String: Any]))
         case let .adjust(item, action, reason):
             guard let id = Int64(item.id), id > 0 else { throw IAPError.invalidResponse }

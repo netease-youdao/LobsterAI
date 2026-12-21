@@ -2676,11 +2676,9 @@
 "trial.campaign.eligibility" = "仅限未付费账号参与，每个账号限 1 次。积分有效期 7 天。";
 "trial.campaign.renewal" = "到期后将以 %@/月 自动续订标准版，每月获得 %@ 积分；可随时取消。";
 "trial.campaign.employee_renewal" = "试用期内确认员工优惠后，前 12 个月按 %@/月续订标准版。未确认或优惠结束后按 %@/月自动续订。每月获得 %@ 积分，可随时取消。";
-"trial.campaign.consent_title" = "请阅读并同意";
+"trial.campaign.consent_title" = "请确认订阅协议";
 "trial.campaign.continue" = "继续开通";
 "trial.campaign.agreement_hint" = "请先勾选订阅协议";
-"trial.campaign.refund_hint" = "请先勾选退款审核授权";
-"trial.campaign.both_hint" = "请先勾选以上两项";
 "trial.eligibility" = "每个 Apple 账户只能试用一次，换套餐也不例外。";
 "trial.action" = "开始试用";
 "trial.conditions" = "免费试用所选套餐 7 天，获赠 1000 积分。试用结束时，未用完的体验积分自动失效。";
@@ -2691,12 +2689,14 @@
 "promotions.close" = "关闭广告";
 "promotions.view" = "查看活动";
 
+"iap.refund.section" = "订阅隐私";
+"iap.refund.settings_title" = "Apple 退款审核信息授权";
 "iap.refund.title" = "Apple 退款与积分";
-"iap.refund.consent_short" = "同意向 Apple 提供退款审核信息";
-"iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议（必选）";
+"iap.refund.consent_short" = "向 Apple 提供退款审核信息（可选）";
+"iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议（可选）";
 "iap.refund.details" = "了解详情";
 "iap.refund.agree_action" = "同意并%@";
-"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n购买前需勾选此项。你可随时在订阅页取消勾选来撤回授权，已购权益不受影响。积分抵扣需另行确认。";
+"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，关闭不影响购买和已购权益。你可随时在「设置」的「隐私与权限」或订阅页更改。积分抵扣需另行确认。";
 "iap.refund.load_error" = "暂时无法读取退款审核授权，请重试。";
 "iap.refund.save_error" = "暂时无法确认修改结果，请刷新核对。";
 "iap.refund.checkout" = "已确认退款积分抵扣。后续符合条件的付费周期最多抵扣 %@，可在「了解详情」中暂停。";

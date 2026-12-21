@@ -30,7 +30,7 @@ final class LobsterLegalDocumentPresenter {
     private var refundAllowed = true
     private var consentRevision = 1
     func refundReview(_ change: IAPRefundChange?, user: LoginUser) async throws -> IAPRefundReview {
-        if case let .consent(allowed, revision)? = change {
+        if case let .consent(allowed, revision, _)? = change {
             guard revision == String(consentRevision) else { throw IAPError.invalidResponse }
             if refundAllowed != allowed { consentRevision += 1 }
             refundAllowed = allowed

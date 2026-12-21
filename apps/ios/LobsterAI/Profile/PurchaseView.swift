@@ -876,7 +876,7 @@ import os.log
     }
 
     private var canReviewTrialConsent: Bool {
-        showsTrialCampaign && model.canReviewCheckout(selectedPlanID)
+        showsTrialCampaign && model.canPurchase(selectedPlanID)
     }
 
     private var awaitsDowngradeSchedule: Bool { model.isDowngradeAwaitingSchedule(selectedPlanID) }
@@ -927,7 +927,7 @@ import os.log
         }
         if model.purchaseHistorySyncProductID == offer.id { return checkoutTitle }
         if showsTrialCampaign {
-            return L10n.text("iap.refund.agree_action", L10n.text("trial.action"))
+            return L10n.text("trial.action")
         }
         let action: String
         if model.startsTrial(offer) {
@@ -935,7 +935,7 @@ import os.log
         } else {
             action = "\(checkoutTitle) · \(offer.displayPrice)\(billingPeriodText)"
         }
-        return model.refundReview?.consentRevision == "0" ? L10n.text("iap.refund.agree_action", action) : action
+        return !model.updatingRefund && model.refundReview?.consentRevision == "0" ? L10n.text("iap.refund.agree_action", action) : action
     }
 
     private var employeeTerms: String? {
@@ -1198,11 +1198,7 @@ import os.log
     }
 
     private var missingTrialConsent: String? {
-        guard let review = model.refundReview, !model.updatingRefund else { return nil }
-        if !review.checkoutConsentSelected {
-            return L10n.text(hasAcceptedAgreement ? "trial.campaign.refund_hint" : "trial.campaign.both_hint")
-        }
-        return hasAcceptedAgreement ? nil : L10n.text("trial.campaign.agreement_hint")
+        hasAcceptedAgreement ? nil : L10n.text("trial.campaign.agreement_hint")
     }
 
     private var trialConsentDialog: some View {
@@ -1250,25 +1246,20 @@ import os.log
                             showingTrialConsent = false
                             performCheckout()
                         } label: {
-                            HStack(spacing: 8) {
-                                if model.updatingRefund {
-                                    LobsterActivityIndicator(color: .white).accessibilityHidden(true)
+                            Text(L10n.text("trial.campaign.continue"))
+                                .lobsterFont(.buttonLabel)
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(trialAction)
+                                .clipShape(Capsule())
+                                .overlay {
+                                    if colorScheme == .dark {
+                                        Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                                    }
                                 }
-                                Text(L10n.text("trial.campaign.continue"))
-                            }
-                            .lobsterFont(.buttonLabel)
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(trialAction)
-                            .clipShape(Capsule())
-                            .overlay {
-                                if colorScheme == .dark {
-                                    Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
-                                }
-                            }
                         }
                         .buttonStyle(SubscriptionCheckoutButtonStyle())
-                        .disabled(model.updatingRefund || model.refundReview == nil || !canReviewTrialConsent)
+                        .disabled(!canReviewTrialConsent)
                         .padding(.top, 14)
                     }
                     .padding(.horizontal, 18)

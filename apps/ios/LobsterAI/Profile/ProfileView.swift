@@ -975,6 +975,13 @@ struct ProfileView: View {
                         .padding(.top, 2)
                 }
 
+                if loginClient.currentUser != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        privacySectionHeader(L10n.text("iap.refund.section"))
+                        profileCard { refundConsentRow }
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 8) {
                     privacySectionHeader(L10n.text("profile.privacy.analytics_section_title"))
 
@@ -1050,6 +1057,48 @@ struct ProfileView: View {
             return L10n.text("profile.permission.settings")
         @unknown default:
             return L10n.text("profile.permission.settings")
+        }
+    }
+
+    private var refundConsentRow: some View {
+        let session = subscription.refundSession
+        return VStack(alignment: .leading, spacing: 8) {
+            if let review = subscription.refundReview {
+                // Allow opting out before the first purchase as well as withdrawing later.
+                Toggle(isOn: Binding(get: { review.checkoutConsentSelected }, set: { allowed in
+                    guard allowed != review.checkoutConsentSelected else { return }
+                    let change = IAPRefundChange.consent(allowed: allowed, revision: review.consentRevision, entryPoint: .settings)
+                    Task { await subscription.updateRefund(change, session: session) }
+                })) {
+                    Text(L10n.text("iap.refund.settings_title"))
+                        .lobsterFont(size: 15, weight: .regular)
+                        .foregroundColor(LobsterTheme.Colors.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .lobsterSwitch()
+                .frame(minHeight: 44)
+                .disabled(subscription.updatingRefund || subscription.purchaseInProgress)
+                .accessibilityIdentifier("profile.refund.consent")
+            } else if let error = subscription.refundError {
+                HStack {
+                    Text(error).lobsterFont(.caption)
+                    Spacer()
+                    Button(L10n.text("common.retry")) { Task { await subscription.updateRefund(session: session) } }
+                        .lobsterFont(.secondaryBody).frame(minHeight: 44)
+                }
+            } else {
+                LobsterActivityIndicator().frame(maxWidth: .infinity, minHeight: 44)
+            }
+            Text(L10n.text("iap.refund.privacy"))
+                .lobsterFont(.caption)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .task(id: session) { await subscription.updateRefund(session: session) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task { await subscription.updateRefund(session: session) }
         }
     }
 

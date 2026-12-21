@@ -102,7 +102,11 @@ internal data class EmployeeSubscriptionDiscount(val rate: BigDecimal, val origi
     }
 }
 
-internal data class SubscriptionPrice(val amountFen: Long, val discount: EmployeeSubscriptionDiscount?) {
+internal data class SubscriptionPrice(
+    val amountFen: Long,
+    val discount: EmployeeSubscriptionDiscount?,
+    val trialUpgradeSamePlan: Boolean = false,
+) {
     fun applyTo(plan: PurchasePlan): PurchasePlan {
         val price = BigDecimal.valueOf(amountFen, 2)
         val display = if (price.compareTo(plan.monthlyPrice) == 0) plan.displayPrice else subscriptionMoney(amountFen)
@@ -162,10 +166,14 @@ internal data class PurchasePlanTier(val key: String, val options: List<Purchase
         options.firstOrNull { it.id == choice } ?: options.firstOrNull { it.id == currentPlanId } ?: options.first()
 }
 
-internal fun purchasePlanTiers(plans: List<PurchasePlan>): List<PurchasePlanTier> =
-    plans.groupBy { it.tierKey }.map { (key, options) ->
+internal fun purchasePlanTiers(plans: List<PurchasePlan>): List<PurchasePlanTier> {
+    // Only the authenticated checkout knows whether a legacy Standard trial can convert in place.
+    val hasReplacement = plans.any { it.planCode == "standard_v2" }
+    val visible = plans.filterNot { hasReplacement && it.planCode == "standard" && it.checkoutPrice?.trialUpgradeSamePlan != true }
+    return visible.groupBy { it.tierKey }.map { (key, options) ->
         PurchasePlanTier(key, options.sortedBy { it.monthlyPrice })
     }
+}
 
 internal data class PurchasePlanBenefit(val code: String, val text: String, val tooltip: String?)
 internal fun interface PurchasePlanLoading {
@@ -236,7 +244,7 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
         val english = language.startsWith("en", ignoreCase = true)
         val locale = Locale.forLanguageTag(language)
         val seen = mutableSetOf<String>()
-        val plans = (0 until items.length()).mapNotNull { index ->
+        return (0 until items.length()).mapNotNull { index ->
             val item = items.optJSONObject(index) ?: return@mapNotNull null
             fun text(key: String) = if (item.isNull(key)) null else item.optString(key).trim().takeIf { it.isNotEmpty() }
             fun amount(key: String) = text(key)?.takeIf { it.matches(Regex("[0-9]+(\\.[0-9]+)?")) }
@@ -293,8 +301,6 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
                 if (english) text("tagEn") else text("tag"), item.optInt("sortOrder", 0),
                 if (features == null) emptyList() else monthlyBenefits(code, english), badge, firstMonth != null, code, price, credits)
         }.sortedBy { it.sortOrder }
-        // Portal offers the replacement Standard plan when both versions are listed.
-        return if (plans.any { it.planCode == "standard_v2" }) plans.filterNot { it.planCode == "standard" } else plans
     }
 
     private fun parsePresentation(node: JSONObject?, expectedLocale: String): ServerMonthlyPresentation? {

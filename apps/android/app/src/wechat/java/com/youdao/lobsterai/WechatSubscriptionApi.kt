@@ -29,8 +29,20 @@ internal data class WechatPlanCatalog(val plans: List<JSONObject>, val pendingPu
             item.value("paymentChannel") != "wechat") return@mapNotNull null
         val id = item.value("planId") ?: return@mapNotNull null
         val fen = item.amountFen("monthlyAmountFen")?.takeIf { it > 0 } ?: return@mapNotNull null
-        id to SubscriptionPrice(fen, EmployeeSubscriptionDiscount.read(item, fen))
+        id to SubscriptionPrice(fen, EmployeeSubscriptionDiscount.read(item, fen),
+            trialUpgradeSamePlan = item.optBoolean("trialUpgradeable") && item.optBoolean("trialUpgradeSamePlan"))
     }.toMap()
+
+    fun upgradeCancellationId(planId: String): String? {
+        if (pendingPurchase != null || planId !in prices) return null
+        val plan = plans.singleOrNull { it.value("planId") == planId } ?: return null
+        if (plan.optBoolean("upgradeable") || plan.optBoolean("purchasable") ||
+            plan.optBoolean("trialUpgradeable") || plan.optBoolean("grantUpgradeable")) return null
+        return when (plan.value("upgradeUnavailableReason")) {
+            "upgrade_template_conflict", "upgrade_renewal_scheduled" -> plan.value("upgradeCancellationId")
+            else -> null
+        }
+    }
 }
 
 internal fun interface WechatPaymentTransport {

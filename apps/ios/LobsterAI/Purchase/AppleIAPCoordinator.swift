@@ -17,7 +17,6 @@ import os.log
     @Published private(set) var updatingRefund = false
     @Published private(set) var refundError: String?
     var refundSession: Int { generation }
-    var refundConsentReady: Bool { !updatingRefund && refundReview?.checkoutConsentSelected == true }
     // Only an explicit purchase/restore owns busy. Passive refresh never owns checkout.
     @Published private(set) var busy = false
     @Published private(set) var refreshing = false
@@ -412,14 +411,12 @@ import os.log
             guard result.policyVersion == 1, (1...50).contains(result.capPercent),
                   let revision = Int64(result.consentRevision), revision >= 0,
                   revision > 0 || !result.allowed else { throw IAPError.invalidResponse }
-            if case let .consent(expected, _)? = change, revision == 0 || result.allowed != expected {
+            if case let .consent(expected, _, _)? = change, revision == 0 || result.allowed != expected {
                 throw IAPError.invalidResponse
             }
-            if !result.checkoutConsentSelected { invalidateCheckoutPreparation() }
             refundReview = result
         } catch {
             guard current(session, owner) else { return }
-            invalidateCheckoutPreparation()
             refundReview = nil
             refundError = L10n.text(change == nil ? "iap.refund.load_error" : "iap.refund.save_error")
         }
@@ -554,12 +551,8 @@ import os.log
             && !isDowngradeAwaitingSchedule(id) && renewalCheck?.productID != id
     }
 
-    func canReviewCheckout(_ id: String) -> Bool {
-        checkoutReady && !busy && selectableForPurchase(id)
-    }
-
     func canPurchase(_ id: String) -> Bool {
-        refundConsentReady && canReviewCheckout(id)
+        checkoutReady && !busy && selectableForPurchase(id)
     }
 
     func needsCheckoutHistoryCheck(for id: String) -> Bool {
@@ -962,21 +955,25 @@ import os.log
     }
 
     private func buy(_ id: String, synchronizeHistory: Bool) {
-        guard canPurchase(id), let review = refundReview,
+        guard canPurchase(id),
               let offer = offers.first(where: { $0.id == id }), offer.purchasable,
               let environment = environment else { return }
         let inputRevision = checkoutInputRevision
         let shownPreview = upgradePreview(for: id)
         let switching = canApplyEmployeeRenewal(id) ? currentAppleSource(for: id) : nil
         let action: IAPEmployeeAction? = offer.employeeOffer != nil ? (startsTrial(offer) ? .trial : .redeem) : nil
-        run(purchasing: true) { user, owner, epoch in
+        // Only submit a displayed first-time selection. A saved choice on any device wins
+        // via the server revision check. A slow or unavailable consent service cannot delay StoreKit.
+        let submitInitialChoice = !updatingRefund && refundReview?.consentRevision == "0"
+        run(purchasing: true) { [self] user, owner, epoch in
             defer { if self.current(epoch, owner) { self.purchaseInProgress = false } }
-            guard self.current(epoch, owner), self.checkoutInputRevision == inputRevision,
-                  self.refundConsentReady, self.refundReview?.consentRevision == review.consentRevision else { return }
-            // Confirm the displayed revision before StoreKit. A withdrawal on another device invalidates it.
-            await self.updateRefund(.consent(allowed: true, revision: review.consentRevision), session: epoch)
-            guard self.current(epoch, owner), self.checkoutInputRevision == inputRevision,
-                  self.refundReview?.allowed == true else { return }
+            guard self.current(epoch, owner), self.checkoutInputRevision == inputRevision else { return }
+            if submitInitialChoice {
+                Task { [weak self] in
+                    guard let self, self.refundReview?.consentRevision == "0" else { return }
+                    await self.updateRefund(.consent(allowed: true, revision: "0"), session: epoch)
+                }
+            }
             self.feedback = nil
             self.entitlementFeedbackID = nil
             var analyticsFields: [RLogField: String] = [.operation: "buy", .productID: id, .storeEnvironment: environment]

@@ -82,6 +82,23 @@ class WechatCheckoutContractTest {
         }
     }
 
+    @Test fun upgradeCancellationRequiresTheSameBlockedPlanAndNoPendingPurchase() {
+        val plan = JSONObject().put("planId", "3").put("monthlyAmountFen", 6900).put("currency", "CNY")
+            .put("billingPeriod", "monthly").put("paymentChannel", "wechat").put("upgradeCancellationId", "contract")
+        fun catalog() = WechatPlanCatalog(listOf(plan), null)
+        for (reason in listOf("upgrade_template_conflict", "upgrade_renewal_scheduled")) {
+            plan.put("upgradeUnavailableReason", reason)
+            assertEquals("contract", catalog().upgradeCancellationId("3"))
+            assertNull(catalog().upgradeCancellationId("4"))
+            assertNull(WechatPlanCatalog(listOf(plan), JSONObject()).upgradeCancellationId("3"))
+        }
+        plan.put("upgradeUnavailableReason", "cancellation_pending")
+        assertNull(catalog().upgradeCancellationId("3"))
+        plan.put("trialUpgradeable", true).put("trialUpgradeSamePlan", true)
+        assertTrue(catalog().prices.getValue("3").trialUpgradeSamePlan)
+        assertNull(catalog().upgradeCancellationId("3"))
+    }
+
     @Test fun pennyTrialRenewsAtTheAccountMonthlyPriceFromTheFirstPayment() {
         val data = JSONObject().put("operation", "trial").put("trialDays", 7).put("currency", "CNY")
             .put("campaignCode", "standard-week").put("firstRenewalDate", "2026-12-22")
