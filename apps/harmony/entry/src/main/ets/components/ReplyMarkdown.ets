@@ -1,5 +1,6 @@
 import { glassBackFace } from './GlassSurface';
 import { SystemBarLayer } from '../model/AppTheme';
+import { ConversationReveal } from '../model/ConversationScroll';
 import { SheetIconButton } from './SheetIconButton';
 import { playTapFeedback, playCopyFeedback } from './CopyFeedback';
 import { iconTint } from './IconTint';
@@ -99,6 +100,7 @@ struct LandscapeTableStage {
 
 @Component
 export struct ReplyMarkdown {
+  reveal?:ConversationReveal;
   onScrollTouch?: (active:boolean) => void;
   @StorageProp('appLanguage') language: string = 'zh-Hans';
   openFile: (path:string) => void = () => {};
@@ -139,7 +141,7 @@ export struct ReplyMarkdown {
       }).onAreaChange((_old: Area, area: Area) => { this.readerGlobalTop = Number(area.globalPosition.y) || 0; })
   }
   build() {
-    ReplyContent({ onScrollTouch:this.onScrollTouch, openFile:this.openFile, source:this.source, fileNames:this.fileNames,
+    ReplyContent({ reveal:this.reveal, onScrollTouch:this.onScrollTouch, openFile:this.openFile, source:this.source, fileNames:this.fileNames,
       openCode:(source:string, language:string) => {
         playTapFeedback('primary');
         this.readerLanguage = language || '代码';
@@ -159,11 +161,15 @@ export struct ReplyMarkdown {
 
 @Component
 struct ReplyContent {
+  reveal?:ConversationReveal;
+  private finishRender?:() => void;
+  private renderRevision:number = 0;
   @StorageProp('avatarDarkMode') dark:boolean = false;
   @StorageProp('overlayLandscape') overlayLandscape:boolean = false;
   @StorageProp('overlayWindowWidth') overlayWindowWidth:number = 640;
   openFile: (path:string) => void = () => {};
   aboutToAppear(): void {
+    this.finishRender = this.reveal?.trackMarkdown();
     this.actions.copying = (request:number) => { this.latestCopy = request; };
     this.actions.copyResult = (request:number,success:boolean) => {
       if (this.ready && this.expanded && success && request === this.latestCopy) {
@@ -195,7 +201,14 @@ struct ReplyContent {
       this.releaseScroll();
     }
   }
-  aboutToDisappear():void { this.releaseScroll(); this.ready = false; clearTimeout(this.copyTimeout); this.exportBars.hide(); }
+  aboutToDisappear():void {
+    this.finishRender?.();
+    this.finishRender = undefined;
+    this.releaseScroll();
+    this.ready = false;
+    clearTimeout(this.copyTimeout);
+    this.exportBars.hide();
+  }
   expanded: boolean = false;
   closeReader: () => void = () => {};
   @State private copied:boolean = false;
@@ -323,13 +336,26 @@ struct ReplyContent {
       }.width('100%').padding({left:24,right:24,top:18,bottom:18})
     }.width('100%').backgroundColor($r('app.color.session_modal_surface'))
   }
-  private refresh(): void {
-    if (this.ready) {
-      const labels:Record<string,string> = {};
-      for (const key of ['代码','收起代码','展开代码','自动换行','全屏阅读','复制代码','表格','复制表格','下载表格','详细内容','已复制']) {
-        labels[key] = this.tr(key);
-      }
-      this.controller.runJavaScript('window.showReply(' + JSON.stringify(this.source) + ',' + this.expanded + ',' + JSON.stringify(this.fileNames) + ',' + JSON.stringify(this.language) + ',' + JSON.stringify(labels) + ')');
+  private async refresh():Promise<void> {
+    if (!this.ready) return;
+    const labels:Record<string,string> = {};
+    for (const key of ['代码','收起代码','展开代码','自动换行','全屏阅读','复制代码','表格','复制表格','下载表格','详细内容','已复制']) {
+      labels[key] = this.tr(key);
+    }
+    // A fresh snapshot can replace the cached reply before ArkWeb finishes
+    // rendering it. Only the latest render can release this row.
+    const revision = ++this.renderRevision;
+    this.finishRender ??= this.reveal?.trackMarkdown();
+    try {
+      await this.controller.runJavaScript('window.showReply(' + JSON.stringify(this.source) + ',' + this.expanded + ',' +
+        JSON.stringify(this.fileNames) + ',' + JSON.stringify(this.language) + ',' + JSON.stringify(labels) + ')');
+    } catch (_) {
+      // The Web view may have gone away. A later render or the deadline can still release the curtain.
+      return;
+    }
+    if (revision === this.renderRevision && this.finishRender) {
+      this.finishRender();
+      this.finishRender = undefined;
     }
   }
   private readerAction(download:boolean):void {

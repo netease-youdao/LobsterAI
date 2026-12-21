@@ -16,6 +16,7 @@ import { interfaceText } from '../model/InterfaceText';
 import { playTapFeedback, playCopyFeedback } from './CopyFeedback';
 import { iconTint } from './IconTint';
 import { downloadFailureMessage } from '../model/ArtifactDownload';
+import { ConversationLoadingCurtain } from './ConversationLoadingCurtain';
 import { ConversationTail, showReturnButton } from '../model/ConversationScroll';
 import { ConversationBottomButton } from './ConversationBottomButton';
 import { ReadStateContent } from './ReadStateContent';
@@ -68,6 +69,8 @@ struct ModelChangeInfoButton {
 
 @Component
 export struct ConversationTimeline {
+  @Prop optimisticCreate:boolean = false;
+  private cached:boolean = false;
   @Prop navigationInset:number = 0;
   onScrollTouch?: (active:boolean) => void;
   @StorageProp('appLanguage') @Watch('project') appLanguage:string = 'zh-Hans';
@@ -108,7 +111,7 @@ export struct ConversationTimeline {
   private readFrame:SessionReadFrame = new SessionReadFrame();
   private scheduleRead():void {
     const serial = this.readSerial;
-    if (!serial) { this.readFrame.cancel(); return; }
+    if (!serial || this.settling) { this.readFrame.cancel(); return; }
     this.readFrame.schedule(this.getUIContext(),() => {
       if (serial !== this.readSerial) return;
       this.onDisplayed(serial,this.messages,(message:string,block:ToolBlock) =>
@@ -282,6 +285,9 @@ export struct ConversationTimeline {
   @Prop @Watch('resetFollow') sessionId: string = '';
   private resetFollow(): void {
     this.tail.reset();
+    this.tail.reveal.cancel();
+    this.tail = new ConversationTail();
+    this.cached = this.messages.length > 0;
     this.userScrolling = false;
     this.historyAnchor = '';
     this.preservingExpansion = false;
@@ -341,7 +347,10 @@ export struct ConversationTimeline {
     this.values.set(request.key,value);
     this.project();
   }
-  aboutToAppear(): void { this.project(); }
+  aboutToAppear(): void {
+    this.cached = this.messages.length > 0;
+    this.project();
+  }
   @State private replyCredits:Map<string,string> = new Map();
   @State private stoppedFooter?:StoppedTurnFooter = undefined;
   private project():void {
@@ -353,8 +362,17 @@ export struct ConversationTimeline {
     this.rows = insertModelChanges(timelineParts(displayed,this.tools,this.expandedProcesses,
       (source:string) => interfaceText(source,this.appLanguage),this.desktopRun,this.appLanguage,!!this.runState.notice),this.messages,this.modelChanges);
     this.stoppedFooter = stoppedTurnFooter(displayed,this.rows,this.stoppedRun,this.finishedAt,this.replyCredits);
+    if (this.rows.length) {
+      this.tail.reveal.start(!this.optimisticCreate,() => this.viewportHeight > 0 && this.contentHeight > 0 &&
+        (this.contentHeight <= this.viewportHeight || this.scroller.isAtEnd()),() => {
+        this.settling = false;
+        this.scheduleRead();
+      });
+    }
+    this.settling = this.tail.reveal.waiting;
     this.scheduleRead();
   }
+  @State private settling:boolean = false;
   private tail:ConversationTail = new ConversationTail();
   private userScrolling:boolean = false;
   private preservingExpansion:boolean = false;
@@ -369,7 +387,7 @@ export struct ConversationTimeline {
     return this.followTail && !this.userScrolling && !this.pullingHistory && !this.historyAnchor &&
       !this.preservingExpansion && !(this.readPlaceholder && !this.rows.length);
   }
-  private followLayout():void {
+  private followLayout(immediate:boolean = false):void {
     if (!this.canFollow()) return;
     this.tail.schedule((animate:boolean):boolean => {
       if (!this.canFollow() || this.scroller.isAtEnd()) return false;
@@ -382,12 +400,13 @@ export struct ConversationTimeline {
       if (animate && this.tail.canAnimate(remaining)) this.scroller.scrollEdge(Edge.Bottom,{velocity:1600});
       else this.scroller.scrollTo({xOffset:0,yOffset:bottom,animation:false});
       return true;
-    });
+    },immediate);
   }
   private viewportChanged(height:number):void {
     this.viewportHeight = height;
     this.updateBottom();
     if (height > 0 && this.contentHeight > height) this.followLayout();
+    else this.tail.reveal.layoutChanged();
   }
   private trackScroll(dy:number,source:ScrollSource):void {
     if (!dy || source === ScrollSource.SCROLLER || source === ScrollSource.SCROLLER_ANIMATION) return;
@@ -487,7 +506,11 @@ export struct ConversationTimeline {
           }
         }
       }
-    } else if (this.followTail && height !== previous) this.followLayout();
+    } else if (this.followTail && height !== previous) {
+      // A late table can grow by a screenful after a cached snapshot was shown.
+      // Don't leave its middle visible for the streaming throttle interval.
+      this.followLayout(!this.tail.canAnimate(height - previous));
+    }
     this.updateBottom();
   }
 
@@ -505,7 +528,19 @@ export struct ConversationTimeline {
   private copyEpoch: number = 0;
   private copiedTimer: number = -1;
 
-  aboutToDisappear(): void { this.tail.reset(); this.readFrame.cancel(); clearTimeout(this.syncTimer); this.progressKey = ''; this.clearReplyBlocks(); clearTimeout(this.tipTimer); this.onOverlay(false); this.inputEpoch++; this.copyEpoch++; clearTimeout(this.copiedTimer); }
+  aboutToDisappear(): void {
+    this.tail.reveal.cancel();
+    this.tail.reset();
+    this.readFrame.cancel();
+    clearTimeout(this.syncTimer);
+    this.progressKey = '';
+    this.clearReplyBlocks();
+    clearTimeout(this.tipTimer);
+    this.onOverlay(false);
+    this.inputEpoch++;
+    this.copyEpoch++;
+    clearTimeout(this.copiedTimer);
+  }
   private async copy(message: ConversationMessage, value: string): Promise<void> {
     const epoch = ++this.copyEpoch;
     try {
@@ -709,7 +744,7 @@ export struct ConversationTimeline {
             }.alignItems(VerticalAlign.Top)
           }
         } else if (this.rows[index].text !== '') {
-          ReplyMarkdown({onScrollTouch:this.onScrollTouch, fileNames:this.rows[index].displayedFileNames || [], openFile:(path:string) => this.openLinkedFile(this.messages[this.rows[index].source].messageId,path),
+          ReplyMarkdown({reveal:this.tail.reveal,onScrollTouch:this.onScrollTouch, fileNames:this.rows[index].displayedFileNames || [], openFile:(path:string) => this.openLinkedFile(this.messages[this.rows[index].source].messageId,path),
             source: this.rows[index].text ?? visibleText(this.messages[this.rows[index].source]) })
         }
         if (!this.runState.paused && this.rows[index].showActivity) {
@@ -829,15 +864,19 @@ export struct ConversationTimeline {
       .onAreaChange((_old: Area, area: Area) => this.contentChanged(Number(area.height)))
     }.width('100%').height('100%').align(Alignment.Top)
       .bindContentCover($$this.photoOpen,this.photoViewer())
+      .scrollBar(this.settling ? BarState.Off : BarState.Auto)
       .onAreaChange((_,area) => this.viewportChanged(Number(area.height)))
-      .onDidScroll(() => this.updateBottom())
+      .onDidScroll(() => { this.tail.reveal.layoutChanged(); this.updateBottom(); })
       .onWillScroll((_x: number, y: number, _state: ScrollState, source: ScrollSource) => this.trackScroll(y,source))
       .onScrollStop(() => this.scrollSettled())
       .onReachEnd(() => { if (!this.userScrolling && !this.historyAnchor) { this.followTail = true; this.showBottom = false; } })
     }.width(`calc(100% + ${2 * ConversationMessageSpacing.desktopSideInset}vp)`).height('100%')
+      .accessibilityLevel(this.settling ? 'no-hide-descendants' : 'auto')
       .pullToRefresh(this.pullingHistory || (this.earlier && this.historyEnabled && !this.readOffline && !this.readBusy))
       .onRefreshing(() => this.pullHistory())
-    if (this.showBottom) {
+    if (this.settling) {
+      ConversationLoadingCurtain({cached:this.cached})
+    } else if (this.showBottom) {
       ConversationBottomButton({onReturn:() => {
         this.historyAnchor = '';
         this.preservingExpansion = false;

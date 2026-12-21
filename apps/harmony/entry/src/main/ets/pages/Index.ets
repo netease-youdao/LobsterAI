@@ -3959,7 +3959,8 @@ struct Index {
               Text(this.tr('正在同步会话…')).margin({top:this.currentId ? navigationHeight : 0}).id('session-partial-status').fontSize(14).fontColor($r('app.color.secondary'))
             }
             ForEach([this.currentId], (session: string) => {
-              ConversationTimeline({ navigationInset:this.currentId && !this.showPartialStatus() ? navigationHeight : 0,
+              ConversationTimeline({ optimisticCreate:!session || this.awaitingCreatedSnapshot === session,
+                navigationInset:this.currentId && !this.showPartialStatus() ? navigationHeight : 0,
                 onScrollTouch:active => { this.replyScrolling = active; }, manifests:this.manifestRows,resolveFile:(file:Artifact) => this.resolveArtifact(file,session),readReference:(message:ConversationMessage) => this.expandReference(session,message),onOverlay:(open:boolean) => {
                 if (open) this.overlaySession = session;
                 else if (this.overlaySession === session) this.overlaySession = '';
