@@ -1163,9 +1163,12 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     }
     const win = this._resolveWindow(target.provider, target.model, sessionId);
     const contextWindow = win?.sessionWindow ?? modelInfo?.context?.contextWindow ?? 200_000;
+    // Reserve space for the conversation, and respect the summary model's
+    // declared output ceiling even if it has a very large input window.
     const summaryMaxTokens = Math.min(
       policy.maxTokens,
-      Math.max(512, Math.floor(contextWindow * 0.25)),
+      win?.maxTokens ?? policy.maxTokens,
+      Math.max(1, Math.floor(contextWindow * 0.25)),
     );
     let reasoningEffort = resolveSummaryReasoningEffort(modelInfo);
     // Pressure checks can summarize more than one region of the same turn.

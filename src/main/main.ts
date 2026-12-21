@@ -3425,7 +3425,7 @@ const syncOpenClawConfig = async (options: {
           supportsThinking: m.supportsThinking,
           reasoning: Boolean(m.supportsThinking),
           contextWindow: m.contextWindow,
-          maxTokens: m.maxTokens,
+          maxTokens: m.requestMaxTokens ?? m.maxTokens,
           runtimeProfile: m.runtimeProfile,
           thinkingConfig: m.thinkingConfig,
           requestCapabilities: m.requestCapabilities,

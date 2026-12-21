@@ -106,6 +106,8 @@ export type ServerModelMetadata = {
   contextWindow?: number;
   presetContextWindows?: Partial<Record<ModelPresetId, number | null>>;
   maxTokens?: number;
+  /** A server budget below a managed profile's fixed catalog capacity. */
+  requestMaxTokens?: number;
   explicitContextCache?: boolean;
   accessible?: boolean;
 };
@@ -115,7 +117,7 @@ type CachedServerModelMetadata = Omit<ServerModelMetadata, 'modelId'> & {
 };
 
 export type ServerModelMetadataInput =
-  Omit<ServerModelMetadata, 'runtimeProfile' | 'thinkingConfig' | 'requestCapabilities'>
+  Omit<ServerModelMetadata, 'runtimeProfile' | 'thinkingConfig' | 'requestCapabilities' | 'requestMaxTokens'>
   & { runtimeProfile?: unknown; thinkingConfig?: unknown; requestCapabilities?: unknown };
 
 export const ServerModelRunGateReason = {
@@ -233,6 +235,7 @@ const serializeServerModelMetadata = (
       contextWindowOptions: parseContextWindowOptions(model.contextWindowOptions),
       presetContextWindowOptions: model.presetContextWindowOptions,
       maxTokens: model.maxTokens,
+      requestMaxTokens: model.requestMaxTokens,
       explicitContextCache: model.explicitContextCache,
       accessible: model.accessible,
     }))
@@ -259,6 +262,7 @@ const getComparableServerModelMetadata = (
   contextWindowOptions: parseContextWindowOptions(meta.contextWindowOptions),
   presetContextWindowOptions: meta.presetContextWindowOptions,
   maxTokens: meta.maxTokens,
+  requestMaxTokens: meta.requestMaxTokens,
   explicitContextCache: meta.explicitContextCache,
   accessible: meta.accessible,
 }));
@@ -282,12 +286,14 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
         `[ClaudeSettings] ignored unsupported runtime profile for server model "${modelId}".`,
       );
     }
+    const maxTokens = typeof model.maxTokens === 'number' && Number.isSafeInteger(model.maxTokens)
+      && model.maxTokens > 0 ? model.maxTokens : undefined;
     const runtimeMetadata = applyModelRuntimeProfileMetadata({
       supportsImage: model.supportsImage,
       supportsVideo: model.supportsVideo,
       supportsThinking: model.supportsThinking,
       contextWindow: model.contextWindow,
-      maxTokens: model.maxTokens,
+      maxTokens,
     }, runtimeProfile);
     const thinkingConfig = runtimeMetadata.supportsThinking === true
       ? parseModelThinkingConfig(model.thinkingConfig)
@@ -315,6 +321,8 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
       contextWindowOptions,
       presetContextWindowOptions: model.presetContextWindowOptions,
       maxTokens: runtimeMetadata.maxTokens,
+      requestMaxTokens: maxTokens && runtimeMetadata.maxTokens && maxTokens < runtimeMetadata.maxTokens
+        ? maxTokens : undefined,
       explicitContextCache: model.explicitContextCache,
       accessible: model.accessible,
     });
@@ -366,6 +374,7 @@ export function getAllServerModelMetadata(): ServerModelMetadata[] {
     contextWindowOptions: parseContextWindowOptions(meta.contextWindowOptions),
     presetContextWindowOptions: meta.presetContextWindowOptions,
     maxTokens: meta.maxTokens,
+    requestMaxTokens: meta.requestMaxTokens,
     explicitContextCache: meta.explicitContextCache,
     accessible: meta.accessible,
   }));
@@ -394,6 +403,7 @@ export function getServerModelMetadata(modelId: string): ServerModelMetadata | n
     contextWindowOptions: parseContextWindowOptions(metadata.contextWindowOptions),
     presetContextWindowOptions: metadata.presetContextWindowOptions,
     maxTokens: metadata.maxTokens,
+    requestMaxTokens: metadata.requestMaxTokens,
     explicitContextCache: metadata.explicitContextCache,
     accessible: metadata.accessible,
   };

@@ -120,15 +120,13 @@
     default: lobsterai
 
 # ── Context compaction policy ────────────────────────────────────────────────
-# DSH's default headroomTokens (65536) causes TargetPressureConfigError on
-# <=64K context windows (64000 - 16384 - 65536 <= 0, silently disabling
-# pre-step auto-compaction) and triggers premature compaction at ~36% on 128K
-# models. Setting 8192 keeps 64K, 128K, and 200K+ models compacting smoothly
-# around ~75-80% while keeping the derived summary maxTokens within 8K caps.
+# Reserve 8K for pressure checks on small windows. DSH otherwise derives the
+# summary output cap from that reserve. Set it separately on both service rows.
 
 - id: compaction-basic
   config:
     headroomTokens: 8192
+    maxTokens: 65536
 
 # ── LobsterAI Default Agent Preset & Host Cordis Plugins ─────────────────────
 
@@ -217,6 +215,7 @@
                 name: '@lobsterai/dsh-bundle/plugins/compaction-engine.mjs'
                 config:
                   headroomTokens: 8192
+                  maxTokens: 65536
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
