@@ -1254,9 +1254,10 @@ describe('artifact delivery across transport reconnections', () => {
   }
 
   it.each([
-    { summary: true, reconnect: false },
-    { summary: false, reconnect: true },
-  ])('publishes a completed write at manual stop (summary=$summary, reconnect=$reconnect)', async ({ summary, reconnect }) => {
+    { summary: true, reconnect: false, earlierLink: false },
+    { summary: false, reconnect: true, earlierLink: false },
+    { summary: true, reconnect: true, earlierLink: true },
+  ])('publishes a completed write at manual stop (summary=$summary, reconnect=$reconnect, earlierLink=$earlierLink)', async ({ summary, reconnect, earlierLink }) => {
     const f = fixture(false, true, 'report.md', 4194304, undefined, { phone: true, mobileSession: true });
     f.db.exec("UPDATE library_artifact_sessions SET relation_kind='referenced'");
     await f.tick();
@@ -1268,7 +1269,8 @@ describe('artifact delivery across transport reconnections', () => {
     f.store.transaction(() => {
       insert.run('call', DesktopDeliveryTool.Call, JSON.stringify({ ...meta, toolName: 'write', toolInput: { file_path: 'report.md', content } }), 2);
       insert.run('result', DesktopDeliveryTool.Result, JSON.stringify({ ...meta, isFinal: true }), 3);
-      if (summary) f.db.exec("UPDATE cowork_messages SET content='[report](report.md)',sequence=4 WHERE id='m1'");
+      if (earlierLink) f.db.exec("UPDATE cowork_messages SET content='[plan](plan.md)',sequence=1 WHERE id='m1'");
+      else if (summary) f.db.exec("UPDATE cowork_messages SET content='[report](report.md)',sequence=4 WHERE id='m1'");
       else f.db.exec("DELETE FROM cowork_messages WHERE id='m1'");
       f.store.updateRun('s', RemoteRunStatus.WaitingLocal);
       f.store.updateRun('s', RemoteRunStatus.Cancelling);
@@ -1291,7 +1293,10 @@ describe('artifact delivery across transport reconnections', () => {
       objectId: messageId, revision: String(revision), environment: 'https://example.invalid',
     });
     expect(live?.payload.blocks.filter((block: { type: string }) => block.type === 'artifact'))
-      .toEqual([expect.objectContaining(expected)]);
+      .toEqual([
+        expect.objectContaining(expected),
+        ...(earlierLink ? [expect.objectContaining({ name: 'plan.md', availability: 'desktop_only' })] : []),
+      ]);
   });
 
   it.each([

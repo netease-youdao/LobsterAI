@@ -196,9 +196,11 @@ export class RemoteDeliveredFileSync {
     return reply ?? (userStopped ? messages.find(row => row.type === DeliveryTool.Result) : undefined);
   }
 
-  private stoppedWrites(messages: DeliveryMessage[], cwd?: string): string[] {
+  private stoppedWrites(messages: DeliveryMessage[], cwd?: string, after?: DeliveryMessage): string[] {
     const files: string[] = [];
     for (const row of messages) {
+      // Messages are newest first. An earlier reply cannot select files written after it.
+      if (row === after) break;
       if (row.type !== DeliveryTool.Call || row.metadata.toolName !== DeliveryTool.Write) continue;
       const input = row.metadata.toolInput as { file_path?: unknown } | undefined;
       if (typeof input?.file_path !== 'string') continue;
@@ -511,17 +513,21 @@ export class RemoteDeliveredFileSync {
           addDeclaration(receipt.filePath, RemoteFileDeliveryKind.Link);
         }
       }
+      const hasExplicitDelivery = declarations.length > 0;
       for (const item of deliveredFileDeclarations(final.content, entry.cwd, true)) {
         addDeclaration(item.filePath, entry.userStopped ? RemoteFileDeliveryKind.Link : item.kind);
       }
-      for (const presentedPath of this.presentDeclarations(messages, entry.cwd)) {
+      const presented = this.presentDeclarations(messages, entry.cwd);
+      for (const presentedPath of presented) {
         addDeclaration(presentedPath, RemoteFileDeliveryKind.Link);
+      }
+      // Explicit deliveries and present calls still select the files to publish.
+      if (entry.userStopped && !presented.length && !hasExplicitDelivery) {
+        const selection = declarations.length ? final : undefined;
+        for (const file of this.stoppedWrites(messages, entry.cwd, selection)) addDeclaration(file, RemoteFileDeliveryKind.Link);
       }
       // A text-only final reply can accompany a native media card. When the reply selects files, honor that selection.
       if (!declarations.length) {
-        if (entry.userStopped) {
-          for (const file of this.stoppedWrites(messages, entry.cwd)) addDeclaration(file, RemoteFileDeliveryKind.Link);
-        }
         for (const [filePath, output] of outputs) {
           if (output.generatedMedia) addDeclaration(filePath, RemoteFileDeliveryKind.Link);
         }
