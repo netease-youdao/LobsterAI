@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
+import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput } from './returned-desktop-input.mjs';
 
 // Session-local durable evidence. Inherited input belongs to the original request's session.
 const UNKNOWN = 'unknown';
@@ -986,6 +987,10 @@ export async function recoverDesktopSteers(ctx, payload) {
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.InvalidPayload };
+  if (payload.confirmReturnedInput !== undefined) {
+    if (!desktopStop || !cancel || !payload.confirmReturnedInput) return { status: UNKNOWN };
+    return confirmReturnedDesktopInput(ctx, payload, inspectRemoteTurn, analyzeSessionEventsIdle);
+  }
   if ((payload.confirmNotReceived === true || payload.confirmContinuation === true) && !cancel && !desktopStop) {
     // A normal read may race another Host's writer or reuse a replay window.
     // Only attest absence in the complete log while holding the sole writer.
@@ -1032,6 +1037,8 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
   const key = replay ? JSON.stringify([sessionId, requestId, payload.localSteerIds ?? null]) : undefined;
   const agent = ctx.get('agents')?.get(sessionId);
   if (agent) {
+    if (hasUnflushedDesktopInput(agent) && (!desktopStop || !cancel || !await flushDesktopInput(ctx, agent)
+      || ctx.get('agents')?.get(sessionId) !== agent)) return { status: UNKNOWN, hasActiveRun: true };
     const inspect = () => {
       const revision = replay && Number.isSafeInteger(agent.session.seq) ? agent.session.seq : undefined;
       let evidence = replay && replayPage(agent.session, key, revision, payload.afterSeq);

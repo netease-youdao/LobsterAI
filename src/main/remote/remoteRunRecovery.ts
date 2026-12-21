@@ -213,8 +213,12 @@ export class RemoteRunRecovery {
         if (run.status !== RemoteRunStatus.Reconciling && !intent) continue;
         visited.add(id);
         try {
+          let desktopStopRequested: boolean | null = null;
+          try {
+            desktopStopRequested = this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId === run.runId;
+          } catch { /* Malformed diagnostic state must not prevent reconciliation. */ }
           remoteLogMessage('debug', '[RemoteRunRecovery] Recovering run after Gateway readiness', {
-            sessionId: id, runId: run.runId, stopRequested: !!intent,
+            sessionId: id, runId: run.runId, stopRequested: !!intent, desktopStopRequested,
           });
           await this.options.reconcile(id);
           if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
