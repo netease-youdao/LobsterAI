@@ -72,7 +72,7 @@ export struct CompactConfirmationDialog {
         }
       }.width('100%').padding(24)
     }.width('calc(100% - 48vp)').constraintSize({maxWidth:340,maxHeight:'calc(100% - 48vp)'})
-      .backgroundColor($r('app.color.surface')).borderRadius(24).border({width:0.5,color:$r('app.color.border'),radius:24})
+      .backgroundColor($r('app.color.surface')).borderRadius(24).border({width:0.5,color:$r('app.color.session_modal_border'),radius:24})
       .onAreaChange((_,area) => { this.stacked = Number(area.width) < 302 || (this.host()?.config?.fontSizeScale ?? 1) >= 1.4; })
   }
 }

@@ -644,8 +644,8 @@ export struct ConversationTimeline {
       if (this.tipId === change.id) {
         Column() {
           Row({space:10}) {
-            Stack() { Image($r('app.media.notice_info_circle')).width(17).height(17).colorFilter(iconTint('#4F46E5')) }
-              .width(28).height(28).borderRadius(14).backgroundColor('#144F46E5').margin({top:8})
+            Stack() { Image($r('app.media.notice_info_circle')).width(17).height(17).colorFilter(iconTint($r('app.color.history_active'))) }
+              .width(28).height(28).borderRadius(14).backgroundColor($r('app.color.history_active_fill')).margin({top:8})
             Text(interfaceText('在对话中途切换模型可能影响回答效果，并增加积分消耗。',this.appLanguage))
               .fontSize(14).lineHeight('20fp').layoutWeight(1).padding({top:10,bottom:10})
             Button({type:ButtonType.Circle,stateEffect:false}) { Image($r('app.media.close')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary'))) }

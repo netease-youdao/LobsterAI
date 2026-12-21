@@ -1558,7 +1558,9 @@ export struct CloudDetailContent {
           onOpenChange:(open:boolean) => { this.menuOpen = open; },deleteAllowed:!!this.deleteVersion,openFiles:(id:string) => { if (id===this.taskId) this.filesOpen = true; },
           remove:(id:string) => { if (id===this.taskId) this.confirmDelete(); }})
       }.height(navigationHeight).width('100%').padding({left:12,right:12,top:2,bottom:4})
-        .bindSheet($$this.filesOpen,this.fileSheet(),{height:Math.min(680,Math.max(120,(this.pageHeight-54)*0.68)),
+        .bindSheet($$this.filesOpen,this.fileSheet(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          height:Math.min(680,Math.max(120,(this.pageHeight-54)*0.68)),
           width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,showClose:false,dragBar:false,
           backgroundColor:$r('app.color.drawer_canvas'),maskColor:$r('app.color.modal_scrim'),
           onWillAppear:() => this.filesBars.sheet(this.host(),$r('app.color.drawer_canvas')),onWillDisappear:() => this.filesBars.hide()})
@@ -1587,7 +1589,9 @@ export struct CloudDetailContent {
         }.width('100%').constraintSize({maxWidth:760}).padding({left:16,right:16,top:4})
           .onAreaChange((_,area) => { this.questionComposerHeight = Number(area.height); })
           .enabled(this.snapshotReady).accessibilityLevel(this.snapshotReady ? 'auto' : 'no-hide-descendants')
-          .bindSheet($$this.modelOpen,this.modelSheet(),{width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false,
+          .bindSheet($$this.modelOpen,this.modelSheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false,
             backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),
             onWillAppear:() => this.modelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.modelBars.hide()})
       }

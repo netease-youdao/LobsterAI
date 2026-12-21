@@ -260,7 +260,9 @@ export struct HomeComposer {
         },configure:(m:SettingsModel) => { this.parameterModel = m; this.parametersOpen = true; },
         close:() => { this.modelSheet = false; }}).layoutWeight(1)
     }.width('100%').height('100%').backgroundColor($r('app.color.session_modal_surface'))
-      .bindSheet($$this.parametersOpen,this.parameters(),{maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),
+      .bindSheet($$this.parametersOpen,this.parameters(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),
         preferType:SheetType.BOTTOM,height:modelThinkingHeight(this.parameterModel,false),dragBar:false})
   }
   openAgent:() => void = () => {};
@@ -1207,7 +1209,9 @@ export struct HomeComposer {
                 this.icon($r('app.media.down'),11)
               }.id(this.remoteDetail ? 'detail-model-picker' : 'home-model-picker').height(40).constraintSize({maxWidth:'55%'}).flexShrink(this.permissionLabel ? 1 : 0).padding({left:6,right:6})
                 .onClick(() => { playTapFeedback(); this.blurEditor(); this.modelSheet = true; })
-                .bindSheet($$this.modelSheet,this.modelPicker(),{maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:true})
+                .bindSheet($$this.modelSheet,this.modelPicker(),{
+                  borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+                  maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:true})
             }
             if ((this.cloudDetail || this.cloudLocation) && this.cloudModelLabel) {
               Row({space:5}) {
@@ -1334,7 +1338,7 @@ struct HomeImportProgress {
         .backgroundColor($r('app.color.primary_action_surface')).onClick(this.cancelImport)
     }.width('calc(100% - 48vp)').constraintSize({maxWidth:400,maxHeight:'calc(100% - 32vp)'})
       .padding(24).backgroundColor($r('app.color.surface')).borderRadius(24)
-      .border({width:0.5,color:$r('app.color.border'),radius:24})
+      .border({width:0.5,color:$r('app.color.session_modal_border'),radius:24})
       .shadow({radius:22,offsetY:10,color:'#2E000000'})
   }
 }

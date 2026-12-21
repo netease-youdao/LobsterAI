@@ -199,6 +199,7 @@ struct PurchasePlans {
         Text(benefit.tooltip || '').width('100%').fontSize(14).lineHeight('20fp').fontColor($r('app.color.secondary'))
       }.alignItems(HorizontalAlign.Start).width('100%').padding(18)
     }.width(Math.min(280,Math.max(180,this.cardSpace-60))).constraintSize({maxHeight:'65%'})
+      .border({width:0.75,color:$r('app.color.session_modal_border'),radius:24})
   }
   @Builder
   detail(plan:PlanCard) {

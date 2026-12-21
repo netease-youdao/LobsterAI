@@ -420,7 +420,9 @@ struct ReplyContent {
           onWillAppear:() => this.showExportBars(),onWillDisappear:() => this.exportBars.hide()})
     } else {
       Stack() { this.markdownView() }.width('100%')
-      .bindSheet($$this.exporting,this.exportSheet(),{height:205,width:this.overlayLandscape ? Math.min(this.overlayWindowWidth,440)*0.75 : this.overlayWindowWidth,
+      .bindSheet($$this.exporting,this.exportSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:205,width:this.overlayLandscape ? Math.min(this.overlayWindowWidth,440)*0.75 : this.overlayWindowWidth,
         backgroundColor:$r('app.color.session_modal_surface'),maskColor:$r('app.color.table_export_scrim'),
         onWillAppear:() => this.showExportBars(),onWillDisappear:() => this.exportBars.hide(),
         preferType:SheetType.BOTTOM,dragBar:false,showClose:false})

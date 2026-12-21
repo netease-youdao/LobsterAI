@@ -642,7 +642,9 @@ struct Billing {
       }
     }.width('100%').height('100%').padding({bottom:!this.panel && (this.selecting || this.submitted) ? 0 : 1}).backgroundColor($r('app.color.profile_canvas'))
       .onAreaChange((_,area) => { this.viewportHeight = Number(area.height); })
-      .bindSheet($$this.sheetOpen,this.invoiceSheet(),{height:'94%',width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,
+      .bindSheet($$this.sheetOpen,this.invoiceSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:'94%',width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,
         dragBar:false,showClose:false,maskColor:$r('app.color.profile_sheet_scrim'),
         onWillAppear:() => this.sheetBars.sheet(this.getUIContext().getHostContext() as common.UIAbilityContext,$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.sheetBars.hide(),
         backgroundColor:$r('app.color.session_modal_surface'),

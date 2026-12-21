@@ -2329,7 +2329,7 @@ struct Index {
             Text(this.tr(capabilities[this.category].subtitle)).fontSize(13).fontWeight(500)
               .fontColor($r('app.color.secondary')).layoutWeight(1)
             if (!largeCaseText(this.caseFontScale)) {
-              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.profile_menu_arrow'))
+              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.secondary'))
             }
           }.width('100%').padding({left:4,right:4})
           ForEach(capabilities[this.category].cases, (item: HomeCase) => {
@@ -3939,7 +3939,9 @@ struct Index {
           }})
       }
     }.width(this.historyDetail || this.searchDetail ? 'calc(100% + 8vp)' : '100%').height(navigationHeight)
-      .bindSheet(this.filesOpen, this.fileSheet(), {height:Math.min(680,Math.max(120,(this.visibleHeight-54)*0.68)),
+      .bindSheet(this.filesOpen, this.fileSheet(), {
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:Math.min(680,Math.max(120,(this.visibleHeight-54)*0.68)),
         width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM, showClose:false, dragBar:false, backgroundColor:$r('app.color.drawer_canvas'), maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.filesBars.sheet(this.host(),$r('app.color.drawer_canvas')),
         shouldDismiss:(sheet:SheetDismiss) => { this.closeFiles(); sheet.dismiss(); },
         onWillDisappear:() => this.filesBars.hide(),onDisappear:() => { if (!this.filesOpen) this.fileSheets = []; }})
@@ -4069,7 +4071,9 @@ struct Index {
           allowSend:!!this.cloudOptions?.mode?.models?.length && cloudPermitted(this.locationAccess?.admission) &&
             (!this.cloudOptions?.mode?.availability || cloudPermitted(this.cloudOptions.mode.availability)) &&
             !this.locationLoading && !this.locationError && !this.cloudCreating,onSend:(dictated:boolean) => this.sendCloudHome(dictated)})
-          .bindSheet($$this.createModelOpen,this.creationModelSheet(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.createModelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.createModelBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false})
+          .bindSheet($$this.createModelOpen,this.creationModelSheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.createModelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.createModelBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false})
       } else {
       if (this.offlineDetail()) {
         DesktopOfflineStatus({name:this.current()?.deviceName || this.findDesktop(this.current()?.deviceId || '')?.name || '',
@@ -4105,10 +4109,14 @@ struct Index {
         onModel:(v:ModelChoice) => { if (this.currentId) { this.chooseDetail(v); } else { this.storeHomeModel(v); } },openAgent:() => this.showAgentPicker(),generation:this.editorGeneration, deviceLabel:this.current()?.deviceName || this.selectedDesktopName() || '', openDevices:() => this.openLocation(), generating:this.remoteIds.has(this.currentId) ? this.showRemoteStop() : this.streaming(),stopEnabled:!this.remoteIds.has(this.currentId) || this.stopAllowed(), onStop: () => { this.stopReply(); }, allowSend:this.remoteIds.has(this.currentId) ? this.remoteTextEnabled() : !this.currentId && this.selectedDesktop && this.historyScope ? this.homeRemoteEnabled() : localPreview && !this.desktopLock() && !this.streaming() && !this.sessionReadOnly() && (!!this.currentId || !this.agentCatalog || this.agentCatalog.syncStatus !== 'ready' || !!this.activeAgent() && usableAgent(this.activeAgent()!)), onSend: (dictated:boolean) => { if (this.remoteIds.has(this.currentId) || !this.currentId && this.selectedDesktop && this.historyScope) { this.submitText(false,false,dictated); } else { this.sendLocal(); } }, visibleHeight: this.visibleHeight, draft: $draft, editing: $editing, attachments: $attachments, openLogin: () => { this.openLogin(); } })
         .visibility(this.hideDesktopComposer() ? Visibility.None : Visibility.Visible)
         .onAreaChange((_,area) => { if (Number(area.height)>0) this.composerHeight = Number(area.height); })
-        .bindSheet($$this.agentSheet,this.agentPicker(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
+        .bindSheet($$this.agentSheet,this.agentPicker(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
       // ArkUI replaces an earlier bindSheet on the same node. Keep the agent picker independent.
       Blank().width(0).height(0).hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.permissionOpen,this.permissionSheet(),{preferType:SheetType.BOTTOM,backgroundColor:$r('app.color.session_modal_surface'),
+        .bindSheet($$this.permissionOpen,this.permissionSheet(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          preferType:SheetType.BOTTOM,backgroundColor:$r('app.color.session_modal_surface'),
           maskColor:$r('app.color.home_model_sheet_scrim'),onWillAppear:() => this.permissionBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.home_model_sheet_scrim')),
           onWillDisappear:() => this.permissionBars.hide(),onDisappear:() => { this.permissionTarget = undefined; },
           showClose:false,height:SheetSize.FIT_CONTENT,dragBar:false,width:Math.min(this.overlayWindowWidth,640)})
@@ -4121,7 +4129,9 @@ struct Index {
       bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12
     })
       .width('100%').constraintSize({maxWidth:conversationPageMaxWidth}).height('100%')
-      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
+      .bindSheet($$this.locationOpen,this.locationSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
   }
 
   build() {
@@ -4268,7 +4278,9 @@ struct Index {
       .onActionCancel(() => { if (this.dragging) { this.settle(this.drawerOpen); } }))
     // The inset sheet paints its own bottom. Its exposed sides need the same
     // underlying canvas as the rest of the native mask.
-    .bindSheet($$this.showCases, this.caseSheet(), { maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
+    .bindSheet($$this.showCases, this.caseSheet(), {
+      borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+      maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
       width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},
       height:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? SheetSize.LARGE : '70%',
       detents:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? [SheetSize.LARGE] : ['70%',SheetSize.LARGE],
