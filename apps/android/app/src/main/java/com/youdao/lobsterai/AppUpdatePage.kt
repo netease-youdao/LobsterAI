@@ -19,6 +19,7 @@ private enum class UpdateStore(val channel: String?, val detailsUrl: String, var
     VIVO("vivo", MARKET_DETAILS, "com.bbk.appstore"),
     HONOR("honor", "honormarket://details?id=", "com.hihonor.appmarket"),
     YINGYONGBAO("yingyongbao", "tmast://appdetails?pname=", "com.tencent.android.qqdownloader"),
+    LENOVO("lenovo", MARKET_DETAILS, "com.lenovo.leos.appstore"),
     GOOGLE_PLAY(null, MARKET_DETAILS, "com.android.vending"),
 }
 

@@ -58,7 +58,7 @@ export struct ThinkingCard {
     }, 32);
   }
 
-  private title():string { return this.tr(this.active ? '思考中' : '深度思考'); }
+  private title():string { return this.tr('深度思考'); }
 
   build() {
     Column({ space: 4 }) {

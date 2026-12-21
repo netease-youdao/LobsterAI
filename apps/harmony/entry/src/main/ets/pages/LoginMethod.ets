@@ -347,7 +347,9 @@ struct LoginFlow {
         if (!this.previewFlow && accountService.browser) {
           Button(this.tr('其他登录方式'),{stateEffect:false}).id('other-login-methods').width('100%').constraintSize({ minHeight: 48 }).fontSize(13).backgroundColor(Color.Transparent)
             .fontColor($r('app.color.secondary')).onClick(() => { this.methodsOpen = true; })
-            .bindSheet($$this.methodsOpen,this.otherMethods(),{maskColor:$r('app.color.modal_scrim'),backgroundColor:$r('app.color.surface'),height:SheetSize.FIT_CONTENT,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
+            .bindSheet($$this.methodsOpen,this.otherMethods(),{
+              borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+              maskColor:$r('app.color.modal_scrim'),backgroundColor:$r('app.color.surface'),height:SheetSize.FIT_CONTENT,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
 
         }
         if (!this.previewFlow && !accountService.sms) {
@@ -419,7 +421,7 @@ struct LoginFlow {
       }.width('100%').padding(24)
         .onAreaChange((_,area) => { this.measurePolicy(Number(area.width) - 48,true); })
     }.width('calc(100% - 48vp)').constraintSize({ maxWidth: 340, maxHeight: '90%' })
-      .borderRadius(24).backgroundColor($r('app.color.surface')).border({ width: 0.5, color: $r('app.color.border'), radius: 24 })
+      .borderRadius(24).backgroundColor($r('app.color.surface')).border({ width: 0.5, color: $r('app.color.session_modal_border'), radius: 24 })
   }
 
   @State stackActions: boolean = false;
@@ -454,7 +456,7 @@ struct LoginFlow {
           () => this.dismissChallenge(), () => this.verify())
       }.width('100%').padding(16)
     }.width('calc(100% - 48vp)').constraintSize({ maxWidth: 280, maxHeight: '90%' })
-      .borderRadius(14).backgroundColor($r('app.color.surface'))
+      .borderRadius(14).backgroundColor($r('app.color.surface')).border({width:1,color:$r('app.color.session_modal_border'),radius:14})
   }
   private smsInstructions(challenge: UpstreamSms): string {
     const message = this.tr('验证码发送次数已达上限，请使用当前手机号向 %@ 发送短信“%@”，发送后点击“我已发送”继续验证。');
@@ -505,7 +507,7 @@ struct LoginFlow {
             this.dialogActions(this.tr('取消'), this.tr('登录'),
               () => accountService.browser?.cancel(this.getUIContext().getHostContext() as common.UIAbilityContext),
               () => this.confirmEmployee())
-          }.width('90%').constraintSize({maxWidth:360}).padding(20).borderRadius(18).backgroundColor($r('app.color.surface'))
+          }.width('90%').constraintSize({maxWidth:360}).padding(20).borderRadius(18).backgroundColor($r('app.color.surface')).border({width:1,color:$r('app.color.session_modal_border'),radius:18})
         } else if (this.employeeFailed || this.error) {
           Column().width('100%').height('100%').backgroundColor($r('app.color.modal_scrim')).onClick(() => this.dismissEmployeeError())
           Column({ space: 16 }) {
@@ -514,7 +516,7 @@ struct LoginFlow {
             Button(this.tr('知道了'),{stateEffect:false}).width('100%').constraintSize({ minHeight: 48 })
               .backgroundColor($r('app.color.primary_action_surface')).fontColor($r('app.color.primary_action_text'))
               .onClick(() => this.dismissEmployeeError())
-          }.width('90%').constraintSize({ maxWidth: 360 }).padding(20).borderRadius(18).backgroundColor($r('app.color.surface'))
+          }.width('90%').constraintSize({ maxWidth: 360 }).padding(20).borderRadius(18).backgroundColor($r('app.color.surface')).border({width:1,color:$r('app.color.session_modal_border'),radius:18})
         } else if (this.step === Step.Consent) {
           Column().width('100%').height('100%').backgroundColor($r('app.color.modal_scrim'))
             .onClick(() => { this.step = Step.Method; })
@@ -630,7 +632,7 @@ struct LoginMethod {
         Column({space:16}) {
           ActivityIndicator()
           Text(interfaceText('正在退出...',this.language)).fontSize(15).fontColor($r('app.color.ink'))
-        }.padding(24).borderRadius(16).backgroundColor($r('app.color.surface')).id('profile.logout.progress')
+        }.padding(24).borderRadius(16).backgroundColor($r('app.color.surface')).border({width:1,color:$r('app.color.session_modal_border'),radius:16}).id('profile.logout.progress')
       }
     }.width('100%').height('100%')
   }

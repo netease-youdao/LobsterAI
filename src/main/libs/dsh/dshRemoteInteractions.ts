@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -172,12 +173,32 @@ function isSafeRemoteDisplayText(text: string): boolean {
     && !SENSITIVE_DISPLAY_PATTERN.test(text);
 }
 
-function isSensitiveSystemOrHiddenPath(targetPath: string): boolean {
+function canShortenFilePreview(targetPath: string, workspace: string): boolean {
   const normalized = path.posix.normalize(targetPath.replace(/\\/g, '/'));
   if (/^\/(?:etc|System|Library|usr|bin|sbin|var|private\/etc)(?:\/|$)/u.test(normalized)) {
-    return true;
+    return false;
   }
-  return normalized.split('/').some(segment => segment.startsWith('.') && segment !== '.' && segment !== '..');
+  const hidden = normalized.split('/').filter(segment => segment.startsWith('.') && segment !== '.' && segment !== '..');
+  if (!hidden.length) return true;
+
+  // Among hidden paths, only the session's own scratch directory is eligible.
+  if (hidden.length !== 1 || hidden[0] !== '.dsh-temp' || !path.isAbsolute(workspace)) return false;
+  if (targetPath.split(path.sep).includes('..')) return false;
+  const parts = path.relative(workspace, targetPath).split(path.sep);
+  if (parts.length < 2 || parts[0] !== hidden[0]) return false;
+  let current = workspace;
+  try {
+    for (const [index, part] of parts.entries()) {
+      current = path.join(current, part);
+      const stat = lstatSync(current, { throwIfNoEntry: false });
+      if (!stat) return true;
+      if (index === parts.length - 1) return stat.isFile() && stat.nlink === 1;
+      if (!stat.isDirectory()) return false;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function truncateUtf8ToBytes(text: string, maxBytes: number): string {
@@ -205,7 +226,7 @@ function formatBoundedFileSummary(
   prefix: string,
   targetLine: string,
   body: string,
-  allowTruncation: boolean,
+  allowTruncation: () => boolean,
 ): string | undefined {
   const header = `${prefix}\n${targetLine}`;
   if (!body) {
@@ -215,7 +236,7 @@ function formatBoundedFileSummary(
   if (Buffer.byteLength(full, 'utf8') <= 4096) {
     return full;
   }
-  if (!allowTruncation) {
+  if (!allowTruncation()) {
     return undefined;
   }
   const truncatedNote = t('remoteDecisionPreviewTruncated', { chars: String(body.length) });
@@ -278,7 +299,7 @@ function describeNativeScript(args: Record<string, unknown>, cwd: string, powerS
 
 // Native filesystem mutation tools (`write`, `edit`, `apply_patch`) can request
 // sandbox escalation when targeting paths outside the workspace or under read-only mode.
-function describeNativeFileOperation(toolName: string, args: Record<string, unknown>, baseCwd: string) {
+function describeNativeFileOperation(toolName: string, args: Record<string, unknown>, baseCwd: string, workspace: string) {
   const escalated = args.sandbox_permissions === 'danger-full-access'
     || args.sandbox_permissions === 'workspace-write';
   if (args.sandbox_permissions !== undefined && !escalated) return;
@@ -302,7 +323,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
       prefix,
       targetPath,
       normalizedContent,
-      !isSensitiveSystemOrHiddenPath(targetPath),
+      () => canShortenFilePreview(targetPath, workspace),
     );
     return summary ? { title, summary, remoteSafe: true } : undefined;
   }
@@ -332,7 +353,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
       prefix,
       targetPath,
       diffPreview,
-      !isSensitiveSystemOrHiddenPath(targetPath),
+      () => canShortenFilePreview(targetPath, workspace),
     );
     return summary ? { title, summary, remoteSafe: true } : undefined;
   }
@@ -348,7 +369,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
     if (!isSafeRemoteDisplayText(targetLine) || !isSafeRemoteDisplayText(normalizedPatch)) {
       return;
     }
-    const allowTruncation = !hasDeletion && targets.every(target => !isSensitiveSystemOrHiddenPath(target));
+    const allowTruncation = () => !hasDeletion && targets.every(target => canShortenFilePreview(target, workspace));
     const title = t('remoteDecisionApplyPatchTitle');
     const prefix = t(escalated ? 'remoteDecisionEscalatedApplyPatch' : 'remoteDecisionApplyPatch');
     const summary = formatBoundedFileSummary(prefix, targetLine, normalizedPatch, allowTruncation);
@@ -434,7 +455,7 @@ export class DshRemoteInteractions {
         ? native.effectiveWorkdir
         : session.cwd;
       if (path.isAbsolute(baseCwd)) {
-        const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd);
+        const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd, session.cwd);
         if (fsDescription) return fsDescription;
       }
     }

@@ -95,3 +95,15 @@ test('question status distinguishes local action, expiry, offline, resync and pe
   d.remoteAllowed=false;assert.equal(s.decisionStatus(d),'请在电脑处理');
   s.pending=true;assert.equal(s.decisionStatus(d),'正在核对处理结果');
 });
+
+test('media confirmation separates wrapped actions and reserves the filled button for the first option',()=>{
+  const button=between('  mediaAction(', '  @Builder');
+  const card=between('  media(d:Decision', '  private largeQuestions');
+  assert.match(button,/primary \? \$r\('app.color.primary_action_surface'\) : Color.Transparent/);
+  assert.match(button,/primary \? \$r\('app.color.primary_action_text'\) : \$r\('app.color.ink'\)/);
+  assert.match(button,/width:primary \? 0 : 1/);
+  assert.match(card,/main:LengthMetrics.vp\(8\),cross:LengthMetrics.vp\(8\)/);
+  assert.match(card,/if \(d.allowCancel\).*mediaAction\(this.tr\('取消'\),false/);
+  assert.match(card,/mediaAction\(o.label,o.label===q.options!\[0\].label/);
+  assert.match(card,/Scroll\(\)[\s\S]*this.mediaDetails[\s\S]*\.nestedScroll[\s\S]*info.cost[\s\S]*this.canRespond/);
+});

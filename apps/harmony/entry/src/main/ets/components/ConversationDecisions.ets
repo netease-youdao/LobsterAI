@@ -274,7 +274,18 @@ export struct ConversationDecisions {
   }
 
   @Builder
-  media(d:Decision,q:QuestionItem,info:MediaQuestion) {
+  mediaAction(label:string,primary:boolean,submit:()=>void) {
+    Button({type:ButtonType.Capsule}) {
+      Text(label).fontSize(15.5).fontWeight(primary ? 600 : FontWeight.Medium)
+        .textAlign(TextAlign.Center).fontColor(primary ? $r('app.color.primary_action_text') : $r('app.color.ink'))
+    }.width(this.largeQuestions() ? '100%' : undefined).constraintSize({minWidth:66,minHeight:44})
+      .padding({left:18,right:18,top:8,bottom:8})
+      .backgroundColor(primary ? $r('app.color.primary_action_surface') : Color.Transparent)
+      .border({width:primary ? 0 : 1,color:$r('app.color.session_modal_border')})
+      .onClick(()=>submit())
+  }
+  @Builder
+  mediaDetails(q:QuestionItem,info:MediaQuestion) {
     if (q.header) { Text(q.header).fontWeight(FontWeight.Medium).padding(8).borderRadius(12).backgroundColor($r('app.color.context')) }
     if (info.text) { Text(info.text).fontSize(15) }
     if (info.prompt) {
@@ -300,19 +311,30 @@ export struct ConversationDecisions {
           .borderRadius(8).backgroundColor($r('app.color.context')).border({width:0.5,color:$r('app.color.session_modal_border')}) })
       }.width('100%')
     }
+  }
+  @Builder
+  media(d:Decision,q:QuestionItem,info:MediaQuestion) {
+    Scroll() {
+      Column({space:8}) {
+        this.mediaDetails(q,info)
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }.width('100%').constraintSize({maxHeight:Math.min(300,this.maxPanelHeight)})
+      .nestedScroll({scrollForward:NestedScrollMode.SELF_FIRST,scrollBackward:NestedScrollMode.SELF_FIRST})
     Divider().strokeWidth(0.5).color($r('app.color.session_modal_border'))
     if (info.cost) { Text(info.cost).fontSize(14).lineHeight('20fp').fontColor(info.video ? $r('app.color.ink') : $r('app.color.secondary')) }
     if (this.canRespond(d)) {
-      Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End}) {
-        if (d.allowCancel) { Button(this.tr('取消'),{stateEffect:false}).onClick(()=>this.send(d,'cancel',{})) }
+      Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
+        if (d.allowCancel) { this.mediaAction(this.tr('取消'),false,()=>this.send(d,'cancel',{})) }
         ForEach((q.options ?? []).slice(0,2).reverse(),(o:QuestionOption)=>{
-          Button(o.label,{stateEffect:false}).onClick(()=>{
+          this.mediaAction(o.label,o.label===q.options![0].label,()=>{
             const answers:Answers = {};
             answers[q.questionId] = [o.label];
             this.send(d,'answer',answers);
           })
         },(o:QuestionOption)=>o.label)
-      }
+      }.width('100%')
+    } else {
+      this.pendingStatus(d)
     }
     if (q.options?.[1]?.description?.trim() || info.video) {
       Text(q.options?.[1]?.description?.trim() || this.tr('生成开始后通常无法取消，结果也可在个人主页查看。'))
@@ -628,7 +650,6 @@ export struct ConversationDecisions {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%')
           this.media(d,d.questions![0],info)
-          if (!this.canRespond(d)) { this.pendingStatus(d) }
         }.alignItems(HorizontalAlign.Start).width('100%').padding({left:18,right:18,top:14,bottom:16}).borderRadius(24)
           .backgroundColor($r('app.color.session_modal_surface')).border({width:0.75,color:$r('app.color.session_modal_border')})
       }
@@ -712,7 +733,7 @@ export struct ConversationDecisions {
             } else { this.questionCard(decision) }
           },(decision:Decision) => decisionKey(decision)+(decision.questionId ? '' : this.contextVersion))
         }.width('100%')
-      }.width('100%').constraintSize({maxWidth:560,maxHeight:mediaQuestion(this.row()!.questions) ? this.maxPanelHeight : this.approvalHeight})
+      }.width('100%').constraintSize({maxWidth:560,maxHeight:this.approvalHeight})
         .backgroundColor(Color.Transparent)
         .margin({top:this.folded ? ConversationMessageSpacing.noticeVertical : 0,
           bottom:this.folded ? ConversationMessageSpacing.noticeVertical : 0})

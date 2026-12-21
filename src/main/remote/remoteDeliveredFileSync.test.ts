@@ -327,6 +327,33 @@ describe('delivered files require live preparation and current successful-run ev
     await f.collect(); expect(f.accept).not.toHaveBeenCalled();
   });
 
+  test.each(['index.html', 'report.md', 'wrong target', 'cancelled', 'unchanged', 'changed result'])(
+    'rechecks an edit of an existing nested delivery (%s)', async scenario => {
+      const f = fixture(), folder = path.join(f.workspace, 'output');
+      const name = scenario === 'index.html' ? scenario : 'report.md';
+      const file = path.join(folder, name);
+      fs.mkdirSync(folder);
+      f.write('draft', file);
+      const baseline = Math.ceil(fs.statSync(file).mtimeMs) + 1;
+      await f.prepare(baseline);
+      const target = scenario === 'wrong target' ? 'other.md' : name;
+      f.message('call', 'tool_use', '', { toolName: 'edit', toolUseId: 'e',
+        toolInput: { file_path: path.join('output', target), old_string: 'draft', new_string: 'final' } });
+      if (scenario !== 'unchanged') {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        f.write('final', file);
+      }
+      f.message('result', 'tool_result', '', { toolUseId: 'e', isFinal: true, isCancelled: scenario === 'cancelled' });
+      f.finish({ withoutTools: true, linkedPath: file });
+      if (scenario === 'changed result') f.recordArtifact.mockImplementationOnce(async () => {
+        f.store.transaction(() => { f.db.prepare("UPDATE cowork_messages SET metadata='{}' WHERE id='result'").run(); });
+        return true;
+      });
+      await f.collect({ ...policy, features: { ...policy.features, htmlPreviewBundle: true },
+        types: [...policy.types, { ...policy.types[0], extensions: ['html'] }] });
+      expect(f.accept).toHaveBeenCalledTimes(scenario === name ? 1 : 0);
+    });
+
   test.each([true, false])('continued website requires the exact bytes written by this run (matches=%s)', async matches => {
     const f = fixture(), folder = path.join(f.workspace, 'site'), entry = path.join(folder, 'index.html');
     fs.mkdirSync(folder);

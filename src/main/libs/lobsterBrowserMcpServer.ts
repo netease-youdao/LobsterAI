@@ -112,7 +112,7 @@ const toolDefinitions = [
   ['press_key', { pageId: { type: 'number' }, key: { type: 'string' } }],
   ['resize_page', { pageId: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } }],
   ['handle_dialog', { pageId: { type: 'number' }, action: { type: 'string' }, promptText: { type: 'string' } }],
-  ['evaluate_script', { pageId: { type: 'number' }, function: { type: 'string' }, args: { type: 'array' } }],
+  ['evaluate_script', { pageId: { type: 'number' }, function: { type: 'string' }, args: { type: 'array', items: {} } }],
   ['wait_for', { pageId: { type: 'number' }, text: { type: 'string' }, timeout: { type: 'number' } }],
   ['${BrowserCredentialLoginTool.Name}', {
     pageId: { type: 'number' },

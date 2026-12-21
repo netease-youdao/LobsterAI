@@ -11,6 +11,7 @@ export struct ArtifactGroup {
   private itemsKey:string = '';
   private imagesKey:string = '';
   @Prop cloud:boolean = false;
+  @Prop thumbnailsEnabled:boolean = true;
   @Prop @Watch('group') files: Artifact[] = [];
   @Prop @Watch('group') reply: string = '';
   resolveFile?:ArtifactResolver;
@@ -36,7 +37,8 @@ export struct ArtifactGroup {
     Column({ space: 8 }) {
       if (this.groups.images.length === 1) {
         ForEach(this.groups.images,(f:Artifact) => {
-          ArtifactCard({cloud:this.cloud,file:f,resolveFile:this.resolveFile,loader:this.loader,beginPresentation:this.beginPresentation})
+          ArtifactCard({cloud:this.cloud,file:f,resolveFile:this.resolveFile,loader:this.loader,
+            thumbnailsEnabled:this.thumbnailsEnabled,beginPresentation:this.beginPresentation})
         },(f:Artifact) => this.fileKey(f))
       }
       else if (this.groups.images.length > 1) {
@@ -44,10 +46,12 @@ export struct ArtifactGroup {
           ForEach(this.groups.images.slice(0,this.images ? this.groups.images.length : 4),(f: Artifact, i: number) => {
             GridCol() {
               Stack() {
-                ArtifactCard({cloud:this.cloud, file: f, resolveFile:this.resolveFile,loader: this.loader, tile: true, beginPresentation:this.beginPresentation })
+                ArtifactCard({cloud:this.cloud, file: f, resolveFile:this.resolveFile,loader: this.loader, tile: true,
+                  thumbnailsEnabled:this.thumbnailsEnabled,beginPresentation:this.beginPresentation })
                 if (i === 3 && !this.images && this.groups.images.length > 4) {
                   Button('+' + (this.groups.images.length - 4),{type:ButtonType.Normal,stateEffect:false}).width('100%').height('100%')
-                    .backgroundColor('#73000000').borderRadius(12).fontColor(Color.White).fontSize(14).onClick(() => { playTapFeedback('primary'); this.images = true; })
+                    .backgroundColor('#73000000').borderRadius(12).fontColor(Color.White).fontSize(20).fontWeight(600)
+                    .onClick(() => { playTapFeedback('primary'); this.images = true; })
                 }
               }.width('100%').aspectRatio(1).clip(true)
             }

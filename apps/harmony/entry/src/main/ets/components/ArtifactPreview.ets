@@ -9,7 +9,6 @@ import { SystemBarLayer } from '../model/AppTheme';
 import { interfaceText } from '../model/InterfaceText';
 import { downloadFailureMessage } from '../model/ArtifactDownload';
 import { image } from '@kit.ImageKit';
-import { previewDecodeSize } from '../model/ImageTransform';
 import { PreviewImage } from './PreviewImage';
 import { AudioAttachmentPreview } from './AudioAttachmentPreview';
 import { OfficeAttachmentPreview } from './OfficeAttachmentPreview';
@@ -26,7 +25,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { webview } from '@kit.ArkWeb';
 import { Artifact, ArtifactLoader, representation, exportFile, isPreviewCopy, exportUnavailable, audioPreview, artifactKind, artifactSize, ext, officePreviewName, previewKind, safeName } from '../model/Artifacts';
-import { saveArtifactPhoto, exportArtifact, openArtifact, previewOffice, shareArtifact } from '../model/ArtifactFiles';
+import { decodeArtifactImage, saveArtifactPhoto, exportArtifact, openArtifact, previewOffice, shareArtifact } from '../model/ArtifactFiles';
 import { ReplyMarkdown } from './ReplyMarkdown';
 import { ArtifactIcon } from './ArtifactIcon';
 
@@ -182,18 +181,11 @@ export struct ArtifactPreview {
   }
   private async decodeImage(generation:number):Promise<void> {
     try {
-      const file = await fileIo.open(this.path,fileIo.OpenMode.READ_ONLY);
-      try {
-        const source = image.createImageSource(file.fd);
-        try {
-          const info = await source.getImageInfo();
-          if (generation!==this.decodeGeneration) return;
-          const bitmap = await source.createPixelMap({desiredSize:previewDecodeSize(info.size.width,info.size.height)});
-          if (generation!==this.decodeGeneration) { await bitmap.release(); return; }
-          this.bitmap = bitmap;
-          this.ready = true;
-        } finally { await source.release(); }
-      } finally { await fileIo.close(file); }
+      const bitmap = await decodeArtifactImage(this.path, () => generation === this.decodeGeneration);
+      if (!bitmap) return;
+      if (generation !== this.decodeGeneration) { await bitmap.release(); return; }
+      this.bitmap = bitmap;
+      this.ready = true;
     } catch (_) { if (generation===this.decodeGeneration) this.failed = true; }
   }
   private dismissPreview(): void {

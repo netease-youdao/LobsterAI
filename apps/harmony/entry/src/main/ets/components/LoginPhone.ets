@@ -87,6 +87,7 @@ export struct LoginPhone {
       }.width('100%')
     }.id('login-region-menu').width(this.menuWidth()).constraintSize({maxHeight:this.available()})
       .backgroundColor($r('app.color.login_focused')).borderRadius(14).clip(true)
+      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:14})
       .shadow({radius:10,offsetY:3,color:'#30000000'}).scrollBar(BarState.Off)
       .markAnchor({x:0,y:this.down() ? 0 : '100%'}).position({x:this.menuX(),y:this.menuY()})
       .onAreaChange((_,area) => {

@@ -1,4 +1,6 @@
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import path from 'node:path';
 
 import { expect, onTestFinished, test, vi } from 'vitest';
 
@@ -8,7 +10,7 @@ import { DshRemoteInteractions } from './dshRemoteInteractions';
 import { type DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { DshWaterfallReceipt } from './dshTypertClient';
 
-function setup() {
+function setup(cwd = process.cwd()) {
   const kv = new Map<string, unknown>();
   const emit = vi.fn();
   const store = {
@@ -21,7 +23,7 @@ function setup() {
     owner: () => ({ userId: 'user', scopeKey: 'personal' }),
   } as unknown as RemoteStore;
   const actor = { userId: 'user', scopeKey: 'personal' };
-  const decisions = new DshRemoteInteractions({ remote: store, currentOwner: () => actor, getSession: () => ({ id: 's', cwd: process.cwd() }),
+  const decisions = new DshRemoteInteractions({ remote: store, currentOwner: () => actor, getSession: () => ({ id: 's', cwd }),
     isCurrentTurn: () => true, evidence: { binding: () => ({ remoteRunId: 'run' }) } as unknown as DshRemoteTurnEvidence, ready: () => true,
     client: () => null, emit });
   decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
@@ -651,6 +653,89 @@ test('attested write, edit, and apply_patch sandbox escalations are reviewable a
     expect(patchReq.approval?.summary).toContain('*** Begin Patch');
   }
 });
+
+test.each(['allow', 'deny'] as const)('mobile can %s a long workspace temp script once', async behavior => {
+  const { decisions, live, delivery, resolve } = setup();
+  const filePath = path.join(process.cwd(), '.dsh-temp', 'pomodoro-qa', 'cdp-smoke.cjs');
+  live.request.toolName = 'write';
+  const nativeApproval = {
+    ...live.nativeApproval,
+    toolName: live.request.toolName,
+    fsArgumentsAttested: true,
+    args: { file_path: filePath, content: '// 使用测试页面检查计时器。\n'.repeat(200), sandbox_permissions: 'workspace-write' },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary).toContain(filePath);
+  expect(approval.summary).toContain('使用测试页面');
+  expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(4096);
+  const result = behavior === 'allow' ? { behavior } : { behavior, message: 'Denied' };
+  const mobile = decisions.submitApproval('req', result, {
+    source: 'mobile', submissionId: 'phone', expectedVersion: approval.approvalVersion,
+    operationDigest: approval.operationDigest, beforeDispatch: vi.fn(),
+  });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await mobile).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: behavior === 'allow' ? 'allowed-once' : 'rejected' });
+});
+
+test.each([
+  ['../other/.dsh-temp/script.js', ''],
+  ['.dsh-temp/.env', ''],
+  ['.dsh-temp/.git/config', ''],
+  ['.dsh-temp/notes.txt', 'api_key=hidden'],
+])('long sensitive writes stay local even under a temp directory (%s)', (filePath, suffix) => {
+  const { decisions, live } = setup();
+  live.request.toolName = 'write';
+  const nativeApproval = {
+    ...live.nativeApproval,
+    toolName: live.request.toolName,
+    fsArgumentsAttested: true,
+    args: { file_path: filePath, content: 'x'.repeat(5000) + suffix, sandbox_permissions: 'danger-full-access' },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+});
+
+test.each(['hard link', 'directory link', 'changed content'] as const)(
+  'rechecks long temp writes before mobile dispatch (%s)', async change => {
+    const cwd = mkdtempSync(path.join(process.cwd(), 'approval-review-'));
+    onTestFinished(() => rmSync(cwd, { force: true, recursive: true }));
+    const { decisions, live, delivery, resolve } = setup(cwd);
+    const temp = path.join(cwd, '.dsh-temp');
+    const target = path.join(temp, 'report.txt');
+    const original = path.join(cwd, '.env');
+    writeFileSync(original, 'fixture');
+    live.request.toolName = 'write';
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: live.request.toolName,
+      fsArgumentsAttested: true,
+      args: { file_path: target, content: 'x'.repeat(5000), sandbox_permissions: 'workspace-write' },
+    };
+    expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+    const approval = live.request.approval!;
+    expect(approval.remoteAllowed).toBe(true);
+    delivery.resolve(DshWaterfallReceipt.Applied);
+    const result = await decisions.submitApproval('req', { behavior: 'allow' }, {
+      source: 'mobile', submissionId: 'phone', expectedVersion: approval.approvalVersion,
+      operationDigest: approval.operationDigest,
+      beforeDispatch: () => {
+        if (change === 'hard link') {
+          mkdirSync(temp);
+          linkSync(original, target);
+        } else if (change === 'directory link') {
+          symlinkSync(cwd, temp, 'junction');
+        } else {
+          nativeApproval.args.content = 'x'.repeat(4999) + 'y';
+        }
+      },
+    });
+    expect(result.kind).toBe('known_not_applied');
+    expect(resolve).not.toHaveBeenCalled();
+  },
+);
 
 test('file operation approvals keep secrets, unattested calls, and oversized sensitive targets local-only', () => {
   // Missing fsArgumentsAttested stays local
