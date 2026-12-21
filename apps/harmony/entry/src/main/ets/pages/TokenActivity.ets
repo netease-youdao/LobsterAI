@@ -313,13 +313,16 @@ struct TokenActivity {
       .attributeModifier(glassMenu)
       .border({width:0.75,color:$r('app.color.action_menu_border'),radius:26}).borderRadius(26)
   }
+  private activityColor(level:number):ResourceColor {
+    return level === 0 ? $r('app.color.activity_empty') : activityColors[level];
+  }
   @Builder
   cell(c:ActivityCell) {
     Stack() {
       if (this.selected === c.date) {
         Blank().width(14).height(14).border({width:1,color:Color.White,radius:2})
       }
-    }.width(18).height(18).backgroundColor(activityColors[c.level]).borderRadius(3)
+    }.width(18).height(18).backgroundColor(this.activityColor(c.level)).borderRadius(3)
       .border({width:this.selected === c.date ? 2 : 0,color:'#FF9800',radius:3})
       .id('activity-day-'+c.date).accessibilityText(c.description).accessibilitySelected(this.selected === c.date)
       .onClick(() => { this.selected = c.date; })
@@ -349,7 +352,9 @@ struct TokenActivity {
     Row({space:5}) {
       Blank()
       Text(this.tr('少')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.ink'))
-      ForEach(activityColors,(color:string) => { Blank().width(9).height(9).backgroundColor(color).borderRadius(2) })
+      ForEach(activityColors,(_color:string,level:number) => {
+        Blank().width(9).height(9).backgroundColor(this.activityColor(level)).borderRadius(2)
+      })
       Text(this.tr('多')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.ink'))
     }.width('100%')
   }
@@ -432,7 +437,9 @@ struct TokenActivity {
         this.load();
       })
     }.width('100%').height('100%').padding({bottom:1}).backgroundColor($r('app.color.profile_canvas'))
-      .bindSheet($$this.preview,this.previewSheet(),{height:'94%',width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,showClose:false,dragBar:false,
+      .bindSheet($$this.preview,this.previewSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:'94%',width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,showClose:false,dragBar:false,
         backgroundColor:$r('app.color.session_modal_surface'),maskColor:$r('app.color.profile_sheet_scrim'),
         onWillAppear:() => this.sheetBars.sheet(this.ctx(),$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.sheetBars.hide()})
   }

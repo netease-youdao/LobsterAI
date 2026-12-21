@@ -36,7 +36,7 @@ import { InputConnection } from '../model/RemoteInputFile';
 import { common } from '@kit.AbilityKit';
 
 import { AttachmentImport, fitSelection, readSelection } from '../model/HomeAttachmentPolicy';
-import { HomeAttachment, readHomeAttachment, attachmentIcon, attachmentColor } from '../model/HomeAttachment';
+import { HomeAttachment, readHomeAttachment, attachmentIcon } from '../model/HomeAttachment';
 
 const microphoneDenied = '未获得麦克风权限，请在系统设置中允许 LobsterAI 使用麦克风。';
 const skipSwitchKey = 'lobsterai.skip-model-switch-confirm';
@@ -260,7 +260,9 @@ export struct HomeComposer {
         },configure:(m:SettingsModel) => { this.parameterModel = m; this.parametersOpen = true; },
         close:() => { this.modelSheet = false; }}).layoutWeight(1)
     }.width('100%').height('100%').backgroundColor($r('app.color.session_modal_surface'))
-      .bindSheet($$this.parametersOpen,this.parameters(),{maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),
+      .bindSheet($$this.parametersOpen,this.parameters(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),
         preferType:SheetType.BOTTOM,height:modelThinkingHeight(this.parameterModel,false),dragBar:false})
   }
   openAgent:() => void = () => {};
@@ -1169,8 +1171,7 @@ export struct HomeComposer {
                   Button({ type: ButtonType.Circle, stateEffect: false }) {
                     Stack() {
                       Circle().width(16).height(16).foregroundColor($r('app.color.surface'))
-                      Image($r('app.media.attachment_close_circle_filled')).width(18).height(18)
-                        .colorFilter(iconTint($r('app.color.supporting_icon')))
+                      Image($r('app.media.composer_attachment_remove')).width(18).height(18).scale({x:1.05,y:1.05})
                     }
                   }.width(34).height(34).padding(0).backgroundColor(Color.Transparent).accessibilityText(this.tr('删除%@').replace('%@',() => item.label))
                     .onClick(() => { playTapFeedback(); this.removeDraftAttachment(item.id); })
@@ -1207,7 +1208,9 @@ export struct HomeComposer {
                 this.icon($r('app.media.down'),11)
               }.id(this.remoteDetail ? 'detail-model-picker' : 'home-model-picker').height(40).constraintSize({maxWidth:'55%'}).flexShrink(this.permissionLabel ? 1 : 0).padding({left:6,right:6})
                 .onClick(() => { playTapFeedback(); this.blurEditor(); this.modelSheet = true; })
-                .bindSheet($$this.modelSheet,this.modelPicker(),{maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:true})
+                .bindSheet($$this.modelSheet,this.modelPicker(),{
+                  borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+                  maskColor:$r('app.color.home_model_sheet_scrim'),backgroundColor:$r('app.color.session_modal_surface'),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:true})
             }
             if ((this.cloudDetail || this.cloudLocation) && this.cloudModelLabel) {
               Row({space:5}) {
@@ -1246,8 +1249,8 @@ export struct HomeComposer {
             Button({ type: ButtonType.Circle, stateEffect: false }) {
               Stack() { if (this.generating) {
                 Blank().width(10).height(10).backgroundColor($r('app.color.primary_action_text')).borderRadius(2.5)
-              } else { Image($r('app.media.send')).width(16).height(16).scale({x:1.05,y:1.05})
-                .colorFilter(iconTint(this.canSend() ? $r('app.color.primary_action_text') : $r('app.color.disabled_arrow'))) } }
+              } else { Image(this.canSend() ? $r('app.media.send') : $r('app.media.send_disabled'))
+                .width(16).height(16).scale({x:1.05,y:1.05}) } }
                 .width(32).height(32).borderRadius(16).backgroundColor((this.generating ? this.stopEnabled : this.canSend()) ? $r('app.color.composer_send_background') : $r('app.color.disabled_send'))
             }.width(40).height(44).padding(0).backgroundColor(Color.Transparent)
             .id('composer-submit').accessibilityText(this.tr(this.generating ? (this.stopEnabled ? '停止当前任务' : '正在停止当前任务') : this.canSend() ? '发送' : '暂不可发送')).enabled(!this.voicePhase && (this.generating ? this.stopEnabled : this.canSend()))
@@ -1286,14 +1289,15 @@ struct DraftAttachmentPreview {
   build() {
     if (this.item.image && !this.failed) {
       Image(this.item.uri).width(64).height(64).objectFit(ImageFit.Cover).borderRadius(8)
-        .backgroundColor($r('app.color.context')).accessibilityText(this.item.label).margin({top:14,right:14})
+        .backgroundColor($r('app.color.profile_canvas')).accessibilityText(this.item.label).margin({top:14,right:14})
         .onError(() => { this.failed = true; })
     } else {
       Row({space:8}) {
-        Image(attachmentIcon(this.item.label)).width(22).height(22).colorFilter(iconTint(attachmentColor(this.item.label)))
-        Text(this.item.label).fontSize(11.5).lineHeight('16fp').fontWeight(500).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+        Image(attachmentIcon(this.item.fileName || this.item.label)).width(22).height(22).scale({x:1.05,y:1.05})
+        Text(this.item.label).fontSize(11.5).lineHeight('16fp').fontWeight(500).fontColor($r('app.color.ink'))
+          .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
       }.width(132).height(64).padding({left:10,right:10}).borderRadius(8)
-        .backgroundColor($r('app.color.context')).margin({top:14,right:14})
+        .backgroundColor($r('app.color.profile_canvas')).margin({top:14,right:14})
     }
   }
 }
@@ -1334,7 +1338,7 @@ struct HomeImportProgress {
         .backgroundColor($r('app.color.primary_action_surface')).onClick(this.cancelImport)
     }.width('calc(100% - 48vp)').constraintSize({maxWidth:400,maxHeight:'calc(100% - 32vp)'})
       .padding(24).backgroundColor($r('app.color.surface')).borderRadius(24)
-      .border({width:0.5,color:$r('app.color.border'),radius:24})
+      .border({width:0.5,color:$r('app.color.session_modal_border'),radius:24})
       .shadow({radius:22,offsetY:10,color:'#2E000000'})
   }
 }

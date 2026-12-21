@@ -190,7 +190,7 @@ export struct VideoAttachmentPreview {
   controls() {
     Row({space:6}) {
       Button({type:ButtonType.Circle,stateEffect:false}) {
-        Image(this.playing ? $r('app.media.audio_pause') : $r('app.media.audio_play')).width(28).height(28)
+        Image(this.playing ? $r('app.media.video_pause') : $r('app.media.video_play')).width(28).height(28)
       }.id('preview-video-play-pause').width(44).height(44).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText(this.tr(this.playing ? '暂停' : '播放')).onClick(() => this.toggle())
       Text(this.time(this.elapsedSeconds)).id('preview-video-position').fontSize(13).fontColor(Color.White).maxLines(1)
@@ -227,7 +227,7 @@ export struct VideoAttachmentPreview {
           ActivityIndicator()
         } else if (!this.playing && (!this.controlsVisible || this.availableHeight>=160)) {
           Button({type:ButtonType.Circle,stateEffect:false}) {
-            Image($r('app.media.audio_play')).width(32).height(32)
+            Image($r('app.media.video_play')).width(32).height(32)
           }.id('preview-video-toggle').width(56).height(56).padding(0).backgroundColor('#BB28282C')
             .accessibilityText(this.tr('播放')).onClick(() => this.toggle())
         }

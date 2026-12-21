@@ -335,7 +335,7 @@ export struct TaskSearch {
             .backgroundColor(Color.Transparent).padding(0).enterKeyType(EnterKeyType.Search)
             .onChange((v:string,preview?:PreviewText) => this.change(v,preview)).onSubmit(() => this.submit())
           if (this.query) {
-            Button({type:ButtonType.Circle,stateEffect:false}) { Image($r('app.media.attachment_close_circle_filled')).width(18).height(18).colorFilter(iconTint($r('app.color.profile_secondary'))) }
+            Button({type:ButtonType.Circle,stateEffect:false}) { Image($r('app.media.directory_clear')).width(18).height(18) }
               .width(44).height(44).id('search-clear').backgroundColor(Color.Transparent).accessibilityText(this.tr('清空搜索内容'))
               .onClick(() => { this.change(''); focusControl.requestFocus('task-search-input'); })
           }

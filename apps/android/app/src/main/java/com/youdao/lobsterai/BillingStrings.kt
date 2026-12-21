@@ -11,10 +11,7 @@ private val billingLabels = mapOf(
     "batch" to ("批量开票" to "Batch invoice"),
     "empty" to ("暂无账单记录" to "No billing records yet"),
     "helpTitle" to ("开票说明" to "About invoices"),
-    "scope" to ("有道支付的订单可在本页开票。App Store 订阅的发票问题，请联系 Apple 支持。" to "Request invoices here for orders paid through Youdao. For questions about App Store subscription invoices, contact Apple Support."),
-    "appleHistory" to ("查看 Apple 购买记录" to "View Apple purchase history"),
-    "appleSupport" to ("联系 Apple 支持" to "Contact Apple Support"),
-    "applePhone" to ("Apple 客服 %s" to "Apple Support %s"),
+    "scope" to ("有道支付的订单可在本页开票。" to "Request invoices here for orders paid through Youdao."),
     "selectAll" to ("全选" to "Select all"),
     "continue" to ("去开票" to "Request invoice"),
     "selectedCount" to ("已选 %d 笔" to "Selected: %d"),
@@ -73,7 +70,6 @@ private val billingLabels = mapOf(
     "login" to ("去登录" to "Log in"),
     "loadFailed" to ("暂时无法加载，请重试。" to "Couldn’t load. Please try again."),
     "offline" to ("网络不可用，请检查网络连接。" to "Network unavailable. Check your connection."),
-    "linkFailed" to ("无法打开链接。" to "Couldn’t open this link."),
 )
 
 internal fun billingText(key: String, language: AppLanguage, vararg args: Any): String {

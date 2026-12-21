@@ -104,7 +104,7 @@ struct CacheDialog {
         }
       }.width('100%').padding(22).alignItems(HorizontalAlign.Start)
     }.width('calc(100% - 40vp)').constraintSize({maxWidth:352,maxHeight:'calc(100% - 40vp)'}).backgroundColor($r('app.color.surface')).borderRadius(26)
-      .border({width:0.5,color:$r('app.color.border'),radius:26})
+      .border({width:0.5,color:$r('app.color.session_modal_border'),radius:26})
       .onAreaChange((_old: Area,area: Area) => { this.stacked = Number(area.width) < 300 ||
         ((this.getUIContext().getHostContext() as common.UIAbilityContext)?.config?.fontSizeScale ?? 1) >= 1.4; })
   }

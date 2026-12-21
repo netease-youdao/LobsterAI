@@ -63,6 +63,6 @@ export struct ModelRestrictionDialog {
         }
       }.width('100%').padding(24)
     }.width('calc(100% - 48vp)').constraintSize({maxWidth:this.showPlans() ? 340 : 400,maxHeight:'calc(100% - 48vp)'})
-      .backgroundColor($r('app.color.surface')).borderRadius(24).border({width:0.5,color:$r('app.color.border'),radius:24})
+      .backgroundColor($r('app.color.surface')).borderRadius(24).border({width:0.5,color:$r('app.color.session_modal_border'),radius:24})
   }
 }
