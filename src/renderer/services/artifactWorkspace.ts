@@ -1,8 +1,10 @@
 import type {
   BlankDocumentKind,
+  CreateBlankDocumentRequest,
   CreateBlankDocumentResponse,
   ListWorkspaceDirectoryRequest,
   ListWorkspaceDirectoryResponse,
+  ProbeGitWorkspaceRequest,
   ProbeGitWorkspaceResponse,
   RenameArtifactFileResponse,
   WorkspaceDirectoryEntry,
@@ -10,8 +12,12 @@ import type {
 import type { ArtifactBrowserWindowOpenEvent } from '../../shared/artifactPreview/constants';
 import { ReviewScope } from '../../shared/artifactPreview/reviewScopes';
 import type { ResolvedArtifactOutput } from '../../shared/artifactPreview/workspace';
+import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../shared/cowork/constants';
 import type { LocalArtifactItem } from '../../shared/library/types';
 import type { LocalWebService } from '../../shared/localWebServices/constants';
+import { CoworkArtifactScope } from '../types/artifact';
+import { accountBoundRequest } from './accountBoundRequest';
+import { i18nService } from './i18n';
 
 export type {
   BlankDocumentKind,
@@ -28,27 +34,44 @@ const EMPTY_GIT_PROBE: ProbeGitWorkspaceResponse = {
   branch: null,
 };
 
-export async function createBlankWorkspaceDocument(options: {
-  sessionId?: string;
-  cwd?: string;
-  kind: BlankDocumentKind;
-  baseName?: string;
-}): Promise<CreateBlankDocumentResponse> {
-  const api = window.electron?.artifact?.createBlankDocument;
-  if (!api) {
-    return { success: false, error: 'Blank document API is unavailable' };
+type WorkspaceTarget = Pick<ListWorkspaceDirectoryRequest, 'sessionId' | 'cwd'>;
+
+function resolveWorkspaceTarget({ sessionId, cwd }: WorkspaceTarget): WorkspaceTarget | { error: string } {
+  if (sessionId === CoworkArtifactScope.Home) {
+    const directory = cwd?.trim();
+    return directory ? { cwd: directory } : { error: i18nService.t('workspaceFilesSelectDirectory') };
   }
-  return api(options);
+  if (sessionId?.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
+    return { error: i18nService.t('workspaceSessionPending') };
+  }
+  // Only main can resolve a stored session's directory, including after an account change.
+  return sessionId === undefined ? { cwd } : { sessionId };
 }
 
-export async function probeWorkspaceGitStatus(options: {
-  sessionId?: string;
-  cwd?: string;
-}): Promise<ProbeGitWorkspaceResponse> {
+export async function createBlankWorkspaceDocument({
+  sessionId, cwd, ...document
+}: CreateBlankDocumentRequest): Promise<CreateBlankDocumentResponse> {
+  const target = resolveWorkspaceTarget({ sessionId, cwd });
+  if ('error' in target) return { success: false, error: target.error };
+  const api = window.electron?.artifact?.createBlankDocument;
+  if (!api) return { success: false, error: i18nService.t('artifactCreateBlankDocumentFailed') };
+  try {
+    return await accountBoundRequest(() => api({ ...target, ...document }));
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : i18nService.t('artifactCreateBlankDocumentFailed'),
+    };
+  }
+}
+
+export async function probeWorkspaceGitStatus(options: ProbeGitWorkspaceRequest): Promise<ProbeGitWorkspaceResponse> {
+  const target = resolveWorkspaceTarget(options);
+  if ('error' in target) return EMPTY_GIT_PROBE;
   const api = window.electron?.artifact?.probeGitWorkspace;
   if (!api) return EMPTY_GIT_PROBE;
   try {
-    return await api(options);
+    return await accountBoundRequest(() => api(target));
   } catch {
     return EMPTY_GIT_PROBE;
   }
@@ -111,19 +134,19 @@ export async function renameLocalArtifactFile(
   return api({ filePath, newBaseName });
 }
 
-export async function listWorkspaceDirectory(
-  options: ListWorkspaceDirectoryRequest,
-): Promise<ListWorkspaceDirectoryResponse> {
+export async function listWorkspaceDirectory({
+  sessionId, cwd, ...listing
+}: ListWorkspaceDirectoryRequest): Promise<ListWorkspaceDirectoryResponse> {
+  const target = resolveWorkspaceTarget({ sessionId, cwd });
+  if ('error' in target) return { success: false, error: target.error };
   const api = window.electron?.artifact?.listWorkspaceDirectory;
-  if (!api) {
-    return { success: false, error: 'Workspace directory API is unavailable' };
-  }
+  if (!api) return { success: false, error: i18nService.t('workspaceFilesLoadFailed') };
   try {
-    return await api(options);
+    return await accountBoundRequest(() => api({ ...target, ...listing }));
   } catch (error) {
     return {
       success: false,
-      error: error instanceof Error ? error.message : 'Failed to list workspace directory',
+      error: error instanceof Error ? error.message : i18nService.t('workspaceFilesLoadFailed'),
     };
   }
 }
