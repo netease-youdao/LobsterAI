@@ -392,7 +392,11 @@ function buildResolvedProfile(
     const authorizedCeiling = resolveAuthorizedContextCeiling(contextWindow, validWindows);
     modelDefaultContextWindows.set(modelId, contextWindow);
     modelAuthorizedCeilings.set(modelId, authorizedCeiling);
-    modelMaxTokens.set(modelId, maxTokens);
+    // A plan fallback sizes ordinary turns only. Keep that separate from a
+    // declared ceiling, which must also bound explicit compaction requests.
+    if (!rawModel.maxTokensIsDefault && (explicitMaxTokens !== undefined || catalogMaxTokens !== undefined)) {
+      modelMaxTokens.set(modelId, maxTokens);
+    }
 
     const catalogInput = Array.isArray(catalogModel?.input) && catalogModel.input.length > 0
       ? catalogModel.input.filter((m) => m === 'text' || m === 'image')

@@ -22,6 +22,35 @@ beforeEach(() => {
 });
 
 describe('server model metadata cache', () => {
+  test('detects per-model output changes and clearing without retaining invalid limits', () => {
+    const preview = { modelId: 'kimi-1218-preview', contextWindow: 262_144 };
+    const other = { modelId: 'other', maxTokens: 4_096 };
+    const refresh = (maxTokens?: number) => updateServerModelMetadataFromResponse([
+      { ...preview, maxTokens }, other,
+    ]);
+    expect(refresh()).toBe(true);
+    expect(refresh(65_536)).toBe(true);
+    expect(getServerModelMetadata(preview.modelId)?.maxTokens).toBe(65_536);
+    expect(refresh(65_536)).toBe(false);
+    expect(refresh(16_384)).toBe(true);
+    expect(refresh()).toBe(true);
+    for (const invalid of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(refresh(invalid)).toBe(false);
+      expect(getServerModelMetadata(preview.modelId)?.maxTokens).toBeUndefined();
+    }
+    expect(getServerModelMetadata(other.modelId)?.maxTokens).toBe(4_096);
+  });
+
+  test('keeps K3 catalog capacity while syncing a smaller server request budget', () => {
+    const k3 = { modelId: 'kimi-k3', runtimeProfile: 'moonshot-kimi-k3' };
+    expect(updateServerModelMetadataFromResponse([k3])).toBe(true);
+    expect(updateServerModelMetadataFromResponse([{ ...k3, maxTokens: 65_536 }])).toBe(true);
+    expect(getAllServerModelMetadata()[0]).toMatchObject({ maxTokens: 1_048_576, requestMaxTokens: 65_536 });
+    expect(updateServerModelMetadataFromResponse([{ ...k3, maxTokens: 65_536 }])).toBe(false);
+    expect(updateServerModelMetadataFromResponse([k3])).toBe(true);
+    expect(getServerModelMetadata(k3.modelId)?.requestMaxTokens).toBeUndefined();
+  });
+
   test('retains access decisions in both getters and detects permission changes', () => {
     const base = { modelId: 'chat', accessible: true };
     expect(updateServerModelMetadata([base])).toBe(true);
