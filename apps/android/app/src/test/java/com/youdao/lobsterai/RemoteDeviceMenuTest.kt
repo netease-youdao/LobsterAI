@@ -3,6 +3,8 @@ package com.youdao.lobsterai
 import androidx.compose.ui.unit.*
 import com.youdao.lobsterai.RemoteDeviceMenuAction.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteDeviceMenuTest {
@@ -17,6 +19,26 @@ class RemoteDeviceMenuTest {
     @Test fun currentConnectedComputerOffersWorkspaceAndRetirement() {
         assertEquals(listOf(OPEN, RETIRE), remoteDeviceMenuActions(
             desktop, selected = true, needsAccess = false, needsHelp = false))
+    }
+
+    @Test fun recoveryCardAndMenuKeepTheirOwnLabelsEvenIfDeviceStillSupportsTasks() {
+        val online = desktop.copy(protocolVersion = 1, hasControlAccess = true, capabilities = setOf("session.create"))
+        assertEquals("查看历史任务", online.cardActionLabel(selected = true, needsRecovery = true))
+        assertEquals("切换到此电脑 · 查看历史", online.cardActionLabel(selected = false, needsRecovery = true))
+        assertEquals("向此电脑发任务", remoteDeviceMenuActions(online, true, false, true).first().label)
+        assertEquals("切换到此电脑", remoteDeviceMenuActions(online, false, false, true).first().label)
+        assertTrue(online.availableForHomeTask)
+    }
+
+    @Test fun currentReadableComputerKeepsMenuLabelAcrossDifferentCapabilities() {
+        val syncOnly = desktop.copy(capabilities = setOf("session.read"))
+        assertEquals("查看同步任务", syncOnly.cardActionLabel(selected = true, needsRecovery = false))
+        assertEquals("切换到此电脑", syncOnly.cardActionLabel(selected = false, needsRecovery = false))
+        assertEquals("向此电脑发任务", desktop.cardActionLabel(selected = true, needsRecovery = false))
+        for (device in listOf(syncOnly, desktop)) {
+            assertEquals("向此电脑发任务", remoteDeviceMenuActions(device, true, false, false).first().label)
+            assertFalse(device.availableForHomeTask)
+        }
     }
 
     @Test fun accessAndRecoveryDependOnDeviceAvailability() {
@@ -36,6 +58,17 @@ class RemoteDeviceMenuTest {
         assertEquals(IntOffset(84, 59), place(380, LayoutDirection.Ltr))
         assertEquals(IntOffset(240, 59), place(380, LayoutDirection.Rtl))
         assertEquals(16, place(768, LayoutDirection.Ltr).y)
+    }
+
+    @Test fun thinkingOptionsAlignSelectionWithRowAndStayInsideWindow() {
+        fun place(center: Int, rowTop: Int = 680, direction: LayoutDirection = LayoutDirection.Ltr) =
+            DeviceMenuPosition(circleInset = 5, margin = 16, selectionCenter = center).calculatePosition(
+                IntRect(20, rowTop, 370, rowTop + 56), IntSize(390, 844), direction, IntSize(240, 120))
+        assertEquals(IntOffset(130, 674), place(34))
+        assertEquals(IntOffset(130, 622), place(86))
+        assertEquals(IntOffset(20, 622), place(86, direction = LayoutDirection.Rtl))
+        assertEquals(708, place(34, rowTop = 775).y)
+        assertEquals(16, place(86, rowTop = 10).y)
     }
 
     @Test fun insetWindowUsesActualSafeFrameOriginForBottomAnchor() {

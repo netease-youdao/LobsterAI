@@ -1,5 +1,5 @@
-import { OwnershipBatchScope } from '@shared/ownership/constants';
 import {
+  RemoteAdmissionStatus,
   RemoteConnectionReason,
   type RemoteSettingsState,
   RemoteSyncFileIssueReason,
@@ -11,6 +11,7 @@ import { i18nService } from '../../services/i18n';
 import {
   LegacyBatchModalMode,
   ownershipBatchService,
+  resolveDefaultBatchScope,
 } from '../../services/ownershipBatch';
 import { remoteSettingsService } from '../../services/remoteSettings';
 import Modal from '../common/Modal';
@@ -69,6 +70,7 @@ const CONNECTION_SETTLE_MS = 15000;
 
 const CloudSyncFailureKey = {
   Unavailable: 'remoteUnavailable',
+  LocalRecovery: 'remoteLocalRecoveryPending',
   AgentCatalogSyncFailed: 'remoteAgentCatalogSyncFailed',
   ControlSyncFailed: 'remoteControlSyncFailed',
   LoginExpired: 'remoteLoginExpired',
@@ -76,6 +78,7 @@ const CloudSyncFailureKey = {
 
 const SILENT_BACKGROUND_FAILURES = new Set<string>([
   CloudSyncFailureKey.Unavailable,
+  CloudSyncFailureKey.LocalRecovery,
   CloudSyncFailureKey.AgentCatalogSyncFailed,
   CloudSyncFailureKey.ControlSyncFailed,
 ]);
@@ -124,6 +127,9 @@ function resolveChannelBadge(
   visiblePendingSessions: number,
   pendingFiles: number,
 ): Pick<CloudSyncCardStatus, 'badgeTone' | 'badgeLabel'> {
+  if (state?.connectionReason === RemoteConnectionReason.VerifyingDevice) {
+    return { badgeTone: SettingsStatusTone.Progress, badgeLabel: t('remoteVerifyingDevice') };
+  }
   if (syncDescKey === 'remoteSyncRecovering') {
     return {
       badgeTone: SettingsStatusTone.Progress,
@@ -246,6 +252,34 @@ export function resolveCloudSyncCardStatus(
     }
   }
 
+  const admissionStatus = state?.syncHealth?.admissionStatus
+    ?? (state?.syncHealth?.admissionDeferred ? RemoteAdmissionStatus.Paused : RemoteAdmissionStatus.Idle);
+  if (admissionStatus === RemoteAdmissionStatus.InProgress) {
+    const progress = state?.syncHealth?.admissionProgress;
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Progress,
+        message: progress && progress.total !== null && progress.total > 0
+          ? formatCount('remoteHistoryAdmissionInProgressCount', {
+            processed: formatCountNumber(progress.processed),
+            total: formatCountNumber(progress.total),
+          })
+          : t('remoteHistoryAdmissionInProgress'),
+      },
+    };
+  }
+  if (admissionStatus === RemoteAdmissionStatus.Paused) {
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Amber,
+        message: t('remoteHistoryAdmissionDeferred'),
+        action: SyncNoticeAction.Reconnect,
+      },
+    };
+  }
+
   if (online && state?.syncHealth?.status === RemoteSyncHealthStatus.Syncing && (visiblePendingSessions > 0 || pendingFiles > 0)) {
     return {
       ...channelBadge,
@@ -312,7 +346,8 @@ export function stabilizeTransientSyncStatus(
 ): { identity: string; status: CloudSyncCardStatus } | null {
   const identity = state?.accountEpoch ? `${state.accountEpoch}:${remoteOwnerKey(state)}` : '';
   if (!identity || !state || error || !isCloudSyncEnabled(state) || !isRemoteOnline(state) || isBlockingCloudSyncFailure(remoteConnectionFailure(state))) {
-    return identity ? { identity, status: next } : null;
+    // Only cache progress from an online connection. A fresh hello supersedes any offline check.
+    return null;
   }
   const transientRefresh = Boolean(state.syncHealth?.statisticsUnavailable) && next.syncNotice === null;
   if (
@@ -455,10 +490,11 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
       });
 
   const openLegacySync = () => {
+    const initial = resolveDefaultBatchScope(summary);
     void ownershipBatchService.openBatch({
       mode: LegacyBatchModalMode.Manual,
-      scope: OwnershipBatchScope.AllLegacy,
-      customizing: false,
+      scope: initial.scope,
+      customizing: initial.customizing,
     });
   };
 

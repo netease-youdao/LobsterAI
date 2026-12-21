@@ -487,6 +487,10 @@ final class RemoteCommandService {
                   request.expectedControlVersion == nil else { return false }
             let encodedBytes = (try? JSONEncoder().encode(answers).count) ?? Int.max
             return encodedBytes <= 16_384 && (action == .answer || answers.isEmpty)
+        case (.setPermissionPreset, .setPermissionPreset):
+            return request.inputSchemaVersion == nil && request.sessionId?.isEmpty == false
+                && RemoteDecimalString.normalized(request.expectedControlVersion ?? "") != nil
+                && request.expectedInputVersion == nil
         default: return false
         }
     }

@@ -18,7 +18,7 @@ afterEach(() => {
   for (const db of databases.splice(0)) db.close();
 });
 
-function fixture(ids = ['first']) {
+function fixture(ids = ['first'], reconcileSession?: (sessionId: string) => Promise<boolean>) {
   vi.useFakeTimers();
   const db = new Database(':memory:');
   databases.push(db);
@@ -47,7 +47,7 @@ function fixture(ids = ['first']) {
   });
   const core = { remote, runSessionTransaction: <T>(operation: () => T) => remote.transaction(operation), deleteSession } as unknown as CoworkStore;
   const cleanup = vi.fn();
-  const service = new SessionDeletionService(core, runtime as unknown as CoworkRuntime, cleanup, () => actor, () => accountEpoch);
+  const service = new SessionDeletionService(core, runtime as unknown as CoworkRuntime, cleanup, () => actor, () => accountEpoch, reconcileSession);
   const updateRun = vi.spyOn(remote, 'updateRun');
   return { db, remote, runtime, service, cleanup, updateRun, deleteSession, deletedRuns,
     exists: (id = 'first') => Boolean(db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(id)),
@@ -211,4 +211,39 @@ test('still refuses deleting an unconfirmed DSH or active reconciling task when 
   f.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
   await expect(f.service.deleteLocal('first')).rejects.toThrow();
   expect(f.exists()).toBe(true);
+});
+
+test('allows deleting an inactive non-mobile task stuck on MissingGatewayBinding once reconcileSession proves idle and settles it', async () => {
+  let settle!: () => void;
+  const reconcile = vi.fn(async () => {
+    settle();
+    return true;
+  });
+  const f = fixture(['first'], reconcile);
+  settle = () => f.remote.updateRun('first', RemoteRunStatus.Interrupted);
+  f.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
+
+  await f.service.deleteLocal('first');
+
+  expect(reconcile).toHaveBeenCalledExactlyOnceWith('first');
+  expect(f.exists()).toBe(false);
+  expect(f.deletedRuns.get('first')?.status).toBe(RemoteRunStatus.Interrupted);
+  expect(f.cleanup).toHaveBeenCalledExactlyOnceWith('first');
+});
+
+test('still refuses deleting an unbound reconciling task if reconcileSession leaves it unsettled or if it is mobile-originated', async () => {
+  const unsettledReconcile = vi.fn(async () => false);
+  const fUnsettled = fixture(['first'], unsettledReconcile);
+  fUnsettled.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
+  await expect(fUnsettled.service.deleteLocal('first')).rejects.toThrow();
+  expect(unsettledReconcile).toHaveBeenCalledExactlyOnceWith('first');
+  expect(fUnsettled.exists()).toBe(true);
+
+  const mobileReconcile = vi.fn(async () => true);
+  const fMobile = fixture(['first'], mobileReconcile);
+  fMobile.remote.put('runCommand:first', 'mobile-cmd-1');
+  fMobile.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
+  await expect(fMobile.service.deleteLocal('first')).rejects.toThrow();
+  expect(mobileReconcile).not.toHaveBeenCalled();
+  expect(fMobile.exists()).toBe(true);
 });

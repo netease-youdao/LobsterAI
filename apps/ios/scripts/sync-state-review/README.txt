@@ -20,3 +20,8 @@ in the temporary copy; it does not change the simulator's system preferences.
 Screenshots cover both stalled/failure states in light/dark mode and 375-point width with the
 largest accessibility text size. These are simulator UI state fixtures, not an
 end-to-end reproduction or evidence that actual synchronization is repaired.
+
+Run with --only testCompletedReplySurvivesRateLimitAndPrecedesReadFailure to
+check a completed reply during refresh. The --refresh-limited fixture keeps the
+reply visible without an alert. The --refresh-failed fixture shows the inline
+retry action below the reply, as shown in compact-retry.png.

@@ -111,6 +111,13 @@ final class NativeLauncher: UIViewController {
     }
 }
 final class FakeLoginService: NativeLoginServicing {
+    func loginEmployee(completion: @escaping (Result<LoginUser, Error>) -> Void) {
+        if ProcessInfo.processInfo.arguments.contains("--employee-success") {
+            completion(.success(LoginUser(userID: "fixture", ydUserID: nil, phone: nil, nickname: nil, avatarURL: nil)))
+        } else {
+            completion(.failure(NativeLoginFailure.cancelled))
+        }
+    }
     private var verificationCount = 0
     func sendCode(to phone: String, presentingIn view: UIView, completion: @escaping (Result<Void, Error>) -> Void) {
         completion(ProcessInfo.processInfo.arguments.contains("--sms")

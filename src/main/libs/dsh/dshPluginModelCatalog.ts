@@ -1,5 +1,5 @@
 // Pure Node helpers for extracting third-party DSH plugin models from
-// `session/modelCatalog` and validating plugin model references at turn time.
+// `models/catalog` and validating plugin model references at turn time.
 //
 // Zero Electron imports — directly unit-testable under Node Vitest.
 
@@ -104,7 +104,7 @@ function parseReasoningMeta(raw: unknown): {
 }
 
 /**
- * Extracts third-party DSH plugin models from DSH's `session/modelCatalog`,
+ * Extracts third-party DSH plugin models from DSH's `models/catalog`,
  * excluding providers synced by LobsterAI itself and reserved built-ins.
  */
 export function extractDshPluginModels(

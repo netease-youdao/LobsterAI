@@ -5,6 +5,65 @@ type Failure = typeof RemoteInitializationFailure[keyof typeof RemoteInitializat
 const AUTOMATIC_RETRY_MS = 30_000;
 const MANUAL_RETRY_MS = 1000;
 
+export const RemoteInitializationStage = {
+  Precheck: 'precheck',
+  SyncSchema: 'sync_schema',
+  Identity: 'identity',
+  Fence: 'fence',
+  SecurityJournal: 'security_journal',
+  AgentSettings: 'agent_settings',
+  AgentSettingsAccess: 'agent_settings_access',
+  RegistrationStore: 'registration_store',
+  BridgeConstruct: 'bridge_construct',
+  BridgeStart: 'bridge_start',
+  SettingsReader: 'settings_reader',
+} as const;
+export type RemoteInitializationStage = typeof RemoteInitializationStage[keyof typeof RemoteInitializationStage];
+
+export interface RemoteInitializationDiagnostic {
+  stage?: RemoteInitializationStage;
+  errorType: string;
+  errorCode?: string;
+}
+
+const ALLOWED_ERROR_TYPES = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'SqliteError', 'AgentSettingsError',
+  'RemoteIdentityError', 'RemoteInitializationError', 'RemoteSecurityJournalError',
+  'RemoteSyncStateError', 'RemoteInputError',
+]);
+const SAFE_ERRNO_CODE = /^(?:E[A-Z0-9_]{1,31}|ERR_[A-Z0-9_]{1,40}|SQLITE_[A-Z0-9_]{1,40})$/u;
+const SAFE_AGENT_SETTINGS_REASON = /^[A-Z][A-Z0-9_]{1,47}$/u;
+
+/** Extract closed-set diagnostic fields only; never forward raw messages, paths, or cipher errors. */
+export function classifyRemoteInitializationDiagnostic(
+  error: unknown,
+  stage?: RemoteInitializationStage,
+): RemoteInitializationDiagnostic {
+  if (!(error instanceof Error)) {
+    return { ...(stage ? { stage } : {}), errorType: 'Unknown' };
+  }
+  const errorType = ALLOWED_ERROR_TYPES.has(error.name) ? error.name : 'Error';
+  const candidate = error as Error & { code?: unknown; reason?: unknown };
+  let errorCode: string | undefined;
+  if (error.name === 'AgentSettingsError' && typeof candidate.reason === 'string' && SAFE_AGENT_SETTINGS_REASON.test(candidate.reason)) {
+    errorCode = candidate.reason;
+  } else if (typeof candidate.code === 'string' && SAFE_ERRNO_CODE.test(candidate.code)) {
+    errorCode = candidate.code;
+  }
+  return {
+    ...(stage ? { stage } : {}),
+    errorType,
+    ...(errorCode ? { errorCode } : {}),
+  };
+}
+
+export class RemoteInitializationStageError extends Error {
+  constructor(readonly stage: RemoteInitializationStage, readonly cause: unknown) {
+    super(`Remote initialization failed at ${stage}`);
+    this.name = 'RemoteInitializationStageError';
+  }
+}
+
 export class RemoteInitializationError extends Error {
   constructor(readonly failure: Failure) { super(failure); this.name = 'RemoteInitializationError'; }
 }
@@ -13,7 +72,7 @@ interface Dependencies {
   initialize(): void;
   canRetry(): boolean;
   changed(): void;
-  report(failure: Failure | null, attempt: number): void;
+  report(failure: Failure | null, attempt: number, diagnostic?: RemoteInitializationDiagnostic): void;
 }
 
 /** Retries the original files only. It never resets credentials or security evidence. */
@@ -54,9 +113,15 @@ export class RemoteInitializationRecovery {
       clearTimeout(this.timer); this.timer = undefined;
       if (previous) this.report(null);
     } catch (error) {
-      this.currentFailure = error instanceof RemoteIdentityError || error instanceof RemoteInitializationError ? error.failure : RemoteInitializationFailure.DependencyUnavailable;
+      const stage = error instanceof RemoteInitializationStageError ? error.stage : undefined;
+      const underlying = error instanceof RemoteInitializationStageError ? error.cause : error;
+      this.currentFailure = underlying instanceof RemoteIdentityError || underlying instanceof RemoteInitializationError
+        ? underlying.failure : RemoteInitializationFailure.DependencyUnavailable;
       // Do not forward raw exceptions, paths, decrypted JSON or native cipher messages.
-      if (previous !== this.currentFailure) this.report(this.currentFailure);
+      const diagnostic = this.currentFailure === RemoteInitializationFailure.DependencyUnavailable
+        ? classifyRemoteInitializationDiagnostic(underlying, stage)
+        : undefined;
+      if (previous !== this.currentFailure) this.report(this.currentFailure, diagnostic);
       this.schedule();
       throw new RemoteInitializationError(this.currentFailure);
     } finally {
@@ -67,8 +132,11 @@ export class RemoteInitializationRecovery {
     }
   }
 
-  private report(failure: Failure | null): void {
-    try { this.deps.report(failure, this.attempts); } catch { /* Diagnostics are never execution evidence. */ }
+  private report(failure: Failure | null, diagnostic?: RemoteInitializationDiagnostic): void {
+    try {
+      if (diagnostic) this.deps.report(failure, this.attempts, diagnostic);
+      else this.deps.report(failure, this.attempts);
+    } catch { /* Diagnostics are never execution evidence. */ }
   }
 
   private schedule(): void {

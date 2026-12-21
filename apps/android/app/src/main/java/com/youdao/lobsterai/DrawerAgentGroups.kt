@@ -54,7 +54,11 @@ internal fun RemoteDrawerAgentGroups(
             if (catalog == null && fetched == null) fetched = withContext(Dispatchers.IO) { client.cachedAgentCatalog(device.id) }
             if (networkAvailable && client.isReady) {
                 try {
-                    withContext(Dispatchers.IO) { client.agentCatalog(device) }?.let { fetched = it; publish(it) }
+                    withContext(Dispatchers.IO) { client.agentCatalog(device) }?.let {
+                        fetched = it
+                        publish(it)
+                        history = withContext(Dispatchers.IO) { client.cachedDrawerSessions(ownerId, device.id) }
+                    }
                     denied = false
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -185,7 +189,7 @@ internal fun DrawerAgentSection(
                     } else null
                     val isLoading = RemoteDrawerActivity.isPendingLoading(pendingUpdatedAt, nowMs) ||
                         (activity[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(nowMs)
-                    DrawerRecentTaskRow(session.title.ifBlank { text("未命名会话") },
+                    DrawerRecentTaskRow(session.displayTitle,
                         selected = session.id == selectedSessionId, completedUnread = session.id in unreadIds,
                         loading = isLoading,
                         session = session, active = active) { onOpen(session) }

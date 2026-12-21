@@ -21,7 +21,8 @@
 import { existsSync } from 'node:fs';
 import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { appendPluginRecord, interruptedTurnClosers } from '@deepseek-ai/dsh-session';
+import { interruptedTurnClosers } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import { attachSessionToWorkspace, createAgentWorkspaceSync } from './agent-workspace-sync.mjs';
 import { createMcpSseBridge } from './mcp-sse-bridge.mjs';
@@ -35,7 +36,7 @@ import {
   VALID_PERMISSION_PRESETS,
 } from './ops-rpc-helpers.mjs';
 import { applyModelOperation, inspectModelOperation } from './remote-model.mjs';
-import { inspectDecisionReceipt, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
+import { inspectDecisionReceipt, inspectSessionIdle, recoverDesktopSteers, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
 import { getHostState } from './shared-state.mjs';
 import { DSH_SEARCH_POLICY, normalizeHostnamePolicyList } from './web-access-guard-helpers.mjs';
 
@@ -393,7 +394,7 @@ export function apply(ctx) {
               bootedAt: state.bootedAt,
               remoteTurnEvidenceVersion: 1,
               desktopTurnStopVersion: 1,
-              remoteModelReceiptVersion: 1,
+              remoteModelReceiptVersion: ctx.get('sessionController') ? 1 : 0,
               pluginsReady: { ...state.pluginsReady },
               providers: llm ? llm.listProviders() : [],
               mcpServers: [
@@ -415,6 +416,22 @@ export function apply(ctx) {
               return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
             }
             const result = await state.syncProviders(payload);
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'listCatalogModels': {
+            if (!state.listCatalogModels) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.listCatalogModels(payload);
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'testProviderConnection': {
+            if (!state.testProviderConnection) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.testProviderConnection(payload, request.signal);
             return jsonResponse({ ok: true, result });
           }
 
@@ -447,6 +464,7 @@ export function apply(ctx) {
               ? new Set(p.modelHiddenIds.filter((s) => typeof s === 'string' && s.trim().length > 0))
               : new Set();
             state.invalidateSkills?.();
+            state.reconcileToolDisclosure?.();
             return jsonResponse({
               ok: true,
               result: {
@@ -548,6 +566,7 @@ export function apply(ctx) {
             state.agents = nextAgents;
             state.agentOrder = nextOrder;
             state.invalidateSkills?.();
+            state.reconcileToolDisclosure?.();
             let workspaceSync;
             if (Array.isArray(p.workspaceDirectories) || Array.isArray(p.knownSessions)) {
               const dirs = Array.isArray(p.workspaceDirectories) ? p.workspaceDirectories : [];
@@ -596,6 +615,7 @@ export function apply(ctx) {
             }
             if (replace || syncedCount > 0) {
               state.invalidateSkills?.();
+              state.reconcileToolDisclosure?.();
             }
             return jsonResponse({
               ok: true,
@@ -606,8 +626,15 @@ export function apply(ctx) {
             });
           }
 
-          case 'inspectModelOperation':
-            return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+          case 'inspectModelOperation': {
+            const id = payload?.sessionId;
+            if (!payload?.confirmNotReceived) return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { matched: false } });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload, true) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'applyModelOperation': {
             const id = payload?.sessionId;
             if (modelWrites.has(id)) throw new Error('Model selection already pending');
@@ -657,13 +684,51 @@ export function apply(ctx) {
           }
           case 'inspectDesktopTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, false, true) });
-          case 'cancelDesktopTurn':
-            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+          case 'cancelDesktopTurn': {
+            if (!payload?.confirmReturnedInput) return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+            const id = payload.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { status: 'unknown' } });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+            } finally { modelWrites.delete(id); }
+          }
+          case 'inspectUserTerminal': {
+            const controller = ctx.get('terminalController');
+            const agent = ctx.get('agents')?.get(payload?.sessionId);
+            const terminal = agent && controller?.list(agent.id).find(item => item.id === payload?.id && item.origin === 'user');
+            const idle = terminal && (terminal.state === 'exited'
+              || await controller.inspectActivity(agent, terminal.id) === 'idle');
+            return jsonResponse({ ok: true, result: { idle: Boolean(idle) } });
+          }
+          case 'inspectSessionIdle':
+            return jsonResponse({ ok: true, result: await inspectSessionIdle(ctx, payload) });
           case 'repairInterruptedRemoteTurn':
             return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+          case 'recoverDesktopSteers': {
+            const id = payload?.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: false });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await recoverDesktopSteers(ctx, payload) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'inspectRemoteTurn':
           case 'cancelRemoteTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, action === 'cancelRemoteTurn') });
+          case 'pluginRecoveryIdle': {
+            const agents = ctx.get('agents');
+            const idle = !!agents && [...agents.list()].every(agent => agent.status === 'idle'
+              && !agent.inbox?.nextTurn?.length && !agent.inbox?.nextStep?.length);
+            return jsonResponse({ ok: true, result: { idle } });
+          }
+          case 'workbenchModelSource': {
+            const agent = ctx.get('agents')?.get(payload.sessionId);
+            const selection = agent?.model?.current?.();
+            return jsonResponse({ ok: true, result: state.workbenchModelSource?.(selection) ?? 'unknown' });
+          }
+          case 'pluginToolChoices':
+            return jsonResponse({ ok: true, result: await state.pluginToolChoices?.(payload) ?? [] });
           case 'bindSessionContext': {
             const p = payload && typeof payload === 'object' ? payload : {};
             const sessionId = typeof p.sessionId === 'string' ? p.sessionId.trim() : '';
@@ -675,6 +740,7 @@ export function apply(ctx) {
               const removedDelegated = state.delegatedChildAgents.delete(sessionId);
               if (removedSession || removedDelegated) {
                 state.invalidateSkills?.();
+                state.reconcileToolDisclosure?.(sessionId);
               }
               return jsonResponse({ ok: true, result: { unbound: sessionId } });
             }
@@ -777,6 +843,7 @@ export function apply(ctx) {
               state.searchPolicy = p.searchPolicy;
             }
             state.resetWebSearchCooldown?.();
+            ctx.emit('web/providers-changed');
             return jsonResponse({
               ok: true,
               result: {

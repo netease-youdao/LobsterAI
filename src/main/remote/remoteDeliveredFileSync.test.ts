@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { LibraryRelationKind } from '../../shared/library/constants';
 import type { LibraryArtifactCandidate } from '../../shared/library/types';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { RemoteFilePolicy } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { initializeLibraryTables } from '../library/libraryMigrations';
@@ -82,9 +82,14 @@ function fixture() {
     events.push('accept');
     return true;
   });
-  const prepare = async () => {
+  const prepare = async (scannedAt?: number) => {
     const preparedEpoch = epoch;
-    await sync.prepare('s', [workspace, desktop], actor, () => epoch === preparedEpoch && permitted);
+    const now = scannedAt === undefined ? undefined : vi.spyOn(Date, 'now').mockReturnValue(scannedAt);
+    try {
+      await sync.prepare('s', [workspace, desktop], actor, () => epoch === preparedEpoch && permitted);
+    } finally {
+      now?.mockRestore();
+    }
   };
   const collect = (rules = policy) => sync.collect(actor, rules, sessionId => sessionId === 's' && permitted, accept);
   let sequence = 0;
@@ -133,38 +138,131 @@ function fixture() {
 }
 
 describe('delivered files require live preparation and current successful-run evidence', () => {
-  test.each(['deliver', 'changed', 'no producer', 'later turn', 'reset', 'unrelated file', 'owner changed', 'damaged history'] as const)(
-    'handles a presentation linked after an unsuccessful turn (%s)', async scenario => {
-      const f = fixture();
-      const deck = path.join(f.workspace, '自我介绍.pptx');
-      const original = path.join(f.workspace, 'existing.pptx');
-      f.write('pre-existing', original);
+  test.each([256, 257, 10000])('retains named new outputs in a root of %i entries without admitting pre-existing files or aliases', async count => {
+    const f = fixture();
+    for (const root of [f.workspace, f.desktop]) {
+      for (let i = 0; i < count - (root === f.workspace ? 2 : 0); i++) fs.writeFileSync(path.join(root, `other-${i}`), '');
+    }
+    f.write('old');
+    const old = path.join(f.workspace, 'previous.md');
+    f.write('old', old);
+    await f.prepare(Math.ceil(fs.statSync(old).birthtimeMs) + 1);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const folder = path.join(f.workspace, '财报');
+    fs.mkdirSync(path.join(folder, 'charts'), { recursive: true });
+    const files = [1, 2, 3, 4].map(i => path.join(folder, 'charts', `${i}.png`)).concat(path.join(folder, 'report.md'));
+    for (const name of files.slice(0, 4)) f.write('new bytes', name);
+    const content = [1, 2, 3, 4, 5].map(i => `![chart](charts/${i}.png)`).join('\n');
+    f.write('unmentioned', path.join(folder, 'charts', '5.png'));
+    f.write(content, files[4]);
+    f.message('write-use', 'tool_use', '', { toolName: 'write', toolUseId: 'w', toolInput: { file_path: files[4], content } });
+    f.message('write-result', 'tool_result', '', { toolUseId: 'w', isFinal: true });
+    const moved = path.join(folder, 'previous.md');
+    fs.renameSync(old, moved);
+    const hidden = path.join(folder, '.hidden.md'), alias = path.join(folder, 'alias.md');
+    f.write('private', hidden);
+    fs.linkSync(f.source, alias);
+    const other = path.join(folder, 'other.md');
+    const named = [...files, f.source, hidden, alias, moved];
+    if (count > 256) { f.write('from another task', other); named.push(other); }
+    f.finish({ assistantText: named.map(name => `[file](${name})`).join(' ') });
+    await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'image', extensions: ['png'] }] });
+    expect(f.accept.mock.calls.map(call => call[3]).sort()).toEqual([...files].sort());
+  });
+
+  test.each(['changed report', 'old folder', 'failed script', 'unrelated image'] as const)(
+    'requires both a verified report and fresh linked output for partial scans (%s)', async scenario => {
+      const f = fixture(), folder = path.join(f.workspace, 'report');
+      for (let i = 0; i < 257; i++) fs.writeFileSync(path.join(f.workspace, String(i)), '');
+      if (scenario === 'old folder') fs.mkdirSync(folder);
       await f.prepare();
-      f.write('generated slides', deck);
-      f.write('draft slides', path.join(f.workspace, 'draft.pptx'));
-      f.finish({ status: 'failed', withoutTools: scenario === 'no producer', assistantText: '',
-        toolResult: scenario === 'unrelated file' ? 'saved other-自我介绍.pptx' : 'saved 自我介绍.pptx' });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      fs.mkdirSync(folder, { recursive: true });
+      const note = path.join(folder, 'summary.md'), chart = path.join(folder, 'plot.png');
+      const content = scenario === 'unrelated image' ? '# Report' : '![chart](plot.png)';
+      f.message('write', 'tool_use', '', { toolName: 'write', toolUseId: 'w', toolInput: { file_path: note, content } });
+      f.message('written', 'tool_result', '', { toolUseId: 'w', isFinal: true });
+      f.write(scenario === 'changed report' ? 'changed' : content, note);
+      f.write('plot', chart);
+      f.finish({ exitCode: scenario === 'failed script' ? 1 : 0, assistantText: `[report](${note}) ![chart](${chart})` });
+      await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'image', extensions: ['png'] }] });
+      expect(f.accept.mock.calls.map(call => call[3])).toEqual(scenario === 'changed report' ? [] : [note]);
+    });
+
+  describe.each([1, 2])('with %i unsuccessful turns', turns => {
+    test.each(['deliver', 'changed', 'no producer', 'later turn', 'reset', 'unrelated file', 'owner changed', 'damaged history'] as const)(
+      'handles a presentation linked after an unsuccessful turn (%s)', async scenario => {
+        const f = fixture();
+        const deck = path.join(f.workspace, '自我介绍.pptx');
+        const original = path.join(f.workspace, 'existing.pptx');
+        f.write('pre-existing', original);
+        // Capture the baseline ahead of Linux CLOCK_REALTIME_COARSE file birthtimes so a
+        // presentation written immediately afterward never falls behind scannedAt.
+        await f.prepare(Date.now() - 50);
+        f.write('generated slides', deck);
+        f.write('draft slides', path.join(f.workspace, 'draft.pptx'));
+        f.finish({ status: 'failed', withoutTools: scenario === 'no producer', assistantText: '',
+          toolResult: scenario === 'unrelated file' ? 'saved other-自我介绍.pptx' : 'saved 自我介绍.pptx' });
+        await f.collect();
+        expect(f.accept).not.toHaveBeenCalled();
+        if (scenario === 'damaged history') f.db.prepare("UPDATE remote_state SET value='{' WHERE key='runHistory:s:run1'").run();
+        if (scenario === 'owner changed') { f.switchAccount(otherOwner); f.switchAccount(owner); }
+        if (scenario === 'reset') f.sync.clear();
+        f.store.beginRun('s', 'next');
+        await f.prepare();
+        if (turns === 2 || scenario === 'later turn') {
+          f.store.updateRun('s', scenario === 'later turn' ? 'succeeded' : 'cancelled');
+          await f.collect();
+          f.store.beginRun('s', 'third');
+          await f.prepare();
+        }
+        if (scenario === 'changed') {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          f.write('replaced slides', deck);
+        }
+        const runId = f.store.run('s')!.runId;
+        f.message('reply', 'assistant', `[slides](${deck}) [existing](${original})`, { remoteRunId: runId });
+        f.store.updateRun('s', 'succeeded');
+        await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
+        expect(f.accept.mock.calls.map(call => call.slice(1, 4))).toEqual(scenario === 'deliver' ? [['reply', runId, deck]] : []);
+      });
+  });
+
+  test.each([8, 9])('limits presentation recovery after %i interrupted runs to the retained window', async turns => {
+    const f = fixture();
+    const deck = path.join(f.workspace, 'slides.pptx');
+    await f.prepare(Date.now() - 50);
+    f.write('slides', deck);
+    f.write();
+    f.finish({ status: 'failed', assistantText: '', toolResult: 'saved slides.pptx and report.md' });
+    for (let turn = 1; turn < turns; turn++) {
+      f.store.beginRun('s', `interruption-${turn}`);
+      await f.prepare();
+      f.store.updateRun('s', 'cancelled');
+    }
+    f.store.beginRun('s', 'delivery');
+    await f.prepare();
+    f.message('reply', 'assistant', '[deck](slides.pptx) [notes](report.md)', { remoteRunId: 'delivery' });
+    f.store.updateRun('s', 'succeeded');
+    await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual(turns === 8 ? [deck] : []);
+  });
+
+  test.each([RemoteRunStatus.Failed, RemoteRunStatus.Interrupted, RemoteRunStatus.Cancelled])(
+    'does not recover a write whose only failure signal is status=%s', async status => {
+      const f = fixture();
+      await f.prepare();
+      f.write('draft');
+      f.message('call', 'tool_use', '', { toolName: 'write', toolUseId: 'w', toolInput: { file_path: f.source, content: 'draft' } });
+      f.message('result', 'tool_result', '', { toolUseId: 'w', isFinal: true, status });
+      f.store.updateRun('s', RemoteRunStatus.Cancelled);
       await f.collect();
-      expect(f.accept).not.toHaveBeenCalled();
-      if (scenario === 'damaged history') f.db.prepare("UPDATE remote_state SET value='{' WHERE key='runHistory:s:run1'").run();
-      if (scenario === 'owner changed') { f.switchAccount(otherOwner); f.switchAccount(owner); }
-      if (scenario === 'reset') f.sync.clear();
       f.store.beginRun('s', 'next');
       await f.prepare();
-      if (scenario === 'changed') {
-        await new Promise(resolve => setTimeout(resolve, 10));
-        f.write('replaced slides', deck);
-      }
-      if (scenario === 'later turn') {
-        f.store.updateRun('s', 'succeeded');
-        f.store.beginRun('s', 'third');
-        await f.prepare();
-      }
-      const runId = f.store.run('s')!.runId;
-      f.message('reply', 'assistant', `[slides](${deck}) [existing](${original})`, { remoteRunId: runId });
-      f.store.updateRun('s', 'succeeded');
-      await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
-      expect(f.accept.mock.calls.map(call => call.slice(1, 4))).toEqual(scenario === 'deliver' ? [['reply', runId, deck]] : []);
+      f.message('reply', 'assistant', '[report](report.md)', { remoteRunId: 'next' });
+      f.store.updateRun('s', RemoteRunStatus.Succeeded);
+      await f.collect();
+      expect(f.accept).not.toHaveBeenCalled();
     });
 
   test('a damaged previous run cannot interrupt ordinary current-run deliveries', async () => {
@@ -739,9 +837,9 @@ describe('relative final Word deliveries retain run and directory evidence', () 
     fs.mkdirSync(folder);
     const old = path.join(folder, '历史.docx'), fresh = path.join(folder, '工作简报.docx');
     f.write('old document', old);
-    await f.prepare();
+    await f.prepare(Math.ceil(fs.statSync(old).birthtimeMs) + 1);
     // In an existing directory, the birth time must fall unambiguously after the baseline.
-    await new Promise(resolve => setTimeout(resolve, 5));
+    await new Promise(resolve => setTimeout(resolve, 25));
     f.write('new document', fresh);
     f.write('outside document', path.resolve(f.workspace, '../外部.docx'));
     f.finish({ assistantText: '[工作简报](nested/工作简报.docx) [历史](nested/历史.docx) [外部](../外部.docx)' });
@@ -752,8 +850,8 @@ describe('relative final Word deliveries retain run and directory evidence', () 
   test('ignores old files moved into a new folder, aliases and hidden or unmentioned files alongside the deliverable', async () => {
     const f = fixture(), folder = path.join(f.workspace, '项目'), old = path.join(f.workspace, '历史.docx');
     f.write('old document', old);
-    await new Promise(resolve => setTimeout(resolve, 5));
-    await f.prepare();
+    await f.prepare(Math.ceil(fs.statSync(old).birthtimeMs) + 1);
+    await new Promise(resolve => setTimeout(resolve, 25));
     fs.mkdirSync(path.join(folder, '.private'), { recursive: true });
     const fresh = path.join(folder, '汇报.docx'), moved = path.join(folder, '历史.docx');
     f.write('final', fresh);
@@ -805,8 +903,8 @@ describe('generated media delivery', () => {
     fs.mkdirSync(folder);
     const png = path.join(folder, 'final.png'), draft = path.join(folder, 'draft.png');
     f.write('old screenshot', png);
-    await f.prepare();
-    await new Promise(resolve => setTimeout(resolve, 5));
+    await f.prepare(Math.ceil(fs.statSync(png).mtimeMs) + 1);
+    await new Promise(resolve => setTimeout(resolve, 25));
     f.write('rendered screenshot', png); f.write('draft screenshot', draft);
     f.message('call', 'tool_use', '', { toolUseId: 'render', toolName: 'lobsterai_render_html_to_image',
       toolInput: { items: [{ outputPath: png }, { outputPath: draft }] } });

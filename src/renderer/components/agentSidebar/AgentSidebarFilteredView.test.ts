@@ -25,6 +25,7 @@ const makeActivityItem = (id: string, timestamp: number): AgentSidebarActivityIt
     canCollapseTasks: false,
     isLoadingTasks: false,
     hasLoadError: false,
+    hasRunningTask: false,
     tasks: [],
   },
   task: {

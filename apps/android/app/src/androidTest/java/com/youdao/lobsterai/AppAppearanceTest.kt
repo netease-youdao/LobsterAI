@@ -122,8 +122,8 @@ class AppAppearanceTest {
                             ProfileOverview(modifier = Modifier.fillMaxSize().statusBarsPadding(),
                                 name = "LobsterAI", language = "简体中文", balanceLabel = "可用积分",
                                 planName = "标准", languageLabel = "语言",
-                                privacyLabel = "隐私与权限", aboutLabel = "关于我们", logoutLabel = "退出登录",
-                                onLanguage = {}, onPrivacy = {}, onAbout = {}, onLogout = {},
+                                privacyLabel = "隐私与权限", logoutLabel = "退出登录",
+                                onLanguage = {}, onPrivacy = {}, onAbout = {}, onVersion = {}, onLogout = {},
                                 appearance = appearance, languageCode = AppLanguage.SIMPLIFIED_CHINESE,
                                 onFontSize = { fontOpened = true }) {
                                 androidx.compose.material3.Text("100.00")

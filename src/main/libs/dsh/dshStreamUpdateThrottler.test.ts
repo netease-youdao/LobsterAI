@@ -133,4 +133,45 @@ describe('DshStreamUpdateThrottler', () => {
     expect(emitted).toHaveLength(2);
     expect(persisted).toHaveLength(2);
   });
+
+  test('flushSession and flushAll immediately deliver pending updates and cancel trailing timers', () => {
+    const persisted: TestEntry[] = [];
+    const emitted: TestEntry[] = [];
+    const throttler = new DshStreamUpdateThrottler<TestEntry>({
+      emitIntervalMs: 100,
+      persistIntervalMs: 250,
+      onPersist: (entry) => persisted.push(entry),
+      onEmit: (entry) => emitted.push(entry),
+    });
+
+    throttler.schedule({ sessionId: 's1', messageId: 'm1', content: 's1-1' });
+    throttler.schedule({ sessionId: 's2', messageId: 'm2', content: 's2-1' });
+    vi.advanceTimersByTime(20);
+    throttler.schedule({ sessionId: 's1', messageId: 'm1', content: 's1-final' });
+    throttler.schedule({ sessionId: 's2', messageId: 'm2', content: 's2-final' });
+
+    // Flushing s1 persists & emits s1-final right away without flushing s2.
+    throttler.flushSession('s1');
+    expect(persisted).toEqual([
+      { sessionId: 's1', messageId: 'm1', content: 's1-1' },
+      { sessionId: 's2', messageId: 'm2', content: 's2-1' },
+      { sessionId: 's1', messageId: 'm1', content: 's1-final' },
+    ]);
+    expect(emitted).toEqual([
+      { sessionId: 's1', messageId: 'm1', content: 's1-1' },
+      { sessionId: 's2', messageId: 'm2', content: 's2-1' },
+      { sessionId: 's1', messageId: 'm1', content: 's1-final' },
+    ]);
+
+    // flushAll delivers s2-final immediately, and advancing timers causes no duplicate delivery.
+    throttler.flushAll();
+    vi.advanceTimersByTime(500);
+    expect(persisted).toEqual([
+      { sessionId: 's1', messageId: 'm1', content: 's1-1' },
+      { sessionId: 's2', messageId: 'm2', content: 's2-1' },
+      { sessionId: 's1', messageId: 'm1', content: 's1-final' },
+      { sessionId: 's2', messageId: 'm2', content: 's2-final' },
+    ]);
+    expect(emitted).toHaveLength(4);
+  });
 });

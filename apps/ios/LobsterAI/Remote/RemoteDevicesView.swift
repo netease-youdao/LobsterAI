@@ -987,6 +987,12 @@ final class RemoteDevicesViewModel: ObservableObject {
             || confirmedDisconnections[device.deviceId] != nil
     }
 
+    func deviceListItems(activeDeviceID: String?) -> [RemoteDeviceListItem] {
+        RemoteDeviceListItem.ordered(devices.map { device in
+            RemoteDeviceListItem(device: device, state: presentationState(for: device), activeDeviceID: activeDeviceID)
+        })
+    }
+
     func presentationState(for device: RemoteDesktopDevice) -> RemoteDesktopPresentationState {
         if isConnectionRemoved(for: device) {
             return .blocked(L10n.text("devices.connection.removed"))
@@ -1004,6 +1010,7 @@ final class RemoteDevicesViewModel: ObservableObject {
         case "offline": return .offline
         case "online":
             if device.hasReadAccess {
+                if device.hasHistoryStatus { return .available }
                 switch syncDisplay.status(for: device) {
                 case "syncing": return .syncing
                 case "stale": return .stale
@@ -1399,13 +1406,14 @@ struct RemoteDevicesView: View {
             }
             .padding(.horizontal, 2)
 
-            ForEach(viewModel.devices) { device in
+            ForEach(viewModel.deviceListItems(activeDeviceID: activeDeviceID)) { item in
+                let device = item.device
                 RemoteDeviceRow(
                     device: device,
-                    state: viewModel.presentationState(for: device),
+                    state: item.state,
                     connection: viewModel.connection(for: device),
                     isConnectionRemoved: viewModel.isConnectionRemoved(for: device),
-                    isSelected: isActiveDevice(device),
+                    isSelected: item.isActive,
                     isBusy: viewModel.busyDeviceIds.contains(device.deviceId),
                     isRefreshing: viewModel.isLoading,
                     isRefreshDisabled: !connectivity.isAvailable || viewModel.isLoading || viewModel.isRefreshThrottled,
@@ -1437,12 +1445,9 @@ struct RemoteDevicesView: View {
         }
     }
 
-    private func isActiveDevice(_ device: RemoteDesktopDevice) -> Bool {
-        guard device.hasReadAccess else { return false }
-        if onUseDevice != nil {
-            return !isCloudMode && device.deviceId == activeComputerDeviceID
-        }
-        return device.deviceId == viewModel.selectedDeviceId
+    private var activeDeviceID: String? {
+        guard onUseDevice != nil else { return viewModel.selectedDeviceId }
+        return isCloudMode ? nil : activeComputerDeviceID
     }
 
     private var onlineSlotCount: Int {
@@ -2145,6 +2150,12 @@ private struct RemoteDeviceRow: View {
                         .lobsterFont(.caption)
                         .foregroundColor(statusTextColor)
                         .fixedSize(horizontal: false, vertical: true)
+                    if state == .available, let progress = device.historyStatusLabel {
+                        Text(progress)
+                            .lobsterFont(.caption)
+                            .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
@@ -2518,6 +2529,9 @@ private struct RemoteDeviceRow: View {
         }
         switch state {
         case .available, .stale:
+            if device.hasHistoryStatus, device.isAvailableForHomeTask {
+                return L10n.text("devices.history.ready")
+            }
             return L10n.text(device.isSyncOnly ? "devices.status.syncOnly" : "devices.status.ready")
         case .syncing:
             return L10n.text("devices.status.syncing")

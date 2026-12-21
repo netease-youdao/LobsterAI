@@ -12,6 +12,7 @@ import okhttp3.*
 /** Public catalog only. Display fields and fallbacks match the iOS/Web catalog. */
 internal class PricingRecord(private val json: JSONObject) {
     fun text(key: String): String? = if (json.isNull(key)) null else json.optString(key)
+    fun trimmedString(key: String): String? = (json.opt(key) as? String)?.trim()?.takeIf(String::isNotEmpty)
     fun number(key: String): BigDecimal? = text(key)?.toBigDecimalOrNull()
     fun flag(key: String): Boolean? = if (json.isNull(key)) null else json.optBoolean(key)
     fun record(key: String): PricingRecord? = json.optJSONObject(key)?.let(::PricingRecord)

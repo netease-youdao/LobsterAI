@@ -234,3 +234,68 @@ it('does not release evidence or restart again after coordinator close', async (
   await expect(security.recover()).rejects.toThrow();
   expect(f.store().needsSecurityRecovery()).toBe(true);
 });
+
+it('recovers initial security journal migration and preserves legacy ownership after startup health check failure', async () => {
+  const f = fixture();
+  f.create('legacy-task');
+  expect(f.store().get('ownershipProof:legacy-task')).toBeNull();
+  const health = vi.spyOn(f.store(), 'verifyExecutionDatabaseHealth').mockResolvedValue(false);
+  const security = f.security();
+  await expect(security.available()).rejects.toThrow('Core database health');
+  expect(f.io.current).toBeNull();
+  expect(f.store().get('securityJournalMigrated')).toBeNull();
+  health.mockResolvedValue(true);
+  await security.recover();
+  await security.available();
+  expect(f.io.current).toBeTruthy();
+  expect(f.store().get('securityJournalMigrated')).toBe(true);
+  expect(f.store().get('databaseInstance')).toBe(identity.databaseId);
+  expect(f.store().owner('legacy-task')).toEqual(owner);
+  expect(f.store().get('ownershipProof:legacy-task')).toBeTruthy();
+  expect(f.store().needsSecurityRecovery()).toBe(false);
+});
+
+it('continues to fail closed when security journal disappears after initial migration has completed', async () => {
+  const f = fixture();
+  f.create('task');
+  const security = f.security();
+  await security.available();
+  expect(f.store().get('securityJournalMigrated')).toBe(true);
+  f.io.current = null;
+  f.store().setSecurityRecoveryRequired(true);
+  await security.recover();
+  await expect(security.available()).rejects.toThrow('Missing current security anchor');
+  expect(f.io.current).toBeNull();
+  expect(f.store().needsSecurityRecovery()).toBe(true);
+});
+
+it('does not trigger background recovery timer while initial startup verification is still running', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const f = fixture();
+  let releaseHealth!: (healthy: boolean) => void;
+  vi.spyOn(f.store(), 'verifyExecutionDatabaseHealth').mockImplementation(() => new Promise<boolean>(resolve => { releaseHealth = resolve; }));
+  const security = f.security();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(security.recoveryState()).toMatchObject({ required: true, attempts: 0, recovering: false });
+  releaseHealth(true);
+  await security.available();
+  expect(security.recoveryState()).toMatchObject({ required: false, attempts: 0, recovering: false });
+});
+
+it('does not log a misleading local recovery warning when closed during initialization rollback', async () => {
+  const f = fixture();
+  let releaseHealth: ((healthy: boolean) => void) | undefined;
+  vi.spyOn(f.store(), 'verifyExecutionDatabaseHealth').mockImplementation(() => new Promise<boolean>(resolve => { releaseHealth = resolve; }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const security = f.security();
+    await vi.waitFor(() => expect(releaseHealth).toBeTypeOf('function'));
+    security.close();
+    releaseHealth!(true);
+    await expect(security.available()).rejects.toThrow('closed');
+    const failures = warn.mock.calls.filter(([message]) => message === '[RemoteSecurity] Mobile execution requires local recovery');
+    expect(failures).toEqual([]);
+  } finally {
+    warn.mockRestore();
+  }
+});

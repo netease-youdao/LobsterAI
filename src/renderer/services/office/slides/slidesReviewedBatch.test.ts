@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest';
 
 import { SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
 import { SlidesNumericReviewError } from './slidesNumericReview';
-import { applyReviewedBatch } from './slidesReviewedBatch';
+import { applyReviewedBatch, recordMetricPreview } from './slidesReviewedBatch';
 
 test('confirmation is restricted to one live document, revision and original edit batch', () => {
   const ops = [{ type: SlidesEditType.SetChartValue, slide: 3, point: 6, value: 1600 }];
@@ -51,4 +51,21 @@ test('a confirmation can echo its exact original edits, but cannot replace or re
   expect(() => applyReviewedBatch(session, { ...confirm, edits: [{ ...edits[0], value: 41 }, edits[1]] }, 7)).toThrow('differ');
   applyReviewedBatch(session, { ...confirm, edits: [{ value: 40, type: SlidesEditType.SetChartValue }, edits[1]] }, 7);
   expect(session.applyAgentEdits).toHaveBeenLastCalledWith(edits, 7, confirm.keepReferences, true);
+});
+
+test('a linked update consumes an exact preview for one session and revision', () => {
+  const session = { applyAgentEdits: vi.fn() };
+  const update = { key: 'sales', value: 112, expectedValue: 128 };
+  const edit = { type: SlidesEditType.SetMetric, metricKey: update.key, value: update.value, expectedValue: update.expectedValue };
+  const args = { edits: [edit], expectedRevision: 8 };
+  expect(() => applyReviewedBatch(session, args, 8)).toThrow('previewMetric');
+  recordMetricPreview(session, 8, update);
+  expect(() => applyReviewedBatch({ applyAgentEdits: vi.fn() }, args, 8)).toThrow('previewMetric');
+  expect(() => applyReviewedBatch(session, args, 9)).toThrow('previewMetric');
+  expect(() => applyReviewedBatch(session, { edits: args.edits }, 8)).toThrow('previewMetric');
+  expect(() => applyReviewedBatch(session, { ...args, edits: [{ ...edit, value: 111 }] }, 8)).toThrow('previewMetric');
+  expect(session.applyAgentEdits).not.toHaveBeenCalled();
+  applyReviewedBatch(session, args, 8);
+  expect(session.applyAgentEdits).toHaveBeenCalledTimes(1);
+  expect(() => applyReviewedBatch(session, args, 8)).toThrow('previewMetric');
 });

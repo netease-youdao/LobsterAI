@@ -26,10 +26,10 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { isCliConnectorId } from '../shared/mcp/cliConnector';
-import { OwnershipBatchScope } from '../shared/ownership/constants';
+import { NetworkStatus } from '../shared/network/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
-import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
+import { DEFAULT_SIDEBAR_TASK_FILTER, ScheduledVisibilityKey, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
 import { CoworkView } from './components/cowork';
 import {
   CoworkShortcutDirection,
@@ -57,6 +57,7 @@ import { MigrationReportModal } from './components/migration/MigrationReportModa
 import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModal';
 import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
+import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
 import { SettingsTabId } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
@@ -81,6 +82,8 @@ import {
 } from './components/update/appUpdateInteractionState';
 import AppUpdateModal from './components/update/AppUpdateModal';
 import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeState';
+import { resolveWhatsNewInfo } from './components/update/appUpdateStageModel';
+import AppUpdateWhatsNewDialog from './components/update/AppUpdateWhatsNewDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
@@ -104,6 +107,7 @@ import {
   type DshPluginsChangedDetail,
   mapDshPluginModelsToStoreModels,
 } from './services/dshHost';
+import { warmupSessionExtensions } from './services/dshSessionExtensions';
 import { openExpertDraft } from './services/expertOnboarding';
 import { i18nService } from './services/i18n';
 import type { PreparedImageExampleReference } from './services/imageCreationDraft';
@@ -117,7 +121,7 @@ import { installOfficeAgentBridges } from './services/office/officeFormats';
 import { reportOnboardingAction } from './services/onboardingAnalytics';
 import { resolveOpenWithAttachments } from './services/openWith';
 import { ownershipService } from './services/ownership';
-import { LegacyBatchModalMode, ownershipBatchService } from './services/ownershipBatch';
+import { LegacyBatchModalMode, ownershipBatchService, resolveDefaultBatchScope } from './services/ownershipBatch';
 import { remoteSettingsService } from './services/remoteSettings';
 import { scheduledTaskService } from './services/scheduledTask';
 import { getMouseButtonHistoryDirection, sessionNavigationService } from './services/sessionNavigation';
@@ -252,7 +256,10 @@ const App: React.FC = () => {
   const [toastMessage, setToastMessage] = useState<ToastEventDetail | null>(null);
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(DEFAULT_SIDEBAR_TASK_FILTER);
+  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(() => ({
+    ...DEFAULT_SIDEBAR_TASK_FILTER,
+    showScheduled: localStorage.getItem(ScheduledVisibilityKey) !== String(false),
+  }));
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
@@ -264,6 +271,8 @@ const App: React.FC = () => {
     errorMessage: null,
   });
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [currentAppVersion, setCurrentAppVersion] = useState<string | null>(null);
+  const [whatsNewInfo, setWhatsNewInfo] = useState<AppUpdateInfo | null>(null);
   const [showUpdateInstallConfirm, setShowUpdateInstallConfirm] = useState(false);
   const [isUpdateCardExpanded, setIsUpdateCardExpanded] = useState(false);
   const [isUserInitiatedUpdateFlowActive, setIsUserInitiatedUpdateFlowActive] = useState(false);
@@ -336,6 +345,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!isInitialized || isAuthGateRestricted || loadedAccountGeneration.current === accountGeneration) return;
     loadedAccountGeneration.current = accountGeneration;
+    void scheduledTaskService.refreshNotices();
     void Promise.all([agentService.loadAgents(), coworkService.loadSessions()]).catch(error => {
       console.warn('[App] Failed to load tasks after account change', error);
     });
@@ -713,13 +723,13 @@ const App: React.FC = () => {
   useEffect(() => {
     const handleOnline = () => {
       console.log('[Renderer] Network online');
-      window.electron.networkStatus.send('online');
+      window.electron.networkStatus.send(NetworkStatus.Online);
       void authService.recoverAccount();
     };
 
     const handleOffline = () => {
       console.log('[Renderer] Network offline');
-      window.electron.networkStatus.send('offline');
+      window.electron.networkStatus.send(NetworkStatus.Offline);
     };
 
     window.addEventListener('online', handleOnline);
@@ -771,9 +781,16 @@ const App: React.FC = () => {
     setMainView(MainView.Cowork);
   }, []);
 
-  const handleShowScheduledTasks = useCallback(() => {
+  useEffect(() => {
+    window.addEventListener(OpenRunConversation, handleShowCowork);
+    return () => window.removeEventListener(OpenRunConversation, handleShowCowork);
+  }, [handleShowCowork]);
+
+  const [runTarget, setRunTarget] = useState<{ generation: number; ids?: string[]; nonce: number }>();
+  const handleShowScheduledTasks = useCallback((ids?: string[]) => {
+    setRunTarget(previous => ({ generation: accountGeneration, ids, nonce: (previous?.nonce ?? 0) + 1 }));
     setMainView(MainView.ScheduledTasks);
-  }, []);
+  }, [accountGeneration]);
 
   const handleShowMcp = useCallback(() => {
     setMainView(MainView.Connectors);
@@ -881,6 +898,10 @@ const App: React.FC = () => {
     };
   }, [dispatch]);
 
+  // Preload session header extension settings and catalog on app startup so
+  // opening a conversation renders the final view switcher on the first frame.
+  useEffect(() => warmupSessionExtensions(), []);
+
   useEffect(() => {
     const handleOpenCloudLibrary = (): void => {
       setLibraryNavigationRequest(current => ({
@@ -923,31 +944,6 @@ const App: React.FC = () => {
       window.removeEventListener(ExpertUiEvent.OpenPlaza, handleShowExperts);
     };
   }, [handleShowExperts]);
-
-  // In-app links from ads and other server-configured entries (lobsterai://settings/…, lobsterai://view/…).
-  useEffect(() => {
-    const handleDeepLink = (event: Event) => {
-      if (isAuthGateRestricted) return;
-      const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
-      if (!target) return;
-      if (target.kind === RemoteControlDeepLink) {
-        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
-        return;
-      }
-      setPendingRemoteControl(null);
-      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
-      if (target.kind === 'settings') {
-        handleShowSettings({ initialTab: target.tab });
-        return;
-      }
-      setShowSettings(false);
-      if (target.view === MainView.Experts) handleShowExperts();
-      else if (target.view === MainView.Library) handleShowLibrary();
-      else setMainView(target.view);
-    };
-    window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-    return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [accountGeneration, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
 
   const handleExpertSummon = useCallback((agent: Agent, prompt: string, reference?: PreparedImageExampleReference) => {
     openExpertDraft(agent, prompt);
@@ -1039,7 +1035,9 @@ const App: React.FC = () => {
   }, [isSidebarCollapsed, mainView]);
 
   const handleTaskFilterChange = useCallback((nextFilter: SidebarTaskFilter) => {
-    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time) return;
+    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time
+      && (nextFilter.showScheduled !== false) === (taskFilter.showScheduled !== false)) return;
+    localStorage.setItem(ScheduledVisibilityKey, String(nextFilter.showScheduled !== false));
     const message = `task filter change requested activeView=${mainView} status=${nextFilter.status} time=${nextFilter.time} platform=${window.electron.platform}`;
     console.debug(`[TaskFilter] ${message}`);
     try {
@@ -1089,6 +1087,32 @@ const App: React.FC = () => {
       }));
     }, 0);
   }, [dispatch, mainView, currentSessionId]);
+
+  // In-app links from ads and other server-configured entries (lobsterai://settings/…, lobsterai://view/…).
+  useEffect(() => {
+    const handleDeepLink = (event: Event) => {
+      if (isAuthGateRestricted) return;
+      const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
+      if (!target) return;
+      if (target.kind === RemoteControlDeepLink) {
+        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
+        return;
+      }
+      setPendingRemoteControl(null);
+      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
+      if (target.kind === 'settings') {
+        handleShowSettings({ initialTab: target.tab });
+        return;
+      }
+      setShowSettings(false);
+      if (target.view === MainView.Cowork) handleNewChat();
+      else if (target.view === MainView.Experts) handleShowExperts();
+      else if (target.view === MainView.Library) handleShowLibrary();
+      else setMainView(target.view);
+    };
+    window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
+    return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
+  }, [accountGeneration, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
 
   const handleCreateSkillByChat = useCallback(() => {
     dispatch(setDraftPrompt({ sessionId: '__home__', draft: i18nService.t('skillCreatorPrompt') }));
@@ -1149,6 +1173,15 @@ const App: React.FC = () => {
 
     const loadInitialUpdateState = async () => {
       try {
+        const version = await window.electron.appInfo?.getVersion?.();
+        if (mounted && typeof version === 'string' && version.trim()) {
+          setCurrentAppVersion(version.trim());
+        }
+      } catch (error) {
+        console.warn('[App] failed to read current app version:', error);
+      }
+
+      try {
         const state = await window.electron.appUpdate.getState();
         if (mounted) {
           setAppUpdateState(state);
@@ -1159,10 +1192,16 @@ const App: React.FC = () => {
           }
         }
         // Silent installs relaunch the app with no visible install step, so
-        // this toast is the only confirmation the update actually happened.
+        // confirm the update happened: a one-time "what's new" dialog when the
+        // installed version carried release notes, otherwise a toast.
         const completed = await window.electron.appUpdate.getCompletedUpdate?.();
         if (mounted && completed?.version) {
-          showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+          const notesInfo = resolveWhatsNewInfo(completed, i18nService.getLanguage());
+          if (notesInfo) {
+            setWhatsNewInfo(notesInfo);
+          } else {
+            showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+          }
         }
       } catch (error) {
         console.error('[App] failed to load initial app update state:', error);
@@ -2036,6 +2075,19 @@ const App: React.FC = () => {
     );
   }, [pendingPermission, handlePermissionResponse, handleMinimizePermission, isPendingPermissionMinimized]);
 
+  // The post-restart notes wait for the launch ad check and any other blocking
+  // surface so they never stack on top of another dialog.
+  const isWhatsNewVisible = whatsNewInfo !== null
+    && privacyAgreed === true
+    && !isLaunchAdBlocking
+    && !showSettings
+    && !showFeedback
+    && !showUpdateModal
+    && !showUpdateInstallConfirm
+    && !isPermissionModalOpen
+    && !isUpdateInteractionBlocked
+    && !shouldShowNewUserOnboarding
+    && !isAuthGateRestricted;
   const isOverlayActive = showSettings
     || showFeedback
     || showUpdateModal
@@ -2043,7 +2095,8 @@ const App: React.FC = () => {
     || isPermissionModalOpen
     || isUpdateInteractionBlocked
     || shouldShowNewUserOnboarding
-    || isAuthGateRestricted;
+    || isAuthGateRestricted
+    || isWhatsNewVisible;
   const legacySummarySnapshot = useSyncExternalStore(
     ownershipBatchService.subscribeSummary,
     ownershipBatchService.getSummarySnapshot,
@@ -2078,9 +2131,11 @@ const App: React.FC = () => {
     if (autoPromptedLegacyKeyRef.current === promptKey) return;
     if (ownershipService.getSnapshot() || ownershipBatchService.getPanelSnapshot()) return;
     autoPromptedLegacyKeyRef.current = promptKey;
+    const initialSelection = resolveDefaultBatchScope(summary);
     void ownershipBatchService.openBatch({
       mode: LegacyBatchModalMode.AutoPrompt,
-      scope: OwnershipBatchScope.AllLegacy,
+      scope: initialSelection.scope,
+      customizing: initialSelection.customizing,
     });
   }, [
     privacyAgreed,
@@ -2235,6 +2290,7 @@ const App: React.FC = () => {
         {showUpdateModal && updateInfo && (
           <AppUpdateModal
             updateState={appUpdateState}
+            currentVersion={currentAppVersion}
             onCancel={() => {
               if (appUpdateState.status !== AppUpdateStatus.Installing) {
                 setShowUpdateModal(false);
@@ -2345,6 +2401,8 @@ const App: React.FC = () => {
               />
             ) : mainView === MainView.ScheduledTasks ? (
               <ScheduledTasksView
+                key={accountGeneration}
+                navigation={runTarget?.generation === accountGeneration ? runTarget : undefined}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
@@ -2408,7 +2466,7 @@ const App: React.FC = () => {
 
       <EngineFailureOverlay
         onRequestAppSettings={handleShowSettings}
-        suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted}
+        suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted || isWhatsNewVisible}
       />
 
       <MigrationReportModal />
@@ -2431,6 +2489,7 @@ const App: React.FC = () => {
       {showUpdateModal && updateInfo && (
         <AppUpdateModal
           updateState={appUpdateState}
+          currentVersion={currentAppVersion}
           onCancel={() => {
             if (appUpdateState.status !== AppUpdateStatus.Installing) {
               setShowUpdateModal(false);
@@ -2444,6 +2503,12 @@ const App: React.FC = () => {
         <AppUpdateInstallConfirmDialog
           onCancel={() => setShowUpdateInstallConfirm(false)}
           onConfirm={() => void installReadyUpdate()}
+        />
+      )}
+      {isWhatsNewVisible && whatsNewInfo && (
+        <AppUpdateWhatsNewDialog
+          updateInfo={whatsNewInfo}
+          onClose={() => setWhatsNewInfo(null)}
         />
       )}
       {permissionModal}

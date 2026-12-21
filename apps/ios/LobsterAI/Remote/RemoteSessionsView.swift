@@ -20,6 +20,8 @@ struct RemoteSessionsView: View {
     @State private var visibleSessionIDs: Set<String> = []
     @State private var isLoadingRowVisible = false
     @State private var isRefreshingCatalog = false
+    @State private var historyKind: DesktopHistoryKind?
+    @State private var runDrafts: [String: RunQuestionDraft] = [:]
 
     var body: some View {
         catalog
@@ -39,6 +41,17 @@ struct RemoteSessionsView: View {
             }
             logCatalogLifecycle("screen_appeared")
         }
+        .sheet(item: $historyKind) { kind in
+            if let device = viewModel.desktopHistoryDevice {
+                DesktopHistorySheet(model: viewModel, device: device, kind: kind, drafts: $runDrafts) { session in
+                    historyKind = nil
+                    openSession(session)
+                }
+            }
+        }
+        .onChange(of: viewModel.desktopHistoryScope) { _ in historyKind = nil; runDrafts.removeAll() }
+        .onChange(of: viewModel.desktopHistoryTarget) { _ in historyKind = nil; runDrafts.removeAll() }
+        .onChange(of: viewModel.desktopHistoryDevice?.deviceId) { _ in historyKind = nil }
         .onChange(of: isActive) { active in
             guard active, viewModel.isNetworkAvailable, viewModel.canLoadMore,
                   !viewModel.isLoadingList, viewModel.catalogErrorMessage == nil else { return }
@@ -75,6 +88,13 @@ struct RemoteSessionsView: View {
     private var filterPanel: some View {
         VStack(alignment: .leading, spacing: 4) {
             deviceFilter
+            if viewModel.desktopHistoryDevice != nil {
+                HStack(spacing: 8) {
+                    ForEach(DesktopHistoryKind.allCases) { kind in
+                        catalogFilterButton(title: kind.title, selected: false) { historyKind = kind }
+                    }
+                }.padding(.leading, 16)
+            }
             agentFilter
         }
         .padding(.top, 4)
@@ -334,7 +354,8 @@ private struct RemoteSessionCreateComposer: View {
                 placeholder: L10n.text("home.input.placeholder"),
                 voiceInput: voiceInput,
                 attachments: $attachments,
-                canSend: viewModel.isNetworkAvailable && !viewModel.isSubmittingCommand && !isPreparingAttachments,
+                canSend: viewModel.isNetworkAvailable && activeAttachmentPicker != .file
+                    && !viewModel.isSubmittingCommand && !isPreparingAttachments,
                 canStartVoiceInput: !viewModel.isSubmittingCommand && !isPreparingAttachments,
                 onEditingEnded: persistDraft,
                 toggleAttachmentMenu: toggleAttachmentMenu,
@@ -352,8 +373,7 @@ private struct RemoteSessionCreateComposer: View {
                 picker: $activeAttachmentPicker,
                 photoSelectionLimit: remainingImageSlots,
                 addImages: addImages,
-                addFile: addFile,
-                addVideo: { attachments.append($0) },
+                addFile: { attachments.append($0) },
                 reportError: reportAttachmentError,
                 modalPresentationStyle: .overFullScreen
             )
@@ -539,8 +559,6 @@ private struct RemoteSessionCreateComposer: View {
         })
     }
 
-    private func addFile(_ url: URL) { attachments.append(.file(id: UUID(), url: url)) }
-
     private func reportAttachmentError(title: String = L10n.source("无法添加附件"), message: String) {
         attachmentErrorTitle = title
         attachmentErrorMessage = message
@@ -712,6 +730,7 @@ struct HistoryPageFooter<Indicator: View>: View {
 
 struct TaskHistoryCard<Content: View>: View {
     let title: String
+    var isForked = false
     var preview = ""
     var isCompletedUnread = false
     var isFailedUnread = false
@@ -728,6 +747,7 @@ struct TaskHistoryCard<Content: View>: View {
                     .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .sessionForkIndicator(isForked)
                 // Center the accessories in the first title line, including wrapped titles.
                 HStack(spacing: 12) {
                     if isFailedUnread { LobsterStatusErrorBadge(size: 13) }
@@ -772,7 +792,7 @@ private struct RemoteSessionRow: View {
     let connectionStatus: String?
     @Environment(\.sizeCategory) private var sizeCategory
     var body: some View {
-        TaskHistoryCard(title: session.title, preview: session.preview, isCompletedUnread: isCompletedUnread, isFailedUnread: isFailedUnread) {
+        TaskHistoryCard(title: session.displayTitle, isForked: session.isForked, preview: session.preview, isCompletedUnread: isCompletedUnread, isFailedUnread: isFailedUnread) {
             // Stack source labels at accessibility sizes rather than splitting long names into narrow columns.
             if sizeCategory.isAccessibilityCategory {
                 VStack(alignment: .leading, spacing: 8) {
@@ -792,6 +812,12 @@ private struct RemoteSessionRow: View {
                 .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
             }
 
+            if let progress = session.historyCoverage?.status(offline: connectionStatus == "offline") {
+                Text(progress)
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TaskHistoryMetadata(status: session.statusPresentation, time: RemoteSessionLabels.time(session.updatedAt))
         }
     }
@@ -1257,6 +1283,7 @@ private struct RemoteConversationDetail: View {
     @State private var commandToastToken = UUID()
     @State private var detailVoiceInput = VoiceInputController()
     @State private var isModelPickerPresented = false
+    @State private var permissionTarget: RemoteSessionSummary?
     @State private var localModelChanges = RemoteLocalModelChanges()
     @State private var modelChangeTipID: UUID?
     @State private var isAttachmentMenuPresented = false
@@ -1350,6 +1377,7 @@ private struct RemoteConversationDetail: View {
                         .layoutPriority(2)
                 }
             }
+            .lobsterReadingWidth()
             .lobsterDuoPageInset()
             .background(LobsterTheme.Colors.surface.edgesIgnoringSafeArea(.all))
             .overlay(self.commandToastView)
@@ -1368,7 +1396,6 @@ private struct RemoteConversationDetail: View {
                     photoSelectionLimit: self.remainingImageSlots,
                     addImages: self.addImages,
                     addFile: self.addFile,
-                    addVideo: { self.attachments.append($0) },
                     reportError: self.reportAttachmentError,
                     modalPresentationStyle: .overFullScreen,
                     analyticsPage: "conversation"
@@ -1397,9 +1424,19 @@ private struct RemoteConversationDetail: View {
                         viewModel: self.viewModel,
                         device: device,
                         session: self.currentSession,
+                        modelChanges: self.localModelChanges,
                         dismiss: { self.isModelPickerPresented = false },
                         didSelect: self.recordModelChange
                     )
+                    .id(self.currentSession.sessionId)
+                }
+            }
+            .sheet(item: self.$permissionTarget) { target in
+                RemotePermissionPresetPicker(selected: target.permissionPreset) { preset in
+                    self.permissionTarget = nil
+                    if let preset, self.isActive {
+                        self.viewModel.setPermissionPreset(preset, in: target)
+                    }
                 }
             }
             .fullScreenCover(item: self.$conversationShare) { request in
@@ -1547,7 +1584,7 @@ private struct RemoteConversationDetail: View {
     private var isReadContentVisible: Bool {
         isActive && isContentPresentationReady && isTranscriptRevealed && !isArtifactListPresented
             && artifactPresentation == nil && !isRenamePresented && !isDeleteConfirmationPresented
-            && !isModelPickerPresented && previewExport == nil && conversationShare == nil
+            && permissionTarget == nil && !isModelPickerPresented && previewExport == nil && conversationShare == nil
             && previewImage == nil && activeAttachmentPicker == nil && !isSessionMenuPresented
             && !isAttachmentMenuPresented && attachmentErrorMessage == nil
     }
@@ -2280,7 +2317,7 @@ private struct RemoteConversationDetail: View {
         let device = viewModel.devices.first { $0.deviceId == currentSession.deviceId }
         let deviceName = (device?.displayName ?? currentSession.deviceName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let titleText = currentSession.title.isEmpty ? L10n.source("未命名会话") : currentSession.title
+        let titleText = currentSession.displayTitle
         let agent = headerAgentIdentity
         let idleFallback = deviceName.isEmpty ? agent.name : deviceName
         let headerStatus = activity.phase.headerStatus(completedHighlight: headerCompletionHighlighted)
@@ -2300,6 +2337,7 @@ private struct RemoteConversationDetail: View {
 
             ConversationHeaderPill(
                 title: titleText,
+                isForked: currentSession.isForked,
                 subtitle: subtitleText,
                 status: headerStatus,
                 isVisible: isActive
@@ -2315,7 +2353,7 @@ private struct RemoteConversationDetail: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel(Text(titleText))
+            .accessibilityLabel(Text(currentSession.isForked ? L10n.source("分叉") + "，" + titleText : titleText))
             .accessibilityValue(Text(activity.detailLabel ?? activity.phase.label))
             .accessibilityIdentifier("conversation.currentAgent")
 
@@ -2531,12 +2569,42 @@ private struct RemoteConversationDetail: View {
         )
     }
 
+    @ViewBuilder
+    private func earlierHistoryNotice(_ cache: RemoteSessionCache) -> some View {
+        let online = viewModel.connectionStatus(for: cache.session.deviceId)
+        let current = viewModel.isNetworkAvailable && !viewModel.isShowingCachedData && !viewModel.isShowingPartialData
+        let earlier = cache.messagesBeforeCursor?.isEmpty == false
+        if let coverage = cache.session.historyCoverage,
+           let label = coverage.readingLabel(hasEarlierPage: earlier, loading: viewModel.isLoadingHistory,
+                                             offline: online == "offline", currentRead: current,
+                                             appliedSeq: cache.lastAppliedSeq, loaded: cache.messages.count) {
+            VStack(spacing: 6) {
+                Text(label)
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !earlier && current && online == "online" && coverage.state == .syncing && !viewModel.isLoadingHistory {
+                    Button(L10n.text("history.progress.request"), action: viewModel.requestEarlierHistory)
+                        .lobsterFont(.caption)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("remote.history.prioritize")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .multilineTextAlignment(.center)
+            .remoteConversationRow(top: 0, bottom: 12)
+        }
+    }
+
     private func conversationList(_ cache: RemoteSessionCache) -> some View {
         let latestUser = RemoteActivityPresentation.latestUserMessage(in: cache.messages)
-        let credits = viewModel.supportsTaskCredits(on: cache.session.deviceId) ? RemoteTurnUsagePlacement.byAssistantID(cache.messages) : [:]
+        let supportsCredits = viewModel.supportsTaskCredits(on: cache.session.deviceId)
+        let credits = supportsCredits ? RemoteTurnUsagePlacement.byAssistantID(cache.messages) : [:]
         let entries = conversationEntries(cache)
-        let lastTranscriptEntryID = entries.last(where: { $0.firstOrdinal != nil })?.id
+        let lastTranscriptEntry = entries.last(where: { $0.firstOrdinal != nil })
         let statusNotice = conversationStatusNotice
+        let stoppedMessage = viewModel.isStoppingCurrentRun ? nil : stoppedFooterMessage(statusNotice, entries: entries,
+            lastTranscriptEntry: lastTranscriptEntry, latestUser: latestUser)
         let showsContinuationProgress = !activityPaused && shouldShowContinuationLoading(in: cache)
         let waitsForInitialReveal = !isOptimisticCreate && !entries.isEmpty
         return ConversationTranscript(
@@ -2553,23 +2621,16 @@ private struct RemoteConversationDetail: View {
             loadingMessage: projectionWaitingMessage.map { L10n.source($0) },
             onInitialReveal: { isTranscriptRevealed = true }
         ) {
+            earlierHistoryNotice(cache)
             if let message = activityInterruptionMessage {
                 RemoteConnectivityBanner(message: L10n.source(message),
                     isInformational: projectionWaitingMessage != nil && viewModel.detailSynchronizationState != .verifyingState)
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-            } else if viewModel.isNetworkAvailable, viewModel.detailSynchronizationState == .interrupted,
-                      let error = viewModel.errorMessage {
-                VStack(spacing: 12) {
-                    RemoteConnectivityBanner(message: error)
-                    RemoteDeviceActionButton(title: L10n.source("重新加载"), style: .primary, action: viewModel.retryDetail)
-                        .frame(maxWidth: sizeCategory.isAccessibilityCategory ? .infinity : 180)
-                        .disabled(viewModel.isLoadingDetail)
-                }
-                .remoteConversationRow(top: 0, bottom: 12)
             }
             ForEach(entries) { entry in
                 conversationEntry(entry, latestUser: latestUser, credits: credits,
-                                  followingNotice: entry.id == lastTranscriptEntryID ? statusNotice : nil)
+                                  followingNotice: entry.id == lastTranscriptEntry?.id ? statusNotice : nil,
+                                  followedByFooter: stoppedMessage != nil && entry.id == lastTranscriptEntry?.id)
             }
             if entries.isEmpty, cache.messages.isEmpty, cache.tools.isEmpty,
                pendingQuestion == nil, pendingApprovals.isEmpty,
@@ -2605,11 +2666,33 @@ private struct RemoteConversationDetail: View {
             }
             // Keep control feedback below the current turn, including local
             // placeholders that have not reached the server message list yet.
-            taskControlNotice(statusNotice)
-                .remoteConversationRow(top: 8, bottom: 8)
+            taskControlNotice(statusNotice, stoppedMessage: stoppedMessage, latestUser: latestUser,
+                usage: supportsCredits ? statusNotice?.stoppedTurnUsage : nil)
+                .remoteConversationRow(top: stoppedMessage == nil ? 8 : 0, bottom: 8)
             ForEach(displayedPendingCommands(for: cache.session.sessionId), id: \.commandId) { command in
                 pendingCommand(command)
                     .remoteConversationRow(top: 8, bottom: 8)
+            }
+            if activityInterruptionMessage == nil, viewModel.isNetworkAvailable,
+               viewModel.detailSynchronizationState == .interrupted,
+               let error = viewModel.errorMessage {
+                HStack(spacing: 2) {
+                    RemoteProcessNoticeLabel(text: error, icon: .alertCircle)
+                        .padding(.vertical, 8)
+                    Button(action: viewModel.retryDetail) {
+                        LobsterIcon(.refresh, size: 16)
+                            .foregroundColor(LobsterTheme.Colors.primaryText)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RemoteNoticeActionStyle())
+                    .accessibilityLabel(L10n.source("重新加载"))
+                    .disabled(viewModel.isLoadingDetail)
+                }
+                .padding(.leading, 10)
+                .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .remoteConversationRow(top: 0, bottom: 8)
             }
         }
         .onAppear { logConversationListSnapshot(cache, phase: "appear") }
@@ -2653,7 +2736,7 @@ private struct RemoteConversationDetail: View {
 
     @ViewBuilder private func conversationEntry(
         _ entry: RemoteConversationEntry, latestUser: RemoteMessage?, credits: [String: RemoteTurnUsage],
-        followingNotice: RemoteConversationStatusNotice?
+        followingNotice: RemoteConversationStatusNotice?, followedByFooter: Bool
     ) -> some View {
         switch entry {
         case .modelChange(let notice):
@@ -2664,13 +2747,13 @@ private struct RemoteConversationDetail: View {
         case .message(let item, let artifacts):
             message(item, artifacts: artifacts, latestUser: latestUser, usage: credits[item.id]).remoteConversationRow(
                 top: messageTopSpacing(item),
-                bottom: messageBottomSpacing(item)
+                bottom: followedByFooter ? MessageFooterLayout.contentSpacing : messageBottomSpacing(item)
             )
         case .response(let items, let artifacts):
             groupedResponse(items, artifacts: artifacts, latestUser: latestUser, credits: credits,
                             hasTerminalNotice: followingNotice?.concludes(items, latestUser: latestUser) == true).remoteConversationRow(
                 top: items.first.map(messageTopSpacing) ?? 12,
-                bottom: items.last.map(messageBottomSpacing) ?? 24
+                bottom: followedByFooter ? MessageFooterLayout.contentSpacing : (items.last.map(messageBottomSpacing) ?? 24)
             )
         case .optimisticCreate(let optimistic):
             optimisticUserMessage(optimistic)
@@ -2712,7 +2795,14 @@ private struct RemoteConversationDetail: View {
             } else if value.role == "user" {
                 let text = visibleText(value).trimmingCharacters(in: .whitespacesAndNewlines)
                 ConversationUserBubble(onCopy: text.isEmpty ? nil : { copyUserMessageText(text) }) {
-                    if !text.isEmpty {
+                    if value.blocks.contains(where: { $0.isDesktopQuote }) {
+                        ForEach(value.blocks.filter { $0.type == "text" || $0.type == "markdown" }) { block in
+                            if let value = visibleBlockText(block), !value.isEmpty {
+                                if block.isDesktopQuote { ConversationDesktopQuote(source: value) }
+                                else { ConversationUserMessageText(source: value) }
+                            }
+                        }
+                    } else if !text.isEmpty {
                         ConversationUserMessageText(source: text)
                     }
                     ForEach(userAttachments(value)) { attachment in
@@ -2782,7 +2872,7 @@ private struct RemoteConversationDetail: View {
                         }
                         if showsStreamingIndicator && !suppressStreamingIndicator { streamingLabel }
                     }
-                    if showsFooter && value.role == "assistant" && !assistantCopyText(value).isEmpty {
+                    if showsFooter && hasAssistantFooter(value) {
                         assistantMessageFooter(value, usage: usage)
                     }
                 }
@@ -2932,6 +3022,7 @@ private struct RemoteConversationDetail: View {
     @ViewBuilder private func userAttachmentRow(
         _ attachment: RemoteContentBlock, messageId: String
     ) -> some View {
+        let name = attachment.name.map { WrappedVideoFile.messageCardName($0, key: videoHistoryKey(attachment, messageId)) }
         if attachment.mimeType?.hasPrefix("image/") == true,
            let image = viewModel.attachmentImage(for: attachment) {
             Button(action: { previewImage = image }) {
@@ -2944,13 +3035,20 @@ private struct RemoteConversationDetail: View {
             .buttonStyle(PlainButtonStyle())
             .accessibility(label: Text(L10n.source("查看图片")))
         } else {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             let label = VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    LobsterIcon(attachment.mimeType?.hasPrefix("image/") == true ? .photo : .document, size: 14)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Text(attachment.name ?? (attachment.mimeType?.hasPrefix("image/") == true
-                        ? L10n.source("图片")
-                        : L10n.source("文件")))
+                    if let iconStyle = attachment.userAttachmentIconStyle {
+                        ArtifactFoldedSheetIcon(style: iconStyle, size: 18)
+                    } else {
+                        LobsterIcon(.folderFilled, size: 16)
+                            .foregroundColor(Color(dynamicLight: 0xE5A93B, dark: 0xF2B94B))
+                    }
+                    Text(name ?? (attachment.isDirectoryAttachment
+                        ? L10n.source("文件夹")
+                        : attachment.mimeType?.hasPrefix("image/") == true
+                            ? L10n.source("图片")
+                            : L10n.source("文件")))
                         .lobsterFont(.secondaryBody)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                         .lineLimit(attachment.availability == "desktop_only" && !sizeCategory.isAccessibilityCategory ? 1 : 2)
@@ -2973,6 +3071,11 @@ private struct RemoteConversationDetail: View {
                         .padding(.leading, 22)
                 }
             }
+            .padding(10)
+            .frame(minHeight: 44)
+            .background(shape.fill(Color(dynamicLight: 0xFFFFFF, dark: 0x383C49)))
+            .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+            .contentShape(shape)
             Group {
                 if attachment.type == "attachment",
                    attachment.mimeType?.hasPrefix("image/") != true,
@@ -2984,12 +3087,11 @@ private struct RemoteConversationDetail: View {
                         label
                     }
                     .buttonStyle(PlainButtonStyle())
-                    .accessibility(label: Text(attachment.name ?? L10n.source("文件")))
+                    .accessibility(label: Text(name ?? L10n.source("文件")))
                 } else {
                     label
                 }
             }
-            .padding(.vertical, 2)
             .onAppear {
                 viewModel.loadAttachmentImage(
                     attachment,
@@ -3135,10 +3237,13 @@ private struct RemoteConversationDetail: View {
     }
 
     private func artifactCards(
-        _ values: [RemoteContentBlock],
+        _ blocks: [RemoteContentBlock],
         messageIDs: Set<String> = [],
         trailingReplyTexts: [String] = []
     ) -> some View {
+        let values = RemoteConversationArtifacts.cards(
+            blocks, sessionId: currentSession.sessionId, messageIDs: messageIDs, manifests: viewModel.artifacts
+        )
         let byID = Dictionary(values.map { ($0.artifactId ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { remoteDeliverableItem(for: $0, messageIDs: messageIDs) }
         return ConversationDeliverablesSection(
@@ -3318,6 +3423,11 @@ private struct RemoteConversationDetail: View {
         }
     }
 
+    private func videoHistoryKey(_ attachment: RemoteContentBlock, _ messageId: String) -> String? {
+        WrappedVideoFile.historyKey(["computer", currentSession.deviceId, currentSession.sessionId, messageId, attachment.assetId,
+                                     attachment.assetVersion ?? attachment.version])
+    }
+
     private func presentInputAttachment(
         _ attachment: RemoteContentBlock, messageId: String
     ) {
@@ -3336,7 +3446,7 @@ private struct RemoteConversationDetail: View {
                     name: attachment.name,
                     mimeType: attachment.mimeType,
                     sizeBytes: attachment.sizeBytes.flatMap(Int64.init),
-                    source: "input_attachment"
+                    videoHistoryKey: videoHistoryKey(attachment, messageId), source: "input_attachment"
                 )
             case .failure(let error): showCommandToast(error.localizedDescription)
             }
@@ -3348,10 +3458,10 @@ private struct RemoteConversationDetail: View {
         name: String?,
         mimeType: String? = nil,
         sizeBytes: Int64? = nil,
-        source: String
+        videoHistoryKey: String? = nil, source: String
     ) {
         let resolvedName = RemoteHTMLPreview.isBundleEntry(url) ? url.lastPathComponent : (name ?? url.lastPathComponent)
-        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes), source: source)
+        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes, videoHistoryKey: videoHistoryKey), source: source)
     }
 
     private func presentPreview(_ item: ConversationArtifactPreviewItem, source: String) {
@@ -3458,6 +3568,7 @@ private struct RemoteConversationDetail: View {
                 voiceInput: detailVoiceInput,
                 attachments: $attachments,
                 canSend: viewModel.canContinueCurrentSession
+                    && activeAttachmentPicker != .file
                     && !viewModel.isSubmittingCommand
                     && !isPreparingAttachments,
                 canStartVoiceInput: !isInputVisuallyLocked
@@ -3476,6 +3587,7 @@ private struct RemoteConversationDetail: View {
                 analyticsPage: "conversation",
                 showsAttachmentButton: hasSessionID,
                 inlineModelChip: (hasSessionID && !isInputVisuallyLocked) ? detailInlineModelChip : nil,
+                permissionControl: hasSessionID && !isInputVisuallyLocked ? permissionControl : nil,
                 inputLockedPlaceholder: lockedPlaceholder,
                 onLockedTap: {
                     LobsterHaptics.play(.selectionChanged)
@@ -3489,6 +3601,32 @@ private struct RemoteConversationDetail: View {
         }
         .padding(.top, 4)
         .background(LobsterTheme.Colors.surface)
+    }
+
+    private var permissionControl: AnyView? {
+        let busy = viewModel.isChangingPermission(in: currentSession)
+        guard let preset = currentSession.permissionPreset,
+              busy || viewModel.showsPermissionPreset(in: currentSession) else { return nil }
+        return AnyView(Button {
+            LobsterHaptics.play(.selectionChanged)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            permissionTarget = currentSession
+        } label: {
+            Group {
+                if busy {
+                    LobsterActivityIndicator(size: 16)
+                } else {
+                    LobsterIcon(preset.permissionIcon, size: 22)
+                        .foregroundColor(preset == .fullAccess ? LobsterTheme.Colors.catalogWarning : LobsterTheme.Colors.primaryText)
+                }
+            }
+            .frame(width: 40, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .disabled(!viewModel.canSetPermissionPreset(in: currentSession))
+        .accessibilityIdentifier("conversation.permission")
+        .accessibilityLabel(Text(L10n.source("权限模式")))
+        .accessibilityValue(Text(busy ? L10n.source("正在加载") : preset.displayName)))
     }
 
     private var detailInlineModelChip: AnyView? {
@@ -3794,7 +3932,40 @@ private struct RemoteConversationDetail: View {
         showsUnavailableControlNotice && currentDevice?.isSyncOnly == true
     }
 
-    @ViewBuilder private func taskControlNotice(_ statusNotice: RemoteConversationStatusNotice?) -> some View {
+    private func stoppedFooterMessage(
+        _ notice: RemoteConversationStatusNotice?, entries: [RemoteConversationEntry],
+        lastTranscriptEntry: RemoteConversationEntry?, latestUser: RemoteMessage?
+    ) -> RemoteMessage? {
+        guard currentSession.run?.status == "cancelled", let notice, let runID = notice.terminalRunID,
+              let latestUser, latestUser.runId == runID else { return nil }
+        var lastAssistant: RemoteMessage?
+        // The normal footer can be on an earlier response group if history contains a reference boundary.
+        for entry in entries.reversed() {
+            if entry.messageIDs.contains(latestUser.messageId) { break }
+            guard case .response(let items, _) = entry, notice.concludes(items, latestUser: latestUser) else { continue }
+            if lastAssistant == nil {
+                lastAssistant = items.reversed().compactMap { item -> RemoteMessage? in
+                    guard case .message(let message) = item, message.role == "assistant" else { return nil }
+                    return message
+                }.first
+            }
+            let terminal = entry.id == lastTranscriptEntry?.id && notice.concludes(items, latestUser: latestUser)
+            let active = !terminal && isResponseActive(items, latestUser: latestUser, respectsConnection: false)
+            guard !active else { continue }
+            let layout = RemoteResponseLayout.processPresentation(in: RemoteResponseLayout.sections(items),
+                isInProgress: false, tools: matchingDetail?.tools ?? [], hasTerminalNotice: terminal)
+            if let id = layout.trailingAnswerID, let section = layout.visible.first(where: { $0.id == id }),
+               case .message(let message) = section.message, hasAssistantFooter(message) { return nil }
+        }
+        return lastAssistant ?? latestUser
+    }
+
+    private func hasAssistantFooter(_ message: RemoteMessage) -> Bool {
+        message.role == "assistant" && !isToolOnly(message) && !assistantCopyText(message).isEmpty
+    }
+
+    @ViewBuilder private func taskControlNotice(_ statusNotice: RemoteConversationStatusNotice?, stoppedMessage: RemoteMessage?,
+                                              latestUser: RemoteMessage?, usage: RemoteTurnUsage?) -> some View {
         if currentSession.run?.status == "reconciling" && !viewModel.isStoppingCurrentRun {
             RemoteConversationNotice(
                 title: L10n.source("停止结果尚未确认"),
@@ -3806,8 +3977,15 @@ private struct RemoteConversationDetail: View {
             RemoteConversationNotice(title: L10n.source("正在停止当前任务"),
                                      detail: L10n.source("草稿已保留，请稍候。"), isInformational: true)
         } else if let notice = statusNotice {
-            RemoteConversationNotice(title: L10n.source(notice.title), detail: notice.detail.map { L10n.source($0) } ?? "",
-                                     isInformational: notice.isInformational)
+            if currentSession.run?.status == "cancelled" {
+                if let stoppedMessage {
+                    assistantMessageFooter(stoppedMessage, usage: usage, fallbackModel: latestUser?.inputModel?.displayName,
+                                           finishedAt: currentSession.run?.finishedAt)
+                }
+            } else {
+                RemoteConversationNotice(title: L10n.source(notice.title), detail: notice.detail.map { L10n.source($0) } ?? "",
+                                         isInformational: notice.isInformational)
+            }
         } else if showsUnavailableControlNotice {
             if currentDevice?.isSyncOnly == true {
                 RemoteConversationNotice(
@@ -3914,8 +4092,8 @@ private struct RemoteConversationDetail: View {
                images.count, accepted.count, attachments.count)
     }
 
-    private func addFile(_ url: URL) {
-        attachments.append(.file(id: UUID(), url: url))
+    private func addFile(_ attachment: HomeAttachment) {
+        attachments.append(attachment)
         os_log("Remote conversation file added; total=%{public}d",
                log: AppLog.renderer, type: .info, attachments.count)
     }
@@ -4108,15 +4286,16 @@ private struct RemoteConversationDetail: View {
         showCommandToast(L10n.source("已复制"))
     }
 
-    private func assistantMessageFooter(_ message: RemoteMessage, usage: RemoteTurnUsage?) -> some View {
+    private func assistantMessageFooter(_ message: RemoteMessage, usage: RemoteTurnUsage?,
+                                        fallbackModel: String? = nil, finishedAt: String? = nil) -> some View {
         let copied = copiedMessageId == message.messageId
-        let modelName = message.inputModel?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = message.inputModel?.displayName ?? fallbackModel
         return ConversationAssistantFooter(
-            timestamp: RemoteSessionLabels.messageTime(message.createdAt),
+            timestamp: RemoteSessionLabels.messageTime(finishedAt ?? message.createdAt),
             modelName: modelName,
             usage: usage,
             copied: copied,
-            canCopy: !assistantCopyText(message).isEmpty,
+            canCopy: message.role == "assistant" && !assistantCopyText(message).isEmpty,
             copy: { copyAssistantMessage(message) }
         ) {
             ConversationShareButton {
@@ -4271,18 +4450,17 @@ private struct RemoteConversationDetail: View {
         let text = message.blocks.filter {
             ($0.type == "text" || $0.type == "markdown") && !isLegacyUpgradePlaceholder($0)
         }
-            .compactMap { block -> String? in
-                if let text = block.text { return text }
-                guard let reference = block.contentRef else { return nil }
-                switch viewModel.replyContentState(
-                    for: reference, sessionId: currentSession.sessionId
-                ) {
-                case .loaded(let text): return text
-                default: return nil
-                }
-            }.joined(separator: "\n\n")
+            .compactMap(visibleBlockText).joined(separator: "\n\n")
         return text.isEmpty ? message.preview : text
     }
+    private func visibleBlockText(_ block: RemoteContentBlock) -> String? {
+        if let text = block.text { return text }
+        guard let reference = block.contentRef,
+              case .loaded(let text) = viewModel.replyContentState(for: reference, sessionId: currentSession.sessionId)
+        else { return nil }
+        return text
+    }
+
     private func cacheContainsUserMessage(_ cache: RemoteSessionCache) -> Bool {
         cache.messages.contains { item in
             guard case .message(let message) = item else { return false }
@@ -4337,7 +4515,8 @@ private struct RemoteConversationDetail: View {
     }
     private func displayedPendingCommands(for sessionId: String) -> [RemotePendingCommand] {
         viewModel.pendingCommands(for: sessionId).filter { command in
-            !(command.request.type == .sendMessage && !command.status.isTerminal)
+            command.request.type != .setPermissionPreset
+                && !(command.request.type == .sendMessage && !command.status.isTerminal)
         }
     }
     private func continuationHasTerminalRun(_ continuation: RemoteOptimisticContinuation,
@@ -4376,7 +4555,7 @@ private struct RemoteConversationDetail: View {
         let hasMatchedOrOrphanResponse = continuation.hasResponse(in: cache.messages)
             || continuation.placementResponseMessageID(in: cache.messages) != nil
         if continuation.projectedUser(in: cache.messages) == nil,
-           hasMatchedOrOrphanResponse || terminal {
+           hasMatchedOrOrphanResponse || terminal || cache.messages.contains(where: continuation.deferredUntilUser) {
             let key = "\(continuation.id.uuidString):\(cache.lastAppliedSeq)"
             if continuationRefreshKey != key {
                 continuationRefreshKey = key
@@ -4393,6 +4572,7 @@ private struct RemoteConversationDetail: View {
             RemoteDecimalString.compare(left.displayOrdinal, right.displayOrdinal) == .orderedAscending
         }
         let pending = viewModel.pendingCommands(for: cache.session.sessionId)
+            .filter { $0.request.type != .setPermissionPreset }
             .map { "\($0.commandId):\($0.status.rawValue)" }
             .joined(separator: ",")
         return [
@@ -4493,7 +4673,9 @@ private struct RemoteConversationDetail: View {
         !message.blocks.isEmpty && message.blocks.allSatisfy { $0.type == "tool" }
     }
     private func conversationEntries(_ cache: RemoteSessionCache) -> [RemoteConversationEntry] {
-        let groupedMessages = RemoteActivityTimingStore.groups(cache.messages)
+        let responseID = matchingOptimisticContinuation?.placementResponseMessageID(in: cache.messages)
+        let displayedMessages = matchingOptimisticContinuation?.messagesForDisplay(cache.messages) ?? cache.messages
+        let groupedMessages = RemoteActivityTimingStore.groups(displayedMessages, startingResponseAt: responseID)
         let entries = groupedMessages.map { items -> RemoteConversationEntry in
             let artifacts = RemoteConversationArtifacts.blocks(in: items)
             // Keep the response row and its expansion state stable as thinking
@@ -4529,7 +4711,7 @@ private struct RemoteConversationDetail: View {
         }
         if let continuation = matchingOptimisticContinuation,
            !cacheContainsOptimisticUserMessage(cache, continuation: continuation) {
-            if let responseID = continuation.placementResponseMessageID(in: cache.messages),
+            if let responseID,
                let responseIndex = result.firstIndex(where: { $0.messageIDs.contains(responseID) }) {
                 result.insert(.optimisticContinuation(continuation), at: responseIndex)
             } else {
@@ -4566,6 +4748,39 @@ private struct RemoteModelChangeNotice: View {
     let nextName: String
     let showsExplanation: Bool
     let dismiss: () -> Void
+    @State private var showsHint = false
+
+    @ViewBuilder private var infoButton: some View {
+        let hint = L10n.text("remote.model.change.hint")
+        let button = Button {
+            showsHint = true
+        } label: {
+            LobsterIcon(.infoCircle, size: 14)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(hint))
+        .accessibilityIdentifier("remote.model.change.info")
+
+        if #available(iOS 16.4, *) {
+            button.popover(isPresented: $showsHint, arrowEdge: .bottom) {
+                Text(hint)
+                    .lobsterFont(.secondaryBody)
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 280)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            button.alert(L10n.text("remote.model.change.pending", previousName, nextName), isPresented: $showsHint) {
+                Button(L10n.text("common.confirm"), role: .cancel) {}
+            } message: {
+                Text(hint)
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -4609,10 +4824,9 @@ private struct RemoteModelChangeNotice: View {
                     .lobsterFont(.caption)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                LobsterIcon(.infoCircle, size: 14)
-                    .accessibilityHidden(false)
-                    .accessibilityLabel(Text(L10n.text("remote.model.change.hint")))
-                    .accessibilityIdentifier("remote.model.change.info")
+                infoButton
+                    .padding(.horizontal, -15)
+                    .padding(.vertical, -8)
                 Rectangle().fill(LobsterTheme.Colors.subtleBorder)
                     .frame(minWidth: 12, maxWidth: 28, maxHeight: 1)
                     .accessibilityHidden(true)
@@ -4647,11 +4861,21 @@ private struct RemoteModelTipShape: Shape {
 }
 
 private struct RemoteSessionModelPicker: View {
+    private struct PendingSwitch: Identifiable {
+        let id = UUID()
+        let cached: RemoteLocalModelChanges.Selection
+        let next: RemoteLocalModelChanges.Selection
+    }
+
     @ObservedObject var viewModel: RemoteSessionsViewModel
     let device: RemoteDesktopDevice
     let session: RemoteSessionSummary
+    let modelChanges: RemoteLocalModelChanges
     let dismiss: () -> Void
     let didSelect: (RemoteLocalModelChanges.Selection, RemoteLocalModelChanges.Selection) -> Void
+    @AppStorage("lobsterai.skip-model-switch-confirm") private var skipConfirmation = false
+    @State private var pendingSwitch: PendingSwitch?
+    @State private var dontAskAgain = false
     @State private var selectedSource: RemoteModelSource
     @State private var draftModelKey: String
     @State private var draftThinkingLevels: [String: String]
@@ -4659,12 +4883,13 @@ private struct RemoteSessionModelPicker: View {
 
     init(
         viewModel: RemoteSessionsViewModel, device: RemoteDesktopDevice,
-        session: RemoteSessionSummary, dismiss: @escaping () -> Void,
+        session: RemoteSessionSummary, modelChanges: RemoteLocalModelChanges, dismiss: @escaping () -> Void,
         didSelect: @escaping (RemoteLocalModelChanges.Selection, RemoteLocalModelChanges.Selection) -> Void
     ) {
         self.viewModel = viewModel
         self.device = device
         self.session = session
+        self.modelChanges = modelChanges
         self.dismiss = dismiss
         self.didSelect = didSelect
         let selectedKey = viewModel.selectedSessionModelKey(sessionId: session.sessionId)
@@ -4694,9 +4919,22 @@ private struct RemoteSessionModelPicker: View {
             thinkingEnabledBinding: thinkingEnabledBinding(for:),
             effectiveThinkingLevel: effectiveThinkingLevel(for:),
             selectThinking: selectThinking(_:for:),
-            done: commitAndDismiss,
+            done: requestSwitch,
             canConfirm: draftModelKey == "__keep_session__" || models.contains(where: { $0.id == draftModelKey && $0.available })
         )
+        .lobsterAlert(item: $pendingSwitch) { change in
+            var alert = LobsterAlert(
+                title: Text(L10n.text("remote.model.switch.title")),
+                message: Text(L10n.text("remote.model.switch.message", change.cached.name, change.next.name)),
+                primaryButton: .default(Text(L10n.text("remote.model.switch.confirm"))) {
+                    commitAndDismiss(rememberChoice: dontAskAgain)
+                },
+                secondaryButton: .cancel(action: dismiss)
+            )
+            alert.usesLeadingTextAlignment = true
+            alert.checkbox = (Text(L10n.text("remote.model.switch.skip")), $dontAskAgain)
+            return alert
+        }
     }
 
     private var models: [RemoteModelCatalogItem] { viewModel.modelPickerItems(on: device) }
@@ -4730,6 +4968,9 @@ private struct RemoteSessionModelPicker: View {
     }
 
     private func isSelected(modelKey: String) -> Bool {
+        if pendingSwitch != nil {
+            return viewModel.effectiveSessionModel(for: session, on: device)?.id == modelKey
+        }
         if draftModelKey == modelKey { return true }
         guard draftModelKey == "__keep_session__" else { return false }
         return RemoteInputModelSelection.effectiveSessionModel(
@@ -4756,8 +4997,25 @@ private struct RemoteSessionModelPicker: View {
         return .init(modelRef: model.modelRef, source: model.source.rawValue, name: model.displayName)
     }
 
-    private func commitAndDismiss() {
+    private func requestSwitch() {
+        if !skipConfirmation, let cache = viewModel.detail, cache.session.sessionId == session.sessionId,
+           viewModel.effectiveSessionModel(for: session, on: device) != nil,
+           let previous = selection(for: viewModel.selectedSessionModelKey(sessionId: session.sessionId)),
+           let next = selection(for: draftModelKey),
+           let cached = modelChanges.cachedModelRequiringConfirmation(
+               previous: previous, next: next,
+               latestUserID: RemoteActivityPresentation.latestUserMessage(in: cache.messages)?.messageId,
+               hasEarlierMessages: cache.messagesBeforeCursor != nil
+           ) {
+            pendingSwitch = PendingSwitch(cached: cached, next: next)
+            return
+        }
+        commitAndDismiss(rememberChoice: false)
+    }
+
+    private func commitAndDismiss(rememberChoice: Bool) {
         guard draftModelKey == "__keep_session__" || viewModel.availableModels(on: device).contains(where: { $0.id == draftModelKey }) else { return }
+        if rememberChoice { skipConfirmation = true }
         let previous = selection(for: viewModel.selectedSessionModelKey(sessionId: session.sessionId))
         let next = selection(for: draftModelKey)
         viewModel.selectSessionModel(draftModelKey, sessionId: session.sessionId, device: device)
@@ -5054,29 +5312,6 @@ struct RemoteArtifactActivityView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
-
-struct RemoteQuickLookPreview: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
-
-    func makeUIViewController(context: Context) -> QLPreviewController {
-        let controller = QLPreviewController()
-        controller.dataSource = context.coordinator
-        return controller
-    }
-
-    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
-
-    final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let url: URL
-        init(url: URL) { self.url = url }
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(
-            _ controller: QLPreviewController, previewItemAt index: Int
-        ) -> QLPreviewItem { url as NSURL }
-    }
 }
 
 private enum RemoteConversationEntry: Identifiable {
@@ -5438,17 +5673,6 @@ private struct RemoteResponseProcessView<Content: View>: View {
     }
 }
 
-private struct CompactCloudActivityKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var compactCloudActivity: Bool {
-        get { self[CompactCloudActivityKey.self] }
-        set { self[CompactCloudActivityKey.self] = newValue }
-    }
-}
-
 /// Rows keep one ForEach parent when they move out of the recent window, so
 /// streaming updates and opening history do not reset another row's disclosure.
 /// Matches desktop ActivityGroupBlock: live runs show their latest 5 work steps
@@ -5458,13 +5682,13 @@ struct RemoteActivityWindowView<Entry: Identifiable, Row: View>: View where Entr
     let blocks: [Entry]
     let tools: [RemoteToolState]
     let isLive: Bool
+    var scrollEarlierSteps = false
     let blockForEntry: (Entry) -> RemoteContentBlock
     @ViewBuilder let row: (Entry, @escaping (Bool) -> Void) -> Row
     @State private var earlierExpanded = false
     @State private var expandedRowIDs: Set<String> = []
 
-    @Environment(\.compactCloudActivity) private var compactCloudActivity
-    @State private var earlierHeight: CGFloat = 32
+    @State private var earlierHeight: CGFloat = 44
 
     private var window: RemoteResponseLayout.Window {
         let base = RemoteResponseLayout.window(blocks.map(blockForEntry), tools: tools,
@@ -5501,7 +5725,7 @@ struct RemoteActivityWindowView<Entry: Identifiable, Row: View>: View where Entr
                         .accessibilityValue(Text(L10n.text(earlierExpanded
                             ? "remote.error.expanded" : "remote.error.collapsed")))
                     }
-                    if compactCloudActivity && earlierExpanded && !liveWindow.earlier.isEmpty {
+                    if scrollEarlierSteps && earlierExpanded && !liveWindow.earlier.isEmpty {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(blocks.filter { earlierIDs.contains($0.id) }) { block in
@@ -5517,7 +5741,7 @@ struct RemoteActivityWindowView<Entry: Identifiable, Row: View>: View where Entr
                         .accessibilityIdentifier("cloud.activity.earlierSteps")
                     }
                     ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-                        if (!compactCloudActivity && earlierExpanded && liveWindow.earlier.contains(index))
+                        if (!scrollEarlierSteps && earlierExpanded && liveWindow.earlier.contains(index))
                             || liveWindow.recent.contains(index)
                             || expandedRowIDs.contains(block.id) {
                             activityRow(block)
@@ -5585,8 +5809,6 @@ extension RemoteActivityPresentation.StepKind {
 /// shimmers the label when active, and optionally displays a single-line
 /// settled summary beside the label.
 struct RemoteProcessRowLabel: View {
-    @Environment(\.compactCloudActivity) private var compactCloudActivity
-    @Environment(\.sizeCategory) private var sizeCategory
     let title: String
     var summary: String? = nil
     var icon: LobsterIconName? = nil
@@ -5649,7 +5871,7 @@ struct RemoteProcessRowLabel: View {
         }
         .lobsterFont(.secondaryBody)
         .foregroundColor(LobsterTheme.Colors.processText)
-        .frame(minHeight: compactCloudActivity && !sizeCategory.isAccessibilityCategory ? 32 : 44)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
     }
 }
@@ -5925,7 +6147,6 @@ private struct RemoteReplyErrorCard: View {
 }
 
 struct ConversationThinkingStep<LoadStatus: View>: View {
-    @Environment(\.compactCloudActivity) private var compactCloudActivity
     let text: String
     let isThinkingActive: Bool
     let onExpansionChanged: (Bool) -> Void
@@ -5966,7 +6187,7 @@ struct ConversationThinkingStep<LoadStatus: View>: View {
                     reservesTwoLines: false
                 )
                 .padding(.leading, stepIconSize + 6)
-                .padding(.bottom, compactCloudActivity ? 4 : 8)
+                .padding(.bottom, 8)
             }
 
             if isExpanded {
@@ -8703,6 +8924,8 @@ private extension RemoteCommandPayload {
             return action == .answer
                 ? L10n.source("正在提交回答")
                 : L10n.source("正在取消问题")
+        case .setPermissionPreset(let preset):
+            return L10n.source("正在切换权限 · %@", preset.displayName)
         }
     }
 }
@@ -9088,5 +9311,289 @@ private struct ConversationMenuIcon: View {
             .lobsterGlassControl(in: Circle())
             .frame(width: LobsterTheme.Metrics.iconButton, height: LobsterTheme.Metrics.iconButton)
             .contentShape(Circle())
+    }
+}
+
+extension RemotePermissionPreset {
+    var permissionIcon: LobsterIconName {
+        switch self {
+        case .readOnly: return .permissionEye
+        case .workspaceWrite: return .permissionShieldCheck
+        case .fullAccess: return .permissionShieldExclamation
+        }
+    }
+}
+
+struct RemotePermissionPresetPicker: View {
+    let selected: RemotePermissionPreset?
+    let finish: (RemotePermissionPreset?) -> Void
+    @State private var confirm = false
+    private let warning = LobsterTheme.Colors.catalogWarning
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            panel.presentationDetents([.height(confirm ? 500 : 364), .large])
+                .presentationDragIndicator(.visible)
+        } else {
+            panel
+        }
+    }
+
+    private var panel: some View {
+        VStack(spacing: 8) {
+            ZStack(alignment: .leading) {
+                Text(confirm ? L10n.source("确认启用完全权限？") : L10n.source("权限模式"))
+                    .lobsterFont(.navigationTitle)
+                    .foregroundColor(LobsterTheme.Colors.titleText)
+                    .padding(.horizontal, 44).frame(maxWidth: .infinity)
+                    .accessibilityAddTraits(.isHeader)
+                ModelPickerGlassCircleButton(
+                    systemImage: "xmark", accessibilityLabel: L10n.source("关闭"),
+                    accessibilityIdentifier: "permission.close", action: { finish(nil) }
+                )
+            }.frame(minHeight: 48)
+            ScrollView {
+                if confirm {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(L10n.source("启用完全权限后，智能体将在未经逐项确认的情况下，在此计算机上直接执行命令、访问网络以及创建和编辑文件。这包括但不限于：")).lobsterFont(size: 15)
+                        risk(.permissionFolder, L10n.source("文件和文件夹"), L10n.source("读取、创建、修改、上传或删除此计算机上任意位置的文件"))
+                        risk(.permissionCommandLine, L10n.source("终端命令"), L10n.source("运行命令、安装软件和更改系统设置"))
+                        risk(.permissionGlobeAlt, L10n.source("互联网和已连接的应用"), L10n.source("访问网站、发送数据并使用已启用的技能或插件"))
+                        Text(L10n.source("这会带来敏感数据丢失或泄露、提示注入等风险。仅建议在你信任当前任务时使用，随时可在权限模式中切回。")).lobsterFont(size: 14)
+                            .foregroundColor(LobsterTheme.Colors.approvalDestructiveTitle)
+                            .padding(12).background(RoundedRectangle(cornerRadius: 14).fill(LobsterTheme.Colors.approvalDestructiveSurface))
+                    }.padding(.horizontal, 8)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(RemotePermissionPreset.allCases) { preset in
+                            if preset != RemotePermissionPreset.allCases.first {
+                                ModelPickerFlatDivider(horizontalInset: 4)
+                            }
+                            option(preset)
+                        }
+                    }
+                }
+            }.id(confirm)
+            if confirm {
+                HStack(spacing: 12) {
+                    Button { confirm = false } label: {
+                        Text(L10n.source("取消")).frame(maxWidth: .infinity, minHeight: 48)
+                            .background(Capsule().fill(LobsterTheme.Colors.modalButtonSurface))
+                    }.accessibilityIdentifier("permission.cancel")
+                    Button { finish(.fullAccess) } label: {
+                        Text(L10n.source("启用完全权限")).foregroundColor(LobsterTheme.Colors.surface)
+                            .frame(maxWidth: .infinity, minHeight: 48).background(Capsule().fill(LobsterTheme.Colors.approvalDestructiveTitle))
+                    }.accessibilityIdentifier("permission.enable")
+                }.lobsterFont(size: 16, weight: .semibold).padding(.bottom, 8)
+            }
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .foregroundColor(LobsterTheme.Colors.primaryText)
+        .padding(.horizontal, 16).padding(.top, 14)
+        .modelPickerSheetSurface()
+    }
+
+    private func risk(_ icon: LobsterIconName, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            LobsterIcon(icon, size: 20).frame(width: 24, height: 22)
+            labels(title, detail)
+        }
+    }
+
+    private func labels(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).lobsterFont(size: 16)
+            Text(detail).lobsterFont(size: 14).lineSpacing(2).foregroundColor(LobsterTheme.Colors.secondaryText)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func option(_ preset: RemotePermissionPreset) -> some View {
+        let active = preset == selected
+        return Button {
+            if active { finish(nil) }
+            else if preset == .fullAccess { confirm = true }
+            else { finish(preset) }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                LobsterIcon(preset.permissionIcon, size: 22)
+                    .foregroundColor(preset == .fullAccess ? warning : LobsterTheme.Colors.primaryText)
+                    .frame(width: 24, height: 22)
+                labels(preset.displayName, description(preset))
+                if active {
+                    ModelPickerFlatCheckmark()
+                }
+            }.padding(.horizontal, 4).padding(.vertical, 14).contentShape(Rectangle())
+        }
+        .buttonStyle(ModelPickerFlatRowButtonStyle())
+        .accessibilityIdentifier("permission." + preset.rawValue)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func description(_ preset: RemotePermissionPreset) -> String {
+        switch preset {
+        case .readOnly: return L10n.source("仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认")
+        case .workspaceWrite: return L10n.source("工作区内自动读写和执行常规命令；越界或敏感操作时再确认")
+        case .fullAccess: return L10n.source("自动执行所有操作，不再反复弹窗确认（仅建议在信任任务时开启）")
+        }
+    }
+}
+
+private struct DesktopHistorySheet: View {
+    @ObservedObject var model: RemoteSessionsViewModel
+    let device: RemoteDesktopDevice
+    let kind: DesktopHistoryKind
+    @Binding var drafts: [String: RunQuestionDraft]
+    let openSession: (RemoteSessionSummary) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [DesktopHistoryPage.Item] = []
+    @State private var cursor: String?
+    @State private var busy = false
+    @State private var failed = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Text(verbatim: device.displayName)
+                    if kind == .im {
+                        Text(L10n.text("automationHistory.read")).foregroundColor(.secondary)
+                    }
+                }
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: item.title).font(.headline)
+                        Text(verbatim: RemoteSessionLabels.messageTime(item.occurredAt) + " · " + item.status.title)
+                            .font(.caption).foregroundColor(.secondary)
+                        if item.deliveryFailed { Text(L10n.text("automationHistory.missed")).foregroundColor(.orange) }
+                        if !item.question.isEmpty { Text(verbatim: item.question).fontWeight(.medium) }
+                        if item.answer.isEmpty {
+                            Text(L10n.text("automationHistory.none")).foregroundColor(.secondary)
+                        } else {
+                            Text(verbatim: item.answer)
+                            if item.partial { Text(L10n.text("automationHistory.partial")).font(.caption) }
+                        }
+                        if kind == .scheduled || item.allowsIndependentTask || item.linkedSession != nil {
+                            RunQuestionEditor(model: model, device: device, item: item,
+                                              draft: $drafts[device.deviceId + "/" + item.id], openSession: openSession)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .textSelection(.enabled)
+                }
+                if busy {
+                    ProgressView()
+                } else if failed {
+                    Text(L10n.text("automationHistory.error"))
+                    Button(L10n.text("automationHistory.retry"), action: load)
+                } else if cursor != nil {
+                    Button(L10n.text("automationHistory.more"), action: load)
+                } else if items.isEmpty {
+                    Text(L10n.text("automationHistory.empty"))
+                }
+            }
+            .navigationTitle(kind.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("automationHistory.close")) { dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .onAppear { if items.isEmpty { load() } }
+    }
+
+    private func load() {
+        guard !busy else { return }
+        busy = true
+        failed = false
+        model.loadDesktopHistory(device: device.deviceId, kind: kind, cursor: cursor) { result in
+            busy = false
+            switch result {
+            case .success(let page):
+                items = page.merged(with: items, kind: kind)
+                cursor = page.nextCursor
+            case .failure:
+                failed = true
+            }
+        }
+    }
+}
+
+private struct RunQuestionEditor: View {
+    @ObservedObject var model: RemoteSessionsViewModel
+    let device: RemoteDesktopDevice
+    let item: DesktopHistoryPage.Item
+    @Binding var draft: RunQuestionDraft?
+    let openSession: (RemoteSessionSummary) -> Void
+    @State private var busy = false
+    @State private var visible = false
+    @State private var linked: String?
+    @State private var creatingTask = false
+    @State private var unavailable = false
+
+    private var session: String? { linked ?? item.linkedSession }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let id = session {
+                if let unsent = draft, unsent.valid, unsent.acceptedSessionId != id {
+                    Text(L10n.text("automationHistory.unsent")).font(.caption).foregroundColor(.secondary)
+                    Text(verbatim: unsent.text).textSelection(.enabled)
+                }
+                Button(L10n.text("automationHistory.open")) { open(id) }.disabled(busy)
+            } else if item.allowsIndependentTask && !creatingTask && draft == nil && model.supportsRunQuestions {
+                Button(L10n.text("automationHistory.imCreate")) { creatingTask = true }
+            } else if (item.acceptsQuestion || item.allowsIndependentTask) && model.supportsRunQuestions {
+                if device.hasControlAccess && device.supportsSessionCreation {
+                    Text(item.allowsIndependentTask ? L10n.text("automationHistory.imHint") : L10n.text("automationHistory.hint"))
+                        .font(.caption).foregroundColor(.secondary)
+                    TextField(item.allowsIndependentTask ? L10n.text("automationHistory.imAsk") : L10n.text("automationHistory.ask"), text: Binding(
+                        get: { draft?.text ?? "" },
+                        set: { if $0.utf16.count <= 4000 { draft = RunQuestionDraft($0) } }
+                    )).textFieldStyle(.roundedBorder).disabled(busy)
+                    if !model.isNetworkAvailable || !device.isOnline {
+                        Text(L10n.text("automationHistory.offline")).font(.caption).foregroundColor(.secondary)
+                    }
+                    Button(item.allowsIndependentTask ? L10n.text("automationHistory.imSend") : L10n.text("automationHistory.send"), action: submit)
+                        .disabled(busy || draft?.valid != true || !model.canAskAboutRun(on: device))
+                } else {
+                    Text(L10n.text("automationHistory.control")).font(.caption).foregroundColor(.secondary)
+                }
+            }
+            if busy { ProgressView() }
+            if unavailable {
+                Text(L10n.text("automationHistory.pending")).font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .buttonStyle(.borderless)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+    }
+
+    private func submit() {
+        guard !busy, let value = draft, value.valid else { return }
+        busy = true
+        unavailable = false
+        model.askAboutRun(device: device, item: item, draft: value) { result in
+            busy = false
+            guard let result = result else { unavailable = true; return }
+            linked = result.sessionId
+            if result.submitted && value == draft {
+                draft?.acceptedSessionId = result.sessionId
+                if visible { open(result.sessionId) }
+            }
+        }
+    }
+
+    private func open(_ id: String) {
+        busy = true
+        unavailable = false
+        model.openRunConversation(id, device: device.deviceId) { summary in
+            busy = false
+            guard let summary = summary else { unavailable = true; return }
+            if draft?.acceptedSessionId == id { draft = nil }
+            if visible { openSession(summary) }
+        }
     }
 }

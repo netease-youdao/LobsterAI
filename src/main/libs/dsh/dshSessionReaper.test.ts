@@ -187,6 +187,7 @@ function createFakeReaperHarness() {
   };
   return {
     agentsService,
+    services,
     agentsMap,
     goalsMap,
     rootMap,
@@ -202,6 +203,22 @@ describe('session-reaper plugin', () => {
   afterEach(() => {
     vi.useRealTimers();
     while (harnesses.length > 0) harnesses.pop()?.dispose();
+  });
+
+  test('keeps retained user PTYs alive and reaps the idle owner after the last tab closes', async () => {
+    vi.useFakeTimers();
+    const h = createFakeReaperHarness();
+    harnesses.push(h);
+    const handle = await h.agentsService.create({ id: 'session-terminal', status: 'idle' });
+    const list = vi.fn().mockReturnValue([{ origin: 'user' }]);
+    h.services.terminalController = { list };
+    vi.setSystemTime(Date.now() + DEFAULT_WARM_IDLE_TTL_MS + 1);
+    await h.state.reapIdleSessions({ maxLiveAgents: 0, warmSessions: 0 });
+    expect(list).toHaveBeenCalledWith('session-terminal');
+    expect(handle.dispose).not.toHaveBeenCalled();
+    list.mockReturnValue([]);
+    await h.state.reapIdleSessions({ maxLiveAgents: 0, warmSessions: 0 });
+    expect(handle.dispose).toHaveBeenCalledOnce();
   });
 
   test('protects an idle parent with live native header.parentSession subagents even during maxLiveAgents overflow', async () => {

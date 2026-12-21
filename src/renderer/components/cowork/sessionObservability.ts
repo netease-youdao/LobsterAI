@@ -1,18 +1,20 @@
+import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { BuiltinSessionViewId } from '../../../shared/dshEngine/sessionExtensions';
+import type { CoworkSession } from '../../types/cowork';
 
-export const CoworkSessionViewMode = {
-  Chat: 'chat',
-  Trajectory: 'trajectory',
-  Stats: 'stats',
-} as const;
+export const CoworkSessionViewMode = BuiltinSessionViewId;
 export type CoworkSessionViewMode =
   typeof CoworkSessionViewMode[keyof typeof CoworkSessionViewMode];
 
-export type DshSessionObservabilityViewId =
-  | typeof CoworkSessionViewMode.Trajectory
-  | typeof CoworkSessionViewMode.Stats;
+export type DshSessionObservabilityViewId = string;
 
-const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
+export const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
+const SessionMessageType = { Assistant: 'assistant', System: 'system' } as const;
+
+export function buildDshSessionViewTargetKey(sessionId: string, viewId: string): string {
+  return `${DSH_SESSION_VIEW_PANEL_KIND}:${sessionId}:${viewId}`;
+}
 
 /**
  * Extract the native DSH session ID from a stored Cowork `claudeSessionId`.
@@ -28,6 +30,28 @@ export function extractDshSessionId(storedSessionId: string | null | undefined):
   }
   if (trimmed.startsWith('session-')) {
     return trimmed;
+  }
+  return null;
+}
+
+// The first completed turn can reach the renderer before the freshly bound
+// session is reloaded. Only use the event position supplied by the adapter.
+export function resolveObservabilitySessionId(
+  session: Pick<CoworkSession, 'claudeSessionId' | 'parentSessionId' | 'messages'> | null | undefined,
+): string | null {
+  if (!session) return null;
+  if (session.claudeSessionId?.trim()) return extractDshSessionId(session.claudeSessionId);
+  // A fork may still carry the parent's events until it has its own binding.
+  if (session.parentSessionId) return null;
+  for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+    const { type, metadata } = session.messages[i];
+    if (type === SessionMessageType.System && metadata?.kind === CoworkSystemMessageKind.SessionReset) break;
+    if (type !== SessionMessageType.Assistant) continue;
+    const { dshSessionId, seq } = metadata ?? {};
+    if (typeof dshSessionId === 'string' && dshSessionId.startsWith(DSH_SESSION_ID_PREFIX)
+      && typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+      return extractDshSessionId(dshSessionId);
+    }
   }
   return null;
 }

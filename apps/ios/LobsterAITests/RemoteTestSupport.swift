@@ -1,18 +1,5 @@
 import Foundation
 import os.log
-import SwiftUI
-
-// The lightweight test target includes LobsterIcon but not the full theme/UI.
-extension Color {
-    init(dynamicLight lightHex: UInt, dark darkHex: UInt) {
-        self.init(UIColor { traits in
-            let hex = traits.userInterfaceStyle == .dark ? darkHex : lightHex
-            return UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255,
-                           green: CGFloat((hex >> 8) & 0xFF) / 255,
-                           blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-        })
-    }
-}
 
 enum AppLog {
     static let profile = OSLog(subsystem: "com.youdao.lobsterai.tests", category: "profile")

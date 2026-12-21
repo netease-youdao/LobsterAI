@@ -170,7 +170,7 @@ internal fun DrawerRecentTaskRow(
                 .then(interaction)
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (session?.isForked == true) 6.dp else 12.dp),
         ) {
             if (scheduled) {
                 val tint = if (selected) colors.secondary else colors.tertiary
@@ -184,6 +184,7 @@ internal fun DrawerRecentTaskRow(
                 }
             } else if (source != null) LobsterIcon(if (source == TaskSource.CLOUD) LobsterIconName.Cloud else LobsterIconName.Computer,
                 12.5.dp, tint = if (selected) colors.secondary else colors.tertiary, contentDescription = L10n.source(source.label))
+            if (session?.isForked == true) SessionForkIcon(tint = if (selected || source == null) colors.secondary else colors.tertiary)
             Text(title,
                 modifier = Modifier.weight(1f),
                 color = colors.primary,

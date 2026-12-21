@@ -13,6 +13,7 @@ export const RemotePerformanceStage = {
   NetworkRequest: 'network_request', ProjectionWorker: 'projection_worker', LiveWorker: 'live_worker', ImportWorker: 'import_worker',
   WorkerRetirement: 'worker_retirement', SettingsTempPreview: 'settings_temp_preview', RemoteInitialize: 'remote_initialize',
   SettingsPreferenceRead: 'settings_preference_read', AutoLaunchNative: 'auto_launch_native', SettingsTempCandidates: 'settings_temp_candidates',
+  AdmissionResume: 'admission_resume',
 } as const;
 export type RemotePerformanceStage = typeof RemotePerformanceStage[keyof typeof RemotePerformanceStage];
 export const RemotePerformanceEvent = {

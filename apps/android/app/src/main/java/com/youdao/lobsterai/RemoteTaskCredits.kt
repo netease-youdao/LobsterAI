@@ -107,6 +107,9 @@ internal object RemoteTaskCredits {
         if (current == null) return incoming
         return if ((RemoteSessionReadState.compare(JSONObject(current).optString("sourceVersion"), JSONObject(incoming).optString("sourceVersion")) ?: 0) >= 0) current else incoming
     }
+    fun responseUsage(messages: List<RemoteMessageItem>, byAssistant: Map<String, RemoteTurnUsage>): RemoteTurnUsage? =
+        messages.asReversed().firstNotNullOfOrNull { byAssistant[it.id] }
+
     fun byAssistantID(items: List<RemoteMessageItem>): Map<String, RemoteTurnUsage> {
         val result = mutableMapOf<String, RemoteTurnUsage>(); var user: RemoteMessageItem? = null; var assistant: String? = null
         fun flush() { val usage = user?.turnUsage; val id = assistant; if (usage != null && id != null) result[id] = usage }

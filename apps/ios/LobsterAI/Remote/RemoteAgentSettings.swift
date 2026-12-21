@@ -133,7 +133,7 @@ struct RemoteAgentSettingsFailure: LocalizedError {
     let httpStatus: Int?
 
     init(reason: String, httpStatus: Int? = nil) {
-        self.reason = reason
+        self.reason = (httpStatus == 408 || httpStatus == 504) ? "TIMEOUT" : reason
         self.httpStatus = httpStatus
     }
     var errorDescription: String? { Self.message(reason) }
@@ -185,7 +185,8 @@ final class RemoteAgentSettingsStore: ObservableObject {
 
     @Published private(set) var content: RemoteAgentSettingsOperation.Content?
     @Published private(set) var permission: RemoteAgentSettingsCapabilities.Permission?
-    @Published private(set) var isSaving = false
+    @Published private(set) var savingSection: RemoteAgentSettingsSection?
+    var isSaving: Bool { savingSection != nil }
     @Published private(set) var saveMessage: String?
     @Published private(set) var saveNeedsCheck = false
     @Published private(set) var isLoading = false
@@ -195,6 +196,14 @@ final class RemoteAgentSettingsStore: ObservableObject {
     @Published private(set) var sharedOnDevice = false
     @Published private(set) var cachedContents: [RemoteAgentSettingsSection: RemoteAgentSettingsOperation.Content] = [:]
     @Published private(set) var isPrefetching = false
+
+    private enum SavedSectionRefresh { case reading, retrying, failed }
+    @Published private var savedSectionRefresh: SavedSectionRefresh?
+
+    var refreshingSavedSection: RemoteAgentSettingsSection? {
+        savedSectionRefresh == nil ? nil : activeSection
+    }
+    var canRetrySavedRefresh: Bool { savedSectionRefresh == .failed }
 
     private let accessRetryDelays: [TimeInterval]
     private let reader: RemoteAgentSettingsReader?
@@ -214,6 +223,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
     private var saveTimeout: DispatchWorkItem?
     private var pendingUpdates: [RemoteAgentSettingsSection: String] = [:]
     private var readBinding: RemoteAgentSettingsCapabilities.Binding?
+    private var deferredSavedSection: RemoteAgentSettingsSection?
     private var activeSection: RemoteAgentSettingsSection?
 
     // Page-scoped in-memory prefetch state (cleared on `clear()`).
@@ -221,7 +231,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
     private var expiryTimers: [RemoteAgentSettingsSection: DispatchWorkItem] = [:]
     private var cachedCapabilities: RemoteAgentSettingsCapabilities?
     private var cachedCapabilitiesClock: (serverTime: Date, uptime: TimeInterval)?
-    private var capabilitiesInFlight = false
+    private var capabilitiesRequestID: UUID?
     private var capabilitiesWaitingForAccess = false
     private var capabilitiesRetryWork: DispatchWorkItem?
     private var pendingPrefetchQueue: [RemoteAgentSettingsSection] = []
@@ -243,6 +253,8 @@ final class RemoteAgentSettingsStore: ObservableObject {
 
     /// Wipes all active state, prefetched entries, cached capabilities, and timers.
     func clear() {
+        deferredSavedSection = nil
+        savedSectionRefresh = nil
         analyticsSave = nil
         sessionGeneration += 1
         foregroundGeneration += 1
@@ -260,12 +272,12 @@ final class RemoteAgentSettingsStore: ObservableObject {
         cachedContents.removeAll()
         cachedCapabilities = nil
         cachedCapabilitiesClock = nil
-        capabilitiesInFlight = false
+        capabilitiesRequestID = nil
         capabilitiesWaitingForAccess = false
         pendingPrefetchQueue.removeAll()
         inFlightPrefetchSection = nil
         isPrefetching = false
-        isSaving = false; saveMessage = nil; saveNeedsCheck = false; readBinding = nil
+        savingSection = nil; saveMessage = nil; saveNeedsCheck = false; readBinding = nil
         permission = nil
         content = nil; message = nil; isLoading = false; isWaitingForAccess = false; sharedOnDevice = false
         activeSection = nil
@@ -274,6 +286,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
     /// Leaves the currently displayed section back to overview while keeping valid in-memory
     /// prefetched snapshots (still bounded by server expiry and 15s revocation checks).
     func closeActiveSection() {
+        savedSectionRefresh = nil
         foregroundGeneration += 1
         scheduled?.cancel(); scheduled = nil
         timeout?.cancel(); timeout = nil
@@ -287,7 +300,12 @@ final class RemoteAgentSettingsStore: ObservableObject {
             saveMessage = nil
             saveNeedsCheck = false
         }
-        pumpPrefetchQueue()
+        if let section = deferredSavedSection {
+            deferredSavedSection = nil
+            refreshSavedSection(section)
+        } else {
+            pumpPrefetchQueue()
+        }
     }
 
     /// Starts priority in-memory prefetching when entering the settings overview.
@@ -304,7 +322,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
         guard added || !pendingPrefetchQueue.isEmpty else { return }
         if cachedCapabilities != nil {
             pumpPrefetchQueue()
-        } else if !capabilitiesInFlight {
+        } else if capabilitiesRequestID == nil {
             fetchCapabilities(for: nil, session: sessionGeneration, foreground: nil, attempt: 0)
         }
     }
@@ -373,7 +391,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
             return
         }
 
-        if capabilitiesInFlight && !bypassCache {
+        if capabilitiesRequestID != nil && !bypassCache {
             isWaitingForAccess = capabilitiesWaitingForAccess
             return
         }
@@ -382,6 +400,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
     }
 
     private func resetForeground() {
+        savedSectionRefresh = nil
         foregroundGeneration += 1
         scheduled?.cancel(); scheduled = nil
         timeout?.cancel(); timeout = nil
@@ -427,10 +446,14 @@ final class RemoteAgentSettingsStore: ObservableObject {
     private func fetchCapabilities(for targetSection: RemoteAgentSettingsSection?, session: Int, foreground: Int?, attempt: Int) {
         guard sessionGeneration == session, let reader else { return }
         if let foreground, foregroundGeneration != foreground { return }
-        capabilitiesInFlight = true
+        capabilitiesRetryWork?.cancel()
+        capabilitiesRetryWork = nil
+        let requestID = UUID()
+        capabilitiesRequestID = requestID
         reader.capabilities { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self, self.sessionGeneration == session else { return }
+                guard let self = self, self.sessionGeneration == session,
+                      self.capabilitiesRequestID == requestID else { return }
                 let active = self.activeSection
                 let activeFG = self.isLoading ? self.foregroundGeneration : nil
                 switch response {
@@ -470,7 +493,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
                         return
                     }
 
-                    self.capabilitiesInFlight = false
+                    self.capabilitiesRequestID = nil
                     self.capabilitiesWaitingForAccess = false
                     self.isWaitingForAccess = false
                     self.cachedCapabilities = capabilities
@@ -523,7 +546,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
     }
 
     private func finishCapabilitiesFailure(_ error: Error?, session: Int, foreground: Int?) {
-        capabilitiesInFlight = false
+        capabilitiesRequestID = nil
         capabilitiesWaitingForAccess = false
         pendingPrefetchQueue.removeAll()
         isPrefetching = false
@@ -612,6 +635,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
                                          binding: binding, sharedOnDevice: sharedOnDevice, lifetime: lifetime, session: session)
                     }
                     content = result
+                    savedSectionRefresh = nil
                     isLoading = false
                     record("read_loaded")
                     ensureAccessRecheckRunning(binding: binding, session: session)
@@ -811,7 +835,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
         let session = sessionGeneration
         reader.capabilities { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self, self.sessionGeneration == session else { return }
+                guard let self = self, self.sessionGeneration == session, self.savingSection == section else { return }
                 guard case .success(let capabilities) = response,
                       capabilities.schemaVersion == 1, capabilities.deviceId == self.deviceID,
                       capabilities.agentId == self.agentID, capabilities.supported, capabilities.online,
@@ -819,7 +843,9 @@ final class RemoteAgentSettingsStore: ObservableObject {
                       capabilities.sections[section.rawValue]?.readable == true,
                       capabilities.sections[section.rawValue]?.directEditable == true,
                       let now = Self.date(capabilities.serverTime) else {
-                    if case .failure(let error) = response {
+                    if self.activeSection != section {
+                        self.finishRejectedUpdate(section, reason: nil)
+                    } else if case .failure(let error) = response {
                         self.fail(error)
                     } else {
                         self.fail(RemoteAgentSettingsFailure(reason: "SETTINGS_ACCESS_REVOKED"))
@@ -856,7 +882,7 @@ final class RemoteAgentSettingsStore: ObservableObject {
 
     private func receiveUpdate(_ response: Result<RemoteAgentSettingsOperation, Error>, id: String,
         section: RemoteAgentSettingsSection, session: Int, deadline: TimeInterval, submitting: Bool = false) {
-        guard sessionGeneration == session, isSaving, pendingUpdates[section] == id else { return }
+        guard sessionGeneration == session, savingSection == section, pendingUpdates[section] == id else { return }
         var pollDelay = 0.6
         switch response {
         case .success(let operation) where operation.operationId == id && operation.type == "update" && operation.section == section.rawValue:
@@ -867,9 +893,13 @@ final class RemoteAgentSettingsStore: ObservableObject {
                 pendingUpdates[section] = nil
                 saveTimeout?.cancel(); saveTimeout = nil
                 savePoll?.cancel(); savePoll = nil
-                isSaving = false
-                load(section, bypassCache: true)
-                saveMessage = L10n.source("设置已保存")
+                savingSection = nil
+                if activeSection == section || activeSection == nil {
+                    refreshSavedSection(section)
+                } else {
+                    invalidateCachedSection(section)
+                    deferredSavedSection = section
+                }
                 return
             case "rejected", "expired", "conflict", "failed":
                 finishRejectedUpdate(section, reason: operation.error?.reason)
@@ -903,13 +933,25 @@ final class RemoteAgentSettingsStore: ObservableObject {
         pendingUpdates[section] = nil
         saveTimeout?.cancel(); saveTimeout = nil
         savePoll?.cancel(); savePoll = nil
-        isSaving = false
+        savingSection = nil
+        guard activeSection == section else { return }
         saveNeedsCheck = true
         saveMessage = reason.map(RemoteAgentSettingsFailure.message) ?? L10n.source("设置未保存，请刷新后重试。")
     }
 
+    private func refreshSavedSection(_ section: RemoteAgentSettingsSection, retrying: Bool = false) {
+        load(section, bypassCache: true)
+        savedSectionRefresh = retrying ? .retrying : .reading
+        saveMessage = L10n.source("设置已保存")
+    }
+
+    func retrySavedRefresh() {
+        guard canRetrySavedRefresh, let section = activeSection else { return }
+        refreshSavedSection(section, retrying: true)
+    }
+
     private func beginSave(_ section: RemoteAgentSettingsSection, resuming: Bool = false) {
-        isSaving = true
+        savingSection = section
         saveMessage = nil
         saveNeedsCheck = false
         record(resuming ? "save_check" : "save_requested")
@@ -926,6 +968,12 @@ final class RemoteAgentSettingsStore: ObservableObject {
         analyticsSave?.finish(outcome: "unconfirmed", reason: "timeout")
         record("save_timeout")
         let pending = pendingUpdates[section] != nil
+        if activeSection != section {
+            savePoll?.cancel(); savePoll = nil
+            saveTimeout?.cancel(); saveTimeout = nil
+            savingSection = nil
+            return
+        }
         clear()
         saveNeedsCheck = true
         saveMessage = L10n.source(pending ? "保存结果尚未确认，请刷新以继续检查。" : "设置未保存，请刷新后重试。")
@@ -994,6 +1042,11 @@ final class RemoteAgentSettingsStore: ObservableObject {
     private func failForeground(_ error: Error?) {
         let settingsFailure = error as? RemoteAgentSettingsFailure
         record("request_failed", reason: settingsFailure?.reason, status: settingsFailure?.httpStatus)
+        if savedSectionRefresh == .reading, settingsFailure?.reason == "TIMEOUT", let section = activeSection {
+            refreshSavedSection(section, retrying: true)
+            return
+        }
+        if savedSectionRefresh != nil { savedSectionRefresh = .failed }
         foregroundGeneration += 1
         scheduled?.cancel(); scheduled = nil
         timeout?.cancel(); timeout = nil

@@ -420,9 +420,9 @@ export function remotePublicationPendingSql(db: Database.Database, owner: Remote
   if (!enabled(db)) return { sql: '1=1', params: [] };
   const space = remotePublicationTargetSpace(db, targetId);
   return { sql: `NOT EXISTS(SELECT 1 FROM remote_publication_origins origin WHERE origin.kind='session' AND origin.local_id=${idSql}
-    AND (origin.route IS NOT NULL OR origin.data_space_id IS NOT NULL)
-    AND NOT (origin.owner_user_id IS ? AND origin.owner_scope_key IS ? AND origin.data_space_id IS ?)
-    AND NOT (substr(origin.data_space_id,1,13)='legacy-route:' AND EXISTS(SELECT 1 FROM remote_publication_routes r
+    AND (origin.route IS NOT NULL OR COALESCE(origin.data_space_id,'')<>'')
+    AND NOT (? IS NOT NULL AND origin.owner_user_id IS ? AND origin.owner_scope_key IS ? AND origin.data_space_id IS ?)
+    AND NOT (? IS NOT NULL AND substr(origin.data_space_id,1,13)='legacy-route:' AND EXISTS(SELECT 1 FROM remote_publication_routes r
       WHERE r.owner_user_id=? AND r.owner_scope_key=? AND r.route=substr(origin.data_space_id,14) AND r.data_space_id=?)))`,
-    params: [owner.userId, owner.scopeKey, space, owner.userId, owner.scopeKey, space] };
+    params: [space, owner.userId, owner.scopeKey, space, space, owner.userId, owner.scopeKey, space] };
 }

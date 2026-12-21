@@ -731,6 +731,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           };
           signal.throwIfAborted();
           const response = await net.fetch(targetUrl, {
+            redirect: 'error',
             signal,
             method: req.method || 'POST',
             headers,
@@ -1568,6 +1569,7 @@ async function forwardRequest(
   );
 
   const resp = await net.fetch(url, {
+    redirect: 'error',
     signal,
     method,
     headers,

@@ -26,6 +26,7 @@ import { i18nService } from '../../services/i18n';
 import {
   LegacyBatchModalMode,
   ownershipBatchService,
+  resolveDefaultSyncAgentCount,
 } from '../../services/ownershipBatch';
 import { remoteSettingsService } from '../../services/remoteSettings';
 import Modal from '../common/Modal';
@@ -187,7 +188,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
   const authRequired = reason === OwnershipErrorCode.AuthRequired;
 
   const handleClose = () => {
-    if (panel.committing) return;
+    if (panel.committing || panel.recheckingRemote) return;
     if (panel.mode === LegacyBatchModalMode.AutoPrompt && !panel.result) {
       void ownershipBatchService.dismissOrClose();
       return;
@@ -251,7 +252,10 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
   const canSwitchScope = !isConfirmEnableBoth
     && !result
     && !panel.committing
-    && (panel.scope === OwnershipBatchScope.AllLegacy || panel.scope === OwnershipBatchScope.Recent30Days);
+    && !panel.recheckingRemote
+    && (panel.scope === OwnershipBatchScope.AllLegacy
+      || panel.scope === OwnershipBatchScope.Recent7Days
+      || panel.scope === OwnershipBatchScope.Recent30Days);
 
   const selectedSessionSet = new Set(panel.selectedSessionIds);
   const selectedAgentSet = new Set(panel.selectedAgentIds);
@@ -281,6 +285,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
     && !panel.loading
     && !loadingItems
     && !panel.committing
+    && !panel.recheckingRemote
     && (panel.customizing ? (selectedCount > 0 || selectedAgentCount > 0) : true),
   );
 
@@ -291,12 +296,39 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
   const primaryLabel = panel.mode === LegacyBatchModalMode.EnableCloudSync
     ? (panel.customizing
       ? selectedPrimaryLabel
-      : t('cloudSyncBatchActionEnableAndSync'))
+      : (preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount > 0
+        ? t('cloudSyncBatchActionEnableAndSyncAgents')
+        : t('cloudSyncBatchActionEnableAndSync')))
     : (panel.customizing || panel.scope === OwnershipBatchScope.Selected
       ? selectedPrimaryLabel
       : (preview && preview.eligibleSessionCount > 0
         ? formatCount('cloudSyncBatchActionSyncAllCount', { count: formatCountNumber(preview.eligibleSessionCount) })
         : t('cloudSyncBatchActionSyncAll')));
+
+  const summary = panel.summary ?? null;
+  const isEnterpriseScope = Boolean(preview?.isEnterpriseScope ?? summary?.isEnterpriseScope);
+  const includeAnonymousAgents = panel.includeAnonymousAgents ?? !isEnterpriseScope;
+  const syncableAnonymousAgents = summary?.syncableAnonymousAgentCount
+    ?? Math.max(
+      0,
+      (summary?.syncableAgentCount ?? summary?.unassociatedAgentCount ?? 0)
+        - (summary?.syncableLocalOnlyOwnedAgentCount ?? summary?.localOnlyOwnedAgentCount ?? 0),
+    );
+  const defaultAgentsOnEnableOnly = resolveDefaultSyncAgentCount(summary, includeAnonymousAgents);
+  const showEnterpriseAnonymousAgentsToggle = isEnterpriseScope
+    && !panel.customizing
+    && (panel.scope === OwnershipBatchScope.Recent7Days || panel.scope === OwnershipBatchScope.Recent30Days)
+    && syncableAnonymousAgents > 0;
+
+  const secondaryActionKey = panel.mode === LegacyBatchModalMode.EnableCloudSync
+    ? (defaultAgentsOnEnableOnly > 0
+      ? (isEnterpriseScope && !includeAnonymousAgents
+        ? 'cloudSyncBatchActionEnableWithOwnedAgentsOnly'
+        : 'cloudSyncBatchActionEnableWithAgentsOnly')
+      : 'cloudSyncBatchActionEnableOnlyNew')
+    : (defaultAgentsOnEnableOnly > 0
+      ? 'cloudSyncBatchActionKeepLocalSyncAgents'
+      : 'cloudSyncBatchActionKeepLocal');
 
   const progressPercent = progress && progress.totalSessions > 0
     ? Math.min(100, Math.round((progress.processedSessions / progress.totalSessions) * 100))
@@ -478,9 +510,21 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                 </p>
                 <RemoteCloudSyncReassuranceBox summary={panel.summary ?? null} />
                 {reason && (
-                  <p role="alert" className="rounded-lg bg-destructive/[0.08] p-3 text-sm text-red-700 dark:text-red-300">
-                    {t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
-                  </p>
+                  <div role="alert" className="space-y-2 rounded-lg bg-destructive/[0.08] p-3 text-sm text-red-700 dark:text-red-300">
+                    <p>
+                      {t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
+                    </p>
+                    {panel.remoteInitializationFailed && (
+                      <button
+                        type="button"
+                        disabled={Boolean(panel.recheckingRemote || panel.committing)}
+                        onClick={() => void ownershipBatchService.recheckRemoteInitialization()}
+                        className="inline-flex items-center rounded-md border border-red-300/80 bg-surface px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-950/40"
+                      >
+                        {t(panel.recheckingRemote ? 'remoteLocalRechecking' : 'remoteLocalRecheck')}
+                      </button>
+                    )}
+                  </div>
                 )}
               </>
             )
@@ -580,20 +624,37 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                     </div>
                   )}
 
+                  {showEnterpriseAnonymousAgentsToggle && (
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border bg-surface-raised/60 p-3 text-xs leading-5 text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={includeAnonymousAgents}
+                        disabled={Boolean(panel.loading || loadingItems || panel.committing || panel.recheckingRemote)}
+                        onChange={event => void ownershipBatchService.setIncludeAnonymousAgents(event.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-border accent-primary"
+                      />
+                      <span>
+                        {formatCount('cloudSyncBatchEnterpriseIncludeAnonymousAgents', {
+                          count: formatCountNumber(syncableAnonymousAgents),
+                        })}
+                      </span>
+                    </label>
+                  )}
+
                   {canSwitchScope && (
                     <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t('cloudSyncBatchModalTitle')}>
                       <button
                         type="button"
                         role="radio"
-                        aria-checked={!panel.customizing && panel.scope === OwnershipBatchScope.AllLegacy}
-                        onClick={() => void ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, false)}
+                        aria-checked={!panel.customizing && panel.scope === OwnershipBatchScope.Recent7Days}
+                        onClick={() => void ownershipBatchService.switchScope(OwnershipBatchScope.Recent7Days, false)}
                         className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                          !panel.customizing && panel.scope === OwnershipBatchScope.AllLegacy
+                          !panel.customizing && panel.scope === OwnershipBatchScope.Recent7Days
                             ? 'border-primary bg-primary/10 text-primary'
                             : 'border-border bg-surface text-secondary hover:bg-surface-raised hover:text-foreground'
                         }`}
                       >
-                        {t('cloudSyncBatchScopeAll')}
+                        {t('cloudSyncBatchScopeRecent7d')}
                       </button>
                       <button
                         type="button"
@@ -664,6 +725,16 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                                 : t('cloudSyncBatchNoItems'))
                               : t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
                           </p>
+                          {panel.remoteInitializationFailed && (
+                            <button
+                              type="button"
+                              disabled={Boolean(panel.recheckingRemote || panel.committing)}
+                              onClick={() => void ownershipBatchService.recheckRemoteInitialization()}
+                              className="inline-flex items-center rounded-md border border-red-300/80 bg-surface px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-950/40"
+                            >
+                              {t(panel.recheckingRemote ? 'remoteLocalRechecking' : 'remoteLocalRecheck')}
+                            </button>
+                          )}
                           {preview && !preview.eligible && renderSkippedDisclosure()}
                         </div>
                       )}
@@ -879,7 +950,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
             <>
               <button
                 type="button"
-                disabled={panel.committing}
+                disabled={Boolean(panel.committing || panel.recheckingRemote)}
                 onClick={handleClose}
                 className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
               >
@@ -887,7 +958,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
               </button>
               <button
                 type="button"
-                disabled={panel.loading || panel.committing}
+                disabled={Boolean(panel.loading || panel.committing || panel.recheckingRemote)}
                 onClick={() => void ownershipBatchService.confirmEnableBoth()}
                 className="rounded-lg bg-primary px-4 py-2 text-sm text-white disabled:opacity-40"
               >
@@ -907,7 +978,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
               {panel.mode !== LegacyBatchModalMode.AutoPrompt && (
                 <button
                   type="button"
-                  disabled={panel.committing}
+                  disabled={Boolean(panel.committing || panel.recheckingRemote)}
                   onClick={handleClose}
                   className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
                 >
@@ -919,15 +990,11 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                 || panel.mode === LegacyBatchModalMode.AutoPrompt) && !authRequired && (
                 <button
                   type="button"
-                  disabled={panel.loading || panel.committing}
+                  disabled={Boolean(panel.loading || panel.committing || panel.recheckingRemote)}
                   onClick={() => void ownershipBatchService.enableWithoutHistory()}
                   className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
                 >
-                  {t(
-                    panel.mode === LegacyBatchModalMode.EnableCloudSync
-                      ? 'cloudSyncBatchActionEnableOnlyNew'
-                      : 'cloudSyncBatchActionKeepLocal',
-                  )}
+                  {t(secondaryActionKey)}
                 </button>
               )}
 

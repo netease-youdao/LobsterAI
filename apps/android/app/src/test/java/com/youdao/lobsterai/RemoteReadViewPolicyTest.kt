@@ -21,13 +21,13 @@ class RemoteReadViewPolicyTest {
         val version = RemoteReadViewVersion("10", "1", "2", "3")
         val first = RemoteReadViewResult(RemoteMessagePage(emptyList(), null),
             RemoteReadViewState("complete", "ready", "complete", "partial"), 2000, "next", version = version)
-        assertTrue(first.acceptsApprovalPage(first.copy(approvalsNextCursor = null)))
-        assertFalse(first.acceptsApprovalPage(first.copy(version = version.copy(readSeq = "11"))))
-        assertFalse(first.acceptsApprovalPage(first.copy(version = version.copy(controlCheckpointVersion = "4"))))
-        assertFalse(first.acceptsApprovalPage(first.copy(routeGeneration = 1)))
-        assertFalse(first.acceptsApprovalPage(first.copy(state = first.state.copy(control = "reconciling"))))
+        assertTrue(first.acceptsDecisionPage(first.copy(approvalsNextCursor = null)))
+        assertFalse(first.acceptsDecisionPage(first.copy(version = version.copy(readSeq = "11"))))
+        assertFalse(first.acceptsDecisionPage(first.copy(version = version.copy(controlCheckpointVersion = "4"))))
+        assertFalse(first.acceptsDecisionPage(first.copy(routeGeneration = 1)))
+        assertFalse(first.acceptsDecisionPage(first.copy(state = first.state.copy(control = "reconciling"))))
         val legacy = first.copy(version = null)
-        assertTrue(legacy.acceptsApprovalPage(legacy))
-        assertFalse(first.acceptsApprovalPage(legacy))
+        assertTrue(legacy.acceptsDecisionPage(legacy))
+        assertFalse(first.acceptsDecisionPage(legacy))
     }
 }

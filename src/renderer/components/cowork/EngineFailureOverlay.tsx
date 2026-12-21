@@ -1,12 +1,14 @@
 import { ArrowPathIcon, ChevronDownIcon, ExclamationTriangleIcon, ShieldCheckIcon, WrenchScrewdriverIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useState } from 'react';
 
+import type { DshProfileRecoveryState } from '../../../shared/dshEngine/pluginRecovery';
 import { OpenClawEngineErrorCode, OpenClawEnginePhase, OpenClawLoopbackRepairOutcome } from '../../../shared/openclawEngine/constants';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
-import { resolveOpenClawLoopbackRepairMessage, resolveOpenClawRepairError } from '../../services/openclawRepair';
+import { credentialStartupHintKey, resolveOpenClawLoopbackRepairMessage, resolveOpenClawRepairError } from '../../services/openclawRepair';
 import type { OpenClawEngineStatus } from '../../types/cowork';
+import { DshRecoveryNotice } from '../dsh/DshRecoveryNotice';
 import type { SettingsOpenOptions } from '../Settings';
 
 interface EngineFailureOverlayProps {
@@ -23,6 +25,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   );
   const [isRestartingGateway, setIsRestartingGateway] = useState(false);
   const [isRepairingGateway, setIsRepairingGateway] = useState(false);
+  const [repairingNotice, setRepairingNotice] = useState<DshProfileRecoveryState>();
   const [isAllowingLoopback, setIsAllowingLoopback] = useState(false);
   const [gatewayRepairError, setGatewayRepairError] = useState<string | null>(null);
   const [isDeferred, setIsDeferred] = useState(false);
@@ -70,10 +73,11 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
     }
   };
 
-  // Same backed-up Doctor and compatibility repair flow as Settings.
+  // Uses the same engine recovery entry point as Settings.
   const handleQuickRepairGateway = async () => {
     if (isActionRunning) return;
     setIsRepairingGateway(true);
+    setRepairingNotice(status?.phase === OpenClawEnginePhase.Running ? status.profileRecovery : undefined);
     setGatewayRepairError(null);
     try {
       const result = await coworkService.repairOpenClawGatewayState();
@@ -99,6 +103,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
         source: 'cowork_engine_failure_overlay',
       });
     } finally {
+      setRepairingNotice(undefined);
       setIsRepairingGateway(false);
     }
   };
@@ -128,6 +133,11 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
     }
   };
 
+  const notice = repairingNotice ?? (status?.phase === OpenClawEnginePhase.Running ? status.profileRecovery : undefined);
+  if (notice && !isConfigStalled) {
+    return <DshRecoveryNotice key={notice} state={notice} suspended={suspended} repairing={isRepairingGateway}
+      error={gatewayRepairError} onRepair={handleQuickRepairGateway} />;
+  }
   if (suspended || !status || (status.phase !== OpenClawEnginePhase.Error && !isRepairingGateway && !isConfigStalled)) {
     return null;
   }
@@ -168,7 +178,13 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   const isCollapsed = isConfigStalled ? !isStallExpanded && !gatewayRepairError : isDeferred;
   const shortLabelKey = isConfigStalled ? 'coworkOpenClawConfigStalledShort'
     : isLoopbackBlocked ? 'coworkOpenClawLoopbackBlockedShort' : 'coworkOpenClawErrorShort';
-  const detail = gatewayRepairError || (isConfigStalled ? status.configApplyStalled?.detail : status.message);
+  const credentialHint = status.phase === OpenClawEnginePhase.Error && !status.errorCode
+    ? credentialStartupHintKey(status.message) : undefined;
+  const startupHint = credentialHint ?? (status.profileRecovery && status.phase === OpenClawEnginePhase.Error
+    && !status.errorCode ? 'dshProfileBootFailed' : undefined);
+  const hint = i18nService.t(startupHint ?? hintKey);
+  const detail = gatewayRepairError || (startupHint ? undefined
+    : isConfigStalled ? status.configApplyStalled?.detail : status.message);
 
   if (isCollapsed) {
     return (
@@ -217,9 +233,9 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
             {i18nService.t(titleKey)}
           </h3>
           <p className="mt-2 text-[13px] leading-5 text-secondary">
-            {i18nService.t(hintKey)}
+            {hint}
           </p>
-          {!isRepairingGateway && detail && (
+          {!isRepairingGateway && detail && detail !== hint && (
             <p className="mt-2 max-h-36 max-w-full overflow-y-auto whitespace-pre-wrap break-words text-left text-xs leading-5 text-red-600 dark:text-red-400 [overflow-wrap:anywhere]">
               {detail}
             </p>

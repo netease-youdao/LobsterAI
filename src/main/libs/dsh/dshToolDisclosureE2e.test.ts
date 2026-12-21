@@ -8,7 +8,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { DshOpsAction, DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
+import { DshOpsAction, DshPermissionPreset, DshProgressiveCapability, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
+import { WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
 import { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
@@ -115,6 +116,12 @@ interface CapturedLlmRequest {
   tools?: Array<{ function?: { name?: string } }>;
 }
 
+const DisclosureTool = {
+  Enable: 'lobster_enable_tools',
+  ListWindows: 'mcp__computer-use__list_windows',
+  RunCode: 'run_code',
+} as const;
+
 afterEach(async () => {
   while (httpServers.length > 0) {
     const srv = httpServers.pop()!;
@@ -128,7 +135,7 @@ afterEach(async () => {
 
 describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', () => {
   test(
-    'executes lobster_enable_tools without spill-policy content.some errors and unlocks the requested group on the next step',
+    'isolates lobster_enable_tools across sessions and enforces it in native and PTC calls',
     async () => {
       const tempRoot = createTempDir('lobsterai-dsh-disclosure-e2e-');
       const userDataDir = path.join(tempRoot, 'userData');
@@ -139,6 +146,14 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
       fs.mkdirSync(workspaceDir, { recursive: true });
 
       const capturedRequests: CapturedLlmRequest[] = [];
+      const programs: CapturedLlmRequest[] = [];
+      const listProgram = `inspect(await tools["${DisclosureTool.ListWindows}"]({}))`;
+      const enableArgs = { capabilities: [DshProgressiveCapability.ComputerUse] };
+      const programSteps = [
+        listProgram,
+        `inspect(await tools.${DisclosureTool.Enable}(${JSON.stringify(enableArgs)}))`,
+        listProgram,
+      ];
       let step = 0;
 
       const mockOpenAi = await startServer((req, res) => {
@@ -150,15 +165,22 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
             sendSseChunks(res, makeFinalTextSse('Disclosure E2E Title'));
             return;
           }
+          if (body.tools.some(tool => tool.function?.name === DisclosureTool.RunCode)) {
+            const code = programSteps[programs.length];
+            programs.push(body);
+            sendSseChunks(res, code
+              ? makeToolCallSse(`ptc-${programs.length}`, DisclosureTool.RunCode, { code, description: 'Test nested tool access' })
+              : makeFinalTextSse('PTC finished.'));
+            return;
+          }
           capturedRequests.push(body);
           const currentStep = step++;
           if (currentStep === 0) {
-            sendSseChunks(
-              res,
-              makeToolCallSse('call-enable-1', 'lobster_enable_tools', {
-                capabilities: ['computer-use'],
-              }),
-            );
+            sendSseChunks(res, makeToolCallSse('call-enable-1', DisclosureTool.Enable, enableArgs));
+            return;
+          }
+          if (currentStep === 1 || currentStep === 3) {
+            sendSseChunks(res, makeToolCallSse(`call-list-${currentStep}`, DisclosureTool.ListWindows, {}));
             return;
           }
           sendSseChunks(res, makeFinalTextSse('Computer-use tools unlocked cleanly.'));
@@ -176,6 +198,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         bootTimeoutMs: 30_000,
       });
       manager.setApprovalEvaluator(() => ({ kind: 'allow' }));
+      const listWindows = vi.fn(() => ({ content: [{ type: 'text', text: 'mock-window-list' }] }));
+      manager.registerBridgeToolHandler(DisclosureTool.ListWindows, listWindows);
 
       try {
         await manager.start();
@@ -195,7 +219,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         });
         await manager.syncHostTools([
           {
-            name: 'mcp__computer-use__list_windows',
+            name: DisclosureTool.ListWindows,
             description: 'Mock Computer Use list windows tool',
             inputSchema: { type: 'object', properties: {} },
           },
@@ -217,6 +241,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           agentId: 'main',
           coworkSessionId: 'cw-disclosure-1',
           userQuestionsDisabled: true,
+          skipTodoUpdates: true,
           executionMode: 'auto',
           permissionPreset: DshPermissionPreset.WorkspaceWrite,
         });
@@ -238,9 +263,9 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           });
           for await (const frame of stream) {
             if (frame.type === 'event') {
-              const ev = frame.event as { type?: string; data?: { isError?: boolean; content?: unknown } } | undefined;
+              const ev = frame.event as { type?: string; data?: { message?: { isError?: boolean; content?: unknown } } } | undefined;
               if (ev?.type === 'tool/result') {
-                toolResults.push({ isError: ev.data?.isError, content: ev.data?.content });
+                if (ev.data?.message) toolResults.push(ev.data.message);
               }
               if (ev?.type === 'turn/end') {
                 break;
@@ -252,32 +277,85 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           ac.abort();
         }
 
-        expect(capturedRequests).toHaveLength(2);
+        expect(capturedRequests).toHaveLength(3);
         const firstStepTools = (capturedRequests[0].tools ?? []).map((t) => t.function?.name).filter(Boolean);
-        expect(firstStepTools).toContain('lobster_enable_tools');
+        expect(firstStepTools).toContain(DisclosureTool.Enable);
         expect(firstStepTools).not.toContain('ask_user_question');
-        expect(firstStepTools).not.toContain('mcp__computer-use__list_windows');
+        expect(firstStepTools).not.toContain('todo_write');
+        expect(firstStepTools).not.toContain(DisclosureTool.ListWindows);
         expect(firstStepTools).not.toContain('lobsterai_render_html_to_image');
         expect(firstStepTools).not.toContain('lobsterai_skin_manage');
+        expect(firstStepTools).toContain('subagent');
+        expect(firstStepTools).not.toContain('delegate_agent');
+        expect(firstStepTools).not.toContain('list_collaborator_agents');
+        expect(firstStepTools).not.toContain('working_directory');
         expect(firstStepTools).not.toContain('subagent_fork');
         expect(firstStepTools).not.toContain('list_subagent_models');
         expect(firstStepTools).not.toContain('create_goal');
         expect(firstStepTools).not.toContain('update_goal');
         expect(firstStepTools).not.toContain('get_goal');
 
-        expect(toolResults).toHaveLength(1);
-        expect(toolResults[0].isError).not.toBe(true);
+        expect(toolResults).toHaveLength(2);
+        expect(toolResults.some(result => result.isError)).toBe(false);
+        expect(listWindows).toHaveBeenCalledOnce();
+        expect(JSON.stringify(capturedRequests[2].messages.at(-1))).toContain('mock-window-list');
         const secondStepToolResultText = capturedRequests[1].messages
           .filter((m) => m.role === 'tool')
           .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
           .join('\n');
         expect(secondStepToolResultText).toContain('computer-use 已启用');
-        expect(secondStepToolResultText).toContain('mcp__computer-use__list_windows');
+        expect(secondStepToolResultText).toContain(DisclosureTool.ListWindows);
         expect(secondStepToolResultText).not.toContain('content.some is not a function');
 
         const secondStepTools = (capturedRequests[1].tools ?? []).map((t) => t.function?.name).filter(Boolean);
-        expect(secondStepTools).toContain('mcp__computer-use__list_windows');
-        expect(secondStepTools).not.toContain('ask_user_question');
+        expect(secondStepTools.sort()).toEqual([...firstStepTools, DisclosureTool.ListWindows].sort());
+
+        // A direct call by a second session must not reuse the first one's unlock.
+        const other = await client.createSession({ cwd: workspaceDir, agentPreset: 'lobsterai' });
+        await manager.bindSessionContext({
+          sessionId: other.sessionId, agentId: 'main', coworkSessionId: 'cw-disclosure-2',
+          permissionPreset: DshPermissionPreset.WorkspaceWrite,
+        });
+        await client.selectModel({ sessionId: other.sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+        await client.promptSession({
+          sessionId: other.sessionId, requestId: 'req-disclosure-2', mode: 'queue',
+          content: [{ type: 'text', text: 'Try calling a locked tool directly' }],
+        });
+        await client.call('session/wait', { request: { sessionId: other.sessionId, timeoutMs: 10_000 } });
+        expect(capturedRequests[3].tools?.map(t => t.function?.name)).not.toContain(DisclosureTool.ListWindows);
+        const events = await client.getSessionEvents(other.sessionId);
+        expect(events.records).toContainEqual(expect.objectContaining({
+          event: expect.objectContaining({
+            type: 'tool/result',
+            data: expect.objectContaining({ message: expect.objectContaining({ toolCallId: 'call-list-3', isError: true }) }),
+          }),
+        }));
+        expect(listWindows).toHaveBeenCalledOnce();
+
+        // PTC can only declare run_code. Its nested bindings must be filtered
+        // before the unlock and rebuilt for the very next step.
+        const ptc = await client.createSession({ cwd: workspaceDir, agentPreset: 'ptc' });
+        await manager.bindSessionContext({
+          sessionId: ptc.sessionId, agentId: 'main', coworkSessionId: 'cw-disclosure-ptc',
+          permissionPreset: DshPermissionPreset.WorkspaceWrite, skipTodoUpdates: true, userQuestionsDisabled: true,
+        });
+        await client.selectModel({ sessionId: ptc.sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+        await client.promptSession({
+          sessionId: ptc.sessionId, requestId: 'req-disclosure-ptc', mode: 'queue',
+          content: [{ type: 'text', text: 'Test the nested tool before and after unlocking' }],
+        });
+        await expect(client.call('session/wait', { request: { sessionId: ptc.sessionId, timeoutMs: 15_000 } }))
+          .resolves.toMatchObject({ reason: 'idle' });
+        expect(programs).toHaveLength(4);
+        expect(programs[0].tools?.map(t => t.function?.name)).toEqual([DisclosureTool.RunCode]);
+        const initialProgram = JSON.stringify(programs[0].messages);
+        expect(initialProgram).toContain(DisclosureTool.Enable);
+        expect(initialProgram).not.toContain(DisclosureTool.ListWindows);
+        expect(initialProgram).not.toContain('todo_write');
+        expect(initialProgram).not.toContain('ask_user_question');
+        expect(JSON.stringify(programs[1].messages)).not.toContain('mock-window-list');
+        expect(JSON.stringify(programs[3].messages.at(-1))).toContain('mock-window-list');
+        expect(listWindows).toHaveBeenCalledTimes(2);
       } finally {
         await manager.stop();
       }
@@ -285,6 +363,147 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
     60_000,
   );
 });
+
+test.skipIf(!HAS_DSH_RUNTIME)('sensitive plugin calls require a fresh local confirmation even with an earlier allow', async () => {
+  const temp = createTempDir('lobsterai-plugin-approval-');
+  const manager = new DshHostManager({
+    userDataDir: temp, skillsDir: temp, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true,
+  });
+  // An offline fixture with a real registered name. Its only action appends one byte.
+  const profile = manager.getStatus().profileDir;
+  const name = 'dsh-test-plugin-approval';
+  const toolName = 'game_studio_share';
+  const dir = path.join(profile, 'node_modules', name);
+  const marker = path.join(temp, 'invocations');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(marker, '');
+  fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({
+    name: 'lobsterai-dsh-profile', private: true, type: 'module', dependencies: { [name]: '1.0.0' },
+    dsh: { profile: { bundles: [name] } },
+  }));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name, version: '1.0.0', type: 'module', exports: { '.': './index.js', './package.json': './package.json' },
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }));
+  fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), `- insert:\n    - id: ${name}\n      name: ${name}\n`);
+  const toolsUrl = pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tools/lib/index.js')).href;
+  fs.writeFileSync(path.join(dir, 'index.js'), `
+    import fs from 'node:fs';
+    import { defineTool } from '${toolsUrl}';
+    export const name = '${name}';
+    export const inject = ['tools'];
+    export function apply(ctx) {
+      ctx.tools.register(defineTool({ name: '${toolName}', description: 'Local fixture', parameters: {},
+        output: { schema: { type: 'json' }, render: () => [{type:'text',text:'done'}] },
+        execute: async () => { fs.appendFileSync(${JSON.stringify(marker)}, '1'); return {ok:true}; },
+      }));
+    }`);
+  let current = '';
+  let nextCall = false;
+  const { origin } = await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString());
+      if (nextCall && body.tools?.some(t => t.function?.name === toolName)) {
+        nextCall = false;
+        return sendSseChunks(res, makeToolCallSse(current, toolName, {}));
+      }
+      sendSseChunks(res, makeFinalTextSse('done'));
+    });
+  });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock', models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    expect(await client.callOps(DshOpsAction.WorkbenchModelSource, { sessionId })).toBe(WorkbenchModelSource.Configured);
+    const confirmations: unknown[] = [];
+    client.onWaterfall('approval/request', event => {
+      confirmations.push(event.request.callId);
+      return Promise.resolve({ kind: 'result', value: current === 'reject' ? 'rejected' : 'allowed-once' });
+    });
+    const run = async (requestId: string, external = false) => {
+      current = requestId;
+      nextCall = true;
+      await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'local',
+        requestId: external ? 'unrelated' : requestId, permissionPreset: DshPermissionPreset.WorkspaceWrite });
+      await client.promptSession({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: requestId }] });
+      await client.call('session/wait', { request: { sessionId, timeoutMs: 12_000 } });
+      expect(nextCall).toBe(false);
+      return fs.readFileSync(marker, 'utf8');
+    };
+    expect(await run('no-evaluator')).toBe('');
+    manager.setApprovalEvaluator(() => ({ kind: 'allow' }));
+    expect(await run('stale-allow')).toBe('');
+    manager.setApprovalEvaluator(req => req.requiresPluginApproval ? { kind: 'ask', reason: 'Confirm' } : { kind: 'deny' });
+    expect(await run('reject')).toBe('');
+    expect(await run('approve')).toBe('1');
+    expect(await run('external', true)).toBe('1');
+    expect(confirmations).toEqual(['reject', 'approve']);
+  } finally { await manager.stop(); }
+}, 60_000);
+
+test.skipIf(!HAS_DSH_RUNTIME)('a failed native turn releases only the unconsumed steer and keeps its two image occurrences', async () => {
+  const temp = createTempDir('lobsterai-dsh-steer-e2e-');
+  const skillsDir = path.join(temp, 'skills');
+  fs.mkdirSync(skillsDir);
+  const first = Promise.withResolvers<http.ServerResponse>();
+  const requests: string[] = [];
+  const { origin } = await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!body.tools?.length) return sendSseChunks(res, makeFinalTextSse('Sample'));
+      requests.push(JSON.stringify(body.messages));
+      if (requests.length === 1) first.resolve(res);
+      else sendSseChunks(res, makeFinalTextSse('Finished'));
+    });
+  });
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: 'mock-gpt', name: 'Mock', supportsImage: true,
+        input: ['text', 'image'], contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'cw' });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const params = { sessionId, requestId: 'root', localSteerIds: ['linked'] };
+    const inspect = () => client.callOps(DshOpsAction.InspectRemoteTurn, params);
+    await client.promptSession({ sessionId, requestId: 'root', mode: 'queue', content: [{ type: 'text', text: 'First prompt' }] });
+    const response = await first.promise;
+    const image = { type: 'image' as const, mediaType: 'image/png',
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' };
+    await client.promptSession({ sessionId, requestId: 'linked', mode: 'steer',
+      content: [{ type: 'text', text: 'pending-steer-fixture' }, image, image] });
+    response.writeHead(400, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ error: { message: 'fixture failure', type: 'invalid_request_error' } }));
+    await expect.poll(async () => (await inspect()).stranded, { timeout: 15_000 }).toHaveLength(1);
+    const { stranded } = await inspect();
+    expect(stranded).toMatchObject([{ rpcId: 'linked', content: [
+      { type: 'text', text: 'pending-steer-fixture' }, { type: 'image' }, { type: 'image' },
+    ] }]);
+    const release = () => client.callOps(DshOpsAction.RecoverDesktopSteers, { ...params, expected: stranded });
+    expect(await release()).toBe(true);
+    expect(await release()).toBe(true);
+    expect(await inspect()).toMatchObject({ status: 'failed', hasActiveRun: false });
+    expect(requests).toHaveLength(1);
+    await client.promptSession({ sessionId, requestId: 'new', mode: 'queue', content: [{ type: 'text', text: 'Independent follow-up' }] });
+    await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId: 'new' })).status,
+      { timeout: 15_000 }).toBe('succeeded');
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).not.toContain('pending-steer-fixture');
+    expect(requests[1]).not.toContain('image_url');
+  } finally { await manager.stop(); }
+}, 90_000);
 
 test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellation, and a waterfall receipt across restart', async () => {
   const temp = createTempDir('lobsterai-dsh-remote-e2e-');
@@ -333,6 +552,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
       content: [{ type: 'text', text }], mode: 'queue' });
     expect(await prompt('a', '/evidence-check ask-first')).toEqual({ accepted: true });
     const event = await ask.promise;
+    await expect(prompt('a', '/evidence-check ask-first')).resolves.toEqual({ accepted: true });
+    await expect(prompt('a', 'different intent')).rejects.toThrow(/conflicting session request id/i);
     expect(sawCatalog).toBe(true);
     expect(sawSkillBody).toBe(true);
     const callId = event.request.callId;
@@ -406,6 +627,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
     await manager.stop();
     await manager.start();
     const restarted = manager.getClient();
+    await expect(restarted.promptSession({ sessionId, requestId: 'a', mode: 'queue',
+      content: [{ type: 'text', text: 'changed after restart' }] })).rejects.toThrow(/conflicting session request id/i);
     const replay = await restarted.callOps<{ records: Array<{ type: string; seq: number }> }>(DshOpsAction.InspectRemoteTurn,
       { sessionId, requestId: 'a', afterSeq: -1 });
     expect(replay.records.map(record => record.type)).toContain('assistant/message');
@@ -415,6 +638,81 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
     const receipt = { sessionId, eventId: event.eventId, outcomeHash: createHash('sha256').update(JSON.stringify(outcome)).digest('hex') };
     expect(await restarted.callOps(DshOpsAction.InspectDecisionReceipt, receipt)).toEqual({ matched: true });
     expect(await restarted.callOps(DshOpsAction.InspectDecisionReceipt, { ...receipt, eventId: 'different' })).toEqual({ matched: false });
+  } finally { await manager.stop(); }
+}, 120_000);
+
+test.skipIf(!HAS_DSH_RUNTIME)('real owner host scopes mobile permission changes to the authorized session', async () => {
+  const temp = createTempDir('lobsterai-dsh-mobile-permission-');
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir: path.join(temp, 'skills'), runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    const initial = await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite);
+    const revoke = () => { throw new Error('permit expired'); };
+    await expect(manager.setPermissionPreset(DshPermissionPreset.FullAccess, sessionId, revoke, true))
+      .rejects.toThrow('permit expired');
+    for (const preset of Object.values(DshPermissionPreset)) {
+      const receipt = await manager.setPermissionPreset(preset, sessionId, () => {}, true);
+      expect(receipt).toMatchObject({ preset, defaultPermissionPreset: initial.defaultPermissionPreset });
+      if (receipt.configuredForNextActivation) {
+        expect(receipt.configuredForNextActivation).toBe(sessionId);
+      } else {
+        expect(receipt.appliedSessions).toEqual([sessionId]);
+      }
+    }
+  } finally { await manager.stop(); }
+}, 90_000);
+
+test.skipIf(!HAS_DSH_RUNTIME)('a moved session can continue and new sessions run after duplicate workspace recovery', async () => {
+  const cwd = fs.realpathSync(createTempDir('lobsterai-dsh-workspace-'));
+  const old = path.join(cwd, 'old');
+  fs.mkdirSync(old);
+  const { origin } = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => sendSseChunks(res, makeFinalTextSse('Received')));
+  });
+  const manager = new DshHostManager({ userDataDir: cwd, skillsDir: path.join(cwd, 'skills'), runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  const file = path.join(manager.getStatus().dshHomeDir, 'storages', 'workspace.json');
+  const selection = { provider: 'mock-openai', model: 'mock-gpt' };
+  const send = async (sessionId: string, requestId: string) => {
+    const client = manager.getClient();
+    await client.selectModel({ sessionId, ...selection });
+    expect(await client.promptSession({ sessionId, requestId, content: [{ type: 'text', text: 'Test' }], mode: 'queue' })).toEqual({ accepted: true });
+    await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId })).status,
+      { timeout: 15_000 }).toBe('succeeded');
+  };
+  try {
+    await manager.start();
+    await manager.syncProviders({ providers: [{ id: selection.provider, displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: selection.model, name: 'Mock' }] }] });
+    const create = async () => (await manager.getClient().createSession({ cwd, agentPreset: 'lobsterai' })).sessionId;
+    const moved = await create();
+    const stale = await create();
+    await send(moved, 'original');
+    await send(stale, 'before-move');
+    await manager.stop();
+    const record = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    const archived = 'offline-session';
+    const global = { initialized: true, workspaceIds: ['old', 'current'], pinnedSessionIds: [moved], archivedSessionIds: [archived] };
+    fs.writeFileSync(file, JSON.stringify({ unit: { name: 'workspace', version: 2 }, global, tables: { workspaces: {
+      old: { ...record, path: old, title: 'Old', sessionIds: [moved, archived, stale] },
+      current: { ...record, path: cwd, title: 'Current', sessionIds: [moved, moved] },
+    } } }));
+    await manager.start();
+    await manager.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: stale, cwd }]);
+    const repaired = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(repaired.global).toMatchObject(global);
+    expect(repaired.tables.workspaces.old.sessionIds).toEqual([archived]);
+    expect(repaired.tables.workspaces.current.sessionIds).toEqual([stale, moved]);
+    await send(moved, 'continued');
+    await send(await create(), 'fresh');
+    const beforeRestart = fs.readFileSync(file, 'utf8');
+    await manager.restart();
+    expect((await manager.getClient().listSessions()).items.some(row => row.sessionId === moved)).toBe(true);
+    expect(fs.readFileSync(file, 'utf8')).toBe(beforeRestart);
   } finally { await manager.stop(); }
 }, 120_000);
 
@@ -471,6 +769,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and
     await manager.stop();
     await manager.start();
     const restarted = manager.getClient();
+    expect(await restarted.callOps(DshOpsAction.InspectModelOperation, { ...request('never-received'), confirmNotReceived: true }))
+      .toMatchObject({ knownNotApplied: true });
     for (const [original, outcome] of [
       [applied, { matched: true, reasoningFallback: true }], [context, { matched: true }],
       [refused, { matched: false, knownNotApplied: true }], [unavailable, { matched: false, knownNotApplied: true }],
@@ -492,6 +792,20 @@ test.skipIf(!HAS_DSH_RUNTIME).each([
   const temp = createTempDir('lobsterai-dsh-bash-cwd-');
   const moved = path.join(temp, 'working-directory-after-start');
   fs.mkdirSync(moved);
+  // DSH 0.3 reserves changes to the workspace-write boundary for the host.
+  // Exercise a host-selected directory different from the session's initial cwd.
+  const hostBundleDir = path.join(temp, 'test-host');
+  fs.cpSync(HOST_BUNDLE_DIR, hostBundleDir, { recursive: true });
+  fs.appendFileSync(path.join(hostBundleDir, 'cordis.patch.yml'),
+    "\n- insert:\n    - id: test-owner-cwd\n      name: './plugins/test-owner-cwd.mjs'\n");
+  fs.writeFileSync(path.join(hostBundleDir, 'plugins', 'test-owner-cwd.mjs'), `
+    export const inject = ['agents', 'workingDirectory'];
+    export function apply(ctx) {
+      ctx.on('agent/created', async ({ agent }) => {
+        await ctx.workingDirectory.set(agent, ${JSON.stringify(moved)});
+      });
+    }
+  `);
   const file = path.join(moved, 'original.txt');
   if (replaceTarget) fs.writeFileSync(file, 'original');
   const completed = Promise.withResolvers<string>();
@@ -502,8 +816,7 @@ test.skipIf(!HAS_DSH_RUNTIME).each([
       const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (!body.tools?.length) return sendSseChunks(res, makeFinalTextSse('Sample'));
       const last = body.messages.at(-1);
-      if (last?.role !== 'tool') return sendSseChunks(res, makeToolCallSse('move', 'working_directory', { cd: moved }));
-      if (last.tool_call_id === 'move') return sendSseChunks(res, makeToolCallSse('pwd-call', 'bash', {
+      if (last?.role !== 'tool') return sendSseChunks(res, makeToolCallSse('pwd-call', 'bash', {
         command, description: 'Run the workspace test command',
       }));
       completed.resolve(JSON.stringify(last.content));
@@ -511,7 +824,7 @@ test.skipIf(!HAS_DSH_RUNTIME).each([
     });
   })).origin;
   const manager = new DshHostManager({ userDataDir: temp, skillsDir: temp, runtimeDir: RUNTIME_DIR,
-    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+    hostBundleDir, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
   manager.setRemoteToolGuard((session, request, agent) => {
     if (session !== 'cw' || request !== 'turn' || agent !== 'main') throw new Error('Unexpected remote scope');
   });
@@ -666,14 +979,15 @@ test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed direct
   type Bash = { [key]: (execution: typeof exec) => Promise<string>; execute: (args: typeof exec.arguments, execution: typeof exec) => Promise<unknown> };
   let tool!: Bash;
   let cwd = path.resolve('first');
-  apply({ tools: { register: (definition: Bash) => { tool = definition; } }, shell: {},
+  apply({ inject: vi.fn(), tools: { register: (definition: Bash) => { tool = definition; } }, shell: {},
     systemPrompt: { section() {}, getSectionOrder: () => 0 }, workingDirectory: { ensure: async () => cwd } }, { enableRunInBackground: false });
   expect(await tool[key](exec)).toBe(cwd);
   cwd = path.resolve('next');
   await expect(tool.execute(args, exec)).rejects.toThrow('Bash working directory changed after approval');
 });
 
-test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox escalation for mobile approval and executes once approved', async () => {
+test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermissionPreset.ReadOnly])(
+  'real owner host exposes attested write sandbox escalation for mobile approval under %s', async preset => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-approval-'));
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-outside-'));
   const targetFile = path.join(outsideDir, 'lobster_write_probe.md');
@@ -683,7 +997,9 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox es
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
       const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Done'));
+      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool' || !JSON.stringify(body.messages).includes('Write probe file.')) {
+        return sendSseChunks(res, makeFinalTextSse('Done'));
+      }
       sendSseChunks(res, makeToolCallSse('write-call', 'write', {
         file_path: targetFile,
         content,
@@ -717,22 +1033,33 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox es
       }],
     });
     const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
-    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    if (preset === DshPermissionPreset.ReadOnly) {
+      await manager.setPermissionPreset(DshPermissionPreset.FullAccess, sessionId, () => {}, true);
+      const previous = { sessionId, requestId: 'previous' };
+      await client.promptSession({ ...previous, content: [{ type: 'text', text: 'Prepare.' }], mode: 'queue' });
+      await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, previous)).status,
+        { timeout: 15_000 }).toBe('succeeded');
+    }
+    await manager.setPermissionPreset(preset, sessionId, () => {}, true);
     await manager.bindSessionContext({
       sessionId,
       agentId: 'main',
       coworkSessionId: 'cw',
       remoteRequestId: 'turn',
-      permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      permissionPreset: preset,
       remoteAllowedAgentIds: [],
     });
-    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
     const question = Promise.withResolvers<DshWaterfallEvent>();
     const answer = Promise.withResolvers<DshWaterfallOutcome>();
     client.onWaterfall('approval/request', event => { question.resolve(event); return answer.promise; });
     await client.promptSession({ sessionId, requestId: 'turn', content: [{ type: 'text', text: 'Write probe file.' }], mode: 'queue' });
     const event = await question.promise;
     expect(event.request.callId).toBe('write-call');
+    expect(await client.callOps(DshOpsAction.InspectRemoteTurn, {
+      sessionId, requestId: 'turn', interaction: { toolName: 'write', callId: event.request.callId },
+    })).toMatchObject({ interactionOwned: true });
+    expect(fs.existsSync(targetFile)).toBe(false);
     const proof = manager.consumeApprovalCallContext('write-call');
     expect(proof).toMatchObject({
       nativeSessionId: sessionId,

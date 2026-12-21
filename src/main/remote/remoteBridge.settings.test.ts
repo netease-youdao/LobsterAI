@@ -14,6 +14,7 @@ import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remoteDisableIntent';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { RemotePublicationKind } from './remotePublicationOrigins';
+import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { readRemoteStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
@@ -717,7 +718,7 @@ describe('truthful remote connection state', () => {
     expect(bridge.state().connected).toBe(true);
     expect(changed).toHaveBeenCalledTimes(1);
   });
-  it('honors thirty-second heartbeats and ninety-second online expiry from hello', async () => {
+  it('honors thirty-second heartbeats and ninety-second expiry even with other inbound activity', async () => {
     vi.useFakeTimers(); vi.stubGlobal('WebSocket', FakeSocket);
     const { bridge } = fixture(); await bridge.connect();
     const socket = FakeSocket.instances.at(-1)!;
@@ -729,7 +730,10 @@ describe('truthful remote connection state', () => {
     vi.advanceTimersByTime(1); expect(socket.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({ type: 'ping', id: expect.any(String) });
     socket.frame({ type: 'pong' });
-    vi.advanceTimersByTime(89999);
+    // Business frames rule out complete silence, but cannot renew the heartbeat lease.
+    vi.advanceTimersByTime(30_100); socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(30_000); socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(29_899);
     expect(socket.send).toHaveBeenCalledTimes(3);
     expect(bridge.state().connected).toBe(true);
     vi.advanceTimersByTime(1);
@@ -743,7 +747,9 @@ describe('truthful remote connection state', () => {
     socket.frame({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '1' });
     vi.advanceTimersByTime(24999); expect(socket.send).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1); expect(socket.send).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(49999); expect(bridge.state().connected).toBe(true);
+    socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(25_000); socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(24_999); expect(bridge.state().connected).toBe(true);
     vi.advanceTimersByTime(1);
     expect(bridge.state()).toMatchObject({ connected: false, errorCode: 4408 });
   });
@@ -948,5 +954,71 @@ describe('remote error recovery', () => {
 
     const filtered = bridge.listPublishableSettingsAgents(() => rawAgents);
     expect(filtered.map((item: { agentId: string }) => item.agentId)).toEqual([AgentId.Main, 'synced-custom']);
+  });
+
+  it('reports local recovery instead of server unavailable on RemoteSecurityJournalError and retries security recovery on reconnect', async () => {
+    const { bridge, store, deps } = fixture();
+    store.setSecurityRecoveryRequired(true);
+    let recovered = false;
+    const recover = vi.fn(async () => {
+      recovered = true;
+      store.setSecurityRecoveryRequired(false);
+    });
+    (deps as any).security = {
+      available: vi.fn(async () => {
+        if (!recovered) throw new RemoteSecurityJournalError('Missing current security anchor');
+      }),
+      recover,
+      commit: vi.fn(),
+    };
+
+    await bridge.tick();
+    expect(bridge.state()).toMatchObject({
+      connected: false,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.LocalRecovery,
+    });
+
+    await bridge.configure({ retry: true });
+    expect(recover).toHaveBeenCalledTimes(1);
+    await bridge.tick();
+    expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.LocalRecovery);
+    expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.ServerUnavailable);
+  });
+
+  it('disables optional agentSettings fail-closed instead of failing RemoteBridge construction when access store init throws', () => {
+    const { deps } = fixture();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const brokenStoreError = Object.assign(new Error('C:/Users/Administrator/secret.sealed'), {
+        name: 'AgentSettingsError',
+        reason: 'LOCAL_ACTION_REQUIRED',
+      });
+      const agentSettingsDeps = {
+        service: { read: vi.fn(), prepare: vi.fn(), apply: vi.fn(), recover: vi.fn() },
+        store: {
+          get: vi.fn(() => { throw brokenStoreError; }),
+          set: vi.fn(),
+        },
+        available: () => true,
+        conversationReady: () => true,
+        listAgents: () => [],
+      };
+      const bridge = new RemoteBridge({ ...deps, agentSettings: agentSettingsDeps as any });
+      disposables.push(() => bridge.stop());
+      expect(bridge.agentSettingsProtocol()).toBeNull();
+      const warning = warn.mock.calls.find(([message]) =>
+        typeof message === 'string' && message.includes('[RemoteAgentSettings]'));
+      expect(warning?.[1]).toEqual({
+        event: 'desktop.remote_agent_settings_disabled',
+        stage: 'agent_settings_access',
+        errorType: 'AgentSettingsError',
+        errorCode: 'LOCAL_ACTION_REQUIRED',
+      });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('Administrator');
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

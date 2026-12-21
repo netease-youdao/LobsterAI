@@ -372,4 +372,84 @@ describe('processMemoryTelemetry', () => {
     await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
     expect(getDshTreeMemory).toHaveBeenCalledTimes(6);
   });
+
+  test('outputs main off-heap breakdown and diagnostic details on high watermark without running diagnostics on idle periodic ticks', async () => {
+    let currentTime = 1_000_000;
+    let browserWsKb = 250 * 1024;
+    const logInfo = vi.fn();
+    const logWarn = vi.fn();
+    const report = vi.fn().mockResolvedValue(true);
+    const getMainHeapDiagnostics = vi.fn(() => ({
+      heapLimitMb: 4096,
+      mallocedMb: 128.5,
+      peakMallocedMb: 256,
+      oldSpaceUsedMb: 3100.2,
+      largeObjectSpaceUsedMb: 210.4,
+      codeSpaceUsedMb: 24.1,
+    }));
+    const getMainDiagnostics = vi.fn(() => ({
+      activeTurns: 1,
+      dshStreams: 3,
+      dshQueuedFrames: 42,
+    }));
+    const onHighWatermark = vi.fn();
+
+    const monitor = createProcessMemoryMonitor({
+      getAppMetrics: () => [
+        { pid: 100, type: 'Browser', memory: { workingSetSize: browserWsKb, privateBytes: 6400 * 1024 } },
+        { pid: 101, type: 'Tab', memory: { workingSetSize: 180 * 1024 } },
+        { pid: 102, type: 'GPU', memory: { workingSetSize: 90 * 1024 } },
+      ],
+      getMainMemoryUsage: () => ({
+        rss: 300 * MB,
+        heapTotal: 180 * MB,
+        heapUsed: 95 * MB,
+        external: 42 * MB,
+        arrayBuffers: 18 * MB,
+      }),
+      getMainHeapDiagnostics,
+      getMainDiagnostics,
+      onHighWatermark,
+      report,
+      logInfo,
+      logWarn,
+      highWatermarkMb: 1500,
+      remotePeriodicSampleRate: 0,
+      now: () => currentTime,
+    });
+
+    // Normal periodic tick logs off-heap fields, skips expensive diagnostic probes & high-watermark hook.
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getMainHeapDiagnostics).not.toHaveBeenCalled();
+    expect(getMainDiagnostics).not.toHaveBeenCalled();
+    expect(onHighWatermark).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenLastCalledWith(expect.stringContaining('mainHeapTotalMb=180 mainExternalMb=42 mainArrayBuffersMb=18'));
+    expect(logInfo).toHaveBeenLastCalledWith(expect.not.stringContaining('topProcs='));
+
+    // Exceed high watermark -> captures V8 heap space breakdown, topProcs, mainDiag, reports off-heap fields, and fires hook.
+    browserWsKb = 6800 * 1024;
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getMainHeapDiagnostics).toHaveBeenCalledTimes(1);
+    expect(getMainDiagnostics).toHaveBeenCalledTimes(1);
+    expect(onHighWatermark).toHaveBeenCalledTimes(1);
+
+    const warnLine = logWarn.mock.calls[0]?.[0] as string;
+    expect(warnLine).toContain('trigger=high_watermark');
+    expect(warnLine).toContain('mainHeapTotalMb=180 mainExternalMb=42 mainArrayBuffersMb=18');
+    expect(warnLine).toContain('mainHeapLimitMb=4096 mainMallocMb=128.5 mainOldSpaceMb=3100.2 mainLargeObjMb=210.4');
+    expect(warnLine).toContain('topProcs=Browser(100):6800MB/priv=6400MB,Tab(101):180MB,GPU(102):90MB');
+    expect(warnLine).toContain('mainDiag=activeTurns=1,dshStreams=3,dshQueuedFrames=42');
+
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      action: LogReporterAction.ProcessMemorySnapshot,
+      trigger: MemoryTelemetryTrigger.HighWatermark,
+      main_heap_total_mb: 180,
+      main_external_mb: 42,
+      main_array_buffers_mb: 18,
+      main_malloc_mb: 128.5,
+      main_old_space_mb: 3100.2,
+      main_large_obj_mb: 210.4,
+    }));
+  });
 });

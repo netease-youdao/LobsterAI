@@ -124,9 +124,9 @@ function renderParagraph(paragraph: ParagraphView, index: number, text: TextView
   // PowerPoint leaves out the space before the first paragraph of a text box.
   element.style.marginTop = px(index ? paragraph.spaceBefore : 0);
   element.style.marginBottom = px(paragraph.spaceAfter);
-  element.style.lineHeight = 'factor' in paragraph.lineHeight
-    ? String(Math.max(0.5, paragraph.lineHeight.factor * (1 - text.lineReduction)))
-    : px(paragraph.lineHeight.px);
+  const { lineHeight } = paragraph;
+  element.style.lineHeight = 'px' in lineHeight ? px(lineHeight.px)
+    : lineHeight.useFontMetrics ? 'normal' : String(Math.max(0.5, lineHeight.factor * (1 - text.lineReduction)));
   element.style.fontSize = px(first.sizePt * text.fontScale * PX_PER_PT);
   element.style.fontFamily = first.fontFamily;
   element.style.color = first.color;

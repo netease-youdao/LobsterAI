@@ -1,148 +1,204 @@
-import { type ChildProcess, fork } from 'child_process';
 import { randomUUID } from 'crypto';
 
+import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../libs/supervisedProcess';
+import { historyChildOptions, RemoteHistoryCommand } from './remoteHistoryChild';
 import { remotePerformance, RemotePerformanceEvent as PerformanceEvent, RemotePerformanceOutcome as PerformanceOutcome, RemotePerformanceReason as PerformanceReason, RemotePerformanceStage as PerformanceStage } from './remotePerformanceLog';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
+const stages = {
+  REMOTE_PROJECTION: PerformanceStage.ProjectionWorker,
+  REMOTE_IMPORT: PerformanceStage.ImportWorker,
+  REMOTE_LIVE_ENCODER: PerformanceStage.LiveWorker,
+  REMOTE_DISPLAY_HEALTH: PerformanceStage.DisplayWorker,
+} as const;
+interface JobOptions {
+  timeoutMs: number; memoryMb: number; current: () => boolean; prefix: keyof typeof stages;
+  resultLimitBytes?: number; keepAliveMs?: number; maxJobs?: number;
+}
 interface HistoryReply<T> { jobId: string; result?: T; error?: string }
-interface IdleWorker {
-  child: ChildProcess;
+interface Session {
+  child: SupervisedProcess;
   workerPath: string;
   memoryMb: number;
   jobs: number;
-  timer: NodeJS.Timeout;
-  onExit: () => void;
-  onError: () => void;
+  idleTimer?: NodeJS.Timeout;
+  killStartedAt?: number;
 }
-/** Encoding has a separate OS process: native heap failure and cancellation cannot kill the control runtime. */
+
+/** SQLite and encoding remain in an independently killable process. The main
+ * thread owns admission and context checks, never the OS process handle. */
 export class RemoteHistoryJob {
-  private child: ChildProcess | null = null;
-  private idle: IdleWorker | null = null;
+  private session: Session | null = null;
   private disposed = false;
   private cancelCurrent: (() => void) | null = null;
-  constructor(private readonly guardPath = remoteWorkerPath(RemoteWorkerFile.HistoryGuard)) {}
-  cancel(): void { this.cancelCurrent?.(); }
 
-  private retireIdle(): Promise<void> {
-    const idle = this.idle;
-    if (!idle) return Promise.resolve();
-    this.idle = null;
-    clearTimeout(idle.timer);
-    idle.child.off('exit', idle.onExit);
-    idle.child.off('error', idle.onError);
-    if (!idle.child.pid || idle.child.exitCode !== null || idle.child.signalCode !== null) return Promise.resolve();
-    const closed = new Promise<void>(resolve => idle.child.once('close', () => resolve()));
-    idle.child.kill('SIGKILL');
-    return closed;
+  constructor(
+    private readonly guardPath = remoteWorkerPath(RemoteWorkerFile.HistoryGuard),
+    private readonly supervisorPath = remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor),
+    private readonly startupMs = PROCESS_START_TIMEOUT_MS,
+  ) {}
+
+  cancel(): void {
+    if (this.cancelCurrent) this.cancelCurrent();
+    else if (this.session) void this.retire(this.session);
+  }
+
+  private retire(session: Session): Promise<void> {
+    clearTimeout(session.idleTimer);
+    if (!session.child.closed && session.killStartedAt === undefined) {
+      session.killStartedAt = performance.now();
+      session.child.kill('SIGKILL');
+    }
+    return session.child.exited;
   }
 
   dispose(): Promise<void> {
     this.disposed = true;
-    const retire = this.retireIdle();
-    const child = this.child;
-    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return retire;
-    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
     this.cancel();
-    return Promise.all([retire, closed]).then((): void => undefined);
+    return this.session ? this.retire(this.session) : Promise.resolve();
   }
 
-  run<T>(workerPath: string, input: unknown, options: {
-    timeoutMs: number; memoryMb: number; current: () => boolean; prefix: 'REMOTE_PROJECTION' | 'REMOTE_IMPORT' | 'REMOTE_LIVE_ENCODER' | 'REMOTE_DISPLAY_HEALTH';
-    resultLimitBytes?: number; keepAliveMs?: number; maxJobs?: number;
-  }): Promise<T> {
-    const current = (): boolean => { try { return options.current(); } catch { return false; } };
-    if (this.disposed || this.child || !current()) return Promise.reject(new Error(`${options.prefix}_CONTEXT_CHANGED`));
+  isReady(workerPath: string, memoryMb: number): boolean {
+    const session = this.session;
+    return !!session?.idleTimer && session.child.connected && !this.disposed
+      && session.workerPath === workerPath && session.memoryMb === memoryMb;
+  }
+
+  /** No job, credentials or database path are queued behind a slow startup. */
+  warm(workerPath: string, options: JobOptions): Promise<void> {
+    return this.execute(workerPath, options);
+  }
+
+  run<T>(workerPath: string, input: unknown, options: JobOptions): Promise<T> {
     if (Buffer.byteLength(JSON.stringify(input)) > 64 * 1024) return Promise.reject(new Error(`${options.prefix}_BUDGET`));
-    return new Promise((resolve, reject) => {
-      const jobId = randomUUID();
-      const stage = options.prefix === 'REMOTE_PROJECTION' ? PerformanceStage.ProjectionWorker : options.prefix === 'REMOTE_IMPORT' ? PerformanceStage.ImportWorker
-        : options.prefix === 'REMOTE_LIVE_ENCODER' ? PerformanceStage.LiveWorker : PerformanceStage.DisplayWorker;
-      const startedAt = performance.now(), finishDiagnostic = remotePerformance.begin(stage);
-      let child: ChildProcess;
-      let jobs = 1;
-      const pooled = this.idle;
-      if (pooled && pooled.workerPath === workerPath && pooled.memoryMb === options.memoryMb
-        && pooled.child.connected && pooled.child.exitCode === null && pooled.child.signalCode === null) {
-        this.idle = null;
-        clearTimeout(pooled.timer);
-        pooled.child.off('exit', pooled.onExit);
-        pooled.child.off('error', pooled.onError);
-        child = pooled.child;
-        jobs = pooled.jobs + 1;
-      } else {
-        if (pooled) void this.retireIdle();
-        try { child = fork(workerPath, [], {
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-          execArgv: [`--max-old-space-size=${options.memoryMb}`, '--require', this.guardPath],
-          // fd 4 belongs to this exact parent lifetime, avoiding PID reuse and orphan writers.
-          stdio: ['ignore', 'ignore', 'ignore', 'ipc', 'overlapped'], serialization: 'json',
-        }); } catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); throw error; }
-        remotePerformance.event(stage, PerformanceEvent.Spawn, { workerPid: child.pid, reason: PerformanceReason.Spawn });
+    return this.execute(workerPath, options, { input });
+  }
+
+  private execute<T>(workerPath: string, options: JobOptions, job?: { input: unknown }): Promise<T> {
+    const current = (): boolean => { try { return !this.disposed && options.current(); } catch { return false; } };
+    const contextError = (): Error => new Error(`${options.prefix}_CONTEXT_CHANGED`);
+    const workerExit = (): Error => new Error(`${options.prefix}_WORKER_EXIT`);
+    if (this.cancelCurrent || !current()) return Promise.reject(contextError());
+    const previous = this.session;
+    if (previous && !this.isReady(workerPath, options.memoryMb)) {
+      // A timed-out OS call may outlive the startup budget. Keep its seat
+      // reserved without making the next caller wait on the same OS call.
+      if (previous.killStartedAt !== undefined && !previous.child.pid) return Promise.reject(workerExit());
+      return this.retire(previous).then(() => this.execute(workerPath, options, job));
+    }
+    const stage = stages[options.prefix];
+    const startedAt = performance.now(), finishDiagnostic = remotePerformance.begin(stage);
+    let session: Session;
+    if (previous) {
+      clearTimeout(previous.idleTimer);
+      previous.idleTimer = undefined;
+      session = previous;
+    } else {
+      const config = historyChildOptions(this.guardPath, options.memoryMb);
+      config.env!.LOBSTERAI_HISTORY_READY = '1';
+      let child: SupervisedProcess;
+      try { child = new SupervisedProcess({ fork: workerPath, options: config }, this.supervisorPath); }
+      catch {
+        finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn });
+        return Promise.reject(workerExit());
       }
-      this.child = child;
-      let settled = false, killStartedAt: number | undefined;
-      const keepAliveMs = options.keepAliveMs && options.keepAliveMs > 0 ? options.keepAliveMs : 0;
-      const maxJobs = options.maxJobs && options.maxJobs > 0 ? options.maxJobs : 32;
+      session = { child, workerPath, memoryMb: options.memoryMb, jobs: 0 };
+      this.session = session;
+      child.once('spawn', (syncMs: number) => remotePerformance.event(stage, PerformanceEvent.Spawn,
+        { workerPid: child.pid, reason: PerformanceReason.Spawn, syncMs, elapsedMs: performance.now() - startedAt }));
+      child.once('exit', (code: number | null) => {
+        if (this.session === session) this.session = null;
+        clearTimeout(session.idleTimer);
+        remotePerformance.event(stage, PerformanceEvent.Exit, { workerPid: child.pid, exitCode: code ?? undefined,
+          elapsedMs: performance.now() - startedAt, reason: PerformanceReason.WorkerExit,
+          ...(session.killStartedAt !== undefined ? { killToExitMs: performance.now() - session.killStartedAt } : {}) });
+      });
+      // The supervisor also kills on errors received between requests.
+      child.on('error', () => { void this.retire(session); });
+    }
+    const { child } = session;
+    return new Promise<T>((resolve, reject) => {
+      const jobId = randomUUID();
+      let settled = false, deadline = 0;
+      let timer: NodeJS.Timeout;
+      const onError = (): void => finish(workerExit(), undefined, PerformanceReason.ChildError);
+      const onExit = (_: number | null, signal: NodeJS.Signals | null): void => {
+        if (signal === 'SIGABRT') finish(new Error(`${options.prefix}_BUDGET`), undefined, PerformanceReason.Budget);
+        else if (deadline && performance.now() >= deadline) timeout();
+        else finish(workerExit(), undefined, PerformanceReason.WorkerExit);
+      };
+      const timeout = (): void => finish(new Error(`${options.prefix}_BUDGET`), undefined, PerformanceReason.Timeout);
       const onMessage = (message: HistoryReply<T>): void => {
-        if (!message || message.jobId !== jobId || Buffer.byteLength(JSON.stringify(message)) > (options.resultLimitBytes ?? 2 * 1024 * 1024))
+        if (performance.now() >= deadline) return timeout();
+        if (!message || message.jobId !== jobId)
           finish(new Error(`${options.prefix}_INVALID_RESULT`), undefined, PerformanceReason.InvalidResult);
         else if (message.error) finish(new Error(message.error), undefined, PerformanceReason.ChildError);
-        else if (!Object.prototype.hasOwnProperty.call(message, 'result')) finish(new Error(`${options.prefix}_INVALID_RESULT`), undefined, PerformanceReason.InvalidResult);
+        else if (!Object.hasOwn(message, 'result')) finish(new Error(`${options.prefix}_INVALID_RESULT`), undefined, PerformanceReason.InvalidResult);
         else finish(null, message.result);
       };
-      const onError = (error: Error): void => { finish(error, undefined, PerformanceReason.ChildError); };
-      const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-        remotePerformance.event(stage, PerformanceEvent.Exit, { workerPid: child.pid, exitCode: code ?? undefined, elapsedMs: performance.now() - startedAt,
-          ...(killStartedAt !== undefined ? { killToExitMs: performance.now() - killStartedAt } : {}), reason: PerformanceReason.WorkerExit });
-        finish(new Error(`${options.prefix}_${signal === 'SIGABRT' ? 'BUDGET' : 'WORKER_EXIT'}`), undefined, signal === 'SIGABRT' ? PerformanceReason.Budget : PerformanceReason.WorkerExit);
+      const dispatch = (): void => {
+        clearTimeout(timer);
+        if (!current()) return finish(contextError(), undefined, PerformanceReason.ContextChanged);
+        if (!job) return finish(null);
+        session.jobs++;
+        deadline = performance.now() + options.timeoutMs;
+        timer = setTimeout(timeout, options.timeoutMs);
+        child.once('message', onMessage);
+        try {
+          child.send({ type: RemoteHistoryCommand.Job, jobId, input: job.input },
+            { deadline, resultLimitBytes: options.resultLimitBytes ?? 2 * 1024 * 1024 });
+        }
+        catch { finish(workerExit(), undefined, PerformanceReason.IpcError); }
+      };
+      const onReady = (message: { historyReady?: boolean }): void => {
+        if (!child.connected || message?.historyReady !== true) return onError();
+        remotePerformance.event(stage, PerformanceEvent.Ready,
+          { workerPid: child.pid, reason: PerformanceReason.Ready, elapsedMs: performance.now() - startedAt });
+        dispatch();
       };
       const finish = (error: Error | null, value?: T, reason: PerformanceReason = PerformanceReason.None): void => {
         if (settled) return;
-        settled = true; clearTimeout(timer); clearInterval(guard);
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(guard);
+        child.off('message', onReady);
         child.off('message', onMessage);
         child.off('error', onError);
+        child.off('exit', onExit);
         if (reason === PerformanceReason.Aborted || reason === PerformanceReason.ContextChanged) remotePerformance.event(stage, PerformanceEvent.Instant,
           { workerPid: child.pid, reason, outcome: PerformanceOutcome.Cancelled, elapsedMs: performance.now() - startedAt });
-        const complete = (): void => {
-          if (this.child === child) { this.child = null; this.cancelCurrent = null; }
-          const fields = { workerPid: child.pid, reason, ...(killStartedAt !== undefined ? { exitWaitMs: performance.now() - killStartedAt } : {}) };
+        const complete = (verified = false): void => {
+          this.cancelCurrent = null;
+          const fields = { workerPid: child.pid, reason, ...(session.killStartedAt !== undefined ? { exitWaitMs: performance.now() - session.killStartedAt } : {}) };
           if (error) {
             finishDiagnostic(reason === PerformanceReason.Aborted || reason === PerformanceReason.ContextChanged ? PerformanceOutcome.Cancelled : PerformanceOutcome.Failed, fields);
             reject(error);
-          } else if (!current()) {
+          } else if (!verified && !current()) {
             finishDiagnostic(PerformanceOutcome.Cancelled, { ...fields, reason: PerformanceReason.ContextChanged });
-            reject(new Error(`${options.prefix}_CONTEXT_CHANGED`));
+            reject(contextError());
           } else { finishDiagnostic(PerformanceOutcome.Succeeded, fields); resolve(value!); }
         };
-        const canReuse = !error && !this.disposed && keepAliveMs > 0 && jobs < maxJobs && current()
-          && child.connected && child.exitCode === null && child.signalCode === null;
-        if (canReuse) {
-          child.off('exit', onExit);
-          const onIdleCleanup = (): void => {
-            if (this.idle?.child === child) {
-              clearTimeout(this.idle.timer);
-              this.idle = null;
-            }
-          };
-          const idleTimer = setTimeout(() => { void this.retireIdle(); }, keepAliveMs);
-          idleTimer.unref?.();
-          child.once('exit', onIdleCleanup);
-          child.once('error', onIdleCleanup);
-          this.idle = { child, workerPath, memoryMb: options.memoryMb, jobs, timer: idleTimer, onExit: onIdleCleanup, onError: onIdleCleanup };
-          complete();
-          return;
+        if (!error && current() && child.connected && (options.keepAliveMs ?? 0) > 0 && session.jobs < (options.maxJobs ?? 32)) {
+          session.idleTimer = setTimeout(() => { void this.retire(session); }, options.keepAliveMs);
+          session.idleTimer.unref?.();
+          complete(true);
+        } else {
+          // A timed-out writer may still hold SQLite locks. Never release the
+          // slot or let the caller clean up its spool before the process exits.
+          const exited = this.retire(session);
+          if (!child.pid && reason === PerformanceReason.Timeout) complete();
+          else void exited.then(() => complete());
         }
-        // Do not release the encoding lane while a timed-out child is still consuming memory or holding a read transaction.
-        if (!child.pid || child.exitCode !== null || child.signalCode !== null) complete();
-        else { child.once('exit', complete); killStartedAt = performance.now(); child.kill('SIGKILL'); }
       };
-      const timer = setTimeout(() => finish(new Error(`${options.prefix}_BUDGET`), undefined, PerformanceReason.Timeout), options.timeoutMs);
-      const guard = setInterval(() => { if (!current()) finish(new Error(`${options.prefix}_CONTEXT_CHANGED`), undefined, PerformanceReason.ContextChanged); }, 100);
-      this.cancelCurrent = () => finish(new Error(`${options.prefix}_CONTEXT_CHANGED`), undefined, PerformanceReason.Aborted);
-      child.once('message', onMessage);
+      const guard = setInterval(() => { if (!current()) finish(contextError(), undefined, PerformanceReason.ContextChanged); }, 100);
+      this.cancelCurrent = () => finish(contextError(), undefined, PerformanceReason.Aborted);
       child.once('error', onError);
       child.once('exit', onExit);
-      child.send({ type: 'remote.history.job', jobId, input }, error => { if (error) finish(error, undefined, PerformanceReason.IpcError); });
+      if (previous) dispatch();
+      else {
+        timer = setTimeout(() => finish(workerExit(), undefined, PerformanceReason.Timeout), this.startupMs);
+        child.once('message', onReady);
+      }
     });
   }
 }

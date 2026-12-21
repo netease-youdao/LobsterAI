@@ -4,11 +4,14 @@ import {
   DSH_BASE_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
   DshHostPhase,
+  DshPluginHealth,
   DshPluginPanelKind,
   DshPluginSurface,
+  DshPluginUpdateKind,
 } from '../../../shared/dshEngine/hostConstants';
 import { type DshPluginEntry, sanitizeDshPluginOrder } from '../../services/dshHost';
 import {
+  applySidebarPanelSuborder,
   buildDshEmbeddedPluginHash,
   buildDshEmbeddedPluginUrl,
   canOpenEmbeddedPluginPanel,
@@ -16,22 +19,30 @@ import {
   formatPluginVersion,
   formatRegistryDisplayName,
   getDshPluginPanelKey,
+  getSidebarOrderablePlugins,
   getSidebarPluginPanels,
   hasEmbeddablePluginPanel,
+  hasPluginIssue,
   isHostPhaseHealthy,
   isWebOnlyOrThemeInspection,
+  matchesPluginSearch,
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
   NPMMIRROR_REGISTRY,
   OFFICIAL_NPM_REGISTRY,
   partitionPlugins,
   partitionSidebarPluginPanels,
+  pinPluginToSidebarOrder,
+  PluginCardStatusTone,
   RegistryPreset,
   resolveEffectiveRegistryUrl,
   resolveHostPhaseLabelKey,
   resolveInspectProblemMessage,
   resolveMutationErrorMessage,
+  resolvePluginCardStatus,
   resolvePluginDisplayDescription,
   resolvePluginDisplayTitle,
+  resolvePluginSourceLabelKey,
+  resolvePluginSurfaceLabelKey,
   resolveSidebarPluginPlacement,
   SidebarPluginPlacement,
   sortPluginsByDisplayOrder,
@@ -455,6 +466,12 @@ describe('pluginViewModel', () => {
     expect(canOpenEmbeddedPluginPanel(marketHybrid)).toBe(true);
     expect(canOpenInFullDshView(marketHybrid)).toBe(false);
 
+    const sessionPlugin = { ...marketHybrid, name: '@zseven-w/dsh-openpencil', panelId: undefined };
+    expect(canOpenEmbeddedPluginPanel(sessionPlugin)).toBe(false);
+    expect(canOpenInFullDshView(sessionPlugin)).toBe(true);
+    expect(canOpenInFullDshView({ ...sessionPlugin, enabled: false })).toBe(false);
+    expect(canOpenInFullDshView({ ...sessionPlugin, surface: DshPluginSurface.Native })).toBe(false);
+
     expect(hasEmbeddablePluginPanel(webOnlyPanel)).toBe(true);
     expect(canOpenEmbeddedPluginPanel(webOnlyPanel)).toBe(true);
     expect(canOpenInFullDshView(webOnlyPanel)).toBe(false);
@@ -469,5 +486,98 @@ describe('pluginViewModel', () => {
 
     expect(canOpenEmbeddedPluginPanel(disabledOverlay)).toBe(false);
     expect(canOpenInFullDshView(disabledOverlay)).toBe(false);
+    expect(canOpenEmbeddedPluginPanel({ ...marketHybrid, health: DshPluginHealth.Failed })).toBe(false);
+    expect(canOpenEmbeddedPluginPanel({ ...marketHybrid, health: DshPluginHealth.Partial })).toBe(true);
+  });
+
+  test('pins a plugin to the front and reorders sidebar-eligible subset without moving other slots', () => {
+    expect(pinPluginToSidebarOrder(['cli', 'p1', 'p2', 'p3'], 'p3')).toEqual(['p3', 'cli', 'p1', 'p2']);
+    expect(pinPluginToSidebarOrder(['p1', 'p2'], 'p1')).toEqual(['p1', 'p2']);
+    expect(pinPluginToSidebarOrder(['p1', 'p2'], 'missing')).toEqual(['p1', 'p2']);
+
+    expect(
+      applySidebarPanelSuborder(['cli', 'p1', 'disabled', 'p2', 'p3'], ['p3', 'p1', 'p2']),
+    ).toEqual(['cli', 'p3', 'disabled', 'p1', 'p2']);
+    expect(applySidebarPanelSuborder(['cli', 'p1'], ['p1'])).toEqual(['cli', 'p1']);
+  });
+
+  test('returns sidebar-orderable plugins matching placement rules', () => {
+    const ordered: DshPluginEntry[] = [
+      { name: 'cli', specifier: '^1.0.0', managed: false, enabled: true },
+      { name: 'p1', specifier: '^1.0.0', managed: false, enabled: true, panelId: 'a' },
+      { name: 'p1-dup', specifier: '^1.0.0', managed: false, enabled: true, panelId: 'a' },
+      { name: 'off', specifier: '^1.0.0', managed: false, enabled: false, panelId: 'b' },
+      { name: 'p2', specifier: '^1.0.0', managed: false, enabled: true, panelId: 'c' },
+    ];
+    expect(getSidebarOrderablePlugins(ordered).map((p) => p.name)).toEqual(['p1', 'p2']);
+  });
+
+  test('detects issues, collapses card status badges to one highest-priority signal, and resolves labels', () => {
+    const base = {
+      pendingRestart: false,
+      checkFailed: false,
+      hasBlockedNewer: false,
+      hasIncompatibleStable: false,
+      showWebOnlyBadge: false,
+      hasSidebarOverflow: false,
+    };
+
+    expect(hasPluginIssue({ health: DshPluginHealth.Running })).toBe(false);
+    expect(hasPluginIssue({ health: DshPluginHealth.Failed })).toBe(true);
+    expect(hasPluginIssue({ health: DshPluginHealth.Partial })).toBe(true);
+    expect(hasPluginIssue({ errorCode: 'ERR_LOAD' })).toBe(true);
+    expect(hasPluginIssue({ errorMessage: 'boom' })).toBe(true);
+
+    // Failed + errorCode + pinned collapses into one danger badge.
+    expect(resolvePluginCardStatus({
+      ...base,
+      plugin: { health: DshPluginHealth.Failed, errorCode: 'ERR_LOAD' },
+      hasSidebarOverflow: true,
+      sidebarPlacement: SidebarPluginPlacement.Pinned,
+    })).toEqual({ tone: PluginCardStatusTone.Danger, labelKey: 'dshPluginHealth_failed' });
+
+    // Running plugin in overflow stays silent at rest.
+    expect(resolvePluginCardStatus({
+      ...base,
+      plugin: { health: DshPluginHealth.Running },
+      hasSidebarOverflow: true,
+      sidebarPlacement: SidebarPluginPlacement.Overflow,
+    })).toBeNull();
+
+    // Pinned plugin shows single primary badge when overflowing.
+    expect(resolvePluginCardStatus({
+      ...base,
+      plugin: { health: DshPluginHealth.Running },
+      hasSidebarOverflow: true,
+      sidebarPlacement: SidebarPluginPlacement.Pinned,
+    })).toEqual({
+      tone: PluginCardStatusTone.Primary,
+      labelKey: 'dshPluginsSidebarPinnedBadge',
+      tooltipKey: 'dshPluginsSidebarPinnedTooltip',
+    });
+
+    // Pending restart overrides blocked newer / starting.
+    expect(resolvePluginCardStatus({
+      ...base,
+      plugin: { health: DshPluginHealth.Starting },
+      pendingRestart: true,
+      hasBlockedNewer: true,
+    })).toEqual({ tone: PluginCardStatusTone.Warning, labelKey: 'dshPluginsBadgePendingRestart' });
+
+    expect(resolvePluginSourceLabelKey({ official: true, specifier: '^1.0.0' })).toBe('official');
+    expect(resolvePluginSourceLabelKey({ update: DshPluginUpdateKind.Registry, specifier: '^1.0.0' })).toBe('dshPluginsSourceNpmShort');
+    expect(resolvePluginSourceLabelKey({ update: DshPluginUpdateKind.Git, specifier: 'github:a/b' })).toBe('dshPluginsSourceGitShort');
+    expect(resolvePluginSourceLabelKey({ specifier: 'file:/tmp/p' })).toBe('dshPluginsSourceLocalShort');
+    expect(resolvePluginSourceLabelKey({ specifier: 'custom-spec' })).toBe('dshPluginsSourceCustomShort');
+
+    expect(resolvePluginSurfaceLabelKey({ isThemePlugin: true })).toBe('dshPluginsBadgeWebTheme');
+    expect(resolvePluginSurfaceLabelKey({ panelId: 'main' })).toBe('dshPluginsSurfaceHybrid');
+    expect(resolvePluginSurfaceLabelKey({ surface: DshPluginSurface.WebOnly })).toBe('dshPluginsBadgeWebOnly');
+    expect(resolvePluginSurfaceLabelKey({ surface: DshPluginSurface.Native })).toBe('dshPluginsSurfaceNative');
+
+    expect(matchesPluginSearch({ name: 'dsh-media-desk' }, '', '自媒体工作台')).toBe(true);
+    expect(matchesPluginSearch({ name: 'dsh-media-desk' }, 'MEDIA', '自媒体工作台')).toBe(true);
+    expect(matchesPluginSearch({ name: 'dsh-media-desk' }, '口播', '自媒体工作台', '一键生成口播脚本')).toBe(true);
+    expect(matchesPluginSearch({ name: 'dsh-media-desk' }, 'pocket', '自媒体工作台', '一键生成口播脚本')).toBe(false);
   });
 });

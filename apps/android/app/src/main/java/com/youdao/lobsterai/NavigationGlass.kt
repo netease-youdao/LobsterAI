@@ -141,6 +141,7 @@ internal fun NavigationGlassScaffold(
     modifier: Modifier = Modifier,
     containerColor: Color = MaterialTheme.colorScheme.background,
     floatingControls: Boolean = false,
+    constrainReadingWidth: Boolean = false,
     glassEnabled: Boolean = true,
     topBar: @Composable () -> Unit,
     bottomBar: @Composable () -> Unit = {},
@@ -158,7 +159,12 @@ internal fun NavigationGlassScaffold(
     }
     val useGlass = glassEnabled && Build.VERSION.SDK_INT >= 31
     val fadeCache = remember(floatingControls) { object { var endY = -1f; var brush: Brush? = null } }
-    Scaffold(modifier = modifier, containerColor = containerColor,
+    val pageModifier = if (constrainReadingWidth) {
+        modifier.fillMaxSize().background(containerColor)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .wrapContentWidth().widthIn(max = 840.dp)
+    } else modifier
+    Scaffold(modifier = pageModifier, containerColor = containerColor,
         topBar = {
             Box(Modifier.zIndex(1f).onGloballyPositioned { backdrop.origin = it.positionInRoot() }.drawWithContent {
                 if (useGlass) {

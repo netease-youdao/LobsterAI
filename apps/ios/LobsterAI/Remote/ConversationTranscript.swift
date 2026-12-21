@@ -478,6 +478,23 @@ struct ConversationUserMessageText: View {
     }
 }
 
+/// The projection reserves quote_ block IDs for selected text. Ordinary messages stay verbatim.
+struct ConversationDesktopQuote: View {
+    let source: String
+
+    var body: some View {
+        Text(verbatim: source.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init) ?? source)
+            .lobsterFont(.secondaryBody)
+            .foregroundColor(LobsterTheme.Colors.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 9)
+            .overlay(alignment: .leading) {
+                Capsule().fill(LobsterTheme.Colors.secondaryText.opacity(0.5)).frame(width: 2)
+            }
+            .accessibilityLabel(Text(verbatim: source))
+    }
+}
+
 struct ConversationUserBubble<Content: View>: View {
     let onCopy: (() -> Void)?
     @ViewBuilder let content: () -> Content
@@ -1310,6 +1327,7 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     let mimeType: String?
     let sizeBytes: Int64?
 
+    var videoHistoryKey: String?
     var previewKind: String?
     var isPreviewOnly = false
     var representationName: String?
@@ -1342,7 +1360,8 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
         }
     }
 
-    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil) {
+    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
+        self.videoHistoryKey = videoHistoryKey
         self.url = url
         self.name = name
         self.mimeType = mimeType
@@ -1434,8 +1453,50 @@ struct ConversationArtifactPreviewPage: View {
     let item: ConversationArtifactPreviewItem
     let back: () -> Void
 
-    @State private var markdownShowsSource = false
-    @State private var loadedText: String?
+    @State private var checkedURL: URL?
+    @State private var verified: WrappedVideoFile?
+
+    var body: some View {
+        Group {
+            if WrappedVideoFile.candidate(item.name) == nil || item.representationName != nil {
+                ConversationArtifactReader(item: item, back: back).id(item.url)
+            } else if checkedURL == item.url {
+                ConversationArtifactReader(item: resolvedItem, back: back).id(item.url)
+            } else {
+                VStack { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    .lobsterTopBar { HStack { LobsterNavigationBackButton(action: back); Spacer() } }
+            }
+        }
+        .task(id: item.url) {
+            guard WrappedVideoFile.candidate(item.name) != nil, item.representationName == nil else { return }
+            let file = await WrappedVideoFile.resolve(item.url, name: item.name)
+            guard !Task.isCancelled else { return }
+            verified = file
+            if let key = item.videoHistoryKey { UserDefaults.standard.set(file != nil, forKey: key) }
+            checkedURL = item.url
+        }
+    }
+
+    private var resolvedItem: ConversationArtifactPreviewItem {
+        guard let verified else { return item }
+        var result = ConversationArtifactPreviewItem(url: verified.url, name: verified.url.lastPathComponent,
+                                                    mimeType: verified.mimeType, sizeBytes: item.sizeBytes)
+        result.previewKind = "video"
+        result.loadOriginal = item.loadOriginal
+        result.isPreviewOnly = item.isPreviewOnly
+        return result
+    }
+}
+
+private struct ConversationArtifactReader: View {
+    let item: ConversationArtifactPreviewItem
+    let back: () -> Void
+
+    @State private var showsSource = false
+    @State private var spreadsheetFailed = false
+    @State private var presentationFailed = false
+    @State private var textPage: TextPreviewPage?
+    @State private var pageIndex = 0
     @State private var textLoadFailed = false
     @State private var htmlDocumentTitle: String?
     @State private var htmlLoadFailed = false
@@ -1447,6 +1508,28 @@ struct ConversationArtifactPreviewPage: View {
     @State private var savingPhoto = false
 
     private var descriptor: ConversationArtifactDescriptor { item.descriptor }
+
+    private var spreadsheet: SpreadsheetPreview.Format? {
+        guard case .quickLook = descriptor.previewMode else { return nil }
+        return SpreadsheetPreview.Format(url: item.url, fileExtension: descriptor.fileExtension)
+    }
+
+    private var sourceButtonTitle: String? {
+        if spreadsheet == .csv {
+            return showsSource ? L10n.source("表格") : L10n.text("artifact.preview.rawText")
+        }
+        if case .markdown = descriptor.previewMode, textPage?.count == 1 {
+            return L10n.text(showsSource ? "artifact.preview.rendered" : "artifact.preview.source")
+        }
+        return nil
+    }
+
+    private var requestedTextPage: Int? {
+        switch descriptor.previewMode {
+        case .markdown, .code: return pageIndex
+        default: return spreadsheet == .csv && showsSource ? pageIndex : nil
+        }
+    }
 
     private var effectiveTitle: String {
         if case .html = descriptor.previewMode,
@@ -1497,7 +1580,7 @@ struct ConversationArtifactPreviewPage: View {
                 }
             }
         }
-        .onAppear { loadTextIfNeeded() }
+        .task(id: requestedTextPage) { await loadTextIfNeeded() }
     }
 
     private var navigationBar: some View {
@@ -1515,19 +1598,22 @@ struct ConversationArtifactPreviewPage: View {
 
                 Spacer(minLength: 4)
 
-                if case .markdown = descriptor.previewMode, loadedText != nil {
+                if let sourceButtonTitle {
                     Button {
                         LobsterHaptics.play(.selectionChanged)
-                        markdownShowsSource.toggle()
+                        showsSource.toggle()
                     } label: {
-                        Text(L10n.text(markdownShowsSource ? "artifact.preview.rendered" : "artifact.preview.source"))
+                        Text(sourceButtonTitle)
                             .lobsterFont(size: 12.5, weight: .medium)
                             .foregroundColor(LobsterTheme.Colors.primaryText)
                             .padding(.horizontal, 10)
                             .frame(height: 30)
                             .background(Capsule().fill(LobsterTheme.Colors.secondarySurface))
                             .overlay(Capsule().strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityIdentifier("artifactPreview.toggleSource")
                     .buttonStyle(PlainButtonStyle())
                 }
 
@@ -1573,41 +1659,14 @@ struct ConversationArtifactPreviewPage: View {
     }
 
     private var showsSecondaryTopControl: Bool {
-        switch descriptor.previewMode {
-        case .markdown, .image: return true
-        default: return false
-        }
+        if case .image = descriptor.previewMode { return true }
+        return sourceButtonTitle != nil
     }
 
     @ViewBuilder private var previewBody: some View {
         switch descriptor.previewMode {
-        case .markdown:
-            if let text = loadedText {
-                if markdownShowsSource {
-                    RemoteCodeReaderWebView(code: text, language: "markdown", showsCloseButton: false)
-                } else {
-                    ScrollView {
-                        RemoteMarkdownView(source: text, tone: .primary)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 16)
-                    }
-                }
-            } else if textLoadFailed {
-                unsupportedExportView
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-        case .code(let language):
-            if let text = loadedText {
-                RemoteCodeReaderWebView(code: text, language: language, showsCloseButton: false)
-            } else if textLoadFailed {
-                unsupportedExportView
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+        case .markdown, .code:
+            textPreview
 
         case .html:
             if htmlLoadFailed {
@@ -1622,16 +1681,49 @@ struct ConversationArtifactPreviewPage: View {
             ArtifactZoomableImageView(fileURL: item.url)
 
         case .quickLook:
-            if item.previewKind == "video" {
+            if item.previewKind == "video" || descriptor.iconStyle == .video {
                 ArtifactVideoReader(url: item.url) { unsupportedExportView }
+            } else if spreadsheet == .csv && showsSource {
+                textPreview
+            } else if let spreadsheet, !spreadsheetFailed {
+                SpreadsheetPreview(url: item.url, format: spreadsheet) { spreadsheetFailed = true }
+            } else if !presentationFailed, PPTXPreview.supports(item.url, fileExtension: descriptor.fileExtension) {
+                PPTXPreview(url: item.url) { presentationFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
-                RemoteQuickLookPreview(url: item.url)
+                RemoteQuickLookPreview(url: item.url, title: item.name)
             } else {
                 unsupportedExportView
             }
 
         case .exportOnly:
             unsupportedExportView
+        }
+    }
+
+    @ViewBuilder private var textPreview: some View {
+        if textLoadFailed {
+            unsupportedExportView
+        } else if let page = textPage {
+            if page.count > 1 {
+                pagedText(page)
+            } else if case .code(let language) = descriptor.previewMode {
+                RemoteCodeReaderWebView(code: page.text, language: language, showsCloseButton: false)
+            } else if spreadsheet == .csv {
+                // The Markdown-backed code reader otherwise renders CRLF as two line breaks.
+                RemoteCodeReaderWebView(code: page.text.replacingOccurrences(of: "\r\n", with: "\n"),
+                                        language: "csv", showsCloseButton: false)
+            } else if showsSource {
+                RemoteCodeReaderWebView(code: page.text, language: "markdown", showsCloseButton: false)
+            } else {
+                ScrollView {
+                    RemoteMarkdownView(source: page.text, tone: .primary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                }
+            }
+        } else {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -1705,30 +1797,47 @@ struct ConversationArtifactPreviewPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func loadTextIfNeeded() {
-        switch descriptor.previewMode {
-        case .markdown, .code:
-            guard loadedText == nil, !textLoadFailed else { return }
-            let url = item.url
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Guard against loading massive multi-megabyte text blobs directly into DOM.
-                let maxReadableBytes = 2 * 1_024 * 1_024
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                guard size <= maxReadableBytes, let data = try? Data(contentsOf: url) else {
-                    DispatchQueue.main.async { textLoadFailed = true }
-                    return
-                }
-                let decoded = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .utf16)
-                    ?? String(data: data, encoding: .isoLatin1)
-                DispatchQueue.main.async {
-                    if let decoded { loadedText = decoded }
-                    else { textLoadFailed = true }
-                }
+    private func pagedText(_ page: TextPreviewPage) -> some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                Text(verbatim: page.text)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
             }
-        default:
-            break
+            .id(page.index)
+            Divider()
+            HStack {
+                Button { pageIndex = page.index - 1 } label: {
+                    Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                }
+                .disabled(page.index == 0)
+                .accessibilityLabel(Text(L10n.text("artifact.preview.previousSection")))
+                Spacer()
+                Text(L10n.text("artifact.preview.section", page.index + 1, page.count))
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.secondaryText)
+                Spacer()
+                Button { pageIndex = page.index + 1 } label: {
+                    Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                }
+                .disabled(page.index + 1 == page.count)
+                .accessibilityLabel(Text(L10n.text("artifact.preview.nextSection")))
+            }
+            .padding(.horizontal, 8)
         }
+    }
+
+    private func loadTextIfNeeded() async {
+        guard let index = requestedTextPage, textPage?.index != index else { return }
+        let url = item.url
+        let result = await Task.detached(priority: .userInitiated) {
+            try? TextPreviewPage.read(url, index: index)
+        }.value
+        guard !Task.isCancelled else { return }
+        textPage = result
+        textLoadFailed = result == nil
     }
 
     private func triggerExport(toFiles: Bool) {
@@ -2054,6 +2163,7 @@ private struct ConversationHeaderStatusDot: View {
 /// Unified floating header pill for Cloud and Desktop conversation screens.
 struct ConversationHeaderPill<Leading: View>: View {
     let title: String
+    var isForked = false
     var subtitle: String? = nil
     var status: ConversationHeaderStatus = .idle
     var isVisible = true
@@ -2086,6 +2196,7 @@ struct ConversationHeaderPill<Leading: View>: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.center)
+                    .sessionForkIndicator(isForked)
                 if let subtitle, !subtitle.isEmpty {
                     HStack(spacing: 5) {
                         if status == .active {

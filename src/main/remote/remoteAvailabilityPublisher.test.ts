@@ -14,6 +14,7 @@ import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentCatalog, type RemoteExpertAvatars } from './remoteAgentCatalog';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
+import { markAvailabilityControl } from './remoteAvailabilitySource';
 import { ReplyModelDisplayVersion } from './remoteAvailabilityStore';
 import { RemoteBridge } from './remoteBridge';
 import { readRemoteDisplayDeletionHealth } from './remoteDisplayDeletionHealth';
@@ -2256,6 +2257,80 @@ describe('control retry, wire budget, privacy loop breaker, and stale live run r
     expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='run.updated:hist-run'").get()).toBeDefined();
   });
 
+  it.each([
+    { source: 'current', pending: false },
+    { source: 'historical', pending: false },
+    { source: 'historical', pending: true },
+  ])('republishes a cached $source run required by the server (pending=$pending), then retries the same publication', async ({ source, pending }) => {
+    const f = fixture();
+    // Manually drive both lanes without a competing timer.
+    const wake = vi.spyOn(f.publisher, 'wake').mockImplementation(() => {});
+    f.store.beginRun('local', 'owned-run');
+    f.store.updateRun('local', 'succeeded');
+    await f.controls();
+    if (source === 'historical') {
+      f.store.beginRun('local', 'later-run');
+      f.store.updateRun('local', 'succeeded');
+    }
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    expect(f.publisher.ledger.session(f.context.scope, 'local')?.records['run.updated:owned-run']).toBeDefined();
+    if (pending) markAvailabilityControl(f.db, 'local', 'run.updated:owned-run');
+
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ remoteRunId: 'owned-run' })));
+    const normal = f.request.getMockImplementation()!;
+    const published: string[] = [], runs: string[] = [];
+    f.request.mockClear().mockImplementation(async (...args) => {
+      const [path, , body] = args;
+      if (path === '/sync/live-projections' && body.objectId === 'message') {
+        published.push(body.publicationId);
+        if (!runs.includes('owned-run')) {
+          throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+        }
+      }
+      const response = await normal(...args);
+      if (path === '/control/facts/batches') {
+        for (const fact of body.facts) if (fact.eventType === 'run.updated') runs.push(fact.payload.run.runId);
+      }
+      return response;
+    });
+
+    await f.live();
+    expect(published).toHaveLength(1);
+    expect(wake).toHaveBeenCalledTimes(1);
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    expect(runs).toEqual(['owned-run']);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 65_000);
+    await f.live();
+    await f.controls();
+    await f.live();
+    expect(published).toEqual([published[0], published[0]]);
+    expect(f.publisher.ledger.request(published[0])).toBeNull();
+    expect(f.publisher.ledger.object(f.context.scope, 'local', 'message:message')?.result.state).toBe('accepted');
+    expect(runs).toEqual(['owned-run']);
+  });
+
+  it('ignores a late missing-run response from a superseded writer', async () => {
+    const f = fixture();
+    f.store.beginRun('local', 'owned-run');
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ remoteRunId: 'owned-run' })));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(state.records['run.updated:owned-run']).toBeDefined();
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections' && args[2].objectId === 'message') {
+        f.publisher.ledger.saveSession({ ...state, writerGeneration: 'new-writer' });
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      return normal(...args);
+    });
+    await f.live();
+    expect(f.publisher.ledger.session(f.context.scope, 'local')).toMatchObject({ writerGeneration: 'new-writer', records: state.records });
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='run.updated:owned-run'").get()).toBeUndefined();
+  });
+
   it('silently isolates non-actionable local control data errors without surfacing controlBackoff', async () => {
     const f = fixture();
     await f.controls();
@@ -2339,5 +2414,41 @@ describe('control retry, wire budget, privacy loop breaker, and stale live run r
     });
     await f2.live();
     expect(f2.publisher.displayTransientHealth(f2.context.scope).liveBackoff).toBe(false);
+  });
+
+  it('does not republish unchanged historical runs when a later run bumps controlVersion', async () => {
+    const f = fixture();
+    for (let index = 0; index < 12; index++) {
+      f.store.beginRun('local', `hist-run-${index}`);
+      f.store.updateRun('local', 'succeeded');
+    }
+    for (let turn = 0; turn < 12; turn++) await f.controls();
+    const stateBefore = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(stateBefore.phase).toBe('active');
+
+    f.request.mockClear();
+    f.store.beginRun('local', 'fresh-run');
+    f.store.updateRun('local', 'running');
+    for (let turn = 0; turn < 12; turn++) await f.controls();
+
+    const sentFacts = f.request.mock.calls
+      .filter(call => call[0] === '/control/facts/batches')
+      .flatMap(call => call[2].facts as Array<{ eventType: string; payload: Record<string, any> }>);
+    const sentRunIds = sentFacts
+      .filter(fact => fact.eventType === 'run.updated')
+      .map(fact => fact.payload.run.runId);
+    expect(sentRunIds).toEqual(['fresh-run']);
+    expect(sentFacts.some(fact => fact.eventType === 'session.upsert')).toBe(true);
+
+    // An actual state change on a run still publishes immediately.
+    f.request.mockClear();
+    f.store.updateRun('local', 'succeeded');
+    for (let turn = 0; turn < 6; turn++) await f.controls();
+    const terminalRunIds = f.request.mock.calls
+      .filter(call => call[0] === '/control/facts/batches')
+      .flatMap(call => call[2].facts as Array<{ eventType: string; payload: Record<string, any> }>)
+      .filter(fact => fact.eventType === 'run.updated')
+      .map(fact => `${fact.payload.run.runId}:${fact.payload.run.status}`);
+    expect(terminalRunIds).toEqual(['fresh-run:succeeded']);
   });
 });

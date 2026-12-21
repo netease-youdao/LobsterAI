@@ -261,19 +261,22 @@ internal fun JSONObject.cloudToolTitle(run: JSONObject?, translate: (String) -> 
         "cloud_exec", "bash", "exec", "shell" -> translate("运行命令")
         else -> ScheduleAgentOperation.entries.firstOrNull { it.tool == name }?.label ?: name ?: translate("工具调用")
     }
-    val outcome = field("outcome")
-    val status = field("status")
-    val state = when (outcome) {
-        "not_started" -> "未开始"
-        "unknown" -> "结果待核对"
-        else -> cloudStatus(outcome)?.title ?: if (run?.cloudActive() == false && status in setOf("queued", "running", "waiting_user"))
-            "任务已结束，工具结果未确认" else cloudStatus(status)?.title
-    }
+    val state = cloudToolStatus(run)
     if (isExecutingCloudTool() && run?.field("status") == "running" && liveToolLabel() != "正在调用工具") {
         return translate(liveToolLabel())
     }
     if (state == "已完成") return title
     return listOfNotNull(title, state?.let(translate)).joinToString(" · ")
+}
+
+internal fun JSONObject.cloudToolStatus(run: JSONObject?): String? {
+    val status = field("status")
+    return when (val outcome = field("outcome")) {
+        "not_started" -> "未开始"
+        "unknown" -> "结果待核对"
+        else -> cloudStatus(outcome)?.title ?: if (run?.cloudActive() == false && status in setOf("queued", "running", "waiting_user"))
+            "任务已结束，工具结果未确认" else cloudStatus(status)?.title
+    }
 }
 
 internal fun JSONObject.cloudToolInputText(): String? =
@@ -332,9 +335,9 @@ internal fun cloudStatus(status: String?): RemoteSessionStatusPresentation? {
 }
 
 @Composable
-internal fun CloudArtifactButton(item: JSONObject, busy: Boolean = false, percent: Int? = null, onShare: (() -> Unit)? = null, onDownload: () -> Unit) {
-    val name = item.field("fileName") ?: L10n.source("文件")
-    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = item.field("mimeType"), onShare = onShare, onOpen = onDownload)
+internal fun CloudArtifactButton(item: JSONObject, videoName: String? = null, busy: Boolean = false, percent: Int? = null, onShare: (() -> Unit)? = null, onDownload: () -> Unit) {
+    val name = videoName ?: item.field("fileName") ?: L10n.source("文件")
+    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = videoName?.let(DownloadedVideo::mime) ?: item.field("mimeType"), onShare = onShare, onOpen = onDownload)
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)

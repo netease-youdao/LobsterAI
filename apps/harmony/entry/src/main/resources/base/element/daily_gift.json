@@ -1,0 +1,18 @@
+{
+  "color": [
+    { "name": "gift_banner_surface", "value": "#FFF7F2" },
+    { "name": "gift_banner_border", "value": "#F4E4D8" },
+    { "name": "gift_banner_title", "value": "#59321F" },
+    { "name": "gift_banner_action", "value": "#C2410C" },
+    { "name": "gift_banner_pill", "value": "#FFE8D7" },
+    { "name": "gift_banner_close", "value": "#805E4D" },
+    {
+      "name": "gift_reward",
+      "value": "#B44D18"
+    },
+    {
+      "name": "gift_circle_border",
+      "value": "#F3D4C2"
+    }
+  ]
+}

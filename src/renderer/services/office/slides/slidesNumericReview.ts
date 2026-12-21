@@ -2,7 +2,8 @@ import { ChartCoordinate } from '../../../../shared/office/slides/slidesAgent';
 import { chartSeries } from './slidesChartData';
 import { slideRefs, SlidesEditError } from './slidesDeck';
 import type { SlidesPackage } from './slidesPackage';
-import { shapeIdOf, shapesIn, shapeText, slideTree } from './slidesShapes';
+import { shapeHandles } from './slidesShapeIdentity';
+import { shapeText, slideTree } from './slidesShapes';
 
 interface NumericReference {
   slide: number;
@@ -14,9 +15,8 @@ interface NumericReference {
 export function numericReferences(pkg: SlidesPackage) {
   const references = new Map<string, NumericReference>();
   for (const ref of slideRefs(pkg)) {
-    for (const { shape } of shapesIn(slideTree(pkg.xml(ref.part)))) {
+    for (const [shape, id] of shapeHandles(slideTree(pkg.xml(ref.part)))) {
       const slide = ref.index + 1;
-      const id = shapeIdOf(shape);
       const text = shapeText(shape);
       references.set(`${ref.id}/${id}`, { slide, id, text });
       for (const series of chartSeries(pkg, ref.part, shape) ?? []) {

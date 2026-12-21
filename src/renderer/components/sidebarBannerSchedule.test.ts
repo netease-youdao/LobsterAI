@@ -83,6 +83,24 @@ describe('sidebar banner schedule', () => {
     expect(isHtmlSidebarBanner(schedule.banners[1])).toBe(false);
   });
 
+  test('keeps display-only banners with empty or missing linkUrl and rejects non-string links', () => {
+    const emptyLink = { ...banner(), id: 46, linkUrl: '   ' };
+    const missingLink = { ...banner(), id: 47, linkUrl: undefined as unknown as string };
+    const invalidLink = { ...banner(), id: 48, linkUrl: 123 as unknown as string };
+    const schedule = createCachedBannerSchedule({
+      serverTime: SERVER_TIME,
+      nextRefreshAt: null,
+      clientVersion: CLIENT_VERSION,
+      banners: [emptyLink, missingLink, invalidLink],
+    }, 1000)!;
+
+    expect(schedule.banners.map(item => ({ id: item.id, linkUrl: item.linkUrl }))).toEqual([
+      { id: 46, linkUrl: '' },
+      { id: 47, linkUrl: '' },
+    ]);
+    expect(getActiveCachedBanners(schedule, 1000).map(item => item.id)).toEqual([46, 47]);
+  });
+
   test('respects the remote feature flag for active and cached promotions', () => {
     const schedule = createCachedBannerSchedule({
       serverTime: SERVER_TIME,

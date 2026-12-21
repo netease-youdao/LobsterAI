@@ -129,7 +129,13 @@ export async function verifyRemoteFileSnapshot(snapshot: RemoteFileSnapshot, cur
   const digest = await run(Work.Verify, { snapshot, source, validateUtf8 }, assert) as string;
   assert(); return digest;
 }
-export interface RemoteHtmlReferences { baseHref?: string; fileReferences: string[]; documentReferences: string[] }
+export interface RemoteHtmlReferences {
+  omittedVisuals?: boolean;
+  hasInlineStyles?: boolean;
+  baseHref?: string;
+  fileReferences: string[];
+  documentReferences: string[];
+}
 export async function scanRemoteHtmlSnapshot(name: string, snapshot: RemoteFileSnapshot, assert: () => void): Promise<RemoteHtmlReferences | null> {
   return await run(Work.HtmlReferences, { name, snapshot }, assert) as RemoteHtmlReferences | null;
 }

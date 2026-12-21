@@ -64,6 +64,10 @@
 - id: schedule
   disabled: true
 
+# Its Web UI would keep polling the absent schedule/catalog endpoint.
+- id: ui-schedule
+  disabled: true
+
 # Desktop sessions already generate their title through /api/desktop-tools/session-title.
 - id: session-title-llm
   disabled: true
@@ -73,12 +77,21 @@
 - id: mcp-resources
   disabled: true
 
+# LobsterAI ships its own Computer Use kit (`mcp__computer-use__*`). DSH
+# 0.3.0-rc.3 enables built-in Computer Use (`ui-cua`) and its `computer-use`
+# skill by default, which overrides LobsterAI's skill, adds ~21K chars to every
+# initial turn, and emits 30s-expiring prompts/first-use notices without native
+# UI support or unpacked native helpers. Disabling `ui-cua` suppresses
+# `cuaEnabled`, keeping all `cua-runtime` children unloaded.
+- id: ui-cua
+  disabled: true
+
 # Allow short desktop event-loop stalls without losing active streams.
 - id: typert-gateway
   config:
     websocketHeartbeatIntervalMs: 10000
 
-# ── Search policy guard (0.2.2-rc.5) ─────────────────────────────────────────
+# ── Search policy guard ─────────────────────────────────────────────────────
 # Disable both stock DSH search providers (`web-search-deepseek` and
 # `web-deepseek-api`) so LobsterAI's single `lobster-web-search-bridge` owns
 # `ctx.web` search routing unconditionally:
@@ -172,6 +185,27 @@
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
             name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. The runtime rejects mutations, shell commands, delegation, and general-purpose tools before approval. Inspect with read, read_image, glob or grep. Do not use todo_write to track this planning phase. Even a one-sentence plan for a single file must go through exit_plan_mode. Include verification that you can actually perform, and carry it out after approval before reporting completion.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Write the plan in the same language as the user's request. Make it decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions (include layout, visual direction, responsiveness, and interactive states when UI changes are involved).
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or wrap it in <proposed_plan>, and do not ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
           - id: compaction
             name: cordis:group
             group: true
@@ -236,6 +270,9 @@
     - id: lobster-approval-guard
       name: './plugins/approval-guard.mjs'
 
+    - id: lobster-delivery-witness
+      name: './plugins/delivery-witness.mjs'
+
     - id: lobster-netease-mail-quota
       name: './plugins/netease-mail-quota.mjs'
 
@@ -247,6 +284,9 @@
 
     - id: lobster-embed-shell
       name: './plugins/embed-shell/host.mjs'
+
+    - id: lobster-workbench
+      name: './plugins/workbench/host.mjs'
 
     - id: client-ui-stats
       name: '@deepseek-ai/dsh-experimental-client-ui-stats'

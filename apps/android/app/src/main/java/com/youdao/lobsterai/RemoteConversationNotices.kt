@@ -41,6 +41,23 @@ internal object RemoteConversationNoticePolicy {
         current.isFailure && (previous.status != current.status || previous.statusVersion != current.statusVersion)
 }
 
+@Composable
+internal fun RemoteReadRetryNotice(message: String, enabled: Boolean, retry: () -> Unit) {
+    val dark = isLobsterInDarkTheme()
+    val secondary = if (dark) LobsterColors.DarkCatalogSecondaryText else LobsterColors.CatalogSecondaryText
+    val surface = if (dark) LobsterColors.DarkToolContentSurface else LobsterColors.ToolContentSurface
+    Row(Modifier.padding(bottom = 8.dp).background(surface, RoundedCornerShape(12.dp))
+        .padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        LobsterIcon(LobsterIconName.AlertCircle, 14.dp, tint = secondary)
+        Text(L10n.source(message), style = LobsterTypography.SecondaryBody, color = secondary,
+            modifier = Modifier.weight(1f, fill = false).padding(start = 7.dp, end = 2.dp, top = 8.dp, bottom = 8.dp))
+        IconButton(onClick = retry, enabled = enabled, modifier = Modifier.size(48.dp)) {
+            LobsterIcon(LobsterIconName.Refresh, 16.dp, contentDescription = L10n.source("重新加载"),
+                tint = if (enabled) MaterialTheme.colorScheme.onSurface else secondary)
+        }
+    }
+}
+
 /** Match iOS pendingCommand: a leading card, orange failures and retained draft text. */
 @Composable
 internal fun RemotePendingSendNotice(pending: RemotePendingSend, statusText: String) {
@@ -70,6 +87,7 @@ internal fun RemoteConversationStatusNotice(
     actionTitle: String? = null,
     action: (() -> Unit)? = null,
     informational: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val dark = isLobsterInDarkTheme()
     val warning = if (dark) LobsterColors.DarkCatalogWarning else LobsterColors.CatalogWarning
@@ -88,7 +106,7 @@ internal fun RemoteConversationStatusNotice(
             }
         }
     }
-    Row(Modifier.fillMaxWidth().background(tint.copy(alpha = 0.035f), shape)
+    Row(modifier.fillMaxWidth().background(tint.copy(alpha = 0.035f), shape)
         .border(0.5.dp, tint.copy(alpha = 0.12f), shape)
         .padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -26,6 +26,19 @@ class ModelPickerPricingTest {
         assertNull(price("yd-fast", emptyList(), listOf(record("""{"modelId":"yd-fast","presetId":"ultimate","costMultiplier":1}"""))))
         assertNull(price("yd-fast", emptyList(), presets + presets))
     }
+    @Test fun promotionCanStandAloneAndMalformedTagsDoNotHidePrices() {
+        val model = record("""{"modelId":"m","customTag":{"text":" 限时6折 ","textEn":"40% off"}}""")
+        val promotion = price("m", listOf(model))!!
+        assertTrue(promotion.hasBadges)
+        assertEquals("限时6折", promotion.customTag?.text)
+        assertEquals("40% off", promotion.customTag?.textEn)
+        for (tag in listOf("null", """{"text":42}""", """{"text":" "}""")) {
+            val malformed = record("""{"modelId":"m","costMultiplier":1,"customTag":$tag}""")
+            val metadata = price("m", listOf(malformed))!!
+            assertFalse(metadata.hasBadges)
+            assertEquals("x1.00", metadata.label)
+        }
+    }
     @Test fun invalidAndExpiredPricesAreNotInvented() {
         for (rate in listOf("null", "-1", "0", "\"invalid\"")) {
             assertNull(price("m", listOf(record("""{"modelId":"m","costMultiplier":$rate}""")))?.label)

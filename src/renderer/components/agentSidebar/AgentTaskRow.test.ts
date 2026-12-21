@@ -159,3 +159,17 @@ test('pin action renders on the right action slot instead of the left indent gut
   expect(pinnedHtml).toContain('fill="currentColor"');
   expect(pinnedHtml).toContain('Pinned top task');
 });
+
+test('forked task rows omit fork icons and preserve trailing numbered suffixes on truncation', () => {
+  const html = renderTask(false, {
+    title: '嗯，出的时候吧，然后随着大模型能力的那个突破 (1)',
+    parentSessionId: 'parent-1',
+    parentSessionTitle: '嗯，出的时候吧，然后随着大模型能力的那个突破',
+    isForkedTask: true,
+  });
+
+  expect(html).not.toContain('role="img"');
+  expect(html).not.toContain('分叉自');
+  expect(html).toContain('<span class="min-w-0 truncate">嗯，出的时候吧，然后随着大模型能力的那个突破</span>');
+  expect(html).toContain('<span class="shrink-0 whitespace-pre"> (1)</span>');
+});

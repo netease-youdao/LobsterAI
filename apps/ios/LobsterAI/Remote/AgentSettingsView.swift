@@ -292,7 +292,8 @@ struct AgentSettingsView: View {
                 )
             }
         }
-        guard let entry = catalogEntry else { return nil }
+        // The catalog can still describe the model from before the confirmed save.
+        guard store.refreshingSavedSection != .model, let entry = catalogEntry else { return nil }
         if let ref = entry.defaultInput?.modelRef, let version = entry.defaultInput?.modelVersion,
            let matched = models.first(where: { $0.modelRef == ref && $0.version == version }) {
             return AgentSettingsModelPreview(
@@ -383,7 +384,7 @@ struct AgentSettingsView: View {
                                 icon: .model,
                                 title: L10n.source("默认模型"),
                                 subtitle: modelRowSubtitle,
-                                isBusy: directLaunchSection == .model && store.isLoading
+                                isBusy: store.isLoading && (directLaunchSection == .model || store.refreshingSavedSection == .model)
                             ) {
                                 modelRowTrailing
                             }
@@ -393,7 +394,7 @@ struct AgentSettingsView: View {
                                 icon: .users,
                                 title: L10n.source("协作成员"),
                                 subtitle: L10n.source("允许参与协作的其他助手"),
-                                isBusy: directLaunchSection == .collaboration && store.isLoading
+                                isBusy: store.isLoading && (directLaunchSection == .collaboration || store.refreshingSavedSection == .collaboration)
                             ) {
                                 collaborationRowTrailing
                             }
@@ -551,7 +552,13 @@ struct AgentSettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
-                    if store.saveNeedsCheck {
+                    if store.canRetrySavedRefresh, let message = store.message {
+                        Text(message)
+                            .lobsterFont(.secondaryBody)
+                            .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if store.canRetrySavedRefresh || store.saveNeedsCheck {
                         Button(action: retryLastDirectSection) {
                             Text(L10n.source("重新检查"))
                                 .lobsterFont(size: 14, weight: .semibold)
@@ -800,7 +807,7 @@ struct AgentSettingsView: View {
                                     .frame(minHeight: 44)
                             }
                         }
-                        if store.isSaving {
+                        if store.savingSection == section {
                             HStack(spacing: 12) {
                                 LobsterActivityIndicator()
                                 Text(L10n.source("正在等待电脑确认保存…")).lobsterFont(.secondaryBody)
@@ -1027,8 +1034,12 @@ struct AgentSettingsView: View {
     }
 
     private func retryLastDirectSection() {
-        guard let target = lastDirectSection ?? section else { return }
+        guard let target = store.refreshingSavedSection ?? lastDirectSection ?? section else { return }
         AppAnalytics.record(.agentSettings, [.operation: "refresh", .section: target.rawValue])
+        if store.canRetrySavedRefresh {
+            store.retrySavedRefresh()
+            return
+        }
         directLaunchSection = target
         section = target
         load(target, bypassCache: true)

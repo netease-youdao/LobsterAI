@@ -203,3 +203,25 @@ describe('availability health uses current persisted evidence without no-op writ
     expect(availabilitySourceHealth(f.store, 'scope', 's')).toEqual({ pending: 1, oldest: 2, unavailable: false, desktopOnly: false });
   });
 });
+
+describe('hot-path SQLite index query plans', () => {
+  it('uses idx_cowork_messages_session_sequence for recent live message scans without temp B-tree sorting', () => {
+    const f = fixture();
+    for (let i = 1; i <= 10; i++) f.add(`m-${i}`, 'assistant', {}, i);
+    const plan = (f.db.prepare(
+      'EXPLAIN QUERY PLAN SELECT id,type,sequence,metadata FROM cowork_messages WHERE session_id=? ORDER BY sequence DESC LIMIT 64',
+    ).all('s') as Array<{ detail: string }>).map(row => row.detail).join(' | ');
+    expect(plan).toContain('idx_cowork_messages_session_sequence');
+    expect(plan).not.toContain('TEMP B-TREE');
+  });
+
+  it('uses idx_cowork_session_ownership_owner for confirmed owner session lookups', () => {
+    const f = fixture();
+    const plan = (f.db.prepare(
+      `EXPLAIN QUERY PLAN SELECT s.local_id FROM remote_sync s
+       JOIN cowork_session_ownership o ON o.session_id=s.local_id
+       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`,
+    ).all(owner.userId, owner.scopeKey) as Array<{ detail: string }>).map(row => row.detail).join(' | ');
+    expect(plan).toContain('idx_cowork_session_ownership_owner');
+  });
+});

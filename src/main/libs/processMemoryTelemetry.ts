@@ -2,6 +2,8 @@
 // processes, and the bundled DSH host runtime. Pure formatting helpers live
 // alongside the monitor so Vitest can test them without importing Electron.
 
+import * as v8 from 'node:v8';
+
 import { LogReporterAction } from '../../shared/analytics/constants';
 import type { MainLogEventParams } from './mainLogReporter';
 import type { ProcessTreeMemory } from './processTreeMemory';
@@ -52,14 +54,35 @@ export interface ProcessMemoryGroupSummary {
   workingSetMb: number;
 }
 
+export interface TopProcessMemoryEntry {
+  pid: number;
+  type: string;
+  workingSetMb: number;
+  privateMb: number | null;
+}
+
+export interface MainHeapDiagnosticSummary {
+  heapLimitMb: number;
+  mallocedMb: number;
+  peakMallocedMb: number;
+  oldSpaceUsedMb: number | null;
+  largeObjectSpaceUsedMb: number | null;
+  codeSpaceUsedMb: number | null;
+}
+
 export interface ProcessMemorySnapshot {
   totalProcesses: number;
   totalWorkingSetMb: number;
   combinedWorkingSetMb: number;
   byType: Record<string, ProcessMemoryGroupSummary>;
+  topProcesses?: TopProcessMemoryEntry[];
   mainRssMb: number;
+  mainHeapTotalMb: number;
   mainHeapUsedMb: number;
   mainExternalMb: number;
+  mainArrayBuffersMb: number;
+  mainHeapStats?: MainHeapDiagnosticSummary;
+  mainDiagnostics?: Record<string, number>;
   dsh?: {
     pid: number | null;
     rssMb: number | null;
@@ -85,6 +108,29 @@ const kbToMb = (kb: number | undefined): number => {
 };
 
 const round1 = (value: number): number => Math.round(value * 10) / 10;
+
+const MAX_TOP_PROCESSES = 4;
+
+export function collectMainHeapDiagnostics(): MainHeapDiagnosticSummary | null {
+  try {
+    const stats = v8.getHeapStatistics();
+    const spaces = v8.getHeapSpaceStatistics();
+    const findSpaceMb = (name: string): number | null => {
+      const entry = spaces.find(space => space.space_name === name);
+      return entry ? bytesToMb(entry.space_used_size) : null;
+    };
+    return {
+      heapLimitMb: bytesToMb(stats.heap_size_limit) ?? 0,
+      mallocedMb: bytesToMb(stats.malloced_memory) ?? 0,
+      peakMallocedMb: bytesToMb(stats.peak_malloced_memory) ?? 0,
+      oldSpaceUsedMb: findSpaceMb('old_space'),
+      largeObjectSpaceUsedMb: findSpaceMb('large_object_space'),
+      codeSpaceUsedMb: findSpaceMb('code_space'),
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function resolveMemoryTelemetryIntervalMs(
   env: NodeJS.ProcessEnv = process.env,
@@ -149,21 +195,36 @@ export function isInTelemetrySample(
 export function summarizeProcessMemorySnapshot(input: {
   appMetrics: readonly AppMetricLike[];
   mainMemoryUsage: NodeJS.MemoryUsage;
+  mainHeapStats?: MainHeapDiagnosticSummary | null;
+  mainDiagnostics?: Record<string, number> | null;
   dshStats?: DshRuntimeMemoryStats | null;
   dshTree?: ProcessTreeMemory | null;
 }): ProcessMemorySnapshot {
   const byTypeRaw = new Map<string, { count: number; workingSetMb: number }>();
+  const topCandidates: TopProcessMemoryEntry[] = [];
   let totalWorkingSetMb = 0;
 
   for (const metric of input.appMetrics) {
     const type = metric.type || 'Other';
     const wsMb = kbToMb(metric.memory?.workingSetSize);
+    const privateKb = metric.memory?.privateBytes;
+    const privateMb = typeof privateKb === 'number' && Number.isFinite(privateKb) && privateKb >= 0
+      ? round1(privateKb / 1024)
+      : null;
     totalWorkingSetMb += wsMb;
     const entry = byTypeRaw.get(type) ?? { count: 0, workingSetMb: 0 };
     entry.count += 1;
     entry.workingSetMb += wsMb;
     byTypeRaw.set(type, entry);
+    topCandidates.push({
+      pid: metric.pid,
+      type,
+      workingSetMb: round1(wsMb),
+      privateMb,
+    });
   }
+  topCandidates.sort((a, b) => b.workingSetMb - a.workingSetMb);
+  const topProcesses = topCandidates.slice(0, MAX_TOP_PROCESSES);
 
   const byType: Record<string, ProcessMemoryGroupSummary> = {};
   for (const [type, summary] of byTypeRaw.entries()) {
@@ -190,14 +251,20 @@ export function summarizeProcessMemorySnapshot(input: {
 
   const hostAlreadyCounted = input.appMetrics.some(metric => metric.pid === dsh?.pid);
   const additionalMb = bytesToMb(input.dshTree?.additionalRssBytes) ?? (hostAlreadyCounted ? 0 : dsh?.rssMb ?? 0);
+  const hasDiagnostics = input.mainDiagnostics && Object.keys(input.mainDiagnostics).length > 0;
   return {
     totalProcesses: input.appMetrics.length,
     totalWorkingSetMb: round1(totalWorkingSetMb),
     combinedWorkingSetMb: round1(totalWorkingSetMb + additionalMb),
     byType,
+    ...(topProcesses.length > 0 ? { topProcesses } : {}),
     mainRssMb: bytesToMb(input.mainMemoryUsage.rss) ?? 0,
+    mainHeapTotalMb: bytesToMb(input.mainMemoryUsage.heapTotal) ?? 0,
     mainHeapUsedMb: bytesToMb(input.mainMemoryUsage.heapUsed) ?? 0,
     mainExternalMb: bytesToMb(input.mainMemoryUsage.external) ?? 0,
+    mainArrayBuffersMb: bytesToMb(input.mainMemoryUsage.arrayBuffers) ?? 0,
+    ...(input.mainHeapStats ? { mainHeapStats: input.mainHeapStats } : {}),
+    ...(hasDiagnostics ? { mainDiagnostics: input.mainDiagnostics! } : {}),
     ...(dsh ? { dsh } : {}),
   };
 }
@@ -210,6 +277,7 @@ export function formatMemoryTelemetryLine(
   const gpu = snapshot.byType.GPU;
   const browser = snapshot.byType.Browser;
   const utility = snapshot.byType.Utility;
+  const isDiagnostic = trigger !== MemoryTelemetryTrigger.Periodic;
 
   const parts = [
     `[MemoryTelemetry] trigger=${trigger}`,
@@ -218,6 +286,9 @@ export function formatMemoryTelemetryLine(
     `procs=${snapshot.totalProcesses}`,
     `mainRssMb=${snapshot.mainRssMb}`,
     `mainHeapMb=${snapshot.mainHeapUsedMb}`,
+    `mainHeapTotalMb=${snapshot.mainHeapTotalMb}`,
+    `mainExternalMb=${snapshot.mainExternalMb}`,
+    `mainArrayBuffersMb=${snapshot.mainArrayBuffersMb}`,
     `browserWsMb=${browser?.workingSetMb ?? 0}`,
     `tabCount=${tab?.count ?? 0}`,
     `tabWsMb=${tab?.workingSetMb ?? 0}`,
@@ -225,6 +296,27 @@ export function formatMemoryTelemetryLine(
   ];
   if (utility) {
     parts.push(`utilityCount=${utility.count}`, `utilityWsMb=${utility.workingSetMb}`);
+  }
+  if (isDiagnostic && snapshot.mainHeapStats) {
+    const heap = snapshot.mainHeapStats;
+    parts.push(
+      `mainHeapLimitMb=${heap.heapLimitMb}`,
+      `mainMallocMb=${heap.mallocedMb}`,
+      `mainOldSpaceMb=${heap.oldSpaceUsedMb ?? 'unknown'}`,
+      `mainLargeObjMb=${heap.largeObjectSpaceUsedMb ?? 'unknown'}`,
+    );
+  }
+  if (isDiagnostic && snapshot.topProcesses?.length) {
+    const formattedTop = snapshot.topProcesses
+      .map(proc => `${proc.type}(${proc.pid}):${proc.workingSetMb}MB${proc.privateMb !== null ? `/priv=${proc.privateMb}MB` : ''}`)
+      .join(',');
+    parts.push(`topProcs=${formattedTop}`);
+  }
+  if (isDiagnostic && snapshot.mainDiagnostics) {
+    const entries = Object.entries(snapshot.mainDiagnostics);
+    if (entries.length > 0) {
+      parts.push(`mainDiag=${entries.map(([key, value]) => `${key}=${value}`).join(',')}`);
+    }
   }
   if (snapshot.dsh) {
     parts.push(
@@ -250,10 +342,13 @@ export function formatMemoryTelemetryLine(
 export interface ProcessMemoryMonitorDeps {
   getAppMetrics: () => readonly AppMetricLike[];
   getMainMemoryUsage?: () => NodeJS.MemoryUsage;
+  getMainHeapDiagnostics?: () => MainHeapDiagnosticSummary | null;
+  getMainDiagnostics?: () => Record<string, number> | null;
   getDshMemoryStats?: () => Promise<DshRuntimeMemoryStats | null>;
   getDshTreeMemory?: (pid: number, appPids: ReadonlySet<number>) => Promise<ProcessTreeMemory | null>;
   getSampleKey?: () => string | null | undefined;
   report?: (event: MainLogEventParams) => Promise<boolean>;
+  onHighWatermark?: (snapshot: ProcessMemorySnapshot) => void;
   logInfo?: (line: string) => void;
   logWarn?: (line: string) => void;
   intervalMs?: number;
@@ -281,6 +376,7 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
   const remotePeriodicSampleRate = deps.remotePeriodicSampleRate ?? resolveRemotePeriodicSampleRate();
   const dshTreePollIntervalMs = deps.dshTreePollIntervalMs ?? DEFAULT_DSH_TREE_POLL_INTERVAL_MS;
   const getMainMemoryUsage = deps.getMainMemoryUsage ?? (() => process.memoryUsage());
+  const getMainHeapDiagnostics = deps.getMainHeapDiagnostics ?? collectMainHeapDiagnostics;
   const logInfo = deps.logInfo ?? ((line: string) => console.log(line));
   const logWarn = deps.logWarn ?? ((line: string) => console.warn(line));
   const now = deps.now ?? (() => Date.now());
@@ -335,7 +431,7 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
             new Set(appMetrics.map(metric => metric.pid)),
           ).catch((): null => null);
         }
-        const snapshot = summarizeProcessMemorySnapshot({
+        let snapshot = summarizeProcessMemorySnapshot({
           appMetrics,
           mainMemoryUsage,
           dshStats,
@@ -351,9 +447,29 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
           lastHighWatermarkLogAt = currentNow;
           effectiveTrigger = MemoryTelemetryTrigger.HighWatermark;
         }
+        if (effectiveTrigger !== MemoryTelemetryTrigger.Periodic) {
+          let mainHeapStats: MainHeapDiagnosticSummary | null = null;
+          let mainDiagnostics: Record<string, number> | null = null;
+          try { mainHeapStats = getMainHeapDiagnostics(); } catch { mainHeapStats = null; }
+          try { mainDiagnostics = deps.getMainDiagnostics?.() ?? null; } catch { mainDiagnostics = null; }
+          if (mainHeapStats || (mainDiagnostics && Object.keys(mainDiagnostics).length > 0)) {
+            snapshot = {
+              ...snapshot,
+              ...(mainHeapStats ? { mainHeapStats } : {}),
+              ...(mainDiagnostics && Object.keys(mainDiagnostics).length > 0 ? { mainDiagnostics } : {}),
+            };
+          }
+        }
         const log = effectiveTrigger === MemoryTelemetryTrigger.HighWatermark || effectiveTrigger === MemoryTelemetryTrigger.DshMuxDisconnect
           ? logWarn : logInfo;
         log(formatMemoryTelemetryLine(effectiveTrigger, snapshot));
+        if (effectiveTrigger === MemoryTelemetryTrigger.HighWatermark && deps.onHighWatermark) {
+          try {
+            deps.onHighWatermark(snapshot);
+          } catch (error) {
+            logWarn(`[MemoryTelemetry] high-watermark hook failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
 
         const shouldReportRemote = (() => {
           if (!deps.report) return false;
@@ -386,7 +502,15 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
             electron_ws_mb: snapshot.totalWorkingSetMb,
             combined_ws_mb: snapshot.combinedWorkingSetMb,
             main_rss_mb: snapshot.mainRssMb,
+            main_heap_total_mb: snapshot.mainHeapTotalMb,
             main_heap_mb: snapshot.mainHeapUsedMb,
+            main_external_mb: snapshot.mainExternalMb,
+            main_array_buffers_mb: snapshot.mainArrayBuffersMb,
+            ...(snapshot.mainHeapStats ? {
+              main_malloc_mb: snapshot.mainHeapStats.mallocedMb,
+              main_old_space_mb: snapshot.mainHeapStats.oldSpaceUsedMb,
+              main_large_obj_mb: snapshot.mainHeapStats.largeObjectSpaceUsedMb,
+            } : {}),
             browser_ws_mb: snapshot.byType.Browser?.workingSetMb ?? 0,
             tab_count: snapshot.byType.Tab?.count ?? 0,
             tab_ws_mb: snapshot.byType.Tab?.workingSetMb ?? 0,

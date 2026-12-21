@@ -1,18 +1,25 @@
-import { ipcMain } from 'electron';
+import { ipcMain, type WebContents } from 'electron';
 
 import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
   PayloadKind as STPayloadKind,
+  type ScheduledTaskRetentionPolicy,
   SessionTarget as STSessionTarget,
 } from '../../../scheduledTask/constants';
+import { isScheduledTaskRetentionPolicy } from '../../../scheduledTask/retention';
 import type {
+  DeleteScheduledTaskOptions,
   RunFilter,
+  RunFollowUpRequest,
   ScheduledRunSessionRequest,
   ScheduledTask,
   ScheduledTaskDelivery,
   ScheduledTaskInput,
   ScheduledTaskPayload,
+  ScheduledTaskRetentionSettings,
+  ScheduledTaskStorageCleanResult,
+  ScheduledTaskStorageSummary,
 } from '../../../scheduledTask/types';
 import { AgentId } from '../../../shared/agent/constants';
 import { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
@@ -28,6 +35,8 @@ import {
   PlatformRegistry,
 } from '../../../shared/platform';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
+import { type FollowUpDeps, resolveRunFollowUp } from '../../remote/automationFollowUp';
+import { mainWindowHandler } from '../mainWindowIpc';
 import type { CronJobServiceFacade } from './cronJobServiceManager';
 import {
   dedupeConversationMappings,
@@ -132,7 +141,17 @@ export interface ScheduledTaskHandlerDeps {
       coworkSessionId: string,
     ) => Promise<void>;
   } | null;
+  followUp?: FollowUpDeps & { sender(): WebContents | undefined };
   canViewSession?: (sessionId: string) => boolean;
+  findScheduledTaskSessionId?: (taskId: string) => string | null;
+  findDeletableScheduledTaskSessionIds?: (taskId: string) => string[];
+  deleteScheduledTaskSessions?: (sessionIds: string[]) => Promise<number>;
+  storage?: {
+    getSummary: () => ScheduledTaskStorageSummary;
+    clean: () => Promise<ScheduledTaskStorageCleanResult> | ScheduledTaskStorageCleanResult;
+    getRetentionPolicy: () => ScheduledTaskRetentionSettings;
+    setRetentionPolicy: (policy: ScheduledTaskRetentionPolicy) => ScheduledTaskRetentionSettings;
+  };
   canUseImInstance?: (platform: string, instanceId?: string) => boolean;
   getCoworkSessionTitle: (sessionId: string) => string | null;
   getCoworkSession?: (sessionId: string, runId?: string) => unknown | null;
@@ -361,11 +380,24 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
     }
   });
 
-  ipcMain.handle(ScheduledTaskIpc.Delete, async (_event, id: string) => {
+  ipcMain.handle(ScheduledTaskIpc.Delete, async (_event, id: string, options?: DeleteScheduledTaskOptions) => {
     if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
+      const shouldDeleteSessions = options?.deleteSessions === true;
+      const existing = shouldDeleteSessions ? await getCronJobService().getJob(id) : null;
+      const sessionIds = existing && deps.findDeletableScheduledTaskSessionIds
+        ? deps.findDeletableScheduledTaskSessionIds(id)
+        : [];
       await getCronJobService().removeJob(id);
-      return { success: true, result: true };
+      let deletedSessionsCount = 0;
+      if (shouldDeleteSessions && sessionIds.length > 0 && deps.deleteScheduledTaskSessions) {
+        try {
+          deletedSessionsCount = await deps.deleteScheduledTaskSessions(sessionIds);
+        } catch (sessionError) {
+          console.warn(`[IPC] Failed to delete associated sessions for scheduled task ${id}:`, sessionError);
+        }
+      }
+      return { success: true, result: true, deletedSessionsCount };
     } catch (error) {
       return {
         success: false,
@@ -445,6 +477,63 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
     }
   });
 
+  const followUp = deps.followUp;
+  if (followUp) {
+    mainWindowHandler(followUp.sender)(ScheduledTaskIpc.RunFollowUp, async (_event, input: RunFollowUpRequest) => {
+      if (isAuthGateBlocked?.()) return null;
+      try { return await resolveRunFollowUp(followUp, input); }
+      catch { return { pending: true }; }
+    });
+    const storage = deps.storage;
+    if (storage) {
+      const register = mainWindowHandler(followUp.sender);
+      register(ScheduledTaskIpc.GetStorageSummary, () => {
+        if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
+        try {
+          return { success: true, summary: storage.getSummary() };
+        } catch (error) {
+          return { success: false, error: error instanceof Error ? error.message : 'Failed to inspect storage' };
+        }
+      });
+      let cleanInFlight: Promise<ScheduledTaskStorageCleanResult> | null = null;
+      register(ScheduledTaskIpc.CleanStorage, async () => {
+        if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
+        try {
+          if (!cleanInFlight) {
+            cleanInFlight = Promise.resolve(storage.clean()).finally(() => {
+              cleanInFlight = null;
+            });
+          }
+          return { success: true, ...(await cleanInFlight) };
+        } catch (error) {
+          return { success: false, error: error instanceof Error ? error.message : 'Failed to clean storage' };
+        }
+      });
+      register(ScheduledTaskIpc.GetRetentionPolicy, () => {
+        if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
+        try {
+          return { success: true, settings: storage.getRetentionPolicy() };
+        } catch (error) {
+          return { success: false, error: error instanceof Error ? error.message : 'Failed to read retention policy' };
+        }
+      });
+      register(ScheduledTaskIpc.SetRetentionPolicy, (_event, policy: unknown) => {
+        if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
+        if (!isScheduledTaskRetentionPolicy(policy)) {
+          return { success: false, error: 'Invalid retention policy' };
+        }
+        try {
+          return { success: true, settings: storage.setRetentionPolicy(policy) };
+        } catch (error) {
+          return { success: false, error: error instanceof Error ? error.message : 'Failed to update retention policy' };
+        }
+      });
+    }
+  }
+
+  ipcMain.handle(ScheduledTaskIpc.RunNotices, (_event, readIds?: string[]) =>
+    getCronJobService().runNotices(Array.isArray(readIds) ? readIds : []));
+
   ipcMain.handle(
     ScheduledTaskIpc.ListAllRuns,
     async (_event, limit?: number, offset?: number, filter?: RunFilter) => {
@@ -464,7 +553,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
     ScheduledTaskIpc.ResolveSession,
     async (_event, input: string | ScheduledRunSessionRequest) => {
       try {
-        const sessionId = typeof input === 'string' ? input : (input.sessionId ?? input.sessionKey ?? null);
+        const explicitSessionId = typeof input === 'string' ? input : (input.sessionId ?? input.sessionKey ?? null);
+        const taskId = typeof input === 'object' && typeof input.taskId === 'string' ? input.taskId.trim() : '';
+        const sessionId = explicitSessionId || (taskId ? deps.findScheduledTaskSessionId?.(taskId) ?? null : null);
         if (!sessionId || !getCoworkSession || deps.canViewSession?.(sessionId) === false) return { success: true, session: null };
         const runId = typeof input === 'object' && input.sessionId ? input.runId : undefined;
         const session = getCoworkSession(sessionId, runId);

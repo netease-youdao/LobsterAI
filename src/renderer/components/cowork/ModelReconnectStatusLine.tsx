@@ -1,4 +1,4 @@
-import { SignalSlashIcon, WifiIcon } from '@heroicons/react/24/outline';
+import { ServerStackIcon, SignalSlashIcon, WifiIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
 import { ModelReconnectStatus } from '../../../common/coworkSystemMessages';
@@ -8,10 +8,11 @@ import { ModelReconnectStatus } from '../../../common/coworkSystemMessages';
  * reconnect attempt while the runtime retries, then how it ended. Styled like
  * an activity step line so it reads as part of the turn's process.
  */
-const ModelReconnectStatusLine: React.FC<{ label: string; status: unknown }> = ({ label, status }) => {
+const ModelReconnectStatusLine: React.FC<{ label: string; status: unknown; gateway?: boolean }> = ({ label, status, gateway }) => {
   const isRetrying = status === ModelReconnectStatus.Retrying;
   const isFailed = status === ModelReconnectStatus.Failed;
-  const Icon = isFailed ? SignalSlashIcon : WifiIcon;
+  const Icon = gateway ? ServerStackIcon : isFailed ? SignalSlashIcon : WifiIcon;
+  const labelClass = gateway ? 'min-w-0 whitespace-normal' : 'min-w-0 truncate';
   return (
     <div
       className="flex max-w-full items-center gap-1.5 py-0.5 text-sm text-muted"
@@ -24,9 +25,9 @@ const ModelReconnectStatusLine: React.FC<{ label: string; status: unknown }> = (
       </span>
       {/* Separate elements so a settled row does not fade in from the shimmer. */}
       {isRetrying ? (
-        <span key="live" className="shimmer-text min-w-0 truncate">{label}</span>
+        <span key="live" className={`shimmer-text ${labelClass}`}>{label}</span>
       ) : (
-        <span key="settled" className="min-w-0 truncate">{label}</span>
+        <span key="settled" className={labelClass}>{label}</span>
       )}
     </div>
   );

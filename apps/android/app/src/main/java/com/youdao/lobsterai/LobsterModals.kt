@@ -155,7 +155,9 @@ internal fun LobsterDialog(
 internal fun LobsterFullScreenDialog(onDismissRequest: () -> Unit, revealBehind: Boolean = false,
     backgroundColor: Color = MaterialTheme.colorScheme.background, dimAmount: Float = 0f, content: @Composable () -> Unit) {
     val dark = isLobsterInDarkTheme()
-    LobsterDialog(onDismissRequest, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false), dimAmount = dimAmount) {
+    // Measure against the MATCH_PARENT window below. Compose 1.7's non-default width
+    // path caps height at screenHeightDp, which excludes system bars on older Android.
+    LobsterDialog(onDismissRequest, DialogProperties(decorFitsSystemWindows = false), dimAmount = dimAmount) {
         val dialogView = LocalView.current
         val surfaceColor = if (revealBehind) android.graphics.Color.TRANSPARENT else backgroundColor.toArgb()
         DisposableEffect(dialogView, dark, surfaceColor, dimAmount) {
@@ -387,14 +389,17 @@ internal fun LobsterNoticeDialog(title: String, message: String, confirmTitle: S
 @Composable
 internal fun LobsterCompactConfirmationDialog(title: String, cancelTitle: String, confirmTitle: String,
     onCancel: () -> Unit, onConfirm: () -> Unit, confirmEnabled: Boolean = true, dismissOnClickOutside: Boolean = true,
-    confirmDestructive: Boolean = false, message: @Composable () -> Unit) {
+    confirmDestructive: Boolean = false, header: (@Composable () -> Unit)? = null,
+    titleAlignment: TextAlign = TextAlign.Center,
+    message: @Composable () -> Unit) {
     LobsterCenteredDialog(onCancel, PaddingValues(24.dp), dismissOnClickOutside = dismissOnClickOutside) {
         val height = maxHeight
         val horizontal = maxWidth >= 302.dp && LocalDensity.current.fontScale < 1.4f
         ModalCard(Modifier.widthIn(max = 340.dp).fillMaxWidth().heightIn(max = height)) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text(title, Modifier.fillMaxWidth().semantics { heading() }, textAlign = TextAlign.Center,
+                header?.invoke()
+                Text(title, Modifier.fillMaxWidth().semantics { heading() }, textAlign = titleAlignment,
                     style = LobsterTypography.NavigationTitle,
                     color = if (isLobsterInDarkTheme()) LobsterColors.DarkTitleText else LobsterColors.TitleText)
                 message()

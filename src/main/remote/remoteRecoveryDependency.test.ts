@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { isRecoveryDependencyFailure,RemoteRecoveryDependency } from './remoteRecoveryDependency';
 const context = { owner: { userId: 'owner', scopeKey: 'personal' }, target: 'target', deviceId: 'device' };
@@ -33,5 +33,31 @@ describe('persistent shared transport recovery evidence', () => {
     expect(isRecoveryDependencyFailure({ code: 47019, httpStatus: 400 })).toBe(false);
     expect(isRecoveryDependencyFailure(new TypeError('fetch failed'))).toBe(true);
     expect(isRecoveryDependencyFailure({ code: 503, httpStatus: 503 })).toBe(true);
+  });
+  it('reuses cached statements and epoch reads while observing external updates and rolled-back transactions', () => {
+    const { db, proof } = fixture();
+    expect(proof.epoch(context)).toBe(0);
+    const prepare = vi.spyOn(db, 'prepare');
+    try {
+      for (let i = 0; i < 100; i++) expect(proof.epoch(context)).toBe(0);
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(proof.observe(context, false)).toBe(false);
+    expect(proof.observe(context, true)).toBe(true);
+    expect(proof.epoch(context)).toBe(1);
+
+    // Rolled-back writes inside a transaction must never poison the cache.
+    expect(() => db.transaction(() => {
+      db.prepare('UPDATE remote_state SET value=?').run(JSON.stringify({ version: 1, epoch: 99, unavailable: false }));
+      expect(proof.epoch(context)).toBe(99);
+      throw new Error('rollback');
+    })()).toThrow('rollback');
+    expect(proof.epoch(context)).toBe(1);
+
+    // Direct SQL mutations immediately invalidate the cache.
+    db.prepare('UPDATE remote_state SET value=?').run(JSON.stringify({ version: 1, epoch: 5, unavailable: false }));
+    expect(proof.epoch(context)).toBe(5);
   });
 });

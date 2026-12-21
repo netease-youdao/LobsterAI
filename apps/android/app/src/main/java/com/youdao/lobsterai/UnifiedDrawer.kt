@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -34,15 +35,16 @@ internal data class DrawerSourceFilter(val source: TaskSource = TaskSource.ALL, 
 
 @Composable
 internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<RemoteDesktop>, hasCloud: Boolean,
-    agent: String?, agentDevice: RemoteDesktop?, directory: (() -> Unit)?, selectAgentDevice: (String) -> Unit, change: (DrawerSourceFilter) -> Unit) {
+    agent: String?, directory: (() -> Unit)?, change: (DrawerSourceFilter) -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    val filtered = filter.source != TaskSource.ALL || agent != null
+    val standaloneAgent = agent.takeIf { directory == null }
+    val filtered = filter.source != TaskSource.ALL || standaloneAgent != null
     val colors = drawerPalette()
     val view = LocalView.current
     val deviceName = devices.find { it.id == filter.deviceId }?.displayName?.compactDrawerDeviceName()
     val showsFilter = (devices.isNotEmpty() && hasCloud) || devices.size > 1
     val label = when {
-        agent != null -> agent
+        standaloneAgent != null -> standaloneAgent
         filter.source != TaskSource.DESKTOP -> L10n.source(filter.source.label)
         devices.size == 1 -> L10n.source("电脑")
         deviceName != null -> deviceName
@@ -61,27 +63,14 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
             Text(L10n.source("已筛选："), fontSize = 12.5.sp, color = colors.secondary)
             Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         } else Text(L10n.source("最近任务"), Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.secondary)
-        if (directory != null && filter.deviceId == null && devices.size > 1 && agentDevice != null) {
-            var deviceMenu by remember { mutableStateOf(false) }
-            Box {
-                Row(Modifier.widthIn(max = 112.dp).heightIn(min = 28.dp).homeClickable { deviceMenu = true },
-                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-                    Text(agentDevice.displayName.compactDrawerDeviceName(), Modifier.weight(1f, fill = false), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, color = colors.tertiary, style = LobsterTypography.Badge)
-                    LobsterIcon(LobsterIconName.ChevronsUpDown, 8.5.dp, tint = colors.tertiary)
-                }
-                DropdownMenu(deviceMenu, { deviceMenu = false }) {
-                    devices.forEach { device -> DropdownMenuItem(text = { Text(device.displayName.compactDrawerDeviceName()) },
-                        trailingIcon = { if (device.id == agentDevice.id) LobsterIcon(LobsterIconName.Check, 12.dp) },
-                        onClick = { deviceMenu = false; selectAgentDevice(device.id) }) }
-                }
-            }
-        }
         if (filtered && directory == null) Text(L10n.source("清除"), Modifier.homeClickable { change(DrawerSourceFilter()) }.padding(horizontal = 6.dp, vertical = 5.dp),
             style = LobsterTypography.Caption, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.secondary)
         if (showsFilter) Box {
             val description = L10n.source("筛选任务")
-            Box(Modifier.size(32.dp, 28.dp).semantics { contentDescription = description }.homeClickable {
+            Box(Modifier.size(32.dp, 28.dp).semantics {
+                contentDescription = description
+                if (directory != null && filtered) stateDescription = label
+            }.homeClickable {
                 LobsterHaptics.play(view, LobsterHaptics.Event.SelectionChanged)
                 menu = true
             }, contentAlignment = Alignment.CenterEnd) {
@@ -102,8 +91,8 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                     devices.forEach { add(DrawerSourceFilter(TaskSource.DESKTOP, it.id) to if (devices.size == 1) L10n.source("电脑") else it.displayName.compactDrawerDeviceName()) }
                 }
                 choices.forEach { (choice, title) ->
-                    val selected = choice == filter || (!hasCloud && filter.source == TaskSource.ALL &&
-                        choice == DrawerSourceFilter(TaskSource.DESKTOP))
+                    val resetsFilter = !hasCloud && choice.source == TaskSource.DESKTOP && choice.deviceId == null
+                    val selected = choice == filter || (resetsFilter && filter.source == TaskSource.ALL)
                     if (devices.size > 1 && choice.deviceId == devices.first().id) {
                         HorizontalDivider(Modifier.padding(horizontal = 8.dp, vertical = 3.dp), thickness = .5.dp, color = colors.separator)
                     }
@@ -113,7 +102,7 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                         .background(if (selected) colors.selectedSurface else Color.Transparent, shape)
                         .clickable {
                             if (!selected) LobsterHaptics.play(view, LobsterHaptics.Event.SelectionChanged)
-                            change(choice)
+                            change(if (resetsFilter) DrawerSourceFilter() else choice)
                             menu = false
                         }.heightIn(min = if (LocalDensity.current.fontScale >= 1.5f) 44.dp else 38.dp)
                         .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
@@ -132,11 +121,6 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                 }
             }
         }
-    }
-    if (filtered && directory != null) Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), style = LobsterTypography.Caption)
-        Text(L10n.source("清除"), Modifier.homeClickable { change(DrawerSourceFilter()) }.padding(horizontal = 6.dp, vertical = 5.dp),
-            style = LobsterTypography.Caption, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.secondary)
     }
 }
 
@@ -176,7 +160,7 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
         var denied by remember { mutableStateOf(false) }
         var loading by remember { mutableStateOf(false) }
         var retry by remember { mutableIntStateOf(0) }
-        var limit by remember { mutableIntStateOf(limitsByDevice[deviceId] ?: RemoteRecentSessionPolicy.LIMIT) }
+        var limit by remember { mutableIntStateOf(limitsByDevice[deviceId] ?: drawerPageSize) }
         var loadedLimit by remember { mutableIntStateOf(0) }
         var lastRevision by remember { mutableStateOf<Any?>(null) }
         LaunchedEffect(active, online, revision, retry, limit) {
@@ -229,11 +213,19 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
             .sortedByDescending { RemoteSessionReadState.instant(it.updatedAt) }.distinctBy { it.id }
         val visible = remoteRows.take(limit)
         val cloudRecords = ws?.tasks.orEmpty().associateBy { it.getString("id") }
-        val rows = mergeTaskSources(cloudRecords.values.map { it.cloudSummary() }, visible)
+        val merged = mergeTaskSources(cloudRecords.values.map { it.cloudSummary() }, visible)
         val now by drawerTimelineClock(active, visible, activities, pending)
         val cloudFailed = ws?.listError == true
         val desktopFailed = desktop && failed
-        val partial = filter.source == TaskSource.ALL && rows.isNotEmpty()
+        val cloudMore = ws?.cursor != null
+        val desktopMore = desktop && (remoteRows.size > limit || page.nextCursor != null)
+        val cloudTail = merged.lastOrNull { it.cloud && it.date != null }?.date
+        val desktopTail = merged.lastOrNull { !it.cloud && it.date != null }?.date
+        val partial = filter.source == TaskSource.ALL && merged.isNotEmpty()
+        val pages = nextTaskPages(cloudMore && !(partial && cloudFailed), cloudTail,
+            remoteRows.size > limit || (desktopMore && !(partial && desktopFailed)), desktopTail)
+        val rows = chronologicalDrawerRows(merged, cloudTail.takeIf { cloudMore && !cloudFailed },
+            desktopTail.takeIf { remoteRows.size > limit || (desktopMore && !desktopFailed) })
         if (partial && ws?.listError == true) TaskSyncNotice("云端任务暂未同步", ws.listBusy) { coroutine.launch { ws.retryList() } }
         if (partial && desktopFailed) TaskSyncNotice("电脑任务暂未同步", loading) { retry++ }
         DrawerDatedRows(rows, now, { it.session }, rowKey = { it.key }) { item ->
@@ -250,14 +242,12 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
             } else {
                 val loadingTask = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||
                     (activities[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(now.toEpochMilli())
-                DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, session.id == selectedRemote,
+                DrawerRecentTaskRow(session.displayTitle, session.id == selectedRemote,
                     completedUnread = session.id in unread, failedUnread = session.id in failedUnread,
                     loading = loadingTask, needsAttention = session.needsDrawerAttention, session = session, active = active,
                     source = TaskSource.DESKTOP.takeIf { showSource }) { openRemote(session) }
             }
         }
-        val pages = nextTaskPages(ws?.cursor != null, rows.lastOrNull { it.cloud }?.date,
-            desktop && (remoteRows.size > limit || page.nextCursor != null), rows.lastOrNull { !it.cloud }?.date)
         if (rows.isEmpty() && !pages.first && !pages.second) {
             when {
                 (loading && loadedLimit == 0) || (ws?.listBusy == true && !ws.tasksLoaded) -> Column(Modifier.fillMaxWidth().semantics {
@@ -299,7 +289,7 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
         }
         if (pages.first || pages.second) DrawerPageButton("显示更多", loading || ws?.listBusy == true) {
             if (pages.first) coroutine.launch { ws?.list(more = true) }
-            if (pages.second) limit += RemoteRecentSessionPolicy.LIMIT
+            if (pages.second) limit += drawerPageSize
         }
     }
 }

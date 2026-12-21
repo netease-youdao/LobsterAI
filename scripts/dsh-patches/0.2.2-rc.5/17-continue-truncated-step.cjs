@@ -14,14 +14,16 @@ function continueTruncatedStep(agent, decision, message, signal) {
     throw new LlmError('The continuation reached the output limit again without producing an answer.', 'LOBSTER_OUTPUT_NO_PROGRESS');
   }
 
-  agent.inject(createUserMessage({
+  const notice = createUserMessage({
     source: { kind: sourceKind, withoutText: !hasText },
     content: [{
       type: 'text',
       text: 'Your previous response reached its output limit. Continue the original task from the cutoff. '
         + 'Use existing results, avoid repeating text or completed actions, and give the answer or take the next concrete step.',
     }],
-  }));
+  });
+  appendLobsterContinuationContext(agent.session, 'plugin:lobsterai/passive-context', { id: notice.id, kind: sourceKind });
+  agent.inject(notice);
   return null;
 }
 
@@ -29,11 +31,13 @@ module.exports = {
   description: 'continue output-limited agent steps in the same cancellable turn',
   apply(root) {
     const file = path.join(root, 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js');
+    const importLine = 'import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session";';
     const before = 'if (finish.kind === "max-tokens") return { kind: "max-tokens" };';
     const after = 'if (finish.kind === "max-tokens") return continueTruncatedStep(this, decision, message, signal);';
     const source = fs.readFileSync(file, 'utf8');
-    if (source.includes(after) && source.includes(continueTruncatedStep.toString())) return;
+    if (source.includes(importLine) && source.includes(after) && source.includes(continueTruncatedStep.toString())) return;
     if (source.split(before).length !== 2) throw new Error('Pinned DSH max-tokens branch changed');
-    fs.writeFileSync(file, source.replace(before, after) + '\n' + continueTruncatedStep.toString() + '\n');
+    const prefix = source.includes(importLine) ? '' : `${importLine}\n`;
+    fs.writeFileSync(file, prefix + source.replace(before, after) + '\n' + continueTruncatedStep.toString() + '\n');
   },
 };

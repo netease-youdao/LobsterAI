@@ -439,6 +439,37 @@ final class RemoteStoreTests: XCTestCase {
         wait(for: [reset], timeout: 2)
     }
 
+    func testNewlyConfirmedHistoryCanReopenAnOverlappingWindowAndPreserveTiedAnchors() throws {
+        let original = try RemoteSessionModelsTests.snapshot().session
+        var body = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        body["historyCoverage"] = [
+            "state": "verified", "readSeq": original.latestSeq, "inventoryComplete": true,
+            "manifestVersion": String(repeating: "a", count: 64), "verifiedThrough": "4",
+            "messages": "4", "confirmedMessages": "4", "tools": "0", "confirmedTools": "0",
+            "desktopOnlyCount": "0", "gapCount": "0"
+        ] as [String: Any]
+        let session = try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: body))
+        let tied: RemoteMessageItem = .reference(RemoteMessageReference(type: "reference", messageId: "1",
+            ordinal: "1", displayOrdinal: "50", revision: "1", preview: "older"))
+        let previous = RemoteSessionCache(
+            session: original, messages: [tied, historyItem("50"), historyItem("52")], tools: [], approvals: [],
+            messageTombstones: [:], messagesBeforeCursor: nil, toolsNextCursor: nil,
+            approvalsNextCursor: nil, lastAppliedSeq: original.latestSeq, cacheGeneration: 1
+        )
+        var current = previous
+        current.session = session
+        current.messages = [historyItem("50"), historyItem("52")]
+        current.messagesBeforeCursor = "fresh-anchor"
+        current.retainEarlierHistory(from: previous)
+        XCTAssertEqual(current.messagesBeforeCursor, "fresh-anchor")
+        XCTAssertEqual(current.messages.map(\.id), ["1", "50", "52"])
+        let earlier = [historyItem("2"), tied, historyItem("50")]
+        current.messages = RemoteSessionMerge.messages(current.messages, incoming: earlier)
+        current.messages = RemoteSessionMerge.messages(current.messages, incoming: earlier)
+        XCTAssertEqual(current.messages.map(\.id), ["2", "1", "50", "52"])
+        XCTAssertFalse(try XCTUnwrap(session.historyCoverage).requiresEarlierRead(appliedSeq: original.latestSeq, loaded: current.messages.count))
+    }
+
     func testHistoryRetentionRepairsDisjointWindowAndRespectsCompleteSnapshot() throws {
         let session = try RemoteSessionModelsTests.snapshot().session
         let previous = RemoteSessionCache(

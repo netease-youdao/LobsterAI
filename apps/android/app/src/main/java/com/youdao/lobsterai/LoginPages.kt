@@ -1,6 +1,17 @@
 package com.youdao.lobsterai
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.animation.animateColorAsState
@@ -38,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -53,6 +65,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -71,14 +84,24 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigured: Boolean,
     configurationError: String?, onConsent: () -> Unit, onPrivacy: () -> Unit, onTerms: () -> Unit,
     onContinue: () -> Unit, onClose: () -> Unit,
     consentPrompt: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
-    language: AppLanguage = AppLanguage.SIMPLIFIED_CHINESE, allowsDismissal: Boolean = true) {
+    language: AppLanguage = AppLanguage.SIMPLIFIED_CHINESE, allowsDismissal: Boolean = true,
+    employeeLogo: Int? = null, waiting: Boolean = false, onEmployee: () -> Unit = {},
+    onCancelEmployee: () -> Unit = {},
+    employeeConsentTarget: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) }) {
     fun t(value: String) = L10n.source(value, language)
     var showConsent by consentPrompt
+    var methodsOpen by rememberSaveable { mutableStateOf(false) }
+    fun select(employee: Boolean) {
+        employeeConsentTarget.value = employee
+        if (!agreed || !policyConfigured) showConsent = true
+        else if (employee) onEmployee() else onContinue()
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
@@ -89,7 +112,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
         accessibility?.addTouchExplorationStateChangeListener(listener)
         onDispose { accessibility?.removeTouchExplorationStateChangeListener(listener) }
     }
-    val motionPaused = showConsent || touchExploration || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) || motionScale?.scaleFactor == 0f
+    val motionPaused = methodsOpen || showConsent || touchExploration || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) || motionScale?.scaleFactor == 0f
     var playedEntrance by rememberSaveable { mutableStateOf(false) }
     val playEntrance = remember { !playedEntrance && motionScale?.scaleFactor != 0f }
     LaunchedEffect(Unit) { playedEntrance = true }
@@ -120,7 +143,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
                 }
                 Column(Modifier.fillMaxWidth().loginEntrance(playEntrance, 14, 140), horizontalAlignment = Alignment.CenterHorizontally) {
                     Button(
-                        onClick = { if (!agreed || !policyConfigured) showConsent = true else onContinue() },
+                        onClick = { select(false) },
                         enabled = available,
                         shape = CircleShape,
                         modifier = Modifier.padding(horizontal = 24.dp).widthIn(max = 360.dp)
@@ -129,11 +152,19 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
                     ) {
                         Text(t("手机号登录"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
+                    if (employeeLogo != null) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(onClick = { methodsOpen = true }, enabled = available,
+                            modifier = Modifier.padding(horizontal = 24.dp).widthIn(max = 360.dp)
+                                .fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text(L10n.text("login.method.other", language), fontSize = 13.sp, color = LoginSecondary)
+                        }
+                    }
                     configurationError?.let {
                         Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp),
                             style = LobsterTypography.SecondaryBody)
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(if (employeeLogo == null) 14.dp else 4.dp))
                     Row(
                         Modifier.padding(horizontal = 16.dp).widthIn(max = 392.dp).padding(end = 20.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -207,6 +238,41 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
         if (allowsDismissal) LoginCloseButton(t("关闭"), onClose, modifier = Modifier.align(Alignment.TopEnd)
             .padding(top = 8.dp, end = 16.dp))
     }
+    if (methodsOpen && employeeLogo != null) {
+        val dark = isLobsterInDarkTheme()
+        val panel = if (dark) Color(0xFF161923) else Color.White
+        LobsterBottomSheet(onDismissRequest = { methodsOpen = false }, containerColor = panel,
+            modifier = Modifier.widthIn(max = 520.dp),
+            dragHandle = null, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp), scrimColor = Color.Black.copy(alpha = .36f)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, top = 24.dp, end = 20.dp, bottom = 32.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(L10n.text("login.method.other", language), Modifier.weight(1f).semantics { heading() }, color = LoginInk,
+                        fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { methodsOpen = false }) { Text(t("取消"), fontSize = 15.sp, color = LoginSecondary) }
+                }
+                Spacer(Modifier.height(12.dp))
+                val shape = RoundedCornerShape(18.dp)
+                Row(Modifier.fillMaxWidth().clip(shape)
+                    .background(if (dark) Color(0xFF1C202E) else Color(0xFFF6F7FA))
+                    .clickable(role = Role.Button) {
+                        methodsOpen = false
+                        if (waiting) onCancelEmployee() else select(true)
+                    }.heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (!waiting) Box(Modifier.size(40.dp).background(panel, RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center) {
+                        androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(employeeLogo),
+                            contentDescription = null, modifier = Modifier.size(22.dp))
+                    }
+                    Text(L10n.text(if (waiting) "login.employee.cancel" else "login.method.employee", language),
+                        Modifier.weight(1f), color = LoginInk, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    LobsterIcon(LobsterIconName.ChevronRight, 16.dp, tint = LoginSecondary)
+                }
+            }
+        }
+    }
     if (showConsent) {
         if (policyConfigured) LoginConsentDialog(
             available = available,
@@ -219,7 +285,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
                 if (showConsent && available) {
                     showConsent = false
                     if (!agreed) onConsent()
-                    onContinue()
+                    if (employeeConsentTarget.value && employeeLogo != null) onEmployee() else onContinue()
                 }
             },
         ) else LobsterAlertDialog(onDismissRequest = { showConsent = false },
@@ -394,26 +460,104 @@ private fun LoginCloseButton(label: String, onClick: () -> Unit, modifier: Modif
 }
 
 @Composable
-private fun LoginEntryFrame(onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxSize().loginBackground(welcome = false).safeDrawingPadding()) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) { LobsterBackIcon() }
-            Spacer(Modifier.weight(1f))
+private fun LoginEntryFrame(onBack: () -> Unit, overlay: @Composable () -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit) {
+    val focus = LocalFocusManager.current
+    // Only the form tracks the IME. The menu needs a stable viewport throughout the animation.
+    Box(Modifier.fillMaxSize().loginBackground(welcome = false)
+        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+        Column(Modifier.fillMaxSize().imePadding().pointerInput(focus) { detectTapGestures { focus.clearFocus() } }) {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) { LobsterBackIcon() }
+                Spacer(Modifier.weight(1f))
+            }
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(Modifier.widthIn(max = 360.dp).fillMaxWidth().padding(vertical = 24.dp), content = content)
+            }
         }
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            Column(Modifier.widthIn(max = 360.dp).fillMaxWidth().padding(vertical = 24.dp), content = content)
+        overlay()
+    }
+}
+
+@Composable
+private fun LoginRegionPicker(region: LoginPhoneRegion, enabled: Boolean, onOpen: () -> Unit) {
+    val style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum")
+    val measurer = rememberTextMeasurer()
+    val width = with(LocalDensity.current) { measurer.measure("+888", style).size.width.toDp() }
+    val label = L10n.source("选择国家或地区") + " " + L10n.source(region.label) + " +" + region.prefix
+    Row(Modifier.heightIn(min = 48.dp)
+        .clickable(interactionSource = null, indication = null, enabled = enabled, role = Role.Button, onClick = onOpen)
+        .semantics { contentDescription = label },
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text("+" + region.prefix, Modifier.width(width), style = style, color = LoginInk, maxLines = 1)
+        LobsterIcon(LobsterIconName.ChevronDown, 14.dp, tint = LoginInk)
+    }
+}
+
+@Composable
+private fun LoginRegionMenu(anchor: Rect, open: Boolean, region: LoginPhoneRegion,
+    onDismiss: () -> Unit, onSelect: (LoginPhoneRegion) -> Unit) {
+    var viewport by remember { mutableStateOf(Rect.Zero) }
+    BackHandler(enabled = open, onBack = onDismiss)
+    if (open) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onDismiss() } })
+    BoxWithConstraints(Modifier.fillMaxSize().padding(8.dp).onGloballyPositioned { viewport = it.boundsInRoot() }) {
+        if (viewport.isEmpty || anchor.isEmpty) return@BoxWithConstraints
+        val density = LocalDensity.current
+        val above = with(density) { (anchor.top - viewport.top).toDp() - 8.dp }
+        val below = with(density) { (viewport.bottom - anchor.bottom).toDp() - 8.dp }
+        val down = below >= 44.dp * LoginPhoneRegion.entries.size || below >= above
+        val available = (if (down) below else above).coerceIn(0.dp, maxHeight)
+        val width = minOf(230.dp, maxWidth)
+        val left = with(density) { (anchor.left - viewport.left).toDp().coerceIn(0.dp, maxWidth - width) }
+        val origin = TransformOrigin(0.2f, if (down) 0f else 1f)
+        androidx.compose.animation.AnimatedVisibility(visible = open,
+            modifier = Modifier.align(if (down) Alignment.TopStart else Alignment.BottomStart)
+                .offset(x = left, y = if (down) maxHeight - available else available - maxHeight)
+                .width(width).heightIn(max = available),
+            enter = fadeIn(tween(150)) + scaleIn(tween(320, easing = loginSpringCurve), 0.9f, origin),
+            exit = fadeOut(tween(150)) + scaleOut(tween(150), 0.95f, origin)) {
+            val start = with(density) { (44.dp * (region.ordinal + 1) - available).roundToPx().coerceAtLeast(0) }
+            Surface(shape = RoundedCornerShape(14.dp), color = loginFieldSurface(true), shadowElevation = 10.dp) {
+                Column(Modifier.verticalScroll(rememberScrollState(start))) {
+                    LoginPhoneRegion.entries.forEach { choice ->
+                        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                            .clickable(enabled = open, role = Role.Button) { onSelect(choice) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (choice == region) LobsterIcon(LobsterIconName.Check, 18.dp, tint = LoginInk)
+                            else Spacer(Modifier.size(18.dp))
+                            Text(L10n.source(choice.label) + " +" + choice.prefix, color = LoginInk,
+                                fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
 internal fun LoginPhonePage(phone: String, busy: Boolean, error: String?, onPhone: (String) -> Unit,
-    onSend: () -> Unit, onBack: () -> Unit) {
+    onSend: () -> Unit, onBack: () -> Unit, region: LoginPhoneRegion = LoginPhoneRegion.MAINLAND,
+    onRegion: (LoginPhoneRegion) -> Unit = {}) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
-    LoginEntryFrame(onBack) {
+    val focusManager = LocalFocusManager.current
+    fun focusPhone() {
+        focus.requestFocus()
+        keyboard?.show()
+    }
+    LaunchedEffect(Unit) { focusPhone() }
+    var anchor by remember { mutableStateOf(Rect.Zero) }
+    var menuOpen by remember { mutableStateOf(false) }
+    LoginEntryFrame(onBack, overlay = {
+        LoginRegionMenu(anchor, menuOpen && !busy, region, onDismiss = { menuOpen = false }) { choice ->
+            menuOpen = false
+            if (choice != region) onRegion(choice)
+            focusPhone()
+        }
+    }) {
         LoginBrandLogo(Modifier.size(38.dp))
         Spacer(Modifier.height(16.dp))
         Text(L10n.source("手机号登录"), fontSize = 26.sp, color = LoginInk, fontWeight = FontWeight.SemiBold)
@@ -424,29 +568,36 @@ internal fun LoginPhonePage(phone: String, busy: Boolean, error: String?, onPhon
         Spacer(Modifier.height(28.dp))
         var focused by remember { mutableStateOf(false) }
         val dark = isLobsterInDarkTheme()
-        val showClear = focused && phone.isNotEmpty() && !busy
+        val reserveClear = phone.isNotEmpty() && !busy
         val divider = loginDivider
         val shape = RoundedCornerShape(16.dp)
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).background(loginFieldSurface(focused), shape)
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).onGloballyPositioned { anchor = it.boundsInRoot() }
+            .background(loginFieldSurface(focused), shape)
             .border(if (focused) 1.5.dp else 1.dp, if (focused) LoginInk else divider, shape)
-            .clickable(interactionSource = null, indication = null, enabled = !busy) { focus.requestFocus(); keyboard?.show() }
-            .padding(start = 16.dp, end = if (showClear) 8.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
+            .clickable(interactionSource = null, indication = null, enabled = !busy) { focusPhone() }
+            .padding(start = 16.dp, end = if (reserveClear) 8.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("+86", fontSize = 17.sp, color = LoginInk, fontWeight = FontWeight.SemiBold)
+            LoginRegionPicker(region, !busy) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+                menuOpen = true
+            }
             Spacer(Modifier.size(.5.dp, 20.dp).background(divider))
-            BasicTextField(phone, onValueChange = { onPhone(it.filter { c -> c in '0'..'9' }.take(11)) },
-                modifier = Modifier.weight(1f).focusRequester(focus).onFocusChanged { focused = it.isFocused }
+            BasicTextField(phone, onValueChange = { region.editedNumber(phone, it)?.let(onPhone) },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused }
                     .semantics { contentDescription = L10n.source("手机号") },
                 enabled = !busy, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 textStyle = TextStyle(color = LoginInk, fontSize = 20.sp, fontWeight = FontWeight.Medium,
                     fontFeatureSettings = "tnum"), cursorBrush = SolidColor(LoginInk), decorationBox = { inner ->
-                    Box {
+                    Box(contentAlignment = Alignment.CenterStart) {
                         if (phone.isEmpty()) Text(L10n.source("请输入手机号"), fontSize = 17.sp,
                             color = if (dark) Color(0xFF687085) else Color(0xFF8A8F9E))
                         inner()
                     }
                 })
-            if (showClear) {
+            if (reserveClear && !focused) {
+                Spacer(Modifier.size(44.dp))
+            } else if (reserveClear) {
                 val clearLabel = L10n.source("清除")
                 val fieldColor = loginFieldSurface(focused)
                 IconButton(onClick = { onPhone(""); focus.requestFocus() },
@@ -464,7 +615,7 @@ internal fun LoginPhonePage(phone: String, busy: Boolean, error: String?, onPhon
             }
         }
         Spacer(Modifier.height(20.dp))
-        val valid = phone.length == 11 && phone.startsWith("1") && phone.all { it in '0'..'9' }
+        val valid = region.loginNumber(phone) != null
         Button(onClick = { keyboard?.hide(); onSend() }, enabled = valid && !busy,
             shape = CircleShape, contentPadding = PaddingValues(0.dp), modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)
                 .semantics { contentDescription = L10n.source("获取验证码") },
@@ -500,7 +651,7 @@ internal fun LoginCodePage(phone: String, code: String, busy: Boolean, seconds: 
     }
     LoginEntryFrame(onBack) {
         Text(L10n.source("输入6位验证码"), fontSize = 26.sp, color = LoginInk, fontWeight = FontWeight.SemiBold)
-        val formatted = if (phone.length == 11) "${phone.take(3)} ${phone.substring(3, 7)} ${phone.takeLast(4)}" else phone
+        val formatted = LoginPhoneRegion.displayNumber(phone)
         Text(if (L10n.languageTag.startsWith("en")) "Code sent to $formatted" else "验证码已发至 $formatted",
             Modifier.padding(top = 10.dp), fontSize = 14.sp, color = LoginSecondary, style = LobsterTypography.SecondaryBody)
         Spacer(Modifier.height(32.dp))

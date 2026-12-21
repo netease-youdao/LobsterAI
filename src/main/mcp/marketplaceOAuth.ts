@@ -1,26 +1,45 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { McpManagedProvider } from '../../shared/mcp/constants';
-import { getServerApiBaseUrl } from '../libs/endpoints';
+import {
+  getTdxMcpUrl,
+  McpManagedProvider,
+  TDX_MCP_PROD_URL,
+  TDX_MCP_TEST_URL,
+} from '../../shared/mcp/constants';
+import { getServerApiBaseUrl, isTestModeEnabled } from '../libs/endpoints';
 import type { McpOAuthClientCredentials, McpOAuthManager } from './mcpOAuthManager';
 
-export const TDX_RESOURCE = 'https://txmcp.tdx.com.cn:3001/txmcp';
+export const TDX_TEST_RESOURCE = TDX_MCP_TEST_URL;
+export const TDX_PROD_RESOURCE = TDX_MCP_PROD_URL;
+export const TDX_RESOURCE = TDX_PROD_RESOURCE;
 export const GITHUB_RESOURCE = 'https://api.githubcopilot.com/mcp/';
 export const PKULAW_RESOURCE = 'https://apim-gateway.pkulaw.com/mcp-law-agg/1.0.0/mcp';
 const GITHUB_AUTHORIZE = 'https://github.com/login/oauth/authorize';
-const TDX_ISSUER = 'https://auth.tdx.com.cn';
-const READ_SCOPE = 'mcp.read';
+const TDX_AUTH_ORIGIN = 'https://auth.tdx.com.cn';
+const TDX_DEFAULT_SCOPE = 'mcp.read';
 
-const PROVIDERS = {
-  tdx: { id: 'tdx', name: '通达信', resource: TDX_RESOURCE },
-  'connector-github': { id: 'github', name: 'GitHub', resource: GITHUB_RESOURCE },
-  [McpManagedProvider.Pkulaw]: { id: McpManagedProvider.Pkulaw, name: '北大法宝', resource: PKULAW_RESOURCE },
-} as const;
+export function getTdxResourceUrl(testMode = isTestModeEnabled()): string {
+  return getTdxMcpUrl(testMode);
+}
 
-export function marketplaceOAuthProvider(registryId?: string) {
-  if (!registryId || !Object.hasOwn(PROVIDERS, registryId)) return undefined;
-  return PROVIDERS[registryId as keyof typeof PROVIDERS];
+export interface MarketplaceOAuthProvider {
+  id: 'tdx' | 'github' | typeof McpManagedProvider.Pkulaw;
+  name: string;
+  resource: string;
+}
+
+export function marketplaceOAuthProvider(registryId?: string): MarketplaceOAuthProvider | undefined {
+  switch (registryId) {
+    case McpManagedProvider.Tdx:
+      return { id: McpManagedProvider.Tdx, name: '通达信', resource: getTdxResourceUrl() };
+    case 'connector-github':
+      return { id: 'github', name: 'GitHub', resource: GITHUB_RESOURCE };
+    case McpManagedProvider.Pkulaw:
+      return { id: McpManagedProvider.Pkulaw, name: '北大法宝', resource: PKULAW_RESOURCE };
+    default:
+      return undefined;
+  }
 }
 
 interface MarketplaceSession {
@@ -41,7 +60,7 @@ interface ClaimResult {
 }
 
 interface LoginOptions {
-  provider: typeof PROVIDERS[keyof typeof PROVIDERS];
+  provider: MarketplaceOAuthProvider;
   oauthManager: McpOAuthManager;
   serverId: string;
   getAccessToken: () => string | undefined;
@@ -165,21 +184,49 @@ function beginPkulawLogin(options: LoginOptions, session: MarketplaceSession): s
   }).authorizationUrl;
 }
 
-async function beginTdxLogin(options: LoginOptions, session: MarketplaceSession, signal: AbortSignal): Promise<string> {
-  const metadata = await options.oauthManager.discoverMetadata(TDX_RESOURCE);
-  if (metadata.issuer !== TDX_ISSUER) throw new Error('Unexpected Tongdaxin OAuth issuer');
-  const authorizationEndpoint = new URL(session.authorizationEndpoint || metadata.authorizationEndpoint);
-  if (authorizationEndpoint.origin !== TDX_ISSUER || authorizationEndpoint.username || authorizationEndpoint.password) {
-    throw new Error('Invalid Tongdaxin authorization endpoint');
+function stripTrailingSlash(value: string): string {
+  return value.replace(/\/+$/, '');
+}
+
+function assertTdxAuthUrl(raw: string | undefined, label: string): URL {
+  if (!raw) throw new Error(`Invalid Tongdaxin ${label}`);
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid Tongdaxin ${label}`);
   }
+  if (parsed.origin !== TDX_AUTH_ORIGIN || parsed.username || parsed.password) {
+    throw new Error(`Invalid Tongdaxin ${label}`);
+  }
+  return parsed;
+}
+
+async function beginTdxLogin(options: LoginOptions, session: MarketplaceSession, signal: AbortSignal): Promise<string> {
+  const resource = options.provider.resource;
+  const metadata = await options.oauthManager.discoverMetadata(resource, signal);
+  if (metadata.resource && stripTrailingSlash(metadata.resource) !== stripTrailingSlash(resource)) {
+    throw new Error('通达信服务授权配置与当前环境不匹配，请稍后重试');
+  }
+  assertTdxAuthUrl(metadata.issuer, 'OAuth issuer');
+  const tokenEndpoint = assertTdxAuthUrl(metadata.tokenEndpoint, 'token endpoint');
+  const sameAuthServer = !session.tokenEndpoint || session.tokenEndpoint === tokenEndpoint.href;
+  const authorizationEndpoint = assertTdxAuthUrl(
+    (sameAuthServer && session.authorizationEndpoint) || metadata.authorizationEndpoint,
+    'authorization endpoint',
+  );
+  const scope = metadata.defaultScope
+    ?? (metadata.scopesSupported?.length ? metadata.scopesSupported.join(' ') : TDX_DEFAULT_SCOPE);
   let client: McpOAuthClientCredentials;
-  if (session.clientId) {
+  if (sameAuthServer && session.clientId) {
     client = { clientId: session.clientId, tokenEndpointAuthMethod: 'none' };
   } else if (metadata.registrationEndpoint) {
+    const registrationEndpoint = assertTdxAuthUrl(metadata.registrationEndpoint, 'registration endpoint');
     client = await options.oauthManager.registerDynamicClient({
-      registrationEndpoint: metadata.registrationEndpoint,
+      registrationEndpoint: registrationEndpoint.href,
       redirectUri: session.redirectUri,
-      scope: READ_SCOPE,
+      scope,
+      signal,
     });
   } else {
     throw new Error('通达信尚未配置 LobsterAI 客户端');
@@ -189,10 +236,14 @@ async function beginTdxLogin(options: LoginOptions, session: MarketplaceSession,
     ...client,
     state: session.state,
     serverId: options.serverId,
-    metadata: { ...metadata, authorizationEndpoint: authorizationEndpoint.href },
-    resource: TDX_RESOURCE,
+    metadata: {
+      ...metadata,
+      authorizationEndpoint: authorizationEndpoint.href,
+      tokenEndpoint: tokenEndpoint.href,
+    },
+    resource: metadata.resource ?? resource,
     redirectUri: session.redirectUri,
-    scope: READ_SCOPE,
+    scope,
   });
   return flow.authorizationUrl;
 }

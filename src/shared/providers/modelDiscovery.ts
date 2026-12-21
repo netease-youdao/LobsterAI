@@ -5,6 +5,7 @@
 
 export const ProviderModelDiscoveryIpcChannel = {
   Discover: 'provider:discoverModels',
+  TestConnection: 'provider:testConnection',
 } as const;
 export type ProviderModelDiscoveryIpcChannel =
   typeof ProviderModelDiscoveryIpcChannel[keyof typeof ProviderModelDiscoveryIpcChannel];
@@ -43,6 +44,7 @@ export type ModelDiscoveryModality =
 export interface DiscoveredModel {
   id: string;
   name?: string;
+  api?: string;
   contextWindow?: number;
   maxTokens?: number;
   inputModalities?: ModelDiscoveryModality[];
@@ -69,3 +71,14 @@ export type ProviderModelDiscoveryResult =
     message: string;
     detail?: string;
   };
+
+export interface ProviderConnectionTestRequest {
+  provider: string;
+  modelId: string;
+  apiKey: string;
+  baseUrl?: string;
+}
+
+export type ProviderConnectionTestResult =
+  | { ok: true }
+  | { ok: false; status?: number; message: string };

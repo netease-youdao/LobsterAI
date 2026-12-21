@@ -28,6 +28,24 @@ class RemoteArtifactPolicyTest {
         assertNull(RemoteArtifactPresentation.requestedVersion(file.artifactVersion, file.referenceMode))
     }
 
+    @Test fun localImageAndPublishedBlockInOneReplyRenderOnceInEitherOrder() {
+        val local = placeholder.copy(name = "cat.jpg", reason = null)
+        val image = published.copy(latest = version.copy(messageId = "answer", fileName = "cat.jpg", mimeType = "image/jpeg"))
+        val ready = local.copy(artifactId = image.id, availability = "ready", referenceMode = "latest", artifactVersion = "2")
+        val other = ready.copy(artifactId = "another-image")
+        val reply = setOf("tool", "answer")
+        fun files(vararg blocks: RemoteContentBlock) =
+            RemoteArtifactPolicy.resolveForReply(blocks.toList(), "session", listOf(image), reply)
+
+        val direct = files(ready).single()
+        assertEquals(listOf(direct), files(local, ready))
+        assertEquals(listOf(direct), files(ready, local))
+        assertEquals(listOf(direct, other), files(local, other, ready))
+        assertEquals(reply, files(local).single().artifactReplyMessageIds)
+        val pinned = ready.copy(referenceMode = "pinned", artifactVersion = "1")
+        assertEquals(listOf(pinned, files(local).single()), files(pinned, local))
+    }
+
     @Test fun downloadRechecksReplyOwnershipAfterTheCardWasRendered() {
         val file = RemoteArtifactPolicy.resolve(placeholder, published, setOf("m1", "m2"))
         val next = version.copy(version = "3", messageId = "m1")
@@ -166,5 +184,13 @@ class RemoteArtifactPolicyTest {
         assertFalse(RemoteArtifactPresentation.metadataReadable(null, "2", "pinned"))
         assertNull(RemoteArtifactPresentation.requestedVersion("2", "latest"))
         assertEquals("2", RemoteArtifactPresentation.requestedVersion("2", "pinned"))
+    }
+
+    @Test fun directoryAttachmentMimeTypeMatchesDesktopAndIos() {
+        assertTrue(isDirectoryAttachmentMimeType("inode/directory"))
+        assertTrue(isDirectoryAttachmentMimeType("INODE/DIRECTORY"))
+        assertFalse(isDirectoryAttachmentMimeType("application/octet-stream"))
+        assertFalse(isDirectoryAttachmentMimeType("image/png"))
+        assertFalse(isDirectoryAttachmentMimeType(null))
     }
 }

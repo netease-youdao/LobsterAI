@@ -1,0 +1,27 @@
+name: HarmonyOS open-source audit
+
+on:
+  pull_request:
+    paths:
+      - 'apps/harmony/**'
+      - '.husky/pre-commit'
+      - '.github/workflows/harmony-open-source-audit.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  public:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/harmony
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Audit public files
+        run: node scripts/audit-open-source.mjs
+      - name: Test public implementation and staged audit
+        run: node --test tests/*.test.mjs

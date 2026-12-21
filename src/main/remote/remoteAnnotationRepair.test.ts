@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
 import { annotationRepairCandidates } from './remoteAnnotationRepair';
 import { RemoteAvailabilityStore } from './remoteAvailabilityStore';
@@ -46,4 +46,22 @@ it('separates owner scopes and restarts a changed writer without reviving delete
   expect(f.scan('other').map(row => row.object_id)).toEqual(['foreign']);
   expect(f.scan().map(row => row.object_id)).toEqual(['user-5']);
   expect(f.scan('scope', 'session', 'replacement').map(row => row.object_id)).toEqual(['user-1', 'user-2', 'user-3', 'user-4']);
+});
+
+it('reuses prepared statements and skips no-op cursor writes on empty sessions', () => {
+  const f = fixture();
+  const changesStmt = f.ledger.db.prepare('SELECT total_changes()').pluck();
+  expect(f.scan()).toEqual([]);
+  const before = changesStmt.get() as number;
+  const corePrepare = vi.spyOn(f.core, 'prepare');
+  const ledgerPrepare = vi.spyOn(f.ledger.db, 'prepare');
+  try {
+    for (let i = 0; i < 50; i++) expect(f.scan()).toEqual([]);
+    expect(corePrepare).not.toHaveBeenCalled();
+    expect(ledgerPrepare).not.toHaveBeenCalled();
+    expect(changesStmt.get()).toBe(before);
+  } finally {
+    corePrepare.mockRestore();
+    ledgerPrepare.mockRestore();
+  }
 });

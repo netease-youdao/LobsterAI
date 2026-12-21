@@ -1,5 +1,6 @@
 package com.youdao.lobsterai
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,6 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -17,12 +21,26 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.Instant
 
-internal data class ModelPickerPrice(val multiplier: BigDecimal?, val free: Boolean, val priority: Boolean) {
+internal data class ModelPromotionTag(val text: String, val textEn: String?, val color: Color, val iconUrl: String?)
+private val promotionColorPattern = Regex("#[0-9a-fA-F]{6}")
+
+private fun PricingRecord.promotionTag(): ModelPromotionTag? {
+    val tag = record("customTag") ?: return null
+    val text = tag.trimmedString("text") ?: return null
+    val rgb = tag.trimmedString("color")?.takeIf(promotionColorPattern::matches)?.drop(1)?.toInt(16) ?: 0xF97316
+    return ModelPromotionTag(text, tag.trimmedString("textEn"), Color(rgb or 0xFF000000.toInt()),
+        tag.trimmedString("iconUrl")?.toHttpUrlOrNull()?.toString())
+}
+
+internal data class ModelPickerPrice(val multiplier: BigDecimal?, val free: Boolean, val priority: Boolean,
+    val customTag: ModelPromotionTag? = null) {
+    val hasBadges: Boolean get() = free || priority || customTag != null
     val label: String? get() = multiplier?.setScale(2, RoundingMode.HALF_UP)?.toPlainString()?.let { "x$it" }
 }
 
@@ -39,7 +57,8 @@ internal fun pickerPrice(modelId: String?, source: RemoteModelSource, records: L
     val stale = !preset && record.flag("limitedFreeActive") == true && !free
     val rate = (if (free) BigDecimal.ZERO else if (stale) null else record.number("costMultiplier"))
         ?.takeIf { it.signum() >= 0 && (it.signum() > 0 || preset || free) }
-    return ModelPickerPrice(rate, free, !preset && record.flag("subscriptionPriority") == true)
+    return ModelPickerPrice(rate, free, !preset && record.flag("subscriptionPriority") == true,
+        if (preset) null else record.promotionTag())
 }
 private fun pricingInstant(value: String): Instant? = runCatching { Instant.parse(value) }.getOrNull()
 internal fun parsePresetPrices(data: JSONArray): List<PricingRecord> = (0 until data.length())
@@ -109,9 +128,10 @@ internal class ModelPickerPricingState(
 @Composable internal fun ModelPickerPriceLabel(price: ModelPickerPrice, language: AppLanguage, badgesOnly: Boolean = false, priceOnly: Boolean = false) {
     val dark = isLobsterInDarkTheme()
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            if (!priceOnly && price.free) PriceBadge(pricingText("free", language), true, dark)
-            if (!priceOnly && price.priority) PriceBadge(pricingText("priority", language), false, dark)
+        if (!priceOnly && price.hasBadges) Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (price.free) PriceBadge(pricingText("free", language), true, dark)
+            if (price.priority) PriceBadge(pricingText("priority", language), false, dark)
+            price.customTag?.let { PromotionBadge(it, language, dark) }
         }
         price.label?.takeIf { !badgesOnly }?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, maxLines = 1) }
     }
@@ -125,5 +145,35 @@ internal class ModelPickerPricingState(
         Icon(painterResource(if (free) R.drawable.tabler_gift else R.drawable.model_vip_diamond),
             contentDescription = null, tint = foreground, modifier = Modifier.size(if (free) 12.dp else 14.dp))
         Text(label, color = foreground, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1)
+    }
+}
+
+private var promotionIconClient: ExpertAvatarHttpClient? = null
+
+@Synchronized
+private fun promotionIcons(cacheDir: java.io.File): ExpertAvatarHttpClient =
+    promotionIconClient ?: ExpertAvatarHttpClient(java.io.File(cacheDir, "model-promotion-icons")).also { promotionIconClient = it }
+
+@Composable private fun PromotionBadge(tag: ModelPromotionTag, language: AppLanguage, dark: Boolean) {
+    val cacheDir = LocalContext.current.cacheDir
+    val icon = key(tag.iconUrl) {
+        produceState<androidx.compose.ui.graphics.ImageBitmap?>(null) {
+            tag.iconUrl?.let { url ->
+                value = withContext(Dispatchers.IO) {
+                    try {
+                        ExpertAvatarStore.decode(promotionIcons(cacheDir).get(url, 2 * 1024 * 1024, image = true))?.asImageBitmap()
+                    } catch (_: java.io.IOException) { null }
+                }
+            }
+        }.value
+    }
+    val english = language == AppLanguage.ENGLISH
+    val iconOnly = english && tag.textEn == null && icon != null
+    Row(Modifier.background(tag.color.copy(alpha = if (dark) .16f else .11f), RoundedCornerShape(50))
+        .padding(horizontal = 6.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) Image(icon, if (iconOnly) tag.text else null, Modifier.size(11.dp))
+        if (!iconOnly) Text(if (english) tag.textEn ?: tag.text else tag.text, color = tag.color,
+            fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

@@ -152,15 +152,14 @@ export function apply(ctx) {
     // visibility (`dsh-web` treats selection failure as ready=true).
     available: () => true,
     ready: async (llmProvider) => {
-      const { bound } = resolveCurrentBoundContext();
+      // 0.3 caches this answer by model route. Per-agent and global skill
+      // policies are applied by tool disclosure and checked again on execution.
       const providerAuth = typeof state.getProviderAuth === 'function'
         ? state.getProviderAuth(llmProvider)
         : null;
       return isUnifiedWebSearchReady({
         llmProvider,
         providerAuth,
-        skillsPolicy: state.skillsPolicy,
-        allowedSkillIds: bound?.allowedSkillIds,
         searchPolicy: state.searchPolicy,
         browserSearchEnabled: state.webAccessPolicy.browserSearchEnabled,
         bridgeUrl: state.bridgeUrl,

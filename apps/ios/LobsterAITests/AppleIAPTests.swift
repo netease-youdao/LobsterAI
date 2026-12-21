@@ -2156,6 +2156,66 @@ import Combine
         XCTAssertTrue(IAPOffer.intersect(.init(environment: "sandbox", products: []), [IAPFixture.storeProduct]).isEmpty)
     }
 
+    func testPresentationBoundaryRefreshesCatalogWhenCheckoutRemainsVisible() async throws {
+        let boundaryMs = Int64((Date().timeIntervalSince1970 + 0.15) * 1000.0)
+        var initialPresentation = IAPFixture.presentation(order: 1)
+        initialPresentation["bonusBadgeText"] = "新年首月加赠25%"
+        initialPresentation["nextChangeAtEpochMs"] = boundaryMs
+        var nextPresentation = IAPFixture.presentation(order: 1)
+        nextPresentation["bonusBadgeText"] = "加赠10%"
+        nextPresentation["nextChangeAtEpochMs"] = NSNull()
+
+        let api = IAPAPIStub()
+        api.catalogProduct = try availabilityProduct(true, overrides: ["presentation": initialPresentation])
+        let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user); try await idle(model)
+        XCTAssertEqual(model.offers.first?.presentation?.bonusBadgeText, "新年首月加赠25%")
+        XCTAssertEqual(model.offers.first?.presentation?.nextChangeAtEpochMs, boundaryMs)
+
+        api.catalogProduct = try availabilityProduct(true, overrides: ["presentation": nextPresentation])
+        model.setCheckoutVisible(true)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        try await idle(model)
+
+        XCTAssertEqual(model.offers.first?.presentation?.bonusBadgeText, "加赠10%")
+        XCTAssertNil(model.offers.first?.presentation?.nextChangeAtEpochMs)
+        model.setCheckoutVisible(false)
+        model.configure(user: nil)
+    }
+
+    func testPresentationFormatsCompactValidityAndCheckInMatchingPortal() throws {
+        var zhPresentation = IAPFixture.presentation(order: 1)
+        zhPresentation["locale"] = "zh-CN"
+        zhPresentation["credits"] = [
+            "mainText": "7,000积分每月",
+            "bonusText": "加赠700积分",
+            "validityText": "当前订阅周期内有效"
+        ]
+        zhPresentation["benefits"] = [
+            ["code": "member_model_discount", "text": "模型折扣", "tooltip": NSNull()],
+            ["code": "daily_check_in", "text": "每日在客户端签到可领 100 积分，签到 30 天共 3,000 积分", "tooltip": NSNull()]
+        ]
+        let zhDecoded = try JSONDecoder().decode(IAPProductPresentation.self, from: JSONSerialization.data(withJSONObject: zhPresentation))
+        XCTAssertEqual(zhDecoded.displayValidityText, "有效期1个月")
+        XCTAssertEqual(zhDecoded.displayCheckInText, "签到得3,000积分每月")
+        XCTAssertEqual(zhDecoded.displayBenefits.map(\.code), ["member_model_discount"])
+
+        var enPresentation = IAPFixture.presentation(order: 1)
+        enPresentation["locale"] = "en"
+        enPresentation["credits"] = [
+            "mainText": "7,000 credits per month",
+            "bonusText": "700 bonus credits",
+            "validityText": "Valid for the current subscription period"
+        ]
+        enPresentation["benefits"] = [
+            ["code": "daily_check_in", "text": "Check in daily in the app to claim 100 credits, or 3,000 credits for 30 check-ins", "tooltip": NSNull()]
+        ]
+        let enDecoded = try JSONDecoder().decode(IAPProductPresentation.self, from: JSONSerialization.data(withJSONObject: enPresentation))
+        XCTAssertEqual(enDecoded.displayValidityText, "Valid for 1 month")
+        XCTAssertEqual(enDecoded.displayCheckInText, "Check in for 3,000 credits per month")
+        XCTAssertTrue(enDecoded.displayBenefits.isEmpty)
+    }
+
     /// Real HTTP decoding + coordinator + StoreKit spy: a stale purchasable catalog cannot bypass prepare.
     func testWebSubscriptionBlocksCatalogAndPurchaseContextWithoutApplePayment() async throws {
         for catalogAllowed in [false, true] {

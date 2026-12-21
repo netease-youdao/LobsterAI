@@ -127,6 +127,52 @@ struct IAPProductPresentation: Decodable {
     let subscriptionText: String
     let credits: Credits
     let benefits: [Benefit]
+    let nextChangeAtEpochMs: Int64?
+
+    var displayValidityText: String {
+        switch credits.validityText {
+        case "当前订阅周期内有效": return "有效期1个月"
+        case "Valid for the current subscription period": return "Valid for 1 month"
+        default: return credits.validityText
+        }
+    }
+
+    var displayCheckInText: String? {
+        guard let raw = benefits.first(where: { $0.code == "daily_check_in" })?.text, !raw.isEmpty else { return nil }
+        return Self.formatCompactCheckIn(raw, locale: locale)
+    }
+
+    var displayBenefits: [Benefit] {
+        benefits.filter { $0.code != "daily_check_in" }
+    }
+
+    private static func formatCompactCheckIn(_ raw: String, locale: String) -> String {
+        if locale.lowercased().hasPrefix("en") {
+            if let monthly = firstCapture(in: raw, pattern: #"([0-9,]+)\s+credits\s+for\s+30\s+check-ins"#, caseInsensitive: true) {
+                return "Check in for \(monthly) credits per month"
+            }
+            if let daily = firstCapture(in: raw, pattern: #"Check in daily in the app to claim\s+([0-9,]+)\s+credits"#, caseInsensitive: true) {
+                return "Check in daily for \(daily) credits"
+            }
+            return raw
+        }
+        if let monthly = firstCapture(in: raw, pattern: #"签到\s*30\s*天共\s*([0-9,]+)\s*积分"#) {
+            return "签到得\(monthly)积分每月"
+        }
+        if let daily = firstCapture(in: raw, pattern: #"每日在客户端签到可领\s*([0-9,]+)\s*积分"#) {
+            return "每日签到得\(daily)积分"
+        }
+        return raw
+    }
+
+    private static func firstCapture(in text: String, pattern: String, caseInsensitive: Bool = false) -> String? {
+        let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
 }
 
 struct IAPPurchaseHistory: Codable, Equatable {

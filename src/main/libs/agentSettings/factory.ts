@@ -21,6 +21,7 @@ interface SettingsAccess {
 }
 export interface AgentSettingsFactoryOptions {
   stateDir: string;
+  trustedRoot?: string;
   getWorkspaceDir?(id: string): string;
   journalDir: string;
   store: CoworkStore;
@@ -50,7 +51,7 @@ export function createAgentSettingsService(options: AgentSettingsFactoryOptions)
       return options.protection.decryptString(value);
     },
   };
-  const persistence = new AgentSettingsFileStore(options.journalDir, protection);
+  const persistence = new AgentSettingsFileStore(options.journalDir, protection, options.trustedRoot);
   let runtimeReady = false;
   const access = (): SettingsAccess => {
     const port = options.access();
@@ -68,7 +69,7 @@ export function createAgentSettingsService(options: AgentSettingsFactoryOptions)
     if (!options.store.getAgent(context.agentId)?.enabled) throw new AgentSettingsError(AgentSettingsReason.Agent);
   };
   const service = new AgentSettingsService({
-    stateDir: options.stateDir, getWorkspaceDir: options.getWorkspaceDir, store: persistence,
+    stateDir: options.stateDir, trustedRoot: options.trustedRoot, getWorkspaceDir: options.getWorkspaceDir, store: persistence,
     assertAccess(context, section, action) {
       access().assertAccess(context, section, action); assertAgent(context);
       if (action === AgentSettingsAction.ConversationUpdate && section === AgentSettingsSection.Identity

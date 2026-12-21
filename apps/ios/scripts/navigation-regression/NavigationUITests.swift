@@ -359,7 +359,7 @@ final class NavigationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["agentSettings.model"].waitForExistence(timeout: 3))
         // A slow, short drag cancels without replacing the current page.
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.6))
-        edge.press(forDuration: 0.2, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.6)), withVelocity: .slow, thenHoldForDuration: 0.5)
+        edge.press(forDuration: 0.2, thenDragTo: edge.withOffset(CGVector(dx: 44, dy: 0)), withVelocity: .slow, thenHoldForDuration: 0.5)
         XCTAssertTrue(app.buttons["agentSettings.model"].isHittable)
         app.buttons["agentSettings.identity"].tap()
         XCTAssertTrue(app.staticTexts["agentSettings.content"].waitForExistence(timeout: 3))
@@ -386,7 +386,7 @@ final class NavigationUITests: XCTestCase {
         XCTAssertTrue(home.waitForExistence(timeout: 5))
         home.tap()
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.6))
-        let shortDrag = app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.6))
+        let shortDrag = edge.withOffset(CGVector(dx: 44, dy: 0))
         let fullDrag = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.6))
 
         for section in ["model", "collaboration", "identity", "memory", "userProfile"] {
@@ -503,6 +503,71 @@ final class NavigationUITests: XCTestCase {
         app.buttons.containing(.staticText, identifier: "测试模型").firstMatch.tap()
         save.tap()
         XCTAssertTrue(app.staticTexts["设置已保存"].waitForExistence(timeout: 5))
+    }
+
+    func testSavedModelRefreshesOnOverviewAfterReadTimeout() {
+        app.launchArguments = ["--agent-settings-back", "--settings-model-update", "-AppleLanguages", "(zh-Hans)"]
+        app.launchEnvironment["SETTINGS_READBACK_TIMEOUTS"] = "1"
+        app.launchEnvironment["SETTINGS_READBACK_HTTP"] = "408"
+        app.launch()
+        app.buttons["home.currentAgent"].tap()
+        let row = app.buttons["agentSettings.model"]
+        row.tap()
+        app.buttons.containing(.staticText, identifier: "测试模型").firstMatch.tap()
+        app.buttons["保存"].tap()
+
+        let refreshed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "测试模型"), object: row)
+        XCTAssertEqual(XCTWaiter.wait(for: [refreshed], timeout: 5), .completed)
+        XCTAssertTrue(app.staticTexts["设置已保存"].exists)
+        XCTAssertFalse(app.buttons["重新检查"].exists)
+        app.buttons["agentSettings.overviewBack"].tap()
+        XCTAssertTrue(app.buttons["home.currentAgent"].waitForExistence(timeout: 3))
+        XCTAssertFalse(row.exists)
+    }
+
+    func testLateSaveReceiptPreservesIdentityAndUpdatesOverview() {
+        app.launchArguments = ["--agent-settings-back", "--settings-update", "--settings-receipt-after-navigation", "-AppleLanguages", "(zh-Hans)"]
+        app.launchEnvironment["SETTINGS_READBACK_TIMEOUTS"] = "2"
+        app.launchEnvironment["SETTINGS_READBACK_HTTP"] = "504"
+        app.launch()
+        app.buttons["home.currentAgent"].tap()
+        let members = app.buttons["agentSettings.collaboration"]
+        members.tap()
+        app.buttons["agentSettings.collaborator.helper"].tap()
+        app.buttons["保存"].tap()
+        XCTAssertTrue(app.staticTexts["正在等待电脑确认保存…"].waitForExistence(timeout: 5))
+        app.buttons["agentSettings.identity"].tap()
+        XCTAssertTrue(app.staticTexts["agentSettings.conversationHint"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["设置已保存"].exists)
+        app.buttons["agentSettings.detailBack"].tap()
+        let retry = app.buttons["重新检查"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["设置已保存"].exists)
+        retry.tap()
+        let refreshed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "3 位"), object: members)
+        XCTAssertEqual(XCTWaiter.wait(for: [refreshed], timeout: 5), .completed)
+    }
+
+    func testSavedCollaboratorsCanRefreshInPlaceAfterRepeatedReadTimeouts() {
+        app.launchArguments = ["--agent-settings-back", "--settings-update", "-AppleLanguages", "(zh-Hans)"]
+        app.launchEnvironment["SETTINGS_READBACK_TIMEOUTS"] = "2"
+        app.launchEnvironment["SETTINGS_READBACK_HTTP"] = "504"
+        app.launch()
+        app.buttons["home.currentAgent"].tap()
+        let row = app.buttons["agentSettings.collaboration"]
+        row.tap()
+        app.buttons["agentSettings.collaborator.helper"].tap()
+        app.buttons["保存"].tap()
+
+        let retry = app.buttons["重新检查"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["设置已保存"].exists)
+        XCTAssertTrue(app.staticTexts["读取超时，请确认电脑在线后重试。"].exists)
+        retry.tap()
+        let refreshed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "3 位"), object: row)
+        XCTAssertEqual(XCTWaiter.wait(for: [refreshed], timeout: 5), .completed)
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(app.buttons["保存"].exists)
     }
 
     func testAgentSettingsExpiredResultAndRejectedSaveOfferRetry() {
@@ -800,9 +865,12 @@ final class NavigationUITests: XCTestCase {
     }
 
     func testThinkingLevelSegmentsSelectAndStack() {
-        for flags in [[], ["--two-thinking-levels"], ["--many-thinking-levels"], ["--large-font"]] {
+        for flags in [["--two-thinking-levels", "--sheet-model-picker", "--dark"], [], ["--many-thinking-levels"], ["--large-font"]] {
             app.launchArguments = ["--model-picker", "-AppleLanguages", "(zh-Hans)"] + flags
             app.launch()
+            if flags.contains("--sheet-model-picker") {
+                app.buttons["模型"].tap()
+            }
             let config = app.buttons["modelPicker.config.glm-5.3@1"]
             XCTAssertTrue(config.waitForExistence(timeout: 5))
             config.tap()
@@ -813,16 +881,37 @@ final class NavigationUITests: XCTestCase {
             XCTAssertTrue(effortButton.waitForExistence(timeout: 3))
             XCTAssertEqual(effortButton.value as? String, "关闭")
             thinkingSwitch.switches.firstMatch.tap()
-            XCTAssertEqual(thinkingSwitch.value as? String, "1")
+            let switchedOn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1'"), object: thinkingSwitch)
+            XCTAssertEqual(XCTWaiter.wait(for: [switchedOn], timeout: 3), .completed)
+            let originalFrame = effortButton.frame
             effortButton.tap()
             let twoLevels = flags.contains("--two-thinking-levels")
             let targetLabel = twoLevels ? "最大" : "中"
             let menuItem = app.buttons[targetLabel]
             XCTAssertTrue(menuItem.waitForExistence(timeout: 3))
+            if twoLevels {
+                XCTAssertTrue(app.buttons["高"].isSelected)
+                XCTAssertEqual(app.buttons["高"].frame.midY, originalFrame.midY, accuracy: 2)
+                screenshot("thinking-mode-sheet-options-open")
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+                XCTAssertFalse(menuItem.exists)
+                XCTAssertEqual(effortButton.value as? String, "高")
+                effortButton.tap()
+                XCTAssertTrue(menuItem.waitForExistence(timeout: 3))
+            }
             menuItem.tap()
             let updatedEffort = NSPredicate(format: "value == %@", targetLabel)
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: updatedEffort, object: effortButton)], timeout: 3), .completed)
-            if twoLevels { screenshot("thinking-mode-two-levels") }
+            XCTAssertEqual(effortButton.frame, originalFrame)
+            if twoLevels {
+                screenshot("thinking-mode-two-levels")
+                effortButton.tap()
+                XCTAssertTrue(menuItem.waitForExistence(timeout: 3))
+                XCTAssertTrue(menuItem.isSelected)
+                XCTAssertEqual(menuItem.frame.midY, originalFrame.midY, accuracy: 2)
+                screenshot("thinking-mode-max-options-open")
+                menuItem.tap()
+            }
             if flags.contains("--many-thinking-levels") { screenshot("thinking-mode-many-levels") }
             thinkingSwitch.switches.firstMatch.tap()
             XCTAssertEqual(thinkingSwitch.value as? String, "0")

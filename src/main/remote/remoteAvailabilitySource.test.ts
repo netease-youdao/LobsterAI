@@ -2,8 +2,10 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { RemoteExpertAvatar } from '../../shared/agent/avatar';
+import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { RemoteAgentState } from '../../shared/remote/constants';
 import { availabilityControlSnapshot } from './remoteAvailabilitySource';
+import { SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
 import { RemoteStore } from './remoteStore';
 
 const databases: Database.Database[] = [];
@@ -21,6 +23,33 @@ function fixture() {
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 describe('target-scoped control facts', () => {
+  test('encodes fork titles in both summaries and resyncs existing forks once', () => {
+    const { db, store } = fixture();
+    db.exec('ALTER TABLE cowork_sessions ADD COLUMN parent_session_id TEXT');
+    const summaries = () => {
+      store.project('task');
+      return [availabilityControlSnapshot(store, 'task').records[0].payload.session,
+        store.pending('task').filter(event => event.eventType === 'session.upsert').at(-1)!.payload.session];
+    };
+    store.transaction(() => db.exec("UPDATE cowork_sessions SET parent_session_id='private-parent'"));
+    const version = BigInt(store.controlVersion('task'));
+    const owner = { userId: 'owner', scopeKey: 'personal' };
+    store.setProjectionIdentity('test', owner, 'device');
+    store.setProjectionIdentity('test', owner, 'device');
+    expect(BigInt(store.controlVersion('task'))).toBe(version + 1n);
+    for (const summary of summaries()) {
+      expect(summary.title).toBe(SessionTitlePrefix.Fork + 'Task');
+      expect(summary.isForked).toBeUndefined();
+      expect(JSON.stringify(summary)).not.toContain('private-parent');
+    }
+    store.transaction(() => db.exec("UPDATE cowork_sessions SET parent_session_id=NULL, title='Task (1)'"));
+    for (const summary of summaries()) expect(summary.title).toBe('Task (1)');
+    for (const prefix of Object.values(SessionTitlePrefix)) {
+      expect(syncedSessionTitle(prefix + 'text', false)).toBe(SessionTitlePrefix.Literal + prefix + 'text');
+    }
+    expect(syncedSessionTitle('a'.repeat(125) + '🦞', true)).toBe(SessionTitlePrefix.Fork + 'a'.repeat(125));
+  });
+
   test('bounds the escaped preview for expert session snapshots and preserves sealed and legacy facts', () => {
     const { db, store } = fixture();
     // A protocol-valid error at the 1000-byte desktop limit expands to 6000 bytes as JSON.
@@ -159,4 +188,47 @@ describe('reply model tier dependency revisions', () => {
     })()).toThrow('rollback');
     expect(revision(db, 'a1')).toBe(before);
   });
+});
+
+test('control snapshots expose inherited and explicit permissions only after negotiation', () => {
+  const { db, store } = fixture();
+  db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+  store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+  const read = () => availabilityControlSnapshot(store, 'task').records[0].payload.session.permissionPreset;
+  expect(read()).toBeUndefined();
+  store.setPermissionProjectionSupported(true);
+  expect(read()).toBe(DshPermissionPreset.WorkspaceWrite);
+  store.transaction(() => db.prepare('UPDATE cowork_sessions SET permission_preset=?').run(DshPermissionPreset.ReadOnly));
+  expect(read()).toBe(DshPermissionPreset.ReadOnly);
+});
+
+test('negotiation refreshes idle control snapshots once and defaults only affect inherited sessions', () => {
+  const { db, store } = fixture();
+  db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+  const owner = { userId: 'owner', scopeKey: 'personal' };
+  store.setProjectionIdentity('test', owner, 'device');
+  store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+  const revision = () => db.prepare("SELECT revision FROM remote_control_revisions WHERE session_id='task'").pluck().get() as number;
+  const before = revision();
+  store.setPermissionProjectionSupported(true);
+  expect(revision()).toBeGreaterThan(before);
+  const enabled = revision();
+  store.setPermissionProjectionSupported(true);
+  expect(revision()).toBe(enabled);
+  const version = store.controlVersion('task');
+  store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+  expect(store.controlVersion('task')).not.toBe(version);
+  store.transaction(() => db.prepare('UPDATE cowork_sessions SET permission_preset=?').run(DshPermissionPreset.ReadOnly));
+  const explicitVersion = store.controlVersion('task');
+  store.setPermissionDefault(DshPermissionPreset.FullAccess);
+  expect(store.controlVersion('task')).toBe(explicitVersion);
+  const restarted = new RemoteStore(db, { deferredProjection: true, restoreRuns: false });
+  restarted.setProjectionIdentity('test', owner, 'device');
+  restarted.setPermissionDefault(DshPermissionPreset.FullAccess);
+  const stable = revision();
+  restarted.setPermissionProjectionSupported(true);
+  expect(revision()).toBe(stable);
+  restarted.setPermissionProjectionSupported(false);
+  expect(revision()).toBeGreaterThan(stable);
+  expect(availabilityControlSnapshot(restarted, 'task').records[0].payload.session.permissionPreset).toBeUndefined();
 });

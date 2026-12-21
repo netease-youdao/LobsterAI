@@ -90,6 +90,13 @@ export interface ExternalCwdAgentCandidate {
 
 const MAX_DERIVED_TITLE_LENGTH = 60;
 
+/** Only flag the delivery. The stored message and live external tool events stay unchanged. */
+export function asDshReplayMessage(message: CoworkMessage): CoworkMessage {
+  return message.type === DshExternalMessagePartKind.ToolUse
+    ? { ...message, metadata: { ...message.metadata, isDshReplay: true } }
+    : message;
+}
+
 /**
  * Generates a deterministic RFC-4122-shaped UUIDv5-style identifier for an
  * externally ingested DSH event part so replays and reconnects are strictly

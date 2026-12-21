@@ -5,9 +5,11 @@ import { activateLegacyTestTarget } from '../../../tests/helpers/remoteLegacyReg
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputCapability, RemoteInputReason, RemoteInputRecovery, RemoteInputStatus } from '../../shared/remote/input';
+import { REMOTE_REPLY_SYNC_DELAY_MS } from '../../shared/remote/reply';
 import { RemoteAttachmentError } from './inputPreparationService';
 import { RemoteBridge } from './remoteBridge';
 import { RemoteInputError } from './remoteModelCatalog';
+import { RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteStore } from './remoteStore';
 import * as syncLog from './remoteSyncLog';
 
@@ -74,6 +76,58 @@ afterEach(() => {
 });
 
 describe('remote background polling', () => {
+  it('coalesces repeated streaming wakes and handles an urgent command before the delayed wake', async () => {
+    const { bridge, sync, count } = await fixture();
+    sync.mockClear();
+    sync.mockImplementation(async () => {
+      if (sync.mock.calls.length <= 20) {
+        for (let i = 0; i < 50; i++) bridge.schedule(REMOTE_REPLY_SYNC_DELAY_MS);
+      }
+    });
+    bridge.schedule(0);
+    await vi.advanceTimersByTimeAsync(10 * REMOTE_REPLY_SYNC_DELAY_MS);
+    expect(sync).toHaveBeenCalledTimes(11);
+    Socket.latest.frame({ type: 'commands.available' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(count('/commands/claim')).toBe(2);
+    expect(sync).toHaveBeenCalledTimes(12);
+    await vi.advanceTimersByTimeAsync(10 * REMOTE_REPLY_SYNC_DELAY_MS);
+    expect(sync).toHaveBeenCalledTimes(21);
+    expect(count('/commands/claim')).toBe(2);
+  });
+
+  it('coalesces delayed writes during a sync instead of immediately redispatching history', async () => {
+    const { bridge, sync } = await fixture();
+    sync.mockClear();
+    sync.mockImplementationOnce(async () => {
+      bridge.schedule(1000);
+      bridge.schedule(REMOTE_REPLY_SYNC_DELAY_MS);
+      bridge.schedule(500);
+    });
+    bridge.schedule(0);
+    await vi.advanceTimersByTimeAsync(REMOTE_REPLY_SYNC_DELAY_MS - 1);
+    expect(sync).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sync).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sync).toHaveBeenCalledTimes(2);
+  });
+
+  it('runs one overdue wake when the current tick finishes', async () => {
+    const { bridge, sync } = await fixture();
+    sync.mockClear();
+    let finish!: () => void;
+    bridge.writeSettings.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    bridge.schedule(0);
+    await vi.advanceTimersByTimeAsync(0);
+    bridge.schedule(REMOTE_REPLY_SYNC_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sync).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(2);
+    expect(sync).toHaveBeenCalledTimes(2);
+  });
+
   it('reconciles commands without notifications every thirty seconds but empty input only every minute', async () => {
     const { count, request, sync } = await fixture();
     expect(count('/input-preparations/claim')).toBe(1);
@@ -603,4 +657,65 @@ it('does not misclassify a local ready commit failure as a failed server report'
   expect(diagnostic).toHaveBeenCalledWith(syncLog.RemoteInputDiagnostic.Event, expect.objectContaining({ preparationId: 'prep',
     stage: 'local_commit', result: 'failed', reason: 'STORAGE_UNAVAILABLE' }), 'warn');
   expect(request.mock.calls.filter(([, path]) => path.endsWith('/input-preparations/prep/result'))).toHaveLength(1);
+});
+
+describe('history sync anti-spin and settings caching', () => {
+  it('does not schedule a 500ms spin loop for foreign-origin sessions and defers them defensively in syncSession', async () => {
+    const { bridge, store, request } = await fixture();
+    bridge.targetId = 'target-a';
+    store.db.prepare('INSERT OR IGNORE INTO remote_publication_policy VALUES(1)').run();
+    store.db.prepare(`INSERT OR REPLACE INTO remote_sync_targets(target_id,owner_user_id,owner_scope_key,device_id,sync_target_json)
+      VALUES(?,?,?,?,?)`).run('target-a', initialOwner.userId, initialOwner.scopeKey, 'pc',
+      JSON.stringify({ dataSpaceId: 'space-a', dataGeneration: 'gen-1' }));
+    for (const [id, route, space] of [
+      ['foreign-empty-route', '', null],
+      ['foreign-other-space', 'https://other.example', 'space-b'],
+    ] as const) {
+      store.db.prepare('INSERT INTO cowork_sessions VALUES(?,?,?,?,?)').run(id, id, 1, 1, 'idle');
+      store.transaction(() => store.assignNew(id, initialOwner, 'local_create', undefined, undefined, true));
+      store.db.prepare("UPDATE remote_sync SET device_id='pc',needs_snapshot=1,source_seq=1,ack_seq=0 WHERE local_id=?").run(id);
+      store.db.prepare('INSERT OR REPLACE INTO remote_publication_origins VALUES(?,?,?,?,?,?)')
+        .run(RemotePublicationKind.Session, id, route, space, initialOwner.userId, initialOwner.scopeKey);
+    }
+
+    const schedule = vi.spyOn(bridge, 'schedule');
+    bridge.scheduleHistorySync(() => true);
+    expect(schedule).not.toHaveBeenCalled();
+
+    // Defensive safeguard if syncSession is ever reached directly for a foreign session.
+    const foreignRow = store.sync('foreign-empty-route')!;
+    const context = bridge.taskContext()!;
+    request.mockClear();
+    await bridge.syncSession(foreignRow, () => true, context, true);
+    expect(request).not.toHaveBeenCalled();
+    expect(bridge.taskSync.get(context, 'foreign-empty-route')?.next_retry_at).toBeGreaterThanOrEqual(Date.now() + 60_000);
+  });
+
+  it('caches settings reads until the database changes and captures availability context once per legacy filter pass', async () => {
+    const { bridge, store } = await fixture();
+    bridge.targetId = 'target-a';
+    store.put(`settings:target-a:${initialOwner.userId}:${initialOwner.scopeKey}`, {
+      enabled: true, name: 'PC', settingsVersion: '1', workspaces: [],
+    });
+    expect(bridge.isCloudSyncEnabled()).toBe(true);
+
+    const storeGet = vi.spyOn(store, 'get');
+    const contextSpy = vi.spyOn(bridge.availability.deps, 'context');
+    try {
+      const filter = bridge.availability.createLegacyHistoryFilter();
+      for (let i = 0; i < 50; i++) filter(`session-${i}`);
+      expect(contextSpy).toHaveBeenCalledTimes(1);
+      const settingsGets = storeGet.mock.calls.filter(([key]) => String(key).startsWith('settings:'));
+      expect(settingsGets).toHaveLength(0);
+    } finally {
+      contextSpy.mockRestore();
+      storeGet.mockRestore();
+    }
+
+    // Persisted changes immediately invalidate the cached settings value.
+    store.put(`settings:target-a:${initialOwner.userId}:${initialOwner.scopeKey}`, {
+      enabled: false, name: 'PC', settingsVersion: '2', workspaces: [],
+    });
+    expect(bridge.isCloudSyncEnabled()).toBe(false);
+  });
 });

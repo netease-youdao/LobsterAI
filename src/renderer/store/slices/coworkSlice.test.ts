@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { TaskStatus } from '../../../scheduledTask/constants';
 import {
   COWORK_BTW_EPHEMERAL_THREAD_LIMIT,
   COWORK_BTW_THREAD_CONTENT_MAX_CHARS,
@@ -19,6 +20,7 @@ import coworkReducer, {
   addSession,
   appendBtwEntry,
   appendNewerMessages,
+  applyRemoteCompletionRead,
   clearBtwComposerIfUnchanged,
   clearCurrentSession,
   clearMediaAccountState,
@@ -42,12 +44,14 @@ import coworkReducer, {
   setSessions,
   settleBtwEntry,
   updateCurrentSessionModelOverride,
+  updateCurrentSessionRecoveryTokens,
   updateMessageContent,
   updateSessionGoal,
   updateSessionStatus,
   updateSessionTitle,
   updateToolUseMediaStatus,
 } from './coworkSlice';
+import { addOrUpdateRun } from './scheduledTaskSlice';
 
 const makeSession = (overrides: Partial<Parameters<typeof addSession>[0]> = {}) => ({
   id: 'session-1',
@@ -239,6 +243,71 @@ test('updateCurrentSessionModelOverride only patches the active session', () => 
   );
 
   expect(ignoredState.currentSession?.modelOverride).toBe('lobsterai-server/qwen3.6-plus-YoudaoInner');
+});
+
+test('updateCurrentSessionRecoveryTokens refreshes tokens without wiping messages and drops stale recovery errors on clear', () => {
+  const normalMessage = {
+    id: 'a-1',
+    type: 'assistant' as const,
+    content: 'Normal reply',
+    timestamp: 90,
+  };
+  const recoveryErrorMessage = {
+    id: 'err-1',
+    type: 'system' as const,
+    content: 'Recovery required',
+    timestamp: 100,
+    metadata: { isError: true, recoveryRequired: true },
+  };
+  const session = makeSession({ messages: [normalMessage, recoveryErrorMessage] });
+
+  // When no tokens existed before and still none exist, keep the fallback recovery error card.
+  const stillNoTokens = coworkReducer(
+    coworkReducer(undefined, addSession(session)),
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(stillNoTokens.currentSession?.messages).toEqual([normalMessage, recoveryErrorMessage]);
+
+  const withTokens = coworkReducer(
+    stillNoTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: 'legacy-tok',
+      historyRecoveryToken: 'history-tok',
+    }),
+  );
+
+  expect(withTokens.currentSession?.legacyContinuationToken).toBe('legacy-tok');
+  expect(withTokens.currentSession?.historyRecoveryToken).toBe('history-tok');
+  expect(withTokens.currentSession?.messages).toEqual([normalMessage, recoveryErrorMessage]);
+
+  const ignored = coworkReducer(
+    withTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'other-session',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(ignored.currentSession?.legacyContinuationToken).toBe('legacy-tok');
+  expect(ignored.currentSession?.historyRecoveryToken).toBe('history-tok');
+
+  // Once previously-present recovery tokens clear, drop transient client-only recoveryRequired cards.
+  const cleared = coworkReducer(
+    withTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(cleared.currentSession?.legacyContinuationToken).toBeUndefined();
+  expect(cleared.currentSession?.historyRecoveryToken).toBeUndefined();
+  expect(cleared.currentSession?.messages).toEqual([normalMessage]);
 });
 
 test('updateSessionTitle preserves the session updated time', () => {
@@ -902,6 +971,17 @@ test('setCurrentSession preserves the agent id when inserting a summary', () => 
   expect(state.sessions[0].agentId).toBe('agent-3');
 });
 
+test('completed scheduled session keeps its sidebar unread dot when a run succeeds', () => {
+  const session = makeSession({ status: CoworkSessionStatusValue.Running, scheduledTaskId: 'daily', pinned: true });
+  let state = coworkReducer(undefined, setSessions([session]));
+  const completed = updateSessionStatus({ sessionId: session.id, status: CoworkSessionStatusValue.Completed });
+  state = coworkReducer(state, completed);
+  const run = { id: 'r', taskId: 'daily', sessionId: session.id, sessionKey: null, status: TaskStatus.Success,
+    startedAt: new Date(0).toISOString(), finishedAt: new Date(1).toISOString(), durationMs: 1, error: null };
+  state = coworkReducer(state, addOrUpdateRun(run));
+  expect(state.completedUnreadSessionIds).toEqual([session.id]);
+});
+
 test('updateSessionStatus marks completed inactive sessions unread', () => {
   const state = coworkReducer(undefined, setSessions([{
     id: 'session-1',
@@ -924,6 +1004,15 @@ test('updateSessionStatus marks completed inactive sessions unread', () => {
 
   expect(completedState.unreadSessionIds).toEqual(['session-1']);
   expect(completedState.completedUnreadSessionIds).toEqual(['session-1']);
+});
+
+test('remote receipts clear completed unread only and leave a new running turn alone', () => {
+  const complete = coworkReducer(undefined, updateSessionStatus({ sessionId: 's', status: CoworkSessionStatusValue.Completed }));
+  const read = coworkReducer(complete, applyRemoteCompletionRead('s'));
+  expect(read.unreadSessionIds).toEqual([]);
+  expect(read.completedUnreadSessionIds).toEqual([]);
+  const running = coworkReducer(complete, updateSessionStatus({ sessionId: 's', status: CoworkSessionStatusValue.Running }));
+  expect(coworkReducer(running, applyRemoteCompletionRead('s')).unreadSessionIds).toEqual(['s']);
 });
 
 test('agent-scoped session refresh preserves unread tasks from other agents', () => {

@@ -54,9 +54,12 @@ internal fun DrawerPageButton(title: String, loading: Boolean, onClick: () -> Un
     }
 }
 
-private const val drawerPageSize = 25
+internal const val drawerPageSize = 25
 private val drawerDates = listOf("今天", "昨天", "2–7 天前", "更早")
 internal val RemoteSessionSummary.needsDrawerAttention: Boolean get() = runStatus in setOf("waiting_user", "waiting_approval", "waiting_local", "waiting_input")
+
+internal val RemoteSessionSummary.activeInDrawer: Boolean
+    get() = needsDrawerAttention || runStatus in RemoteDrawerActivity.active
 
 internal fun drawerDateLabel(updatedAt: String, now: Instant, active: Boolean, zone: ZoneId = ZoneId.systemDefault()): String {
     val date = RemoteSessionReadState.instant(updatedAt)?.atZone(zone)?.toLocalDate()
@@ -69,7 +72,7 @@ internal fun drawerDateLabel(updatedAt: String, now: Instant, active: Boolean, z
 internal fun <T> DrawerDatedRows(rows: List<T>, now: Instant, summary: (T) -> RemoteSessionSummary, rowKey: (T) -> String = { summary(it).id }, row: @Composable (T) -> Unit) {
     val grouped = rows.groupBy {
         val session = summary(it)
-        drawerDateLabel(session.updatedAt, now, session.needsDrawerAttention || session.runStatus in RemoteDrawerActivity.active)
+        drawerDateLabel(session.updatedAt, now, session.activeInDrawer)
     }
     val firstGroup = drawerDates.firstOrNull { it in grouped }
     drawerDates.forEach { label ->
@@ -206,7 +209,7 @@ internal fun RemoteDrawerTimeline(client: RemoteDevicesClient, owner: String, de
             val latest = activities[session.id]?.session ?: session
             val loading = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||
                 (activities[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(now.toEpochMilli())
-            DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, selected = selected == session.id,
+            DrawerRecentTaskRow(session.displayTitle, selected = selected == session.id,
                 completedUnread = session.id in unread, failedUnread = session.id in failedUnread,
                 needsAttention = latest.needsDrawerAttention, loading = loading, session = session, active = active) { open(session) }
         }

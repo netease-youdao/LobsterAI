@@ -1,3 +1,13 @@
+export interface CoworkSessionListOptions {
+  limit?: number;
+  offset?: number;
+  agentId?: string;
+  searchQuery?: string;
+  pinnedFirst?: boolean;
+  /** Apply Agent sidebar visibility before pagination, including for keyboard shortcuts. */
+  agentSidebar?: boolean;
+}
+
 /** Query for the sidebar task filter; every given condition must hold. */
 export interface CoworkSessionFilterQuery {
   /** Keep sessions whose stored status is one of these. */
@@ -8,6 +18,8 @@ export interface CoworkSessionFilterQuery {
   updatedSince?: number;
   /** Keep only pinned sessions, ordered newest-pinned first. */
   pinnedOnly?: boolean;
+  /** Include unpinned scheduled task sessions (defaults to true). */
+  showScheduled?: boolean;
   limit?: number;
 }
 

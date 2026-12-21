@@ -34,34 +34,36 @@ export class RemoteSecurityCoordinator {
   private recovery: Promise<void> | null = null;
   private recoveryAttempts = 0;
   private nextRecoveryAt = 0;
+  private initialSettled = false;
   private closed = false;
+  private readonly checkpoint: number;
   private readonly recoveryTimer: ReturnType<typeof setInterval>;
   recoveryState(): { required: boolean; attempts: number; nextAttemptAt: number; recovering: boolean } {
     return { required: !!this.failure || this.store.needsSecurityRecovery(), attempts: this.recoveryAttempts,
       nextAttemptAt: this.nextRecoveryAt, recovering: !!this.recovery };
   }
   constructor(private store: RemoteStore, private journal: RemoteSecurityJournal, private identity: RemoteIdentity, checkpoint: number) {
+    this.checkpoint = checkpoint;
     const telemetry = captureRemoteTelemetry({ domain: 'security_journal' });
-    const storedIdentity = store.get<string>('databaseInstance');
-    const oldCheckpoint = store.get<number>('databaseCheckpoint') || 0;
-    const legacyVerified = (!storedIdentity || storedIdentity === identity.databaseId) && checkpoint === oldCheckpoint;
-    const migrated = store.get<boolean>('securityJournalMigrated') === true;
     store.setSecurityRecoveryRequired(true);
     store.setOwnershipSigner((id, userId, scopeKey, operationId) => this.journal.signOwnership({
       sessionId: id, ownerUserId: userId, scopeKey, ownershipRevision: 1, operationId,
     }));
     store.configureQuestionEvidence({ sign: fact => journal.signQuestionBinding(fact), verify: (fact, proof) => journal.verifyQuestionBinding(fact, proof) });
-    this.ready = this.initialize(identity, migrated, legacyVerified).catch(error => {
+    this.ready = this.initialize().catch(error => {
+      if (this.closed) return;
       this.failure = error instanceof Error ? error : new RemoteSecurityJournalError('Security initialization failed');
       store.setSecurityRecoveryRequired(true); remoteDiagnostics.record('security.unknown');
       telemetry.emit(SyncTelemetry.Event.Admission, { fromState: 'initializing', toState: 'blocked', reason: SyncTelemetry.Reason.EvidenceUnknown });
       this.logEvidenceFailure(error, false);
+    }).finally(() => {
+      this.initialSettled = true;
     });
     // Evidence may become unknown in the store without a coordinator commit failing.
     // Keep a single low-frequency probe alive after the initial retry burst is exhausted.
     this.recoveryTimer = setInterval(() => {
       try {
-        if (!this.closed && !this.waiting && !this.recovery && Date.now() >= this.nextRecoveryAt
+        if (this.initialSettled && !this.closed && !this.waiting && !this.recovery && Date.now() >= this.nextRecoveryAt
           && (this.failure || this.store.needsSecurityRecovery())) void this.recover().catch((): void => undefined);
       } catch { this.nextRecoveryAt = Date.now() + 60000; }
     }, 1000);
@@ -82,6 +84,13 @@ export class RemoteSecurityCoordinator {
   private evidence() {
     return { head: this.store.get<RemoteSecurityCommit>('securityJournalHead'), restored: false,
       hasConflict: this.store.get<boolean>('securityJournalConflict') === true };
+  }
+  private migrationState(): { migrated: boolean; legacyVerified: boolean } {
+    const storedIdentity = this.store.get<string>('databaseInstance');
+    const oldCheckpoint = this.store.get<number>('databaseCheckpoint') || 0;
+    const legacyVerified = (!storedIdentity || storedIdentity === this.identity.databaseId) && this.checkpoint === oldCheckpoint;
+    const migrated = this.store.get<boolean>('securityJournalMigrated') === true;
+    return { migrated, legacyVerified };
   }
   private async validateOwnership(identity: RemoteIdentity, migrated: boolean, legacyVerified: boolean): Promise<void> {
     let cursor = '';
@@ -113,28 +122,36 @@ export class RemoteSecurityCoordinator {
       await new Promise<void>(resolve => setImmediate(resolve));
     }
   }
-  private async initialize(identity: RemoteIdentity, migrated: boolean, legacyVerified: boolean): Promise<void> {
-    const telemetry = captureRemoteTelemetry({ domain: 'security_journal' });
-    await this.store.waitRunRecovery();
+  private async verifyAndAdmit(recovering: boolean): Promise<void> {
     this.stage = SecurityEvidenceStage.DatabaseHealth;
     if (!await this.store.verifyExecutionDatabaseHealth()) throw new RemoteSecurityJournalError('Core database health is unknown');
+    const { migrated, legacyVerified } = this.migrationState();
     this.stage = SecurityEvidenceStage.ReadJournalEvidence;
     const evidence = this.evidence();
     this.stage = SecurityEvidenceStage.VerifyJournal;
-    const result = await this.journal.initialize({ ...evidence, hasConflict: evidence.hasConflict || (!migrated && !legacyVerified),
-      legacyCheckpointVerified: !migrated && legacyVerified });
+    const journalEvidence = {
+      ...evidence,
+      hasConflict: evidence.hasConflict || (!migrated && !legacyVerified),
+      legacyCheckpointVerified: !migrated && legacyVerified,
+    };
+    const result = recovering
+      ? await this.journal.recover(journalEvidence)
+      : await this.journal.initialize(journalEvidence);
     this.stage = SecurityEvidenceStage.PendingCancellation;
     if (result.status === RemoteSecurityRecovery.CancellationRequired) {
       // A predecessor DB can be a restored backup. Never turn this into permission to replay.
       throw new RemoteSecurityJournalError('Pending execution journal requires explicit recovery');
     }
     this.stage = SecurityEvidenceStage.ValidateOwnership;
-    await this.validateOwnership(identity, migrated, legacyVerified);
-    this.stage = SecurityEvidenceStage.SaveMigration;
-    this.store.transaction(() => {
-      this.store.put('databaseInstance', identity.databaseId);
-      this.store.put('securityJournalMigrated', true);
-    });
+    await this.validateOwnership(this.identity, migrated, legacyVerified);
+    if (!migrated) {
+      this.stage = SecurityEvidenceStage.SaveMigration;
+      this.store.transaction(() => {
+        this.store.put('databaseInstance', this.identity.databaseId);
+        this.store.put('securityJournalMigrated', true);
+      });
+    }
+    if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
     this.stage = SecurityEvidenceStage.RunEvidence;
     await this.classifyRunCorruption();
     this.stage = SecurityEvidenceStage.QuestionEvidence;
@@ -143,6 +160,11 @@ export class RemoteSecurityCoordinator {
     this.stage = SecurityEvidenceStage.RecoveryState;
     this.store.setSecurityRecoveryRequired(false);
     if (this.store.needsSecurityRecovery()) throw new RemoteSecurityJournalError('Local security evidence requires recovery');
+  }
+  private async initialize(): Promise<void> {
+    const telemetry = captureRemoteTelemetry({ domain: 'security_journal' });
+    await this.store.waitRunRecovery();
+    await this.verifyAndAdmit(false);
     remoteDiagnostics.record('security.recovered');
     telemetry.emit(SyncTelemetry.Event.Admission, { fromState: 'initializing', toState: 'ready', reason: SyncTelemetry.Reason.None });
   }
@@ -176,6 +198,7 @@ export class RemoteSecurityCoordinator {
   }
   async available(): Promise<void> {
     await this.ready;
+    if (this.recovery) await this.recovery;
     if ((this.failure || this.store.needsSecurityRecovery()) && !this.waiting && !this.closed && Date.now() >= this.nextRecoveryAt) await this.recover();
     if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
     if (this.failure) throw this.failure;
@@ -193,31 +216,14 @@ export class RemoteSecurityCoordinator {
     const operation = (async () => {
       try {
         await this.ready;
-        this.stage = SecurityEvidenceStage.DatabaseHealth;
-        if (!await this.store.verifyExecutionDatabaseHealth()) throw new RemoteSecurityJournalError('Core database health is unknown');
-        this.stage = SecurityEvidenceStage.ReadJournalEvidence;
-        const evidence = this.evidence();
-        this.stage = SecurityEvidenceStage.VerifyJournal;
-        const result = await this.journal.recover(evidence);
-        this.stage = SecurityEvidenceStage.PendingCancellation;
-        if (result.status === RemoteSecurityRecovery.CancellationRequired) throw new RemoteSecurityJournalError('Pending execution journal requires explicit recovery');
-        this.stage = SecurityEvidenceStage.ValidateOwnership;
-        await this.validateOwnership(this.identity, true, false);
-        if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
-        this.stage = SecurityEvidenceStage.RunEvidence;
-        await this.classifyRunCorruption();
-        this.stage = SecurityEvidenceStage.QuestionEvidence;
-        await this.classifyQuestionEvidence();
-        if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
-        this.stage = SecurityEvidenceStage.RecoveryState;
-        this.store.setSecurityRecoveryRequired(false);
-        if (this.store.needsSecurityRecovery()) throw new RemoteSecurityJournalError('Local security evidence requires recovery');
+        await this.verifyAndAdmit(true);
         this.lastRecoveryFailure = null;
         this.failure = null;
         this.recoveryAttempts = 0; this.nextRecoveryAt = 0;
         remoteDiagnostics.gauge('security.recoveryAttempts', 0); remoteDiagnostics.gauge('security.nextRecoveryAt', 0);
         remoteDiagnostics.record('security.recovered');
       } catch (error) {
+        if (this.closed) return;
         this.logEvidenceFailure(error, true);
         this.failure = error instanceof Error ? error : new RemoteSecurityJournalError('Execution durability is unknown');
         this.store.setSecurityRecoveryRequired(true);

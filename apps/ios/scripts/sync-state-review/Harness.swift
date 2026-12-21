@@ -24,6 +24,7 @@ struct SyncReviewRoot: View {
     @StateObject private var model: RemoteSessionsViewModel
     @StateObject private var homeModel = HomeViewModel(provider: MockHomeContentProvider())
     @StateObject private var cloud = CloudWorkspace()
+    @State private var newTaskGeneration = 0
     @State private var drawerMotion = "pending"
     @State private var enteredConversation = false
     @State private var drawer = false
@@ -36,17 +37,35 @@ struct SyncReviewRoot: View {
         _enteredConversation = State(initialValue: !ProcessInfo.processInfo.arguments.contains("--drawer-route"))
         L10n.configure(language: .simplifiedChinese)
         let value = RemoteSessionsViewModel()
-        value.seedSyncReview(failed: ProcessInfo.processInfo.arguments.contains("--failure"))
+        if !ProcessInfo.processInfo.arguments.contains("--cloud-sharing") {
+            value.seedSyncReview(failed: ProcessInfo.processInfo.arguments.contains("--failure"))
+        }
         _model = StateObject(wrappedValue: value)
     }
     var body: some View {
         Group {
-            if args.contains("--home-banner") {
+            if let flag = args.firstIndex(of: "--cloud-sharing"), args.indices.contains(flag + 1) {
+                ZStack {
+                    HomeView(viewModel: homeModel, remoteSessionsViewModel: model, newTaskGeneration: 0,
+                        openDrawer: {}, openDevices: {}, isLoggedIn: true)
+                    if cloud.hasPendingTurn { Text("已提交").accessibilityIdentifier("review.submitted") }
+                    CloudSharingPresenter(cloud: cloud, entryVisible: cloud.isCloud)
+                }
+                .onAppear { cloud.seedCloudSharingReview(key: args[flag + 1]) }
+            } else if args.contains("--home-banner") {
                 HomeView(viewModel: homeModel, remoteSessionsViewModel: model,
-                         newTaskGeneration: 0, openDrawer: {}, openDevices: {},
+                         newTaskGeneration: newTaskGeneration, openDrawer: {}, openDevices: {},
                          dailyCheckInBanner: HomeDailyCheckInBanner(
                             user: nil, isActive: true, isLoginInProgress: false,
                             onLoginRequired: {}, onBalanceChanged: {}))
+                .overlay(alignment: .topTrailing) {
+                    if args.contains("--permission-delayed") {
+                        Button("Sync") { model.seedSyncReview(failed: false, defaultArrived: true) }
+                            .accessibilityIdentifier("review.syncPermission")
+                    } else if args.contains("--permission-reset") {
+                        Button("New") { newTaskGeneration += 1 }.accessibilityIdentifier("review.newTask")
+                    }
+                }
             } else if args.contains("--agent-management") {
                 agentManagementFixture
             } else if args.contains("--drawer") {
@@ -128,6 +147,12 @@ struct SyncReviewRoot: View {
                 VStack(spacing: 0) {
                     if args.contains("--reply-footer") {
                         Button("完成测试任务") { model.setReplyFooterReview(completed: true) }
+                    }
+                    if args.contains("--permission-lag") {
+                        HStack {
+                            Button("回执") { model.applyPermissionReceiptForReview() }.accessibilityIdentifier("review.receipt")
+                            Button("新快照") { model.applyNewPermissionSnapshotForReview() }.accessibilityIdentifier("review.snapshot")
+                        }
                     }
                     if args.contains("--status-transition") {
                         HStack {

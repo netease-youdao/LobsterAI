@@ -6,6 +6,7 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import type { LanguageType } from '../i18n';
 import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
+import { matchesProjectedArtifact, projectDeliveryOutcomes, readDeliveryOutcome } from './remoteDeliveryOutcome';
 import { isLiveIdentityValid, liveMetadataToolId, normalizeBoundedScalarMetadata, type NormalizedLiveMetadata, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
 import { redactReplyText, replyToolState, truncateRedactedBytes, truncateRedactedChars } from './remoteReplyProjection';
@@ -41,6 +42,8 @@ const OVERSIZED_METADATA_SELECT_SQL = [
   `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolInput') IN ('object','array','text','integer','real','true','false') AND octet_length(json_extract(metadata,'$.toolInput'))<=${SCALAR_PUBLIC_FIELD_BYTES} THEN json_extract(metadata,'$.toolInput') END AS toolInput_val`,
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.toolResult') END AS toolResult_type",
   `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolResult')='text' AND octet_length(json_extract(metadata,'$.toolResult'))<=${SCALAR_PUBLIC_FIELD_BYTES} THEN json_extract(metadata,'$.toolResult') END AS toolResult_val`,
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.selectedTextSnippets') END AS snippets_type",
+  `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.selectedTextSnippets')='array' AND octet_length(json_extract(metadata,'$.selectedTextSnippets'))<=${RemoteLiveEncodingLimits.RawMetadataBytes} THEN json_extract(metadata,'$.selectedTextSnippets') END AS snippets_json`,
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.browserAnnotations') END AS browserAnnotations_type",
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.imageEdits') END AS imageEdits_type",
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.errorDetail') END AS errorDetail_type",
@@ -114,6 +117,8 @@ function readOversizedMetadataScalars(
       else publicFieldsOmitted = true;
     }
     if (messageType === 'user') {
+      if (typeof row.snippets_json === 'string') source.selectedTextSnippets = JSON.parse(row.snippets_json);
+      else if (row.snippets_type === 'array') publicFieldsOmitted = true;
       if ((row.browserAnnotations_type && row.browserAnnotations_type !== 'null')
         || (row.imageEdits_type && row.imageEdits_type !== 'null')) {
         publicFieldsOmitted = true;
@@ -203,7 +208,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     }
     const effectiveContentOversized = contentOversized && !contentOverridden;
     const blocks: Record<string, any>[] = effectiveContentOversized ? [] : normalized.blocks({ ...row, content });
-    if (row.type === 'user' && !effectiveContentOversized) content = blocks[0]?.text || content;
+    if (row.type === 'user' && !effectiveContentOversized) content = blocks.map(block => block.text).filter(Boolean).join('\n\n') || content;
     if (!effectiveContentOversized && row.type === 'user' && prepared) for (const asset of prepared.input.attachments || []) blocks.push({ type: 'attachment',
       assetId: asset.assetId, version: asset.version, name: asset.fileName, mimeType: asset.mimeType, sizeBytes: asset.sizeBytes, availability: 'ready', intent: asset.intent });
     if (!effectiveContentOversized && row.type === 'user' && desktop && sameOwner(desktop.owner, input.owner)) for (const [index, source] of (desktop.attachments || []).entries()) {
@@ -234,10 +239,11 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       ...(modelLabel ? { modelLabel } : {}),
       messageId: row.id, ordinal: String(Math.max(1, row.sequence || 1)), runId,
       commandId: runId ? metadata.remoteCommandId || null : null,
-      role: row.type.startsWith('tool_') ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming ? 'streaming' : 'complete',
+      role: isToolMessage ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming ? 'streaming' : 'complete',
       createdAt: new Date(row.created_at).toISOString(), projectionVersion: 4,
       displayOrdinal: String(Math.max(1, row.sequence || 1)), contentState: omitted ? 'desktop_only' : 'complete',
-      preview: truncateRedactedBytes(content, 1000),
+      // Only structured blocks identify tool activity when clients render a reply.
+      preview: isToolMessage ? '' : truncateRedactedBytes(content, 1000),
       originalContentBytes: String(originalBytes),
       blocks: omitted ? [] : blocks,
       ...(usageVisible ? { turnUsage: metadata.turnUsage } : {}),
@@ -335,11 +341,13 @@ function liveArtifactBlocks(db: Database.Database, input: LiveProjectionInput, m
         projected.push(...projectRemoteArtifacts([job],messageId));
     } catch { /* One damaged file display never removes the message text. */ }
   }
+  const outcome = readDeliveryOutcome(db, { owner: input.owner, environment: input.environment, deviceId: input.deviceId }, input.localId, messageId);
+  if (outcome) projected.push(...projectDeliveryOutcomes(projected, [outcome], messageId));
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_local_artifacts'").get()) {
     const local = db.prepare(`SELECT a.id,a.file_name,a.extension,a.size_bytes,a.availability FROM library_local_artifacts a
       JOIN library_artifact_sessions r ON r.artifact_id=a.id WHERE r.session_id=? AND r.last_message_id=? ORDER BY a.id LIMIT 64`)
       .all(input.localId,messageId) as any[];
-    for (const item of local) if (isConversationArtifactFileName(item.file_name) && !projected.some(value => value.localArtifactId === item.id)) projected.push({ localArtifactId: item.id, block: {
+    for (const item of local) if (isConversationArtifactFileName(item.file_name) && !matchesProjectedArtifact(projected, item)) projected.push({ localArtifactId: item.id, block: {
       type: 'artifact', artifactId: item.id, name: String(item.file_name).split(/[\\/]/u).at(-1)!.slice(0,128),
       mimeType: 'application/octet-stream', sizeBytes: Number.isSafeInteger(item.size_bytes) && item.size_bytes >= 0 ? String(item.size_bytes) : null,
       availability: item.availability === 'missing' ? 'missing' : 'desktop_only',

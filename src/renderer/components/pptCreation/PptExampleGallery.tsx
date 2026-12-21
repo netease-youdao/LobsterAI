@@ -25,33 +25,22 @@ export function PptPreviewImage({ url, alt, className = '' }: { url: string; alt
 function PptCoverThumbnail({ url, alt }: { url: string; alt: string }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   return (
-    <div className="relative aspect-[16/10] w-full overflow-hidden rounded-2xl bg-surface-raised">
+    <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-surface-raised">
       {failedUrl === url ? (
         <span className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-xs text-foreground/70">
           <PhotoIcon aria-hidden="true" className="h-6 w-6 text-secondary" />
           {i18nService.t('pptCreationImageFailed')}
         </span>
       ) : (
-        <div className="relative h-full w-full transition-transform duration-300 ease-out group-hover:scale-[1.03] motion-reduce:transition-none">
-          <img
-            src={url}
-            alt=""
-            aria-hidden="true"
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            className="absolute inset-0 h-full w-full scale-125 object-cover blur-2xl"
-          />
-          <img
-            src={url}
-            alt={alt}
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            onError={() => setFailedUrl(url)}
-            className="relative h-full w-full object-contain"
-          />
-        </div>
+        <img
+          src={url}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          onError={() => setFailedUrl(url)}
+          className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03] motion-reduce:transition-none"
+        />
       )}
       <span
         aria-hidden="true"

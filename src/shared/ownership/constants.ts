@@ -41,7 +41,9 @@ export const OwnershipResultStatus = {
 
 export const OwnershipBatchScope = {
   AllLegacy: 'all_legacy',
+  Recent7Days: 'recent_7d',
   Recent30Days: 'recent_30d',
+  AgentsOnly: 'agents_only',
   AgentTasks: 'agent_tasks',
   Selected: 'selected',
 } as const;
@@ -81,7 +83,10 @@ export type OwnershipBatchIneligibleReason =
 
 export const OWNERSHIP_MANUAL_SOURCE = 'manual_claim';
 export const OWNERSHIP_BATCH_SOURCE = 'legacy_batch_claim';
+export const OWNERSHIP_AUTO_CONTINUE_SOURCE = 'auto_continue_claim';
 export const OWNERSHIP_PLAN_TTL_MS = 5 * 60 * 1000;
 
 export const isClaimedOwnershipSource = (source: string | null | undefined): boolean =>
-  source === OWNERSHIP_MANUAL_SOURCE || source === OWNERSHIP_BATCH_SOURCE;
+  source === OWNERSHIP_MANUAL_SOURCE
+  || source === OWNERSHIP_BATCH_SOURCE
+  || source === OWNERSHIP_AUTO_CONTINUE_SOURCE;

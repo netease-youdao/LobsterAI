@@ -112,5 +112,6 @@ describe('guardEmptyStopStream', () => {
     expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain(EMPTY_RESPONSE_CODE);
     expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain('STREAM_CLOSED');
     expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain('MALFORMED_RESPONSE');
+    expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain('INVALID_TOOL_ARGUMENTS');
   });
 });

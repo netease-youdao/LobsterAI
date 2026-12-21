@@ -23,9 +23,12 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
+import java.math.BigDecimal
+import java.text.NumberFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @Composable
 internal fun SubscriptionConfirmation(
@@ -34,6 +37,7 @@ internal fun SubscriptionConfirmation(
     orderDetails: List<String>, orderActionLabel: String?,
     primaryEnabled: Boolean, canRetry: Boolean, onRetry: () -> Unit,
     onClose: () -> Unit, onPay: () -> Unit,
+    credits: JSONObject? = null,
 ) {
     var agreed by remember(agreementKey) { mutableStateOf(false) }
     var document by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -72,6 +76,30 @@ internal fun SubscriptionConfirmation(
                     HorizontalDivider(color = drawerPalette().separator)
                     SubscriptionDetailRow(if (hasCharge) checkoutLabel("首期支付", "First payment") else checkoutLabel("套餐月价", "Monthly price"), price)
                     renewal?.let { SubscriptionDetailRow(checkoutLabel("每月自动续费", "Monthly renewal"), it) }
+                    credits?.let { creditInfo ->
+                        formatQuoteCredits(creditInfo.value("base"))?.let { base ->
+                            SubscriptionDetailRow(checkoutLabel("每月基础积分", "Monthly base credits"), base)
+                        }
+                        formatQuoteCredits(creditInfo.value("bonus"))?.let { bonus ->
+                            val campaignType = creditInfo.value("campaignType")
+                            val firstMonth = campaignType == "double_eleven" || campaignType == "first_month_bonus"
+                            val bonusLabel = if (firstMonth) checkoutLabel("首月赠分", "First-month bonus")
+                            else checkoutLabel("赠送积分", "Bonus credits")
+                            SubscriptionDetailRow(bonusLabel, bonus)
+                        }
+                        creditInfo.optLong("campaignEndAtEpochMs", -1L).takeIf { it > 0L }?.let { endEpoch ->
+                            val deadline = runCatching {
+                                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                                    .withZone(ZoneId.of("Asia/Shanghai"))
+                                    .format(Instant.ofEpochMilli(endEpoch))
+                            }.getOrNull()
+                            if (deadline != null) {
+                                Text(checkoutLabel("活动赠分需在 $deadline 前完成支付（北京时间）",
+                                    "Campaign bonus applies to payments completed before $deadline (Beijing time)"),
+                                    color = muted, style = LobsterTypography.Caption)
+                            }
+                        }
+                    }
                     settlement?.let {
                         it.amountFen("estimatedRefundAmountFen")?.let { refund ->
                             SubscriptionDetailRow(checkoutLabel("原套餐预计退款", "Estimated previous-plan refund"), checkoutMoney(refund))
@@ -164,6 +192,15 @@ private fun SubscriptionPageDialog(
             }
         }
     }
+}
+
+private fun formatQuoteCredits(raw: String?): String? {
+    val value = raw?.trim()?.toBigDecimalOrNull()?.stripTrailingZeros() ?: return null
+    if (value.signum() <= 0) return null
+    val formatted = NumberFormat.getNumberInstance(Locale.forLanguageTag(L10n.languageTag)).apply {
+        maximumFractionDigits = value.scale().coerceAtLeast(0)
+    }.format(value)
+    return if (L10n.languageTag.startsWith("en", ignoreCase = true)) "$formatted credits" else "${formatted} 积分"
 }
 
 @Composable

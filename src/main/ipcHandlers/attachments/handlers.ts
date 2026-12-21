@@ -17,6 +17,7 @@ import {
 import type {
   AttachmentStageOutcome,
   DiscardStagedRequest,
+  DshFileAttachmentRef,
   OpenAttachmentPermissionSettingsRequest,
   OpenAttachmentPermissionSettingsResponse,
   PickAccessibleFileRequest,
@@ -35,6 +36,7 @@ import type {
   CoworkAttachmentStageService,
   DshAttachmentUploader,
 } from '../../libs/attachments/coworkAttachmentStageService';
+import { resolveDshLocalFileAttachmentPath } from '../../libs/attachments/dshLocalAttachmentReader';
 import {
   classifyFsErrorCode,
   isProtectedAppContainerPath,
@@ -44,6 +46,7 @@ import {
 
 export interface AttachmentHandlerDeps {
   stageService: CoworkAttachmentStageService;
+  dshHomeDir?: string;
   clipboard: ClipboardBackend;
   platform?: NodeJS.Platform;
   /** Optional lookup for active DSH session context to enable eager background upload. */
@@ -422,6 +425,17 @@ export function registerAttachmentHandlers(
         await deps.stageService.discard(request.stageId.trim());
       }
       return { success: true };
+    },
+  );
+
+  ipc.handle(
+    AttachmentIpcChannel.ResolveDurableFilePath,
+    async (_event, ref?: DshFileAttachmentRef): Promise<string | null> => {
+      if (!deps.dshHomeDir || typeof ref?.attachmentId !== 'string' || typeof ref.name !== 'string') return null;
+      const filePath = resolveDshLocalFileAttachmentPath(deps.dshHomeDir, ref);
+      if (!filePath) return null;
+      const stat = await fs.stat(filePath).catch((): null => null);
+      return stat?.isFile() ? filePath : null;
     },
   );
 

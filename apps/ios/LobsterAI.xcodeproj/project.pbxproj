@@ -69,6 +69,7 @@
 		A91000000000000000000003 /* LobsterIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* LobsterIcon.swift */; };
 		A91000000000000000000004 /* ProfileContentProviderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91000000000000000000011 /* ProfileContentProviderTests.swift */; };
 		A91000000000000000000005 /* ProfileViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000013 /* ProfileViewModel.swift */; };
+		A91000000000000000000006 /* LobsterTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LobsterTheme.swift */; };
 		A91213160000000000000001 /* RemoteSessionListMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91213160000000000000002 /* RemoteSessionListMenu.swift */; };
 		AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
@@ -141,6 +142,8 @@
 		AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000003 /* RemoteSessionReadStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */; };
+		B02612100000000000000001 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
+		B02612100000000000000003 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		B07E9D53C88CDFA921F48EFD /* ExpertAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99A97C59D3E62D6752BBF063 /* ExpertAvatarView.swift */; };
 		B10000000000000000000001 /* RemoteTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* RemoteTestSupport.swift */; };
 		B10000000000000000000002 /* RemoteAPIClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* RemoteAPIClientTests.swift */; };
@@ -194,6 +197,14 @@
 		EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
 		EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
 		EA1212000000000000000009 /* AgentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51000000000000000000002 /* AgentSettingsView.swift */; };
+		EA1214000000000000000006 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1214000000000000000007 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
+		EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
+		EA1218000000000000000006 /* PPTXPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1218000000000000000008 /* PPTXPreview.swift */; };
+		EA1218000000000000000007 /* PPTXPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1218000000000000000008 /* PPTXPreview.swift */; };
+		EA1218010000000000000001 /* PPTXPreview in Resources */ = {isa = PBXBuildFile; fileRef = EA1218010000000000000011 /* PPTXPreview */; };
+		EA1218010000000000000002 /* PPTXPreview in Resources */ = {isa = PBXBuildFile; fileRef = EA1218010000000000000011 /* PPTXPreview */; };
 		EA945EE9441197C2234A6C2D /* ExpertAvatarHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE30AD97E295377B72A3728 /* ExpertAvatarHTTPClient.swift */; };
 		F10000000000000000000001 /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		F10000000000000000000201 /* AppleIAPModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000101 /* AppleIAPModels.swift */; };
@@ -350,6 +361,7 @@
 		AF2610260000000000000103 /* RLogReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RLogReporterTests.swift; sourceTree = "<group>"; };
 		AF2710000000000000000011 /* RemoteSessionReadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadState.swift; sourceTree = "<group>"; };
 		AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadStateTests.swift; sourceTree = "<group>"; };
+		B02612100000000000000002 /* WrappedVideoFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrappedVideoFile.swift; sourceTree = "<group>"; };
 		B089975D20A7426C9FA89C5E /* ModelIconCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelIconCatalog.swift; sourceTree = "<group>"; };
 		B10000000000000000000010 /* LobsterAITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LobsterAITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000011 /* RemoteTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTestSupport.swift; sourceTree = "<group>"; };
@@ -382,6 +394,10 @@
 		E1FDCCAE4B2E4256ECD60543 /* expert-default.webp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = file; name = "expert-default.webp"; path = "Fixtures/ExpertAvatar/expert-default.webp"; sourceTree = "<group>"; };
 		E8FA165AAB18B3BF105F627E /* AccountClosureView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AccountClosureView.swift; sourceTree = "<group>"; };
 		EA1212000000000000000008 /* RemoteHTMLPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteHTMLPreview.swift; sourceTree = "<group>"; };
+		EA1214000000000000000008 /* TextPreviewPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextPreviewPage.swift; sourceTree = "<group>"; };
+		EA1215000000000000000008 /* SpreadsheetPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpreadsheetPreview.swift; sourceTree = "<group>"; };
+		EA1218000000000000000008 /* PPTXPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PPTXPreview.swift; sourceTree = "<group>"; };
+		EA1218010000000000000011 /* PPTXPreview */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/PPTXPreview; sourceTree = "<group>"; };
 		F10000000000000000000101 /* AppleIAPModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPModels.swift; sourceTree = SOURCE_ROOT; };
 		F10000000000000000000102 /* AppleIAPAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPAPI.swift; sourceTree = SOURCE_ROOT; };
 		F10000000000000000000103 /* AppleIAPStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPStore.swift; sourceTree = SOURCE_ROOT; };
@@ -493,6 +509,7 @@
 				A10000000000000000000015 /* Assets.xcassets */,
 				A10000000000000000000016 /* LaunchScreen.storyboard */,
 				A72000000000000000000011 /* MarkdownAssets */,
+				EA1218010000000000000011 /* PPTXPreview */,
 				A1000000000000000000001C /* Info.plist */,
 			);
 			path = LobsterAI;
@@ -597,12 +614,16 @@
 				F63000000000000000000001 /* RemoteTaskCredits.swift */,
 				F63000000000000000000004 /* RemoteCreditsView.swift */,
 				A7000000000000000000001D /* RemoteSessionModels.swift */,
+				B02612100000000000000002 /* WrappedVideoFile.swift */,
 				F62000000000000000000003 /* RemoteAgentSettings.swift */,
 				AE1711000000000000000003 /* RemoteSettingsConversation.swift */,
 				AF2710000000000000000011 /* RemoteSessionReadState.swift */,
 				AC7100000000000000000011 /* RemoteActivityTimingStore.swift */,
 				AC7100000000000000000012 /* RemoteActiveProcessIndicator.swift */,
 				EA1212000000000000000008 /* RemoteHTMLPreview.swift */,
+				EA1214000000000000000008 /* TextPreviewPage.swift */,
+				EA1215000000000000000008 /* SpreadsheetPreview.swift */,
+				EA1218000000000000000008 /* PPTXPreview.swift */,
 				A7000000000000000000001E /* RemoteSessionService.swift */,
 				A7000000000000000000001F /* RemoteSessionsViewModel.swift */,
 				A70000000000000000000021 /* RemoteSessionsView.swift */,
@@ -872,6 +893,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				01A7AB9E8477F0A85506E440 /* expert-default.webp in Resources */,
+				EA1218010000000000000002 /* PPTXPreview in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -882,6 +904,7 @@
 				A40000000000000000000001 /* Assets.xcassets in Resources */,
 				A40000000000000000000002 /* LaunchScreen.storyboard in Resources */,
 				A72000000000000000000001 /* MarkdownAssets in Resources */,
+				EA1218010000000000000001 /* PPTXPreview in Resources */,
 				L10000000000000000000004 /* Localizable.strings in Resources */,
 				L10000000000000000000005 /* InfoPlist.strings in Resources */,
 			);
@@ -1001,12 +1024,16 @@
 				F63000000000000000000002 /* RemoteTaskCredits.swift in Sources */,
 				F63000000000000000000005 /* RemoteCreditsView.swift in Sources */,
 				A7000000000000000000000C /* RemoteSessionModels.swift in Sources */,
+				B02612100000000000000001 /* WrappedVideoFile.swift in Sources */,
 				F62000000000000000000001 /* RemoteAgentSettings.swift in Sources */,
 				AE1711000000000000000001 /* RemoteSettingsConversation.swift in Sources */,
 				AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */,
 				AC7100000000000000000001 /* RemoteActivityTimingStore.swift in Sources */,
 				AC7100000000000000000003 /* RemoteActiveProcessIndicator.swift in Sources */,
 				EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */,
+				EA1214000000000000000006 /* TextPreviewPage.swift in Sources */,
+				EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */,
+				EA1218000000000000000006 /* PPTXPreview.swift in Sources */,
 				A7000000000000000000000D /* RemoteSessionService.swift in Sources */,
 				A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */,
 				A7000000000000000000000F /* RemoteSessionsView.swift in Sources */,
@@ -1083,6 +1110,7 @@
 				A91000000000000000000001 /* ProfileContentProvider.swift in Sources */,
 				A91000000000000000000002 /* ProfileModels.swift in Sources */,
 				A91000000000000000000003 /* LobsterIcon.swift in Sources */,
+				A91000000000000000000006 /* LobsterTheme.swift in Sources */,
 				A91000000000000000000004 /* ProfileContentProviderTests.swift in Sources */,
 				A91000000000000000000005 /* ProfileViewModel.swift in Sources */,
 				B10000000000000000000001 /* RemoteTestSupport.swift in Sources */,
@@ -1128,6 +1156,7 @@
 				C20000000000000000000010 /* RemoteRealtimeCoordinator.swift in Sources */,
 				F63000000000000000000003 /* RemoteTaskCredits.swift in Sources */,
 				C20000000000000000000012 /* RemoteSessionModels.swift in Sources */,
+				B02612100000000000000003 /* WrappedVideoFile.swift in Sources */,
 				F62000000000000000000002 /* RemoteAgentSettings.swift in Sources */,
 				AE1711000000000000000002 /* RemoteSettingsConversation.swift in Sources */,
 				AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */,
@@ -1146,6 +1175,9 @@
 				E10000000000000000000003 /* RemoteCommandModels.swift in Sources */,
 				EA1212000000000000000009 /* AgentSettingsView.swift in Sources */,
 				EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */,
+				EA1214000000000000000007 /* TextPreviewPage.swift in Sources */,
+				EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */,
+				EA1218000000000000000007 /* PPTXPreview.swift in Sources */,
 				F10000000000000000000001 /* RemoteSessionService.swift in Sources */,
 				D10000000000000000000002 /* RemoteMathPlaceholderProcessor.swift in Sources */,
 				D10000000000000000000003 /* RemoteMathPlaceholderProcessorTests.swift in Sources */,
@@ -1220,6 +1252,7 @@
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -1280,6 +1313,7 @@
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -1307,7 +1341,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1321,15 +1355,14 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于将你说的话转换为任务文字。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchStoryboardName = LaunchScreen;
-				INFOPLIST_KEY_UIRequiresFullScreen = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1348,7 +1381,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1362,15 +1395,14 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于将你说的话转换为任务文字。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchStoryboardName = LaunchScreen;
-				INFOPLIST_KEY_UIRequiresFullScreen = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1389,7 +1421,7 @@
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "";
 				GENERATE_INFOPLIST_FILE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1413,7 +1445,7 @@
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "";
 				GENERATE_INFOPLIST_FILE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

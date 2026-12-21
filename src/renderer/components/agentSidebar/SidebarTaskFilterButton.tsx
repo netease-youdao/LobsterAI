@@ -139,7 +139,13 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
     isSelected: filter.time === time,
     next: { ...filter, time },
   }));
-  const allOptions = [...statusOptions, ...timeOptions];
+  const sources: MenuOption[] = [{
+    key: 'scheduled',
+    label: i18nService.t('sidebarIncludeScheduled'),
+    isSelected: filter.showScheduled !== false,
+    next: { ...filter, showScheduled: filter.showScheduled === false },
+  }];
+  const allOptions = [...statusOptions, ...timeOptions, ...sources];
   const allOptionsRef = useRef(allOptions);
   allOptionsRef.current = allOptions;
 
@@ -204,7 +210,7 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
           key={option.key}
           ref={(node) => { itemRefs.current[offset + index] = node; }}
           type="button"
-          role="menuitemradio"
+          role={options === sources ? 'menuitemcheckbox' : 'menuitemradio'}
           aria-checked={option.isSelected}
           tabIndex={-1}
           className={menuItemClassName}
@@ -307,6 +313,8 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
           {renderGroup(i18nService.t('sidebarFilterStatusHeading'), statusOptions, 0)}
           <div className="mx-1 my-1 border-t border-border" role="separator" />
           {renderGroup(i18nService.t('sidebarFilterTimeHeading'), timeOptions, statusOptions.length)}
+          <div className="mx-1 my-1 border-t border-border" role="separator" />
+          {renderGroup(i18nService.t('sidebarFilterSource'), sources, statusOptions.length + timeOptions.length)}
           {isActive && (
             <>
               <div className="mx-1 my-1 border-t border-border" role="separator" />
@@ -317,7 +325,7 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
                 tabIndex={-1}
                 className={`${menuItemClassName} text-secondary`}
                 onClick={() => {
-                  onChange(DEFAULT_SIDEBAR_TASK_FILTER);
+                  onChange({ ...DEFAULT_SIDEBAR_TASK_FILTER, showScheduled: filter.showScheduled });
                   closeAndFocusTrigger();
                 }}
               >

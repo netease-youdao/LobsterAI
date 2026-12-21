@@ -4,8 +4,10 @@ import { createHash } from 'crypto';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteSyncRecoveryState } from '../../shared/remote/recovery';
 import { RemoteImportValidation } from '../../shared/remote/retention';
+import { cloudSyncUploadSuppressedSessionSql } from './remoteCloudSyncPolicy';
 import { displayTaskCanRetry, readRemoteDisplayTaskHealth, type TaskSyncContext, TaskSyncFailureReason, type TaskSyncHealth, TaskSyncPhase, type TaskSyncRecord } from './remoteDisplayHealthTask';
 import { projectionFault, projectionProbeEligible } from './remoteProjectionFaults';
+import { remotePublicationPendingSql } from './remotePublicationOrigins';
 import type { SyncRow } from './remoteStore';
 import { readRecoveryLedger, recoveryDisplay, type RecoveryLedger,RecoveryOutcome } from './remoteSyncRecoveryLedger';
 import { ImportPartHashMismatch, RemoteRecoveryPolicyVersion } from './remoteSyncRecoveryPolicy';
@@ -73,6 +75,7 @@ export class RemoteTaskSyncState {
       CREATE INDEX IF NOT EXISTS idx_remote_sync_task_retry_deadline
       ON remote_sync_task_state(owner_user_id,owner_scope_key,target_key,device_id,MAX(next_retry_at,server_retry_at),local_session_id)
       WHERE phase NOT IN ('isolated','closed');`);
+    this.schemaVersionStmt = db.prepare('PRAGMA schema_version');
   }
   private report(context: TaskSyncContext, id: string, stage: string, outcome: string, reason?: string, operationId?: string): void {
     try {
@@ -397,6 +400,18 @@ export class RemoteTaskSyncState {
     return this.pendingCandidates(context, 1, true, [], importsFull, include)[0]?.retry_at ?? null;
   }
   private hasSessionUpdatedAtColumn = false;
+  private readonly schemaVersionStmt: Database.Statement;
+  private admissionTablesCache: { version: number; ready: boolean } | null = null;
+  private hasAdmissionTables(): boolean {
+    const version = (this.schemaVersionStmt.get() as { schema_version: number }).schema_version;
+    if (this.admissionTablesCache && this.admissionTablesCache.version === version) {
+      return this.admissionTablesCache.ready;
+    }
+    const count = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('remote_sync_session_admissions','remote_sync_admission_evidence','remote_sync_targets')").all().length;
+    const ready = count === 3;
+    this.admissionTablesCache = { version, ready };
+    return ready;
+  }
   private hasSessionUpdatedAt(): boolean {
     if (this.hasSessionUpdatedAtColumn) return true;
     const cols = this.db.prepare('PRAGMA table_info(cowork_sessions)').all() as Array<{ name: string }>;
@@ -404,8 +419,7 @@ export class RemoteTaskSyncState {
     return this.hasSessionUpdatedAtColumn;
   }
   private pendingCandidates(context: TaskSyncContext, limit: number, future: boolean, preferred: string[] = [], importsFull = false, include?: (sessionId: string) => boolean): Array<SyncRow & { retry_at: number }> {
-    const admissionTables = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('remote_sync_session_admissions','remote_sync_admission_evidence','remote_sync_targets')").all();
-    const needsAdmission = admissionTables.length === 3 ? `OR EXISTS(SELECT 1 FROM remote_sync_session_admissions a
+    const needsAdmission = this.hasAdmissionTables() ? `OR EXISTS(SELECT 1 FROM remote_sync_session_admissions a
       JOIN remote_sync_targets target ON target.target_id=a.target_id AND target.owner_user_id=o.owner_user_id AND target.owner_scope_key=o.owner_scope_key
       WHERE a.target_id=? AND a.local_session_id=s.local_id AND a.owner_user_id=o.owner_user_id AND a.owner_scope_key=o.owner_scope_key
         AND (a.admission<>'verified' OR a.device_id<>?))
@@ -415,6 +429,9 @@ export class RemoteTaskSyncState {
         AND NOT EXISTS(SELECT 1 FROM remote_sync_session_admissions a WHERE a.target_id=? AND a.local_session_id=s.local_id
           AND a.owner_user_id=o.owner_user_id AND a.owner_scope_key=o.owner_scope_key AND a.device_id=? AND a.admission='verified'))` : '';
     const admissionArgs = needsAdmission ? [context.target, context.deviceId, `admission:${context.target}`, context.target, context.deviceId] : [];
+    const publicationAllowed = remotePublicationPendingSql(this.db, context.owner, context.target, 's.local_id');
+    const suppressedSql = cloudSyncUploadSuppressedSessionSql(this.db, 's.local_id');
+    const suppressedClause = suppressedSql === '0' ? '' : `AND NOT (${suppressedSql})`;
     const deadline = 'MAX(t.next_retry_at,t.server_retry_at)';
     const useUpdatedAt = !future && this.hasSessionUpdatedAt();
     const source = future ? `remote_sync_task_state t INDEXED BY idx_remote_sync_task_retry_deadline
@@ -439,28 +456,44 @@ export class RemoteTaskSyncState {
     const priority = preferred.length
       ? `CASE WHEN ${savedImport} THEN 0 WHEN s.local_id IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END,` : '';
     const bounded = Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50));
-    const baseSql = `SELECT s.*,${deadline} AS retry_at FROM ${source}
+    const fromAndWhere = `FROM ${source}
       WHERE ${scope} AND o.ownership_status='confirmed' AND (${eligibility})
         AND (((s.needs_snapshot=1 OR s.source_seq>s.ack_seq OR EXISTS(SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id)
           OR EXISTS(SELECT 1 FROM remote_state x WHERE x.key='import:'||s.local_id OR x.key='syncFailure:'||s.local_id))
           ${importsFull ? `AND (s.needs_snapshot=0 OR ${savedImport})` : ''})
           OR t.phase='reconciling' ${needsAdmission})
+        AND ${publicationAllowed.sql}
+        ${suppressedClause}
       ORDER BY ${priority}${orderClause}`;
-    const args = [context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...(preferred.length ? [JSON.stringify(preferred)] : [])];
+    const args = [context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...publicationAllowed.params, ...(preferred.length ? [JSON.stringify(preferred)] : [])];
     if (!include) {
-      return this.db.prepare(`${baseSql} LIMIT ?`).all(...args, bounded) as Array<SyncRow & { retry_at: number }>;
+      return this.db.prepare(`SELECT s.*,${deadline} AS retry_at ${fromAndWhere} LIMIT ?`).all(...args, bounded) as Array<SyncRow & { retry_at: number }>;
     }
-    const pageSize = future ? 64 : Math.max(bounded, 100);
-    const statement = this.db.prepare(`${baseSql} LIMIT ? OFFSET ?`);
+    // Always complete SQLite reads before invoking `include`, which may lazily open the
+    // sidecar control ledger and write its core locator table on the same connection.
+    const pageSize = Math.max(bounded, 100);
+    const firstPage = this.db.prepare(`SELECT s.*,${deadline} AS retry_at ${fromAndWhere} LIMIT ?`).all(...args, pageSize) as Array<SyncRow & { retry_at: number }>;
     const results: Array<SyncRow & { retry_at: number }> = [];
-    for (let offset = 0; results.length < bounded; offset += pageSize) {
-      const page = statement.all(...args, pageSize, offset) as Array<SyncRow & { retry_at: number }>;
-      for (const row of page) {
-        if (!include(row.local_id)) continue;
-        results.push(row);
-        if (results.length >= bounded) break;
-      }
-      if (page.length < pageSize) break;
+    const seen = new Set<string>();
+    for (const row of firstPage) {
+      seen.add(row.local_id);
+      if (!include(row.local_id)) continue;
+      results.push(row);
+      if (results.length >= bounded) return results;
+    }
+    if (firstPage.length < pageSize) return results;
+    // If every row in the first page was skipped (e.g. adopted by availability),
+    // scan ordered IDs once in a single query instead of quadratic OFFSET pagination.
+    const remaining = this.db.prepare(`SELECT s.local_id,${deadline} AS retry_at ${fromAndWhere}`).all(...args) as Array<{ local_id: string; retry_at: number }>;
+    const rowStmt = this.db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
+    for (const item of remaining) {
+      if (seen.has(item.local_id)) continue;
+      seen.add(item.local_id);
+      if (!include(item.local_id)) continue;
+      const syncRow = rowStmt.get(item.local_id) as SyncRow | undefined;
+      if (!syncRow) continue;
+      results.push({ ...syncRow, retry_at: item.retry_at });
+      if (results.length >= bounded) break;
     }
     return results;
   }

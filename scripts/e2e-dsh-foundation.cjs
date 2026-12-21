@@ -75,7 +75,117 @@ function countFiles(dir) {
   return total;
 }
 
+// Use only the throwaway home. Never print a document or launch credential
+// in an assertion diff. This also runs against packaged Windows resources.
+async function verifyCredentialRecovery(host) {
+  const home = host.getStatus().dshHomeDir;
+  const doc = path.join(home, '.credentials.yaml');
+  const lock = doc + '.lock';
+  const bytes = fs.readFileSync(doc);
+  const originalTime = fs.statSync(doc).mtimeMs;
+  const old = new Date(Date.now() - 60_000);
+  const owner = String(process.pid) + '\n';
+  fs.writeFileSync(lock, owner, { flag: 'wx', mode: 0o600 });
+  fs.utimesSync(lock, old, old);
+  await host.restart();
+  assert(host.isReady() && fs.readFileSync(lock, 'utf8') === owner, 'Read-only boot disturbed a live writer');
+  await host.stop();
+  fs.unlinkSync(lock);
+
+  const writer = fs.openSync(lock, 'wx', 0o600);
+  try {
+    fs.utimesSync(lock, old, old);
+    await host.restart();
+    assert(host.isReady() && fs.statSync(lock).size === 0, 'An open empty lock was taken over');
+  } finally {
+    fs.closeSync(writer);
+    await host.stop();
+  }
+  await host.restart();
+  assert(host.isReady() && !fs.existsSync(lock), 'An abandoned empty credential lock survived restart');
+  assert(fs.readFileSync(doc).equals(bytes) && fs.statSync(doc).mtimeMs === originalTime, 'Restart rewrote credentials');
+  await host.stop();
+  log('Read-only browser auth, live writer protection and empty credential lock recovery passed.');
+}
+
 const E2E_EXTERNAL_PLUGIN_NAME = '@dsh-external/dsh-e2e-loader-probe';
+
+async function verifyProfileRecovery(host, sessionId, cwd) {
+  const { DshProfileRecoveryState: State } = require('../dist-electron/shared/dshEngine/pluginRecovery.js');
+  const { DshHostPhase, DshOpsAction, DshPermissionPreset } = require('../dist-electron/shared/dshEngine/hostConstants.js');
+  const { profileDir, dshHomeDir } = host.getStatus();
+  const patch = path.join(profileDir, 'cordis.patch.yml');
+  const homePatch = path.join(dshHomeDir, 'cordis.patch.yml');
+  const marker = path.join(dshHomeDir, 'e2e-external-plugin-loaded.json');
+  const credentials = path.join(dshHomeDir, '.credentials.yaml');
+  const original = fs.readFileSync(patch);
+  const account = fs.readFileSync(credentials);
+  const phases = [];
+  const parseErrors = [];
+  host.on('phaseChange', phase => phases.push(phase));
+  host.on('log', ({ text }) => {
+    if (text.includes('failed to parse patches')) parseErrors.push(text);
+  });
+  await host.setPermissionPreset(DshPermissionPreset.ReadOnly);
+  await host.setPermissionPreset(DshPermissionPreset.ReadOnly, sessionId);
+  await host.stop();
+  fs.unlinkSync(marker);
+  fs.writeFileSync(patch, Buffer.alloc(3));
+  await host.start();
+  assert.equal(host.getStatus().profileRecovery, State.Restored);
+  assert.deepEqual(fs.readFileSync(patch), original);
+  assertExternalPluginMarker(marker, 'restored profile');
+
+  // An unreadable edit in a different layer has no matching known-good
+  // replacement. The base host must skip it in both boot and settings forms.
+  await host.stop();
+  fs.unlinkSync(marker);
+  const broken = '- id: [unfinished\n';
+  fs.writeFileSync(homePatch, broken);
+  await host.start();
+  assert.equal(host.getStatus().profileRecovery, State.BaseConfig);
+  assert(host.isBaseProfile() && (await host.pluginRecovery.status()).safe);
+  assert.equal(fs.readFileSync(homePatch, 'utf8'), broken);
+  assert(!fs.existsSync(marker), 'Base host imported user code');
+  const client = host.getClient();
+  const health = await client.callOps(DshOpsAction.Health);
+  assert(health.ok && health.pluginsReady.approvalGuard && health.pluginsReady.modelBridge);
+  const bound = await client.callOps(DshOpsAction.BindSessionContext, { sessionId, agentId: 'main' });
+  assert.equal(bound.permissionPreset, DshPermissionPreset.ReadOnly);
+  assert.equal((await client.getSessionProjections(sessionId))?.values?.title, '改'.repeat(26));
+  const fresh = await client.createSession({ cwd });
+  await verifySessionImages(host, fresh.sessionId);
+  assert.equal(parseErrors.length, 0, 'A base-mode settings reader still loaded the damaged layer');
+
+  await host.restart({ repairProfile: true });
+  assert.equal(host.getStatus().profileRecovery, State.Defaults);
+  assert(!host.isBaseProfile() && !fs.existsSync(homePatch));
+  assert.deepEqual(fs.readFileSync(patch), original);
+  assertExternalPluginMarker(marker, 'quick repair');
+  await host.stop();
+  const incompatible = '- id: webserver\n  config:\n    port: bad-port\n';
+  fs.writeFileSync(patch, incompatible);
+  await host.start();
+  assert.equal(host.getStatus().profileRecovery, State.BasePlugin);
+  assert.equal(fs.readFileSync(patch, 'utf8'), incompatible);
+  await host.stop();
+  const disabledGuard = '- id: lobster-approval-guard\n  disabled: true\n';
+  fs.writeFileSync(patch, disabledGuard);
+  await host.start();
+  assert.equal(host.getStatus().profileRecovery, State.BasePlugin);
+  assert((await host.getClient().callOps(DshOpsAction.Health)).pluginsReady.approvalGuard);
+  assert.equal(fs.readFileSync(patch, 'utf8'), disabledGuard);
+  await host.stop();
+  fs.writeFileSync(patch, original);
+  await host.start();
+  assert(!host.isBaseProfile() && !host.getStatus().profileRecovery);
+  assert(!phases.includes(DshHostPhase.Failed), 'Displayed a failed state during recovery');
+  assert.deepEqual(fs.readFileSync(credentials), account);
+  const profiles = path.dirname(profileDir);
+  const leftovers = fs.readdirSync(profiles).filter(name => name.startsWith('lobsterai-base-'));
+  assert.deepEqual(leftovers.map(name => fs.readdirSync(path.join(profiles, name))), []);
+  log('Profile recovery, base-mode turns, history, permissions, credentials and normal restart passed.');
+}
 
 // Build the smallest realistic out-of-tree profile plugin: it is ESM, lives
 // under the profile's own node_modules, and is enabled from cordis.patch.yml.
@@ -214,6 +324,7 @@ async function main() {
     });
     return;
   }
+  const { verifyUserTerminal } = require('./verify-dsh-user-terminal.cjs');
   const { DshHostManager, resolveBundledDshPaths } = require('../dist-electron/main/libs/dsh/dshHostManager.js');
   const { resolveBundledPnpmEntry } = require('../dist-electron/main/libs/dsh/dshProfileManager.js');
   const { findOrphanedDshRuntimes, isDshWebCommand, parseProcessTable } = require('../dist-electron/main/libs/dshOrphanReaper.js');
@@ -238,6 +349,7 @@ async function main() {
 
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobster-embedded-e2e-'));
   const hosts = [];
+  let renamedSessionId;
   const before = countFiles(layout.runtimeDir);
   try {
     for (const name of ['first', 'second']) {
@@ -247,7 +359,21 @@ async function main() {
       const host = new DshHostManager({ ...layout, userDataDir, skillsDir, executablePath: electron, instanceId: name });
       hosts.push(host);
       const marker = prepareExternalPluginProfile(host.getStatus().dshHomeDir);
+      const patch = path.join(host.getStatus().profileDir, 'cordis.patch.yml');
+      const initialPatch = fs.readFileSync(patch);
+      const initialMtime = fs.statSync(patch, { bigint: true }).mtimeNs;
+      const credentials = path.join(host.getStatus().dshHomeDir, '.credentials.yaml');
+      if (name === 'second') {
+        fs.writeFileSync(credentials, 'E2E_REFERENCE: preserved\n', { mode: 0o600 });
+        fs.writeFileSync(credentials + '.lock', '', { flag: 'wx', mode: 0o600 });
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(credentials + '.lock', old, old);
+      }
       await host.start();
+      if (name === 'second') {
+        assert(fs.readFileSync(credentials, 'utf8').includes('E2E_REFERENCE: preserved'), 'Legacy reference lost');
+        assert(!fs.existsSync(credentials + '.lock'), 'Credential migration left its lock');
+      }
       assertExternalPluginMarker(marker, name);
       const client = host.getClient();
       const health = await client.callOps(DshOpsAction.Health);
@@ -267,11 +393,16 @@ async function main() {
         sessionTitle: { desktopTitle },
       });
       await verifySessionImages(host, created.sessionId);
+      assert.deepEqual(fs.readFileSync(patch), initialPatch, 'Session model selection changed the profile');
+      assert.equal(fs.statSync(patch, { bigint: true }).mtimeNs, initialMtime, 'A session turn rewrote the profile');
       if (name === 'first') {
+        await verifyUserTerminal(client, created.sessionId);
+        log('User terminal input, resize, reattachment, idle retention, exit and cleanup passed.');
         const nativeTitle = (await client.getSessionProjections(created.sessionId))?.values?.title;
         assert.equal(nativeTitle, '测'.repeat(26));
         assert.equal(nativeTitle, dshSessionTitle(desktopTitle));
         const receipt = await client.renameSession(created.sessionId, '改'.repeat(40));
+        renamedSessionId = created.sessionId;
         const history = await client.getSessionEvents(created.sessionId, { maxMessages: 5 });
         const renameEvent = history.records.map(record => record.event).find(event => event.seq === receipt.seq);
         assert.equal(renameEvent?.type, 'session/title');
@@ -293,7 +424,23 @@ async function main() {
       assert.equal(findOrphanedDshRuntimes(table, electron).length, 0, 'An owned embedded host was selected for termination');
     }
     await hosts[1].stop();
+    await verifyCredentialRecovery(hosts[1]);
     assert.equal((await hosts[0].getClient().callOps(DshOpsAction.Health)).ok, true);
+    // Simulate an upgrade with only the durable history and no projection
+    // cache. Reading the list must recover the title without opening an agent.
+    const first = hosts[0];
+    const cacheDir = path.join(first.getStatus().dshHomeDir, 'storages', 'session_projcache', 'sessions');
+    await first.stop();
+    fs.renameSync(cacheDir, path.join(temp, 'old-projections'));
+    await first.start();
+    const cwd = path.join(temp, 'first');
+    await first.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: renamedSessionId, cwd }]);
+    const cold = (await first.getClient().listSessions()).items.find(row => row.sessionId === renamedSessionId);
+    assert.equal(cold?.agentAvailable, false);
+    assert.equal(cold?.projections?.values?.title, '改'.repeat(26));
+    assert.equal(cold?.projections?.values?.sessionListMetadata?.blank, false);
+    log('Recovered cold session title and list metadata without activating an agent.');
+    await verifyProfileRecovery(first, renamedSessionId, cwd);
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });
       await step('native picker paths', electron, [path.join(__dirname, 'verify-dsh-picker-path-read.cjs'), layout.runtimeDir], { env: childEnv });

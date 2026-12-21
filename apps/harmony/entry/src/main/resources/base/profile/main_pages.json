@@ -1,0 +1,16 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/LoginMethod",
+    "pages/InstallationPrivacy",
+    "pages/Profile",
+    "pages/AccountClosure",
+    "pages/Feedback",
+    "pages/Billing",
+    "pages/ModelPricing",
+    "pages/PurchasePlans",
+    "pages/TokenActivity",
+    "pages/AgentSettings",
+    "pages/CloudTask"
+  ]
+}

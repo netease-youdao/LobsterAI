@@ -13,6 +13,7 @@ import {
   DshPluginUpdateOutcomeKind,
   DshPluginUpdateStep,
 } from '../../../shared/dshEngine/hostConstants';
+import { RECOVERABLE_PLUGINS } from '../../../shared/dshEngine/pluginRecovery';
 import {
   dshHostService,
   type DshPluginUpdateOutcome,
@@ -297,7 +298,7 @@ export const DshPluginUpdateModal: React.FC<DshPluginUpdateModalProps> = ({
           </div>
 
           <p className={`${SETTINGS_DESCRIPTION_TEXT} text-secondary leading-relaxed`}>
-            {t('dshPluginsUpdateConfirmDesc')
+            {RECOVERABLE_PLUGINS.includes(target.name) ? t('dshRecoveryUpdateHelp') : t('dshPluginsUpdateConfirmDesc')
               .replace('{from}', fromLabel)
               .replace('{to}', toLabel)}
           </p>

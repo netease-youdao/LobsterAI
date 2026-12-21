@@ -4,9 +4,11 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import { CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
+import { MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
 import { ModelPresetId, modelPresetModelId } from '../../../shared/modelPresets/constants';
 import type { CoworkMessage } from '../../types/cowork';
 import { ActivityStepKind } from './constants';
@@ -46,6 +48,7 @@ import {
   getToolResultDisplay,
   getTurnActivityFingerprint,
   getTurnAnswerStartIndex,
+  getTurnContinuationMessageId,
   getTurnEndTimestamp,
   getTurnMessageIds,
   getTurnReplyMessageIds,
@@ -501,6 +504,60 @@ const reconnectMessage = (status: ModelReconnectStatus, attempt = 2): CoworkMess
   content: 'Reconnecting',
   timestamp: 0,
   metadata: { kind: CoworkSystemMessageKind.ModelReconnect, status, attempt, maxAttempts: 5 },
+});
+
+test('an output limit remains visible after thinking and only offers continuation at the session tail', () => {
+  const notice: CoworkMessage = {
+    id: 'limit', type: 'system', content: 'Output limit reached', timestamp: 1,
+    metadata: { kind: CoworkSystemMessageKind.OutputLimit },
+  };
+  const chunks = chunkConsolidatedItemsForDisplay([
+    activityThinkingItem('thinking'), { type: 'system', message: notice },
+  ]);
+  expect(chunks[getTurnAnswerStartIndex(chunks)]).toMatchObject({ kind: 'item', index: 1 });
+  expect(getTurnContinuationMessageId({ messages: [notice] })).toBe(notice.id);
+  expect(getTurnContinuationMessageId({ messages: [notice], totalMessages: 2 })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [notice], messagesOffset: 1, totalMessages: 2 })).toBe(notice.id);
+  expect(getTurnContinuationMessageId({ messages: [notice, { ...notice, id: 'next', type: 'user' }] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [reconnectMessage(ModelReconnectStatus.Failed)] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [
+    { ...notice, id: 'dropped', metadata: { [MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY]: true } },
+  ] })).toBe('dropped');
+});
+
+test('gateway actions stay available through a model switch only for the last fully loaded error', () => {
+  const failure: CoworkMessage = {
+    id: 'gateway', type: 'system', content: '', timestamp: 1,
+    metadata: { error: 'Unavailable', errorDetail: { providerErrorType: MODEL_SERVER_ERROR, httpCode: '502' } },
+  };
+  const change: CoworkMessage = {
+    id: 'change', type: 'system', content: '', timestamp: 2,
+    metadata: {
+      kind: CoworkSystemMessageKind.ModelChanged,
+      modelChange: { previousModelRef: 'custom_5/a', nextModelRef: 'custom_5/b' },
+    },
+  };
+  const legacy = { ...failure, metadata: { error: '502 <html>', errorDetail: { providerErrorType: MODEL_SERVER_ERROR } } };
+  expect(getTurnContinuationMessageId({ messages: [legacy] })).toBe(failure.id);
+  expect(getTurnContinuationMessageId({ messages: [failure, change] })).toBe(failure.id);
+  expect(getTurnContinuationMessageId({ messages: [failure, change], totalMessages: 3 })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [failure, change, { ...failure, type: 'user' }] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [
+    { ...legacy, metadata: { ...legacy.metadata, error: '500 body mentions 502' } },
+  ] })).toBeNull();
+});
+
+test('gateway retry labels distinguish recovery, cancellation and exhaustion from transport errors', () => {
+  const label = (status: ModelReconnectStatus) => {
+    const row = reconnectMessage(status, 4);
+    return getModelReconnectMessageLabel({
+      ...row, metadata: { ...row.metadata, errorCode: MODEL_SERVER_ERROR, httpCode: '503' },
+    });
+  };
+  expect(label(ModelReconnectStatus.Retrying)).toBe('模型服务暂时不可用（HTTP 503），正在重试 4/5');
+  expect(label(ModelReconnectStatus.Recovered)).toBe('模型服务已恢复，已继续执行');
+  expect(label(ModelReconnectStatus.Failed)).toBe('模型服务未恢复，已重试 4 次');
+  expect(label(ModelReconnectStatus.Stopped)).toBe('已停止重试模型请求');
 });
 
 test('a reconnect row folds into the process instead of the answer', () => {

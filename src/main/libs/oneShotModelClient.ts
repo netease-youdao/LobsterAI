@@ -139,6 +139,9 @@ export function toOneShotTarget(options: {
     return { error: OneShotTargetError.UnsupportedModel, detail: 'oauth' };
   }
   let baseUrl = providerConfig.baseUrl.replace(/\/+$/, '');
+  if (!baseUrl && providerConfig.apiKey !== PROXY_TOKEN_PLACEHOLDER) {
+    return { error: OneShotTargetError.UnsupportedModel, detail: 'catalog-routed' };
+  }
   let apiKey: string;
   if (providerConfig.apiKey === PROXY_TOKEN_PLACEHOLDER) {
     if (!isLoopbackProxyBaseUrl(baseUrl)) {

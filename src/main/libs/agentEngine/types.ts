@@ -9,12 +9,23 @@ import type {
   CoworkBtwSubmitResponse,
 } from '../../../shared/cowork/btw';
 import type { ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
-import type { CoworkGoal } from '../../../shared/cowork/goal';
+import type {
+  CoworkGoal,
+  CoworkGoalActionRequest,
+  CoworkGoalActionResult,
+  CoworkGoalCommandResult,
+} from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageAttachments';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
+import type {
+  CoworkCollaborationMode,
+  CoworkPlanState,
+  CoworkSessionModesSnapshot,
+  CoworkSetPlanModeResult,
+} from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
-import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
-import type { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
+import type { CoworkSteerContent, CoworkSteerResponse } from '../../../shared/cowork/steer';
+import type { DshPermissionPreset, DshRemoteTurnUnknownReason, DshSessionIdleReason, RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -63,6 +74,12 @@ export type CoworkStoppedTurn = {
   startedAt?: number;
 };
 
+export interface CoworkSessionIdleProof {
+  idle: boolean;
+  reason?: DshSessionIdleReason;
+  lastTurnEndAt?: number | null;
+}
+
 export interface CoworkRuntimeEvents {
   [CoworkRuntimeLifecycleEvent.GatewayReady]: () => void;
   [CoworkRuntimeDiagnosticEvent.RunReconciliationRequired]: (sessionId: string, nativeRequestId: string) => void;
@@ -72,6 +89,7 @@ export interface CoworkRuntimeEvents {
   sessionStatus: (sessionId: string, status: CoworkSessionStatus) => void;
   btwResult: (sessionId: string, result: CoworkBtwEntry) => void;
   goalUpdate: (sessionId: string, goal: CoworkGoal | null) => void;
+  planUpdate: (sessionId: string, plan: CoworkPlanState) => void;
   contextUsageUpdate: (sessionId: string, usage: CoworkContextUsage) => void;
   contextMaintenance: (sessionId: string, active: boolean, manualRequest?: ManualCompactionRequest) => void;
   permissionRequest: (sessionId: string, request: PermissionRequest) => void;
@@ -162,6 +180,8 @@ export type CoworkMediaAttachmentRef = {
 export type CoworkMediaSelection = MediaSelection;
 
 export interface CoworkSteerDispatch {
+  content?: CoworkSteerContent;
+  activeOnly?: boolean;
   checkAccess(): void;
   submitContinuation(): Promise<void>;
 }
@@ -195,6 +215,7 @@ export type CoworkStartOptions = {
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   skipTodoUpdates?: boolean;
   autoApprove?: boolean;
   workspaceRoot?: string;
@@ -230,6 +251,7 @@ export type CoworkContinueOptions = {
   /** Optional user-facing message text to persist when it differs from the model prompt. */
   userMessageContent?: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   skipTodoUpdates?: boolean;
   skillIds?: string[];
   messageSkillIds?: string[];
@@ -260,7 +282,10 @@ export interface CoworkSessionRecoverySnapshot {
   sessionKey: string;
   runId?: string;
   hasActiveRun?: boolean;
+  activity?: { nextStep?: number; nextTurn?: number; linkedSteps?: number; children?: number; agentRunning?: boolean };
   status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+  unknownReason?: DshRemoteTurnUnknownReason;
+  foreignSourceKinds?: string[];
   configuration?: { modelOverride: string; thinkingLevel: string };
 }
 
@@ -295,14 +320,20 @@ export interface CoworkRuntime {
   submitBtw?(sessionId: string, question: string, runId: string): Promise<CoworkBtwSubmitResponse>;
   abortBtw?(sessionId: string, runId: string): Promise<CoworkBtwAbortResponse>;
   submitSteer?(sessionId: string, text: string, clientSteerId: string, dispatch?: CoworkSteerDispatch): Promise<CoworkSteerResponse>;
-  runGoalCommand?(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null>;
+  runGoalCommand?(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoalCommandResult>;
+  runGoalAction?(request: CoworkGoalActionRequest, checkAccess?: () => void): Promise<CoworkGoalActionResult>;
+  setPlanMode?(sessionId: string, active: boolean, checkAccess?: () => void): Promise<CoworkSetPlanModeResult>;
+  hydrateSessionModes?(sessionId: string, checkAccess?: () => void): Promise<CoworkSessionModesSnapshot>;
+  getKnownPlanState?(sessionId: string): CoworkPlanState | null;
   patchRemoteSession?(sessionId: string, patch: OpenClawSessionPatch, beforeDispatch: (proof?: CoworkModelOperationProof) => void, operationId: string, check: () => void, localWhenUnbound?: boolean): Promise<CoworkSessionPatchResult | void>;
-  queryModelOperation?(sessionId: string, operationId: string, proof: CoworkModelOperationProof): Promise<boolean | { matched: true; reasoningFallback: true } | typeof import('../../../shared/remote/input').RemoteInputOperationPhase.KnownNotApplied>;
+  queryModelOperation?(sessionId: string, operationId: string, proof: CoworkModelOperationProof, confirmNotReceived?: boolean): Promise<boolean | { matched: true; reasoningFallback: true } | typeof import('../../../shared/remote/input').RemoteInputOperationPhase.KnownNotApplied>;
   patchSession?(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult | void>;
+  setSessionPermissionPreset?(preset: DshPermissionPreset, sessionId: string, checkAccess?: () => void, remoteOnly?: boolean): Promise<void>;
   getRecoveryGatewayBootId?(): string;
   getRecoveryGatewayProcessPid?(): number | undefined;
   querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
-  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
+  querySessionIdle?(sessionId: string, options?: { allowOrphanedOpenTurn?: boolean }, beforeApply?: () => void): Promise<CoworkSessionIdleProof | null>;
+  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean | Promise<boolean>;
   reconcileTerminalActiveTurn?(
     sessionId: string,
     gatewayRunId: string,
@@ -330,6 +361,7 @@ export interface CoworkRuntime {
   configureDualApproval?(configuration: RemoteInteractionConfiguration): void;
   supportsDualApproval?(): boolean;
   supportsRemoteTurns?(): boolean;
+  supportsLocalTurnEvidence?(): boolean;
   supportsRemoteQuestions?(): boolean;
   probeRemoteDecisions?(): Promise<boolean>;
   expirePermissions?(now?: number): void;

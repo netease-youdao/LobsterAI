@@ -43,6 +43,31 @@ beforeEach(() => { vi.spyOn(process, 'kill').mockReturnValue(true); vi.spyOn(con
 afterEach(async () => { transports.splice(0).forEach(transport => transport.dispose()); await settle(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('supervised remote network transport', () => {
+  it('admits recovery and command traffic ahead of a full queue of sync receipts without extra workers', async () => {
+    const { transport, children } = fixture();
+    const receipt = 'https://example.com/api/remote/v3/sync/state';
+    const receipts = Array.from({ length: 64 }, () => transport.queuedFetch(receipt));
+    const settled = Promise.allSettled(receipts);
+    await expect(transport.queuedFetch(receipt)).rejects.toThrow(RemoteNetworkFailure.AdmissionBusy);
+    const urls = ['https://example.com/api/remote/v2/device-connections', base + '/connection-tickets',
+      base + '/devices/desktop/commands/claim'];
+    const urgent = urls.map(url => transport.queuedFetch(url));
+    await settle();
+    const child = children[0];
+    const sent = () => child.messages.filter(message => message.type === Message.Fetch);
+    expect(sent()).toHaveLength(3);
+    for (const message of sent()) success(child, message.id);
+    await settle();
+    expect(sent().slice(3).map(message => message.url)).toEqual(urls);
+    for (const message of sent().slice(3)) success(child, message.id);
+    await Promise.all(urgent);
+    await settle();
+    expect(sent()[6].url).toBe(receipt);
+    expect(children).toHaveLength(1);
+    transport.dispose();
+    await settled;
+  });
+
   it.each([
     ['/v3/sync/state', 'GET'], ['/v3/sync/recoveries/original', 'GET'], ['/v3/sync/recoveries/original/abort', 'POST'],
     ['/v1/sync/imports/original', 'GET'], ['/v1/sync/imports/original/abort', 'POST'], ['/v3/sync/live-projections/original', 'GET'],
@@ -640,14 +665,14 @@ describe('sanitized websocket close diagnostics', () => {
       type: Message.SocketClosed, id, code: 1006,
       diagnostic: {
         opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError,
-        httpStatus: 502, requestId, systemCode: 'ECONNRESET',
+        httpStatus: 502, requestId, systemCode: 'ECONNRESET', retryAfterMs: 75_000,
         extra: 'private-secret',
       },
     });
     expect(closed).toHaveBeenCalledWith({ code: 1006 });
     expect(socket.closeDiagnostic).toEqual({
       opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError,
-      httpStatus: 502, requestId, systemCode: 'ECONNRESET',
+      httpStatus: 502, requestId, systemCode: 'ECONNRESET', retryAfterMs: 75_000,
     });
 
     const bad = transport.socket('wss://example.com/api/remote/v1/ws');
@@ -657,7 +682,7 @@ describe('sanitized websocket close diagnostics', () => {
       type: Message.SocketClosed, id: badId, code: 1006,
       diagnostic: {
         opened: 'yes', wasClean: 1, reason: 'PRIVATE_REASON',
-        httpStatus: 999, requestId: 'not-a-uuid', systemCode: 'PRIVATE_CODE',
+        httpStatus: 999, requestId: 'not-a-uuid', systemCode: 'PRIVATE_CODE', retryAfterMs: -50,
       },
     });
     expect(bad.closeDiagnostic).toBeUndefined();

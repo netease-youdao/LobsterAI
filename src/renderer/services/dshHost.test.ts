@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import { DshHostPhase, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import { RECOVERABLE_PLUGINS, RecoveryAction, RecoveryError } from '../../shared/dshEngine/pluginRecovery';
 import {
   DEFAULT_DSH_AGENT_PRESET_SETTINGS,
   dispatchOpenEmbeddedPlugin,
@@ -8,20 +9,26 @@ import {
   DSH_AGENT_PRESET_SETTINGS_STORAGE_KEY,
   DSH_OPEN_EMBEDDED_PLUGIN_EVENT,
   DSH_PERMISSION_PRESET_CHANGED_EVENT,
+  DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY,
   DSH_PLUGIN_INSTALL_REGISTRY_STORAGE_KEY,
   DSH_PLUGINS_CHANGED_EVENT,
   dshHostService,
+  getDshPluginRestartRequired,
+  loadDismissedDshRecoveryId,
   loadDshAgentPresetSettings,
   loadDshPluginInstallRegistry,
   mapDshPluginModelsToStoreModels,
   sanitizeDshAgentPresetSettings,
   sanitizePersistedInstallRegistryChoice,
+  saveDismissedDshRecoveryId,
   saveDshAgentPresetSettings,
   saveDshPluginInstallRegistry,
+  setDshPluginRestartRequired,
   shouldApplyPermissionPresetEvent,
 } from './dshHost';
 
 afterEach(() => {
+  setDshPluginRestartRequired(false);
   vi.unstubAllGlobals();
 });
 
@@ -488,5 +495,82 @@ describe('dshHostService plugin operations', () => {
     expect(dispatched).toEqual([
       { type: DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT, detail: saved },
     ]);
+  });
+
+  test('tracks plugin restartRequired across mounts, clears on restart or new host startedAt, and persists dismissed recovery id', async () => {
+    const getStatus = vi.fn()
+      .mockResolvedValueOnce({ phase: DshHostPhase.Ready, startedAt: 1000 })
+      .mockResolvedValueOnce({ phase: DshHostPhase.Ready, startedAt: 1000 })
+      .mockResolvedValueOnce({ phase: DshHostPhase.Ready, startedAt: 2000 });
+    const setPluginEnabled = vi.fn(async () => ({ ok: true, restartRequired: true }));
+    const updatePlugin = vi.fn(async () => ({
+      ok: true,
+      outcome: 'applied' as const,
+      from: '1.0.0',
+      to: '1.0.1',
+      restartRequired: true,
+    }));
+    const restart = vi.fn(async () => ({ ok: true }));
+    const pluginRecovery = vi.fn()
+      .mockResolvedValueOnce({ safe: false, error: RecoveryError.Busy })
+      .mockResolvedValueOnce({ safe: false })
+      .mockResolvedValueOnce({ safe: true });
+    const storeGet = vi.fn(async () => '  rev-42  ');
+    const storeSet = vi.fn(async () => undefined);
+
+    vi.stubGlobal('window', {
+      electron: {
+        dshHost: {
+          getStatus,
+          setPluginEnabled,
+          updatePlugin,
+          restart,
+          pluginRecovery,
+        },
+        store: {
+          get: storeGet,
+          set: storeSet,
+        },
+      },
+    });
+
+    await dshHostService.getStatus();
+    expect(getDshPluginRestartRequired()).toBe(false);
+
+    // Staged recoverable plugin updates are tracked via recovery phase, not generic restartRequired.
+    await dshHostService.updatePlugin({ name: RECOVERABLE_PLUGINS[0], version: '1.0.1' });
+    expect(getDshPluginRestartRequired()).toBe(false);
+
+    await dshHostService.updatePlugin({ name: '@acme/regular-plugin', version: '1.0.1' });
+    expect(getDshPluginRestartRequired()).toBe(true);
+
+    // Failed or non-restarting recovery calls do not clear the flag.
+    await dshHostService.pluginRecovery(RecoveryAction.Safe);
+    expect(getDshPluginRestartRequired()).toBe(true);
+    await dshHostService.pluginRecovery(RecoveryAction.Discard);
+    expect(getDshPluginRestartRequired()).toBe(true);
+
+    // Successful safe-mode restart clears the flag.
+    await dshHostService.pluginRecovery(RecoveryAction.Safe);
+    expect(getDshPluginRestartRequired()).toBe(false);
+
+    // Flag stays set for the same host startedAt and clears when the host restarts externally.
+    await dshHostService.setPluginEnabled('@acme/regular-plugin', false);
+    expect(getDshPluginRestartRequired()).toBe(true);
+    await dshHostService.getStatus();
+    expect(getDshPluginRestartRequired()).toBe(true);
+    await dshHostService.getStatus();
+    expect(getDshPluginRestartRequired()).toBe(false);
+
+    // Explicit restart clears the flag.
+    await dshHostService.setPluginEnabled('@acme/regular-plugin', true);
+    expect(getDshPluginRestartRequired()).toBe(true);
+    await dshHostService.restart();
+    expect(getDshPluginRestartRequired()).toBe(false);
+
+    expect(await loadDismissedDshRecoveryId()).toBe('rev-42');
+    expect(storeGet).toHaveBeenCalledWith(DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY);
+    await saveDismissedDshRecoveryId(' rev-99 ');
+    expect(storeSet).toHaveBeenCalledWith(DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY, 'rev-99');
   });
 });

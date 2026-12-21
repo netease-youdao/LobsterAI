@@ -82,6 +82,16 @@ afterEach(() => {
 });
 
 describe('evaluateDshToolApproval', () => {
+  test('requires a locally bound interactive decision before sensitive plugin actions', () => {
+    const local = { toolName: 'game_studio_share', args: {}, agentId: 'main', requiresPluginApproval: true,
+      sessionId: 'native', coworkSessionId: 'desktop', callId: 'one', permissionPreset: DshPermissionPreset.WorkspaceWrite };
+    expect(evaluateDshToolApproval(local).kind).toBe('ask');
+    for (const changes of [{ remoteRequestId: 'remote' }, { permissionPreset: DshPermissionPreset.ReadOnly },
+      { permissionPreset: DshPermissionPreset.FullAccess }, { callId: '' }, { coworkSessionId: '' }]) {
+      expect(evaluateDshToolApproval({ ...local, ...changes }).kind).toBe('deny');
+    }
+  });
+
   test('always asks on destructive shell commands even in auto mode', () => {
     const decision = evaluateDshToolApproval({
       toolName: 'bash',

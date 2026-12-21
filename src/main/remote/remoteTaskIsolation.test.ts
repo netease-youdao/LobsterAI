@@ -8,6 +8,7 @@ import { activateLegacyTestTarget } from '../../../tests/helpers/remoteLegacyReg
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputReason } from '../../shared/remote/input';
+import { REMOTE_REPLY_SYNC_DELAY_MS } from '../../shared/remote/reply';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
@@ -16,13 +17,16 @@ import { RemoteNetworkFailure } from './remoteNetworkProtocol';
 import { RemoteStore, type SyncRow } from './remoteStore';
 
 const owner = { userId: 'isolation-owner', scopeKey: 'personal' };
-const dispose: Array<() => void> = [];
-afterEach(() => { dispose.splice(0).reverse().forEach(fn => fn()); vi.restoreAllMocks(); vi.useRealTimers(); });
+const dispose: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  try { for (const clean of dispose.splice(0).reverse()) await clean(); }
+  finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+});
 const ok = (data: unknown): Response => new Response(JSON.stringify({ code: 0, data }));
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'remote-task-isolation-'));
   dispose.push(() => rmSync(directory, { recursive: true, force: true }));
-  const db = new Database(join(directory, 'core.sqlite')); dispose.push(() => db.close());
+  const db = new Database(join(directory, 'core.sqlite')); dispose.push(() => { db.close(); });
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
     CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
   const store = new RemoteStore(db);
@@ -38,7 +42,7 @@ function fixture() {
     metadata: { name: 'Desktop', hostName: 'host', platform: 'macos', appVersion: '1', instanceLabel: 'default' },
     execute: vi.fn(), prepare: vi.fn(), onAccountChange: vi.fn(),
   });
-  dispose.push(() => bridge.stop());
+  dispose.push(() => bridge.dispose());
   vi.spyOn(bridge.displaySnapshot, 'read').mockReturnValue(null);
   bridge.owner = owner; bridge.registration = { deviceId: 'desktop', ...owner, metadataVersion: '1' };
   bridge.generation = '1'; bridge.sameAccountAccess = true;
@@ -126,13 +130,13 @@ describe('history wake deadlines', () => {
     expect(started).toEqual([waiting]);
   });
 
-  it('publishes after a five-second projection deferral without waiting for the idle command poll', async () => {
+  it('rechecks an in-progress projection on the next history tick without a five-second stall', async () => {
     const f = scheduledFixture(); f.add('tail');
     vi.spyOn(f.store, 'projectionPublishing').mockReturnValueOnce(true).mockReturnValue(false);
     f.bridge.schedule(30000); f.bridge.startHistorySync(); await f.bridge.historyWork;
-    expect(f.bridge.taskSync.get(f.bridge.taskContext(), 'tail').next_retry_at).toBe(Date.now() + 5000);
+    expect(f.bridge.taskSync.get(f.bridge.taskContext(), 'tail').next_retry_at).toBe(Date.now() + REMOTE_REPLY_SYNC_DELAY_MS);
     expect(f.request).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(4999); expect(f.request).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(499); expect(f.request).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1); await f.bridge.historyWork;
     expect(f.acknowledged('tail')).toBe(true); expect(f.request).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(60000);

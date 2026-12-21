@@ -530,7 +530,6 @@ struct AppDrawer: View {
     var filter: DrawerTaskFilter = .all
     var funnelSourceFilter: DrawerTaskFilter? = nil
     var onSelectFilter: (DrawerTaskFilter) -> Void = { _ in }
-    var onSelectAgentDevice: ((String) -> Void)? = nil
     var cloudTasks: [CloudTaskSummary] = []
     var selectedCloudTaskID: String? = nil
     var hasMoreCloudTasks: Bool = false
@@ -919,11 +918,8 @@ struct AppDrawer: View {
             } else if showsStandaloneHeader {
                 standaloneFilterHeaderRow
             }
-            timelineSection(
-                minHeight: (!showsAgents && !showsStandaloneHeader) ? minHeight : 0,
-                showsInlineFilterSummary: showsAgents && activeFilterDisplayName != nil
-            )
-            .padding(.horizontal, 10)
+            timelineSection(minHeight: showsAgents || showsStandaloneHeader ? 0 : minHeight)
+                .padding(.horizontal, 10)
         }
     }
 
@@ -1144,7 +1140,7 @@ struct AppDrawer: View {
                     },
                     action: {
                         dismissFilterMenu()
-                        selectDrawerFilter(.allDesktops)
+                        selectDrawerFilter(.all)
                     }
                 )
             }
@@ -1367,41 +1363,6 @@ struct AppDrawer: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 Spacer(minLength: 4)
-                if readableDevices.count >= 2,
-                   effectiveFilter.desktopDeviceID == nil,
-                   let activeAgentDevice = device,
-                   let onSelectAgentDevice {
-                    Menu {
-                        ForEach(readableDevices) { desktop in
-                            let name = DrawerDeviceNameFormatter.compactDisplayName(desktop.displayName)
-                            Button {
-                                LobsterHaptics.play(.selectionChanged)
-                                onSelectAgentDevice(desktop.deviceId)
-                            } label: {
-                                if desktop.deviceId == activeAgentDevice.deviceId {
-                                    Label(name, systemImage: "checkmark")
-                                } else {
-                                    Text(name)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(verbatim: DrawerDeviceNameFormatter.compactDisplayName(activeAgentDevice.displayName))
-                                .lobsterFont(size: 11.5, weight: .medium)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .accessibilityHidden(true)
-                        }
-                        .foregroundColor(LobsterTheme.Colors.tertiaryText)
-                        .frame(maxWidth: 112, alignment: .trailing)
-                        .frame(minHeight: 28)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("drawer.agents.deviceSwitcher")
-                }
                 if showsSourceFilter {
                     drawerFilterMenuButton
                 }
@@ -1665,17 +1626,13 @@ struct AppDrawer: View {
         effectiveFilter.showsSourceIconInTimeline && hasCloud && !readableDevices.isEmpty
     }
 
-    @ViewBuilder private func timelineSection(minHeight: CGFloat, showsInlineFilterSummary: Bool) -> some View {
+    @ViewBuilder private func timelineSection(minHeight: CGFloat) -> some View {
         let items = unifiedTimelineItems
         let scoped = activeScopedGroup
         let hasMore = activeHasMore
         let showSourceIcon = showsSourceIconInTimeline
 
         VStack(alignment: .leading, spacing: 6) {
-            if showsInlineFilterSummary, let summary = activeFilterDisplayName {
-                activeFilterSummaryBanner(summary)
-            }
-
             if effectiveFilter == .all && !items.isEmpty {
                 if hasCloud, cloudTasksError != nil {
                     partialSyncErrorBanner(
@@ -1810,41 +1767,6 @@ struct AppDrawer: View {
                 }
             }
         }
-    }
-
-    /// Desktop-aligned active filter summary bar (`AgentSidebarFilteredView.tsx`):
-    /// `已筛选：<summary>` on the left, lightweight `清除` action on the right.
-    private func activeFilterSummaryBanner(_ summary: String) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 0) {
-                Text(L10n.text("drawer.filter.activePrefix"))
-                    .lobsterFont(size: 12, weight: .regular)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                Text(verbatim: summary)
-                    .lobsterFont(size: 12, weight: .medium)
-                    .foregroundColor(LobsterTheme.Colors.titleText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("drawer.filter.activeSummary")
-
-            Spacer(minLength: 4)
-
-            Button {
-                clearDrawerFilter()
-            } label: {
-                Text(L10n.text("drawer.filter.clearShort"))
-                    .lobsterFont(size: 12, weight: .medium)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(HomeRecentTaskButtonStyle())
-            .accessibilityIdentifier("drawer.filter.clear")
-        }
-        .padding(.horizontal, 10)
     }
 
     private func partialSyncErrorBanner(
@@ -2021,7 +1943,8 @@ struct AppDrawer: View {
         let isFailedUnread = failedUnreadSessionIDs.contains(session.sessionId)
         let needsAttention = isSessionNeedsAttention(session)
         return DrawerTimelineRowLabel(
-            title: session.title,
+            title: session.displayTitle,
+            isForked: session.isForked,
             selected: selectedSessionID == session.sessionId,
             sourceIsCloud: showsSourceIcon ? false : nil
         ) {
@@ -2829,6 +2752,7 @@ private struct DrawerAgentDockCard: View {
 /// compact inline status indicator on the trailing edge.
 struct DrawerTimelineRowLabel<StatusIcon: View>: View {
     let title: String
+    var isForked = false
     let selected: Bool
     var sourceIsCloud: Bool? = nil
     var isScheduledTask = false
@@ -2853,6 +2777,7 @@ struct DrawerTimelineRowLabel<StatusIcon: View>: View {
     }
 
     var body: some View {
+        let iconTint = selected || sourceIsCloud == nil ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.tertiaryText
         HStack(alignment: .center, spacing: 0) {
             if isScheduledTask {
                 scheduleIcon
@@ -2863,7 +2788,7 @@ struct DrawerTimelineRowLabel<StatusIcon: View>: View {
                     .accessibilityLabel(Text(L10n.text("cloud.schedule.title")))
             } else if let sourceIsCloud {
                 ExecutionLocationIcon(isCloud: sourceIsCloud, size: 12.5)
-                    .foregroundColor(selected ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.tertiaryText)
+                    .foregroundColor(iconTint)
                     .frame(width: 16, alignment: .center)
                     .padding(.trailing, 8)
                     .accessibilityHidden(true)
@@ -2877,6 +2802,7 @@ struct DrawerTimelineRowLabel<StatusIcon: View>: View {
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .sessionForkIndicator(isForked, tint: iconTint)
             statusIcon()
                 .fixedSize()
                 .layoutPriority(1)

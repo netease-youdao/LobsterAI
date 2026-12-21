@@ -1,6 +1,184 @@
+import AVFoundation
+import QuickLook
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testDesktopPermissionIsOptionalAndUnambiguous() {
+        for preset in RemotePermissionPreset.allCases {
+            XCTAssertEqual(RemotePermissionPreset.desktopDefault(["session.create", "permission.default.\(preset.rawValue)"]), preset)
+        }
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["session.create"]))
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["permission.default.unknown"]))
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["permission.default.read-only", "permission.default.danger-full-access"]))
+    }
+
+    func testPermissionReceiptWaitsForMatchingNewerSession() throws {
+        var session = try Self.snapshot().session
+        let command = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .workspaceWrite
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .readOnly
+        XCTAssertTrue(command.isPermissionReflected(in: session))
+        let sameVersion = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(sameVersion.isPermissionReflected(in: session))
+        let other = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: "another", controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(other.isPermissionReflected(in: session))
+    }
+
+    func testPermissionPresetRoundTripAndCommand() throws {
+        var session = try Self.snapshot().session
+        XCTAssertNil(session.permissionPreset)
+        for preset in RemotePermissionPreset.allCases {
+            session.permissionPreset = preset
+            let data = try JSONEncoder().encode(session)
+            let decoded = try JSONDecoder().decode(RemoteSessionSummary.self, from: data)
+            XCTAssertEqual(session.merged(with: decoded).permissionPreset, preset)
+            let request = RemoteCommandRequest.setPermissionPreset(
+                deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+                preset: preset, expiresAt: RemoteCommandDate.string(Date()))
+            let wire = try JSONEncoder().encode(request)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: wire), request)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            XCTAssertEqual(json["payload"] as? [String: String], ["permissionPreset": preset.rawValue])
+            XCTAssertEqual(json["type"] as? String, "set_permission_preset")
+        }
+    }
+
+    func testReadOnlyHistoryStaysOutsideSessionCatalogAndDeduplicatesPages() throws {
+        let data = Data("""
+        {"items":[{"id":"a","sourceId":"s","revision":"1","kind":"scheduled","status":"success",
+        "occurredAt":"2026-12-16T02:30:00.000Z","title":"Report","question":"","answer":"Result",
+        "partial":false,"deliveryFailed":true}],"nextCursor":"next"}
+        """.utf8)
+        let page = try JSONDecoder().decode(DesktopHistoryPage.self, from: data)
+        XCTAssertEqual(page.nextCursor, "next")
+        XCTAssertEqual(page.merged(with: page.items, kind: .scheduled).count, 1)
+        XCTAssertTrue(page.merged(with: [], kind: .im).isEmpty)
+        XCTAssertEqual(page.items.first?.answer, "Result")
+        XCTAssertEqual(page.items.first?.deliveryFailed, true)
+        XCTAssertThrowsError(try JSONDecoder().decode(RemoteSessionSummary.self, from: data))
+    }
+
+    func testScheduledQuestionsNeedOptInAndCannotPromoteIM() throws {
+        func decode(_ extra: String, kind: String = "scheduled") throws -> DesktopHistoryPage.Item {
+            let data = Data("""
+            {"id":"a","sourceId":"s","revision":"1","kind":"\(kind)","status":"success",
+            "occurredAt":"2026-12-16T02:30:00.000Z","title":"Report","question":"","answer":"Result",
+            "partial":false,"deliveryFailed":false\(extra)}
+            """.utf8)
+            return try JSONDecoder().decode(DesktopHistoryPage.Item.self, from: data)
+        }
+        let allowed = #","canFollowUp":true"#
+        XCTAssertFalse(try decode("").acceptsQuestion)
+        XCTAssertTrue(try decode(allowed).acceptsQuestion)
+        XCTAssertFalse(try decode(allowed, kind: "im").acceptsQuestion)
+        XCTAssertFalse(try decode(allowed, kind: "im").allowsIndependentTask)
+        let selected = #","canCreateTask":true"#
+        XCTAssertTrue(try decode(selected, kind: "im").allowsIndependentTask)
+        XCTAssertFalse(try decode(selected).allowsIndependentTask)
+        XCTAssertFalse(try decode(selected, kind: "im").acceptsQuestion)
+        let id = UUID().uuidString
+        let extra = allowed + ",\"sessionId\":\"\(id)\""
+        XCTAssertEqual(try decode(extra).linkedSession, id)
+        XCTAssertFalse(try decode(extra).acceptsQuestion)
+        XCTAssertNil(try decode(extra, kind: "im").linkedSession)
+        let saved = RunQuestionDraft("Explain this")
+        XCTAssertTrue(saved.valid)
+        XCTAssertNotEqual(saved.requestId, RunQuestionDraft(saved.text).requestId)
+        XCTAssertFalse(RunQuestionDraft("  ").valid)
+        XCTAssertFalse(RunQuestionDraft(String(repeating: "🙂", count: 2001)).valid)
+    }
+
+    func testDesktopQuoteRequiresAnExplicitTextBlock() throws {
+        for heading in ["引用原文", "Quoted text"] {
+            for (id, type, expected) in [("text0", "text", false), ("quote_example", "text", true),
+                                         ("quote_example", "attachment", false)] {
+                let text = heading + "\nLine one\nLine two"
+                let json = try JSONSerialization.data(withJSONObject: ["blockId": id, "type": type, "text": text])
+                let block = try JSONDecoder().decode(RemoteContentBlock.self, from: json)
+                XCTAssertEqual(block.isDesktopQuote, expected)
+                XCTAssertEqual(block.text, text)
+            }
+        }
+    }
+
+    func testMessageCardShowsEmbeddedVideoNameBeforeOpening() {
+        let key = UUID().uuidString
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let name = "IMG_0016.MOV.download.txt"
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: key), "IMG_0016.MOV")
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: nil), "IMG_0016.MOV")
+        XCTAssertEqual(WrappedVideoFile.messageCardName("notes.txt", key: key), "notes.txt")
+        XCTAssertEqual(WrappedVideoFile.messageCardName("clip.mov.txt", key: key), "clip.mov.txt")
+        XCTAssertEqual(WrappedVideoFile.displayName(name, key: key), name)
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: key), name)
+    }
+
+    func testWrappedVideoRequiresAnActualVideoTrack() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("transcript, not media".utf8).write(to: url)
+        let text = await WrappedVideoFile.resolve(url, name: "clip.mov.download.txt")
+        XCTAssertNil(text)
+        XCTAssertNil(WrappedVideoFile.candidate("notes.txt"))
+        XCTAssertEqual(WrappedVideoFile.candidate("IMG_0016.MOV.DOWNLOAD.TXT"), "IMG_0016.MOV")
+    }
+
+    func testWrappedMOVPlaysFromVerifiedURLAndPreservesOriginal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = root.appendingPathComponent("clip.mov")
+        let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 32, AVVideoHeightKey: 64
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer), kCVReturnSuccess)
+        let frame = try XCTUnwrap(buffer)
+        for i in 0..<3 {
+            XCTAssertTrue(adaptor.append(frame, withPresentationTime: CMTime(value: Int64(i), timescale: 2)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        let wrapped = root.appendingPathComponent("clip.mov.download.txt")
+        try FileManager.default.moveItem(at: movie, to: wrapped)
+        let result = await WrappedVideoFile.resolve(wrapped, name: wrapped.lastPathComponent)
+        let file = try XCTUnwrap(result)
+        XCTAssertEqual(file.url.lastPathComponent, "clip.mov")
+        XCTAssertEqual(file.mimeType, "video/quicktime")
+        XCTAssertEqual(try Data(contentsOf: wrapped), try Data(contentsOf: file.url))
+        let player = AVPlayer(url: file.url)
+        defer {
+            player.pause()
+            withExtendedLifetime(file) {}
+        }
+        player.play()
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !(player.currentTime().seconds >= 0.25), player.status != .failed,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(player.currentTime().seconds, 0.25,
+                                    player.currentItem?.error?.localizedDescription ?? "System player did not advance")
+    }
+
     func testLockedPlanModelsAreVisibleButCannotBeSelectedOrPrepared() throws {
         let allowed = integrationModel()
         func model(source: RemoteModelSource = .subscription, reason: String? = "PERMISSION_DENIED") -> RemoteModelCatalogItem {
@@ -95,6 +273,23 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(Set(RemoteTurnUsagePlacement.byAssistantID(items).keys), ["b"])
         let reference = try JSONDecoder().decode(RemoteMessageItem.self, from: Data(#"{"type":"reference","messageId":"gap","ordinal":"2","revision":"1","preview":""}"#.utf8))
         XCTAssertTrue(RemoteTurnUsagePlacement.byAssistantID([.message(user), reference, .message(message("c", "3", "assistant"))]).isEmpty)
+    }
+
+    func testStoppedNoticeReadsOnlyItsOwnUserMessageUsage() throws {
+        var user = try activityFixture(id: "u", ordinal: "1", role: "user", runId: "r1")
+        user.turnUsage = RemoteTurnUsage(schemaVersion: 1, source: "desktop_ledger_snapshot", status: "settled",
+            billingScope: "personal", displayCreditsUsed: "0.74", requestCount: 1, failedRequestCount: 0,
+            mediaPending: false, updatedAt: "2026-12-10T06:41:40Z")
+        let stopped = try noticeSession("cancelled")
+        func notice(_ messages: [RemoteMessageItem]) -> RemoteConversationStatusNotice? {
+            RemoteActivityPresentation.conversationStatusNotice(session: stopped, messages: messages, approvals: [], questions: [])
+        }
+        XCTAssertEqual(notice([.message(user)])?.stoppedTurnUsage?.displayCreditsUsed, "0.74")
+        var other = try activityFixture(id: "next", ordinal: "2", role: "user", runId: "other")
+        other.turnUsage = user.turnUsage
+        XCTAssertNil(notice([.message(user), .message(other)])?.stoppedTurnUsage)
+        user.turnUsage = nil
+        XCTAssertNil(notice([.message(user)])?.stoppedTurnUsage)
     }
 
     func testModelDisplayIDIsOptionalAndSurvivesCatalogCacheWithoutChangingExecution() throws {
@@ -379,6 +574,23 @@ final class RemoteSessionModelsTests: XCTestCase {
         let layout = RemoteResponseLayout.processPresentation(in: [section], isInProgress: false, tools: [])
         XCTAssertTrue(layout.folded.isEmpty)
         XCTAssertEqual(layout.visible.count, 1)
+    }
+
+    func testToolPreviewsNeverSplitActivityOrBecomeTheAnswer() throws {
+        let items = try JSONDecoder().decode([RemoteMessageItem].self, from: Data("""
+        [
+          {"messageId":"read","ordinal":"1","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[{"type":"tool_input","toolCallId":"read"}],"contentState":"complete","preview":""},
+          {"messageId":"output","ordinal":"2","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[],"contentState":"desktop_only","preview":"<path>filler.txt</path>"},
+          {"messageId":"empty","ordinal":"3","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[],"contentState":"complete","preview":"raw output"},
+          {"messageId":"answer","ordinal":"4","revision":"1","role":"assistant","status":"complete","createdAt":"","blocks":[],"contentState":"desktop_only","preview":"Final answer"}
+        ]
+        """.utf8))
+        let sections = RemoteResponseLayout.sections(items)
+        XCTAssertEqual(sections.count, 2)
+        XCTAssertEqual(sections.first?.blocks.first?.messageId, "read")
+        let layout = RemoteResponseLayout.processPresentation(in: sections, isInProgress: false, tools: [])
+        XCTAssertEqual(layout.folded.count, 1)
+        XCTAssertEqual(layout.visible.compactMap { $0.message?.id }, ["answer"])
     }
 
     func testFailedTurnEndingAtToolFoldsPreviewAndCommentaryBeforeStatusNotice() throws {
@@ -721,6 +933,50 @@ final class RemoteSessionModelsTests: XCTestCase {
         )
     }
 
+    func testRateLimitedSnapshotHonorsServerWaitAndBoundsSilentRetries() {
+        let key = RemoteSnapshotRetryCoordinator.Key(sessionId: "s", generation: 1)
+        let intent = RemoteSnapshotRetryCoordinator.Intent(resubscribe: false, silent: true)
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var retries: [RemoteSnapshotRetryCoordinator.Intent] = []
+        let coordinator = RemoteSnapshotRetryCoordinator(
+            schedule: { scheduled.append(($0, $1)) }, retry: { _, intent in retries.append(intent) }
+        )
+        for wait in [nil, 12_000, 0] as [Int?] {
+            XCTAssertTrue(coordinator.waitForRateLimit(for: key, retryAfterMs: wait, intent: intent))
+            XCTAssertTrue(coordinator.coalesceIfWaiting(for: key, intent: intent))
+            scheduled.last?.1()
+        }
+        XCTAssertFalse(coordinator.waitForRateLimit(for: key, retryAfterMs: nil, intent: intent))
+        XCTAssertEqual(scheduled.map { $0.0 }, [2, 12, 8])
+        XCTAssertEqual(retries, [intent, intent, intent])
+        coordinator.resetRateLimitBudget()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: key, retryAfterMs: nil, intent: intent))
+        XCTAssertEqual(scheduled.last?.0, 2)
+        XCTAssertTrue(coordinator.coalesceIfWaiting(for: key, intent: .init(preservingHistory: false)))
+        scheduled.last?.1()
+        XCTAssertEqual(retries.last, .init(preservingHistory: false))
+    }
+
+    func testRateLimitedSnapshotDoesNotCarryRetriesIntoNextSession() {
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var fired: [RemoteSnapshotRetryCoordinator.Key] = []
+        let coordinator = RemoteSnapshotRetryCoordinator(
+            schedule: { scheduled.append(($0, $1)) }, retry: { key, _ in fired.append(key) }
+        )
+        let first = RemoteSnapshotRetryCoordinator.Key(sessionId: "first", generation: 1)
+        let next = RemoteSnapshotRetryCoordinator.Key(sessionId: "second", generation: 2)
+        XCTAssertTrue(coordinator.waitForRateLimit(for: first, retryAfterMs: nil, intent: .init()))
+        scheduled[0].1()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: first, retryAfterMs: nil, intent: .init()))
+        coordinator.cancel()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: next, retryAfterMs: nil, intent: .init()))
+        XCTAssertEqual(scheduled.map { $0.0 }, [2, 4, 2])
+        scheduled[1].1()
+        XCTAssertTrue(coordinator.isWaiting(for: next))
+        scheduled[2].1()
+        XCTAssertEqual(fired, [first, next])
+    }
+
     func testSnapshotSyncingBurstSharesOneServerRetryDeadline() {
         let key = RemoteSnapshotRetryCoordinator.Key(sessionId: "new-session", generation: 1)
         var scheduled: [(TimeInterval, () -> Void)] = []
@@ -1044,6 +1300,26 @@ final class RemoteSessionModelsTests: XCTestCase {
         )
         filters.observe([legacy])
         XCTAssertEqual(filters.names(on: "first"), ["app": "app"])
+    }
+
+    func testHistoryAgentsRemoveAndRetainPruneDeletedAgentsPerDevice() throws {
+        var filters = RemoteHistoryAgentFilters()
+        filters.observe(try [
+            historySession(device: "first", agent: "main"),
+            historySession(device: "first", agent: "deleted"),
+            historySession(device: "second", agent: "deleted"),
+        ])
+        filters.removeAgents(["deleted"], on: "first")
+        XCTAssertEqual(filters.names(on: "first"), ["main": "main"])
+        XCTAssertEqual(filters.names(on: "second"), ["deleted": "deleted"])
+
+        filters.observe(try [historySession(device: "first", agent: "stale")])
+        filters.retainAgents(["main"], on: "first")
+        XCTAssertEqual(filters.names(on: "first"), ["main": "main"])
+        XCTAssertEqual(filters.names(on: "second"), ["deleted": "deleted"])
+
+        filters.retainAgents([], on: "second")
+        XCTAssertTrue(filters.names(on: "second").isEmpty)
     }
 
     func testSlowPreparationUsesServerValidityBeyondThirtySeconds() throws {
@@ -1469,6 +1745,75 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertTrue(RemoteActivityPresentation.awaitsUpdate(hasPendingInput: false, runStatus: "running", hasStreaming: false))
     }
 
+    func testHistoryCoverageIsAdvisoryAndDoesNotAdvanceReadOrControlState() throws {
+        let original = try Self.snapshot().session
+        var dto = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        var proof: [String: Any] = [
+            "state": "verified", "readSeq": original.latestSeq, "verifiedThrough": "9007199254740993",
+            "manifestVersion": String(repeating: "a", count: 64), "inventoryComplete": true,
+            "messages": "120", "tools": "2", "confirmedMessages": "120", "confirmedTools": "2",
+            "gapCount": "0", "desktopOnlyCount": "0"
+        ]
+        func decode() throws -> RemoteSessionSummary {
+            dto["historyCoverage"] = proof
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: dto))
+        }
+        let verified = try decode()
+        XCTAssertEqual(verified.latestSeq, original.latestSeq)
+        XCTAssertEqual(verified.controlVersion, original.controlVersion)
+        XCTAssertNotEqual(original, verified)
+        XCTAssertFalse(original.hasSameContent(as: verified))
+        let coverage = try XCTUnwrap(verified.historyCoverage)
+        XCTAssertTrue(coverage.isVerified)
+        let stored = try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONEncoder().encode(verified))
+        XCTAssertEqual(stored.historyCoverage, coverage)
+        XCTAssertEqual(original.merged(with: verified).historyCoverage, coverage)
+        func label(_ count: Int, seq: String, current: Bool = true, earlier: Bool = false) -> String? {
+            coverage.readingLabel(hasEarlierPage: earlier, loading: false, offline: false,
+                                  currentRead: current, appliedSeq: seq, loaded: count)
+        }
+        XCTAssertEqual(label(120, seq: verified.latestSeq), L10n.text("history.progress.beginning"))
+        XCTAssertNil(label(120, seq: verified.latestSeq, earlier: true))
+        XCTAssertEqual(label(119, seq: verified.latestSeq), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(120, seq: "newer"), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(120, seq: verified.latestSeq, current: false), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(121, seq: verified.latestSeq), L10n.text("history.progress.available"))
+        proof["readSeq"] = "not-a-version"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["readSeq"] = original.latestSeq
+        proof["lastProgressAt"] = "2026-12-12T10:02:00Z"
+        let latest = try decode()
+        proof["lastProgressAt"] = "2026-12-12T10:01:00Z"
+        proof["state"] = "syncing"
+        XCTAssertEqual(try latest.merged(with: decode()).historyCoverage, latest.historyCoverage)
+        proof["state"] = "verified"
+        proof["confirmedMessages"] = "119"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["confirmedMessages"] = "120"
+        proof["desktopOnlyCount"] = "1"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["state"] = "future"
+        XCTAssertNil(try decode().historyCoverage)
+        proof["state"] = "partial"
+        proof["messages"] = [1]
+        XCTAssertNil(try decode().historyCoverage)
+    }
+
+    func testHistoryStatusOnlyReportsRatiosForClosedInventories() throws {
+        var dto: [String: Any] = ["state": "syncing", "messages": "120", "confirmedMessages": "92"]
+        func coverage() throws -> RemoteHistoryCoverage {
+            try JSONDecoder().decode(RemoteHistoryCoverage.self, from: JSONSerialization.data(withJSONObject: dto))
+        }
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.preparing"))
+        dto["inventoryComplete"] = true
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.messages", 92, 120))
+        XCTAssertEqual(try coverage().status(offline: true), L10n.text("history.progress.paused"))
+        dto["confirmedMessages"] = "121"
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.preparing"))
+        dto["state"] = "blocked"
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.blocked"))
+    }
+
     private func statusSummary(localStatus: String? = "completed", run: Any? = NSNull(),
                                controlVersion: String = "1") throws -> RemoteSessionSummary {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(Self.snapshot().session)) as? [String: Any])
@@ -1619,6 +1964,8 @@ final class RemoteSessionModelsTests: XCTestCase {
         let encoded = try JSONEncoder().encode(summary)
         let original = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         var expected = original
+        // The cache keeps this marker even for a non-fork, so literal title prefixes survive a round trip.
+        expected["isForked"] = false
         // Existing synthesized Run encoding omits nil optionals.
         var run = try XCTUnwrap(expected["run"] as? [String: Any])
         run.removeValue(forKey: "finishedAt"); run.removeValue(forKey: "error")
@@ -2532,6 +2879,31 @@ final class RemoteSessionModelsTests: XCTestCase {
               thinking: .init(options: options, default: options.first))
     }
 
+    func testModelSwitchConfirmationUsesCachedModelUntilNextTurn() {
+        var state = RemoteLocalModelChanges()
+        let fast = RemoteLocalModelChanges.Selection(modelRef: "fast", source: "subscription", name: "快速")
+        let flash = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "subscription", name: "DeepSeek-Flash")
+        let custom = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "custom", name: "DeepSeek-Flash")
+        func cached(_ current: RemoteLocalModelChanges.Selection, _ next: RemoteLocalModelChanges.Selection,
+                    user: String? = "u1", earlier: Bool = false) -> RemoteLocalModelChanges.Selection? {
+            state.cachedModelRequiringConfirmation(previous: current, next: next, latestUserID: user, hasEarlierMessages: earlier)
+        }
+
+        XCTAssertNil(cached(fast, flash, user: nil))
+        XCTAssertEqual(cached(fast, flash, user: nil, earlier: true), fast)
+        XCTAssertNil(cached(fast, fast))
+        XCTAssertEqual(cached(fast, flash), fast)
+        XCTAssertTrue(state.notices.isEmpty)
+
+        _ = state.record(previous: fast, next: flash, afterOrdinal: "1", latestUserID: "u1")
+        XCTAssertNil(cached(flash, fast))
+        XCTAssertNil(cached(flash, flash))
+        XCTAssertEqual(cached(flash, custom), fast)
+        XCTAssertEqual(cached(flash, fast, user: "u2"), flash)
+        state.seal()
+        XCTAssertEqual(cached(flash, fast), flash)
+    }
+
     func testLocalModelChangesMergeUntilNextMessageAndCancelWhenReverted() {
         var state = RemoteLocalModelChanges()
         let a = RemoteLocalModelChanges.Selection(modelRef: "a", source: "subscription", name: "A")
@@ -3355,6 +3727,57 @@ final class RemoteSessionModelsTests: XCTestCase {
         clock.jobs[1].fire()
         clock.jobs[1].fire()
         XCTAssertEqual(fired, [key])
+    }
+
+    func testDetailRefreshKeepsFallbackUntilCurrentTurnHasAVisibleAnswer() throws {
+        let snapshot = try Self.snapshot()
+        var cache = RemoteSessionCache.projectedSnapshot(snapshot, preservingHistoryFrom: nil, storageEpoch: 0)
+        let run = RemoteSessionRun(runId: "second", status: "succeeded", statusVersion: "2",
+                                   startedAt: nil, finishedAt: nil, error: nil)
+        cache.session = cache.session.replacing(run: run, controlVersion: "2")
+        func item(_ id: String, runId: String = "second", role: String = "assistant",
+                  type: String = "markdown") throws -> RemoteMessageItem {
+            try JSONDecoder().decode(RemoteMessageItem.self, from: Data("""
+            {"messageId":"\(id)","ordinal":"\(id)","revision":"1","runId":"\(runId)",
+             "role":"\(role)","status":"complete","createdAt":"","contentState":"complete",
+             "blocks":[{"type":"\(type)","text":"Done"}],"preview":""}
+            """.utf8))
+        }
+        cache.messages = [try item("1", runId: "first")]
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("2", role: "user"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("3", type: "tool_input"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("4", role: "tool", type: "tool_output"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("5"))
+        XCTAssertTrue(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.lastAppliedSeq = "9"
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+    }
+
+    func testCompletedTurnCancelsOnlyRoutineRefreshAndKeepsCoalescedHints() {
+        let clock = DetailRefreshClock()
+        let key = RemoteDetailRefreshScheduler.Key(sessionId: "s", generation: 1)
+        var fired = 0
+        let scheduler = clock.scheduler { _ in fired += 1 }
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.cancelRoutinePoll()
+        clock.jobs[0].fire()
+        XCTAssertEqual(fired, 0)
+
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.request(for: key, after: 10)
+        scheduler.cancelRoutinePoll()
+        clock.jobs.last?.fire()
+        XCTAssertEqual(fired, 1)
+
+        scheduler.request(for: key, after: 10)
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.cancelRoutinePoll()
+        clock.jobs.last?.fire()
+        XCTAssertEqual(fired, 2)
     }
 
     func testPartialReadRetryReplacesEarlierRoutineDeadline() {
@@ -4603,6 +5026,49 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertNil(continuation.placementResponseMessageID(in: [.message(user), .message(hiddenTool), .message(reply)]))
     }
 
+    func testContinuationDefersAnonymousLateAndCurrentFragmentsUntilUserProjection() throws {
+        var turn = continuationFixture()
+        turn.baselineDisplayOrdinal = "2"
+        let baseline = try activityFixture(id: "weather", ordinal: "2", role: "assistant", runId: nil)
+        let late = try activityFixture(id: "backfilled", ordinal: "3", role: "assistant", runId: nil)
+        let current = try activityFixture(id: "fragment", ordinal: "5", role: "assistant", runId: nil)
+        let linked = try activityFixture(id: "linked", ordinal: "6", role: "assistant", runId: "aqi-run")
+        let user = try activityFixture(id: "question", ordinal: "4", role: "user", runId: "aqi-run",
+                                       commandId: "send-aqi")
+        let unowned: [RemoteMessageItem] = [.message(baseline), .message(late), .message(current)]
+        for runID: String? in [nil, "aqi-run"] {
+            turn.runId = runID
+            XCTAssertEqual(turn.messagesForDisplay(unowned).map(\.id), ["weather"])
+            XCTAssertNil(turn.placementResponseMessageID(in: unowned))
+            XCTAssertFalse(turn.hasResponse(in: unowned))
+            let messages = unowned + [.message(linked)]
+            let boundary = turn.placementResponseMessageID(in: messages)
+            XCTAssertEqual(boundary, "linked")
+            XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(messages),
+                startingResponseAt: boundary).map { $0.map(\.id) }, [["weather"], ["linked"]])
+            let projected: [RemoteMessageItem] = [.message(baseline), .message(late), .message(user),
+                                                  .message(current), .message(linked)]
+            XCTAssertNil(turn.placementResponseMessageID(in: projected))
+            XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(projected)).map { $0.map(\.id) },
+                           [["weather", "backfilled"], ["question"], ["fragment", "linked"]])
+        }
+        let foreign = try activityFixture(id: "other", ordinal: "5", role: "assistant", runId: "foreign")
+        XCTAssertNil(turn.placementResponseMessageID(in: [.message(foreign)]))
+    }
+
+    func testContinuationPlacesBubbleAtCommandMatchedReplyDespiteEarlierUnownedRun() throws {
+        var turn = continuationFixture()
+        turn.runId = nil
+        let foreign = try activityFixture(id: "other-reply", ordinal: "3", role: "assistant", runId: "other-run")
+        let own = try activityFixture(id: "own-reply", ordinal: "5", role: "assistant",
+                                      runId: nil, commandId: turn.commandId)
+        let messages: [RemoteMessageItem] = [.message(foreign), .message(own)]
+        let boundary = turn.placementResponseMessageID(in: messages)
+        XCTAssertEqual(boundary, own.messageId)
+        XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(messages),
+            startingResponseAt: boundary).map { $0.map(\.id) }, [["other-reply"], ["own-reply"]])
+    }
+
     func testContinuationPlacesBubbleBeforeOrphanResponseBeforeReceiptRunId() throws {
         var continuation = continuationFixture()
         continuation.runId = nil
@@ -5395,6 +5861,54 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
     }
 
+    @MainActor
+    func testQuickLookUsesArtifactTitle() {
+        let url = URL(fileURLWithPath: "/tmp/content.pptx")
+        let title = "AI发展：三次跃迁与下一个十年.pptx"
+        let source = RemoteQuickLookPreview(url: url, title: title).makeCoordinator()
+        let item = source.previewController(QLPreviewController(), previewItemAt: 0)
+        XCTAssertEqual(item.previewItemURL, url)
+        XCTAssertEqual(item.previewItemTitle ?? nil, title)
+    }
+
+    func testPPTXPreviewRequiresMatchingLocalPresentation() {
+        let url = URL(fileURLWithPath: "/tmp/content.PPTX")
+        XCTAssertTrue(PPTXPreview.supports(url, fileExtension: "pptx"))
+        XCTAssertFalse(PPTXPreview.supports(URL(string: "https://example.org/content.pptx")!, fileExtension: "pptx"))
+        for ext in ["ppt", "docx", "xlsx", "csv", "pdf", "key"] {
+            let other = URL(fileURLWithPath: "/tmp/content.\(ext)")
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: ext))
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: "pptx"))
+            XCTAssertFalse(PPTXPreview.supports(url, fileExtension: ext))
+        }
+    }
+
+    @MainActor
+    func testPPTXPreviewOnlyServesBundledReaderAndSelectedDeck() throws {
+        let deck = URL(fileURLWithPath: "/tmp/content.pptx")
+        let reader = PPTXPreview.Coordinator(url: deck) { XCTFail("Unexpected failure") }
+        let root = PPTXPreview.Coordinator.entry.deletingLastPathComponent()
+        XCTAssertEqual(reader.resource(for: root.appendingPathComponent("deck.pptx"))?.file, deck)
+        for name in ["index.html", "viewer.js", "pptx-renderer.min.js"] {
+            let resource = try XCTUnwrap(reader.resource(for: root.appendingPathComponent(name)))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: resource.file.path))
+        }
+        XCTAssertNil(reader.resource(for: root.appendingPathComponent("another.pptx")))
+        XCTAssertNil(reader.resource(for: deck))
+        XCTAssertNil(reader.resource(for: URL(string: "https://preview/deck.pptx")!))
+    }
+
+    func testSpreadsheetPreviewOnlyUsesMatchingLocalRepresentations() {
+        typealias Format = SpreadsheetPreview.Format
+        let file = URL(fileURLWithPath: "/tmp/content.XLSX")
+        XCTAssertEqual(Format(url: file, fileExtension: "xlsx"), .xlsx)
+        XCTAssertEqual(Format(url: URL(fileURLWithPath: "/tmp/data.csv"), fileExtension: "CSV"), .csv)
+        XCTAssertNil(Format(url: file, fileExtension: "csv"))
+        XCTAssertNil(Format(url: URL(fileURLWithPath: "/tmp/data.pdf"), fileExtension: "xlsx"))
+        XCTAssertNil(Format(url: URL(fileURLWithPath: "/tmp/data.docx"), fileExtension: "docx"))
+        XCTAssertNil(Format(url: URL(string: "https://example.org/data.csv")!, fileExtension: "csv"))
+    }
+
     func testArtifactDescriptorClassifiesFormatsAndPreviewModes() {
         let xlsx = ConversationArtifactDescriptor.describe(fileName: "采购清单示例.xlsx")
         XCTAssertEqual(xlsx.iconStyle, .excel)
@@ -5686,6 +6200,28 @@ final class RemoteSessionModelsTests: XCTestCase {
         {"blockId":"b3","type":"artifact","artifactId":"local-1","name":"report.pdf","availability":"desktop_only","reason":"UPLOAD_PENDING"}
         """.utf8))
         XCTAssertTrue(ready.canPromotePlaceholder(uploadPendingPlaceholder, inMessageIDs: ["m1"]))
+
+        func cards(_ blocks: [RemoteContentBlock], messageIDs: Set<String> = ["m1", "m2"]) -> [RemoteContentBlock] {
+            RemoteConversationArtifacts.cards(blocks, sessionId: "s1", messageIDs: messageIDs, manifests: [ready])
+        }
+        let published = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b4","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"latest","artifactVersion":"1"}
+        """.utf8))
+        let other = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b5","type":"artifact","artifactId":"srv-2","name":"report.pdf","availability":"ready"}
+        """.utf8))
+        let pinned = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b6","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"pinned","artifactVersion":"2"}
+        """.utf8))
+        XCTAssertEqual(cards([placeholder, published]), [published])
+        XCTAssertEqual(cards([published, placeholder]), [published])
+        XCTAssertEqual(cards([placeholder, other, published]), [published, other])
+        XCTAssertEqual(cards([placeholder]), [placeholder])
+        XCTAssertEqual(cards([placeholder, pinned]), [placeholder, pinned])
+        XCTAssertEqual(cards([failedPlaceholder, published]), [failedPlaceholder, published])
+        XCTAssertEqual(cards([placeholder, published], messageIDs: ["m0"]), [placeholder, published])
 
         // Case-insensitive upload/sync pending reason normalization.
         XCTAssertEqual(
@@ -6759,5 +7295,79 @@ enum RemoteWeatherProjectionFixture {
         )
         XCTAssertEqual(map["run_1"], "m3")
         XCTAssertNil(map["run_2"])
+    }
+
+    func testUserAttachmentIconStyleMapsFoldersAndFileTypes() throws {
+        let blocks = try JSONDecoder().decode([RemoteContentBlock].self, from: Data("""
+        [
+          {"type":"artifact","artifactId":"d1","name":"新建文件夹","mimeType":"inode/directory","sizeBytes":"0","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"d2","name":"notes.pdf","mimeType":"inode/directory","sizeBytes":"0","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"a1","name":"bundle.zip","mimeType":"application/octet-stream","sizeBytes":"1024","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"a2","name":"report.pdf","mimeType":"application/pdf","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a3","name":"sheet.xlsx","mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a4","name":"clip.mp4","mimeType":"video/mp4","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a5","name":"photo.png","mimeType":"image/png","sizeBytes":"2048","availability":"desktop_only"}
+        ]
+        """.utf8))
+        XCTAssertTrue(blocks[0].isDirectoryAttachment)
+        XCTAssertNil(blocks[0].userAttachmentIconStyle)
+        XCTAssertTrue(blocks[1].isDirectoryAttachment)
+        XCTAssertNil(blocks[1].userAttachmentIconStyle)
+        XCTAssertFalse(blocks[2].isDirectoryAttachment)
+        XCTAssertEqual(blocks[2].userAttachmentIconStyle, .archive)
+        XCTAssertEqual(blocks[3].userAttachmentIconStyle, .pdf)
+        XCTAssertEqual(blocks[4].userAttachmentIconStyle, .excel)
+        XCTAssertEqual(blocks[5].userAttachmentIconStyle, .video)
+        XCTAssertEqual(blocks[6].userAttachmentIconStyle, .image)
+    }
+}
+
+extension RemoteSessionModelsTests {
+    func testTextPreviewPreservesFullReaderAtLimitAndPagesLargerFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = Data(repeating: 65, count: TextPreviewPage.fullLimit)
+        try data.write(to: url)
+        let full = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(full.count, 1)
+        XCTAssertEqual(full.text.utf8.count, data.count)
+        data.append(66)
+        try data.write(to: url)
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertGreaterThan(first.count, 1)
+        XCTAssertEqual(try TextPreviewPage.read(url, index: first.count - 1).text, "B")
+        XCTAssertThrowsError(try TextPreviewPage.read(url, index: first.count))
+    }
+
+    func testTextPreviewReassemblesUnicodeAndLineBreaksOutOfOrder() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let chunk = TextPreviewPage.pageBytes
+        let original = String(repeating: "a", count: chunk - 1) + "🦞"
+            + String(repeating: "b", count: chunk - 10) + "\r\n" + String(repeating: "中文🦞", count: 210_000)
+        try Data(original.utf8).write(to: url)
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(first.text.utf8.count, chunk - 1)
+        XCTAssertTrue(try TextPreviewPage.read(url, index: 1).text.hasSuffix("\r\n"))
+        let pages = try (0..<first.count).reversed().map { try TextPreviewPage.read(url, index: $0) }
+        XCTAssertTrue(pages.allSatisfy { $0.text.utf8.count <= chunk + 1024 })
+        XCTAssertEqual(pages.reversed().map(\.text).joined(), original)
+    }
+
+    func testTextPreviewHandlesUTF16SurrogatesAndSeeksToEndOfLargeFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let prefix = String(repeating: "x", count: TextPreviewPage.pageBytes / 2 - 2)
+        var data = Data([0xff, 0xfe])
+        data.append(try XCTUnwrap((prefix + "🦞").data(using: .utf16LittleEndian)))
+        try data.write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        try file.seek(toOffset: 12 * 1024 * 1024)
+        try file.write(contentsOf: XCTUnwrap("尾".data(using: .utf16LittleEndian)))
+        try file.close()
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(first.text, prefix)
+        XCTAssertEqual(try TextPreviewPage.read(url, index: first.count - 1).text, "尾")
+        XCTAssertTrue(try TextPreviewPage.read(url, index: 1).text.hasPrefix("🦞"))
     }
 }

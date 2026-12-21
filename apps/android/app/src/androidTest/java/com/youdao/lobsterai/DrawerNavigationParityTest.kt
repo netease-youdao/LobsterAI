@@ -14,16 +14,34 @@ import org.junit.runner.RunWith
 class DrawerNavigationParityTest {
     @get:org.junit.Rule val installation = ComposerAcceptedInstallationRule()
     @Test fun deviceHistoryRequestOpensUsableDrawerOnHome() {
+        verifyDeviceNavigation(offlineComputer, removed = false, viaMenu = false, expectHistory = true)
+    }
+
+    private val offlineComputer = RemoteDesktop("history-mac", "Mac", null, null, "offline", null, true, true, true,
+        capabilities = emptySet())
+
+    @Test fun removedConnectionHistoryCardUsesLatestDeviceCapabilitiesOnTap() {
+        val writable = offlineComputer.copy(connectionStatus = "online", protocolVersion = 1,
+            hasControlAccess = true, capabilities = setOf("session.read", "session.create"))
+        verifyDeviceNavigation(writable, removed = true, viaMenu = false, expectHistory = false)
+    }
+
+    @Test fun readOnlyCurrentComputerMenuOpensHistoryOnHome() {
+        val syncOnly = offlineComputer.copy(connectionStatus = "online", protocolVersion = 1,
+            capabilities = setOf("session.read"))
+        verifyDeviceNavigation(syncOnly, removed = false, viaMenu = true, expectHistory = true)
+    }
+
+    private fun verifyDeviceNavigation(device: RemoteDesktop, removed: Boolean, viaMenu: Boolean, expectHistory: Boolean) {
         val inst = InstrumentationRegistry.getInstrumentation()
         val activity = foregroundUiTestActivity(separateTask = true)
         try {
-            val device = RemoteDesktop("history-mac", "Mac", null, null, "offline", null, true, true, true,
-                capabilities = emptySet())
             inst.runOnMainSync {
                 prepareOfflineAccount(activity)
                 setState(activity, "remoteSnapshot", RemoteDesktopSnapshot(listOf(device), 0))
                 setState(activity, "remoteDevicesSnapshotLoaded", true)
-                setState(activity, "remoteLoading", false)
+                setState(activity, "networkAvailable", viaMenu)
+                if (removed) setState(activity, "confirmedDisconnections", mapOf(device.id to "test"))
                 setState(activity, "selectedRemoteDeviceId", device.id)
                 val current = state(activity, "screen") as Enum<*>
                 setState(activity, "screen", current.javaClass.enumConstants!!.first { (it as Enum<*>).name == "DEVICES" })
@@ -36,18 +54,34 @@ class DrawerNavigationParityTest {
                 }
                 val deadline = SystemClock.uptimeMillis() + 6000
                 do {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) inst.uiAutomation.clearCache()
                     find(inst.uiAutomation.rootInActiveWindow)?.let { return it }
                     SystemClock.sleep(60)
                 } while (SystemClock.uptimeMillis() < deadline)
                 error("Missing action: $label")
             }
-            var action = awaitAction(L10n.source("查看历史任务"))
-            while (!action.isClickable) action = requireNotNull(action.parent)
-            assertTrue(action.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            // The drawer exposes its action semantics only once its animation has settled.
-            awaitAction(L10n.source("搜索任务"))
-            inst.runOnMainSync { activity.onBackPressedDispatcher.onBackPressed() }
-            assertEquals("HOME", (state(activity, "screen") as Enum<*>).name)
+            fun tap(label: String) {
+                var action = awaitAction(L10n.source(label))
+                while (!action.isClickable) action = requireNotNull(action.parent)
+                assertTrue(action.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            }
+            if (viaMenu) {
+                awaitAction(L10n.source("查看同步任务"))
+                tap("管理此电脑")
+                tap("向此电脑发任务")
+            } else {
+                if (removed) awaitAction(L10n.source("恢复帮助"))
+                tap("查看历史任务")
+            }
+            // Once settled, only the exposed side of the reveal drawer has action semantics.
+            inst.waitForIdleSync()
+            SystemClock.sleep(500)
+            awaitAction(L10n.source(if (expectHistory) "搜索任务" else "打开菜单"))
+            inst.runOnMainSync {
+                assertEquals("HOME", (state(activity, "screen") as Enum<*>).name)
+                if (expectHistory) activity.onBackPressedDispatcher.onBackPressed()
+                assertEquals("HOME", (state(activity, "screen") as Enum<*>).name)
+            }
         } finally {
             inst.runOnMainSync { activity.finish() }
         }

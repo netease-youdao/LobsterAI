@@ -76,8 +76,6 @@ interface AgentTaskHoverCardProps {
   title: string;
   timestamp: number;
   cwd?: string;
-  isForkedTask?: boolean;
-  parentSessionTitle?: string | null;
   forkGitBranch?: string | null;
   indicator: AgentSidebarIndicator;
   isScheduledTask: boolean;
@@ -91,8 +89,6 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
   title,
   timestamp,
   cwd,
-  isForkedTask = false,
-  parentSessionTitle,
   forkGitBranch,
   indicator,
   isScheduledTask,
@@ -108,7 +104,7 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
     if (height && Math.abs(height - measuredHeight) > 1) {
       setMeasuredHeight(height);
     }
-  }, [anchor.rowTop, cwd, forkGitBranch, indicator, isForkedTask, meta.agentName, measuredHeight, parentSessionTitle, title]);
+  }, [anchor.rowTop, cwd, forkGitBranch, indicator, meta.agentName, measuredHeight, title]);
 
   if (typeof document === 'undefined') {
     return null;
@@ -132,12 +128,6 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
     ? i18nService.t('myAgentSidebarScheduledTask')
     : imPlatformLabel
       || (isExternalDshSession ? i18nService.t('myAgentSidebarExternalDshTask') : null);
-  const showForkBadge = isForkedTask;
-  const forkSourceText = isForkedTask
-    ? (parentSessionTitle
-      ? i18nService.t('coworkForkedFromSource').replace('{title}', parentSessionTitle)
-      : null)
-    : null;
 
   return createPortal(
     <div
@@ -167,11 +157,6 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
                 {sourceLabel}
               </span>
             )}
-            {showForkBadge && (
-              <span className="shrink-0 rounded bg-surface-raised px-1.5 py-0.5 text-[10.5px] leading-3 text-secondary">
-                {i18nService.t('coworkForkBadge')}
-              </span>
-            )}
             {statusLabel && (
               <span
                 className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] leading-3 ${
@@ -183,13 +168,6 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
                 {statusLabel}
               </span>
             )}
-          </div>
-        )}
-
-        {forkSourceText && (
-          <div className="flex min-w-0 items-center gap-2">
-            <ForkBranchIcon className="h-3.5 w-3.5 shrink-0 text-secondary/85" />
-            <span className="min-w-0 truncate">{forkSourceText}</span>
           </div>
         )}
 

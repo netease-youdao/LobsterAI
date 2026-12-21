@@ -37,6 +37,39 @@ it.each([false, true])('projects annotations through the legacy/v4 path (reply=%
   expect(reply ? message.blocks[0].blockId : undefined).toEqual(reply ? expect.stringMatching(/^[a-f0-9]{32}$/u) : undefined);
 });
 
+it.each([false, true])('keeps desktop quotes with the question in history (reply=%s)', reply => {
+  const store = fixture();
+  store.setReplyProjectionSupported(reply);
+  const metadata = { selectedTextSnippets: [{ text: 'winget.exe', sourcePath: '/private/report.txt' }] };
+  store.transaction(() => store.db.prepare("INSERT INTO cowork_messages VALUES('m','s','user',?,?,2,1)")
+    .run('这个是什么', JSON.stringify(metadata)));
+  const message = store.snapshot('s').records.find(row => row.eventType === 'message.upsert')!.payload.message;
+  expect(message.preview).toContain('winget.exe');
+  expect(message.blocks).toHaveLength(reply ? 2 : 1);
+  expect(message.blocks.at(-1).text).toMatch(/winget\.exe$/u);
+  expect(JSON.stringify(message)).not.toContain('/private/report.txt');
+});
+
+it('keeps the question, selected text and original attachment together across repeated snapshots', () => {
+  const store = fixture();
+  store.setReplyProjectionSupported(true);
+  store.put('desktopInputRun:run', { owner, text: 'Quoted text\nThis is my question', attachments: [
+    { path: '/private/report.txt', fileName: 'report.txt', mimeType: 'text/plain', sizeBytes: '12', intent: 'file' },
+  ] });
+  const metadata = { remoteRunId: 'run', selectedTextSnippets: [{ text: 'first\nsecond' }] };
+  store.transaction(() => store.db.prepare("INSERT INTO cowork_messages VALUES('m','s','user',?,?,2,1)")
+    .run('engine-only prompt', JSON.stringify(metadata)));
+  const read = () => store.snapshot('s').records.find(row => row.eventType === 'message.upsert')!.payload.message;
+  const first = read();
+  expect(first.blocks).toMatchObject([
+    { type: 'text', text: 'Quoted text\nThis is my question' },
+    { type: 'text', blockId: expect.stringMatching(/^quote_/u), text: expect.stringContaining('first\nsecond') },
+    { type: 'artifact', name: 'report.txt' },
+  ]);
+  expect(JSON.stringify(first)).not.toMatch(/engine-only prompt|\/private\//u);
+  expect(read()).toEqual(first);
+});
+
 it('projects mobile attachment references and original text without generated local file paths', () => {
   const store = fixture();
   store.put('inputRun:run', { input: { text: 'Analyze', attachments: [{ assetId: 'asset', version: '1', fileName: 'report.txt', mimeType: 'text/plain', sizeBytes: '12', intent: 'file' }] }, inputModel: null });

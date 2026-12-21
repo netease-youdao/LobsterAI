@@ -18,7 +18,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.SpanStyle
@@ -48,6 +50,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -92,27 +95,37 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
     var plans by remember { mutableStateOf(emptyList<PurchasePlan>()) }
     var loading by remember { mutableStateOf(true) }
     var retry by remember { mutableIntStateOf(0) }
+    var silentRefresh by remember { mutableIntStateOf(0) }
     val language = L10n.languageTag
     val english = language.startsWith("en")
     val environment = AppConfiguration.capture()
-    LaunchedEffect(language, retry, catalog, environment) {
-        loading = true
-        plans = emptyList()
-        Log.d("LobsterRenderer", "Purchase catalog load started retry=$retry")
-        try {
-            plans = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { catalog.load(language) }
-            Log.i("LobsterRenderer", "Purchase catalog published count=${plans.size}")
+    var lastHardLoadKey by remember { mutableStateOf<Triple<String, Int, EnvironmentScope>?>(null) }
+    LaunchedEffect(language, retry, silentRefresh, catalog, environment) {
+        val hardKey = Triple(language, retry, environment)
+        val hardLoad = lastHardLoadKey != hardKey
+        lastHardLoadKey = hardKey
+        if (hardLoad) {
+            loading = true
+            plans = emptyList()
+        }
+        Log.d("LobsterRenderer", "Purchase catalog load started retry=$retry silent=${!hardLoad}")
+        val loaded = try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { catalog.load(language) }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (error: Exception) {
             Log.w("LobsterRenderer", "Purchase catalog load failed type=${error.javaClass.simpleName}")
-            plans = emptyList()
+            if (hardLoad) emptyList() else null
+        }
+        if (loaded != null) {
+            plans = loaded
+            Log.i("LobsterRenderer", "Purchase catalog published count=${loaded.size} serverDriven=${loaded.any { it.hasMonthlyPresentation }}")
         }
         loading = false
-        if (plans.isNotEmpty()) {
-            val publicPlans = plans
+        val currentPlans = loaded ?: return@LaunchedEffect
+        if (currentPlans.isNotEmpty() && currentPlans.none { it.hasMonthlyPresentation }) {
             try {
                 plans = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    catalog.withModelDiscount(publicPlans, language, environment)
+                    catalog.withModelDiscount(currentPlans, language, environment)
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) {
@@ -121,8 +134,35 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val serverDriven = plans.any { it.hasMonthlyPresentation }
+    // Revalidate server-driven presentation when returning to foreground.
+    DisposableEffect(lifecycle, environment, catalog) {
+        var sawPause = false
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) sawPause = true
+            else if (event == Lifecycle.Event.ON_RESUME && sawPause) {
+                sawPause = false
+                silentRefresh++
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    // Revalidate server-driven presentation right when the advertised rule changes while open.
+    LaunchedEffect(plans, language, environment, serverDriven) {
+        if (!serverDriven) return@LaunchedEffect
+        val earliest = plans.mapNotNull { it.monthlyPresentation?.nextChangeAtEpochMs }.minOrNull() ?: return@LaunchedEffect
+        val remaining = earliest - System.currentTimeMillis()
+        val delayMs = if (remaining <= 0L) 5_000L else (remaining + 25L).coerceAtMost(2_147_000_000L)
+        delay(delayMs)
+        silentRefresh++
+    }
     var campaign by remember(environment, catalog, language) { mutableStateOf<SubscriptionBonusCampaign?>(null) }
-    LaunchedEffect(lifecycle, environment, catalog, language, retry) {
+    LaunchedEffect(lifecycle, environment, catalog, language, retry, serverDriven) {
+        if (serverDriven) {
+            campaign = null
+            return@LaunchedEffect
+        }
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             try {
                 while (true) {
@@ -149,8 +189,8 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
     }
     var selectedTier by remember(environment) { mutableStateOf<String?>(null) }
     val choices = remember(environment) { androidx.compose.runtime.mutableStateMapOf<String, String>() }
-    val tiers = remember(plans, campaign, language) {
-        val active = campaign
+    val tiers = remember(plans, campaign, language, serverDriven) {
+        val active = if (serverDriven) null else campaign
         purchasePlanTiers(if (active == null) plans else plans.map { active.applyTo(it, language) })
     }
     val planIndex = tiers.indexOfFirst { it.key == selectedTier }.takeIf { it >= 0 }
@@ -269,7 +309,8 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                     Column(Modifier.padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(L10n.source("选择适合你的套餐"), color = ink,
                             style = LobsterTypography.PageTitle.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold))
-                        Text(L10n.source("每月自动续订，可随时取消。"), color = muted, style = LobsterTypography.SecondaryBody)
+                        val subtitle = plan?.monthlyPresentation?.subscriptionText ?: L10n.source("每月自动续订，可随时取消。")
+                        Text(subtitle, color = muted, style = LobsterTypography.SecondaryBody)
                     }
                     if (loading) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -309,8 +350,12 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically) {
-                                        Text(plan.name, color = ink, style = LobsterTypography.CardTitle)
-                                        PurchaseBadge(if (english) "Valid for 1 month" else "当前订阅周期内有效", highlighted = false)
+                                        Text(plan.name, color = ink, style = LobsterTypography.CardTitle.copy(fontSize = 15.sp))
+                                        val validity = if (plan.hasMonthlyPresentation) plan.monthlyPresentation?.compactValidityText
+                                        else if (english) "Valid for 1 month" else "有效期1个月"
+                                        if (!validity.isNullOrBlank()) {
+                                            PurchaseBadge(validity, highlighted = false)
+                                        }
                                         Spacer(Modifier.weight(1f))
                                         plan.bonusBadge?.let { PurchaseBadge(it, highlighted = true) }
                                     }
@@ -319,16 +364,25 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                                         choices[tier.key] = option.id
                                         AppAnalytics.record(RLogAction.PURCHASE, "operation" to "select_plan", "plan_id" to option.id)
                                     }
-                                    plan.bonus?.let { bonus ->
-                                        val text = when {
-                                            plan.firstMonthBonus -> if (english) "$bonus bonus credits in the first benefit month" else "首个权益月加赠 ${bonus} 积分"
-                                            english -> "Bonus $bonus credits"
-                                            else -> "加赠${bonus}积分"
+                                    if (plan.hasMonthlyPresentation) {
+                                        plan.monthlyPresentation?.bonusCreditsText?.let { bonusText ->
+                                            Text(bonusText, color = muted, style = LobsterTypography.SecondaryBody)
                                         }
-                                        Text(text, color = muted, style = LobsterTypography.SecondaryBody)
+                                        plan.monthlyPresentation?.checkInText?.let { checkIn ->
+                                            Text(checkIn, color = muted, style = LobsterTypography.SecondaryBody)
+                                        }
+                                    } else {
+                                        plan.bonus?.let { bonus ->
+                                            val text = when {
+                                                plan.firstMonthBonus -> if (english) "$bonus bonus credits in the first benefit month" else "首个权益月加赠 ${bonus} 积分"
+                                                english -> "Bonus $bonus credits"
+                                                else -> "加赠${bonus}积分"
+                                            }
+                                            Text(text, color = muted, style = LobsterTypography.SecondaryBody)
+                                        }
+                                        val checkIn = if (english) "Check in for 3,000 credits per month" else "签到得3,000积分每月"
+                                        Text(checkIn, color = muted, style = LobsterTypography.SecondaryBody)
                                     }
-                                    val checkIn = if (english) "Check in for 3,000 credits per month" else "签到得3,000积分每月"
-                                    Text(checkIn, color = muted, style = LobsterTypography.SecondaryBody)
                                 }
                                 if (plan.benefits.isNotEmpty()) {
                                     androidx.compose.material3.HorizontalDivider(color = border, thickness = .5.dp)
@@ -360,7 +414,8 @@ internal fun PurchaseNavigationBarBackground(modifier: Modifier = Modifier) {
 @Composable
 private fun SubscriptionCreditsRow(tier: PurchasePlanTier, plan: PurchasePlan, english: Boolean,
     ink: Color, border: Color, onSelect: (PurchasePlan) -> Unit) {
-    fun label(option: PurchasePlan) = if (english) "${option.points} credits monthly" else "${option.points}积分每月"
+    fun label(option: PurchasePlan) = option.monthlyPresentation?.mainCreditsText
+        ?: if (english) "${option.points} credits monthly" else "${option.points}积分每月"
     if (tier.options.size == 1) {
         Text(label(plan), color = ink, style = LobsterTypography.SectionTitle.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold))
         return
@@ -391,17 +446,18 @@ private fun SubscriptionFeatureRow(text: String, tooltip: String?, ink: Color, m
     var showTip by remember(text, tooltip) { mutableStateOf(false) }
     val density = LocalDensity.current
     val baselineOffset = with(density) { 4.dp.roundToPx() }
+    val screen = LocalConfiguration.current
+    var arrowY by remember { mutableIntStateOf(0) }
     val tipPosition = remember(density) {
         object : PopupPositionProvider {
             override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize,
                 layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
-                val gap = with(density) { 8.dp.roundToPx() }
-                val x = (anchorBounds.center.x - popupContentSize.width / 2)
-                    .coerceIn(gap, (windowSize.width - popupContentSize.width - gap).coerceAtLeast(gap))
-                val above = anchorBounds.top - popupContentSize.height - gap
-                val y = (if (above >= gap) above else anchorBounds.bottom + gap)
+                val gap = with(density) { 12.dp.roundToPx() }
+                val x = anchorBounds.center.x - gap - popupContentSize.width
+                val y = (anchorBounds.center.y - popupContentSize.height / 2)
                     .coerceIn(gap, (windowSize.height - popupContentSize.height - gap).coerceAtLeast(gap))
-                return IntOffset(x, y)
+                arrowY = anchorBounds.center.y - y
+                return IntOffset(x.coerceAtLeast(gap), y)
             }
         }
     }
@@ -428,9 +484,28 @@ private fun SubscriptionFeatureRow(text: String, tooltip: String?, ink: Color, m
                         if (dark) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText)
                     if (showTip) Popup(popupPositionProvider = tipPosition, onDismissRequest = { showTip = false },
                         properties = PopupProperties(focusable = true, dismissOnClickOutside = true, dismissOnBackPress = true)) {
-                        Column(Modifier.width(280.dp).shadow(8.dp, RoundedCornerShape(16.dp))
-                            .background(card, RoundedCornerShape(16.dp))
-                            .border(0.5.dp, muted.copy(alpha = 0.25f), RoundedCornerShape(16.dp)).verticalScroll(rememberScrollState()).padding(18.dp),
+                        val shape = HomePanelShape(24.dp)
+                        val tipWidth = (screen.screenWidthDp - 88).coerceIn(120, 280).dp
+                        Column(Modifier.width(tipWidth + 10.dp).heightIn(max = screen.screenHeightDp.dp * .65f)
+                            .drawWithCache {
+                                val arrow = 10.dp.toPx()
+                                val inset = minOf(32.dp.toPx(), size.height / 2)
+                                val center = arrowY.toFloat().coerceIn(inset, size.height - inset)
+                                val pointer = Path().apply {
+                                    moveTo(size.width - arrow - 1, center - arrow)
+                                    lineTo(size.width, center)
+                                    lineTo(size.width - arrow - 1, center + arrow)
+                                    close()
+                                }
+                                onDrawWithContent {
+                                    drawContent()
+                                    drawPath(pointer, card)
+                                }
+                            }
+                            .padding(end = 10.dp)
+                            .shadow(8.dp, shape).background(card, shape)
+                            .homePanelBorder(shape, .5.dp, MaterialTheme.colorScheme.outline)
+                            .verticalScroll(rememberScrollState()).padding(18.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(text, color = ink, style = LobsterTypography.Emphasis)
                             Text(detail, color = muted, style = LobsterTypography.SecondaryBody)
@@ -450,7 +525,8 @@ private fun SubscriptionPlanSelector(items: List<PurchasePlan>, selectedIndex: I
     val scale = density.fontScale.coerceAtLeast(1f)
     val listState = rememberLazyListState()
     val english = L10n.languageTag.startsWith("en")
-    fun creditSummary(item: PurchasePlan) = if (english) "${item.points} credits monthly" else "${item.points}积分每月"
+    fun creditSummary(item: PurchasePlan) = item.monthlyPresentation?.mainCreditsText
+        ?: if (english) "${item.points} credits monthly" else "${item.points}积分每月"
     val summaryStyle = LobsterTypography.Caption.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
     val measurer = rememberTextMeasurer()
     val widestSummary = items.maxOfOrNull {

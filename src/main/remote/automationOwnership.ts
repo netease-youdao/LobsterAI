@@ -44,6 +44,7 @@ export function automationSessionOptions(store: AutomationOwnershipPort, sourceI
     owner: store.remote?.sourceOwner(sourceId) ?? null,
     ownershipSource: 'bound_automation',
     publicationSourceId: sourceId,
+    syncEnabled: false,
   };
 }
 

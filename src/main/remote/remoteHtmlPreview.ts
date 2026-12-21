@@ -100,8 +100,17 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
   const assert = (): void => { context.assert(); for (const allowed of leases) allowed(); };
   let total = Number(snapshot.sizeBytes), watchBytes = 0, base: string | null = fileName;
   let complete = validName(fileName) && !fileName.includes('/') && total <= budget && mode > 0;
+  const pending = [fileName];
+  const isMedia = (name: string): boolean => /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|woff2?|ttf|otf)$/iu.test(name);
+  let omittedOptional = false;
+  let hasInlineStyles = false;
+  function omit(name: string): void {
+    if (isMedia(name)) omittedOptional = true;
+    else complete = false;
+  }
   try {
-    for (const name of names) {
+    while (pending.length) {
+      const name = pending.shift()!;
       if (!complete && (name === fileName || watchBytes > maxWatchBytes)) break;
       context.assert();
       let member = snapshot;
@@ -111,9 +120,9 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
         try { lease = context.access(source); lease.assertAllowed(); } catch { context.assert(); complete = false; continue; }
         const stamp = await memberIdentity(root, name);
         stamps.set(name, stamp);
-        if (stamp === 'unavailable') { complete = false; continue; }
+        if (stamp === 'unavailable') { omit(name); continue; }
         const size = (await fs.promises.stat(source)).size;
-        if (size < 1 || total + size > budget) { complete = false; continue; }
+        if (size < 1 || total + size > budget) { omit(name); continue; }
         leases.push(() => lease.assertAllowed());
         const authorized = (): void => { context.assert(); lease.assertAllowed(); };
         member = await captureRemoteFileSnapshot(source, context.cacheRoot, context.owner, budget - total, authorized, false, true);
@@ -124,27 +133,43 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
       if (!/\.(?:html?|css|m?js|svg)$/iu.test(name)) continue;
       const refs = await scanRemoteHtmlSnapshot(name, member, assert);
       if (!refs) { complete = false; continue; }
-      if (name === fileName) base = documentBase(fileName, refs.baseHref);
+      if (refs.omittedVisuals) omittedOptional = true;
+      if (name === fileName) {
+        base = documentBase(fileName, refs.baseHref);
+        hasInlineStyles = Boolean(refs.hasInlineStyles);
+      }
       for (const [from, references] of [[name, refs.fileReferences], [base, refs.documentReferences]] as const) {
         for (const reference of references) {
-          if (!reference.trim() || /^(?:#|\?|data:)/iu.test(reference.trim())) continue;
+          const raw = reference.trim();
+          if (!raw || /^(?:#|\?|data:)/iu.test(raw)) continue;
           const resolved = from === null ? null : relativePath(from, reference);
           if (!resolved || !validName(resolved) || isBlockedStaticPath(root, path.join(root, resolved))) { complete = false; continue; }
           if (names.has(resolved)) continue;
           const ext = path.extname(resolved).slice(1).toLowerCase();
-          if (!basicTypes.has(ext) && !(mode === 2 && extraTypes.has(ext))) { complete = false; continue; }
+          if (!basicTypes.has(ext) && !(mode === 2 && extraTypes.has(ext))) { omit(resolved); continue; }
           if (names.size === maxMembers || !consistentCase(resolved, caseNames)) { complete = false; break; }
           watchBytes += Buffer.byteLength(resolved);
           if (watchBytes > maxWatchBytes) { complete = false; break; }
           names.add(resolved);
+          // Discover imports and script dependencies before spending the budget on media.
+          if (isMedia(resolved)) pending.push(resolved);
+          else pending.unshift(resolved);
         }
       }
     }
     const watch = { names: [...stamps.keys()].sort(), signature: watchSignature(stamps), mode };
-    if (!complete || files.size < 2) return { watch };
+    const hasStyles = hasInlineStyles || [...files.keys()].some(name => /\.css$/iu.test(name));
+    if (!complete || files.size < 2 || (omittedOptional && !hasStyles)) return { watch };
     assert();
     const entries = [...files.keys()].sort().map(name => ({ name, snapshot: files.get(name)! }));
-    const bundle = await sealRemoteHtmlBundle(context.cacheRoot, context.owner, entries, budget, assert);
+    let bundle = await sealRemoteHtmlBundle(context.cacheRoot, context.owner, entries, budget, assert);
+    if (!bundle && hasStyles) {
+      // ZIP headers can push otherwise fitting snapshots over the limit.
+      const required = entries.filter(entry => !isMedia(entry.name));
+      if (required.length > 1 && required.length < entries.length) {
+        bundle = await sealRemoteHtmlBundle(context.cacheRoot, context.owner, required, budget, assert);
+      }
+    }
     if (!bundle) return { watch };
     try {
       if (await htmlWatchSignature(entry, watch.names) !== watch.signature) throw new Error(RemoteFileReason.Source);

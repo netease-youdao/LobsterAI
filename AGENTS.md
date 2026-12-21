@@ -55,8 +55,8 @@ Beyond `src/main/`, `src/renderer/`, and `scripts/`:
 ## Commands
 
 ```bash
-npm run electron:dev:dsh       # build the pinned DSH runtime and start Electron
-npm run electron:dev           # daily: Vite on port 5175 + Electron
+npm run electron:dev           # check DSH, rebuild if needed, then start Vite on port 5175 + Electron
+npm run electron:dev:dsh       # alias for electron:dev
 npm run compile:electron       # type-check and compile src/main with tsc
 npx tsc                        # type-check renderer, common, and shared; no output
 npm run build                  # npx tsc, then Vite bundles for renderer, main, preload
@@ -67,7 +67,7 @@ npm run lint                   # ESLint over src; fails on legacy debt
 npx eslint --ext ts,tsx --report-unused-disable-directives --max-warnings 0 --no-warn-ignored <files>
 ```
 
-- Node.js `>=24.15.0 <25` and npm `>=11.17.0 <12`. `.npmrc` sets
+- Node.js `>=24.22.3 <25` and npm `>=11.17.0 <12`. `.npmrc` sets
   `engine-strict`, so other versions fail at install. `better-sqlite3@13.0.3`
   ships prebuilt N-API binaries, and `allowScripts` in `package.json` skips
   implicit rebuilds on Windows.

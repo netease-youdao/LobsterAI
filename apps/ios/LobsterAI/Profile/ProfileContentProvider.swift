@@ -135,7 +135,8 @@ final class APIProfileContentProvider: ProfileContentProviding {
     static func makeContent(from summary: ProfileSummaryResponse, user: LoginUser) -> ProfileContent {
         let serverNickname = summary.nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = LoginUser.maskPhoneNumber(
-            in: serverNickname.flatMap { $0.isEmpty ? nil : $0 } ?? user.displayName
+            in: serverNickname.flatMap { $0.isEmpty ? nil : $0 } ?? user.displayName,
+            knownPhone: user.phone
         )
         let avatarURL = DrawerAccountPresentation.resolvedAvatarURL(
             profileAvatarURL: DrawerAccountPresentation.validatedAvatarURL(from: summary.avatarUrl),

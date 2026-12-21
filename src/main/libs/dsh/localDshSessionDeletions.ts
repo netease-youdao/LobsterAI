@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 
 import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { CoworkSessionSource, CoworkSessionStatusValue } from '../../../shared/cowork/constants';
+import { CoworkMessageEditPhase } from '../../../shared/cowork/messageEdit';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 
 function hasTable(db: Database.Database, name: string): boolean {
@@ -16,9 +17,38 @@ export function isSafeDshSessionDirName(id: string): boolean {
 }
 
 /**
- * Returns true when any live Cowork session or archived message version still
- * references this DSH session (case-insensitively, because Windows and common
- * macOS volumes resolve ASCII case aliases to the same directory).
+ * Returns true when an in-flight/unrecovered message edit still references this
+ * DSH session as either its original or forked log.
+ */
+export function isPendingMessageEditDshSession(db: Database.Database, dshSessionId: string): boolean {
+  const normalized = dshSessionId.startsWith(DSH_SESSION_ID_PREFIX)
+    ? dshSessionId.slice(DSH_SESSION_ID_PREFIX.length).trim()
+    : dshSessionId.trim();
+  if (!normalized || !hasTable(db, 'cowork_message_edits')) return false;
+  const storedId = DSH_SESSION_ID_PREFIX + normalized;
+  return Boolean(
+    db.prepare(`
+      SELECT 1 FROM cowork_message_edits
+      WHERE phase NOT IN (@committed, @restored)
+        AND json_valid(operation_json)
+        AND (
+          json_extract(operation_json, '$.dsh.originalSessionId') = @storedId COLLATE NOCASE
+          OR json_extract(operation_json, '$.dsh.forkedSessionId') = @storedId COLLATE NOCASE
+        )
+      LIMIT 1
+    `).get({
+      committed: CoworkMessageEditPhase.Committed,
+      restored: CoworkMessageEditPhase.Restored,
+      storedId,
+    }),
+  );
+}
+
+/**
+ * Returns true when any live Cowork session, archived message version, or
+ * pending message edit still references this DSH session (case-insensitively,
+ * because Windows and common macOS volumes resolve ASCII case aliases to the
+ * same directory).
  */
 export function isDshHistoryStillReferenced(db: Database.Database, dshSessionId: string): boolean {
   const normalized = dshSessionId.startsWith(DSH_SESSION_ID_PREFIX)
@@ -43,6 +73,9 @@ export function isDshHistoryStillReferenced(db: Database.Database, dshSessionId:
   ) {
     return true;
   }
+  if (isPendingMessageEditDshSession(db, normalized)) {
+    return true;
+  }
   return false;
 }
 
@@ -59,11 +92,31 @@ export class LocalDshSessionDeletions {
   /** Called inside the same transaction that deletes the Cowork rows. */
   record(sessionIds: string[]): void {
     const hasBindingsTable = hasTable(this.db, 'local_dsh_session_bindings');
+    const hasEditsTable = hasTable(this.db, 'cowork_message_edits');
     const bindingsUnion = hasBindingsTable
       ? `
         UNION
         SELECT @prefix || dsh_session_id FROM local_dsh_session_bindings
         WHERE cowork_session_id IN (SELECT id FROM targets) AND dsh_session_id != ''`
+      : '';
+    const editsUnion = hasEditsTable
+      ? `
+        UNION
+        SELECT json_extract(operation_json, '$.dsh.originalSessionId') FROM cowork_message_edits
+        WHERE session_id IN (SELECT id FROM targets) AND json_valid(operation_json)
+        UNION
+        SELECT json_extract(operation_json, '$.dsh.forkedSessionId') FROM cowork_message_edits
+        WHERE session_id IN (SELECT id FROM targets) AND json_valid(operation_json)`
+      : '';
+    const editsNotReferenced = hasEditsTable
+      ? ` AND NOT EXISTS (
+        SELECT 1 FROM cowork_message_edits WHERE session_id NOT IN (SELECT id FROM targets)
+          AND phase NOT IN (@committed, @restored) AND json_valid(operation_json)
+          AND (
+            json_extract(operation_json, '$.dsh.originalSessionId') = stored_id
+            OR json_extract(operation_json, '$.dsh.forkedSessionId') = stored_id
+          )
+      )`
       : '';
     this.db.prepare(`
       WITH targets AS (SELECT value AS id FROM json_each(@ids))
@@ -72,19 +125,25 @@ export class LocalDshSessionDeletions {
         SELECT claude_session_id AS stored_id FROM cowork_sessions WHERE id IN (SELECT id FROM targets)
         UNION
         SELECT json_extract(snapshot_json, '$.storedSessionId') FROM cowork_message_versions
-        WHERE session_id IN (SELECT id FROM targets) AND json_valid(snapshot_json)${bindingsUnion}
+        WHERE session_id IN (SELECT id FROM targets) AND json_valid(snapshot_json)${bindingsUnion}${editsUnion}
       )
       WHERE stored_id GLOB @pattern AND NOT EXISTS (
         SELECT 1 FROM cowork_sessions WHERE claude_session_id = stored_id AND id NOT IN (SELECT id FROM targets)
       ) AND NOT EXISTS (
         SELECT 1 FROM cowork_message_versions WHERE session_id NOT IN (SELECT id FROM targets)
           AND CASE WHEN json_valid(snapshot_json) THEN json_extract(snapshot_json, '$.storedSessionId') END = stored_id
-      )
+      )${editsNotReferenced}
     `).run({
       ids: JSON.stringify(sessionIds),
       prefix: DSH_SESSION_ID_PREFIX,
       start: DSH_SESSION_ID_PREFIX.length + 1,
       pattern: DSH_SESSION_ID_PREFIX + '?*',
+      ...(hasEditsTable
+        ? {
+            committed: CoworkMessageEditPhase.Committed,
+            restored: CoworkMessageEditPhase.Restored,
+          }
+        : {}),
     });
     if (hasBindingsTable) {
       this.db.prepare(`

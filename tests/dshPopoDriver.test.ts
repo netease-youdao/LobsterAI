@@ -157,4 +157,126 @@ describe('DSH POPO', () => {
       expect((await fetch(url)).status).toBe(401);
     } finally { for (const close of closers) await close(); }
   });
+
+  test('recognizes POPO voice messages via voiceContent or downloads audioInfo.url after access policy', async () => {
+    const { PopoChannelDriver } = await import(driverPath);
+    const amrBytes = Buffer.from('#!AMR\n\x04\x00\x00\x00', 'binary');
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === 'https://popo.cdn.test/voice.amr') {
+        return new Response(new Uint8Array(amrBytes), { status: 200, headers: { 'content-type': 'audio/amr' } });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onInbound = vi.fn();
+    const driver = new PopoChannelDriver({
+      instanceId: 'bot',
+      config: { ...account, dmPolicy: 'allowlist', allowFrom: ['alice'] },
+      onInbound,
+    });
+    driver.abortController = new AbortController();
+    driver.robotUid = 'my-bot';
+
+    // 1. Blocked sender must not trigger audio URL download
+    await driver.handleEvent({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: {
+        from: 'blocked', msgType: 141, notify: '[语音]', uuid: 'v-blocked',
+        audioInfo: { url: 'https://popo.cdn.test/voice.amr', voiceContent: '' },
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onInbound).not.toHaveBeenCalled();
+
+    // 2. voiceContent replaces POPO's "[语音]" placeholder with zero network fetches
+    await driver.handleEvent({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: {
+        from: 'alice', msgType: 141, notify: '[语音]', uuid: 'v-text',
+        audioInfo: { url: 'https://popo.cdn.test/voice.amr', voiceContent: '帮我查一下今天的会议安排' },
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onInbound).toHaveBeenLastCalledWith(expect.objectContaining({
+      platform: 'popo', chatId: 'alice', text: '帮我查一下今天的会议安排',
+    }));
+    expect(onInbound.mock.calls[0][0].attachments).toBeUndefined();
+    expect(onInbound.mock.calls[0][0].audio).toBeUndefined();
+
+    // 3. Empty or placeholder voiceContent downloads audioInfo.url for ASR transcription
+    await driver.handleEvent({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: {
+        from: 'alice', msgType: 141, notify: '[语音]', uuid: 'v-url',
+        audioInfo: { url: '//popo.cdn.test/voice.amr', voiceContent: '[语音]' },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onInbound).toHaveBeenLastCalledWith(expect.objectContaining({
+      platform: 'popo', chatId: 'alice', text: '',
+      attachments: [{ kind: 'voice', dataBase64: amrBytes.toString('base64') }],
+    }));
+    expect(onInbound.mock.calls[1][0].audio).toBeUndefined();
+
+    // 4. Failed download or missing audio fields surface a voice error attachment instead of "[语音]"
+    await driver.handleEvent({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: {
+        from: 'alice', msgType: 141, notify: '[语音]', uuid: 'v-http-err',
+        audioInfo: { url: 'https://popo.cdn.test/missing.amr' },
+      },
+    });
+    expect(onInbound).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: '',
+      attachments: [expect.objectContaining({ kind: 'voice', error: expect.stringContaining('404') })],
+    }));
+
+    await driver.handleEvent({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: { from: 'alice', msgType: 141, notify: '[语音]', uuid: 'v-empty' },
+    });
+    expect(onInbound).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: '',
+      attachments: [{ kind: 'voice', error: 'POPO audio message missing voiceContent and url' }],
+    }));
+  });
+
+  test('handles group and quoted POPO voice messages without breaking ordinary text events', async () => {
+    const { popoMessage } = await import(protocolPath);
+    const groupVoice = popoMessage({
+      eventType: 'IM_CHAT_TO_ROBOT_AT_MSG',
+      eventData: {
+        from: 'alice', sessionId: 'room', msgType: 141, notify: '@Bot [语音]', atList: ['my-bot'], uuid: 'gv1',
+        audioInfo: { url: 'https://popo.cdn.test/g.amr', voiceContent: '总结一下今天的进展' },
+      },
+    }, 'my-bot');
+    expect(groupVoice).toMatchObject({ chatType: 'group', chatId: 'room', text: '总结一下今天的进展' });
+
+    const quotedWithReply = popoMessage({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: {
+        from: 'alice', msgType: 211, notify: '翻译成英文', uuid: 'qv1',
+        quoteInfo: { msgType: 141, audioInfo: { voiceContent: '明天三点开会', url: 'https://popo.cdn.test/q.amr' } },
+      },
+    }, 'my-bot');
+    expect(quotedWithReply).toMatchObject({ text: '[引用: 明天三点开会]\n翻译成英文' });
+
+    const quotedGroupMentionOnly = popoMessage({
+      eventType: 'IM_CHAT_TO_ROBOT_AT_MSG',
+      eventData: {
+        from: 'alice', sessionId: 'room', msgType: 211, notify: '@Bot', atList: ['my-bot'], uuid: 'qv2',
+        externParam: JSON.stringify({ msgType: 141, audioInfo: { url: 'https://popo.cdn.test/q2.amr' } }),
+      },
+    }, 'my-bot');
+    expect(quotedGroupMentionOnly).toMatchObject({
+      chatType: 'group', text: '', audio: { url: 'https://popo.cdn.test/q2.amr' },
+    });
+
+    const plainTextWithEmptyAudio = popoMessage({
+      eventType: 'IM_P2P_TO_ROBOT_MSG',
+      eventData: { from: 'alice', msgType: 1, notify: '普通文字消息', audioInfo: {}, uuid: 't1' },
+    }, 'my-bot');
+    expect(plainTextWithEmptyAudio).toMatchObject({ text: '普通文字消息' });
+    expect(plainTextWithEmptyAudio.audio).toBeUndefined();
+  });
 });

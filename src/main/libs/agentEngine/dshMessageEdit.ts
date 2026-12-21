@@ -22,6 +22,7 @@ interface DshMessageEditDeps {
   send: (id: string, prompt: string, options: CoworkContinueOptions) => Promise<void>;
   bindingChanged: (id: string) => void;
   beginPendingBinding?: (sourceDshSessionId: string) => () => void;
+  discardFork?: (sessionId: string, forkedSessionId: string) => void;
 }
 
 export class DshMessageEditCoordinator {
@@ -57,8 +58,26 @@ export class DshMessageEditCoordinator {
 
     this.lockedSessions.add(sessionId);
     let operation: CoworkMessageEditOperation | undefined;
+    let originalSessionId: string | null = null;
+    let forkedSessionId: string | null = null;
+    let discardedFork = false;
+    const discardUnusedFork = () => {
+      if (discardedFork || !forkedSessionId || forkedSessionId === originalSessionId) return;
+      discardedFork = true;
+      this.deps.discardFork?.(sessionId, forkedSessionId);
+    };
+    const rollbackPendingEdit = () => {
+      const pending = operation ? edits.pending(sessionId) : null;
+      if (operation && pending?.operationId === operation.operationId) {
+        if (pending.phase === CoworkMessageEditPhase.Prepared) edits.cancelPrepared(pending);
+        else edits.restore(pending);
+        this.deps.bindingChanged(sessionId);
+        return true;
+      }
+      return false;
+    };
     try {
-      const originalSessionId = session.claudeSessionId ?? null;
+      originalSessionId = session.claudeSessionId ?? null;
       const atSeq = originalSessionId?.startsWith(DSH_SESSION_ID_PREFIX)
         ? edits.getDshForkSequence(sessionId, messageId, originalSessionId)
         : undefined;
@@ -67,7 +86,7 @@ export class DshMessageEditCoordinator {
         : this.deps.beginPendingBinding?.(originalSessionId ?? '');
       try {
         // Legacy and inherited messages can resume through the existing local-history bridge.
-        const forkedSessionId = atSeq === undefined ? null : await this.deps.fork(sessionId, atSeq);
+        forkedSessionId = atSeq === undefined ? null : await this.deps.fork(sessionId, atSeq);
         operation = {
           operationId: randomUUID(),
           sessionId,
@@ -84,16 +103,17 @@ export class DshMessageEditCoordinator {
         edits.prepare(operation);
         edits.truncate(operation);
         this.deps.bindingChanged(sessionId);
+      } catch (prepareError) {
+        rollbackPendingEdit();
+        discardUnusedFork();
+        throw prepareError;
       } finally {
         finishBinding?.();
       }
       await this.sendReplacement(operation, options);
     } catch (error) {
-      const pending = edits.pending(sessionId);
-      if (operation && pending?.operationId === operation.operationId) {
-        if (pending.phase === CoworkMessageEditPhase.Prepared) edits.cancelPrepared(pending);
-        else edits.restore(pending);
-        this.deps.bindingChanged(sessionId);
+      if (rollbackPendingEdit()) {
+        discardUnusedFork();
       }
       throw error;
     } finally {
@@ -131,6 +151,10 @@ export class DshMessageEditCoordinator {
     if (operation?.operationId !== operationId) throw new Error(t('coworkEditChanged'));
     this.deps.edits.restore(operation);
     this.deps.bindingChanged(sessionId);
+    const discardedFork = operation.dsh?.forkedSessionId;
+    if (discardedFork && discardedFork !== operation.dsh?.originalSessionId) {
+      this.deps.discardFork?.(sessionId, discardedFork);
+    }
   }
 
   switchVersion({ sessionId, messageId, targetIndex }: CoworkMessageVersionSwitchRequest): string {

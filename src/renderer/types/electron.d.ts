@@ -19,7 +19,7 @@ import type { AgentDraftStreamChunk, GenerateAgentDraftRequest, GenerateAgentDra
 import type { AgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ExpertCatalog, ExpertUpgradeStatus } from '../../shared/agent/presets';
 import type { UsageContext } from '../../shared/analytics/usage';
-import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
+import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateCompletedUpdate, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type {
   CreateBlankDocumentRequest,
   CreateBlankDocumentResponse,
@@ -43,6 +43,7 @@ import type {
   AttachmentStageOutcome,
   CoworkStagedAttachmentInput,
   DiscardStagedRequest,
+  DshFileAttachmentRef,
   OpenAttachmentPermissionSettingsRequest,
   OpenAttachmentPermissionSettingsResponse,
   PickAccessibleFileRequest,
@@ -80,6 +81,7 @@ import type {
   AgentBrowserHostZoomRequest,
 } from '../../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../../shared/browserWebAccess/passkeys';
+import type { XLoginRequest, XPageFrame, XPageInput } from '../../shared/browserWebAccess/xLogin';
 import type {
   ContextCleanupApplyResult,
   ContextCleanupDismissResult,
@@ -110,16 +112,17 @@ import type {
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
 import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
-import type { CoworkGoal } from '../../shared/cowork/goal';
+import type { CoworkGoal, CoworkGoalActionRequest } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';
+import type { CoworkCollaborationMode, CoworkPlanState } from '../../shared/cowork/planMode';
 import type { CoworkMessageRailIndexItem } from '../../shared/cowork/rail';
 import type {
   CoworkSearchMessage,
   CoworkSearchMessageCursor,
   CoworkSessionContentMatch,
 } from '../../shared/cowork/search';
-import type { CoworkSessionFilterQuery } from '../../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../../shared/cowork/sessionFilter';
 import type {
   CoworkSideChatActionResponse,
   CoworkSideChatCreateRequest,
@@ -141,6 +144,7 @@ import type {
   CoworkSideChatStreamPermissionResolvedEvent,
   CoworkSideChatStreamStatusEvent,
 } from '../../shared/cowork/sideChat';
+import type { CoworkSteerRequest, CoworkSteerResponse, RecoveredSteer } from '../../shared/cowork/steer';
 import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
@@ -241,6 +245,8 @@ import type {
 import type { PptAssetRequest, PptCatalog, PptPreparedFile } from '../../shared/pptCreation/constants';
 import type { PptCoverExportRequest,PptCoverRequest } from '../../shared/pptCreation/cover';
 import type {
+  ProviderConnectionTestRequest,
+  ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
 } from '../../shared/providers/modelDiscovery';
@@ -508,6 +514,7 @@ interface CoworkPermissionRequest {
 type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 interface OpenClawEngineStatus {
+  profileRecovery?: import('../../shared/dshEngine/pluginRecovery').DshProfileRecoveryState;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -1068,6 +1075,7 @@ interface IElectronAPI {
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
+    testConnection: (request: ProviderConnectionTestRequest) => Promise<ProviderConnectionTestResult>;
   };
   openclaw: {
     engine: {
@@ -1133,6 +1141,9 @@ interface IElectronAPI {
         request: AgentBrowserCredentialSavePromptRequest,
       ) => Promise<AgentBrowserHostResponse>;
       onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => () => void;
+      xLogin: (request: XLoginRequest) => Promise<boolean>;
+      sendXInput: (input: XPageInput) => void;
+      onXFrame: (callback: (frame: XPageFrame) => void) => () => void;
       resolvePasskey: (request: BrowserPasskeyRequest) => Promise<AgentBrowserHostResponse>;
       credentials: {
         getAvailability: () => Promise<BrowserCredentialAvailabilityResponse>;
@@ -1176,6 +1187,7 @@ interface IElectronAPI {
       prompt: string;
       cwd?: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       title?: string;
       activeSkillIds?: string[];
       exampleConnectorId?: string;
@@ -1215,6 +1227,7 @@ interface IElectronAPI {
       sessionId: string;
       prompt: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       activeSkillIds?: string[];
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
@@ -1234,6 +1247,7 @@ interface IElectronAPI {
       error?: string;
       code?: string;
       cancelled?: boolean;
+      recoveryRequired?: boolean;
       engineStatus?: OpenClawEngineStatus;
     }>;
     submitBtw: (options: CoworkBtwSubmitRequest) => Promise<CoworkBtwSubmitResponse>;
@@ -1255,27 +1269,39 @@ interface IElectronAPI {
       onStreamPermission: (callback: (data: CoworkSideChatPermissionRequest) => void) => () => void;
       onStreamPermissionResolved: (callback: (data: CoworkSideChatStreamPermissionResolvedEvent) => void) => () => void;
     };
-    submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) => Promise<{
-      success: boolean;
-      status: 'pending' | 'accepted' | 'rejected';
-      clientSteerId: string;
-      error?: string;
-      reason?:
-        | 'no_active_turn'
-        | 'not_streaming'
-        | 'context_maintenance'
-        | 'runtime_unsupported'
-        | 'runtime_rejected'
-        | 'empty_input'
-        | 'unknown';
-    }>;
+    submitSteer: (options: CoworkSteerRequest) => Promise<CoworkSteerResponse>;
     runGoalCommand: (options: { sessionId: string; command: string }) => Promise<{
       success: boolean;
+      goal?: CoworkGoal | null;
+      message?: string;
+      isRunning?: boolean;
+      error?: string;
+      code?: string;
+      engineStatus?: OpenClawEngineStatus;
+    }>;
+    runGoalAction?: (options: CoworkGoalActionRequest) => Promise<{
+      success: boolean;
+      stale?: boolean;
       goal?: CoworkGoal | null;
       isRunning?: boolean;
       error?: string;
       code?: string;
       engineStatus?: OpenClawEngineStatus;
+    }>;
+    setPlanMode?: (options: { sessionId: string; active: boolean }) => Promise<{
+      success: boolean;
+      plan?: CoworkPlanState;
+      outcomeText?: string;
+      error?: string;
+      code?: string;
+      engineStatus?: OpenClawEngineStatus;
+    }>;
+    hydrateSessionModes?: (options: { sessionId: string }) => Promise<{
+      success: boolean;
+      goal: CoworkGoal | null;
+      plan: CoworkPlanState;
+      live: boolean;
+      error?: string;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
     stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
@@ -1293,6 +1319,10 @@ interface IElectronAPI {
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
     continueLegacySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
+    listRecoveredSteers: (sessionId: string) => Promise<RecoveredSteer[]>;
+    prepareRecoveredSteer: (sessionId: string, id: string) => Promise<CoworkStagedAttachmentInput[]>;
+    deleteRecoveredSteer: (sessionId: string, id: string) => Promise<void>;
+    onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => () => void;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;
@@ -1317,13 +1347,7 @@ interface IElectronAPI {
     remoteManaged: (
       sessionId: string,
     ) => Promise<{ success: boolean; remoteManaged: boolean; error?: string }>;
-    listSessions: (options?: {
-      limit?: number;
-      offset?: number;
-      agentId?: string;
-      searchQuery?: string;
-      pinnedFirst?: boolean;
-    }) => Promise<{
+    listSessions: (options?: CoworkSessionListOptions) => Promise<{
       success: boolean;
       sessions?: CoworkSessionSummary[];
       hasMore?: boolean;
@@ -1582,6 +1606,9 @@ interface IElectronAPI {
     onStreamGoal?: (
       callback: (data: { sessionId: string; goal: CoworkGoal | null }) => void,
     ) => () => void;
+    onStreamPlan?: (
+      callback: (data: { sessionId: string; plan: CoworkPlanState }) => void,
+    ) => () => void;
     onStreamTurnUsage?: (
       callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
     ) => () => void;
@@ -1599,7 +1626,7 @@ interface IElectronAPI {
     getPendingQuestions?: () => Promise<CoworkPermissionRequest[]>;
     mediaConfirmation?: (command: import('../../shared/media/confirmation').MediaConfirmationCommand) => Promise<{ success: boolean }>;
     onStreamComplete: (
-      callback: (data: { sessionId: string; claudeSessionId: string | null }) => void,
+      callback: (data: { sessionId: string; claudeSessionId: string | null; remoteRunId?: string }) => void,
     ) => () => void;
     onStreamError: (callback: (data: { sessionId: string; error: string }) => void) => () => void;
     onSessionsChanged: (
@@ -1701,6 +1728,7 @@ interface IElectronAPI {
     stageFromBytes: (request: StageFromBytesRequest) => Promise<AttachmentStageOutcome>;
     discardStaged: (request: DiscardStagedRequest) => Promise<{ success: boolean }>;
     readDurableImage: (request: ReadDurableImageRequest) => Promise<ReadDurableImageResponse>;
+    resolveDurableFilePath: (ref: DshFileAttachmentRef) => Promise<string | null>;
     openPermissionSettings: (
       request: OpenAttachmentPermissionSettingsRequest,
     ) => Promise<OpenAttachmentPermissionSettingsResponse>;
@@ -1982,7 +2010,7 @@ interface IElectronAPI {
     }) => Promise<AppUpdateCheckResult>;
     retryDownload: () => Promise<{ success: boolean; state: AppUpdateRuntimeState }>;
     installReady: () => Promise<{ success: boolean; state: AppUpdateRuntimeState; error?: string }>;
-    getCompletedUpdate: () => Promise<{ version: string | null }>;
+    getCompletedUpdate: () => Promise<AppUpdateCompletedUpdate>;
     getActiveWorkloads: () => Promise<AppUpdateActiveWorkloads>;
     onStateChanged: (callback: (data: AppUpdateRuntimeState) => void) => () => void;
   };
@@ -2204,7 +2232,10 @@ interface IElectronAPI {
       task?: import('../../scheduledTask/types').ScheduledTask;
       error?: string;
     }>;
-    delete: (id: string) => Promise<{ success: boolean; error?: string }>;
+    delete: (
+      id: string,
+      options?: import('../../scheduledTask/types').DeleteScheduledTaskOptions,
+    ) => Promise<{ success: boolean; deletedSessionsCount?: number; error?: string }>;
     toggle: (
       id: string,
       enabled: boolean,
@@ -2228,6 +2259,30 @@ interface IElectronAPI {
       error?: string;
     }>;
     countRuns: (taskId: string) => Promise<{ success: boolean; count?: number; error?: string }>;
+    runFollowUp: (input: import('../../scheduledTask/types').RunFollowUpRequest) =>
+      Promise<import('../../scheduledTask/types').RunFollowUpResult | null>;
+    runNotices: (readIds?: string[]) => Promise<import('../../scheduledTask/types').RunNotice[]>;
+    getStorageSummary: () => Promise<{
+      success: boolean;
+      summary?: import('../../scheduledTask/types').ScheduledTaskStorageSummary;
+      error?: string;
+    }>;
+    cleanStorage: () => Promise<{
+      success: boolean;
+      error?: string;
+    } & Partial<import('../../scheduledTask/types').ScheduledTaskStorageCleanResult>>;
+    getRetentionPolicy: () => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
+    setRetentionPolicy: (
+      policy: import('../../scheduledTask/constants').ScheduledTaskRetentionPolicy,
+    ) => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
     listAllRuns: (
       limit?: number,
       offset?: number,
@@ -2482,6 +2537,7 @@ interface IElectronAPI {
     getReference: (exampleId: string) => Promise<ImageExampleReference>;
   };
   pptCreation: {
+    library: import('../../shared/pptCreation/library').TemplateBridge;
     getCoverTemplate: (request: PptCoverRequest) => Promise<{ imageBase64: string }>;
     exportCover: (request: PptCoverExportRequest) => Promise<PptPreparedFile>;
     getCatalog: () => Promise<PptCatalog>;
@@ -2515,7 +2571,7 @@ interface IElectronAPI {
     onContextInvalidated: (callback: () => void) => () => void;
   };
   networkStatus: {
-    send: (status: 'online' | 'offline') => void;
+    send: (status: import('../../shared/network/constants').NetworkStatus) => void;
   };
   qwen: Record<string, never>;
   feishu: {
@@ -2628,7 +2684,9 @@ interface IElectronAPI {
       }) => void,
     ) => () => void;
   };
+  terminal: import('../../shared/terminal/constants').TerminalBridge;
   dshHost: {
+    workbench: import('../../shared/dshEngine/workbench').WorkbenchApi;
     getSessionRecovery: (sessionId: string) => Promise<import('../../shared/dshEngine/hostConstants').DshSessionRecovery | null>;
     onConnectionChanged: (listener: () => void) => () => void;
     getStatus: () => Promise<{
@@ -2646,8 +2704,11 @@ interface IElectronAPI {
     } | null>;
     restart: () => Promise<{ ok: boolean; error?: string }>;
     getWebUrl: () => Promise<{ ok: boolean; url?: string | null; error?: string }>;
-    openEcosystemView: (routeHash?: string) => Promise<{ ok: boolean; url?: string; error?: string }>;
+    openEcosystemView: () => Promise<{ ok: boolean; error?: string }>;
     closeEcosystemView: () => Promise<{ ok: boolean }>;
+    pluginRecovery: (action: import('../../shared/dshEngine/pluginRecovery').RecoveryAction) =>
+      Promise<import('../../shared/dshEngine/pluginRecovery').PluginRecoveryStatus>;
+    listDesktopPlugins: () => Promise<import('../../shared/dshEngine/desktopPlugins').DesktopPluginList>;
     listPlugins: () => Promise<{
       ok: boolean;
       profileDir?: string;
@@ -2728,6 +2789,7 @@ interface IElectronAPI {
         spec: string;
         registry?: string | null;
         approvedBuilds?: string[];
+        desktopPluginName?: string;
         enabled?: boolean;
         requestId?: string;
       },
@@ -2753,6 +2815,13 @@ interface IElectronAPI {
     }) => Promise<DshHostPluginUpdateOutcome>;
     onPluginUpdateState: (listener: (progress: DshHostPluginUpdateProgress) => void) => () => void;
     onPluginsChanged: (listener: (change: { reason?: string }) => void) => () => void;
+    listSessionExtensions: () => Promise<{
+      ok: boolean;
+      catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot;
+    }>;
+    onSessionExtensionsChanged: (
+      listener: (catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot) => void,
+    ) => () => void;
     getPluginRegistries: () => Promise<{
       ok: boolean;
       registry?: string | null;
@@ -2825,6 +2894,7 @@ interface DshHostPluginEntry {
   errorMessage?: string;
   rowCount?: number;
   activeRowCount?: number;
+  health?: import('../../shared/dshEngine/hostConstants').DshPluginHealth;
 }
 
 interface DshHostPluginInspectResult {

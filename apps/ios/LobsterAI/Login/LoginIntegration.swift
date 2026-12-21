@@ -11,14 +11,23 @@ final class NativeLoginProviderAdapter: LoginProviding {
     private let login = LobsterNativeAccount.shared
 
     init() {
+        login.browserConfiguration = {
+            let revision = AppConfiguration.requestRevision
+            return LobsterBrowserSessionConfiguration(baseURL: AppConfiguration.apiBaseURL, revision: revision) { id, access, refresh in
+                guard AppConfiguration.requestRevision == revision else { throw AccountSessionRefreshError.cancelled }
+                try RemoteCredentialStore.shared.save(authSession: RemoteAuthSession(
+                    ownerKey: RemoteAuthService.browserOwnerKey(id), accessToken: access, refreshToken: refresh))
+            }
+        }
         login.diagnosticHandler = { DiagnosticLog.record($0) }
     }
 
     var isAvailable: Bool { true }
 
     var currentUser: LoginUser? {
-        login.currentUser.map {
-            LoginUser(
+        login.currentUser.flatMap {
+            guard $0.browserOrigin == nil || $0.browserOrigin == AppConfiguration.apiBaseURL else { return nil }
+            return LoginUser(usesBrowserSession: $0.browserOrigin != nil,
                 userID: $0.userID, ydUserID: $0.ydUserID, phone: $0.phone,
                 nickname: $0.nickname, avatarURL: $0.avatarURL
             )
@@ -26,7 +35,7 @@ final class NativeLoginProviderAdapter: LoginProviding {
     }
 
     var stateChangeNotifications: [Notification.Name] {
-        [LobsterNativeAccount.didChangeNotification]
+        [LobsterNativeAccount.didChangeNotification, AppConfiguration.environmentDidChange]
     }
 
     func login(completion: @escaping (Bool) -> Void) {

@@ -40,6 +40,18 @@ class BusinessSessionServiceTest {
         } finally { release.countDown(); executor.shutdownNow() }
     }
 
+    @Test fun confirmedBrowserSessionReplacesPhoneCacheAndSurvivesRestart() {
+        val store = Store()
+        val auth = service(store)
+        val phone = LoginUser("42", "employee", null, null)
+        val employee = phone.copy(browserOrigin = "https://example.com")
+        auth.accessToken(phone.ownerId) { tokens("phone") }
+        auth.install(employee.ownerId, tokens("employee"))
+        assertNotEquals(phone.ownerId, employee.ownerId)
+        assertNull(store.load(phone.ownerId))
+        assertEquals("access-employee", service(store).accessToken(employee.ownerId) { error("Unexpected phone exchange") })
+    }
+
     @Test fun oldInstallExchangesOnceAndPersistsBothTokens() {
         val store = Store(); val auth = service(store); var exchanges = 0
         assertEquals("access-one", auth.accessToken("owner") { exchanges++; tokens("one") })
@@ -190,6 +202,25 @@ class BusinessSessionServiceTest {
         }; fail() } catch (_: RemoteApiException) {}
         assertEquals(2, attempts)
     }
+    @Test fun idempotentSessionReadPostCanRecoverOnceAfterAuthenticationRejection() {
+        val attempts = mutableListOf<String?>()
+        val result = withBusinessReadRecovery("POST", "old", { "fresh" }, idempotentSessionRead = true) {
+            attempts += it
+            if (it == "old") throw RemoteApiException(401, 40101, "expired")
+            "accepted"
+        }
+        assertEquals("accepted", result)
+        assertEquals(listOf("old", "fresh"), attempts)
+        attempts.clear()
+        try {
+            withBusinessReadRecovery("POST", "old", { "fresh" }, idempotentSessionRead = true) {
+                attempts += it
+                throw RemoteApiException(401, 40101, "expired")
+            }
+        } catch (_: RemoteApiException) { }
+        assertEquals(listOf("old", "fresh"), attempts)
+    }
+
     @Test fun serverFailureAndPermissionErrorsNeverTriggerReadRefresh() {
         for (error in listOf(RemoteApiException(500, 500, "server"), RemoteApiException(403, 47000, "denied"), SocketTimeoutException())) {
             try { withBusinessReadRecovery("GET", "token", { fail(); "new" }) { throw error }; fail() }

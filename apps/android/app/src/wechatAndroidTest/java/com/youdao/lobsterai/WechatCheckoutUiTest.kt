@@ -14,8 +14,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -157,9 +160,11 @@ class WechatCheckoutUiTest {
         val activity = foregroundUiTestActivity(separateTask = true)
         val closed = AtomicInteger()
         val paid = AtomicInteger()
+        var pageColor = 0
         try {
             inst.runOnMainSync { activity.setContent {
                 LobsterTheme {
+                    pageColor = MaterialTheme.colorScheme.background.toArgb()
                     val visible = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
                     val catalog = androidx.compose.runtime.remember { PurchasePlanLoading {
                         listOf(PurchasePlan("advanced", "进阶", "¥99", "10,000", null, null, 0, emptyList()))
@@ -187,6 +192,14 @@ class WechatCheckoutUiTest {
                 } finally { image.recycle() }
             }
             capture("back")
+            var bottomInset = 0
+            inst.runOnMainSync {
+                bottomInset = requireNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView))
+                    .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()).bottom
+            }
+            awaitFrame("Checkout must cover the plan list down to the navigation bar") { frame ->
+                frame.getPixel(frame.width / 2, frame.height - bottomInset - 1) == pageColor
+            }
             tap(back)
             await(checkoutLabel("选择适合你的套餐", "Choose your plan"))
             inst.waitForIdleSync()

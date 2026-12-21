@@ -6,6 +6,8 @@ interface SortablePluginRowProps {
   showHandle: boolean;
   disabled: boolean;
   dragHandleLabel: string;
+  className?: string;
+  handleClassName?: string;
   children: (dragHandle: React.ReactNode) => React.ReactNode;
 }
 
@@ -14,6 +16,8 @@ export const SortablePluginRow: React.FC<SortablePluginRowProps> = ({
   showHandle,
   disabled,
   dragHandleLabel,
+  className = 'px-4 py-3.5',
+  handleClassName = 'mt-1',
   children,
 }) => {
   const {
@@ -39,7 +43,7 @@ export const SortablePluginRow: React.FC<SortablePluginRowProps> = ({
       {...(disabled ? {} : listeners)}
       title={dragHandleLabel}
       aria-label={dragHandleLabel}
-      className="mt-1 grid h-7 w-5 shrink-0 touch-none cursor-grab place-items-center rounded text-secondary/60 transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-40"
+      className={`${handleClassName} grid h-7 w-5 shrink-0 touch-none cursor-grab place-items-center rounded text-secondary/60 transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-40`}
     >
       <svg width="10" height="16" viewBox="0 0 12 18" fill="currentColor" aria-hidden="true">
         {[3, 9, 15].map((y) => (
@@ -59,7 +63,7 @@ export const SortablePluginRow: React.FC<SortablePluginRowProps> = ({
         transform: verticalTransform,
         transition,
       }}
-      className={`px-4 py-3.5 ${
+      className={`${className} ${
         isDragging ? 'relative z-10 rounded-xl bg-surface shadow-lg ring-1 ring-primary/35' : ''
       }`}
     >

@@ -123,6 +123,11 @@ internal data class RemoteInputAssetMetadata(
     val hasValidDigest: Boolean get() = sha256.matches(Regex("^[0-9a-f]{64}$"))
 }
 
+internal const val REMOTE_DIRECTORY_MIME_TYPE = "inode/directory"
+
+internal fun isDirectoryAttachmentMimeType(mimeType: String?): Boolean =
+    mimeType?.equals(REMOTE_DIRECTORY_MIME_TYPE, ignoreCase = true) == true
+
 internal object RemoteInputAttachmentPolicy {
     fun downloadable(
         block: RemoteContentBlock, metadata: RemoteInputAssetMetadata,
@@ -168,6 +173,29 @@ internal object RemoteArtifactPolicy {
             sizeBytes = (if (promoted) latest?.validatedSize?.toString() else null) ?: block.sizeBytes ?: latest?.validatedSize?.toString(),
             mimeType = (if (promoted) latest?.mimeType else null) ?: block.mimeType ?: latest?.mimeType,
         )
+    }
+
+    fun resolveForReply(
+        blocks: List<RemoteContentBlock>, sessionId: String, manifests: List<RemoteArtifact>, messageIds: Set<String>,
+    ): List<RemoteContentBlock> {
+        val files = mutableListOf<RemoteContentBlock>()
+        val positions = mutableMapOf<Pair<String, String?>, Int>()
+        for (block in blocks) {
+            val file = resolve(block, matchingManifest(block, sessionId, manifests), messageIds)
+            val id = file.artifactId
+            if (file.availability != "ready" || id.isNullOrEmpty()) {
+                files.add(file)
+                continue
+            }
+
+            // A local placeholder and a published block can resolve to the same download.
+            // Keep the first position, preferring the published block over the placeholder.
+            val key = id to RemoteArtifactPresentation.requestedVersion(file.artifactVersion, file.referenceMode)
+            val index = positions.getOrPut(key) { files.size }
+            if (index == files.size) files.add(file)
+            else if (files[index].artifactReplyMessageIds != null) files[index] = file
+        }
+        return files
     }
 
     fun versionForBlock(block: RemoteContentBlock, artifact: RemoteArtifact): RemoteArtifactVersion? {

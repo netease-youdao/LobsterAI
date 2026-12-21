@@ -13,6 +13,7 @@
  */
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
+import { modelGatewayTranslations } from '../shared/cowork/modelGateway';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
 import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
@@ -29,6 +30,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
     coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     coworkOutputNoProgress: '模型续写时再次达到输出上限，仍未生成答复，本轮已停止。',
+    coworkOutputLimitReached: '本轮已达到输出上限，已生成的内容会保留。发送“继续”可接着生成。',
     remoteDecisionDesktopTitle: '需要确认操作',
     remoteDecisionDesktopSummary: '请在电脑查看完整操作并处理。',
     remoteDecisionReadDirectoryTitle: '查看当前工作目录',
@@ -92,7 +94,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     sessionDeletionStopUnconfirmed: '尚未确认任务已停止，暂未删除。请稍后重试。',
     sessionDeletionTargetChanged: '任务已变化，请刷新后重新确认删除。',
     coworkSessionCommandBusy: '当前任务正在处理其他操作，请稍后重试。',
-    remoteSessionRecoveryRequired: '这次任务的执行或模型设置尚未确认，请稍后重试或新建任务继续。模型更新后仍有问题时，可重启桌面应用后重试。旧版本遗留记录可能仍需要新建任务。原任务不会自动重新执行。',
+    remoteSessionRecoveryRequired: '模型设置尚未确认，请稍后重试。如果更新仍未完成，可重启桌面应用后重试。原任务不会自动重新执行。',
+    remoteTurnStillActive: '上轮回复已结束，仍有待处理的消息或子任务。本次消息未发送，请稍后重试。',
+    remoteTurnRecoveryRequired: '上轮任务的执行状态尚未确认。本次操作未生效，请稍后重试。原任务不会自动重新执行。',
     remotePermissionRequired: '需要操作确认',
     remoteReviewOnDesktop: '请在电脑端查看并确认此操作。',
     remoteSecureStorageUnavailable: '系统安全存储暂不可用，恢复后将重新检查远程连接。',
@@ -101,6 +105,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: '无法访问本机远程凭据文件，请检查文件权限和磁盘后重新检查。',
     remoteInitializationUnavailable: '本机远程模块未能初始化，请重新检查或联系技术支持。',
     ...messageEditTranslations.zh,
+    ...modelGatewayTranslations.zh,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: '连接器授权',
     mcpQichachaTitle: '连接企查查',
@@ -251,6 +256,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     feishuVerifyFailed: '验证失败',
 
     // Cowork working directory checks
+    workspaceSessionUnavailable: '无法使用此会话的工作目录，请检查当前账号和会话状态。',
+    workspaceDirectoryInvalid: '工作目录无效，请重新选择文件夹。',
+    workspaceDirectoryMissing: '找不到文件夹，请检查磁盘连接或重新选择文件夹。',
+    workspaceDirectoryPermissionDenied: '权限不足，请检查文件夹的访问权限。',
+    workspaceDirectoryOutsideRoot: '只能浏览当前工作目录内的文件夹。',
+    workspaceDirectoryReadFailed: '无法读取文件夹，请检查工作目录后重试。',
+    workspaceCreateDocumentFailed: '无法新建文档，请检查工作目录后重试。',
     coworkWorkingDirectoryMissing:
       '工作目录不可用：{path}。外接磁盘可能未连接，或文件夹已被移动、重命名或删除。请重新连接磁盘或恢复该文件夹，或改用其他文件夹。',
     coworkWorkingDirectoryNotFolder: '所选工作目录是文件而不是文件夹：{path}。请选择其他文件夹。',
@@ -317,6 +329,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
+    dshPluginLocalApprovalRequired: '此插件操作需要在桌面端使用工作区写入权限并单独确认。',
+    dshPluginConfirmOperation: '该插件可能发送项目数据或调用外部模型并产生费用。请核对本次操作和参数。',
+    dshPluginTasksRunning: '请等待任务结束后再重启并应用更新。',
+    dshPluginStageFailed: '无法验证当前版本或准备候选版本。请确认插件已启用并正常运行，检查网络和磁盘空间后重试。',
+    dshPluginChangeUnavailable: '当前无法修改插件，请先处理待生效的更新或退出基础模式。',
     dshPluginModelUnavailable: '所选插件模型（{model}）当前不可用，请检查对应插件状态或在模型选择器中切换其他模型。',
     serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
@@ -359,6 +376,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     skillChatReadOnly: '只读会话无法安装技能。',
     agentRulesChatSavePermission: '将对话中确认的角色与规则保存到当前智能体专属的 SOUL.md，不会影响工作目录或其他智能体。',
     agentRulesChatReadOnly: '只读会话无法修改当前智能体的角色与规则。',
+    deliverFileReadOnly: '只读会话无法写入或交付文件。',
+    deliverFileOutsideWorkspace: '将文件交付到当前工作目录之外的位置（例如桌面）。',
     skillErrInvalidSource:
       '无效的技能来源。支持 owner/repo、仓库链接、npm 包名、ClawHub 链接或 GitHub tree/blob 链接。',
     skillErrClawhubNotFound: '在 ClawHub 上未找到该技能，请检查链接是否正确。',
@@ -372,6 +391,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       '当前团队身份与登录凭证不一致。相关图片和视频任务已停止轮询，请重新登录或重新选择团队身份后再试。',
     enterpriseAccountContextMismatchConfirm: '知道了',
+    terminalCloseTitle: '要关闭终端「{title}」吗？',
+    terminalCloseDetail: '终端中可能有任务正在运行，关闭后将终止这些任务。',
+    terminalKeep: '保留终端',
+    terminalEnd: '结束并关闭',
     authAccountChanged: '登录账号已发生变化，请重试。',
     authLoginRequired: '请先登录后再试。',
     mediaTaskAccountMismatch: '该媒体任务属于其他账号，无法操作。',
@@ -536,7 +559,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imApprovalActionLabel: '操作：{action}',
     imApprovalReasonLabel: '说明：{reason}',
     imApprovalOnceOnlyHint: '此操作需逐次确认，请回复 1（本次允许）或 0（拒绝）。',
-    imApprovalReplyHint: '请直接回复：\n• 1 或 同意 — 本次允许\n• 2 或 总是允许 — 本次会话不再询问此类操作\n• 0 或 拒绝 — 拒绝本次操作',
+    imApprovalReplyHint: '请直接回复：\n• 1 或 同意 — 本次允许\n• 2 — 本会话允许此类操作\n• 0 或 拒绝 — 拒绝本次操作',
     imApprovalTimeoutFooter: '（{seconds} 秒内未回复将自动拒绝，也可在电脑端弹窗操作）',
     imApprovalAllowedOnceAck: '✅ 已允许本次操作，继续执行…',
     imApprovalAllowedSessionAck: '✅ 已允许本次会话中的此类操作，继续执行…',
@@ -545,7 +568,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imApprovalTimedOutNotice: '⏱️ 确认已超时，本次操作已自动拒绝。',
     imApprovalTimedOutForModel: 'IM 端确认超时（{seconds} 秒未回复），已自动拒绝该操作。',
     imApprovalResolvedOnDesktopNotice: 'ℹ️ 该操作已在电脑端处理。',
-    imApprovalInvalidReplyReminder: '当前有待确认的操作，请回复 1（本次允许）、2（本次会话允许）或 0（拒绝）。',
+    imApprovalInvalidReplyReminder: '当前有待确认的操作，请回复 1（本次允许）、2（本会话允许此类操作）或 0（拒绝）。',
     imApprovalSupersededForModel: '该审批请求已被新的审批请求替代。',
     openClawConfigSyncFailed: 'AI 引擎配置同步失败，请重试。',
     imWeixinEnableSuggestion: '请启用微信渠道后重新测试连通性。',
@@ -645,6 +668,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
     coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     coworkOutputNoProgress: 'The model reached the output limit again while continuing. This turn stopped without an answer.',
+    coworkOutputLimitReached: 'This turn reached the output limit. Any output has been kept. Send “Continue” to resume.',
     remoteDecisionDesktopTitle: 'Confirm this action',
     remoteDecisionDesktopSummary: 'Review and respond to the full request on your computer.',
     remoteDecisionReadDirectoryTitle: 'Read current directory',
@@ -708,7 +732,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     sessionDeletionStopUnconfirmed: 'The task has not been confirmed stopped and was not deleted. Try again shortly.',
     sessionDeletionTargetChanged: 'The task changed. Refresh and confirm deletion again.',
     coworkSessionCommandBusy: 'The task is processing another operation. Try again shortly.',
-    remoteSessionRecoveryRequired: 'The task execution or model settings are not yet confirmed. Retry or continue in a new task. If a model update is still pending, restart the desktop app and retry. Records from older versions may still require a new task. The original task will not be replayed.',
+    remoteSessionRecoveryRequired: 'Model settings are still pending. Retry later or restart the app if the update remains pending. The original task will not be replayed.',
+    remoteTurnStillActive: 'The last reply ended with messages or subtasks still pending. Your message was not sent. Please retry later.',
+    remoteTurnRecoveryRequired: 'The previous task is still being checked. This action did not take effect. Retry later. The original task will not be replayed.',
     remotePermissionRequired: 'Permission required',
     remoteReviewOnDesktop: 'Review this operation on the desktop.',
     remoteSecureStorageUnavailable: 'Secure system storage is temporarily unavailable. Remote access will be checked again after recovery.',
@@ -717,6 +743,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: 'Local remote credential files cannot be accessed. Check file permissions and disk access, then check again.',
     remoteInitializationUnavailable: 'The local remote module could not initialize. Check again or contact support.',
     ...messageEditTranslations.en,
+    ...modelGatewayTranslations.en,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: 'Connector authorization',
     mcpQichachaTitle: 'Connect Qichacha',
@@ -876,6 +903,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     feishuVerifyFailed: 'Verification failed',
 
     // Cowork working directory checks
+    workspaceSessionUnavailable: 'This session’s working folder is unavailable. Check your account and session.',
+    workspaceDirectoryInvalid: 'The working folder is invalid. Choose another folder.',
+    workspaceDirectoryMissing: 'Folder not found. Check the drive connection or choose another folder.',
+    workspaceDirectoryPermissionDenied: 'Access denied. Check the folder permissions.',
+    workspaceDirectoryOutsideRoot: 'Choose a folder within the current workspace.',
+    workspaceDirectoryReadFailed: 'Cannot read the folder. Check the working folder and try again.',
+    workspaceCreateDocumentFailed: 'Cannot create the document. Check the working folder and try again.',
     coworkWorkingDirectoryMissing:
       'The working folder is unavailable: {path}. An external drive may be disconnected, or the folder was moved, renamed or deleted. Reconnect the drive or restore the folder, or use a different folder.',
     coworkWorkingDirectoryNotFolder: 'The selected working folder is a file, not a folder: {path}. Choose another folder.',
@@ -953,6 +987,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
       'Agent tool calling is not enabled for this model yet.',
     serverModelAgenticNotReady:
       'This model is still undergoing agent capability validation. Please try again later.',
+    dshPluginLocalApprovalRequired: 'Use a desktop session with workspace write access and confirm this plugin action.',
+    dshPluginConfirmOperation: 'This plugin may send project data or incur additional model charges. Review the action and arguments.',
+    dshPluginTasksRunning: 'Wait for active tasks to finish before restarting to apply updates.',
+    dshPluginStageFailed: 'Could not verify or stage this update. Check plugin health, disk space and network connectivity.',
+    dshPluginChangeUnavailable: 'Cannot change plugins. Resolve staged updates or exit base mode first.',
     dshPluginModelUnavailable:
       'The selected plugin model ({model}) is currently unavailable. Check the plugin status or choose another model.',
     coworkErrorModelStreamEmptySseData:
@@ -995,6 +1034,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     skillChatReadOnly: 'Skill installation requires a writable session.',
     agentRulesChatSavePermission: 'Save the confirmed role and rules to this agent\'s private SOUL.md without touching the working folder or other agents.',
     agentRulesChatReadOnly: 'Updating this agent\'s role and rules requires a writable session.',
+    deliverFileReadOnly: 'Delivering files requires a writable session.',
+    deliverFileOutsideWorkspace: 'Deliver a file to a location outside the current working folder (such as Desktop).',
     skillErrInvalidSource:
       'Invalid skill source. Use owner/repo, repo URL, npm package spec, ClawHub URL, or a GitHub tree/blob URL.',
     skillErrClawhubNotFound: 'Skill not found on ClawHub. Please check the URL.',
@@ -1008,6 +1049,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       'Your team identity no longer matches the login credentials. Related image and video polling has stopped. Sign in again or choose a team identity before retrying.',
     enterpriseAccountContextMismatchConfirm: 'OK',
+    terminalCloseTitle: 'Close terminal “{title}”?',
+    terminalCloseDetail: 'Closing will terminate any tasks still running in this terminal.',
+    terminalKeep: 'Keep open',
+    terminalEnd: 'Terminate and close',
     authAccountChanged: 'The signed-in account changed. Try again.',
     authLoginRequired: 'Sign in and try again.',
     mediaTaskAccountMismatch: 'This media task belongs to another account.',
@@ -1195,7 +1240,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imApprovalActionLabel: 'Action: {action}',
     imApprovalReasonLabel: 'Reason: {reason}',
     imApprovalOnceOnlyHint: 'This action needs confirmation each time. Reply 1 (allow once) or 0 (deny).',
-    imApprovalReplyHint: 'Reply directly:\n• 1 or yes — Allow once\n• 2 or always — Allow similar actions in this session\n• 0 or no — Deny',
+    imApprovalReplyHint: 'Reply directly:\n• 1 or yes — Allow once\n• 2 — Allow similar actions in this session\n• 0 or no — Deny',
     imApprovalTimeoutFooter: '(Auto-denied in {seconds}s if unanswered; you can also respond on desktop)',
     imApprovalAllowedOnceAck: '✅ Allowed once. Continuing…',
     imApprovalAllowedSessionAck: '✅ Allowed similar actions for this session. Continuing…',
@@ -1204,7 +1249,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imApprovalTimedOutNotice: '⏱️ Confirmation timed out. This action was automatically denied.',
     imApprovalTimedOutForModel: 'IM confirmation timed out after {seconds}s; action was automatically denied.',
     imApprovalResolvedOnDesktopNotice: 'ℹ️ This confirmation was handled on desktop.',
-    imApprovalInvalidReplyReminder: 'A confirmation is pending. Reply 1 (allow once), 2 (allow for session), or 0 (deny).',
+    imApprovalInvalidReplyReminder: 'A confirmation is pending. Reply 1 (allow once), 2 (allow similar actions in this session), or 0 (deny).',
     imApprovalSupersededForModel: 'Superseded by a newer approval request.',
     openClawConfigSyncFailed: 'Failed to sync the AI engine configuration. Please try again.',
     imWeixinEnableSuggestion: 'Please enable the WeChat channel and test connectivity again.',

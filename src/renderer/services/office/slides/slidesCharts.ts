@@ -109,6 +109,8 @@ export interface ChartPlotView {
 }
 
 export interface ChartAxisView {
+  /** The value axis crosses between categories, leaving space on both ends of the category axis. */
+  betweenCategories?: boolean;
   title?: ChartTitleView;
   deleted?: boolean;
   position?: 'b' | 't' | 'l' | 'r';
@@ -133,7 +135,7 @@ export interface SlideChartView {
   title?: ChartTitleView;
   palette: string[];
   plots: ChartPlotView[];
-  legend?: { position: string; overlay?: boolean; style?: ChartTextStyle };
+  legend?: { position: string; overlay?: boolean; manualLayout?: boolean; style?: ChartTextStyle };
   categoryAxis?: ChartAxisView;
   valueAxis?: ChartAxisView;
   secondaryValueAxis?: ChartAxisView;
@@ -545,6 +547,7 @@ function readAxis(axis: Element | undefined, colors: ColorContext, fonts: Set<st
   const noMultiLevelLabels = chartFlag(axis, 'noMultiLvlLbl');
 
   return {
+    ...(chartVal(axis, 'crossBetween') === 'between' ? { betweenCategories: true } : {}),
     ...(title ? { title } : {}),
     ...(deleted !== undefined ? { deleted } : {}),
     ...(posRaw && VALID_AXIS_POS.has(posRaw) ? { position: posRaw as ChartAxisView['position'] } : {}),
@@ -846,6 +849,7 @@ export function readSlideChart(
   const legendStyle = legendEl ? readTextProperties(el(legendEl, 'c:txPr'), chartColors, fonts).style : undefined;
   const legend = legendEl ? {
     position: chartVal(legendEl, 'legendPos') ?? 'r',
+    ...(el(legendEl, 'c:layout', 'c:manualLayout') ? { manualLayout: true } : {}),
     ...(chartFlag(legendEl, 'overlay') !== undefined ? { overlay: chartFlag(legendEl, 'overlay') } : {}),
     ...(legendStyle ? { style: legendStyle } : {}),
   } : undefined;

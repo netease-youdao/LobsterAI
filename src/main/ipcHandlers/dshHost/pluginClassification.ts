@@ -10,22 +10,31 @@ import * as path from 'path';
 import {
   DshPluginApplicationStatus,
   DshPluginAvailability,
+  DshPluginHealth,
   DshPluginPanelKind,
   DshPluginSurface,
   DshPluginUpdateKind,
   DshPluginUpdateOutcomeKind,
 } from '../../../shared/dshEngine/hostConstants';
+import type { DshPluginSessionCapabilities } from '../../../shared/dshEngine/sessionExtensions';
 import type {
   DshLocalizedText,
   DshPluginBundleInfo,
   DshPluginChangeResult,
   DshPluginIncompatibleInfo,
+  DshPluginInventory,
   DshPluginUpdateResult,
 } from '../../libs/dsh/dshTypertClient';
+import { pluginHealth } from '../../libs/dsh/pluginHealth';
 import {
   type DshProfilePluginInfo,
   isManagedDshBundle,
 } from './pluginOperations';
+import {
+  extractSessionCapabilitiesFromClientSource,
+  hasAnySessionCapabilities,
+  mergeSessionCapabilities,
+} from './sessionExtensionScanner';
 
 export interface LocalizedTextMap {
   en?: string;
@@ -47,10 +56,12 @@ export interface DshEnrichedPluginEntry extends DshProfilePluginInfo {
   panelId?: string;
   panelKind?: DshPluginPanelKind;
   panelLabel?: LocalizedTextMap;
+  sessionCapabilities?: DshPluginSessionCapabilities;
   errorCode?: string;
   errorMessage?: string;
   rowCount?: number;
   activeRowCount?: number;
+  health?: DshPluginHealth;
 }
 
 export interface DshPluginPanelMetadata {
@@ -67,6 +78,7 @@ export interface DshPluginSurfaceClassification {
   panelId?: string;
   panelKind?: DshPluginPanelKind;
   panelLabel?: LocalizedTextMap;
+  sessionCapabilities?: DshPluginSessionCapabilities;
   heuristicOnly?: boolean;
 }
 
@@ -505,6 +517,7 @@ function inspectPackageManifestSurface(
   hasHostCapability: boolean;
   isThemePlugin: boolean;
   panelMeta: DshPluginPanelMetadata;
+  sessionCapabilities?: DshPluginSessionCapabilities;
 } {
   const dsh = isRecord(manifest.dsh) ? manifest.dsh : null;
   const client = dsh && isRecord(dsh.client) ? dsh.client : null;
@@ -549,11 +562,16 @@ function inspectPackageManifestSurface(
 
   const hasHostCapability = !hasWebClient || (!isThemePlugin && hasHostEntry);
 
+  const sessionCapabilities = hasWebClient && !isThemePlugin
+    ? extractSessionCapabilitiesFromClientSource(clientSource ?? '', manifest)
+    : undefined;
+
   return {
     hasWebClient,
     hasHostCapability,
     isThemePlugin,
     panelMeta: isThemePlugin ? {} : panelMeta,
+    ...(sessionCapabilities && hasAnySessionCapabilities(sessionCapabilities) ? { sessionCapabilities } : {}),
   };
 }
 
@@ -689,6 +707,7 @@ export function classifyBundleSurface(options: {
   let panelId: string | undefined;
   let panelKind: DshPluginPanelKind | undefined;
   let panelLabel: LocalizedTextMap | undefined;
+  let sessionCapabilities: DshPluginSessionCapabilities | undefined;
 
   for (const rowSpec of rowSpecs) {
     const trimmed = rowSpec.moduleName.trim();
@@ -722,6 +741,9 @@ export function classifyBundleSurface(options: {
           } else if (panelMeta.panelLabel && !panelLabel) {
             panelLabel = panelMeta.panelLabel;
           }
+          if (info.sessionCapabilities) {
+            sessionCapabilities = mergeSessionCapabilities(sessionCapabilities, info.sessionCapabilities);
+          }
         }
       }
       if (info.hasHostCapability) {
@@ -749,6 +771,9 @@ export function classifyBundleSurface(options: {
           panelKind = panelMeta.panelKind;
         }
         if (panelMeta.panelLabel) panelLabel = panelMeta.panelLabel;
+        if (selfInfo.sessionCapabilities) {
+          sessionCapabilities = mergeSessionCapabilities(sessionCapabilities, selfInfo.sessionCapabilities);
+        }
       }
     } else {
       // Check bundle's own dependencies for theme/client-ui hints when patch has no insert rows.
@@ -767,11 +792,10 @@ export function classifyBundleSurface(options: {
     return detectThemeOrWebUiHint(options.name, options.description);
   }
 
-  const panelFields = panelId && !isThemePlugin
+  const panelFields = !isThemePlugin
     ? {
-        panelId,
-        ...(panelKind ? { panelKind } : {}),
-        ...(panelLabel ? { panelLabel } : {}),
+        ...(panelId ? { panelId, ...(panelKind ? { panelKind } : {}), ...(panelLabel ? { panelLabel } : {}) } : {}),
+        ...(sessionCapabilities && hasAnySessionCapabilities(sessionCapabilities) ? { sessionCapabilities } : {}),
       }
     : {};
 
@@ -850,6 +874,7 @@ function readLocalPackageLocaleMeta(pkgDir: string): {
  */
 export function buildEnrichedPluginEntries(options: {
   liveBundles?: readonly DshPluginBundleInfo[] | null;
+  inventory?: DshPluginInventory;
   fallbackPlugins: readonly DshProfilePluginInfo[];
   profileDir: string;
   runtimeDir?: string;
@@ -874,7 +899,7 @@ export function buildEnrichedPluginEntries(options: {
         normalizeLocalizedText(bundle.meta?.description)
         ?? (bundle.description?.trim() ? { en: bundle.description.trim() } : undefined);
 
-      const surfaceInfo = managed
+      const surfaceInfo: DshPluginSurfaceClassification = managed
         ? {
             surface: DshPluginSurface.Native,
             hasHostCapability: true,
@@ -908,10 +933,11 @@ export function buildEnrichedPluginEntries(options: {
         ...(surfaceInfo.panelId ? { panelId: surfaceInfo.panelId } : {}),
         ...(surfaceInfo.panelKind ? { panelKind: surfaceInfo.panelKind } : {}),
         ...(surfaceInfo.panelLabel ? { panelLabel: surfaceInfo.panelLabel } : {}),
+        ...(surfaceInfo.sessionCapabilities ? { sessionCapabilities: surfaceInfo.sessionCapabilities } : {}),
         ...(bundle.error?.code ? { errorCode: bundle.error.code } : {}),
         ...(bundle.error?.diagnostic ? { errorMessage: bundle.error.diagnostic } : {}),
         rowCount: bundle.rows.length,
-        activeRowCount: bundle.rows.filter((row) => Boolean(row.entryId)).length,
+        ...pluginHealth(bundle, options.inventory),
       });
     }
 
@@ -954,6 +980,7 @@ function enrichFallbackEntry(
 
   return {
     ...entry,
+    health: entry.enabled ? DshPluginHealth.Unverified : DshPluginHealth.Disabled,
     ...localMeta,
     removable: true,
     surface: surfaceInfo.surface,
@@ -961,6 +988,7 @@ function enrichFallbackEntry(
     ...(surfaceInfo.panelId ? { panelId: surfaceInfo.panelId } : {}),
     ...(surfaceInfo.panelKind ? { panelKind: surfaceInfo.panelKind } : {}),
     ...(surfaceInfo.panelLabel ? { panelLabel: surfaceInfo.panelLabel } : {}),
+    ...(surfaceInfo.sessionCapabilities ? { sessionCapabilities: surfaceInfo.sessionCapabilities } : {}),
   };
 }
 

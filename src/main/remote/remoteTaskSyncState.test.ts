@@ -5,6 +5,7 @@ import { RemoteSyncTaskIssueStatus } from '../../shared/remote/constants';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteImportValidation } from '../../shared/remote/retention';
 import { finishProjectionFault, grantProjectionProbe, initializeProjectionFaults, projectionFault, recordProjectionFault } from './remoteProjectionFaults';
+import { remotePublicationForeign, RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 import { classifyTaskSyncFailure } from './remoteTaskSyncPolicy';
 import { RemoteTaskSyncState, TaskRepairReason, type TaskSyncContext, TaskSyncFailureReason, TaskSyncPhase } from './remoteTaskSyncState';
@@ -651,4 +652,58 @@ it('quit resumes only healthy local deferrals and preserves server backoff and a
   expect(f.state.get(context, 'failed')).toEqual(failed);
   expect(f.state.get(context, 'isolated')).toEqual(isolated);
   expect(f.state.get(context, 'server')).toEqual(server);
+});
+
+describe('foreign publication exclusion and single-pass candidate streaming', () => {
+  it('excludes foreign-origin sessions from candidates and nextRetryAt in exact parity with remotePublicationForeign', () => {
+    const f = fixture();
+    new RemotePublicationOrigins(f.db);
+    f.db.prepare('INSERT OR IGNORE INTO remote_publication_policy VALUES(1)').run();
+    f.db.exec(`CREATE TABLE remote_sync_targets(
+      target_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, owner_scope_key TEXT NOT NULL,
+      device_id TEXT NOT NULL, sync_target_json TEXT
+    )`);
+    f.db.prepare('INSERT INTO remote_sync_targets VALUES(?,?,?,?,?)').run(
+      context.target, context.owner.userId, context.owner.scopeKey, context.deviceId,
+      JSON.stringify({ dataSpaceId: 'space-a', dataGeneration: 'gen-1' }),
+    );
+    for (const id of ['legacy-no-origin', 'same-space', 'foreign-space', 'empty-route']) f.add(id);
+    const insertOrigin = f.db.prepare('INSERT INTO remote_publication_origins VALUES(?,?,?,?,?,?)');
+    insertOrigin.run(RemotePublicationKind.Session, 'same-space', 'https://a.example', 'space-a', context.owner.userId, context.owner.scopeKey);
+    insertOrigin.run(RemotePublicationKind.Session, 'foreign-space', 'https://b.example', 'space-b', context.owner.userId, context.owner.scopeKey);
+    insertOrigin.run(RemotePublicationKind.Session, 'empty-route', '', null, context.owner.userId, context.owner.scopeKey);
+
+    for (const id of ['legacy-no-origin', 'same-space', 'foreign-space', 'empty-route']) {
+      expect(remotePublicationForeign(f.db, id, context.owner, context.target)).toBe(id === 'foreign-space' || id === 'empty-route');
+    }
+    expect(f.state.candidates(context, 10).map(row => row.local_id).sort()).toEqual(['legacy-no-origin', 'same-space']);
+    f.state.defer(context, 'legacy-no-origin', 5000);
+    f.state.defer(context, 'same-space', 5000);
+    expect(f.state.candidates(context, 10)).toEqual([]);
+    expect(f.state.nextRetryAt(context)).toBe(5000);
+
+    // When only foreign-origin sessions remain dirty, neither candidates nor nextRetryAt reports pending work.
+    f.db.prepare("UPDATE remote_sync SET needs_snapshot=0,source_seq=0,ack_seq=0 WHERE local_id IN ('legacy-no-origin','same-space')").run();
+    expect(f.state.candidates(context, 10)).toEqual([]);
+    expect(f.state.nextRetryAt(context)).toBeNull();
+
+    // When the target has no sync_target_json (null space), match remotePublicationForeign exactly.
+    f.db.prepare('UPDATE remote_sync_targets SET sync_target_json=NULL WHERE target_id=?').run(context.target);
+    f.db.prepare("UPDATE remote_sync SET needs_snapshot=1 WHERE local_id IN ('legacy-no-origin','same-space','foreign-space','empty-route')").run();
+    f.at(5000);
+    const expected = ['legacy-no-origin', 'same-space', 'foreign-space', 'empty-route']
+      .filter(id => !remotePublicationForeign(f.db, id, context.owner, context.target))
+      .sort();
+    expect(f.state.candidates(context, 10).map(row => row.local_id).sort()).toEqual(expected);
+  });
+
+  it('streams include-filtered candidates in a single pass without quadratic OFFSET pagination', () => {
+    const f = fixture();
+    for (let i = 0; i < 250; i++) f.add(`s-${String(i).padStart(3, '0')}`);
+    const prepare = vi.spyOn(f.db, 'prepare');
+    const selected = f.state.candidates(context, 1, [], false, id => id === 's-249');
+    expect(selected.map(row => row.local_id)).toEqual(['s-249']);
+    const offsetCalls = prepare.mock.calls.filter(([sql]) => /\bOFFSET\b/iu.test(String(sql)));
+    expect(offsetCalls).toHaveLength(0);
+  });
 });

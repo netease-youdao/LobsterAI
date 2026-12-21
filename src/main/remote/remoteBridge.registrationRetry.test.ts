@@ -60,6 +60,7 @@ describe('remote registration retry backoff', () => {
 
   it.each(['/capabilities', '/devices/register'])('honors %s failure backoff despite an in-flight local wake and further changes', async failedPath => {
     const { bridge, store, count } = fixture(failedPath);
+    const tick = vi.spyOn(bridge, 'tick');
     await vi.advanceTimersByTimeAsync(10);
     store.transaction(() => store.put('local-work', 'retained'));
     await vi.advanceTimersByTimeAsync(100);
@@ -71,6 +72,7 @@ describe('remote registration retry backoff', () => {
     }
     expect(count()).toBe(1);
     expect(store.get('local-work')).toBe(8);
+    expect(tick).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1100);
     expect(count()).toBe(2);
   });

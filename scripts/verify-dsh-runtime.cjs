@@ -24,6 +24,7 @@ const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
 const { removeTree } = require('./dsh-remove-tree.cjs');
+const { DSH_NODE_EXEC_ARGV } = require('../src/main/libs/dsh/dshNodeArgs.ts');
 
 const LOG_TAG = '[verify-dsh-runtime]';
 const READY_TIMEOUT_MS = 120_000;
@@ -114,7 +115,7 @@ log(`Booting \`web\` on 127.0.0.1:${port} with DSH_HOME=${dshHome}`);
 // symbol"), so the flag is mandatory when running dsh with Electron as Node.
 const startedAt = Date.now();
 // --no-open: dsh would otherwise hand its URL to the default browser.
-const child = spawn(electronPath, ['--expose-internals', entryPath, 'web', '--port', String(port), '--no-open'], {
+const child = spawn(electronPath, [...DSH_NODE_EXEC_ARGV, entryPath, 'web', '--port', String(port), '--no-open'], {
   cwd: runtimeDir,
   env: {
     ...process.env,
@@ -283,7 +284,7 @@ function rpcCall(method, args) {
 // they offer — together what the workbench's model picker shows.
 async function runRpcAssertions() {
   if (!expectProvider && !expectModel) return;
-  const catalog = await rpcCall('session/modelCatalog');
+  const catalog = await rpcCall('models/catalog');
   if (expectProvider) {
     const value = await rpcCall('llm/listProviders');
     const providers = Array.isArray(value) ? value : [];

@@ -6,7 +6,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Local action inside the native chooser; never asks for broad storage/photo access. */
-class ConversationShareSaveActivity : ComponentActivity() {
+class ConversationShareSaveActivity : AdaptiveOrientationActivity() {
     private val document = registerForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
         if (uri == null) finish() else save { target ->
             contentResolver.openOutputStream(uri)?.use { output -> contentResolver.openInputStream(target)!!.use { it.copyTo(output) } }

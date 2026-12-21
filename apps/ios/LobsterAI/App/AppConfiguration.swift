@@ -47,15 +47,14 @@ enum AppEnvironment: String, CaseIterable {
     case test
     case production
 
-    var expertAvatarCatalogURL: URL {
+    private var catalogBaseURL: URL {
         let path = self == .test ? "test" : "prod"
-        return URL(string: "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/\(path)/expert-store")!
+        return URL(string: "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/\(path)")!
     }
 
-    var modelIconCatalogURL: URL {
-        let path = self == .test ? "test" : "prod"
-        return URL(string: "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/\(path)/models-by-id")!
-    }
+    var expertAvatarCatalogURL: URL { catalogBaseURL.appendingPathComponent("expert-store") }
+    var modelIconCatalogURL: URL { catalogBaseURL.appendingPathComponent("models-by-id") }
+    var mobileVersionURL: URL { catalogBaseURL.appendingPathComponent("mobile-version") }
 
     var apiBaseURL: URL {
         switch self {
@@ -72,6 +71,10 @@ enum AppEnvironment: String, CaseIterable {
 }
 
 enum AppConfiguration {
+    static let appStoreURL = URL(string: "https://apps.apple.com/cn/app/lobsterai/id6812988856")!
+    static let repositoryURL = URL(string: "https://github.com/netease-youdao/LobsterAI")!
+    static let licenseURL = repositoryURL.appendingPathComponent("blob/main/LICENSE")
+    static let forkURL = repositoryURL.appendingPathComponent("fork")
     private static let environmentInfoKey = "LobsterAPIEnvironment"
     static let environmentPreferenceKey = "lobster.api.environment"
     private static let revisionKey = "lobster.api.environment.revision"
@@ -113,6 +116,48 @@ enum AppConfiguration {
         }
 
         return .production
+    }
+}
+
+enum AppUpdateChecker {
+    private struct Response: Decodable {
+        struct Payload: Decodable {
+            struct Versions: Decodable { let ios: String }
+            let value: Versions
+        }
+        let code: Int
+        let data: Payload
+    }
+
+    @MainActor static func availableVersion(
+        installedVersion: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+        session: URLSession = .shared
+    ) async -> String? {
+        guard let installedVersion, let current = components(installedVersion) else { return nil }
+        let revision = AppConfiguration.requestRevision
+        var request = URLRequest(url: AppConfiguration.environment.mobileVersionURL,
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpShouldHandleCookies = false
+        guard let (data, response) = try? await session.data(for: request),
+              !Task.isCancelled, revision == AppConfiguration.requestRevision,
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let result = try? JSONDecoder().decode(Response.self, from: data), result.code == 0
+        else { return nil }
+        let version = result.data.value.ios.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let latest = components(version), current.lexicographicallyPrecedes(latest) else { return nil }
+        return version
+    }
+
+    // Compare release numbers numerically, treating 1.2 and 1.2.0 as the same release.
+    private static func components(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return nil }
+        var numbers = [0, 0, 0]
+        for (index, part) in parts.enumerated() {
+            guard part.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(part) else { return nil }
+            numbers[index] = number
+        }
+        return numbers
     }
 }
 

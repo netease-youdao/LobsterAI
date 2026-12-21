@@ -1,8 +1,15 @@
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+import { EventEmitter } from 'events';
+import type * as http from 'http';
 import { describe, expect, test, vi } from 'vitest';
 
 import { DshImageMediaType } from '../../../shared/attachments/constants';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import {
+  defaultHttpRequester,
   type DshHttpRequester,
   DshRemoteError,
   type DshSessionControlFrame,
@@ -81,6 +88,14 @@ describe('DshTypertClient', () => {
       await expect(result).rejects.toThrow('authority changed');
       expect(requests).toBe(1);
     } finally { await client.close(); }
+  });
+
+  test('loads the global model catalog through the DSH 0.3 models service', async () => {
+    const client = new DshTypertClient();
+    const catalog = { groups: [], failures: [], routableProviders: ['custom'] };
+    const call = vi.spyOn(client, 'call').mockResolvedValue(catalog);
+    await expect(client.getModelCatalog()).resolves.toEqual(catalog);
+    expect(call).toHaveBeenCalledWith('models/catalog', {});
   });
 
   test('recovers a reset projection read once and propagates a second reset', async () => {
@@ -765,6 +780,107 @@ describe('DshTypertClient', () => {
     await client.close();
   });
 
+  test('calls all 7 goals/* Typert RPCs with exact DSH parameter names', async () => {
+    const fakeWs = new FakeWebSocket();
+    const calls: Array<{ method: string; args: unknown }> = [];
+    const sampleView = {
+      id: 'goal-1',
+      revision: 1,
+      objective: 'Ship',
+      phase: 'active',
+      maxGoalRounds: 100,
+      roundsStarted: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      activation: 'armed',
+    };
+
+    const requester: DshHttpRequester = async (url, options) => {
+      if (url.includes('/connect?')) {
+        return {
+          status: 204,
+          headers: { 'set-cookie': 'dsh_session=goal-sess; HttpOnly' },
+          body: '',
+        };
+      }
+      if (url.includes('/api/goals/')) {
+        const parsed = JSON.parse(options.body ?? '{}') as {
+          rpcId: string;
+          method: string;
+          payload: { args: unknown };
+        };
+        calls.push({ method: parsed.method, args: parsed.payload.args });
+        const value = parsed.method === 'goals/create'
+          ? { ref: { id: 'goal-1', revision: 1 } }
+          : parsed.method === 'goals/clear'
+            ? { id: 'goal-1', revision: 2 }
+            : sampleView;
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            type: 'server-response',
+            rpcId: parsed.rpcId,
+            result: { ok: true, value },
+          }),
+        };
+      }
+      return { status: 404, headers: {}, body: 'not found' };
+    };
+
+    const client = new DshTypertClient({
+      requester,
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          fakeWs.triggerOpen();
+          queueMicrotask(() => {
+            const openEvents = fakeWs.sent.find((m) => m.endpoint === '$events');
+            fakeWs.triggerMessage({
+              type: 'item',
+              streamId: openEvents!.streamId,
+              value: { type: 'ready', clientId: 'c-goal', host: { home: '/tmp' } },
+            });
+          });
+        });
+        return fakeWs;
+      },
+    });
+    await client.connect('http://127.0.0.1:43210/?token=tok');
+
+    const ref = { id: 'goal-1', revision: 1 };
+    await client.getGoal('sess-1');
+    await client.createGoal('sess-1', { objective: 'Ship', maxGoalRounds: 100 });
+    await client.editGoal('sess-1', ref, { objective: 'Ship v2', maxGoalRounds: 120 });
+    await client.pauseGoal('sess-1', ref);
+    await client.resumeGoal('sess-1', ref);
+    await client.completeGoal('sess-1', ref);
+    await client.clearGoal('sess-1', ref);
+
+    expect(calls).toEqual([
+      { method: 'goals/get', args: { agentId: 'sess-1' } },
+      { method: 'goals/create', args: { agentId: 'sess-1', request: { objective: 'Ship', maxGoalRounds: 100 } } },
+      { method: 'goals/edit', args: { agentId: 'sess-1', ref, request: { objective: 'Ship v2', maxGoalRounds: 120 } } },
+      { method: 'goals/pause', args: { agentId: 'sess-1', ref } },
+      { method: 'goals/resume', args: { agentId: 'sess-1', ref } },
+      { method: 'goals/complete', args: { agentId: 'sess-1', ref } },
+      { method: 'goals/clear', args: { agentId: 'sess-1', ref } },
+    ]);
+    // The host's parameter name (agent) differs from the wire key (agentId).
+    // Check the actual bundled schema as well when a runtime is installed.
+    const descriptor = resolve('vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-goal/lib/typert.host.js');
+    if (existsSync(descriptor)) {
+      const { TYPERT } = await import(pathToFileURL(descriptor).href);
+      for (const call of calls) {
+        const operation = TYPERT.invocations.find((entry: { service: string; method: string }) =>
+          `${entry.service}/${entry.method}` === call.method);
+        const keys = operation.parameters.map((param: { wire?: string; name: string }) => param.wire ?? param.name);
+        expect(Object.keys(call.args as object).sort()).toEqual(keys.sort());
+      }
+    }
+
+    await client.close();
+  });
+
   test('calls agentPresets/list RPC and returns preset metadata', async () => {
     const fakeWs = new FakeWebSocket();
     let seenMethod = '';
@@ -961,5 +1077,148 @@ describe('DshTypertClient', () => {
 
     await expect(client.listSessions()).resolves.toEqual(sessions);
     expect(call).toHaveBeenCalledWith('session/list', { _request: {} });
+  });
+});
+
+function createFakeHttpRequest(
+  outcomes: Array<
+    | { kind: 'error'; error: NodeJS.ErrnoException }
+    | { kind: 'response'; status: number; body: string }
+  >,
+) {
+  let attempt = 0;
+  const request = vi.fn((_options: unknown, onResponse?: (res: http.IncomingMessage) => void) => {
+    const current = outcomes[Math.min(attempt, outcomes.length - 1)];
+    attempt += 1;
+    const req = Object.assign(new EventEmitter(), {
+      write: vi.fn(),
+      end: vi.fn(() => {
+        queueMicrotask(() => {
+          if (current.kind === 'error') {
+            req.emit('error', current.error);
+            return;
+          }
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: current.status,
+            headers: {},
+          }) as unknown as http.IncomingMessage;
+          onResponse?.(res);
+          res.emit('data', Buffer.from(current.body, 'utf8'));
+          res.emit('end');
+        });
+      }),
+      destroy: vi.fn(),
+    });
+    return req as unknown as http.ClientRequest;
+  });
+  return request as unknown as typeof http.request;
+}
+
+describe('defaultHttpRequester loopback EACCES retry', () => {
+  const makeConnectEacces = () => Object.assign(
+    new Error('connect EACCES 127.0.0.1:52027 - Local (undefined:undefined)'),
+    { code: DshSocketErrorCode.AccessDenied, syscall: 'connect' },
+  ) as NodeJS.ErrnoException;
+
+  test('retries transient loopback connect EACCES and succeeds when a later attempt connects', async () => {
+    const request = createFakeHttpRequest([
+      { kind: 'error', error: makeConnectEacces() },
+      { kind: 'error', error: makeConnectEacces() },
+      { kind: 'response', status: 200, body: '{"ok":true}' },
+    ]);
+
+    const response = await defaultHttpRequester(
+      'http://127.0.0.1:52027/api/lobsterai/ops',
+      { method: 'POST', body: '{"action":"ping"}' },
+      { request, retryDelaysMs: [0, 0] },
+    );
+
+    expect(response).toEqual({ status: 200, headers: {}, body: '{"ok":true}' });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  test('fails fast after exhausting bounded retries on persistent loopback connect EACCES', async () => {
+    const persistent = makeConnectEacces();
+    const request = createFakeHttpRequest([{ kind: 'error', error: persistent }]);
+
+    await expect(
+      defaultHttpRequester(
+        'http://127.0.0.1:52027/api/session/prompt',
+        { method: 'POST', body: '{}' },
+        { request, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toBe(persistent);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  test('does not retry non-loopback EACCES, non-connect EACCES, or other socket errors', async () => {
+    const remoteRequest = createFakeHttpRequest([{ kind: 'error', error: makeConnectEacces() }]);
+    await expect(
+      defaultHttpRequester(
+        'https://example.com/api/test',
+        { method: 'GET' },
+        { request: remoteRequest, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toMatchObject({ code: DshSocketErrorCode.AccessDenied });
+    expect(remoteRequest).toHaveBeenCalledTimes(1);
+
+    const writeEacces = Object.assign(new Error('write EACCES'), {
+      code: DshSocketErrorCode.AccessDenied,
+      syscall: 'write',
+    }) as NodeJS.ErrnoException;
+    const writeRequest = createFakeHttpRequest([{ kind: 'error', error: writeEacces }]);
+    await expect(
+      defaultHttpRequester(
+        'http://127.0.0.1:52027/api/test',
+        { method: 'POST', body: '{}' },
+        { request: writeRequest, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toBe(writeEacces);
+    expect(writeRequest).toHaveBeenCalledTimes(1);
+
+    const refused = Object.assign(new Error('connect ECONNREFUSED'), {
+      code: 'ECONNREFUSED',
+      syscall: 'connect',
+    }) as NodeJS.ErrnoException;
+    const refusedRequest = createFakeHttpRequest([{ kind: 'error', error: refused }]);
+    await expect(
+      defaultHttpRequester(
+        'http://127.0.0.1:52027/api/test',
+        { method: 'GET' },
+        { request: refusedRequest, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toBe(refused);
+    expect(refusedRequest).toHaveBeenCalledTimes(1);
+  });
+
+  test('aborts immediately during loopback connect EACCES backoff when the signal aborts', async () => {
+    const controller = new AbortController();
+    let firstErrorEmitted!: () => void;
+    const failedOnce = new Promise<void>(resolve => { firstErrorEmitted = resolve; });
+    const request = vi.fn(() => {
+      const req = Object.assign(new EventEmitter(), {
+        write: vi.fn(),
+        end: vi.fn(() => {
+          queueMicrotask(() => {
+            req.emit('error', makeConnectEacces());
+            firstErrorEmitted();
+          });
+        }),
+        destroy: vi.fn(),
+      });
+      return req as unknown as http.ClientRequest;
+    }) as unknown as typeof http.request;
+
+    const pending = defaultHttpRequester(
+      'http://127.0.0.1:52027/api/test',
+      { method: 'GET', signal: controller.signal },
+      { request, retryDelaysMs: [5_000] },
+    );
+
+    await failedOnce;
+    await Promise.resolve();
+    controller.abort(new Error('cancelled by user'));
+    await expect(pending).rejects.toThrow('cancelled by user');
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

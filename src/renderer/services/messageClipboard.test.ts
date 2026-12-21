@@ -1,14 +1,114 @@
-import { describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import { DshPersistedAttachmentKind } from '../../shared/attachments/constants';
+import { formatPastedTextBlock } from '../../shared/cowork/pastedText';
+import { extractUserMessageFileAttachments } from '../utils/userMessageFileAttachments';
 import {
   buildCopiedMessageHtml,
+  copyMessageToClipboard,
   createCopiedMessageImageFile,
   extractCopiedMessageImages,
+  resolveMessageCopyText,
   resolveMessageImagesForCopy,
 } from './messageClipboard';
 
 const PNG_BASE64 = Buffer.from('png-bytes').toString('base64');
 const JPEG_BASE64 = Buffer.from('jpeg-bytes').toString('base64');
+
+describe('resolveMessageCopyText', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const file = {
+    kind: DshPersistedAttachmentKind.File,
+    attachmentId: `sha256:${'a'.repeat(64)}`,
+    name: '产品 介绍.docx',
+    bytes: 123,
+  };
+
+  test('keeps plain text and existing folder and UNC references byte-for-byte', async () => {
+    const content = '  Review\n\nInput Folder: C:\\Work\nInput Files: \\\\server\\share\\Report.pdf';
+    const resolve = vi.fn();
+    expect(await resolveMessageCopyText({ content }, '输入文件', resolve)).toBe(content);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  test('keeps paths in both clipboard formats without duplicating the image as a file', async () => {
+    const writeTextAndHtml = vi.fn().mockResolvedValue({ success: true });
+    vi.stubGlobal('window', { electron: { clipboard: { writeTextAndHtml } } });
+    const image = { name: 'photo.png', mimeType: 'image/png', base64Data: PNG_BASE64 };
+    const sourceLocalPath = '/Users/alice/A & B.docx';
+    const text = await resolveMessageCopyText({
+      content: 'Review',
+      metadata: { dshAttachments: [
+        { ...file, sourceLocalPath },
+        { ...file, name: image.name, originalIsImage: true },
+      ] },
+    }, 'Input Files');
+    expect(await copyMessageToClipboard(text, [image])).toBe(true);
+    const [payload] = writeTextAndHtml.mock.calls[0];
+    expect(payload.text).toBe(`Review\n\nInput Files: ${sourceLocalPath}`);
+    expect(payload.html).toContain('Input Files: /Users/alice/A &amp; B.docx');
+    expect(extractCopiedMessageImages(payload.html)).toEqual([image]);
+  });
+
+  test('a missing managed file does not hide other path cards after pasting and resending', async () => {
+    const sourceLocalPath = '/Downloads/new.docx';
+    const text = await resolveMessageCopyText({
+      content: 'Review\n\nInput Folder: /project',
+      metadata: { dshAttachments: [{ ...file, sourceLocalPath }, file] },
+    }, 'Input Files', async () => null);
+    const parsed = extractUserMessageFileAttachments(text);
+    expect(parsed.attachments.map(item => item.path)).toEqual(['/project', sourceLocalPath]);
+    expect(parsed.text).toContain(file.name);
+  });
+
+  test('copies the macOS source path with the prompt, keeping images out of the file lines', async () => {
+    const sourceLocalPath = '/Users/alice/Downloads/产品 介绍.docx';
+    const resolvePath = vi.fn();
+    const text = await resolveMessageCopyText({
+      content: '检查一下有没有错别字',
+      metadata: { dshAttachments: [
+        { ...file, sourceLocalPath },
+        { ...file, name: 'image.png', originalIsImage: true },
+      ] },
+    }, '输入文件', resolvePath);
+    expect(text).toBe(`检查一下有没有错别字\n\n输入文件: ${sourceLocalPath}`);
+    expect(resolvePath).not.toHaveBeenCalled();
+  });
+
+  test('preserves existing Windows paths and adds each missing file once after expanded text', async () => {
+    const block = formatPastedTextBlock({ id: 'block', text: 'Review' });
+    const content = block + '\n\nInput Files: C:\\Docs\\A.docx';
+    const next = { ...file, sourceLocalPath: 'C:\\Docs\\B.docx' };
+    const text = await resolveMessageCopyText({
+      content,
+      metadata: { dshAttachments: [{ ...file, sourceLocalPath: 'c:/docs/a.docx' }, next, next] },
+    }, 'Input Files');
+    expect(text).toBe('Review\n\nInput Files: C:\\Docs\\A.docx\nInput Files: C:\\Docs\\B.docx');
+  });
+
+  test('uses a single-line saved path for macOS file names containing a newline', async () => {
+    const sourceLocalPath = '/Downloads/产品\n介绍.docx';
+    const saved = '/data/attachments/产品介绍.docx';
+    const text = await resolveMessageCopyText({
+      content: '',
+      metadata: { dshAttachments: [{ ...file, sourceLocalPath }] },
+    }, '输入文件', async () => saved);
+    expect(text).toBe(`输入文件: ${saved}`);
+  });
+
+  test('uses the saved copy for an older file-only message and falls back to its name if unavailable', async () => {
+    const message = { content: '', metadata: { dshAttachments: [file] } };
+    const saved = '/data/attachments/产品 介绍.docx';
+    const resolvePath = vi.fn().mockResolvedValueOnce(saved).mockResolvedValueOnce(null).mockRejectedValueOnce(new Error());
+    expect(await resolveMessageCopyText(message, '输入文件', resolvePath)).toBe(`输入文件: ${saved}`);
+    expect(resolvePath).toHaveBeenCalledWith(file);
+    expect(await resolveMessageCopyText(message, '输入文件', resolvePath)).toBe(`输入文件: ${file.name}`);
+    expect(await resolveMessageCopyText(message, '输入文件', resolvePath)).toBe(`输入文件: ${file.name}`);
+  });
+});
 
 describe('buildCopiedMessageHtml / extractCopiedMessageImages', () => {
   test('round-trips every image with its name', () => {

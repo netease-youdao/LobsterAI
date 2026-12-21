@@ -2,12 +2,17 @@ import Database from 'better-sqlite3';
 import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkSessionSource } from '../../../shared/cowork/constants';
+import { CoworkMessageEditPhase } from '../../../shared/cowork/messageEdit';
 import {
   ensureLocalDshSessionBindingsTable,
   LocalDshExcludedReason,
   LocalDshSessionBindingStore,
 } from './localDshSessionBindingStore';
-import { LocalDshSessionDeletions } from './localDshSessionDeletions';
+import {
+  isDshHistoryStillReferenced,
+  isPendingMessageEditDshSession,
+  LocalDshSessionDeletions,
+} from './localDshSessionDeletions';
 
 function createTestDb(): Database.Database {
   const db = new Database(':memory:');
@@ -224,5 +229,63 @@ describe('LocalDshSessionBindingStore', () => {
     expect(store.listPendingFileCleanupSessionIds()).not.toContain('retained-journal');
     expect(store.isExcludedSession('retained-journal')).toBe(true);
     expect(store.isExcludedSession('safe-retired')).toBe(true);
+  });
+
+  test('protects pending message edit DSH sessions and records both journals on session deletion', () => {
+    const db = createTestDb();
+    db.exec(`
+      CREATE TABLE cowork_message_versions (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        snapshot_json TEXT
+      );
+      CREATE TABLE cowork_message_edits (
+        operation_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        operation_json TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL
+      );
+    `);
+    db.prepare('INSERT INTO cowork_sessions (id, claude_session_id, updated_at) VALUES (?, ?, ?)')
+      .run('cw-edit', 'dsh:fork-active', 1000);
+    db.prepare('INSERT INTO cowork_message_edits VALUES (?, ?, ?, ?, ?)')
+      .run(
+        'op-1',
+        'cw-edit',
+        CoworkMessageEditPhase.Rewound,
+        JSON.stringify({
+          dsh: {
+            originalSessionId: 'dsh:orig-pending',
+            forkedSessionId: 'dsh:fork-active',
+          },
+        }),
+        '{}',
+      );
+
+    expect(isPendingMessageEditDshSession(db, 'orig-pending')).toBe(true);
+    expect(isPendingMessageEditDshSession(db, 'ORIG-PENDING')).toBe(true);
+    expect(isPendingMessageEditDshSession(db, 'dsh:fork-active')).toBe(true);
+    expect(isDshHistoryStillReferenced(db, 'orig-pending')).toBe(true);
+
+    // Once restored, the abandoned fork is no longer considered pending or referenced.
+    db.prepare('UPDATE cowork_sessions SET claude_session_id = ? WHERE id = ?')
+      .run('dsh:orig-pending', 'cw-edit');
+    db.prepare('UPDATE cowork_message_edits SET phase = ? WHERE operation_id = ?')
+      .run(CoworkMessageEditPhase.Restored, 'op-1');
+
+    expect(isPendingMessageEditDshSession(db, 'orig-pending')).toBe(false);
+    expect(isPendingMessageEditDshSession(db, 'fork-active')).toBe(false);
+    expect(isDshHistoryStillReferenced(db, 'fork-active')).toBe(false);
+
+    // Deleting a session with a pending edit records both original and forked DSH journals.
+    db.prepare('UPDATE cowork_sessions SET claude_session_id = ? WHERE id = ?')
+      .run('dsh:fork-active', 'cw-edit');
+    db.prepare('UPDATE cowork_message_edits SET phase = ? WHERE operation_id = ?')
+      .run(CoworkMessageEditPhase.Rewound, 'op-1');
+    const deletions = new LocalDshSessionDeletions(db);
+    deletions.record(['cw-edit']);
+    expect(deletions.has('orig-pending')).toBe(true);
+    expect(deletions.has('fork-active')).toBe(true);
   });
 });

@@ -94,6 +94,60 @@ final class RemoteRealtimeCoordinatorTests: XCTestCase {
         wait(for: [inactive], timeout: 1)
     }
 
+    func testReadReceiptBeforeCatalogAcknowledgementAndTicketUpgrade() throws {
+        let first = RemoteWebSocketConnectionStub()
+        let next = RemoteWebSocketConnectionStub()
+        let opened = expectation(description: "legacy connection")
+        let upgraded = expectation(description: "upgraded connection")
+        let subscribed = expectation(description: "sent catalog subscribe")
+        first.onResume = { opened.fulfill() }
+        next.onResume = { upgraded.fulfill() }
+        next.onSend = { message in
+            if Self.object(from: message)?["catalog"] as? Bool == true { subscribed.fulfill() }
+        }
+        var count = 0
+        let coordinator = makeCoordinator { _ in
+            count += 1
+            return count == 1 ? first : next
+        }
+        defer { coordinator.stop() }
+        installTicketStub()
+        coordinator.activate(for: RemoteTestFixture.user, capabilities: RemoteTestFixture.capabilities(),
+                             localDevice: RemoteTestFixture.localDevice)
+        wait(for: [opened], timeout: 3)
+        installTicketStub(expectsReads: true)
+        let supported = RemoteTestFixture.capabilities(capabilityNames: ["reply_content_v1", RemoteReadReceipt.capability])
+        coordinator.activate(for: RemoteTestFixture.user, capabilities: supported, localDevice: RemoteTestFixture.localDevice)
+        wait(for: [upgraded], timeout: 3)
+        XCTAssertFalse(first.cancellationCodes.isEmpty)
+        next.deliver(Self.helloV4JSON)
+        wait(for: [subscribed], timeout: 3)
+        let received = expectation(forNotification: .remoteSessionRead, object: nil) { notification in
+            guard let (scope, receipt) = notification.object as? (RemoteOwnerScope, RemoteReadReceipt) else { return false }
+            return scope.mobileDeviceId == "mobile-device" && receipt == .init(deviceId: "d", sessionId: "s", runId: "r")
+        }
+        next.deliver(#"{"type":"session.read.changed","deviceId":"d","sessionId":"s","runId":"r"}"#)
+        wait(for: [received], timeout: 2)
+    }
+
+    func testReadRecoveryIfCatalogSubscriptionStalls() {
+        let socket = RemoteWebSocketConnectionStub()
+        let subscription = expectation(description: "catalog subscription pending")
+        socket.onResume = { [weak socket] in socket?.deliver(Self.helloV4JSON) }
+        socket.onSend = { message in
+            if Self.object(from: message)?["catalog"] as? Bool == true { subscription.fulfill() }
+        }
+        installTicketStub(expectsReads: true)
+        let coordinator = makeCoordinator { _ in socket }
+        defer { coordinator.stop() }
+        let recovery = expectation(forNotification: .remoteReadRecoveryRequested, object: nil) {
+            ($0.object as? RemoteOwnerScope)?.mobileDeviceId == "mobile-device"
+        }
+        let supported = RemoteTestFixture.capabilities(capabilityNames: ["reply_content_v1", RemoteReadReceipt.capability])
+        coordinator.activate(for: RemoteTestFixture.user, capabilities: supported, localDevice: RemoteTestFixture.localDevice)
+        wait(for: [subscription, recovery], timeout: 9, enforceOrder: true)
+    }
+
     func testIndependentSubscriptionFailureIsScopedToItsSession() throws {
         let opened = expectation(description: "socket opened")
         let catalogSent = expectation(description: "catalog sent")
@@ -961,9 +1015,11 @@ final class RemoteRealtimeCoordinatorTests: XCTestCase {
     private func installTicketStub(
         expectedTokens: Set<String> = ["access-token"],
         delay: TimeInterval = 0,
-        expectedProjectionVersion: RemoteProjectionVersion = .v4
+        expectedProjectionVersion: RemoteProjectionVersion = .v4,
+        expectsReads: Bool = false
     ) {
         RemoteURLProtocolStub.install { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Remote-Session-Reads"), expectsReads ? "1" : nil)
             XCTAssertEqual(request.url?.path, "/api/remote/v1/connection-tickets")
             let authorization = request.value(forHTTPHeaderField: "Authorization") ?? ""
             XCTAssertTrue(expectedTokens.contains(authorization.replacingOccurrences(of: "Bearer ", with: "")))

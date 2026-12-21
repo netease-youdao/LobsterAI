@@ -9,6 +9,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.toggleable
@@ -22,6 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -56,6 +59,8 @@ internal enum class RemoteAgentSettingsSection(val wire: String, val title: Stri
     MEMORY("memory", "助手记忆", LobsterIconName.Brain),
     USER("userProfile", "关于你", LobsterIconName.UserFilled)
 }
+
+private enum class SavedSettingsRefresh { READING, RETRYING, FAILED }
 
 internal data class AgentSettingsModelEditor(
     val models: List<RemoteModelCatalogItem>, val key: String, val thinking: String?,
@@ -102,20 +107,60 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
     var readBinding by remember(request.entryId) { mutableStateOf<JSONObject?>(null) }
     var editingRevision by remember(request.entryId, sectionName) { mutableStateOf<String?>(null) }
     var editing by remember(request.entryId, sectionName) { mutableStateOf(false) }
-    var saving by remember(request.entryId) { mutableStateOf(false) }
-    var saveMessage by remember(request.entryId, sectionName) { mutableStateOf<String?>(null) }
+    var savingSection by remember(request.entryId) { mutableStateOf<String?>(null) }
+    val saving = savingSection != null
+    var saveMessage by remember(request.entryId) { mutableStateOf<String?>(null) }
     var saveNeedsCheck by remember(request.entryId, sectionName) { mutableStateOf(false) }
+    var savedRefresh by remember(request.entryId) { mutableStateOf<SavedSettingsRefresh?>(null) }
+    var deferredSavedSection by remember(request.entryId) { mutableStateOf<String?>(null) }
     val pendingWrites = remember(request.entryId) { mutableStateMapOf<String, String>() }
     val scope = rememberCoroutineScope()
     val reader = remember(request.entryId, client) { AgentSettingsReader(scope) }
     DisposableEffect(reader) { onDispose { reader.clear() } }
     var failure by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    fun refreshAppliedSection(key: String) {
+        if (sectionName == null) {
+            directOverview = true
+            sectionName = key
+        }
+        savedRefresh = SavedSettingsRefresh.READING
+        saveMessage = "设置已保存"
+        refresh++
+    }
+    fun openSection(item: RemoteAgentSettingsSection) {
+        if (sectionName == item.wire) {
+            // A new direct launch must wait for its own read before opening the editor.
+            content = null
+            refresh++
+        }
+        saveNeedsCheck = false
+        savedRefresh = null
+        saveMessage = null
+        failure = null
+        directOverview = item == RemoteAgentSettingsSection.MODEL || item == RemoteAgentSettingsSection.COLLABORATION
+        autoEdit = directOverview
+        sectionName = item.wire
+    }
+    fun dismissEditor() {
+        editing = false
+        editingRevision = null
+        if (directOverview) {
+            directOverview = false
+            sectionName = null
+        }
+    }
     fun back() {
-        if (section != null) {
+        if (shownSection != null && section != null) {
             recordAgentSettings("detail_back", section.wire)
             editing = false
             directOverview = false; autoEdit = false; sectionName = null
+            savedRefresh = null
+            saveMessage = null
+            deferredSavedSection?.let {
+                deferredSavedSection = null
+                refreshAppliedSection(it)
+            }
         } else {
             content = null
             close()
@@ -127,12 +172,13 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
         val sectionKey = target.wire
         val pending = pendingWrites[sectionKey]
         val revision = content?.optString("revision")
+        val validUntil = displayDeadline ?: 0L
         val binding = readBinding
         if (!active || saving || (pending == null && (value == null || revision.isNullOrBlank() || binding == null))) return
         val analytics = if (pending == null) AppAnalytics.begin(RLogAction.AGENT_SETTINGS,
             "operation" to "save", "section" to sectionKey) else null
         recordAgentSettings(if (pending == null) "save_requested" else "save_check", sectionKey)
-        saving = true
+        savingSection = sectionKey
         saveMessage = null
         saveNeedsCheck = false
         scope.launch {
@@ -149,9 +195,11 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                         val fresh = caps.getJSONObject("binding")
                         val original = checkNotNull(binding)
                         check(listOf("id", "version", "accountEpoch").all { fresh.getString(it) == original.getString(it) }) { "SETTINGS_ACCESS_REVOKED" }
-                        check(active && sectionName == sectionKey) { "CONNECTION_NOT_READY" }
-                        check(content?.optString("revision") == revision) { "SETTINGS_REVISION_CONFLICT" }
-                        check((displayDeadline ?: 0L) > SystemClock.elapsedRealtime()) { "EXPIRED" }
+                        check(active) { "CONNECTION_NOT_READY" }
+                        if (sectionName == sectionKey) {
+                            check(content?.optString("revision") == revision) { "SETTINGS_REVISION_CONFLICT" }
+                        }
+                        check(validUntil > SystemClock.elapsedRealtime()) { "EXPIRED" }
                         val now = Instant.parse(caps.getString("serverTime"))
                         val newId = UUID.randomUUID().toString()
                         val update = JSONObject().put("schemaVersion", 1).put("type", "update")
@@ -171,7 +219,8 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                                 throw e
                             }
                             null
-                        } catch (_: java.io.IOException) { null }
+                        } catch (_: RemoteTimeoutResponseException) { null }
+                        catch (_: java.io.IOException) { null }
                     }
                     val id = checkNotNull(operationId)
                     while (true) {
@@ -200,24 +249,25 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                 else analytics?.record("end", "failed", "reason_code" to "rejected")
                 recordAgentSettings(if (terminal.optString("status") == "applied") "save_applied" else "save_rejected",
                     sectionKey, terminal.optJSONObject("error")?.optString("reason"))
-                if (sectionName == sectionKey) {
-                    if (terminal.optString("status") == "applied") {
+                if (terminal.optString("status") == "applied") {
+                    previews.remove(sectionKey)
+                    if (sectionName == sectionKey || sectionName == null) {
                         editing = false
-                        previews.remove(sectionKey)
-                        saveMessage = "设置已保存"
-                        refresh++
+                        refreshAppliedSection(sectionKey)
                     } else {
-                        saveMessage = terminal.optJSONObject("error")?.optString("reason")?.takeIf { it.isNotBlank() }
-                            ?.let(RemoteAgentSettingsValidation::failureMessage) ?: "设置未保存，请重新读取后重试。"
-                        saveNeedsCheck = true
+                        deferredSavedSection = sectionKey
                     }
+                } else if (sectionName == sectionKey) {
+                    saveMessage = terminal.optJSONObject("error")?.optString("reason")?.takeIf { it.isNotBlank() }
+                        ?.let(RemoteAgentSettingsValidation::failureMessage) ?: "设置未保存，请刷新后重试。"
+                    saveNeedsCheck = true
                 }
             } catch (e: CancellationException) {
                 if (e !is TimeoutCancellationException) throw e
                 analytics?.record("end", "unconfirmed", "reason_code" to "timeout")
                 recordAgentSettings("save_timeout", sectionKey)
                 if (sectionName == sectionKey) {
-                    saveMessage = if (operationId != null) "保存结果尚未确认，请重新检查。" else "设置未保存，请重新读取后重试。"
+                    saveMessage = if (operationId != null) "保存结果尚未确认，请刷新以继续检查。" else "设置未保存，请刷新后重试。"
                     saveNeedsCheck = true
                 }
             } catch (e: Exception) {
@@ -226,14 +276,14 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                 analytics?.record("end", "failed", "reason_code" to "failed")
                 recordAgentSettings("save_failed", sectionKey, reason, apiError?.httpStatus)
                 if (sectionName == sectionKey) {
-                    saveMessage = if (operationId != null) "保存结果尚未确认，请重新检查。"
+                    saveMessage = if (operationId != null) "保存结果尚未确认，请刷新以继续检查。"
                         else RemoteAgentSettingsValidation.failureMessage(reason)
                     saveNeedsCheck = true
                 }
-            } finally { saving = false }
+            } finally { savingSection = null }
         }
     }
-    BackHandler(enabled = sectionName != null || handlesRootBack) { back() }
+    BackHandler(enabled = shownSection != null || handlesRootBack) { back() }
     DisposableEffect(lifecycle, reader) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) active = true
@@ -263,8 +313,8 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             // Keep the last usable catalog.
         } finally { fetchingModels = false }
     }
-    LaunchedEffect(client, request.entryId, active, sectionName, refresh) {
-        if (client == null || !active || sectionName != null) return@LaunchedEffect
+    LaunchedEffect(client, request.entryId, active, sectionName, refresh, saving) {
+        if (client == null || !active || sectionName != null || saving) return@LaunchedEffect
         delay(250)
         prefetchAgentSettings(client, request.deviceId, request.agentId, previews, reader)
     }
@@ -291,8 +341,14 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
         failure = null; loading = false; editing = false
         val section = readSection ?: return@LaunchedEffect
         if (!active) return@LaunchedEffect
+        if (pendingWrites[section.wire] != null) {
+            autoEdit = false
+            saveOrCheck()
+            return@LaunchedEffect
+        }
         if (client == null) {
             failure = "CONNECTION_NOT_READY"
+            if (savedRefresh != null) savedRefresh = SavedSettingsRefresh.FAILED
             recordAgentSettings("read_failed", section.wire, failure)
             return@LaunchedEffect
         }
@@ -317,6 +373,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             readBinding = result.binding
             contentSection = section.wire
             previews[section.wire] = result
+            savedRefresh = null
             content = result.data; loading = false
             if (conversationEditable) client.settingsConversation?.begin(request.deviceId, request.agentId, request.sourceSessionId)
             recordAgentSettings("read_loaded", section.wire)
@@ -336,20 +393,25 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                 directEditable = RemoteAgentSettingsValidation.directEditable(caps, section.wire)
                 conversationEditable = RemoteAgentSettingsValidation.conversationEditable(caps, section.wire)
             }
-        } catch (e: CancellationException) {
-            if (e !is TimeoutCancellationException) throw e
-            previews.remove(section.wire)
-            failure = "TIMEOUT"
-            recordAgentSettings("read_failed", section.wire, failure)
-            content = null; displayDeadline = null; readBinding = null; directEditable = false; conversationEditable = false; editing = false
         } catch (e: Exception) {
+            ensureActive()
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
             previews.remove(section.wire)
             val apiError = e as? RemoteApiException
-            if (failure != "EXPIRED") {
-                failure = apiError?.reason ?: e.message ?: "UNKNOWN"
-                recordAgentSettings("read_failed", section.wire, failure, apiError?.httpStatus)
+            val reason = when (e) {
+                is TimeoutCancellationException, is java.net.SocketTimeoutException, is RemoteTimeoutResponseException -> "TIMEOUT"
+                is RemoteApiException -> if (e.httpStatus == 408 || e.httpStatus == 504) "TIMEOUT" else e.reason ?: e.message ?: "UNKNOWN"
+                else -> e.message ?: "UNKNOWN"
             }
+            recordAgentSettings("read_failed", section.wire, reason, apiError?.httpStatus)
             content = null; displayDeadline = null; readBinding = null; directEditable = false; conversationEditable = false; editing = false
+            if (savedRefresh == SavedSettingsRefresh.READING && reason == "TIMEOUT") {
+                savedRefresh = SavedSettingsRefresh.RETRYING
+                refresh++
+            } else {
+                if (savedRefresh != null) savedRefresh = SavedSettingsRefresh.FAILED
+                if (failure != "EXPIRED") failure = reason
+            }
         } finally { loading = false }
     }
     val earliestPreviewExpiry = previews.values.minOfOrNull { it.deadline }
@@ -365,7 +427,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             if (snapshot.device == request.deviceId && snapshot.agent == request.agentId) {
                 previews.entries.removeAll { (key, cached) -> snapshot.values[key]?.let { it != cached.data.optString("revision") } == true }
             }
-            val current = sectionName
+            val current = sectionName.takeUnless { directOverview }
             if (snapshot.device == request.deviceId && snapshot.agent == request.agentId && current != null &&
                 snapshot.values[current] != null && content != null && snapshot.values[current] != content?.optString("revision")) {
                 refresh++
@@ -411,14 +473,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
         } else directOverview = false
     }
     LaunchedEffect(directEditable, editing) {
-        if (editing && !directEditable) {
-            editing = false
-            editingRevision = null
-            if (directOverview) directOverview = false
-        }
-    }
-    LaunchedEffect(directOverview, failure) {
-        if (directOverview && failure != null) { autoEdit = false; directOverview = false }
+        if (editing && !directEditable) dismissEditor()
     }
     CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -449,34 +504,45 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             .verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (section == null) {
                 AgentSettingsOverview(request, language, wideOverview, agents, models, previews.mapValues { it.value.data },
-                    if (autoEdit) readSection else null, saving, status = {
+                    busy = readSection.takeIf { loading && (autoEdit || savedRefresh != null) },
+                    refreshingSavedModel = readSection == RemoteAgentSettingsSection.MODEL && savedRefresh != null,
+                    saving = saving, status = {
                         if (saving || autoEdit && loading || saveMessage != null || sectionName?.let { pendingWrites[it] } != null) {
                             Column(Modifier.fillMaxWidth().profileCard().padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     val message = when {
                                         saving -> "正在等待电脑确认保存…"
                                         autoEdit && loading -> if (waitingForAccess) "正在连接电脑上的设置…" else "正在读取设置…"
-                                        else -> saveMessage ?: "保存结果尚未确认，请重新检查。"
+                                        else -> saveMessage ?: "保存结果尚未确认，请刷新以继续检查。"
                                     }
                                     if (saving || autoEdit && loading) LobsterActivityIndicator(modifier = Modifier.size(16.dp))
-                                    else LobsterIcon(if (message == "设置已保存") LobsterIconName.CheckCircleFilled else LobsterIconName.AlertCircle, 16.dp)
+                                    else if (message == "设置已保存") LobsterIcon(LobsterIconName.CheckCircleFilled, 16.dp,
+                                        tint = if (isLobsterInDarkTheme()) LobsterColors.DarkCatalogSuccess else LobsterColors.CatalogSuccess)
+                                    else LobsterIcon(LobsterIconName.AlertCircle, 16.dp, tint = RemoteDevicePalette.waiting)
                                     Text(t(message), style = LobsterTypography.SecondaryBody)
                                 }
-                                if ((saveNeedsCheck || sectionName?.let { pendingWrites[it] } != null) && !saving)
-                                    TextButton(onClick = {
-                                        if (sectionName?.let { pendingWrites[it] } != null) saveOrCheck()
-                                        else { saveNeedsCheck = false; saveMessage = null; autoEdit = true; refresh++ }
-                                    }, enabled = active) { Text(t("重新检查")) }
+                                val retryRead = savedRefresh == SavedSettingsRefresh.FAILED
+                                if (retryRead && failure != null) {
+                                    Text(t(RemoteAgentSettingsValidation.failureMessage(failure)), style = LobsterTypography.SecondaryBody,
+                                        color = agentSettingsSecondaryText())
+                                }
+                                if ((retryRead || saveNeedsCheck || sectionName?.let { pendingWrites[it] } != null) && !saving && !autoEdit) {
+                                    AgentSettingsRetryButton(t("重新检查"), enabled = active) {
+                                        if (retryRead) {
+                                            savedRefresh = SavedSettingsRefresh.RETRYING
+                                            failure = null
+                                            refresh++
+                                        } else if (sectionName?.let { pendingWrites[it] } != null) saveOrCheck()
+                                        else readSection?.let(::openSection)
+                                    }
+                                }
                             }
                         }
                     }) { item ->
                     AppAnalytics.record(RLogAction.NAVIGATION, "page" to "agent_settings_detail", "entry" to "agent_settings", "section" to item.wire)
                     recordAgentSettings("detail_open", item.wire)
-                    failure = null
-                    directOverview = item == RemoteAgentSettingsSection.MODEL || item == RemoteAgentSettingsSection.COLLABORATION
-                    autoEdit = directOverview
-                    sectionName = item.wire
+                    openSection(item)
                 }
             } else {
                 Row(Modifier.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -495,12 +561,12 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                 if (conversationEditable && content != null && contentSection == section.wire && !loading && failure == null) {
                     AgentSettingsConversationHint(language)
                 }
-                if (saving) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (savingSection == section.wire) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     LobsterActivityIndicator()
                     Text(t("正在等待电脑确认保存…"), style = LobsterTypography.SecondaryBody)
                 }
                 val pendingSave = pendingWrites[section.wire] != null
-                (saveMessage ?: "保存结果尚未确认，请重新检查。".takeIf { pendingSave && !saving })?.let { message ->
+                (saveMessage ?: "保存结果尚未确认，请刷新以继续检查。".takeIf { pendingSave && !saving })?.let { message ->
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (message == "设置已保存") {
@@ -619,15 +685,12 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
     if (editing && editorCanOpen && selectedValue != null) {
         val value = selectedValue
         val currentModel = models.firstOrNull { it.ref == value.optString("modelRef") && it.version == value.optString("modelVersion") }
-        val cancel = {
-            editing = false
-            if (directOverview) { directOverview = false; sectionName = null }
-        }
+        val cancel = ::dismissEditor
         val save: (JSONObject) -> Unit = { draft ->
             editing = false
             if (editingRevision != null && editingRevision == content?.optString("revision") &&
                 (displayDeadline ?: 0) > SystemClock.elapsedRealtime()) saveOrCheck(draft)
-            else { saveMessage = "设置未保存，请重新读取后重试。"; saveNeedsCheck = true }
+            else { saveMessage = "设置未保存，请刷新后重试。"; saveNeedsCheck = true }
         }
         when (section) {
             RemoteAgentSettingsSection.MODEL -> modelPicker(AgentSettingsModelEditor(
@@ -644,7 +707,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             else -> Unit
         }
     }
-    if (sectionName == null && handlesRootBack) PageEdgeBackGesture(onBack = { back() })
+    if (shownSection == null && handlesRootBack) PageEdgeBackGesture(onBack = { back() })
     }
     }
 }
@@ -799,6 +862,23 @@ internal fun AgentSettingsConversationHint(language: AppLanguage) {
         LobsterIcon(LobsterIconName.Messages, 17.dp, tint = agentSettingsSecondaryText())
         Text(L10n.source("如需修改，请在与这个 Agent 的对话中告诉它你的要求。", language),
             style = LobsterTypography.SecondaryBody, color = agentSettingsSecondaryText())
+    }
+}
+
+@Composable
+private fun AgentSettingsRetryButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    Box(
+        Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(enabled = enabled, role = Role.Button, interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.alpha(if (pressed) 0.7f else 1f)
+            .background(if (enabled) primaryActionSurface() else primaryActionDisabledSurface(), CircleShape)
+            .heightIn(min = 36.dp).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+            Text(label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = primaryActionText())
+        }
     }
 }
 

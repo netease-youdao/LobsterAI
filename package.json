@@ -6,9 +6,9 @@
     "email": "lobsterai.project@rd.netease.com"
   },
   "license": "MIT",
-  "version": "2026.12.9",
+  "version": "2026.12.17",
   "dsh": {
-    "version": "0.2.2-rc.5",
+    "version": "0.3.0-rc.3",
     "npm": "@deepseek-ai/dsh",
     "pnpm": "11.28.5",
     "runtimes": {
@@ -31,7 +31,7 @@
   },
   "main": "resources/desktop-entry.cjs",
   "engines": {
-    "node": ">=24.15.0 <25",
+    "node": ">=24.22.3 <25",
     "npm": ">=11.17.0 <12"
   },
   "allowScripts": {
@@ -50,12 +50,15 @@
     "preview": "vite preview",
     "compile:electron": "tsc --project electron-tsconfig.json",
     "build:skill:email": "cd SKILLs/imap-smtp-email && npm install --production",
-    "build:skills": "npm run build:skill:email",
+    "build:skill:pptx": "node scripts/build-pptx-skill.cjs",
+    "pptx:study": "esbuild scripts/pptx/studyCli.ts --bundle --platform=node --target=node20 --external:sharp --outfile=node_modules/.cache/pptx-study.cjs && node node_modules/.cache/pptx-study.cjs",
+    "build:skills": "npm run build:skill:email && npm run build:skill:pptx",
+    "preelectron:dev": "npm run build:skill:pptx",
     "start:electron": "cross-env NODE_ENV=development ELECTRON_START_URL=http://localhost:5175 electron .",
-    "wait:electron:dev": "wait-on -v -t 120000 http://localhost:5175 dist-electron/main.js dist-electron/preload.js dist-electron/wordPanelPreload.js dist-electron/appQuitConfirmationPreload.js dist-electron/browserAnnotationPreload.js dist-electron/agentBrowserCredentialPreload.js dist-electron/manualCredentialCapturePreload.js dist-electron/remoteFileSnapshotWorker.cjs dist-electron/remoteWorkbookPreviewWorker.js dist-electron/remoteProjectionWorker.js dist-electron/remoteLiveProjectionWorker.js dist-electron/remoteNetworkWorker.js dist-electron/remoteDisplayHealthWorker.js dist-electron/remoteSecurityJournalWorker.js dist-electron/remoteImportSnapshotWorker.js dist-electron/remoteHistoryGuardWorker.cjs",
-    "electron:dev": "rimraf dist-electron && npm run compile:electron && npm run build:previews && concurrently --kill-others \"vite --port 5175 --strictPort\" \"npm run wait:electron:dev && npm run start:electron\"",
+    "wait:electron:dev": "wait-on -v -t 120000 http://localhost:5175 dist-electron/main.js dist-electron/preload.js dist-electron/wordPanelPreload.js dist-electron/appQuitConfirmationPreload.js dist-electron/browserAnnotationPreload.js dist-electron/dshWorkbenchPreload.js dist-electron/agentBrowserCredentialPreload.js dist-electron/manualCredentialCapturePreload.js dist-electron/remoteFileSnapshotWorker.cjs dist-electron/remoteWorkbookPreviewWorker.js dist-electron/remoteProjectionWorker.js dist-electron/remoteLiveProjectionWorker.js dist-electron/remoteNetworkWorker.js dist-electron/remoteDisplayHealthWorker.js dist-electron/remoteDisplaySupervisorWorker.js dist-electron/remoteProcessSupervisorWorker.cjs dist-electron/remoteSecurityJournalWorker.js dist-electron/remoteImportSnapshotWorker.js dist-electron/remoteHistoryGuardWorker.cjs",
+    "electron:dev": "npm run dsh:runtime:host && rimraf dist-electron && npm run compile:electron && npm run build:previews && concurrently --kill-others \"vite --port 5175 --strictPort\" \"npm run wait:electron:dev && npm run start:electron\"",
     "electron:dev:inspect": "cross-env ELECTRON_OPEN_DEVTOOLS=1 npm run electron:dev",
-    "electron:dev:dsh": "npm run dsh:runtime:host && npm run electron:dev",
+    "electron:dev:dsh": "npm run electron:dev",
     "postinstall": "patch-package --error-on-fail",
     "pack": "npm run setup:python-runtime && npm run build && npm run compile:electron && npm run build:skills && electron-builder --dir --config scripts/electron-builder-config.cjs",
     "dist": "npm run setup:python-runtime && npm run build && npm run compile:electron && npm run build:skills && electron-builder --config scripts/electron-builder-config.cjs",
@@ -348,6 +351,8 @@
     "@vitejs/plugin-react": "^4.2.1",
     "@wecom/wecom-aibot-sdk": "^0.1.0",
     "@xmldom/xmldom": "^0.9.10",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "7zip-bin": "^5.2.0",
     "autoprefixer": "^10.4.17",
     "concurrently": "^8.2.2",
@@ -356,7 +361,7 @@
     "docx-preview": "^0.3.7",
     "dompurify": "^3.3.1",
     "echarts": "5.6.0",
-    "electron": "43.5.0",
+    "electron": "43.9.2",
     "electron-builder": "^24.12.0",
     "electron-log": "^5.4.3",
     "esbuild": "^0.21.5",
@@ -366,6 +371,7 @@
     "eslint-plugin-react-refresh": "^0.4.26",
     "eslint-plugin-simple-import-sort": "^12.1.1",
     "extract-zip": "^2.0.1",
+    "fast-diff": "1.3.0",
     "fast-xml-parser": "5.11.1",
     "fflate": "0.8.3",
     "globals": "^17.4.0",
@@ -384,6 +390,7 @@
     "pdfjs-dist": "^4.10.38",
     "plist": "^3.1.0",
     "postcss": "^8.4.35",
+    "pptxgenjs": "4.0.1",
     "prettier": "^3.8.1",
     "qrcode.react": "^4.2.0",
     "react-markdown": "^10.0.0",
@@ -407,6 +414,7 @@
     "vitest": "^4.1.0",
     "wait-on": "^7.2.0",
     "xlsx": "^0.18.5",
+    "yaml": "2.9.1",
     "yazl": "^3.3.1"
   }
 }

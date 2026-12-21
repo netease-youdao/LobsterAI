@@ -101,6 +101,9 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...goalToolsEnabledPatch,
     ...(typeof p.agentId === 'string' ? { agentId: p.agentId } : {}),
     ...(typeof p.coworkSessionId === 'string' ? { coworkSessionId: p.coworkSessionId } : {}),
+    ...(typeof p.activeRunId === 'string' && p.activeRunId.trim().length > 0
+      ? { activeRunId: p.activeRunId.trim() }
+      : {}),
     ...(typeof p.traceId === 'string' && p.traceId.length > 0 ? { traceId: p.traceId } : {}),
     ...(typeof p.requestId === 'string' && p.requestId.trim().length > 0 ? { requestId: p.requestId.trim() } : {}),
     ...(hasExplicitLocalTurnBinding
@@ -140,6 +143,9 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...(mergedUnlocked.size > 0 ? { unlockedCapabilities: [...mergedUnlocked] } : {}),
   };
 
+  if (p.activeRunId === null) {
+    delete context.activeRunId;
+  }
   if (p.contextWindowSelection === null) {
     delete context.contextWindowSelection;
   } else if (typeof p.contextWindowSelection === 'string' && p.contextWindowSelection.trim().length > 0) {

@@ -5,7 +5,7 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExte
 import { useSelector } from 'react-redux';
 
 import { RemoteDeviceAdmissionState, RemoteDeviceConnectionState } from '../../../shared/remote/connections';
-import { REMOTE_DEVICE_RETIRED_CODE, type RemoteConfigureRequest, RemoteConnectionReason, RemoteInitializationFailure, RemoteSyncStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteAdmissionStatus, type RemoteConfigureRequest, RemoteConnectionReason, RemoteInitializationFailure, RemoteSyncStatus } from '../../../shared/remote/constants';
 import { RemoteTelemetryUiAction, RemoteTelemetryUiStage, RemoteTelemetryUiSurface } from '../../../shared/remote/telemetryUi';
 import { getMobileAppEntry, MobileAppEntryKind } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
@@ -79,7 +79,18 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const signInRequired = needsRemoteSignIn(state);
   const initializationFailed = Boolean(state?.initializationFailure);
   const retired = !initializationFailed && state?.errorCode === REMOTE_DEVICE_RETIRED_CODE;
-  const admissionDeferred = Boolean(!initializationFailed && state?.owner && state.enabled && !signInRequired && state.syncHealth?.admissionDeferred);
+  const admissionStatus = !initializationFailed && state?.owner && state.enabled && !signInRequired
+    ? (state.syncHealth?.admissionStatus
+      ?? (state.syncHealth?.admissionDeferred ? RemoteAdmissionStatus.Paused : RemoteAdmissionStatus.Idle))
+    : RemoteAdmissionStatus.Idle;
+  const admissionInProgress = admissionStatus === RemoteAdmissionStatus.InProgress;
+  const admissionPaused = admissionStatus === RemoteAdmissionStatus.Paused;
+  const admissionProgress = admissionInProgress ? state?.syncHealth?.admissionProgress : undefined;
+  const admissionProgressMessage = admissionProgress && admissionProgress.total !== null && admissionProgress.total > 0
+    ? t('remoteHistoryAdmissionInProgressCount')
+      .replace('{processed}', String(admissionProgress.processed))
+      .replace('{total}', String(admissionProgress.total))
+    : t('remoteHistoryAdmissionInProgress');
   const connectionFailure = remoteConnectionFailure(state);
   const displayName = state?.owner ? state.name || state.hostName : state?.hostName;
   const connections = !initializationFailed && !retired && state?.accountEpoch === management.accountEpoch ? management.data : null;
@@ -92,7 +103,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const quotaBlocked = Boolean(!initializationFailed && !retired && !online && !removed && state?.owner && state.enabled && (state.errorCode === 47022
     || state.connectionReason === RemoteConnectionReason.QuotaBlocked || currentConnection?.admissionState === RemoteDeviceAdmissionState.QuotaBlocked));
   const connectionIssue = Boolean(!initializationFailed && state?.owner && remoteControlOn && !signInRequired && !removed && !quotaBlocked && !retired
-    && (!online || connectionFailure || admissionDeferred));
+    && (!online || connectionFailure || admissionPaused));
   // An issue already present when the page opens is shown right away; one that starts while the page is open
   // (e.g. right after turning phone access on) waits until it has persisted for CONNECTION_SETTLE_MS.
   const [issueVisible, setIssueVisible] = useState(connectionIssue);
@@ -416,7 +427,8 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
           <span>{t(slotAvailable ? 'remoteQuotaSlotAvailable' : 'remoteQuotaPausedWithoutCount')} {t('remoteLocalTasksUnaffected')}</span>
         </p>}
         {removed && <p className="text-secondary">{t('remoteRemovedCompactHelp')}</p>}
-        {admissionDeferred && !settling && <p role="status" className="text-amber-700 dark:text-amber-400">{t('remoteHistoryAdmissionDeferred')}</p>}
+        {admissionInProgress && <p role="status" className="text-secondary">{admissionProgressMessage}</p>}
+        {admissionPaused && !settling && <p role="status" className="text-amber-700 dark:text-amber-400">{t('remoteHistoryAdmissionDeferred')}</p>}
         {!online && !settling && !removed && !quotaBlocked && currentConnection?.slotOccupied && currentConnection.admissionState === RemoteDeviceAdmissionState.Reconnecting && <p className="text-secondary">{t('remoteReconnectSlotRetained')}</p>}
         {!settling && !removed && !quotaBlocked && connectionFailure && connectionFailure !== statusKey && <p role="alert" className="text-red-600 dark:text-red-400">{t(connectionFailure)}</p>}
         {online && state?.connectionReason === RemoteConnectionReason.WorkspaceUnavailable && <p className="text-secondary">{t('remoteWorkspaceUnavailable')}</p>}
@@ -443,9 +455,9 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
             {t(busy && activeAction === DeviceAction.Retry ? 'remoteLocalRechecking' : 'remoteLocalRecheck')}
           </button>}
         {!initializationFailed && state?.owner && remoteControlOn && !signInRequired && !removed && !retired && !settling
-          && (online ? Boolean(connectionFailure) || admissionDeferred : state.connectionReason !== RemoteConnectionReason.Connecting)
+          && (online ? Boolean(connectionFailure) || admissionPaused : state.connectionReason !== RemoteConnectionReason.Connecting)
           && <button type="button" disabled={busy || retryCooldown} className={ACTION_CLASS} onClick={() => { void submit({ retry: true }, DeviceAction.Retry); }}>
-            {t(busy && activeAction === DeviceAction.Retry ? 'remoteReconnecting' : online && !admissionDeferred ? 'retry' : 'remoteReconnect')}
+            {t(busy && activeAction === DeviceAction.Retry ? 'remoteReconnecting' : online && !admissionPaused ? 'retry' : 'remoteReconnect')}
           </button>}
         {displayedError && <div role="alert" className="text-red-600 dark:text-red-400">
           <p>{t(displayedError)}</p>

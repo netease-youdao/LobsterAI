@@ -640,6 +640,7 @@ final class ScheduleUITests: XCTestCase {
         tap(editor)
         editor.typeText(request)
         button("Send")
+        button("Allow and send")
     }
 
     private var agentCard: XCUIElement { app.descendants(matching: .any)["schedule.agent.card"].firstMatch }
@@ -683,6 +684,7 @@ final class ScheduleUITests: XCTestCase {
         fillTaggedExample()
         capture("Filled scheduled task example")
         tap(app.windows.firstMatch.buttons["发送"])
+        button("允许并发送")
         XCTAssertTrue(agentCard.waitForExistence(timeout: 10))
         XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
         XCTAssertFalse(agentTag.exists)

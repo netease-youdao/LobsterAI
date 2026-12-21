@@ -4,15 +4,17 @@ import {
   addSlide, deleteSlide, duplicateSlide, layoutAfter, layoutName, layoutOf, layouts, moveSlide, notesText, setNotes, type SlideRef, slideRefs,
   SlidesEditError, slideSize,
 } from './slidesDeck';
+import { type MetricEdit, previewSlideMetrics } from './slidesMetricBindings';
 import { shapeBoxEmu } from './slidesModel';
 import { numericReferences, reviewNumericChanges } from './slidesNumericReview';
 import type { SlidesPackage } from './slidesPackage';
+import { shapeHandles } from './slidesShapeIdentity';
 import {
-  addTextBox, cellBody, deleteShape, ensureTextBody, findShape, placeholderOf, setShapeBounds, shapeIdOf, shapeNameOf, shapesIn, shapeText,
+  addTextBox, cellBody, deleteShape, ensureTextBody, findShape, placeholderOf, setShapeBounds, shapeNameOf, shapesIn, shapeText,
   slideTree, tableOf, textBodies,
 } from './slidesShapes';
 import {
-  bodyText, countInBody, findInBody, formatLines, formatRange, linesOf, paragraphsOf, replaceRange, setAlignment, setBodyText, setLevel, SlidesAlign,
+  bodyText, countInBody, findInBody, formatLines, formatRange, linesOf, paragraphsOf, replaceBodyRanges, replaceRange, setAlignment, setBodyText, setLevel, SlidesAlign,
   type TextStyleChange,
 } from './slidesText';
 import { el, elements, emuFromPt, named, ptFromEmu } from './slidesXml';
@@ -80,13 +82,13 @@ export function slideSelection(spec: unknown, count: number): number[] {
     const range = /^\s*(\d+)\s*(?:-\s*(\d+))?\s*$/.exec(part);
     if (!range) throw new SlidesEditError(`"${String(spec)}" is not a slide list such as "1-3,5".`);
     const from = Number(range[1]);
-    const to = range[2] ? Number(range[2]) : from;
-    for (let slide = from; slide <= to; slide++) if (slide >= 1 && slide <= count) selected.add(slide - 1);
+    const to = Math.min(count, range[2] ? Number(range[2]) : from);
+    for (let slide = Math.max(1, from); slide <= to; slide++) selected.add(slide - 1);
   }
   return [...selected].sort((a, b) => a - b);
 }
 
-function summarize(pkg: SlidesPackage, ref: SlideRef, shape: Element, group: Element | undefined): SlidesShapeSummary {
+function summarize(pkg: SlidesPackage, ref: SlideRef, shape: Element, group: Element | undefined, handles: Map<Element, string>): SlidesShapeSummary {
   const box = shapeBoxEmu(pkg, ref.part, shape);
   const ph = placeholderOf(shape);
   const table = tableOf(shape);
@@ -94,8 +96,8 @@ function summarize(pkg: SlidesPackage, ref: SlideRef, shape: Element, group: Ele
   const wrap = el(body, 'a:bodyPr')?.getAttribute('wrap');
   const text = body ? shapeText(shape) : undefined;
   return {
-    id: shapeIdOf(shape),
-    shapeId: shapeIdOf(shape),
+    id: handles.get(shape)!,
+    shapeId: handles.get(shape)!,
     name: shapeNameOf(shape),
     kind: kindOf(shape),
     ...(wrap ? { wrapText: wrap !== 'none' } : {}),
@@ -104,7 +106,7 @@ function summarize(pkg: SlidesPackage, ref: SlideRef, shape: Element, group: Ele
     ...(text?.trim() ? { text } : {}),
     ...(table ? { table: elements(table, 'a:tr').map(row => elements(row, 'a:tc').map(cell => formatLines(bodyText(el(cell, 'a:txBody'))))) } : {}),
     chart: chartSeries(pkg, ref.part, shape),
-    ...(group ? { group: shapeIdOf(group) } : {}),
+    ...(group ? { group: handles.get(group) } : {}),
   };
 }
 
@@ -120,7 +122,9 @@ export function readSlides(pkg: SlidesPackage, options: { slides?: unknown } = {
       const ref = refs[index];
       const layout = layoutOf(pkg, ref.part);
       const notes = notesText(pkg, ref.part);
-      const shapes = shapesIn(slideTree(pkg.xml(ref.part))).map(({ shape, group }) => summarize(pkg, ref, shape, group));
+      const tree = slideTree(pkg.xml(ref.part));
+      const handles = shapeHandles(tree);
+      const shapes = shapesIn(tree).map(({ shape, group }) => summarize(pkg, ref, shape, group, handles));
       for (const chart of shapes) {
         if (chart.kind !== SlidesShapeKind.Chart || chart.group || chart.x === undefined || chart.y === undefined
           || !chart.width || !chart.height) continue;
@@ -310,7 +314,7 @@ function nthMatch(bodies: Element[], find: string, occurrence: number, seen = { 
   return undefined;
 }
 
-function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[]): void {
+function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[], metric?: MetricEdit): void {
   const read = new EditReader(edit);
   /** The slide and shape the edit names, the slide opened for changing. */
   const target = (inferSingleChart = false) => {
@@ -319,21 +323,23 @@ function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[]
     const tree = slideTree(doc);
     let id = edit.shape;
     if (inferSingleChart && id === undefined) {
-      const charts = shapesIn(tree).map(item => item.shape).filter(item => kindOf(item) === SlidesShapeKind.Chart);
+      const charts = [...shapeHandles(tree)].filter(([item]) => kindOf(item) === SlidesShapeKind.Chart).map(([, handle]) => handle);
       if (charts.length !== 1) {
-        const ids = charts.map(shapeIdOf).join(', ');
+        const ids = charts.join(', ');
         throw new SlidesEditError(ids ? `Specify a chart shape ID on slide ${edit.slide}: ${ids}.` : `No chart on slide ${edit.slide}.`);
       }
-      id = shapeIdOf(charts[0]);
+      id = charts[0];
     }
     const shape = findShape(tree, id);
-    touched.push({ slideId: ref.id, shape: shapeIdOf(shape) });
+    touched.push({ slideId: ref.id, shape: String(id) });
     return { ref, doc, shape };
   };
   switch (edit.type) {
     case SlidesEditType.SetText: {
       const text = read.text('text')!;
-      setBodyText(ensureTextBody(target().shape), linesOf(text));
+      const body = ensureTextBody(target().shape);
+      if (metric?.ranges) replaceBodyRanges(body, metric.ranges);
+      else setBodyText(body, linesOf(text));
       return;
     }
     case SlidesEditType.ReplaceText: {
@@ -350,7 +356,7 @@ function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[]
           if (!match) continue;
           pkg.edit(ref.part);
           replaceRange(match.paragraph, match.start, match.end, replacement);
-          touched.push({ slideId: ref.id, shape: shapeIdOf(shape) });
+          touched.push({ slideId: ref.id, shape: shapeHandles(tree).get(shape) });
           return;
         }
       }
@@ -401,7 +407,9 @@ function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[]
       const row = read.ordinal('row')!;
       const column = read.ordinal('column')!;
       const text = read.text('text')!;
-      setBodyText(cellBody(target().shape, row - 1, column - 1), linesOf(text));
+      const body = cellBody(target().shape, row - 1, column - 1);
+      if (metric?.ranges) replaceBodyRanges(body, metric.ranges);
+      else setBodyText(body, linesOf(text));
       return;
     }
     case SlidesEditType.SetBounds: {
@@ -486,7 +494,7 @@ function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[]
     }
     case SlidesEditType.SetNotes: {
       const ref = slideAt(pkg, edit.slide);
-      setNotes(pkg, ref.part, read.text('text')!);
+      setNotes(pkg, ref.part, read.text('text')!, metric?.ranges);
       touched.push({ slideId: ref.id });
       return;
     }
@@ -499,14 +507,36 @@ function applyEdit(pkg: SlidesPackage, edit: SlidesAgentEdit, touched: Touched[]
 export function applySlidesEdits(pkg: SlidesPackage, edits: unknown, keepReferences?: unknown, preserveLayout = false): SlidesEditResult {
   if (!Array.isArray(edits) || !edits.length) throw new SlidesEditError('"edits" must be a non-empty list.');
   if (edits.length > 200) throw new SlidesEditError('At most 200 edits per call.');
-  if (preserveLayout && edits.some(edit => !CONTENT_EDITS.has(edit?.type))) {
+  const linked = edits.some(edit => edit?.type === SlidesEditType.SetMetric);
+  let batch = edits;
+  let linkedChanges: MetricEdit[] | undefined;
+  if (linked) {
+    const [request] = edits;
+    if (edits.length !== 1 || Object.keys(request).some(key => !['type', 'metricKey', 'expectedValue', 'value'].includes(key))) {
+      throw new SlidesEditError('Send a linked update alone, without a shape or slide restriction.');
+    }
+    const read = new EditReader(request);
+    const preview = previewSlideMetrics(pkg, readSlides(pkg), {
+      key: read.text('metricKey')!, value: read.number('value')!, expectedValue: read.number('expectedValue')!,
+    });
+    if (!preview?.changes.length) throw new SlidesEditError('No matching linked metric changed.');
+    if (preview.risks?.length) {
+      const first = preview.risks[0];
+      throw new SlidesEditError('Slide ' + first.slide + ' has a fixed conclusion (' + first.code +
+        ') that may no longer hold. Revise the wording and its metric links together on a copy.');
+    }
+    linkedChanges = preview.changes;
+    batch = linkedChanges.map(item => item.edit);
+  }
+  if (preserveLayout && batch.some(edit => !CONTENT_EDITS.has(edit?.type))) {
     throw new SlidesEditError('Layout-preserving edits can change only text, notes, table cells and chart points. Keep the existing shapes. For a requested structural or formatting change, pass preserveLayout:false.');
   }
-  const reviewNumbers = edits.some(edit => edit?.type === SlidesEditType.SetChartValue || edit?.type === SlidesEditType.SetText
+  // A linked change has exact, value-checked targets. Unrelated equal literals are not references.
+  const reviewNumbers = !linked && batch.some(edit => edit?.type === SlidesEditType.SetChartValue || edit?.type === SlidesEditType.SetText
     || edit?.type === SlidesEditType.ReplaceText || edit?.type === SlidesEditType.SetTableCell);
   const before = reviewNumbers ? numericReferences(pkg) : undefined;
   const touched: Touched[] = [];
-  edits.forEach((raw: unknown, index) => {
+  batch.forEach((raw: unknown, index) => {
     if (!raw || typeof raw !== 'object') throw new SlidesEditError(`Edit ${index + 1} is not an object.`);
     let edit = raw as SlidesAgentEdit;
     try {
@@ -514,13 +544,19 @@ export function applySlidesEdits(pkg: SlidesPackage, edits: unknown, keepReferen
         if (edit.shape !== undefined && String(edit.shape) !== String(edit.shapeId)) throw new SlidesEditError('Conflicting shape and shapeId.');
         edit = { ...edit, shape: edit.shapeId };
       }
-      applyEdit(pkg, edit, touched);
+      applyEdit(pkg, edit, touched, linkedChanges?.[index]);
     } catch (error) {
       if (error instanceof SlidesEditError) throw new SlidesEditError(`Edit ${index + 1} (${String(edit.type)}): ${error.message}`, error.code);
       throw error;
     }
   });
   if (before) reviewNumericChanges(before, numericReferences(pkg), keepReferences);
+  if (linked) {
+    const check = previewSlideMetrics(pkg, readSlides(pkg));
+    if (check?.inputs.find(item => item.key === edits[0].metricKey)?.value !== edits[0].value) {
+      throw new SlidesEditError('Linked update did not round-trip at the requested precision.');
+    }
+  }
   const positions = new Map(slideRefs(pkg).map(ref => [ref.id, ref.index + 1]));
   const changed: SlidesEditResult['changed'] = [];
   for (const item of touched) {
@@ -531,5 +567,5 @@ export function applySlidesEdits(pkg: SlidesPackage, edits: unknown, keepReferen
   // Show the last change; on its slide, select the shape changed last.
   const last = changed[changed.length - 1];
   const focus = last && (last.shape ? last : [...changed].reverse().find(item => item.slide === last.slide && item.shape) ?? last);
-  return { applied: edits.length, changed, ...(focus ? { focus } : {}) };
+  return { applied: batch.length, changed, ...(focus ? { focus } : {}) };
 }

@@ -7,6 +7,7 @@ import { pipeline } from 'stream/promises';
 
 import {
   APP_UPDATE_ELEVATION_DECLINED_ERROR,
+  AppUpdateInstallStage,
   type AppUpdateSource,
 } from '../../shared/appUpdate/constants';
 import { APP_UPDATE_DOWNLOAD_DIR_NAME } from '../appConstants';
@@ -288,6 +289,8 @@ export async function downloadUpdate(
 export interface InstallUpdateOptions {
   /** Windows only: forward /NoDefenderExclusion to the installer (enterprise opt-out). */
   noDefenderExclusion?: boolean;
+  /** Optional callback invoked as the platform installer advances through stages. */
+  onStageChange?: (stage: AppUpdateInstallStage) => void;
 }
 
 export async function installUpdate(
@@ -312,7 +315,7 @@ export async function installUpdate(
   }
 
   if (process.platform === 'darwin') {
-    return installMacDmg(filePath);
+    return installMacDmg(filePath, options?.onStageChange);
   }
   if (process.platform === 'win32') {
     return installWindowsNsis(filePath, options);
@@ -787,12 +790,16 @@ async function swapInstallMacApp(sourceApp: string, targetApp: string): Promise<
   }
 }
 
-async function installMacDmg(dmgPath: string): Promise<void> {
+async function installMacDmg(
+  dmgPath: string,
+  onStageChange?: (stage: AppUpdateInstallStage) => void,
+): Promise<void> {
   let mountPoint: string | null = null;
   let attachedDevEntries: string[] = [];
   let explicitMountDir: string | null = null;
 
   try {
+    onStageChange?.(AppUpdateInstallStage.Installing);
     console.log('[AppUpdate] Mounting DMG...');
     let attach = await attachDmg(dmgPath);
     attachedDevEntries = attach.devEntries;
@@ -856,6 +863,7 @@ async function installMacDmg(dmgPath: string): Promise<void> {
     console.log(`[AppUpdate] Target app: ${targetApp}`);
 
     await swapInstallMacApp(sourceApp, targetApp);
+    onStageChange?.(AppUpdateInstallStage.Relaunching);
 
     // Detach DMG (timeout 30s)
     try {
@@ -1105,6 +1113,7 @@ async function installWindowsNsis(
   // process itself is named lobsterai-update-*, so it is not affected by that
   // kill.
   console.log(`[AppUpdate] Launching Windows installer in update mode: ${exePath}`);
+  options?.onStageChange?.(AppUpdateInstallStage.Installing);
   const extraArgs = options?.noDefenderExclusion === true
     ? [WINDOWS_NO_DEFENDER_EXCLUSION_ARG]
     : [];
@@ -1138,6 +1147,7 @@ async function installWindowsNsis(
     console.log(
       `[AppUpdate] Installer launched, invocation_source=app-update launcher_fallback=${WindowsInstallerLauncherFallback.None} updated_flag=true ui_mode=interactive`,
     );
+    options?.onStageChange?.(AppUpdateInstallStage.Relaunching);
     quitAppWithoutConfirmation('Windows update install');
     return;
   }
@@ -1170,5 +1180,6 @@ async function installWindowsNsis(
   }
 
   console.log('[AppUpdate] Installer launched interactively, quitting app');
+  options?.onStageChange?.(AppUpdateInstallStage.Relaunching);
   quitAppWithoutConfirmation('Windows update installer wizard');
 }

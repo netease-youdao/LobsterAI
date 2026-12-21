@@ -59,6 +59,7 @@ struct ScheduleUIHost: View {
                     disconnected = false
                 }.padding().background(.regularMaterial)
             }
+            CloudSharingPresenter(cloud: cloud, entryVisible: false)
         }
         .overlay(alignment: .topTrailing) {
             if canPublish && store.results && store.feed.loaded {

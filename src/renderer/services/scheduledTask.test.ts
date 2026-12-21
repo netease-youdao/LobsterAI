@@ -128,4 +128,32 @@ describe('ScheduledTaskService account-scoped writes', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(window.dispatchEvent).not.toHaveBeenCalled();
   });
+
+  test('preserves deferredVacuum when cleanStorage reports a deferred VACUUM', async () => {
+    const summary = {
+      databaseBytes: 100 * 1024 * 1024,
+      reclaimableDbBytes: 2 * 1024 * 1024,
+      scheduledMessagesBytes: 0,
+      duplicateArchiveCount: 0,
+      duplicateArchiveBytes: 0,
+      orphanSessionCount: 0,
+      orphanSessionBytes: 0,
+      prunableRunsCount: 0,
+      expiredOneShotCount: 0,
+      cleanableBytes: 0,
+      pendingVacuum: true,
+    };
+    stubScheduledTaskApi({
+      cleanStorage: vi.fn(async () => ({
+        success: true,
+        vacuumed: false,
+        deferredVacuum: true,
+        bytesReclaimed: 0,
+        summary,
+      })),
+    });
+    const service = new ScheduledTaskService();
+    const result = await service.cleanStorage();
+    expect(result).toMatchObject({ vacuumed: false, deferredVacuum: true, bytesReclaimed: 0, summary });
+  });
 });

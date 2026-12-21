@@ -18,6 +18,14 @@ class RemoteCachePolicyTest {
         assertTrue(RemoteCachePolicy.accessRevoked(RemoteApiException(403, 47002, "denied")))
     }
 
+    @Test fun malformedTimeoutKeepsCommandReconciliationAndCachePolicies() {
+        for (status in listOf(408, 504)) {
+            val error = RemoteTimeoutResponseException(status, IllegalArgumentException("Missing envelope"))
+            assertTrue(RemoteCommandSubmissionPolicy.shouldReconcile(error))
+            assertFalse(RemoteCachePolicy.mayShowAfter(error))
+        }
+    }
+
     @Test fun projectionUpgradeOnlyDeletesThePreviousDistinctCacheScope() {
         assertEquals("scope-v4", RemoteCacheMigrationPolicy.staleScope("scope-v4", "scope-v5"))
         assertNull(RemoteCacheMigrationPolicy.staleScope("scope-v5", "scope-v5"))

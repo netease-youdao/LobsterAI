@@ -5,6 +5,15 @@ const SESSION_SUMMARY_BYTES = 8 * 1024;
 // The server fills in the device ID. Reserving its maximum even after binding keeps a sealed revision stable.
 const MAX_REMOTE_ID = 'x'.repeat(64);
 
+// Wire-only prefixes, also decoded by the iOS and Android session-summary readers.
+export const SessionTitlePrefix = { Fork: '⑂·', Literal: '⑂=' } as const;
+
+export function syncedSessionTitle(title: string, isForked: boolean): string {
+  const prefix = isForked ? SessionTitlePrefix.Fork
+    : Object.values(SessionTitlePrefix).some(marker => title.startsWith(marker)) ? SessionTitlePrefix.Literal : '';
+  return prefix + trimTrailingUnsafeReplyText(title.slice(0, 128 - prefix.length));
+}
+
 export function fitExpertSessionPreview<T extends { sessionId?: string; preview: string; agent?: { icon: string | null } | null }>(summary: T): T {
   const icon = summary.agent?.icon;
   if (!icon || (icon !== RemoteExpertAvatar.Default && !isRemoteExpertImageKey(icon))) return summary;

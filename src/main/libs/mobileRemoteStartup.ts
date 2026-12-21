@@ -80,8 +80,8 @@ export function resolveCloudSyncStartupPreference(
 }
 
 /** An existing bridge may need to deliver a persisted disable even though new startup would be skipped. */
-export function resumeMobileRemoteOnWake(ready: boolean, bridge: { start(): void } | null, startEnabled: () => void): void {
+export function resumeMobileRemoteOnWake(ready: boolean, bridge: { start(onWake?: boolean): void } | null, startEnabled: () => void): void {
   if (!ready) return;
-  if (bridge) bridge.start();
+  if (bridge) bridge.start(true);
   else startEnabled();
 }

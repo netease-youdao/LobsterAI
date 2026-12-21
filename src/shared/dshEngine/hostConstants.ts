@@ -51,9 +51,12 @@ export const HTML_RENDER_LIMITS = {
   DefaultTimeoutMs: 60_000,
 } as const;
 export const DSH_DELEGATE_AGENT_TOOL = 'delegate_agent';
+export const DSH_DELIVER_FILE_TOOL = 'lobster_deliver_file' as const;
+export const DSH_ARTIFACTS_DIR_ENV = 'DSH_ARTIFACTS_DIR' as const;
 export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
+export const DSH_BRIDGE_DELIVERY_WITNESS_PATH = '/dsh-bridge/delivery-witness';
 
 export const RetainedImPlatform = {
   Feishu: 'feishu',
@@ -128,6 +131,8 @@ export type DshMcpTransport = typeof DshMcpTransport[keyof typeof DshMcpTranspor
 export const DshOpsAction = {
   Health: 'health',
   SyncProviders: 'syncProviders',
+  ListCatalogModels: 'listCatalogModels',
+  TestProviderConnection: 'testProviderConnection',
   SyncMcpServers: 'syncMcpServers',
   SyncSkillsPolicy: 'syncSkillsPolicy',
   SyncMemoryPolicy: 'syncMemoryPolicy',
@@ -137,12 +142,18 @@ export const DshOpsAction = {
   ApplyModelOperation: 'applyModelOperation',
   InspectModelOperation: 'inspectModelOperation',
   InspectRemoteTurn: 'inspectRemoteTurn',
+  InspectUserTerminal: 'inspectUserTerminal',
+  InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
+  RecoverDesktopSteers: 'recoverDesktopSteers',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',
+  PluginToolChoices: 'pluginToolChoices',
+  WorkbenchModelSource: 'workbenchModelSource',
+  PluginRecoveryIdle: 'pluginRecoveryIdle',
   BindSessionContext: 'bindSessionContext',
   DeleteSessionFiles: 'deleteSessionFiles',
   SyncHostTools: 'syncHostTools',
@@ -153,6 +164,49 @@ export const DshOpsAction = {
   ReapIdleSessions: 'reapIdleSessions',
 } as const;
 export type DshOpsAction = typeof DshOpsAction[keyof typeof DshOpsAction];
+
+export const DshSessionIdleReason = {
+  InvalidPayload: 'invalid_payload',
+  LocalActive: 'local_active',
+  NoNativeSession: 'no_native_session',
+  AgentActive: 'agent_active',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  OwnedElsewhere: 'owned_elsewhere',
+  JournalInvalid: 'journal_invalid',
+  InboxPending: 'inbox_pending',
+  JobPending: 'job_pending',
+  ExternalChild: 'external_child',
+  ChildrenActive: 'children_active',
+  OpenTurn: 'open_turn',
+  ColdOrphanedTurn: 'cold_orphaned_turn',
+  SessionEmpty: 'session_empty',
+  JournalIdle: 'journal_idle',
+} as const;
+export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshSessionIdleReason];
+
+export const DshStepContextSource = {
+  CuaActivity: 'cua-activity',
+  PtcMode: 'ptc-mode',
+} as const;
+export type DshStepContextSource = typeof DshStepContextSource[keyof typeof DshStepContextSource];
+
+export const DshRemoteTurnUnknownReason = {
+  InvalidPayload: 'invalid_payload',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  RevisionChanged: 'revision_changed',
+  JournalInvalid: 'journal_invalid',
+  SubagentActivationAmbiguous: 'subagent_activation_ambiguous',
+  NotAccepted: 'not_accepted',
+  ForeignInput: 'foreign_input',
+  AmbiguousChildren: 'ambiguous_children',
+  SharedTurnUnowned: 'shared_turn_unowned',
+  UnrecognizedEndReason: 'unrecognized_end_reason',
+  ColdRunning: 'cold_running',
+  ColdQueued: 'cold_queued',
+} as const;
+export type DshRemoteTurnUnknownReason = typeof DshRemoteTurnUnknownReason[keyof typeof DshRemoteTurnUnknownReason];
 
 export const DshChannelsAction = {
   ListStatus: 'listStatus',
@@ -185,6 +239,7 @@ export const DEFAULT_DSH_PERMISSION_PRESET: DshPermissionPreset = DshPermissionP
 export const DEFAULT_DSH_AGENT_PRESET_ID = 'lobsterai';
 export const DSH_BUILTIN_DEVELOPER_AGENT_PRESET_IDS = [
   'standard',
+  'chat',
   'ptc',
   'minimal',
   'cordis',
@@ -289,6 +344,16 @@ export const DshPluginUpdateKind = {
 export type DshPluginUpdateKind =
   typeof DshPluginUpdateKind[keyof typeof DshPluginUpdateKind];
 
+export const DshPluginHealth = {
+  Running: 'running',
+  Starting: 'starting',
+  Partial: 'partial',
+  Failed: 'failed',
+  Unverified: 'unverified',
+  Disabled: 'disabled',
+} as const;
+export type DshPluginHealth = typeof DshPluginHealth[keyof typeof DshPluginHealth];
+
 export const DshPluginAvailability = {
   Installation: 'installation',
   Profile: 'profile',
@@ -327,7 +392,9 @@ export const DshHostIpc = {
   GetWebUrl: 'dshHost:getWebUrl',
   OpenEcosystemView: 'dshHost:openEcosystemView',
   CloseEcosystemView: 'dshHost:closeEcosystemView',
+  PluginRecovery: 'dshHost:pluginRecovery',
   ListPlugins: 'dshHost:listPlugins',
+  ListDesktopPlugins: 'dshHost:listDesktopPlugins',
   ListPluginModels: 'dshHost:listPluginModels',
   ListAgentPresets: 'dshHost:listAgentPresets',
   ListPluginSkills: 'dshHost:listPluginSkills',

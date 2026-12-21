@@ -3,15 +3,15 @@
  * Evergreen DSH upgrade & privacy verification gate (`npm run dsh:upgrade-check`).
  *
  * Verifies against `vendor/dsh-runtime/current` + `dsh-bundles/lobsterai-host`:
- * 1. Pruned heavy native binaries remain absent while 0.2.2-rc.5+ ecosystem
+ * 1. Pruned heavy native binaries remain absent while required ecosystem
  *    packages are present.
  * 2. `--dump-config` confirms every DeepSeek telemetry/account row + pruned
- *    office-kit + web-deepseek-api is `disabled: true`, and all 5 LobsterAI
+ *    office-kit + web-deepseek-api is `disabled: true`, and core LobsterAI
  *    Cordis plugins are mounted.
  * 3. Live boot of the isolated App-Owned Profile succeeds, authenticates via
  *    `/connect?token=...&interactions=answer`, passes `/api/lobsterai/ops`
  *    health/syncProviders/syncSkillsPolicy/bindSessionContext/syncHostTools,
- *    and exposes synced models through Typert `session.modelCatalog`.
+ *    and exposes synced models through Typert `models.catalog`.
  */
 
 'use strict';
@@ -22,6 +22,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
+const { DSH_NODE_EXEC_ARGV } = require('../src/main/libs/dsh/dshNodeArgs.ts');
 
 const ROOT = path.resolve(__dirname, '..');
 const RUNTIME_DIR = path.join(ROOT, 'vendor', 'dsh-runtime', 'current');
@@ -41,9 +42,13 @@ const REQUIRED_DISABLED_IDS = [
   'skill-office',
   'harness-dev-context',
   'deliverable-file-references',
+  'ui-deliverables',
+  'workspace-changes',
   'schedule',
+  'ui-schedule',
   'session-title-llm',
   'mcp-resources',
+  'ui-cua',
   'web-search-deepseek',
   'web-deepseek-api',
 ];
@@ -57,6 +62,8 @@ const REQUIRED_LOBSTER_PLUGIN_IDS = [
   'lobster-agent-delegation',
   'lobster-approval-guard',
   'lobster-ops-rpc',
+  'lobster-embed-shell',
+  'lobster-workbench',
 ];
 
 const REQUIRED_ECOSYSTEM_PACKAGES = [
@@ -87,6 +94,14 @@ function checkRuntimePackages() {
     fail(`DSH runtime binary not found at ${DSH_BIN}. Run scripts/build-dsh-runtime.cjs first.`);
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(RUNTIME_DIR, 'package.json'), 'utf8'));
+  const desktop = require('../package.json');
+  if (pkg.name !== desktop.dsh.npm || pkg.version !== desktop.dsh.version) {
+    fail(`Expected ${desktop.dsh.npm}@${desktop.dsh.version}, found ${pkg.name}@${pkg.version}. Run npm run dsh:runtime:host.`);
+  }
+  const electron = desktop.devDependencies.electron;
+  if (require('../electron-builder.json').electronVersion !== electron || require('electron/package.json').version !== electron) {
+    fail(`Development and packaging must use the same Electron ${electron} for DSH's embedded Node runtime.`);
+  }
   log(`Runtime version: ${pkg.version}`);
 
   for (const dep of REQUIRED_ECOSYSTEM_PACKAGES) {
@@ -110,7 +125,27 @@ function checkRuntimePackages() {
       fail(`Heavy pruned package unexpectedly present: ${full}`);
     }
   }
-  log('Runtime package inventory & pruning checks passed.');
+  for (const [pkg, markers] of Object.entries({
+    'dsh-llm-retry': ['ctx.bail("lobsterai/gateway-retry-policy", policy, failure)'],
+    'dsh-app-boot': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
+    'dsh-config-editor': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)', 'flush: !!lobsterProfile'],
+    'dsh-credentials-local': ['await recoverCredentialLock(this.spec.filename)', 'async lobsterReadCommittedRecord(key)', 'lobsterHasManagedCredentials()'],
+    'dsh-host-authentication-token': ['await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)', 'ctx.credentials.lobsterHasManagedCredentials()'],
+    'dsh-client-remote-connection': ['await credentials.lobsterReadCommittedRecord(RECORD_KEY)', 'ctx.credentials.lobsterHasManagedCredentials()'],
+    'dsh-host-plugin-inventory': ['"pluginInventory"', 'readPluginInventory'],
+    'dsh-tools': ['lobsterOwner: this.ctx.fiber?.entry?.options?.name', 'lobsterRegistration(name, scope) {'],
+    'dsh-api-session-controller': [
+      'LOBSTER_REQUEST_ID_CONFLICT', 'source.lobsterIntent',
+      'if (!process.env.LOBSTERAI_DSH_BRIDGE_URL) this.ctx.agentDefaultModel.saveSelection(selected)',
+    ],
+  })) {
+    const code = fs.readFileSync(path.join(deepseekDir, pkg, 'lib', 'index.js'), 'utf8');
+    for (const marker of markers) {
+      if (!code.includes(marker)) fail(`Missing desktop runtime patch in ${pkg}: ${marker}`);
+    }
+  }
+  log('Runtime package inventory, credential locks, plugin compatibility & pruning checks passed.');
 }
 
 function createTempProfile() {
@@ -175,7 +210,7 @@ function checkDumpConfig(env) {
   log('Running dsh --profile lobsterai --dump-config ...');
   const res = spawnSync(
     process.execPath,
-    ['--expose-internals', DSH_BIN, '--profile', 'lobsterai', '--dump-config'],
+    [...DSH_NODE_EXEC_ARGV, DSH_BIN, '--profile', 'lobsterai', '--dump-config'],
     {
       env,
       encoding: 'utf8',
@@ -252,6 +287,29 @@ function checkDumpConfig(env) {
     fail('Expected edit progress protection in the active LobsterAI agent preset');
   }
 
+  for (const [id, pkg] of [
+    ['command-goal', '@deepseek-ai/dsh-command-goal'],
+    ['tool-goal', '@deepseek-ai/dsh-tool-goal'],
+  ]) {
+    const row = lobsterPreset.config?.plugins?.find(plugin => plugin.id === id);
+    if (row?.name !== pkg || row.disabled === true) {
+      fail(`Expected ${id} (${pkg}) to be enabled in the active LobsterAI agent preset`);
+    }
+  }
+  const planningGroup = lobsterPreset.config?.plugins?.find(plugin => plugin.id === 'planning');
+  const planModeRow = Array.isArray(planningGroup?.config)
+    ? planningGroup.config.find(plugin => plugin.id === 'plan-mode')
+    : undefined;
+  if (
+    !planningGroup
+    || planningGroup.disabled === true
+    || planningGroup.isolate?.planMode !== true
+    || planModeRow?.name !== '@deepseek-ai/dsh-plan-mode'
+    || planModeRow.disabled === true
+  ) {
+    fail('Expected isolated planning/plan-mode (@deepseek-ai/dsh-plan-mode) in the active LobsterAI agent preset');
+  }
+
   log(`--dump-config gate passed (${REQUIRED_DISABLED_IDS.length} disabled rows verified, ${REQUIRED_LOBSTER_PLUGIN_IDS.length} LobsterAI plugins verified, default preset=lobsterai).`);
 }
 
@@ -288,7 +346,7 @@ async function checkLiveBoot(env) {
   log('Booting live DSH App-Owned Profile on 127.0.0.1:0 ...');
   const child = spawn(
     process.execPath,
-    ['--expose-internals', DSH_BIN, '--profile', 'lobsterai', '--no-open', '--host', '127.0.0.1', '--port', '0'],
+    [...DSH_NODE_EXEC_ARGV, DSH_BIN, '--profile', 'lobsterai', '--no-open', '--host', '127.0.0.1', '--port', '0'],
     {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -396,7 +454,7 @@ async function checkLiveBoot(env) {
     }
     log('All 8 LobsterAI Cordis plugins, correlated run evidence, and owner decision receipts verified.');
 
-    // 4. Verify syncProviders hot-registers provider and exposes it via Typert session.modelCatalog.
+    // 4. Verify syncProviders hot-registers provider and exposes it via Typert models.catalog.
     const syncProv = await callOps('syncProviders', {
       providers: [
         {
@@ -421,7 +479,7 @@ async function checkLiveBoot(env) {
       throw new Error(`syncProviders failed: ${JSON.stringify(syncProv)}`);
     }
 
-    const catalogRes = await httpRequest(`${origin}/api/session/modelCatalog`, {
+    const catalogRes = await httpRequest(`${origin}/api/models/catalog`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -430,20 +488,20 @@ async function checkLiveBoot(env) {
       body: JSON.stringify({
         type: 'client-request',
         rpcId: crypto.randomUUID(),
-        method: 'session/modelCatalog',
+        method: 'models/catalog',
         payload: { args: {} },
       }),
     });
     if (catalogRes.status !== 200) {
-      throw new Error(`session.modelCatalog returned HTTP ${catalogRes.status}: ${catalogRes.body}`);
+      throw new Error(`models.catalog returned HTTP ${catalogRes.status}: ${catalogRes.body}`);
     }
     const catalogJson = JSON.parse(catalogRes.body);
     const groups = catalogJson?.result?.value?.groups || [];
     const smokeGroup = groups.find((g) => g.id === 'lobster-smoke');
     if (!smokeGroup || !smokeGroup.models?.some((m) => m.id === 'lobster-smoke-model')) {
-      throw new Error(`Synced model not visible in session.modelCatalog: ${catalogRes.body}`);
+      throw new Error(`Synced model not visible in models.catalog: ${catalogRes.body}`);
     }
-    log('syncProviders + Typert session.modelCatalog verified.');
+    log('syncProviders + Typert models.catalog verified.');
 
     // 5. Verify bindSessionContext, syncSkillsPolicy, syncHostTools.
     await callOps('bindSessionContext', {
@@ -553,6 +611,7 @@ async function main() {
   const env = {
     ...process.env,
     DSH_HOME: dshHome,
+    DSH_AGENTS_HOME: path.join(dshHome, 'agents-home'),
     DSH_TELEMETRY_DISABLED: '1',
     LOBSTERAI_WORKSPACES_DIR: workspacesDir,
     LOBSTERAI_SKILLS_DIR: skillsDir,

@@ -54,6 +54,8 @@ export interface BatchOwnershipPanelState {
   openedAfterIdentityRecovery?: boolean;
   alsoEnableRemoteControl?: boolean;
   summary?: LegacyOwnershipSummary | null;
+  /** Whether enterprise/personal modal opt-in includes unowned anonymous custom Agents. */
+  includeAnonymousAgents?: boolean;
   /** Whether the user expanded custom selection inside the modal. */
   customizing: boolean;
   selectedSessionIds: string[];
@@ -62,6 +64,10 @@ export interface BatchOwnershipPanelState {
   /** True while switching scope or loading custom selection items inline without blanking the dialog. */
   loadingItems?: boolean;
   committing: boolean;
+  /** True when the last enable/recheck attempt failed due to local remote module initialization. */
+  remoteInitializationFailed?: boolean;
+  /** True while manually rechecking local remote module initialization. */
+  recheckingRemote?: boolean;
   preview?: OwnershipBatchPreview;
   progress?: OwnershipBatchProgressEvent;
   result?: OwnershipBatchCommitResult;
@@ -96,31 +102,89 @@ const clearPreviewCache = (): void => {
   previewCache.clear();
 };
 
-const cacheKey = (scope: OwnershipBatchScope, withItems: boolean): string =>
-  `${scope}:${withItems ? 'items' : 'summary'}`;
+const cacheKey = (
+  scope: OwnershipBatchScope,
+  withItems: boolean,
+  includeAnonymousAgents?: boolean,
+): string => `${scope}:${withItems ? 'items' : 'summary'}:${includeAnonymousAgents === undefined ? 'default' : includeAnonymousAgents ? 'anon1' : 'anon0'}`;
 
-const storePreviewInCache = (preview: OwnershipBatchPreview): void => {
-  if (preview.scope !== OwnershipBatchScope.AllLegacy && preview.scope !== OwnershipBatchScope.Recent30Days) {
+const isCacheableScope = (scope: OwnershipBatchScope): boolean =>
+  scope === OwnershipBatchScope.AllLegacy
+  || scope === OwnershipBatchScope.Recent7Days
+  || scope === OwnershipBatchScope.Recent30Days;
+
+export function resolveDefaultSyncAgentCount(
+  summary: LegacyOwnershipSummary | null | undefined,
+  includeAnonymousAgents?: boolean,
+): number {
+  if (!summary) return 0;
+  const includeAnon = includeAnonymousAgents ?? !summary.isEnterpriseScope;
+  if (includeAnon) {
+    return summary.syncableAgentCount ?? summary.unassociatedAgentCount ?? 0;
+  }
+  if (summary.syncableLocalOnlyOwnedAgentCount !== undefined) {
+    return summary.syncableLocalOnlyOwnedAgentCount;
+  }
+  return summary.localOnlyOwnedAgentCount ?? 0;
+}
+
+export function resolveDefaultBatchScope(summary: LegacyOwnershipSummary | null | undefined): {
+  scope: OwnershipBatchScope;
+  customizing: boolean;
+} {
+  if (!summary) return { scope: OwnershipBatchScope.Recent7Days, customizing: false };
+  const recent7d = summary.recent7DaysSessionCount;
+  if (recent7d === undefined || recent7d > 0) {
+    return { scope: OwnershipBatchScope.Recent7Days, customizing: false };
+  }
+  if (summary.recent30DaysSessionCount > 0) {
+    return { scope: OwnershipBatchScope.Recent30Days, customizing: false };
+  }
+  if (resolveDefaultSyncAgentCount(summary) > 0) {
+    return { scope: OwnershipBatchScope.Recent7Days, customizing: false };
+  }
+  return { scope: OwnershipBatchScope.AllLegacy, customizing: true };
+}
+
+const resolveAnonymousOverride = (
+  scope: OwnershipBatchScope,
+  summary: LegacyOwnershipSummary | null | undefined,
+  includeAnonymousAgents: boolean | undefined,
+): boolean | undefined => {
+  if (scope !== OwnershipBatchScope.Recent7Days && scope !== OwnershipBatchScope.Recent30Days) {
+    return undefined;
+  }
+  const defaultValue = !(summary?.isEnterpriseScope ?? false);
+  if (includeAnonymousAgents === undefined || includeAnonymousAgents === defaultValue) {
+    return undefined;
+  }
+  return includeAnonymousAgents;
+};
+
+const storePreviewInCache = (preview: OwnershipBatchPreview, includeAnonymousAgents?: boolean): void => {
+  if (!isCacheableScope(preview.scope)) {
     return;
   }
   const hasItems = Array.isArray(preview.groups);
-  previewCache.set(cacheKey(preview.scope, hasItems), preview);
+  previewCache.set(cacheKey(preview.scope, hasItems, includeAnonymousAgents), preview);
   if (hasItems) {
-    previewCache.set(cacheKey(preview.scope, false), preview);
+    previewCache.set(cacheKey(preview.scope, false, includeAnonymousAgents), preview);
   }
 };
 
 const readPreviewFromCache = (
   scope: OwnershipBatchScope,
   requireItems: boolean,
+  includeAnonymousAgents?: boolean,
 ): OwnershipBatchPreview | null => {
-  if (scope !== OwnershipBatchScope.AllLegacy && scope !== OwnershipBatchScope.Recent30Days) {
+  if (!isCacheableScope(scope)) {
     return null;
   }
   const minExpiry = Date.now() + PREVIEW_CACHE_MIN_TTL_MS;
   const candidate = requireItems
-    ? previewCache.get(cacheKey(scope, true))
-    : (previewCache.get(cacheKey(scope, true)) ?? previewCache.get(cacheKey(scope, false)));
+    ? previewCache.get(cacheKey(scope, true, includeAnonymousAgents))
+    : (previewCache.get(cacheKey(scope, true, includeAnonymousAgents))
+      ?? previewCache.get(cacheKey(scope, false, includeAnonymousAgents)));
   if (!candidate || candidate.expiresAt <= minExpiry) return null;
   if (requireItems && !Array.isArray(candidate.groups)) return null;
   return candidate;
@@ -136,6 +200,11 @@ function toErrorCode(error: unknown): string {
     return error.message;
   }
   return OwnershipErrorCode.NotAvailable;
+}
+
+function isRemoteInitializationFailed(): boolean {
+  const { state, error } = remoteSettingsService.getSnapshot();
+  return error !== RemoteSettingsError.AccountNotReady && Boolean(state?.initializationFailure);
 }
 
 function enableError(): BatchOwnershipPanelState['error'] {
@@ -246,8 +315,13 @@ export const ownershipBatchService = {
     customizing?: boolean;
     alsoEnableRemoteControl?: boolean;
   }): Promise<void> {
-    const scope = options.scope ?? OwnershipBatchScope.AllLegacy;
-    const customizing = Boolean(options.customizing);
+    const summary = summarySnapshot.summary;
+    const resolvedDefault = options.scope === undefined
+      ? resolveDefaultBatchScope(summary)
+      : { scope: options.scope, customizing: Boolean(options.customizing) };
+    const scope = resolvedDefault.scope;
+    const customizing = options.customizing !== undefined ? Boolean(options.customizing) : resolvedDefault.customizing;
+    const includeAnonymousAgents = !(summary?.isEnterpriseScope ?? false);
     const reqSeq = ++sequence;
     const gen = currentGeneration();
     clearPreviewCache();
@@ -258,6 +332,8 @@ export const ownershipBatchService = {
       initialSessionIds: options.sessionIds,
       openedAfterIdentityRecovery: remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly,
       alsoEnableRemoteControl: options.alsoEnableRemoteControl,
+      summary,
+      includeAnonymousAgents,
       customizing,
       selectedSessionIds: options.sessionIds ? [...options.sessionIds] : [],
       selectedAgentIds: [],
@@ -268,15 +344,17 @@ export const ownershipBatchService = {
     notifyPanel();
 
     try {
+      const anonymousOverride = resolveAnonymousOverride(scope, summary, includeAnonymousAgents);
       const request: OwnershipBatchPreviewRequest = {
         scope,
         ...(options.agentId ? { agentId: options.agentId } : {}),
         ...(options.sessionIds ? { sessionIds: options.sessionIds } : {}),
+        ...(anonymousOverride !== undefined ? { includeAnonymousAgents: anonymousOverride } : {}),
         includeItems: customizing,
       };
       const preview = unwrap(await window.electron.ownership.previewBatch(request));
       if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
-      storePreviewInCache(preview);
+      storePreviewInCache(preview, anonymousOverride);
       const defaults = scope === OwnershipBatchScope.Selected
         && Boolean(options.sessionIds?.length)
         && Array.isArray(preview.groups)
@@ -284,6 +362,7 @@ export const ownershipBatchService = {
         : { sessionIds: panel.selectedSessionIds, agentIds: panel.selectedAgentIds };
       panel = {
         ...panel,
+        includeAnonymousAgents: summary ? panel.includeAnonymousAgents : !preview.isEnterpriseScope,
         loading: false,
         loadingItems: false,
         preview,
@@ -328,12 +407,13 @@ export const ownershipBatchService = {
     }
 
     clearPreviewCache();
+    const initialSelection = resolveDefaultBatchScope(summary);
     let preview: OwnershipBatchPreview | undefined;
     let error: string | undefined;
     try {
       preview = unwrap(await window.electron.ownership.previewBatch({
-        scope: OwnershipBatchScope.AllLegacy,
-        includeItems: false,
+        scope: initialSelection.scope,
+        includeItems: initialSelection.customizing,
       }));
       storePreviewInCache(preview);
       if (!preview.eligible) error = preview.reason;
@@ -348,11 +428,12 @@ export const ownershipBatchService = {
     options.onBeforeOpenModal?.();
     panel = {
       mode: LegacyBatchModalMode.EnableCloudSync,
-      scope: OwnershipBatchScope.AllLegacy,
+      scope: initialSelection.scope,
       alsoEnableRemoteControl: true,
       openedAfterIdentityRecovery: remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly,
       summary,
-      customizing: false,
+      includeAnonymousAgents: !(summary?.isEnterpriseScope ?? false),
+      customizing: initialSelection.customizing,
       selectedSessionIds: [],
       selectedAgentIds: [],
       loading: false,
@@ -382,16 +463,18 @@ export const ownershipBatchService = {
       const summary = await this.refreshSummary({ force: true });
       if (reqSeq !== sequence || gen !== currentGeneration()) return false;
       if (hasUndecidedLegacyHistory(summary)) {
+        const initialSelection = resolveDefaultBatchScope(summary);
         await this.openBatch({
           mode: LegacyBatchModalMode.EnableCloudSync,
-          scope: OwnershipBatchScope.AllLegacy,
+          scope: initialSelection.scope,
+          customizing: initialSelection.customizing,
           alsoEnableRemoteControl: options.alsoEnableRemoteControl,
         });
         return false;
       }
       panel = {
         mode: LegacyBatchModalMode.ConfirmEnableBoth,
-        scope: OwnershipBatchScope.AllLegacy,
+        scope: OwnershipBatchScope.Recent7Days,
         alsoEnableRemoteControl: Boolean(options.alsoEnableRemoteControl),
         summary,
         customizing: false,
@@ -408,9 +491,11 @@ export const ownershipBatchService = {
     const summary = await this.refreshSummary({ force: true });
     if (gen !== currentGeneration()) return false;
     if (hasUndecidedLegacyHistory(summary)) {
+      const initialSelection = resolveDefaultBatchScope(summary);
       await this.openBatch({
         mode: LegacyBatchModalMode.EnableCloudSync,
-        scope: OwnershipBatchScope.AllLegacy,
+        scope: initialSelection.scope,
+        customizing: initialSelection.customizing,
         alsoEnableRemoteControl: options.alsoEnableRemoteControl,
       });
       return false;
@@ -433,20 +518,26 @@ export const ownershipBatchService = {
       || current.mode !== LegacyBatchModalMode.ConfirmEnableBoth
       || current.committing
       || current.loading
+      || current.recheckingRemote
     ) {
       return false;
     }
     const gen = currentGeneration();
     const reqSeq = sequence;
 
-    panel = { ...current, committing: true, error: undefined };
+    panel = { ...current, committing: true, error: undefined, remoteInitializationFailed: false };
     notifyPanel();
 
     try {
       const saved = await submitEnableSettings(gen, current.alsoEnableRemoteControl);
       if (reqSeq !== sequence || gen !== currentGeneration()) return false;
       if (!saved) {
-        panel = { ...current, committing: false, error: enableError() };
+        panel = {
+          ...current,
+          committing: false,
+          error: enableError(),
+          remoteInitializationFailed: isRemoteInitializationFailed(),
+        };
         notifyPanel();
         return false;
       }
@@ -466,8 +557,10 @@ export const ownershipBatchService = {
 
   async switchScope(scope: OwnershipBatchScope, customizing = false): Promise<void> {
     const current = panel;
-    if (!current || current.committing) return;
+    if (!current || current.committing || current.recheckingRemote) return;
     const needsItems = customizing;
+    const summary = current.summary ?? summarySnapshot.summary;
+    const anonymousOverride = resolveAnonymousOverride(scope, summary, current.includeAnonymousAgents);
     if (
       !current.loading
       && !current.loadingItems
@@ -478,7 +571,7 @@ export const ownershipBatchService = {
       return;
     }
 
-    const cached = readPreviewFromCache(scope, needsItems);
+    const cached = readPreviewFromCache(scope, needsItems, anonymousOverride);
     if (cached) {
       panel = {
         ...current,
@@ -486,6 +579,7 @@ export const ownershipBatchService = {
         customizing,
         loading: false,
         loadingItems: false,
+        remoteInitializationFailed: false,
         preview: cached,
         error: cached.eligible ? undefined : cached.reason,
       };
@@ -502,6 +596,7 @@ export const ownershipBatchService = {
       customizing,
       loading: !keepVisible,
       loadingItems: keepVisible,
+      remoteInitializationFailed: false,
       error: undefined,
     };
     notifyPanel();
@@ -513,11 +608,80 @@ export const ownershipBatchService = {
         ...(scope === OwnershipBatchScope.Selected && current.initialSessionIds
           ? { sessionIds: current.initialSessionIds }
           : {}),
+        ...(anonymousOverride !== undefined ? { includeAnonymousAgents: anonymousOverride } : {}),
         includeItems: needsItems,
       };
       const preview = unwrap(await window.electron.ownership.previewBatch(request));
       if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
-      storePreviewInCache(preview);
+      storePreviewInCache(preview, anonymousOverride);
+      panel = {
+        ...panel,
+        loading: false,
+        loadingItems: false,
+        preview,
+        error: preview.eligible ? undefined : preview.reason,
+      };
+    } catch (error) {
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
+      panel = { ...panel, loading: false, loadingItems: false, error: toErrorCode(error) };
+    }
+    notifyPanel();
+  },
+
+  async setIncludeAnonymousAgents(includeAnonymousAgents: boolean): Promise<void> {
+    const current = panel;
+    if (!current || current.committing || current.recheckingRemote || current.mode === LegacyBatchModalMode.ConfirmEnableBoth) {
+      return;
+    }
+    if (Boolean(current.includeAnonymousAgents) === includeAnonymousAgents) return;
+
+    const summary = current.summary ?? summarySnapshot.summary;
+    const scope = current.scope;
+    const needsRefresh = !current.customizing
+      && (scope === OwnershipBatchScope.Recent7Days || scope === OwnershipBatchScope.Recent30Days);
+    if (!needsRefresh) {
+      panel = { ...current, includeAnonymousAgents };
+      notifyPanel();
+      return;
+    }
+
+    const anonymousOverride = resolveAnonymousOverride(scope, summary, includeAnonymousAgents);
+    const cached = readPreviewFromCache(scope, false, anonymousOverride);
+    if (cached) {
+      panel = {
+        ...current,
+        includeAnonymousAgents,
+        loading: false,
+        loadingItems: false,
+        remoteInitializationFailed: false,
+        preview: cached,
+        error: cached.eligible ? undefined : cached.reason,
+      };
+      notifyPanel();
+      return;
+    }
+
+    const reqSeq = ++sequence;
+    const gen = currentGeneration();
+    const keepVisible = Boolean(current.preview);
+    panel = {
+      ...current,
+      includeAnonymousAgents,
+      loading: !keepVisible,
+      loadingItems: keepVisible,
+      remoteInitializationFailed: false,
+      error: undefined,
+    };
+    notifyPanel();
+
+    try {
+      const preview = unwrap(await window.electron.ownership.previewBatch({
+        scope,
+        ...(anonymousOverride !== undefined ? { includeAnonymousAgents: anonymousOverride } : {}),
+        includeItems: false,
+      }));
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
+      storePreviewInCache(preview, anonymousOverride);
       panel = {
         ...panel,
         loading: false,
@@ -534,16 +698,19 @@ export const ownershipBatchService = {
 
   async recheckPreview(): Promise<void> {
     const current = panel;
-    if (!current || current.committing || current.loading || current.loadingItems) return;
+    if (!current || current.committing || current.loading || current.loadingItems || current.recheckingRemote) return;
     if (current.mode === LegacyBatchModalMode.ConfirmEnableBoth) return;
     const reqSeq = ++sequence;
     const gen = currentGeneration();
+    const summary = current.summary ?? summarySnapshot.summary;
+    const anonymousOverride = resolveAnonymousOverride(current.scope, summary, current.includeAnonymousAgents);
     clearPreviewCache();
     const keepVisible = Boolean(current.preview);
     panel = {
       ...current,
       loading: !keepVisible,
       loadingItems: keepVisible,
+      remoteInitializationFailed: false,
       error: undefined,
     };
     notifyPanel();
@@ -555,11 +722,12 @@ export const ownershipBatchService = {
         ...(current.scope === OwnershipBatchScope.Selected && current.initialSessionIds
           ? { sessionIds: current.initialSessionIds }
           : {}),
+        ...(anonymousOverride !== undefined ? { includeAnonymousAgents: anonymousOverride } : {}),
         includeItems: current.customizing,
       };
       const preview = unwrap(await window.electron.ownership.previewBatch(request));
       if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
-      storePreviewInCache(preview);
+      storePreviewInCache(preview, anonymousOverride);
       panel = {
         ...panel,
         loading: false,
@@ -572,6 +740,56 @@ export const ownershipBatchService = {
       panel = { ...panel, loading: false, loadingItems: false, error: toErrorCode(error) };
     }
     notifyPanel();
+  },
+
+  async recheckRemoteInitialization(): Promise<boolean> {
+    const current = panel;
+    if (!current || current.committing || current.loading || current.loadingItems || current.recheckingRemote) {
+      return false;
+    }
+    const gen = currentGeneration();
+    const reqSeq = sequence;
+    panel = { ...current, recheckingRemote: true };
+    notifyPanel();
+
+    try {
+      const snapshot = remoteSettingsService.getSnapshot();
+      if (!snapshot.state?.accountEpoch || !snapshot.state.owner) {
+        await remoteSettingsService.refresh?.();
+      }
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return false;
+      const submitted = await remoteSettingsService.submit({ retry: true });
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return false;
+      const stillFailed = isRemoteInitializationFailed();
+      if (submitted && !stillFailed) {
+        panel = {
+          ...panel,
+          recheckingRemote: false,
+          remoteInitializationFailed: false,
+          error: undefined,
+        };
+        notifyPanel();
+        return true;
+      }
+      panel = {
+        ...panel,
+        recheckingRemote: false,
+        remoteInitializationFailed: stillFailed,
+        error: enableError(),
+      };
+      notifyPanel();
+      return false;
+    } catch {
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return false;
+      panel = {
+        ...panel,
+        recheckingRemote: false,
+        remoteInitializationFailed: isRemoteInitializationFailed(),
+        error: enableError(),
+      };
+      notifyPanel();
+      return false;
+    }
   },
 
   setCustomizing(customizing: boolean): void {
@@ -652,12 +870,15 @@ export const ownershipBatchService = {
 
   async enableWithoutHistory(): Promise<void> {
     const current = panel;
-    if (!current || current.committing || current.loading) return;
+    if (!current || current.committing || current.loading || current.recheckingRemote) return;
     const gen = currentGeneration();
     const reqSeq = sequence;
-    const accountGeneration = current.preview?.accountGeneration ?? summarySnapshot.summary?.accountGeneration;
+    const summary = current.summary ?? summarySnapshot.summary;
+    const accountGeneration = current.preview?.accountGeneration ?? summary?.accountGeneration;
+    const includeAnonymousAgents = current.includeAnonymousAgents ?? !(current.preview?.isEnterpriseScope ?? summary?.isEnterpriseScope ?? false);
+    const shouldSyncAgents = resolveDefaultSyncAgentCount(summary, includeAnonymousAgents) > 0;
 
-    panel = { ...current, committing: true, error: undefined };
+    panel = { ...current, committing: true, error: undefined, remoteInitializationFailed: false };
     notifyPanel();
 
     try {
@@ -665,11 +886,57 @@ export const ownershipBatchService = {
         const saved = await submitEnableSettings(gen, current.alsoEnableRemoteControl);
         if (reqSeq !== sequence || gen !== currentGeneration()) return;
         if (!saved) {
-          panel = { ...current, committing: false, error: enableError() };
+          panel = {
+            ...current,
+            committing: false,
+            error: enableError(),
+            remoteInitializationFailed: isRemoteInitializationFailed(),
+          };
           notifyPanel();
           return;
         }
       }
+
+      const recovered = current.mode === LegacyBatchModalMode.EnableCloudSync
+        && !current.openedAfterIdentityRecovery
+        && Boolean(remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly);
+
+      let syncedAgents = false;
+      let hadSkippedOrDeferredAgents = false;
+      if (!recovered && shouldSyncAgents) {
+        try {
+          const agentsPreview = unwrap(await window.electron.ownership.previewBatch({
+            scope: OwnershipBatchScope.AgentsOnly,
+            includeAnonymousAgents,
+            includeItems: false,
+          }));
+          if (reqSeq !== sequence || gen !== currentGeneration()) return;
+          if (agentsPreview.eligible && agentsPreview.planId) {
+            const commitResult = unwrap(await window.electron.ownership.commitBatch({
+              planId: agentsPreview.planId,
+              planVersion: agentsPreview.planVersion,
+              accountGeneration: agentsPreview.accountGeneration,
+              requestId: crypto.randomUUID(),
+            }));
+            if (reqSeq !== sequence || gen !== currentGeneration()) return;
+            syncedAgents = commitResult.committedAgentIds.length > 0;
+            hadSkippedOrDeferredAgents = commitResult.skippedBusySessionIds.length > 0
+              || commitResult.deferredAgentIds.length > 0
+              || commitResult.skippedIneligibleCount > 0;
+          } else if (agentsPreview.skippedBusyCount > 0 || agentsPreview.deferredAgentCount > 0) {
+            hadSkippedOrDeferredAgents = true;
+          } else {
+            const localOnlyCount = summary?.syncableLocalOnlyOwnedAgentCount ?? summary?.localOnlyOwnedAgentCount ?? 0;
+            if (current.mode === LegacyBatchModalMode.EnableCloudSync && localOnlyCount > 0) {
+              syncedAgents = true;
+            }
+          }
+        } catch {
+          // Cloud sync is already enabled; agent-only sync failure must not block dismissing legacy tasks.
+          hadSkippedOrDeferredAgents = true;
+        }
+      }
+
       if (accountGeneration) {
         await window.electron.ownership.dismissLegacyPrompt({ accountGeneration });
       }
@@ -677,12 +944,18 @@ export const ownershipBatchService = {
       clearPreviewCache();
       panel = null;
       notifyPanel();
-      const recovered = current.mode === LegacyBatchModalMode.EnableCloudSync && !current.openedAfterIdentityRecovery
-        && remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly;
-      const dismissedToast = current.mode === LegacyBatchModalMode.EnableCloudSync && current.alsoEnableRemoteControl
-        ? 'remoteEnabledBothLegacyDismissedToast'
-        : 'cloudSyncLegacyDismissedToast';
-      showToast(i18nService.t(recovered ? 'cloudSyncRecoveryNewTasksOnly' : dismissedToast));
+      const toastKey = recovered
+        ? 'cloudSyncRecoveryNewTasksOnly'
+        : current.mode === LegacyBatchModalMode.EnableCloudSync && current.alsoEnableRemoteControl
+          ? (syncedAgents
+            ? 'remoteEnabledBothLegacyDismissedWithAgentsToast'
+            : 'remoteEnabledBothLegacyDismissedToast')
+          : hadSkippedOrDeferredAgents && !syncedAgents
+            ? 'cloudSyncLegacyDismissedAgentsPartialToast'
+            : syncedAgents
+              ? 'cloudSyncLegacyDismissedWithAgentsToast'
+              : 'cloudSyncLegacyDismissedToast';
+      showToast(i18nService.t(toastKey));
       void this.refreshSummary({ force: true });
     } catch (error) {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
@@ -693,11 +966,11 @@ export const ownershipBatchService = {
 
   async commit(): Promise<OwnershipBatchCommitResult | null> {
     const current = panel;
-    if (!current || current.committing || current.loading || current.loadingItems) return null;
+    if (!current || current.committing || current.loading || current.loadingItems || current.recheckingRemote) return null;
     const gen = currentGeneration();
     const reqSeq = sequence;
 
-    panel = { ...current, committing: true, error: undefined };
+    panel = { ...current, committing: true, error: undefined, remoteInitializationFailed: false };
     notifyPanel();
 
     try {
@@ -727,7 +1000,12 @@ export const ownershipBatchService = {
         const saved = await submitEnableSettings(gen, current.alsoEnableRemoteControl);
         if (reqSeq !== sequence || gen !== currentGeneration()) return null;
         if (!saved) {
-          panel = { ...current, committing: false, error: enableError() };
+          panel = {
+            ...current,
+            committing: false,
+            error: enableError(),
+            remoteInitializationFailed: isRemoteInitializationFailed(),
+          };
           notifyPanel();
           return null;
         }
@@ -790,9 +1068,29 @@ export const ownershipBatchService = {
 
   async dismissOrClose(): Promise<void> {
     const current = panel;
-    if (!current || current.committing) return;
+    if (!current || current.committing || current.recheckingRemote) return;
     if (current.mode === LegacyBatchModalMode.AutoPrompt && !current.result) {
-      await this.enableWithoutHistory();
+      const gen = currentGeneration();
+      const reqSeq = sequence;
+      const accountGeneration = current.preview?.accountGeneration
+        ?? (current.summary ?? summarySnapshot.summary)?.accountGeneration;
+      panel = { ...current, committing: true, error: undefined };
+      notifyPanel();
+      try {
+        if (accountGeneration) {
+          await window.electron.ownership.dismissLegacyPrompt({ accountGeneration });
+        }
+        if (reqSeq !== sequence || gen !== currentGeneration()) return;
+        clearPreviewCache();
+        panel = null;
+        notifyPanel();
+        showToast(i18nService.t('cloudSyncLegacyDismissedToast'));
+        void this.refreshSummary({ force: true });
+      } catch (error) {
+        if (reqSeq !== sequence || gen !== currentGeneration()) return;
+        panel = { ...current, committing: false, error: toErrorCode(error) };
+        notifyPanel();
+      }
       return;
     }
     sequence += 1;

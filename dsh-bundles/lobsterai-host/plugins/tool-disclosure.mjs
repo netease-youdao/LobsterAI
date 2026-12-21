@@ -21,7 +21,9 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { isUserMcpToolDenied } from './mcp-tool-filter-helpers.mjs';
+import { pluginToolDisclosure } from './plugin-tool-disclosure.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
 import { getHostState, resolveSessionContext } from './shared-state.mjs';
 import {
@@ -34,11 +36,15 @@ import {
   hasAnyProgressiveToolMounted,
   listMountedToolsForCapability,
   normalizeCapabilityIds,
+  PRIVATE_TERMINAL_TOOLS,
   PROGRESSIVE_CAPABILITY_IDS,
   PROGRESSIVE_TOOL_GROUPS,
   renderEnableToolsOutput,
   resolveCapabilityForSkillName,
+  resolveCapabilityForToolName,
 } from './tool-disclosure-helpers.mjs';
+import { WEB_SEARCH_TOOL_NAME } from './web-access-guard-helpers.mjs';
+import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
 
 export const name = 'lobster-tool-disclosure';
 export const inject = ['tools', 'agents'];
@@ -46,6 +52,7 @@ export const inject = ['tools', 'agents'];
 const ENABLE_TOOLS_NAME = 'lobster_enable_tools';
 const TODO_WRITE = 'todo_write';
 const ASK_USER_QUESTION = 'ask_user_question';
+const EXIT_PLAN_MODE = 'exit_plan_mode';
 const GOAL_TOOL_NAME_SET = new Set(GOAL_TOOL_NAMES);
 
 const CAPABILITY_SUMMARY = PROGRESSIVE_TOOL_GROUPS
@@ -57,6 +64,20 @@ export function apply(ctx) {
   /** @type {Map<string, { agent: any, unlocked: Set<string>, disposeRestriction: (() => void) | null, lastDenyKey: string }>} */
   const tracked = new Map();
   let reconciling = false;
+  const plugins = pluginToolDisclosure(ctx, state, reconcileAgent);
+  const enableTools = new AgentToolRegistry();
+
+  // Pinned DSH 0.3's pre-restriction name index is also used by tools.restrict.
+  // getAll(agent) would drop every locked tool on the second reconciliation
+  // and PTC roots expose only run_code. Fail startup if the index moves again.
+  if (typeof ctx.tools.names !== 'function') {
+    throw new Error('DSH tool registration index is unavailable');
+  }
+
+  function allowedToolNames(names, bound) {
+    return [...names].filter((toolName) => !isUserMcpToolDenied(toolName, state.mcpToolFilters, state.mcpRegisteredServers)
+      && !remoteToolDenied(bound, toolName, undefined, state.remoteBrowserInApp));
+  }
 
   function collectInitialUnlocked(agent) {
     const unlocked = new Set();
@@ -138,12 +159,11 @@ export function apply(ctx) {
       }
     }
 
-    let restrictableNames;
-    try {
-      restrictableNames = ctx.tools.view(agent).restrictableNames;
-    } catch {
-      return;
-    }
+    const { restrictable: restrictableNames } = ctx.tools.names(agent);
+    const headerTools = agent.session?.requestHeader?.()?.tools;
+    const showEnable = headerTools?.some((tool) => tool.name === ENABLE_TOOLS_NAME)
+      || hasAnyProgressiveToolMounted(allowedToolNames(restrictableNames, bound));
+    enableTools.set(agent, showEnable ? [ENABLE_TOOLS_NAME] : []);
 
     const denyList = computeCombinedDeniedTools(
       restrictableNames,
@@ -154,11 +174,21 @@ export function apply(ctx) {
     for (const name of restrictableNames) {
       if (remoteToolDenied(bound, name, undefined, state.remoteBrowserInApp) && !denyList.includes(name)) denyList.push(name);
     }
-    if (bound?.skipTodoUpdates && restrictableNames.has(TODO_WRITE)) denyList.push(TODO_WRITE);
-    if (bound?.userQuestionsDisabled && restrictableNames.has(ASK_USER_QUESTION)) {
-      denyList.push(ASK_USER_QUESTION);
+    // DSH checks web provider readiness outside the initiating agent's context.
+    // Apply skill policy to the actual viewer, including hot-swapped bindings.
+    if (restrictableNames.has(WEB_SEARCH_TOOL_NAME)
+      && !isWebSearchEnabledByPolicy(state.skillsPolicy, bound?.allowedSkillIds)) {
+      denyList.push(WEB_SEARCH_TOOL_NAME);
     }
-    const headerTools = agent?.session?.requestHeader?.()?.tools;
+    if (bound?.skipTodoUpdates && restrictableNames.has(TODO_WRITE)) denyList.push(TODO_WRITE);
+    if (bound?.userQuestionsDisabled) {
+      if (restrictableNames.has(ASK_USER_QUESTION) && !denyList.includes(ASK_USER_QUESTION)) {
+        denyList.push(ASK_USER_QUESTION);
+      }
+      if (restrictableNames.has(EXIT_PLAN_MODE) && !denyList.includes(EXIT_PLAN_MODE)) {
+        denyList.push(EXIT_PLAN_MODE);
+      }
+    }
     const goalToolsAdmitted = bound?.goalToolsEnabled === true || hasAdmittedGoalTools(headerTools);
     if (!goalToolsAdmitted) {
       for (const goalTool of GOAL_TOOL_NAMES) {
@@ -167,29 +197,19 @@ export function apply(ctx) {
         }
       }
     }
+    denyList.push(...plugins.denied(agent));
     denyList.sort();
     const denyKey = denyList.join('\0');
     if (denyKey === record.lastDenyKey) return;
 
     reconciling = true;
     try {
-      if (record.disposeRestriction) {
-        try {
-          record.disposeRestriction();
-        } catch {
-          // Agent context may already be disposing.
-        }
-        record.disposeRestriction = null;
-        record.lastDenyKey = '';
-      }
-      if (denyList.length > 0) {
-        record.disposeRestriction = agent.ctx.tools.restrict({ deny: denyList });
-      }
+      // Publish the new mask before dropping the previous one. A failed
+      // replacement must never leave the agent with an unrestricted tool set.
+      const previous = record.disposeRestriction;
+      record.disposeRestriction = denyList.length ? agent.ctx.tools.restrict({ deny: denyList }) : null;
       record.lastDenyKey = denyKey;
-    } catch (error) {
-      ctx.logger.warn(
-        `[LobsterAI:ToolDisclosure] failed to reconcile restrictions for "${sid}": ${error instanceof Error ? error.message : String(error)}`,
-      );
+      previous?.();
     } finally {
       reconciling = false;
     }
@@ -236,7 +256,7 @@ export function apply(ctx) {
 
   // Register lightweight on-demand capability unlock tool (only shown when at
   // least one built-in progressive MCP tool group is mounted, or already used).
-  const enableToolsDisposer = ctx.tools.register(
+  enableTools.register(
     defineTool({
       name: ENABLE_TOOLS_NAME,
       description: `按需启用内置扩展工具组（启用后下一步即可直接调用对应工具）：${CAPABILITY_SUMMARY}。仅在当前任务需要时调用。`,
@@ -263,21 +283,17 @@ export function apply(ctx) {
           throw new Error(`请至少指定一个有效工具组：${PROGRESSIVE_CAPABILITY_IDS.join(', ')}`);
         }
 
-        const restrictableNames = agent
-          ? ctx.tools.view(agent).restrictableNames
-          : ctx.tools.view().restrictableNames;
-
-        if (agent) {
-          unlockForAgent(agent, requested);
-        }
+        if (!agent) throw new Error('lobster_enable_tools requires an agent');
+        const bound = resolveSessionContext(ctx, state, agent.id);
+        const allowedNames = allowedToolNames(ctx.tools.names(agent).restrictable, bound);
+        unlockForAgent(agent, requested);
 
         const lines = [];
         /** @type {Record<string, string[]>} */
         const enabledTools = {};
         const unavailable = [];
         for (const cap of requested) {
-          const tools = listMountedToolsForCapability(restrictableNames, cap)
-            .filter((toolName) => !isUserMcpToolDenied(toolName, state.mcpToolFilters, state.mcpRegisteredServers));
+          const tools = listMountedToolsForCapability(allowedNames, cap);
           if (tools.length > 0) {
             enabledTools[cap] = tools;
             lines.push(`- ${cap} 已启用（${tools.length} 个工具）：${tools.join(', ')}`);
@@ -288,8 +304,6 @@ export function apply(ctx) {
         }
 
         if (unavailable.length > 0) {
-          const allowedNames = [...restrictableNames]
-            .filter((toolName) => !isUserMcpToolDenied(toolName, state.mcpToolFilters, state.mcpRegisteredServers));
           const availableGroups = Object.keys(groupMountedProgressiveTools(allowedNames));
           if (availableGroups.length > 0) {
             lines.push(`当前可启用的工具组：${availableGroups.join(', ')}`);
@@ -304,37 +318,33 @@ export function apply(ctx) {
         };
       },
     }),
-    {
-      when: ({ agent }) => {
-        if (!agent) return false;
-        const headerTools = agent.session?.requestHeader?.()?.tools;
-        if (Array.isArray(headerTools) && headerTools.some((t) => t?.name === ENABLE_TOOLS_NAME)) {
-          return true;
-        }
-        try {
-          const allowedNames = [...ctx.tools.view(agent).restrictableNames]
-            .filter((toolName) => !isUserMcpToolDenied(toolName, state.mcpToolFilters, state.mcpRegisteredServers));
-          return hasAnyProgressiveToolMounted(allowedNames);
-        } catch {
-          return false;
-        }
-      },
-    },
   );
+  const enableToolsDisposer = ctx.tools.include(enableTools);
 
   // Also enforce session restrictions when a model or nested caller names a
   // tool directly, including tools admitted in a previous turn.
   const disposeToolGuard = ctx.tools.guard((exec) => {
     const toolName = exec?.name;
+    // The optional DSH terminal-panel plugin can register both tools even
+    // though desktop user terminals are private to the person at the keyboard.
+    if (PRIVATE_TERMINAL_TOOLS.has(toolName)) {
+      return { reason: 'Desktop user terminals are private.' };
+    }
     const bound = resolveSessionContext(ctx, state, exec.agent?.id);
+    const pluginBlock = plugins.guard(exec);
+    if (pluginBlock) return pluginBlock;
     const sideChatBlock = evaluateSideChatToolGuard(toolName, bound?.sideChat === true);
     if (sideChatBlock) {
       return sideChatBlock;
     }
+    const capability = resolveCapabilityForToolName(toolName);
+    if (capability && exec.agent && !ensureRecord(exec.agent)?.unlocked.has(capability)) {
+      return { reason: `Enable the ${capability} capability before calling this tool.` };
+    }
     if (toolName === TODO_WRITE && bound?.skipTodoUpdates) {
       return { reason: 'Todo updates were explicitly skipped for this turn.' };
     }
-    if (toolName === ASK_USER_QUESTION && bound?.userQuestionsDisabled) {
+    if ((toolName === ASK_USER_QUESTION || toolName === EXIT_PLAN_MODE) && bound?.userQuestionsDisabled) {
       return { reason: 'This session cannot receive interactive questions.' };
     }
     if (typeof toolName === 'string' && GOAL_TOOL_NAME_SET.has(toolName)) {
@@ -389,6 +399,11 @@ export function apply(ctx) {
 
   // Auto-unlock matching capability group when the user invokes `/skill-name`.
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'agent-preset/selected') {
+      const agent = ctx.agents.get(session.id);
+      if (agent?.session === session) reconcileAgent(agent);
+      return;
+    }
     if (event?.type !== 'user/message' || event?.data?.source?.kind !== 'skill-invocation') return;
     const cap = resolveCapabilityForSkillName(event.data.source.name);
     if (!cap) return;
@@ -402,6 +417,7 @@ export function apply(ctx) {
   reconcileAllAgents();
 
   ctx.effect(() => () => {
+    plugins.dispose();
     disposeToolGuard();
     enableToolsDisposer();
     for (const record of tracked.values()) {

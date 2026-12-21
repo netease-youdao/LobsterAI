@@ -2,6 +2,7 @@ import { OwnershipBatchScope } from '@shared/ownership/constants';
 import type { LegacyOwnershipSummary } from '@shared/ownership/types';
 import {
   REMOTE_DEVICE_RETIRED_CODE,
+  RemoteAdmissionStatus,
   RemoteConnectionReason,
   RemoteConnectionStatus,
   RemoteInitializationFailure,
@@ -69,20 +70,24 @@ vi.mock('../../services/remoteSettings', () => ({
   },
 }));
 
-vi.mock('../../services/ownershipBatch', () => ({
-  LegacyBatchModalMode: {
-    EnableCloudSync: 'enable_cloud_sync',
-    AutoPrompt: 'auto_prompt',
-    Manual: 'manual',
-  },
-  ownershipBatchService: {
-    subscribeSummary: () => () => undefined,
-    getSummarySnapshot: () => harness.summarySnapshot,
-    refreshSummary: harness.refreshSummary,
-    openBatch: harness.openBatch,
-    requestEnableCloudSync: harness.requestEnableCloudSync,
-  },
-}));
+vi.mock('../../services/ownershipBatch', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../services/ownershipBatch')>();
+  return {
+    ...actual,
+    LegacyBatchModalMode: {
+      EnableCloudSync: 'enable_cloud_sync',
+      AutoPrompt: 'auto_prompt',
+      Manual: 'manual',
+    },
+    ownershipBatchService: {
+      subscribeSummary: () => () => undefined,
+      getSummarySnapshot: () => harness.summarySnapshot,
+      refreshSummary: harness.refreshSummary,
+      openBatch: harness.openBatch,
+      requestEnableCloudSync: harness.requestEnableCloudSync,
+    },
+  };
+});
 
 vi.mock('../common/Modal', () => ({
   default: ({ isOpen, children }: { isOpen?: boolean; children: React.ReactNode }) => (isOpen ? children : null),
@@ -270,6 +275,16 @@ describe('resolveCloudSyncCardStatus', () => {
     expect(realSessionsAboveDeletions.syncNotice).toEqual({
       tone: SyncNoticeTone.Progress,
       message: i18nService.t('cloudSyncQueueSyncingCount').replace('{pending}', '5'),
+    });
+  });
+
+  test('shows device verification instead of a blocking login notice after an ambiguous disconnect', () => {
+    const status = resolveCloudSyncCardStatus(connectedState({
+      connected: false, connectionStatus: RemoteConnectionStatus.Offline, errorCode: 4403,
+      connectionReason: RemoteConnectionReason.VerifyingDevice,
+    }), null, { settling: false });
+    expect(status).toEqual({
+      badgeTone: SettingsStatusTone.Progress, badgeLabel: i18nService.t('remoteVerifyingDevice'), syncNotice: null,
     });
   });
 
@@ -486,6 +501,13 @@ describe('resolveCloudSyncCardStatus', () => {
 });
 
 describe('CloudSyncSettingsCard', () => {
+  test('includes generated files under a single account sync switch', () => {
+    const html = renderCard();
+    expect(html.match(/role="switch"/g)).toHaveLength(1);
+    expect(html).toContain(i18nService.t('cloudSyncToggleTitle'));
+    expect(html).toContain(i18nService.t('cloudSyncToggleDesc'));
+  });
+
   test('shows active badge, account context, and single legacy sync button when cloud sync is on', () => {
     const html = renderCard();
     expect(html).toContain(i18nService.t('cloudSyncBadgeOn'));
@@ -503,7 +525,7 @@ describe('CloudSyncSettingsCard', () => {
     syncBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(harness.openBatch).toHaveBeenCalledWith({
       mode: 'manual',
-      scope: OwnershipBatchScope.AllLegacy,
+      scope: OwnershipBatchScope.Recent7Days,
       customizing: false,
     });
   });
@@ -656,6 +678,14 @@ describe('CloudSyncSettingsCard', () => {
     const stabilized = stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(refreshingState, null), refreshingState, null);
     expect(stabilized?.status).toEqual(initial?.status);
 
+    // The first online snapshot can still be waiting for statistics after a successful hello.
+    for (const connectionReason of [RemoteConnectionReason.VerifyingDevice, RemoteConnectionReason.Reconnecting]) {
+      const offline = connectedState({ connected: false, connectionReason });
+      const pending = stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(offline, null), offline, null);
+      const online = resolveCloudSyncCardStatus(refreshingState, null);
+      expect(stabilizeTransientSyncStatus(pending, online, refreshingState, null)?.status).toEqual(online);
+    }
+
     // Settled idle or account epoch change immediately replaces previous progress.
     const idleState = connectedState({
       syncHealth: {
@@ -756,6 +786,11 @@ describe('hasCloudSyncAttention', () => {
     expect(hasCloudSyncAttention(connectedState({
       connected: false,
       connectionStatus: RemoteConnectionStatus.Offline,
+      connectionReason: RemoteConnectionReason.LocalRecovery,
+    }), null)).toBe(false);
+    expect(hasCloudSyncAttention(connectedState({
+      connected: false,
+      connectionStatus: RemoteConnectionStatus.Offline,
       connectionReason: RemoteConnectionReason.Reconnecting,
     }), null)).toBe(false);
     expect(hasCloudSyncAttention(connectedState({
@@ -829,5 +864,38 @@ describe('hasCloudSyncAttention', () => {
     expect(hasCloudSyncAttention(connectedState({
       connectionReason: RemoteConnectionReason.Removed,
     }), null)).toBe(true);
+  });
+
+  test('renders progress notice during incremental admission and amber paused notice when paused', () => {
+    const inProgress = resolveCloudSyncCardStatus(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Idle,
+        admissionDeferred: true,
+        admissionStatus: RemoteAdmissionStatus.InProgress,
+        admissionProgress: { phase: 'validating', processed: 40, total: 200 },
+        pendingSessions: 0,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-11T00:00:00.000Z',
+      },
+    }), null);
+    expect(inProgress.syncNotice?.tone).toBe(SyncNoticeTone.Progress);
+    expect(inProgress.syncNotice?.message).toContain('40');
+    expect(inProgress.syncNotice?.action).toBeUndefined();
+
+    const paused = resolveCloudSyncCardStatus(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Paused,
+        admissionDeferred: true,
+        admissionStatus: RemoteAdmissionStatus.Paused,
+        pendingSessions: 0,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-11T00:00:00.000Z',
+      },
+    }), null);
+    expect(paused.syncNotice?.tone).toBe(SyncNoticeTone.Amber);
+    expect(paused.syncNotice?.message).toBe(i18nService.t('remoteHistoryAdmissionDeferred'));
+    expect(paused.syncNotice?.action).toBe(SyncNoticeAction.Reconnect);
   });
 });

@@ -15,6 +15,8 @@ internal object RemoteActivityLayout {
         val result = mutableListOf<RemoteResponseSection>()
         for (message in messages) {
             if (message.isReference || message.contentState == "desktop_only" || message.blocks.isEmpty()) {
+                // Older desktop versions sent raw tool output in the preview.
+                if (!message.isReference && message.role == "tool") continue
                 if (message.isReference || message.contentState == "desktop_only" || message.preview.isNotBlank() || message.status == "error")
                     result += RemoteResponseSection(message, emptyList())
                 continue
@@ -104,6 +106,23 @@ internal object RemoteActivityLayout {
                 block.type in setOf("text", "markdown") && (!block.text.isNullOrBlank() || block.contentRef != null)
             }
         }?.message
+    }
+
+    fun stoppedFooterAnchor(entries: List<RemoteConversationEntry>, notice: RemoteRunFailureNotice,
+                            user: RemoteMessageItem?, tools: List<RemoteToolState>): RemoteMessageItem? {
+        val runId = notice.terminalRunId ?: return null
+        if (user == null || user.runId != runId) return null
+        val lastEntry = entries.lastOrNull { it.messageIds.isNotEmpty() }
+        var assistant: RemoteMessageItem? = null
+        for (entry in entries.asReversed()) {
+            if (user.id in entry.messageIds) break
+            if (entry !is RemoteConversationEntry.Response || !notice.concludes(entry.values, user)) continue
+            if (assistant == null) assistant = entry.values.lastOrNull { it.role == "assistant" && !it.isReference }
+            val layout = partition(sections(entry.values), false, tools, entry == lastEntry)
+            val answer = footerMessage(layout.visible, false)
+            if (answer != null && RemoteConversationTimeline.copyText(answer).isNotEmpty()) return null
+        }
+        return assistant ?: user
     }
 
     fun header(blocks: List<RemoteContentBlock>, tools: List<RemoteToolState>): String {

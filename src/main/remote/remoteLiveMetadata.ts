@@ -2,7 +2,7 @@ import { parseCoworkErrorDetail } from '../../shared/cowork/errorDetail';
 import type { RemoteReplyBlock } from '../../shared/remote/reply';
 import type { LanguageType } from '../i18n';
 import { stableJson } from './canonical';
-import { buildRemoteAnnotationText } from './remoteAnnotationText';
+import { buildRemoteAnnotationParts } from './remoteAnnotationText';
 import { isPublicReplyMessage, replyBlocks, replyDisplay, truncateRedactedChars } from './remoteReplyProjection';
 import { remoteTurnUsage } from './remoteTaskCredits';
 
@@ -124,7 +124,8 @@ function finalizeNormalizedMetadata(source: Record<string, unknown>, metadata: R
   if ((!message || message.type === 'tool_result' || message.type === 'system') && typeof source.error === 'string') projection.error = source.error;
   const errorDetail = !message || message.type === 'system' ? parseCoworkErrorDetail(source.errorDetail) : null;
   if (errorDetail) projection.errorDetail = errorDetail;
-  const annotationText = !message || message.type === 'user' ? buildRemoteAnnotationText(source, annotationLanguage) : '';
+  const annotationParts = !message || message.type === 'user' ? buildRemoteAnnotationParts(source, annotationLanguage) : undefined;
+  const annotationText = annotationParts?.text;
   checkStructure(projection);
   // Count only normalized public fields. Large private tool diff/patch payloads never enter this budget.
   const normalized: Record<string, any> = { ...metadata, display: replyDisplay(projection) ?? null };
@@ -137,7 +138,7 @@ function finalizeNormalizedMetadata(source: Record<string, unknown>, metadata: R
   // Keep the bounded original public fields for exact canonical block sizing even when the inline projection must be omitted.
   return { metadata: bounded, normalizedBytes, publicFieldsOmitted, hasAnnotationText: Boolean(annotationText),
     isPublic: row => isPublicReplyMessage({ ...row, metadata: JSON.stringify({ kind: metadata.kind ?? null, error: metadata.error }) }),
-    blocks: row => replyBlocks(row, projection, undefined, annotationText) };
+    blocks: row => replyBlocks(row, projection, undefined, annotationParts) };
 }
 /** Raw JSON is read only by the isolated worker; methods retain at most one bounded source object until encoding finishes. */
 export function normalizeLiveMetadata(raw: string | null, rawBytes: number | null,

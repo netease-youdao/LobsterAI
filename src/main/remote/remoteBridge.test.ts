@@ -1,10 +1,13 @@
 import Database from 'better-sqlite3';
+import { EventEmitter } from 'events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import {
   RemoteAgentIcon,
   RemoteCapability,
+  RemoteCommandKind,
   RemoteSyncFileIssueKind,
   RemoteSyncFileIssueReason,
   RemoteSyncFileIssueStatus,
@@ -19,6 +22,8 @@ import { RemoteInputCapability } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
 import { RemoteTaskCredits } from '../../shared/remote/taskCredits';
+import type { CoworkStore } from '../coworkStore';
+import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { OwnershipAssociationStore } from '../ownershipAssociationStore';
 import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentError } from './remoteAgentCatalog';
@@ -28,6 +33,7 @@ import { RemoteDisplayHealthFailure, type RemoteDisplayHealthResult, RemoteDispl
 import { OwnershipClaimCapabilityState } from './remoteOwnershipClaimProbe';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { RemoteStore } from './remoteStore';
+import { SessionCommandService } from './sessionCommandService';
 
 vi.mock('./remoteLogSink', () => ({ enqueueRemoteLog: (level: 'debug' | 'warn' | 'error' | 'info', message: string, fields: Record<string, unknown>) => console[level](message, fields) }));
 
@@ -62,7 +68,7 @@ function fixture() {
     else if (pathname.endsWith('/ack')) {
       // Mirror RemoteCommandService.mapping/result/error validators, rather than a permissive self-mock.
       expect(body.sessionId).toBe(command.sessionId); expect(body.runId).toBe(command.runId);
-      if (body.status === 'applied') expect(body.result).toEqual({ outcome: 'started' });
+      if (body.status === 'applied') expect(body.result).toEqual({ outcome: command.type === RemoteCommandKind.SetPermissionPreset ? 'permission_applied' : 'started' });
       else expect(body.result).toBeNull();
       if (body.error) {
         expect(Object.keys(body.error).sort()).toEqual(['code', 'message', 'reason', 'reasonDetail', 'retryAfterMs', 'retryable']);
@@ -1875,4 +1881,142 @@ it('applies cooldown to unchanged server-acknowledged unknown command reconciles
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('claims a session permission change once, persists it and publishes the confirmed summary', async () => {
+  const { bridge, envelope, store, calls } = fixture();
+  store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+  store.setEnabledOwner(owner);
+  store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+  store.transaction(() => {
+    store.db.exec("INSERT INTO cowork_sessions VALUES ('local','task',1,1,'idle',NULL)");
+    store.assignNew('local', owner, 'local_create');
+    store.bindRemote('local', 'remote', 'desktop');
+  });
+  expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.SessionPermissionPreset);
+  bridge.capabilitySnapshot = { capabilities: [RemoteCapability.SessionPermissionPreset] };
+  expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.SessionPermissionPreset);
+  store.setPermissionProjectionSupported(true);
+  const type = RemoteCommandKind.SetPermissionPreset;
+  Object.assign(envelope.request, { type, sessionId: 'remote', expectedControlVersion: store.controlVersion('local'),
+    payload: { permissionPreset: DshPermissionPreset.ReadOnly } });
+  Object.assign(envelope.command, { type, runId: null });
+  envelope.requestHash = payloadHash(envelope.request);
+  const setSessionPermissionPreset = vi.fn(async (preset, id, check) => {
+    check();
+    store.transaction(() => {
+      store.db.prepare('UPDATE cowork_sessions SET permission_preset=? WHERE id=?').run(preset, id);
+      store.permissionChanged(id);
+    });
+  });
+  const runtime = Object.assign(new EventEmitter(), { setSessionPermissionPreset });
+  const service = new SessionCommandService({ remote: store, getSession: () => ({}) } as unknown as CoworkStore,
+    runtime as unknown as CoworkRuntime, () => owner);
+  bridge.deps.prepare = service.prepare.bind(service);
+  bridge.deps.execute = service.execute.bind(service);
+  await bridge.claim();
+  await bridge.claim();
+  expect(setSessionPermissionPreset).toHaveBeenCalledTimes(1);
+  expect(calls.some(path => path.endsWith('/ack:applied'))).toBe(true);
+  expect(store.run('local')).toBeFalsy();
+  store.project('local');
+  expect(store.pending('local').filter(event => event.eventType === 'session.upsert').at(-1)?.payload.session.permissionPreset)
+    .toBe(DshPermissionPreset.ReadOnly);
+  bridge.stop();
+});
+
+describe('desktop default permission metadata', () => {
+  it('publishes only on negotiated devices without rotating settings or changing sessions', async () => {
+    const { bridge, store } = fixture();
+    store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    store.setPermissionProjectionSupported(true);
+    const api = vi.spyOn(bridge, 'api').mockResolvedValue({ metadataVersion: '2' });
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset] };
+    await bridge.publishPermissionDefault();
+    expect(api).not.toHaveBeenCalled();
+    bridge.capabilitySnapshot.capabilities.push(RemoteCapability.PermissionDefault);
+    await bridge.publishPermissionDefault();
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(api).toHaveBeenCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '1', defaultPermissionPreset: DshPermissionPreset.ReadOnly,
+    });
+    store.setPermissionDefault(DshPermissionPreset.FullAccess);
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenLastCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '2', defaultPermissionPreset: DshPermissionPreset.FullAccess,
+    });
+    expect(bridge.generation).toBe('1');
+    expect(bridge.controls()).toHaveLength(0);
+    expect(bridge.advertisedCapabilities(false)).not.toContain(RemoteCapability.PermissionDefault);
+  });
+
+  it('coalesces changes in flight and ignores a late reply after switching devices', async () => {
+    const { bridge, store } = fixture();
+    store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    store.setPermissionProjectionSupported(true);
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset, RemoteCapability.PermissionDefault] };
+    let complete!: () => void;
+    const api = vi.spyOn(bridge, 'api').mockImplementationOnce(() => new Promise(resolve => {
+      complete = () => resolve({ metadataVersion: '2' });
+    })).mockResolvedValue({ metadataVersion: '9' });
+    const first = bridge.publishPermissionDefault();
+    store.setPermissionDefault(DshPermissionPreset.FullAccess);
+    store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(1);
+    bridge.registration = { ...bridge.registration, deviceId: 'second', metadataVersion: '8' };
+    complete();
+    await first;
+    expect(bridge.registration.metadataVersion).toBe('8');
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(api).toHaveBeenLastCalledWith('/devices/second/metadata', 'PATCH', {
+      expectedMetadataVersion: '8', defaultPermissionPreset: DshPermissionPreset.WorkspaceWrite,
+    });
+  });
+
+  it('reasserts the latest default when a timed-out change might have been applied', async () => {
+    const { bridge, store } = fixture();
+    store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT');
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    store.setPermissionProjectionSupported(true);
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset, RemoteCapability.PermissionDefault] };
+    const api = vi.spyOn(bridge, 'api').mockResolvedValue({ metadataVersion: '2' });
+    await bridge.publishPermissionDefault();
+    store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+    api.mockRejectedValueOnce(new Error('timeout'));
+    await bridge.publishPermissionDefault();
+    store.setPermissionDefault(DshPermissionPreset.ReadOnly);
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(2);
+    bridge.permissionRetryAt = 0;
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(3);
+    expect(api).toHaveBeenLastCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '2', defaultPermissionPreset: DshPermissionPreset.ReadOnly,
+    });
+    expect(bridge.generation).toBe('1');
+  });
+
+  it('recovers from metadata conflicts and republishes after registration changes', async () => {
+    const { bridge, store } = fixture();
+    store.setPermissionDefault(DshPermissionPreset.WorkspaceWrite);
+    store.setPermissionProjectionSupported(true);
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.CreatePermissionPreset, RemoteCapability.PermissionDefault] };
+    const api = vi.spyOn(bridge, 'api')
+      .mockRejectedValueOnce(new RemoteApiError(47020, 'changed', { currentMetadataVersion: '5' }))
+      .mockResolvedValue({ metadataVersion: '6' });
+    await bridge.publishPermissionDefault();
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenLastCalledWith('/devices/desktop/metadata', 'PATCH', {
+      expectedMetadataVersion: '5', defaultPermissionPreset: DshPermissionPreset.WorkspaceWrite,
+    });
+    bridge.registration = { ...bridge.registration, deviceId: 'second' };
+    await bridge.publishPermissionDefault();
+    expect(api).toHaveBeenCalledTimes(3);
+    expect(api.mock.calls[2][0]).toBe('/devices/second/metadata');
+  });
 });

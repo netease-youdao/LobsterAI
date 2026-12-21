@@ -58,7 +58,7 @@ internal object RemoteAgentSettingsValidation {
     }
     fun failureTitle(reason: String?) = when (reason) {
         "SERVER_SETTINGS_UNAVAILABLE", "SETTINGS_UNAVAILABLE" -> "设置同步尚未开放"
-        "DESKTOP_SETTINGS_UNSUPPORTED", "CAPABILITY_UNSUPPORTED" -> "电脑端尚未就绪"
+        "DESKTOP_SETTINGS_UNSUPPORTED" -> "电脑端尚未就绪"
         "CONNECTION_NOT_READY", "DEVICE_OFFLINE" -> "等待电脑连接"
         "LOCAL_AUTHORIZATION_REQUIRED", "SETTINGS_ACCESS_REVOKED" -> "暂时无法连接设置"
         else -> "暂时无法读取"
@@ -66,13 +66,14 @@ internal object RemoteAgentSettingsValidation {
     fun failureMessage(reason: String?) = when (reason) {
         "LOCAL_AUTHORIZATION_REQUIRED", "SETTINGS_ACCESS_REVOKED" -> "请确认手机和电脑登录了同一账号，并保持电脑端在线，然后重试。若仍无法连接，请更新电脑端；旧版电脑如有手机授权提示，请先完成确认。"
         "SERVER_SETTINGS_UNAVAILABLE", "SETTINGS_UNAVAILABLE" -> "当前服务尚未开放设置同步。你仍可在电脑端查看，服务就绪后再刷新。"
-        "DESKTOP_SETTINGS_UNSUPPORTED", "CAPABILITY_UNSUPPORTED" -> "这台电脑尚未启用设置同步。请在电脑端更新并重新连接。"
+        "DESKTOP_SETTINGS_UNSUPPORTED" -> "这台电脑尚未启用设置同步。请在电脑端更新并重新连接。"
+        "CAPABILITY_UNSUPPORTED" -> "设置同步暂不可用，请在电脑端查看。"
         "CONNECTION_NOT_READY" -> "正在连接电脑。请稍后刷新，或返回首页检查连接状态。"
         "DEVICE_OFFLINE" -> "电脑已离线，请连接电脑后重试。"
         "SETTINGS_RATE_LIMITED" -> "读取过于频繁，请稍后重试。"
         "AGENT_BUSY", "SETTINGS_OPERATION_PENDING" -> "电脑正在处理其他操作，请稍后重试。"
         "LOCAL_ACTION_REQUIRED", "LOCAL_CLEANUP_REQUIRED" -> "此项设置需要在电脑端查看或处理。"
-        "SETTINGS_REVISION_CONFLICT" -> "设置已在电脑端更新，请重新读取后再保存。"
+        "SETTINGS_REVISION_CONFLICT" -> "设置已在电脑端更新，请刷新后再保存。"
         "SETTINGS_CONTENT_TOO_LARGE" -> "内容较长，请在电脑端查看。"
         "TIMEOUT" -> "读取超时，请确认电脑在线后重试。"
         "EXPIRED" -> "内容已过期，请刷新查看。"

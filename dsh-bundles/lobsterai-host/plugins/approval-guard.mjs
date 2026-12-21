@@ -13,9 +13,12 @@
  * - `passthrough` (or bridge absent): delegate to `next()`
  */
 
+import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
 import { evaluateOfficeGuiGuard } from './office-gui-guard-helpers.mjs';
+import { planToolDenial } from './plan-execution.mjs';
+import { pluginApprovalProof, requiresPluginApproval } from './plugin-tool-groups.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
-import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
+import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId, resolveSessionWorkspaceDir } from './shared-state.mjs';
 import { evaluateWebAccessGuard } from './web-access-guard-helpers.mjs';
 import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
 import { workspaceDeletion } from './workspace-deletion.mjs';
@@ -58,6 +61,7 @@ export function apply(ctx) {
     );
   });
 
+  const pluginProofs = new WeakMap();
   const deletionProofs = new WeakMap();
   const fsArgsProofs = new WeakMap();
   const localRelays = new WeakMap();
@@ -72,6 +76,13 @@ export function apply(ctx) {
     }
   };
   ctx.on('tools/pre-execute', (exec, next) => {
+    // DSH 0.3 sets host only for execution on another machine. A desktop
+    // workspace, command approval or file identity cannot authorize that host.
+    if (exec.host !== undefined) {
+      return { kind: 'deny', reason: 'LobsterAI desktop approvals only cover tools running on this machine.' };
+    }
+    const planDenial = planToolDenial(ctx, exec);
+    if (planDenial) return { kind: 'deny', reason: planDenial };
     preflightPolicy.set(exec, policyOwner(exec));
     return next();
   }, { prepend: true });
@@ -91,8 +102,18 @@ export function apply(ctx) {
   // Other approval providers may answer first. Reapply the machine-wide restrictions at
   // the final invocation boundary, including tools invoked from another tool.
   const disposeRemoteGuard = ctx.tools.guard(exec => {
+    const planDenial = planToolDenial(ctx, exec);
+    if (planDenial) return planDenial;
     const sessionId = resolveSessionId(exec);
     const bound = resolveSessionContext(ctx, state, sessionId);
+    const proof = pluginProofs.get(exec);
+    if (proof || requiresPluginApproval(exec.name)) {
+      pluginProofs.delete(exec);
+      if (!proof || proof !== pluginApprovalProof(exec, bound, state.defaultPermissionPreset)
+        || preflightPolicy.get(exec) !== policyOwner(exec)) {
+        return 'Plugin authorization is missing or the request changed after approval.';
+      }
+    }
     const deletion = deletionProofs.get(exec);
     if (deletion && (exec.arguments.workdir !== deletion.explicitWorkdir
       || workspaceDeletion(exec.arguments.command, deletion.workdir)?.fingerprint !== deletion.fingerprint)) {
@@ -125,16 +146,21 @@ export function apply(ctx) {
     if (remote && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
       return { kind: 'deny', reason: 'This tool requires a locally authorized session.' };
     }
+    const sensitive = requiresPluginApproval(exec.name);
+    const proof = sensitive && pluginApprovalProof(exec, bound, state.defaultPermissionPreset);
+    if (sensitive && (!state.bridgeUrl || !proof)) {
+      return { kind: 'deny', reason: 'This plugin operation requires a local interactive session.' };
+    }
     if (!state.bridgeUrl) return next();
     let effectiveWorkdir;
     if (exec.name === 'bash' && exec.arguments?.workdir === undefined) {
       try {
-        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        const tool = exec.definition;
         effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
       } catch { /* Without proof, the desktop retains the approval. */ }
     } else if (exec.name === 'pwsh') {
       try {
-        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        const tool = exec.definition;
         effectiveWorkdir = await tool?.[Symbol.for('lobsterai.pwshApproval.v1')]?.(exec);
       } catch { /* An unverified PowerShell request remains desktop-only. */ }
     } else if (FS_MUTATION_TOOLS.has(exec.name) && exec.agent) {
@@ -144,9 +170,11 @@ export function apply(ctx) {
           effectiveWorkdir = cwd;
         }
       } catch { /* Relative file paths will rely on session cwd or remain local-only. */ }
+    } else if (exec.name === DELIVER_FILE_TOOL) {
+      effectiveWorkdir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);
     }
     const bashArgumentsAttested = exec.name === 'bash'
-      && ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet)?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
+      && exec.definition?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
     let fsArgumentsAttested = false;
     if (FS_MUTATION_TOOLS.has(exec.name) && exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)) {
       try {
@@ -164,6 +192,7 @@ export function apply(ctx) {
       '/dsh-bridge/approval-evaluate',
       {
         toolName: exec.name,
+        ...(sensitive ? { requiresPluginApproval: true } : {}),
         ...(deletion ? { workspaceDeletion: deletion } : {}),
         ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
         ...(exec.name === 'pwsh' && effectiveWorkdir ? { pwshArgumentsAttested: true } : {}),
@@ -182,10 +211,13 @@ export function apply(ctx) {
     );
 
     if (!response.available || !response.ok || !response.data || typeof response.data !== 'object') {
-      return remote ? { kind: 'deny', reason: 'Remote authorization unavailable.' } : next();
+      return remote || sensitive ? { kind: 'deny', reason: 'Remote authorization unavailable.' } : next();
     }
 
     const decision = /** @type {Record<string, unknown>} */ (response.data);
+    if (sensitive && decision.kind !== 'ask' && decision.kind !== 'deny' && decision.kind !== 'cancel') {
+      return { kind: 'deny', reason: 'Plugin confirmation unavailable.' };
+    }
     switch (decision.kind) {
       case 'allow':
         if (exec.agent?.session?.header?.origin === 'subagent') return next();
@@ -198,6 +230,7 @@ export function apply(ctx) {
             : `Tool "${exec.name}" was blocked by LobsterAI safety policy.`,
         };
       case 'ask':
+        if (proof) pluginProofs.set(exec, proof);
         return {
           kind: 'ask',
           reason: typeof decision.reason === 'string' && decision.reason.length > 0

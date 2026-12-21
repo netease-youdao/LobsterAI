@@ -9,6 +9,8 @@ import { RemoteHistoryRestore } from '../../../shared/remote/constants';
 import { sessionVisibilitySql } from '../../agentOwnership';
 import { loadRemoteIdentity } from '../../remote/installationIdentity';
 import { RemoteStore } from '../../remote/remoteStore';
+import { LocalDshSessionBindingStore } from '../dsh/localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from '../dsh/localDshSessionDeletions';
 import { detachRemoteSidecars, hasUnrestoredRemoteSidecars } from './archiveWhitelist';
 import { prepareRestoredRemoteHistory } from './remoteHistoryRestore';
 
@@ -48,6 +50,9 @@ test('portable history is readable only in its original scope and carries no liv
   expect(store.sync('history')).toBeNull();
   expect(db.prepare("SELECT status,claude_session_id FROM cowork_sessions WHERE id='history'").get())
     .toEqual({ status: 'idle', claude_session_id: null });
+  expect(new LocalDshSessionDeletions(db).has('old')).toBe(true);
+  expect(db.prepare("SELECT files_pending FROM local_dsh_session_deletions WHERE dsh_session_id='old'").get())
+    .toEqual({ files_pending: 0 });
   expect(store.controlBindings(owner)).toEqual([]);
   expect(store.assertHistoryReader('history', owner)).toBe(true);
   for (const denied of [null, { ...owner, scopeKey: 'enterprise:2' }, { ...owner, userId: 'two' }]) {
@@ -102,4 +107,32 @@ test('restores independent sidecars after a conflict and permits an idempotent r
   restore();
   expect(hasUnrestoredRemoteSidecars(root)).toBe(false);
   expect(fs.readFileSync(sync, 'utf8')).toBe('sync');
+});
+
+test('detaching restored native sessions retains detached journals without blocking live unowned sessions', () => {
+  const { root, db, store } = setup();
+  const bindings = new LocalDshSessionBindingStore(db);
+  store.transaction(() => {
+    db.exec("INSERT INTO cowork_sessions VALUES ('unowned','local',1,1,'idle','dsh:live-local')");
+    db.exec("INSERT INTO cowork_sessions VALUES ('bound-only','bound',1,1,'idle',null)");
+    store.assignNew('bound-only', owner, 'local_create');
+    db.exec("INSERT INTO cowork_sessions VALUES ('shared-owned','shared',1,1,'idle','dsh:shared-native')");
+    store.assignNew('shared-owned', owner, 'local_create');
+    db.exec("INSERT INTO cowork_sessions VALUES ('shared-unowned','shared2',1,1,'idle','dsh:shared-native')");
+  });
+  bindings.upsertBinding({ coworkSessionId: 'history', dshSessionId: 'old', syncedSeq: 4 });
+  bindings.upsertBinding({ coworkSessionId: 'bound-only', dshSessionId: 'bound-detached', syncedSeq: 2 });
+  bindings.upsertBinding({ coworkSessionId: 'unowned', dshSessionId: 'live-local', syncedSeq: 3 });
+
+  expect(prepareRestoredRemoteHistory(db, path.join(root, 'empty.sqlite'), true)).toBeTypeOf('string');
+
+  const deletions = new LocalDshSessionDeletions(db);
+  expect(deletions.has('old')).toBe(true);
+  expect(deletions.has('bound-detached')).toBe(true);
+  // Shared and unowned live sessions must remain active and discoverable.
+  expect(deletions.has('shared-native')).toBe(false);
+  expect(deletions.has('live-local')).toBe(false);
+  expect(bindings.getByCoworkSessionId('history')).toBeNull();
+  expect(bindings.getByCoworkSessionId('bound-only')).toBeNull();
+  expect(bindings.getByCoworkSessionId('unowned')?.dshSessionId).toBe('live-local');
 });

@@ -562,7 +562,9 @@ export class CoworkAttachmentStageService {
     const persistedRef: DshPersistedAttachmentRef = {
       kind: DshPersistedAttachmentKind.File,
       ...uploaded.file,
-      ...(meta.kind === StagedAttachmentKind.Image ? { originalIsImage: true } : {}),
+      ...(meta.kind === StagedAttachmentKind.Image
+        ? { originalIsImage: true }
+        : { sourceLocalPath: meta.sourceLocalPath }),
     };
     record.cachedUpload = {
       dshSessionId: params.dshSessionId,
@@ -582,6 +584,7 @@ export class CoworkAttachmentStageService {
     options: {
       dshSessionId: string;
       useImageInput: boolean;
+      fileOnlyStageIds?: ReadonlySet<string>;
       isSubagent?: boolean;
       forceReupload?: boolean;
       uploader: DshAttachmentUploader;
@@ -597,7 +600,7 @@ export class CoworkAttachmentStageService {
       const resolved = await this.resolveSingleForSession({
         stageId,
         dshSessionId: options.dshSessionId,
-        useImageInput: options.useImageInput,
+        useImageInput: options.useImageInput && !options.fileOnlyStageIds?.has(stageId),
         isSubagent: Boolean(options.isSubagent),
         forceReupload: Boolean(options.forceReupload),
         uploader: options.uploader,
