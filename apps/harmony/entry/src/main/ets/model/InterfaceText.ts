@@ -1097,6 +1097,8 @@ const english:Record<string,string> = {
   "正在梳理要点": "Sorting out the details",
   "正在分析": "Analyzing",
   "正在思考": "Thinking",
+  "正在处理": "Working",
+  "正在准备提问": "Preparing a question",
   "云端正忙，任务已排队": "Cloud service is busy. Your task is queued.",
   "正在等待其他任务结束": "Waiting for another task to finish",
   "正在等待云端服务恢复": "Waiting for the cloud service to recover",

@@ -1,8 +1,8 @@
 import { ActivityIndicator } from './ActivityIndicator';
 import { glassMenu } from './GlassSurface';
 import { iconTint } from './IconTint';
-import { processLabel,elapsedLabel } from '../model/CloudProcess';
-import { pasteboard,settings } from '@kit.BasicServicesKit';
+import { ActiveProcessIndicator } from './ActiveProcessIndicator';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { RunNotice } from '../model/CloudTasks';
 import { interfaceText } from '../model/InterfaceText';
 
@@ -12,43 +12,17 @@ export struct CloudRunNotice {
   historical:boolean = false;
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @State now:number = Date.now();
-  private began:number = Date.now();
   private timer:number = -1;
-  @State reduced:boolean = false;
-  @State age:number = 0;
-  private wasWaiting:boolean = false;
-  private mounted:boolean = false;
   private syncClock():void {
-    if (!this.mounted) return;
-    const waiting = !!this.notice.waiting;
-    if (waiting!==this.wasWaiting) { this.began = Date.now(); this.age = 0; }
-    this.wasWaiting = waiting;
     clearInterval(this.timer);
-    this.now = Date.now();
-    if (this.notice.process || this.notice.until) {
-      this.timer = setInterval(() => {
-        this.now = Date.now();
-        this.age = Math.max(0,this.now-this.began);
-      },this.notice.process ? 200 : 1000);
+    if (this.notice.until) {
+      this.now = Date.now();
+      this.timer = setInterval(() => { this.now = Date.now(); },1000);
     }
   }
-  aboutToAppear():void {
-    this.mounted = true;
-    this.syncClock();
-    if (this.notice.process) {
-      settings.getValue(this.getUIContext().getHostContext()!,settings.display.ANIMATOR_DURATION_SCALE).then((v:string) => {
-        if (this.mounted) this.reduced = v.trim()!=='' && Number(v)===0;
-      }).catch(() => {});
-    }
-  }
-  aboutToDisappear():void { this.mounted = false; clearInterval(this.timer); }
+  aboutToAppear():void { this.syncClock(); }
+  aboutToDisappear():void { clearInterval(this.timer); }
   private tr(s:string):string { return interfaceText(s,this.language); }
-  private label():string {
-    return this.tr(processLabel(this.notice.label,!!this.notice.waiting,this.age,this.reduced));
-  }
-  private pulse():number {
-    return (1-Math.cos(Math.PI*this.age/900))/2;
-  }
   private hint():string {
     if (this.notice.hint) return this.tr(this.notice.hint);
     const seconds = Math.floor((Date.parse(this.notice.until || '')-this.now)/1000);
@@ -82,20 +56,16 @@ export struct CloudRunNotice {
       Column() { this.failure() }.alignItems(HorizontalAlign.Start).width('100%').bindContextMenu(this.copyMenu(),ResponseType.LongPress,{placement:Placement.BottomLeft})
     } else if (this.notice.diagnostics!==undefined) {
       Column() { this.failure() }.alignItems(HorizontalAlign.Start).width('100%')
+    } else if (this.notice.process) {
+      ActiveProcessIndicator({label:this.notice.label,waiting:!!this.notice.waiting,start:this.notice.start || ''})
     } else {
       Column({space:4}) {
         Row({space:8}) {
-          if (this.notice.process) {
-            Circle().width(8).height(8).foregroundColor($r('app.color.running_indicator'))
-              .opacity(this.reduced ? 0.7 : 0.35+0.55*this.pulse())
-              .scale({x:this.reduced ? 1 : 0.8+0.2*this.pulse(),y:this.reduced ? 1 : 0.8+0.2*this.pulse()})
-          } else if (this.notice.active) { ActivityIndicator({diameter:14}) }
-          Text(this.label()).fontSize(14).fontColor($r('app.color.secondary')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-            .accessibilityText(this.notice.waiting && this.age<30000 ? this.tr('正在思考') : this.label())
-          if (elapsedLabel(this.notice.start,this.now)) { Text(elapsedLabel(this.notice.start,this.now)).accessibilityLevel('no').fontSize(12).fontColor($r('app.color.secondary')) }
+          if (this.notice.active) { ActivityIndicator({diameter:14}) }
+          Text(this.tr(this.notice.label)).fontSize(14).fontColor($r('app.color.secondary')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         }.width('100%')
         if (this.hint()) { Text(this.hint()).fontSize(12).fontColor($r('app.color.secondary')) }
-      }.alignItems(HorizontalAlign.Start).width('100%').padding({top:this.notice.process ? 6 : 8,bottom:this.notice.process ? 6 : 8})
+      }.alignItems(HorizontalAlign.Start).width('100%').padding({top:8,bottom:8})
     }
   }
 }

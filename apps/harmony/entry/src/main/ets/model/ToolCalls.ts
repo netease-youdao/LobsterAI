@@ -153,8 +153,35 @@ function footerOwner(group: ToolMessage[]): number {
   return owner;
 }
 
+const decisionStatuses = ['waiting_user', 'waiting_approval'];
+const liveRunStatuses = ['starting', 'queued', 'running'];
+
 function requiresAction(row:TimelinePart):boolean {
-  return ['waiting_user','waiting_approval'].includes(row.call?.state?.status ?? '');
+  return decisionStatuses.includes(row.call?.state?.status ?? '');
+}
+
+function pendingDecision(runId: string | undefined, states: ToolState[]): boolean {
+  return !!runId && states.some(tool => tool.runId === runId && decisionStatuses.includes(tool.status ?? ''));
+}
+
+export function waitingForDesktopReply(runId: string, messages: ToolMessage[], rows: TimelinePart[], states: ToolState[]): boolean {
+  if (!runId || pendingDecision(runId, states)) return false;
+  // A streamed message may exist before its first text block is visible.
+  return !rows.some(row => {
+    if (row.showActivity) return true;
+    const message = messages[row.source];
+    return !row.reference && message?.runId === runId && (message.role === 'assistant' || requiresAction(row));
+  });
+}
+
+export function desktopActivityLabel(row: TimelinePart, language: string): string {
+  if (row.thought !== undefined || row.plainText === '') return '正在思考';
+  if (row.call?.active) {
+    if (toolName(row.call) === 'ask_user_question') return '正在准备提问';
+    return callTitle(row.call, language);
+  }
+  if (row.call || row.notice || row.artifacts || row.attachment || row.unsupported) return '正在处理';
+  return '正在生成回复';
 }
 
 function transientCall(call:ToolCall):boolean {
@@ -171,7 +198,7 @@ export function activityIconName(names:string[]):string {
   return names[0];
 }
 
-const runningToolStatuses = ['pending','queued','starting','running','waiting_user','waiting_approval'];
+const runningToolStatuses = ['pending', ...liveRunStatuses, ...decisionStatuses];
 
 export function failedTool(call:ToolCall):boolean {
   return ['failed','cancelled'].includes(call.state?.status ?? '') ||
@@ -330,9 +357,9 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       call.active = running && (expanded === undefined || active);
     });
     if (expanded) {
-      // Activity rows already show their own live state.
+      // Keep the progress indicator on the last visible step, including gaps between streamed messages.
       const last = rows[rows.length-1];
-      if (active && last?.showActivity && last.text === '' && !last.pending &&
+      if (active && last?.showActivity && last.plainText === '' && !last.pending &&
           rows.slice(rowStart).some(row => row.call || row.thought !== undefined)) rows.pop();
       if (!active) foldProcess(rows,rowStart,group,start,expanded,translate,current && matchesRun && hasTerminalNotice);
       groupActivity(rows,rowStart,active,expanded,translate,language);
@@ -340,8 +367,13 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
     if (fileRow) { fileRow.text = replyText; rows.push(fileRow); }
     const owner = active ? -1 : footerOwner(group);
     if (owner >= 0 && rows.length) { rows[rows.length-1].footerSource = start + owner; }
+    const live = active && end === messages.length && (!run?.status || liveRunStatuses.includes(run.status)) &&
+      !pendingDecision(run?.id ?? currentRun, states) && !rows.slice(rowStart).some(requiresAction);
     for (let i = rowStart; i < rows.length; i++) {
-      if (messages[rows[i].source]?.role !== 'user') rows[i].responseStart = start;
+      const row = rows[i];
+      if (messages[row.source]?.role === 'user') continue;
+      row.responseStart = start;
+      if (expanded) row.showActivity = live && i === rows.length-1 && row.errorText === undefined;
     }
     rowStart = rows.length;
     start = end;
@@ -457,7 +489,7 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       });
       if (!fileRow) fileRow = { key: base + ':files', source, showActivity: false };
     }
-    if (streaming && message.role === 'assistant' && source === messages.length-1) {
+    if (!expanded && streaming && message.role === 'assistant' && source === messages.length-1) {
       if (rows.length && rows[rows.length - 1].source === source && rows[rows.length - 1].errorText === undefined && !rows[rows.length - 1].unsupported && !rows[rows.length - 1].notice && !rows[rows.length - 1].attachment && !rows[rows.length - 1].call && rows[rows.length - 1].thought === undefined) {
         rows[rows.length - 1].showActivity = true;
       } else {

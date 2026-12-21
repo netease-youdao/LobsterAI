@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { interfaceText } from '../../entry/src/main/ets/model/InterfaceText.ts';
-import { toolFileDiff, toolDiffHeight } from '../../entry/src/main/ets/model/ToolCalls.ts';
+import { timelineParts, toolFileDiff, toolDiffHeight, waitingForDesktopReply } from '../../entry/src/main/ets/model/ToolCalls.ts';
 
 const root = join(process.env.LOBSTER_HARMONY_BUILD ?? '.', 'entry/build/default/cache/default/default@CompileArkTS/esmodule/debug/entry/src/main/ets/components');
 const files = ['GlassSurface','ReadStateContent','ConversationTimeline','SessionHistory','ToolFileChanges'];
@@ -35,7 +35,7 @@ function renderFixture(scale=1) {
   const widgets = Object.fromEntries(names.map(name=>[name,mock({})]));
   const program = runInNewContext(code+'\n;({ConversationTimeline, SessionHistory, ToolFileChanges})',{
     ...widgets,ViewPU:View,ObservedPropertySimplePU:Prop,SynchedPropertyObjectOneWayPU:Prop,SynchedPropertySimpleOneWayPU:Prop,
-    iconTint:x=>x,interfaceText,toolDiffHeight,refreshIndicator:noop,Color:{Transparent:'transparent'},
+    iconTint:x=>x,interfaceText,toolDiffHeight,waitingForDesktopReply,refreshIndicator:noop,Color:{Transparent:'transparent'},
     If:mock({canRetake:()=>false}),Text:mock({create:value=>texts.push(value)}),
     Scroll:mock({height:value=>heights.push(value)}),
     ListItem:mock({create:(render,lazy)=>{
@@ -87,6 +87,32 @@ test('a desktop conversation offers reload only online and preserves visible mes
     if (controls[0].enabled) controls[0].click();
     assert.equal(attempts,busy?0:1);
   }
+});
+
+test('desktop waiting and inline indicators are mutually exclusive through send, approval and reply', () => {
+  const {program} = renderFixture();
+  const user = {messageId:'u', role:'user', runId:'r', text:'hello'};
+  const reply = {messageId:'a', role:'assistant', runId:'r', status:'streaming'};
+  const thought = {type:'thinking', text:'plan'};
+  const question = {type:'tool_input', toolName:'ask_user_question', toolCallId:'q'};
+  const approval = {toolCallId:'q', runId:'r', status:'waiting_approval'};
+  function indicators(response, tools = [], awaitingInput = false) {
+    const messages = response ? [user,response] : [user];
+    const desktopRun = {id:'r', status:'running', awaitingInput};
+    const rows = timelineParts(messages, tools, [], undefined, desktopRun);
+    const waiting = program.ConversationTimeline.prototype.waitingForReply.call({
+      messages, rows, tools, desktopRun, waitingRun:awaitingInput ? '' : 'r', optimisticCreate:awaitingInput
+    });
+    return [waiting, rows.filter(row => row.showActivity).length];
+  }
+  assert.deepEqual(indicators(undefined, [], true), [false,0]);
+  assert.deepEqual(indicators(), [true,0]);
+  assert.deepEqual(indicators({...reply, blocks:[{type:'text',text:''}]}), [true,0]);
+  assert.deepEqual(indicators(undefined, [approval]), [false,0]);
+  assert.deepEqual(indicators({...reply, role:'tool', blocks:[question]}, [approval]), [false,0]);
+  assert.deepEqual(indicators({...reply, blocks:[question,thought]}, [approval]), [false,0]);
+  assert.deepEqual(indicators({...reply, blocks:[thought]}, [{...approval,runId:'old'}]), [false,1]);
+  assert.deepEqual(indicators({...reply, blocks:[thought]}), [false,1]);
 });
 
 test('compiled desktop edits toggle Unified / Split without resizing the viewport or losing empty insertions',()=>{

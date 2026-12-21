@@ -1,4 +1,5 @@
-import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
+import { refreshIndicator } from './ActivityIndicator';
+import { ActiveProcessIndicator } from './ActiveProcessIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { messageCopyMenu } from './MessageCopyMenu';
 import { DetailPlaceholder } from '../model/DesktopDetailState';
@@ -41,7 +42,7 @@ import { InputConnection } from '../model/RemoteInputFile';
 import { cacheGeneration } from '../model/ConversationCache';
 import { historyRequest } from '../model/RemoteHistoryRequest';
 import { readReplyBlock } from '../model/ReadReplyBlock';
-import { ReplyBlockRequest, blockContentKey, displayMessageBlocks, replyTime, replyCopyText, timelineParts, TimelinePart, ToolBlock, ToolCall, ToolState } from '../model/ToolCalls';
+import { ReplyBlockRequest, blockContentKey, desktopActivityLabel, displayMessageBlocks, replyTime, replyCopyText, timelineParts, TimelinePart, ToolBlock, ToolCall, ToolState, waitingForDesktopReply } from '../model/ToolCalls';
 import { CloudMessageReference } from './CloudMessageReference';
 import { ReplyMarkdown } from './ReplyMarkdown';
 import { ConversationMessage, visibleText } from '../model/Conversation';
@@ -281,7 +282,7 @@ export struct ConversationTimeline {
   @Prop @Watch('dataChanged') messages: ConversationMessage[] = [];
   @Prop @Watch('dataChanged') waitingRun:string = '';
   private waitingForReply():boolean {
-    return !!this.waitingRun && !this.messages.some(m => m.role === 'assistant' && m.type !== 'reference' && m.runId === this.waitingRun);
+    return !this.desktopRun?.awaitingInput && waitingForDesktopReply(this.waitingRun,this.messages,this.rows,this.tools);
   }
   @Prop @Watch('resetFollow') sessionId: string = '';
   private resetFollow(): void {
@@ -749,12 +750,6 @@ export struct ConversationTimeline {
           ReplyMarkdown({reveal:this.tail.reveal,onScrollTouch:this.onScrollTouch, fileNames:this.rows[index].displayedFileNames || [], openFile:(path:string) => this.openLinkedFile(this.messages[this.rows[index].source].messageId,path),
             source: this.rows[index].text ?? visibleText(this.messages[this.rows[index].source]) })
         }
-        if (!this.runState.paused && this.rows[index].showActivity) {
-          Row({ space: 8 }) {
-            ActivityIndicator({diameter:14})
-            Text(interfaceText('正在生成回复',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
-          }
-        }
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
     ForEach(this.rows[index].pending ?? this.rows[index].call?.pending ?? [],(item:ReplyBlockRequest) => {
@@ -825,6 +820,10 @@ export struct ConversationTimeline {
         ForEach(this.rows, (part: TimelinePart, index: number) => {
           Column() {
             this.transcriptPart(part,index)
+            if (this.rows[index].showActivity && !this.runState.paused && !this.readOffline && !this.stopPhase) {
+              ActiveProcessIndicator({label:desktopActivityLabel(this.rows[index],this.appLanguage)})
+                .margin({top:ConversationMessageSpacing.responseSectionGap})
+            }
             if (this.stoppedFooter && !this.stoppedFooter.extra && this.rows[index].footerSource === this.stoppedFooter.source) {
               this.footer(this.messages[this.stoppedFooter.source],this.stoppedFooter.timestamp || '',this.stoppedFooter.model,
                 this.creditsEnabled ? this.stoppedFooter.credits : '',this.partInsets(index).beforeFooter,0)
@@ -854,10 +853,8 @@ export struct ConversationTimeline {
           DesktopRunNotice({title:interfaceText('当前会话暂不可控制',this.appLanguage),
             detail:interfaceText('草稿已保留，请稍后重试。',this.appLanguage)})
         } else if (!this.runState.paused && !this.readOffline && this.waitingForReply()) {
-          Row({space:8}) {
-            ActivityIndicator({diameter:14})
-            Text(interfaceText('正在思考',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
-          }.width('100%').padding({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
+          ActiveProcessIndicator({waiting:true})
+            .margin({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
         }
         if (!this.runState.banner && (this.readOffline ? !this.rows.length : !!this.readError)) { this.readRetryNotice() }
       }.id('desktop-timeline-content').bindContentCover($$this.inputOpen,this.inputViewer())
