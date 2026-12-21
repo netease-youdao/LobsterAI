@@ -32,17 +32,21 @@ test('plan selection and checkout use the same themed Android check circle', () 
   }
 });
 
-test('the About You icon uses the settings foreground for both filled paths in each theme', () => {
+test('About You and Connect Computer filled icons use the foreground color in each theme', () => {
   const read = path => readFileSync(new URL('../entry/src/main/resources/' + path, import.meta.url), 'utf8');
-  const paths = [];
-  for (const theme of ['base', 'dark']) {
-    const colors = JSON.parse(read(theme + '/element/color.json')).color;
-    const ink = colors.find(color => color.name === 'ink').value;
-    const icon = read(theme + '/media/settings_user.svg');
-    assert.deepEqual(Array.from(icon.matchAll(/fill="([^"]+)"/g), match => match[1]), [ink, ink]);
-    paths.push(Array.from(icon.matchAll(/<path d="([^"]+)"/g), match => match[1]));
+  const icons = { settings_user: 2, device_folder_filled: 1, device_check_circle_filled: 1 };
+  for (const [name, count] of Object.entries(icons)) {
+    const paths = [];
+    for (const theme of ['base', 'dark']) {
+      const colors = JSON.parse(read(theme + '/element/color.json')).color;
+      const ink = colors.find(color => color.name === 'ink').value;
+      const icon = read(theme + '/media/' + name + '.svg');
+      const fills = Array.from(icon.matchAll(/fill="([^"]+)"/g), match => match[1]);
+      assert.deepEqual(fills, Array(count).fill(ink), theme + '/' + name);
+      paths.push(Array.from(icon.matchAll(/<path d="([^"]+)"/g), match => match[1]));
+    }
+    assert.deepEqual(paths[0], paths[1], name);
   }
-  assert.deepEqual(paths[0], paths[1]);
 });
 
 test('the directory keeps the Android pin and clear silhouettes filled in both themes', () => {
