@@ -14,6 +14,7 @@ import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
 import { buildExternalDshMessageId, DshExternalMessagePartKind } from '../libs/agentEngine/dshExternalEventTranslator';
+import { DshRuntimeAdapter } from '../libs/agentEngine/dshRuntimeAdapter';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { reserveCoworkInput } from '../libs/cowork/coworkSubmissionService';
 import { createSessionFromHistory, historyRecoveryToken } from '../libs/cowork/historyRecovery';
@@ -28,6 +29,7 @@ import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import { OwnershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash } from './canonical';
 import { type InboxEntry, RemoteBridge } from './remoteBridge';
+import { LocalDispatchOrigin, LocalDispatchPhase } from './remoteStore';
 import { currentRemoteExecution, SessionCommandService } from './sessionCommandService';
 
 const owner = { userId: '10001', scopeKey: 'personal' };
@@ -471,8 +473,8 @@ it.each([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Interrupted])('admit
   expect(query).toHaveBeenCalledWith(id, requestId, undefined);
 });
 
-function detachedDesktopTurn() {
-  const f = fixture();
+function detachedDesktopTurn(file?: string) {
+  const f = fixture(file);
   const { store, remote, runtime } = f;
   const { id } = store.createSession('Lost browser stream', tmpdir(), '', 'local', [], AgentId.Main, '', { owner });
   const native = 'session-browser';
@@ -739,6 +741,171 @@ it('finalizes a verified late child notice once even if the parent turn number d
   ]);
   expect(remote.get(`desktopStop:${id}`)).toBeNull();
   expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
+});
+
+const returnedInput = {
+  status: DshRemoteTurnStatus.Cancelled, turn: 2, hasActiveRun: true, pendingItem: 'unopened',
+  activity: { nextTurn: 1, nextStep: 0, children: 0 },
+};
+const withdrawn = { status: DshRemoteTurnStatus.Cancelled, turn: 2, hasActiveRun: false };
+
+it('keeps the desktop in stopping state between a live stream abort and durable inbox confirmation', async () => {
+  const { store, remote, id, requestId } = closingDesktopFixture();
+  const abort = Promise.withResolvers<void>();
+  const flushed = Promise.withResolvers<void>();
+  const prompted = Promise.withResolvers<void>();
+  const client = {
+    promptSession: async () => { prompted.resolve(); return { accepted: true }; },
+    onWaterfall: vi.fn(() => () => undefined),
+    async *followSession() {
+      await abort.promise;
+      yield { type: 'event', event: { seq: 1, type: 'turn/start', data: { turn: 2 } } };
+      yield { type: 'event', event: { seq: 2, type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } } };
+    },
+    callOps: vi.fn(async (action: string, params?: { confirmReturnedInput?: object }) => {
+      if (action === DshOpsAction.CancelDesktopTurn) {
+        if (!params?.confirmReturnedInput) {
+          abort.resolve();
+          return returnedInput;
+        }
+        await flushed.promise;
+      }
+      return { ...withdrawn, records: [], hasMore: false };
+    }),
+  };
+  const adapter = new DshRuntimeAdapter({
+    store: {
+      remote, remoteCreationOwner: () => owner, runSessionTransaction: operation => store.runSessionTransaction(operation),
+      getSession: (sessionId, limit) => store.getSession(sessionId, limit),
+      addMessage: (...args) => store.addMessage(...args),
+      updateMessageContent: (sessionId, messageId, content, metadata) => store.updateMessage(sessionId, messageId, { content, metadata }),
+      updateSession: (sessionId, updates) => store.updateSession(sessionId, updates),
+    },
+    hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+      bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() },
+  });
+  const status = vi.fn();
+  const usage = vi.fn();
+  adapter.on('sessionStatus', status);
+  adapter.on('sessionStopped', usage);
+  const stream = adapter.continueSession(id, 'original', {
+    requestId, skipInitialUserMessage: true, localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() },
+  });
+  await Promise.race([prompted.promise, stream]);
+  const stopping = adapter.stopDesktopSession(id);
+  await stream;
+  expect(usage).toHaveBeenCalledOnce();
+  expect(status).not.toHaveBeenCalledWith(id, CoworkSessionStatusValue.Idle);
+  expect(store.getSession(id, 0)?.status).toBe(CoworkSessionStatusValue.Running);
+  expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
+  flushed.resolve();
+  expect(await stopping).toBe(true);
+  expect(usage).toHaveBeenCalledOnce();
+  expect(status).toHaveBeenLastCalledWith(id, CoworkSessionStatusValue.Idle);
+  expect(remote.get(`desktopStop:${id}`)).toBeNull();
+});
+
+function stoppedDesktopFixture(file?: string) {
+  const original = detachedDesktopTurn(file);
+  const { id, requestId, native, run, binding } = original;
+  const intent = { owner, route: RemoteEnvironment.Test, requestId, nativeId: native, runId: run.runId };
+  original.remote.put(`desktopStop:${id}`, intent);
+  original.remote.updateRun(id, RemoteRunStatus.Reconciling);
+  original.store.updateSession(id, { status: CoworkSessionStatusValue.Idle });
+  if (file) {
+    original.bridge.stop();
+    original.db.close();
+  }
+  const { remote, store, service } = file ? fixture(file) : original;
+  const callOps = vi.fn().mockResolvedValueOnce(returnedInput).mockResolvedValue(withdrawn);
+  const client = { callOps } as unknown as DshTypertClient;
+  const actor = vi.fn(() => owner);
+  const stop = new DshDesktopStop({
+    store: () => remote, runSessionTransaction: operation => store.runSessionTransaction(operation),
+    owner: actor, route: () => intent.route, client: () => client,
+    evidence: new DshRemoteTurnEvidence(() => store, () => client),
+    settle: (sessionId, _, status) => remote.updateRun(sessionId, status),
+  });
+  return { remote, store, service, id, requestId, native, run, binding, stop, intent, actor, callOps,
+    resume: () => stop.resumePending(id, requestId, () => {}) };
+}
+
+it('automatically recovers a persisted desktop stop after restart before any send and keeps the existing history', async ({ onTestFinished }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-returned-input-'));
+  onTestFinished(() => removeFixtureDirectory(dir));
+  const { stop, resume, callOps, remote, store, id, native, requestId, run, service } = stoppedDesktopFixture(join(dir, 'cowork.sqlite'));
+  expect(remote.isPriorDesktopDispatch(id, run.runId)).toBe(true);
+  const original = store.getSession(id)!.messages;
+  stop.recover();
+  stop.recover();
+  await vi.waitFor(() => expect(remote.get(`desktopStop:${id}`)).toBeNull());
+  expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.CancelDesktopTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn,
+  ]);
+  expect(callOps.mock.calls[1][1]).toMatchObject({ sessionId: native, requestId,
+    confirmReturnedInput: { turn: returnedInput.turn, itemId: returnedInput.pendingItem } });
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
+  expect(store.getSession(id)!.messages).toEqual(original);
+  expect(resume()).toBeUndefined();
+  const send = vi.fn(async () => ({ success: true }));
+  expect(await service.submit({ sessionId: id, prompt: 'continue' }, false, send)).toEqual({ success: true });
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('settles a lost discard receipt on fresh observation without resending the withdrawal', async () => {
+  const { callOps, remote, id, resume } = stoppedDesktopFixture();
+  callOps.mockRejectedValueOnce(new Error('reply lost'));
+  expect(await resume()).toBe(false);
+  expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
+  expect(await resume()).toBe(true);
+  expect(callOps.mock.calls.filter(([, params]) => params.confirmReturnedInput)).toHaveLength(1);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
+});
+
+it('requires the same owner, stop intent, local dispatch and absence of other work for targeted withdrawal', async () => {
+  const { remote, id, callOps, actor, run, resume, intent, binding } = stoppedDesktopFixture();
+  callOps.mockResolvedValue(returnedInput);
+  for (const prefix of ['runCommand:', 'inputFence:', 'pendingRunStop:']) {
+    remote.put(prefix + id, 'other');
+    expect(await resume()).toBe(false);
+    remote.remove(prefix + id);
+  }
+  remote.updateLocalApprovalBlocker(id, 'approval', run.runId, true);
+  expect(await resume()).toBe(false);
+  remote.updateLocalApprovalBlocker(id, 'approval', null, false);
+  remote.put(`gatewayRun:${id}`, { ...binding, localSteerIds: ['another'] });
+  expect(await resume()).toBe(false);
+  remote.put(`gatewayRun:${id}`, binding);
+  actor.mockReturnValueOnce({ ...owner, userId: 'different' });
+  expect(await resume()).toBe(false);
+  const summary = vi.spyOn(remote, 'getDispatchSummary').mockReturnValueOnce(null);
+  expect(await resume()).toBe(false);
+  summary.mockReturnValueOnce({ origin: LocalDispatchOrigin.Mobile, phase: LocalDispatchPhase.Dispatching, isPriorBoot: true });
+  expect(await resume()).toBe(false);
+  summary.mockReturnValueOnce({ origin: LocalDispatchOrigin.Local, phase: LocalDispatchPhase.Prepared, isPriorBoot: true });
+  expect(await resume()).toBe(false);
+  vi.spyOn(remote, 'assertNoDeletionEffect').mockImplementationOnce(() => { throw new Error('deleting'); });
+  expect(await resume()).toBe(false);
+  expect(callOps.mock.calls.some(([, params]) => params.confirmReturnedInput)).toBe(false);
+  expect(remote.get(`desktopStop:${id}`)).toEqual(intent);
+});
+
+it('rejects an owner change during withdrawal, an outdated receipt or a successor during replay', async () => {
+  const { remote, id, callOps, actor, resume, intent } = stoppedDesktopFixture();
+  callOps.mockImplementationOnce(async () => {
+    actor.mockReturnValue({ ...owner, userId: 'different' });
+    return withdrawn;
+  });
+  expect(await resume()).toBe(false);
+  actor.mockReturnValue(owner);
+  for (const reply of [returnedInput, { ...withdrawn, turn: 1 }, { ...withdrawn, hasActiveRun: undefined }]) {
+    callOps.mockResolvedValueOnce(returnedInput).mockResolvedValueOnce(reply);
+    expect(await resume()).toBe(false);
+  }
+  callOps.mockResolvedValueOnce(returnedInput).mockResolvedValueOnce(withdrawn).mockResolvedValueOnce({ ...withdrawn, hasActiveRun: true });
+  expect(await resume()).toBe(false);
+  expect(remote.get(`desktopStop:${id}`)).toEqual(intent);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
 });
 
 it('persists a desktop stop while the Host is offline and rechecks the original owner and route before recovery', async () => {

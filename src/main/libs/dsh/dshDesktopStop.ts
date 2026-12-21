@@ -3,7 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DshOpsAction, DshRemoteTurnUnknownReason } from '../../../shared/dshEngine/hostConstants';
 import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/constants';
 import { sameOwner } from '../../remote/canonical';
-import type { RemoteStore } from '../../remote/remoteStore';
+import { LocalDispatchOrigin, LocalDispatchPhase, type RemoteStore } from '../../remote/remoteStore';
+import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
 import type { SteerEvidence } from './dshRecoveredSteers';
 import { type DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurnEvidence';
 import type { DshTypertClient } from './dshTypertClient';
@@ -13,6 +14,7 @@ const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, 
 type End = typeof terminal[number];
 type Intent = { requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
 type Status = SteerEvidence & { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
+  pendingItem?: string; activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
 
 export class DshDesktopStop {
@@ -168,14 +170,25 @@ export class DshDesktopStop {
     })().catch((): void => undefined).finally(() => { this.recovering = undefined; });
   }
 
-  private check(id: string, intent: Intent, store: RemoteStore): void {
+  private check(id: string, intent: Intent, store: RemoteStore, confirmingInput = false): void {
     const actor = this.deps.owner();
     if (this.deps.route() !== intent.route) throw new Error('Desktop stop route changed');
     if (actor !== null ? !sameOwner(actor, intent.owner) : intent.owner !== null) throw new Error('Desktop stop owner changed');
     try { store.assertActor(id, actor); }
-    catch { store.assertQuarantinedStop(id, intent.runId, actor); }
+    catch (error) {
+      if (confirmingInput) throw error;
+      store.assertQuarantinedStop(id, intent.runId, actor);
+    }
     const binding = this.deps.evidence.binding(id, intent.requestId);
     if (binding?.remoteRunId !== intent.runId || binding.sessionKey !== intent.nativeId) throw new Error('Desktop stop binding changed');
+    if (!confirmingInput) return;
+    store.assertNoDeletionEffect(id);
+    const dispatch = store.getDispatchSummary(id, intent.runId);
+    if (dispatch?.origin !== LocalDispatchOrigin.Local || dispatch.phase !== LocalDispatchPhase.Dispatching
+      || store.get('runCommand:' + id) !== null || store.get('inputFence:' + id) !== null || store.get('pendingRunStop:' + id) !== null
+      || store.pendingDecisionStatus(id, intent.runId) || binding.localSteerIds?.length) {
+      throw new Error('Desktop input ownership changed');
+    }
   }
 
   private resume(id: string, intent: Intent, checkAccess?: () => void): Promise<boolean> {
@@ -193,12 +206,17 @@ export class DshDesktopStop {
     const store = this.deps.store();
     if (!client || !store) return false;
     const signal = AbortSignal.timeout(5000);
+    let confirmingInput = false;
     const check = () => {
       signal.throwIfAborted();
       checkAccess?.();
-      if (this.deps.client() !== client) throw new Error('Desktop stop Host changed');
-      this.check(id, intent, store);
-      if (store.get<Intent>(prefix + id)?.requestId !== intent.requestId) throw new Error('Desktop stop replaced');
+      if (this.deps.client() !== client || this.deps.store() !== store) throw new Error('Desktop stop Host or store changed');
+      this.check(id, intent, store, confirmingInput);
+      const saved = store.get<Intent>(prefix + id);
+      if (saved?.requestId !== intent.requestId || saved.runId !== intent.runId || saved.nativeId !== intent.nativeId
+        || saved.route !== intent.route || (intent.owner ? !sameOwner(saved.owner, intent.owner) : saved.owner !== null)) {
+        throw new Error('Desktop stop replaced');
+      }
     };
     check();
     const run = store.run(id);
@@ -215,10 +233,10 @@ export class DshDesktopStop {
         ...(priorDesktopStop() ? { recoverCompletedCua: true } : {}),
       } : {}) };
     let observation: Status = {};
-    const report = (timeout: boolean) => console.warn('[DshDesktopStop] Stop unconfirmed', {
+    const report = (timeout: boolean, detail?: string) => console.warn('[DshDesktopStop] Stop unconfirmed', {
       timeout, status: observation.status, turn: observation.turn, canCancel: observation.canCancel,
-      reason: observation.unknownReason ?? (observation.foreignSourceKinds?.length ? DshRemoteTurnUnknownReason.ForeignInput : undefined),
-      sources: observation.foreignSourceKinds,
+      reason: observation.unknownReason ?? (observation.foreignSourceKinds?.length ? DshRemoteTurnUnknownReason.ForeignInput : detail),
+      sources: observation.foreignSourceKinds, activity: observation.activity, confirmingInput,
     });
     signal.onabort = () => report(true);
     try {
@@ -230,6 +248,23 @@ export class DshDesktopStop {
       for (;;) {
         check();
         if (terminal.includes(observation.status as End)) {
+          // DSH returns an unopened step's claim to next-turn before reporting
+          // the user abort. Only an explicit local stop may withdraw that item.
+          const { turn, pendingItem, activity } = observation;
+          if (observation.status === DshRemoteTurnStatus.Cancelled && observation.hasActiveRun === true
+            && Number.isSafeInteger(turn) && typeof pendingItem === 'string' && pendingItem
+            && activity?.nextTurn === 1 && activity.nextStep === 0 && activity.children === 0 && !activity.agentRunning) {
+            confirmingInput = true;
+            check();
+            const receipt = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn,
+              { ...params, confirmReturnedInput: { turn, itemId: pendingItem } }, signal, check);
+            check();
+            if (receipt.status !== DshRemoteTurnStatus.Cancelled || receipt.turn !== turn || receipt.hasActiveRun !== false) {
+              report(false, 'Returned desktop input could not be verified or withdrawn');
+              return false;
+            }
+            observation = receipt;
+          }
           // Finish a previously requested desktop stop after a crash, using
           // the same exclusive terminal proof as normal steer recovery. The
           // stop intent deliberately cancels the pending input.
@@ -253,6 +288,15 @@ export class DshDesktopStop {
               || observation.hasActiveRun !== false || !priorDesktopStop()) return false;
           } else if (this.deps.beforeOfflineSettle) {
             await this.deps.beforeOfflineSettle(id, intent.requestId, check);
+          }
+          if (confirmingInput) {
+            // Replay may have yielded to a successor. Read once more before committing.
+            check();
+            const fresh = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
+            if (fresh.status !== DshRemoteTurnStatus.Cancelled || fresh.turn !== turn || fresh.hasActiveRun !== false) {
+              report(false, 'Desktop turn changed after withdrawal');
+              return false;
+            }
           }
           this.deps.runSessionTransaction(() => {
             check();

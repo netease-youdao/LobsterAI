@@ -4762,6 +4762,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
 
       await streamTask;
+      // The desktop stop worker must confirm the inbox before publishing a terminal receipt.
+      if (turn.turnAborted && this.desktopStops.isPending(sessionId)) return;
       if (submissionEvidence && !turn.detachedForHostStop) {
         const evidence = await this.remoteEvidence.query(sessionId, requestId, undefined, false, () => turn.checkAccess?.()).catch((): null => null);
         if (evidence && evidence.hasActiveRun !== true && isDshTerminalTurnStatus(evidence.status)) {
@@ -5109,8 +5111,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (!turn.hasSubmissionEvidence) {
           this.emit('runTermination', coworkSessionId, '', turn.replyInterrupted ? 'interrupted' : 'cancelled');
         }
-        this.store.updateSession(coworkSessionId, { status: 'idle' });
-        this.emit('sessionStatus', coworkSessionId, 'idle');
+        if (!this.desktopStops.isPending(coworkSessionId)) {
+          this.store.updateSession(coworkSessionId, { status: 'idle' });
+          this.emit('sessionStatus', coworkSessionId, 'idle');
+        }
         this.emit('sessionStopped', coworkSessionId, {
           runIds: [dshSessionId],
           startedAt: turn.startedAt,
