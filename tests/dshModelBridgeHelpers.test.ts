@@ -34,6 +34,7 @@ type ModelBridgeHelpers = {
   ) => Record<string, unknown>;
   extractCatalogModelExtras: (
     catalogModel: unknown,
+    route?: { provider: string; model: string },
   ) => { headers?: Record<string, string>; inputLimits?: Record<string, unknown> };
   formatCatalogModelSummary: (rawModel: unknown) => Record<string, unknown> | null;
   isProbeSuccessChunk: (chunk: unknown) => boolean;
@@ -1510,6 +1511,32 @@ describe('model-bridge-helpers', () => {
       },
     );
     expect(lengthWithOutput[2].reason).toEqual({ kind: 'max-tokens' });
+  });
+
+  test('caps both image axes for plan Flash even without a pi-ai catalog match', async () => {
+    const { extractCatalogModelExtras } = await loadHelpers();
+    for (const model of ['deepseek-flash', 'deepseek-flash-YoudaoInner', 'deepseek-v4-flash']) {
+      expect(extractCatalogModelExtras(undefined, { provider: 'lobsterai-server', model })).toEqual({
+        inputLimits: { images: { resize: { maxWidth: 4096, maxHeight: 4096 } } },
+      });
+    }
+    expect(extractCatalogModelExtras(undefined, { provider: 'custom_0', model: 'deepseek-flash' })).toEqual({});
+    expect(extractCatalogModelExtras(undefined, { provider: 'lobsterai-server', model: 'glm-5.3-flash' })).toEqual({});
+  });
+
+  test('keeps stricter catalog limits and leaves shared image metadata untouched', async () => {
+    const { extractCatalogModelExtras } = await loadHelpers();
+    const resize = Object.freeze({ maxWidth: 8192, maxHeight: 2048, maxBytes: 1024 });
+    const catalog = {
+      headers: { 'X-Test': 'ok' },
+      inputLimits: { images: { resize, maxCount: 20 } },
+    };
+    expect(extractCatalogModelExtras(catalog, { provider: 'lobsterai-server', model: 'deepseek-flash' })).toEqual({
+      headers: catalog.headers,
+      inputLimits: { images: { resize: { maxWidth: 4096, maxHeight: 2048, maxBytes: 1024 }, maxCount: 20 } },
+    });
+    expect(catalog.inputLimits.images.resize).toBe(resize);
+    expect(extractCatalogModelExtras(catalog, { provider: 'custom_0', model: 'deepseek-flash' })).toEqual(catalog);
   });
 
   test('supports catalog-provider lookup, compat preservation, extras, summaries, and probe error redaction', async () => {
