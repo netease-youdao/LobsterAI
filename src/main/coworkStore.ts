@@ -3035,6 +3035,7 @@ export class CoworkStore {
           sequence,
         );
 
+      this.remote.hintLiveSession(sessionId);
       this.remote.afterCommit(() => telemetry?.emit(message.metadata?.isFinal === true ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, {
         messageId: id, writeKind: 'insert', persistOutcome: 'committed', phase: 'local_commit',
       }));
@@ -3376,6 +3377,7 @@ export class CoworkStore {
     `,
       )
       .run(...values);
+    if (result.changes > 0) this.remote.hintLiveSession(sessionId);
     if (result.changes > 0 && telemetry) this.remote.afterCommit(() => telemetry?.emit(updates.metadata?.isFinal === true
       ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, { writeKind: 'update', persistOutcome: 'committed', phase: 'local_commit' }));
     }); } catch (error) {

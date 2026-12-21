@@ -1,10 +1,13 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { payloadHash } from './canonical';
 import { type AvailabilityContext, RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
 import { availabilityControlSnapshot } from './remoteAvailabilitySource';
 import { ReplyModelDisplayVersion } from './remoteAvailabilityStore';
+import { HistoryProtocol } from './remoteHistoryProtocol';
+import * as candidates from './remoteLiveCandidates';
 import type { RemoteLiveProjectionJob } from './remoteLiveProjectionJob';
 import type { RemoteLiveRecovery } from './remoteLiveRecovery';
 import { deferStartupHistory, releaseStartupHistory } from './remoteStartup';
@@ -23,6 +26,7 @@ interface SchedulingAccess {
   live(context: AvailabilityContext): Promise<void>;
   encoder: RemoteLiveProjectionJob;
   liveRecovery: RemoteLiveRecovery;
+  liveScan: Map<string, number>;
   failures: Map<string, { count: number; retryAt: number }>;
 }
 const cleanup: Array<() => void> = [];
@@ -99,6 +103,170 @@ async function advanceBounded(milliseconds: number, maximumTimers = 1): Promise<
 }
 
 describe('availability scheduling with the real SQLite Store wake circuit', () => {
+  it('keeps an off-page turn across a cold start and sends its input before the fast reply', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    f.store.setWake((_urgent, id) => f.publisher.wake(id));
+    vi.spyOn(f.store, 'controlBindings').mockReturnValue([]);
+    let warm = false;
+    let ready = () => {};
+    vi.spyOn(f.access.encoder, 'ensureReady').mockImplementation((_db, notify) => {
+      ready = notify;
+      return warm;
+    });
+    f.publisher.start();
+    await advanceBounded(1500);
+    f.store.transaction(() => {
+      f.db.exec(`INSERT INTO cowork_messages VALUES
+        ('question','local','user','Q','{}',3,2),
+        ('answer','local','assistant','A','{}',4,3)`);
+      f.store.hintLiveSession('local');
+    });
+    await advanceBounded(350);
+    expect(f.request.mock.calls.map(([path]) => path)).toEqual(['/control/facts/batches']);
+    warm = true;
+    ready();
+    await advanceBounded(600);
+    expect(f.request.mock.calls.filter(([p]) => p === '/sync/live-projections').map(call => call[2].objectId))
+      .toEqual(['question', 'answer']);
+    expect(f.publisher.isMessageContextSynced('local', 'question')).toBe(true);
+    expect(f.publisher.isMessageContextSynced('local', 'answer')).toBe(true);
+  });
+
+  it('publishes cancellation independently while the question is in flight, then sends the latest reply once', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    f.store.setWake((_urgent, id) => f.publisher.wake(id));
+    vi.spyOn(f.store, 'controlBindings').mockReturnValue([]);
+    const receipt = deferred<void>();
+    const respond = f.request.getMockImplementation()!;
+    const published = () => f.request.mock.calls.filter(([path]) => path === '/sync/live-projections').map(call => call[2]);
+    f.request.mockImplementation(async (...args) => {
+      if (args[2].objectId === 'question') await receipt.promise;
+      return respond(...args);
+    });
+    f.publisher.start();
+    f.store.beginRun('local', 'from-phone');
+    f.store.transaction(() => {
+      f.db.exec(`INSERT INTO cowork_messages VALUES
+        ('question','local','user','Q','{}',3,2),
+        ('answer','local','assistant','A','{}',4,3)`);
+      f.store.hintLiveSession('local');
+    });
+    await advanceBounded(500);
+    expect(published().map(b => b.objectId)).toEqual(['question']);
+    f.store.transaction(() => {
+      f.db.exec("UPDATE cowork_messages SET content='Answer so far' WHERE id='answer'");
+      f.store.hintLiveSession('local');
+    });
+    f.store.updateRun('local', RemoteRunStatus.Cancelled);
+    await advanceBounded(600);
+    const facts = f.request.mock.calls.filter(([path]) => path === '/control/facts/batches').flatMap(call => call[2].facts);
+    expect(facts.some(fact => fact.payload.run?.status === RemoteRunStatus.Cancelled)).toBe(true);
+    expect(published()).toHaveLength(1);
+    receipt.resolve();
+    await advanceBounded(2400);
+    expect(published().map(b => [b.objectId, b.sourceObjectRevision])).toEqual([['question', '1'], ['answer', '2']]);
+    expect(f.publisher.isMessageContextSynced('local', 'answer')).toBe(true);
+  });
+
+  it('coalesces continuous writes without postponing the first send or losing the throttled final edit', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    f.store.setWake((_urgent, id) => f.publisher.wake(id));
+    const pages = vi.spyOn(f.store, 'controlBindings').mockReturnValue([]);
+    f.publisher.start();
+    await advanceBounded(300);
+    pages.mockClear();
+    for (let n = 1; n <= 12; n++) {
+      f.store.transaction(() => {
+        f.db.prepare("UPDATE cowork_messages SET content=? WHERE id='message'").run(String(n));
+        f.store.hintLiveSession('local');
+      });
+      await advanceBounded(50);
+    }
+    expect(f.request).toHaveBeenCalledOnce();
+    expect(pages).not.toHaveBeenCalled();
+    await advanceBounded(1400);
+    const versions = f.request.mock.calls.map(call => Number(call[2].sourceObjectRevision));
+    expect(versions).toHaveLength(2);
+    expect(versions[0]).toBeLessThan(13);
+    expect(versions[1]).toBe(13);
+  });
+
+  it('discards a rolled back hint and never publishes a session after it lost its owner', async () => {
+    const f = fixture();
+    const wake = vi.fn((_urgent?: boolean, id?: string) => f.publisher.wake(id));
+    f.store.setWake(wake);
+    expect(() => f.store.transaction(() => {
+      f.store.hintLiveSession('local');
+      throw new Error('rollback');
+    })).toThrow('rollback');
+    expect(wake).not.toHaveBeenCalled();
+    f.changeMessage();
+    f.store.hintLiveSession('local');
+    f.db.exec("UPDATE cowork_session_ownership SET owner_user_id='other'");
+    await advanceBounded(1200);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it('skips idle scans under the production pause and wakes on edits without another history visit', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), publicationResolutionSupported: true, historySupported: true,
+      recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    const pages = vi.spyOn(f.store, 'controlBindings');
+    const recent = vi.spyOn(candidates, 'recentLiveCandidates');
+    f.publisher.start();
+    await advanceBounded(60_000);
+    expect(f.request).not.toHaveBeenCalled();
+    expect(pages.mock.calls.length).toBeLessThan(20);
+    expect(recent.mock.calls.length).toBeLessThan(10);
+    expect(f.publisher.ledger.db.prepare("SELECT 1 FROM sqlite_master WHERE name='availability_history_queue'").get()).toBeUndefined();
+    f.changeMessage();
+    await advanceBounded(1000);
+    expect(f.request).toHaveBeenCalledOnce();
+    expect(f.request.mock.calls[0][2]).toMatchObject({ objectId: 'message', sourceObjectRevision: '2' });
+    await advanceBounded(5000);
+    expect(f.request).toHaveBeenCalledOnce();
+  });
+
+  it('does not depend on a wake notification to catch a committed edit while idle', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    f.publisher.start();
+    await advanceBounded(15_000);
+    f.store.setWake(() => {});
+    f.changeMessage();
+    await advanceBounded(1000);
+    expect(f.request.mock.calls[0][2]).toMatchObject({ objectId: 'message', sourceObjectRevision: '2' });
+  });
+
+  it('does not mistake a streaming edit under the one-second encoder throttle for idle content', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    f.publisher.start();
+    await advanceBounded(15_000);
+    f.access.liveScan.set(`${f.context().scope}:live:local:message:message`, Date.now() + 950);
+    f.changeMessage();
+    await advanceBounded(500);
+    expect(f.request).not.toHaveBeenCalled();
+    await advanceBounded(1000);
+    expect(f.request).toHaveBeenCalledOnce();
+    expect(f.request.mock.calls[0][2]).toMatchObject({ objectId: 'message', sourceObjectRevision: '2' });
+  });
+
+  it('publishes a new run through the control lane after an idle period with history paused', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context(), recoveryCapabilities: [HistoryProtocol.RepairPaused] });
+    f.publisher.start();
+    await advanceBounded(15_000);
+    f.store.beginRun('local', 'from-phone');
+    await advanceBounded(1000);
+    const facts = f.request.mock.calls.filter(([path]) => path === '/control/facts/batches').flatMap(call => call[2].facts);
+    expect(facts).toContainEqual(expect.objectContaining({ eventType: 'run.updated',
+      payload: expect.objectContaining({ run: expect.objectContaining({ runId: 'from-phone' }) }) }));
+  });
+
   it.each(['success', 'failure'] as const)('bounds physical work through 40 ABA switches and ignores a stale %s', async outcome => {
     const f = fixture(), pending = deferred<void>();
     const controls = vi.spyOn(f.access, 'controls').mockImplementationOnce(() => pending.promise).mockResolvedValue(undefined);

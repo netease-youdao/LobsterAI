@@ -169,8 +169,8 @@ export class RemoteHistoryBackfill {
     return this.reserved?.local_id;
   }
 
-  turn(state: AvailabilitySession): number {
-    if (this.reserved?.scope === state.scope && this.reserved.local_id === state.localId) return this.reserved.visit;
+  turn(state: AvailabilitySession, useReservation = true): number {
+    if (useReservation && this.reserved?.scope === state.scope && this.reserved.local_id === state.localId) return this.reserved.visit;
     const key = state.writerGeneration + ':' + state.localId;
     const visit = this.visits.get(key) ?? 0;
     if (this.visits.size >= 2048 && !this.visits.has(key)) this.visits.delete(this.visits.keys().next().value!);

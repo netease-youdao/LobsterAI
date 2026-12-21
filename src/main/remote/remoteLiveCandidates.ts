@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 
-export interface RemoteLiveCandidate { object_id: string; revision: number; kind: 'message' | 'tool'; position: number }
+export interface RemoteLiveCandidate { object_id: string; revision: number; kind: 'message' | 'tool'; position: number; input?: true }
 const windowSize = 64;
 
 function prepare(db: Database.Database) {
@@ -23,7 +23,8 @@ function prepare(db: Database.Database) {
       insertMessage.run(sessionId, row.id);
       const revision = messageRevision.get(sessionId, row.id) as { revision: number; deleted: number };
       if (!revision.deleted && ['user', 'assistant', 'system', 'tool_use', 'tool_result'].includes(row.type))
-        candidates.push({ object_id: row.id, revision: revision.revision, kind: 'message', position: row.sequence });
+        candidates.push({ object_id: row.id, revision: revision.revision, kind: 'message', position: row.sequence,
+          ...(row.type === 'user' ? { input: true as const } : {}) });
       if (typeof row.tool_id !== 'string' || !row.tool_id || Buffer.byteLength(row.tool_id) > 32768) continue;
       toolSource.run(sessionId, row.id, row.tool_id);
       tools.set(row.tool_id, Math.max(tools.get(row.tool_id) || 0, row.sequence));

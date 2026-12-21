@@ -526,6 +526,7 @@ export class RemoteBridge {
     });
     this.deletions = deps.deletion ? new RemoteSessionDeletionClient({ ...deps.deletion, store: deps.store, security: deps.security,
       controlsAdmitted: () => deps.store.areControlsAdmitted(),
+      onCancelled: (localId, sessionId) => this.availability.deletionCancelled(localId, sessionId),
       context: () => this.owner && this.registration && this.targetId && sameOwner(this.owner, deps.getOwner()) ? {
         owner: this.owner, environment: this.remoteEnvironment(), deviceId: this.registration.deviceId, generation: this.generation, routeEpoch: this.accountGeneration,
         enabled: this.isCloudSyncEnabled() && !this.stopped && !this.syncPaused(),
@@ -571,7 +572,11 @@ export class RemoteBridge {
         return response;
       } }) : null;
     this.ownershipAssociations = new OwnershipAssociationStore(deps.store);
-    deps.store.setWake((urgent?: boolean) => { if (Date.now() >= this.transportRetryAt) this.availability.wake(); this.schedule(urgent || this.shuttingDown ? 0 : this.replySupported ? REMOTE_REPLY_SYNC_DELAY_MS : 1000); });
+    deps.store.setWake((urgent, localId) => {
+      if (Date.now() >= this.transportRetryAt) this.availability.wake(localId);
+      // Targeted hints supplement the normal post-commit wake. Leave command polling independent.
+      if (!localId) this.schedule(urgent || this.shuttingDown ? 0 : this.replySupported ? REMOTE_REPLY_SYNC_DELAY_MS : 1000);
+    });
     this.agentCatalog = deps.agentOwnership && deps.getAgentWorkspace ? new RemoteAgentCatalog(deps.store, deps.agentOwnership, deps.getAgentWorkspace,
       (owner, deviceId, agentId) => this.inputCapabilities.includes(RemoteInputCapability.Schema) ? deps.getAgentDefaultInput?.(owner, deviceId, agentId) : undefined,
       () => this.accountRoute === deps.getApiBaseUrl() && this.accountRouteEpoch === (deps.getRouteEpoch?.() ?? 0)

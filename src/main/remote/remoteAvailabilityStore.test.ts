@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { advanceAvailabilityMigration, AvailabilityMigration } from './remoteAvailabilityMigration';
-import { type AvailabilityRequest, RemoteAvailabilityStore, ReplyModelDisplayVersion } from './remoteAvailabilityStore';
+import { type AvailabilityRequest, type AvailabilitySession, RemoteAvailabilityStore, ReplyModelDisplayVersion } from './remoteAvailabilityStore';
+import { LiveConflict, RemoteLiveWait } from './remoteLiveWait';
 
 const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).reverse().forEach(dispose => dispose()));
@@ -50,6 +51,67 @@ describe('control ledger locator', () => {
 });
 
 describe('availability request integrity and durable backoff', () => {
+  it('coalesces retries by run and bounds repeated rejections even when the server keeps acknowledging the same fact', () => {
+    const { ledger } = fixture();
+    const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
+      controlEpoch: 'epoch', operationId: 'base', sessionId: 'remote', phase: 'active', records: {},
+      pendingCommandIds: [], pendingRunIds: [], controlRevision: '1', factSeq: '1' };
+    const request = ledger.saveRequest({ ...pending, body: { ...pending.body, payload: { runId: 'r1' } } });
+    const sibling = { ...request, key: 'second-publication', body: { ...request.body, publicationId: 'second-publication' } };
+    const waits = new RemoteLiveWait(ledger);
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      for (const delay of [30_000, 120_000, 300_000, 300_000]) {
+        state.records = {};
+        waits.defer(state, request, LiveConflict.Run);
+        expect(waits.blocked(state, sibling, false)).toBe(true);
+        if (delay !== 30_000) state.records['run.updated:r1'] = 'contradicted-ack';
+        now += delay - 1;
+        expect(waits.blocked(state, sibling, false)).toBe(true);
+        now++;
+        expect(waits.blocked(state, sibling, false)).toBe(false);
+      }
+      waits.defer(state, request, LiveConflict.Deletion);
+      now += 30_000;
+      expect(waits.deleting(state)).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('preserves sealed bytes and dependency waits on disk through upgrade, reconnect, and a writer change', () => {
+    const { ledger, file } = fixture();
+    const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
+      controlEpoch: 'epoch', operationId: 'base', sessionId: 'remote', phase: 'active', records: {},
+      pendingCommandIds: [], pendingRunIds: [], controlRevision: '1', factSeq: '1' };
+    const request = ledger.saveRequest({ ...pending, body: { ...pending.body, payload: { runId: 'r1' } } });
+    const sealed = ledger.db.prepare('SELECT body,request_hash FROM availability_requests').get();
+    ledger.close();
+    const old = new Database(file);
+    old.exec(`DROP INDEX idx_availability_request_wait;
+      ALTER TABLE availability_requests DROP COLUMN wait_key;
+      ALTER TABLE availability_requests DROP COLUMN wait_count;
+      ALTER TABLE availability_requests DROP COLUMN wait_until;`);
+    old.close();
+    const waits = new RemoteLiveWait(ledger);
+    waits.defer(state, request, LiveConflict.Run);
+    ledger.close();
+    const reopened = new RemoteLiveWait(ledger);
+    expect(reopened.blocked(state, request, true)).toBe(true);
+    expect(reopened.blocked({ ...state, writerGeneration: 'new' }, request, true)).toBe(false);
+    expect(reopened.blocked({ ...state, controlEpoch: 'next' }, request, true)).toBe(false);
+    expect(reopened.blocked(state, { ...request, body: { payload: { runId: 'other' } } }, true)).toBe(false);
+    expect(reopened.blocked({ ...state, records: { 'run.updated:r1': 'hash' } }, request, true)).toBe(false);
+    reopened.defer(state, request, LiveConflict.Deletion);
+    ledger.close();
+    expect(waits.deleting(state)).toBe(true);
+    expect(ledger.db.prepare('SELECT body,request_hash FROM availability_requests').get()).toEqual(sealed);
+    expect(ledger.request(request.key)).toEqual(request);
+    ledger.complete(request.key);
+    expect(waits.deleting(state)).toBe(false);
+  });
+
   it('counts disjoint activating and live-pending tasks once without reading corrupt JSON globally', () => {
     const { ledger } = fixture();
     ledger.db.prepare('INSERT INTO availability_sessions VALUES(?,?,?)').run(pending.scope, 'a', '{');
