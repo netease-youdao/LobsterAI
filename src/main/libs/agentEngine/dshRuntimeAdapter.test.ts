@@ -1417,7 +1417,7 @@ describe('DshRuntimeAdapter', () => {
     try {
       await adapter.continueSession('local', 'hello', { requestId: 'request',
         localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
-      expect(evidence).toHaveBeenCalledWith('local', 'request');
+      expect(evidence).toHaveBeenCalledWith('local', 'request', undefined, false, expect.any(Function));
       expect(terminal).toHaveBeenCalledWith('local', 'request', 'failed', message);
     } finally {
       evidence.mockRestore();

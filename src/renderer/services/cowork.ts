@@ -517,6 +517,9 @@ class CoworkService {
       if (submissionId) store.dispatch(setFollowUpPhase({ sessionId, submissionId, phase: FollowUpPhase.Accepted }));
     });
     if (acceptedCleanup) this.streamListenerCleanups.push(acceptedCleanup);
+    const recoveredCleanup = cowork.onRecoveredSteersChanged?.((sessionId, ids = []) =>
+      this.queuedFollowUpCoordinator.handleRecoveredSteers(sessionId, ids));
+    if (recoveredCleanup) this.streamListenerCleanups.push(recoveredCleanup);
 
     // Message update listener (for streaming content updates)
     const messageUpdateCleanup = cowork.onStreamMessageUpdate(({ sessionId, messageId, content, metadata }) => {

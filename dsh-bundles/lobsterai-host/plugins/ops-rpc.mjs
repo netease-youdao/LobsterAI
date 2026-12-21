@@ -36,7 +36,7 @@ import {
   VALID_PERMISSION_PRESETS,
 } from './ops-rpc-helpers.mjs';
 import { applyModelOperation, inspectModelOperation } from './remote-model.mjs';
-import { inspectDecisionReceipt, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
+import { inspectDecisionReceipt, inspectSessionIdle, recoverDesktopSteers, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
 import { getHostState } from './shared-state.mjs';
 import { DSH_SEARCH_POLICY, normalizeHostnamePolicyList } from './web-access-guard-helpers.mjs';
 
@@ -698,6 +698,14 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result: await inspectSessionIdle(ctx, payload) });
           case 'repairInterruptedRemoteTurn':
             return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+          case 'recoverDesktopSteers': {
+            const id = payload?.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: false });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await recoverDesktopSteers(ctx, payload) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'inspectRemoteTurn':
           case 'cancelRemoteTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, action === 'cancelRemoteTurn') });

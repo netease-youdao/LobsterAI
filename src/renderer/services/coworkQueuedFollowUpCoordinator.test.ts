@@ -300,6 +300,23 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
     expect(h.continueSession).not.toHaveBeenCalled();
   });
 
+  test('draft recovery wins a lost admission reply without sending or removing the other queued click', async () => {
+    const h = createHarness();
+    h.openSession('session-a', CoworkSessionStatusValue.Running);
+    h.enqueue(makeSteer('a'));
+    h.enqueue(makeSteer('b'));
+    h.submitSteer.mockImplementationOnce(async () => {
+      h.coordinator.handleSessionError('session-a');
+      h.coordinator.handleRecoveredSteers('session-a', ['b']);
+      throw new Error('admission reply lost');
+    });
+    await h.coordinator.submitSelected('session-a', 'b');
+    h.coordinator.handleRecoveredSteers('session-a', ['b']);
+    expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.id)).toEqual(['a']);
+    expect(h.getCoworkState().rejectedSteers['session-a']).toBeUndefined();
+    expect(h.continueSession).not.toHaveBeenCalled();
+  });
+
   test('a stop beating a late ACK never restarts work or restores the waiting bubble', async () => {
     const h = createHarness();
     h.openSession('session-a', CoworkSessionStatusValue.Running);

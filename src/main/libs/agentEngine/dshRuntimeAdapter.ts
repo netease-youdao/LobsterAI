@@ -147,6 +147,7 @@ import {
 import { buildDshMediaTurnInstruction } from '../dsh/dshMediaGenerationTool';
 import { pendingModelBinding } from '../dsh/dshPendingModelBinding';
 import { isDshPlanDeepSeek } from '../dsh/dshPlanDeepSeek';
+import { recoveredSteerMetadata } from '../dsh/dshRecoveredSteers';
 import { canRegisterDshInteraction, DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
 import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemoteResultMetadata';
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
@@ -1594,7 +1595,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       commit: metadata => {
         const live = this.activeTurns.get(sessionId);
         if ((live && live !== activeTurn) || originalRun !== this.store.remote?.run(sessionId)?.runId
-          || activeTurn.turnAborted || activeTurn.abortController.signal.aborted || this.desktopStops.isPending(sessionId)) return '';
+          || activeTurn.turnError || activeTurn.turnAborted || activeTurn.abortController.signal.aborted || this.desktopStops.isPending(sessionId)) return '';
         if (live) this.flushTurnBuffersForSteer(live);
         const message = this.store.addMessage(sessionId, {
           type: 'user',
@@ -4134,6 +4135,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...editMetadata,
           ...(localMediaAttachments ? { localMediaAttachments } : {}),
           ...(imageAttachmentPreviews ? { imageAttachmentPreviews } : {}),
+          ...(params.stagedAttachments?.length ? recoveredSteerMetadata(this.store.remote, sessionId, desktopMessageId, imageAttachmentPreviews) : {}),
           ...(selectedTextSnippets ? { selectedTextSnippets } : {}),
           ...(browserAnnotations ? { browserAnnotations } : {}),
         };
@@ -4761,7 +4763,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       await streamTask;
       if (submissionEvidence && !turn.detachedForHostStop) {
-        const evidence = await this.remoteEvidence.query(sessionId, requestId).catch((): null => null);
+        const evidence = await this.remoteEvidence.query(sessionId, requestId, undefined, false, () => turn.checkAccess?.()).catch((): null => null);
         if (evidence && evidence.hasActiveRun !== true && isDshTerminalTurnStatus(evidence.status)) {
           if (evidence.status === DshRemoteTurnStatus.Failed && turn.turnError) {
             this.emit('runTermination', sessionId, requestId, evidence.status, turn.turnError);
