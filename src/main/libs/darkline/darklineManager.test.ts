@@ -1,0 +1,146 @@
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, describe, expect, test } from 'vitest';
+
+import { DarklineOperation } from '../../../shared/darkline/constants';
+import {
+  DarklineError,
+  DarklineErrorCode,
+  DarklineManager,
+  resolveBundledDarklineExecutable,
+  resolveDarklineWorkspacePath,
+} from './darklineManager';
+
+const tempDirs: string[] = [];
+
+function makeWorkspace(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'lobster-darkline-'));
+  tempDirs.push(dir);
+  mkdirSync(path.join(dir, 'out'));
+  writeFileSync(path.join(dir, 'input.pdf'), 'pdf');
+  writeFileSync(path.join(dir, 'second.pdf'), 'pdf');
+  return realpathSync(dir);
+}
+
+function makeFakeCli(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'lobster-darkline-cli-'));
+  tempDirs.push(dir);
+  const script = path.join(dir, 'darkline');
+  writeFileSync(script, `#!/bin/sh
+case "$DARKLINE_TEST_MODE" in
+  fail) echo "bad input" >&2; exit 7 ;;
+  invalid) echo "not json" ;;
+  timeout) sleep 2 ;;
+  large) yes x | head -c 5000 ;;
+  *) echo '{"schema":"test","ok":true}' ;;
+esac
+`);
+  chmodSync(script, 0o755);
+  return script;
+}
+
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) {
+    await import('node:fs/promises').then(fs => fs.rm(dir, { recursive: true, force: true }));
+  }
+});
+
+describe('resolveDarklineWorkspacePath', () => {
+  test('accepts inputs and outputs inside workspace', () => {
+    const workspace = makeWorkspace();
+    expect(resolveDarklineWorkspacePath(workspace, 'input.pdf')).toBe(path.join(workspace, 'input.pdf'));
+    expect(resolveDarklineWorkspacePath(workspace, 'out/result.pdf', 'output')).toBe(path.join(workspace, 'out/result.pdf'));
+  });
+
+  test('rejects traversal and symlink escape', () => {
+    const workspace = makeWorkspace();
+    expect(() => resolveDarklineWorkspacePath(workspace, '../outside.pdf')).toThrowError(DarklineError);
+    const outside = mkdtempSync(path.join(os.tmpdir(), 'lobster-darkline-outside-'));
+    tempDirs.push(outside);
+    writeFileSync(path.join(outside, 'secret.pdf'), 'secret');
+    symlinkSync(path.join(outside, 'secret.pdf'), path.join(workspace, 'linked.pdf'));
+    expect(() => resolveDarklineWorkspacePath(workspace, 'linked.pdf')).toThrowError(DarklineError);
+  });
+});
+
+describe('resolveBundledDarklineExecutable', () => {
+  test('finds the platform resource for a packaged target', () => {
+    const workspace = makeWorkspace();
+    const resources = path.join(workspace, 'resources');
+    const executable = path.join(resources, 'darkline', 'mac-arm64', 'darkline');
+    mkdirSync(path.dirname(executable), { recursive: true });
+    writeFileSync(executable, 'binary');
+    expect(resolveBundledDarklineExecutable('darwin', 'arm64', resources, workspace)).toBe(executable);
+    expect(resolveBundledDarklineExecutable('win32', 'ia32', resources, workspace)).toBeUndefined();
+  });
+
+  test('resolves Linux ARM64 resources when the package targets that architecture', () => {
+    const workspace = makeWorkspace();
+    const resources = path.join(workspace, 'resources');
+    const executable = path.join(resources, 'darkline', 'linux-arm64', 'darkline');
+    mkdirSync(path.dirname(executable), { recursive: true });
+    writeFileSync(executable, 'binary');
+    expect(resolveBundledDarklineExecutable('linux', 'arm64', resources, workspace)).toBe(executable);
+  });
+});
+
+describe('DarklineManager', () => {
+  test('builds a confined export command', () => {
+    const workspace = makeWorkspace();
+    const manager = new DarklineManager({ executablePath: makeFakeCli() });
+    const args = manager.buildArguments({
+      operation: DarklineOperation.Export,
+      filePath: 'input.pdf',
+      outputPath: 'out/result.md',
+      format: 'md',
+    }, workspace);
+    expect(args).toEqual([
+      '--json', '--quiet', 'export', '--to', 'md', '--output', path.join(workspace, 'out/result.md'), path.join(workspace, 'input.pdf'),
+    ]);
+  });
+
+  test('runs the local CLI and parses JSON', async () => {
+    const workspace = makeWorkspace();
+    const manager = new DarklineManager({ executablePath: makeFakeCli() });
+    await expect(manager.execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace))
+      .resolves.toMatchObject({ operation: DarklineOperation.Info, data: { ok: true } });
+  });
+
+  test('reports missing executable, nonzero exit, invalid JSON, timeout and output limits', async () => {
+    const workspace = makeWorkspace();
+    const missing = new DarklineManager({ executablePath: path.join(workspace, 'missing-darkline') });
+    await expect(missing.execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace))
+      .rejects.toMatchObject({ code: DarklineErrorCode.MissingExecutable });
+
+    const cli = makeFakeCli();
+    await expect(new DarklineManager({ executablePath: cli, env: { DARKLINE_TEST_MODE: 'fail' } })
+      .execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace))
+      .rejects.toMatchObject({ code: DarklineErrorCode.ProcessFailed });
+    await expect(new DarklineManager({ executablePath: cli, env: { DARKLINE_TEST_MODE: 'invalid' } })
+      .execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace))
+      .rejects.toMatchObject({ code: DarklineErrorCode.InvalidJson });
+    await expect(new DarklineManager({ executablePath: cli, timeoutMs: 20, env: { DARKLINE_TEST_MODE: 'timeout' } })
+      .execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace))
+      .rejects.toMatchObject({ code: DarklineErrorCode.Timeout });
+    await expect(new DarklineManager({ executablePath: cli, maxOutputBytes: 100, env: { DARKLINE_TEST_MODE: 'large' } })
+      .execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace))
+      .rejects.toMatchObject({ code: DarklineErrorCode.OutputLimit });
+  });
+
+  test('honours cancellation', async () => {
+    const workspace = makeWorkspace();
+    const controller = new AbortController();
+    const promise = new DarklineManager({ executablePath: makeFakeCli(), env: { DARKLINE_TEST_MODE: 'timeout' } })
+      .execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace, controller.signal);
+    controller.abort();
+    await expect(promise).rejects.toMatchObject({ code: DarklineErrorCode.Cancelled });
+
+    const alreadyCancelled = new AbortController();
+    alreadyCancelled.abort();
+    await expect(new DarklineManager({ executablePath: makeFakeCli() })
+      .execute({ operation: DarklineOperation.Info, filePath: 'input.pdf' }, workspace, alreadyCancelled.signal))
+      .rejects.toMatchObject({ code: DarklineErrorCode.Cancelled });
+  });
+});

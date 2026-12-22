@@ -86,7 +86,15 @@ export interface HostToolProvider {
   execute(
     toolName: string,
     args: Record<string, unknown>,
-    context: { remoteRequestId?: string; sessionId?: string; agentId: string; coworkSessionId?: string; callId?: string; signal?: AbortSignal },
+    context: {
+      remoteRequestId?: string;
+      sessionId?: string;
+      agentId: string;
+      coworkSessionId?: string;
+      callId?: string;
+      workspaceDir?: string;
+      signal?: AbortSignal;
+    },
   ): Promise<unknown>;
 }
 
@@ -716,6 +724,7 @@ export function wireDshHostBridge(options: {
       agentId: req.agentId,
       coworkSessionId: req.coworkSessionId,
       callId: req.callId,
+      ...(req.workspaceDir ? { workspaceDir: req.workspaceDir } : {}),
       ...(req.signal ? { signal: req.signal } : {}),
     });
   });

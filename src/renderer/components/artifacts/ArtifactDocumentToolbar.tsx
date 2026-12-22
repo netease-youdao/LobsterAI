@@ -1,6 +1,7 @@
 import {
   ArrowPathIcon,
   CheckIcon,
+  DocumentTextIcon,
   FolderIcon,
 } from '@heroicons/react/24/outline';
 import React from 'react';
@@ -141,6 +142,19 @@ export interface ArtifactDocumentToolbarProps {
   onCopy: () => void;
   canRefresh: boolean;
   onRefresh: () => void;
+  darklineActions?: {
+    onInfo: () => void;
+    onText: () => void;
+    onSearch: () => void;
+    onExportMarkdown: () => void;
+    onOcr: () => void;
+    onDiff: () => void;
+    onMerge: () => void;
+    onSplit: () => void;
+    onRotate: () => void;
+    onOpenWebViewer: () => void;
+    isBusy?: boolean;
+  };
   onRevealInFolder: () => void;
   onOpenFileList?: () => void;
   isFileListDrawerOpen?: boolean;
@@ -168,6 +182,7 @@ const ArtifactDocumentToolbar: React.FC<ArtifactDocumentToolbarProps> = ({
   onCopy,
   canRefresh,
   onRefresh,
+  darklineActions,
   onRevealInFolder,
   onOpenFileList,
   isFileListDrawerOpen = false,
@@ -187,6 +202,7 @@ const ArtifactDocumentToolbar: React.FC<ArtifactDocumentToolbarProps> = ({
     hasCodeControls: Boolean(codeControls),
     hasZoomControls: Boolean(zoomControls),
     canOpenFileList: Boolean(onOpenFileList),
+    hasDarklineActions: Boolean(darklineActions),
   });
 
   const showExceptionalStatus = Boolean(
@@ -343,7 +359,7 @@ const ArtifactDocumentToolbar: React.FC<ArtifactDocumentToolbarProps> = ({
                 ref={menuRef}
                 role="menu"
                 aria-label={t('artifactActionsMenu')}
-                className="absolute right-0 top-8 z-40 w-44 rounded-lg border border-border bg-surface-raised p-1.5 text-sm text-foreground shadow-xl"
+                className="absolute right-0 top-8 z-40 w-52 rounded-lg border border-border bg-surface-raised p-1.5 text-sm text-foreground shadow-xl"
               >
                 {model.showCopyInMenu && (
                   <button
@@ -377,6 +393,64 @@ const ArtifactDocumentToolbar: React.FC<ArtifactDocumentToolbarProps> = ({
                     <FolderIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
                     <span>{t('artifactViewDirectory')}</span>
                   </button>
+                )}
+
+                {darklineActions && (
+                  <>
+                    <div className="my-1 border-t border-border/70" />
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onInfo)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineInfo')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onText)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineText')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onSearch)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineSearch')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={darklineActions.isBusy}
+                      onClick={() => onRunMenuAction(darklineActions.onExportMarkdown)}
+                      className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}
+                    >
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineExportMarkdown')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={darklineActions.isBusy}
+                      onClick={() => onRunMenuAction(darklineActions.onOcr)}
+                      className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}
+                    >
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineOcr')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onDiff)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineDiff')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onMerge)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineMerge')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onSplit)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineSplit')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onRotate)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineRotate')}</span>
+                    </button>
+                    <button type="button" role="menuitem" disabled={darklineActions.isBusy} onClick={() => onRunMenuAction(darklineActions.onOpenWebViewer)} className={`${MENU_ITEM_BUTTON_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}>
+                      <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                      <span>{t('darklineOpenWebViewer')}</span>
+                    </button>
+                  </>
                 )}
 
                 {zoomControls && (

@@ -3,6 +3,7 @@ import {
   ChatBubbleLeftRightIcon,
   ChevronRightIcon,
   ClipboardDocumentIcon,
+  DocumentTextIcon,
   EllipsisHorizontalIcon,
   FolderIcon,
   GlobeAltIcon,
@@ -13,6 +14,7 @@ import {
 import { StarIcon as StarSolidIcon } from '@heroicons/react/24/solid';
 import React, { useEffect, useRef, useState } from 'react';
 
+import { DarklineExportFormat, DarklineOperation } from '../../../shared/darkline/constants';
 import {
   LibraryAvailability,
   LibraryItemKind,
@@ -23,6 +25,7 @@ import type {
   LibrarySessionRef,
 } from '../../../shared/library/types';
 import { loadDetectedFileArtifact } from '../../services/artifactDetection';
+import { executeDarkline, openDarklineWebViewer as openDarklineWebViewerWindow } from '../../services/darkline';
 import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
 import {
@@ -147,6 +150,12 @@ const getActionLabel = (item: LibraryItem, action: LibraryItemActionValue): stri
   return i18nService.t('libraryOpenWithApp');
 };
 
+const darklinePathStem = (filePath: string): string => filePath.replace(/\.pdf$/i, '');
+
+const darklineSiblingPath = (filePath: string, suffix: string): string => (
+  `${darklinePathStem(filePath)}.${suffix}.pdf`
+);
+
 type HeaderPopover = 'actions';
 
 interface PreviewHeaderActionProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -196,6 +205,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   const [preview, setPreview] = useState<LoadedLibraryPreview>();
   const [activePopover, setActivePopover] = useState<HeaderPopover>();
   const [isSessionsExpanded, setIsSessionsExpanded] = useState(false);
+  const [isDarklineBusy, setIsDarklineBusy] = useState(false);
   const localItem = item.itemKind === LibraryItemKind.LocalArtifact ? item : undefined;
   const localItemRef = useRef(localItem);
   localItemRef.current = localItem;
@@ -245,6 +255,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
     ? Math.max(localItem.relatedSessionCount, sessions.length)
     : sessions.length;
   const hasPreviewMenuItems = previewActions.length > 0;
+  const canUseDarkline = Boolean(localItem && /\.pdf$/i.test(localItem.filePath));
   const canShare = Boolean(
     localItem
     && artifact
@@ -260,6 +271,115 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
       surface: LibraryAnalyticsSurface.MyFiles,
       pageViewId: analyticsPageViewId,
     });
+  };
+
+  const runDarkline = async (operation: DarklineOperation, request: Record<string, unknown> = {}): Promise<void> => {
+    if (!localItem || !canUseDarkline) return;
+    setActivePopover(undefined);
+    setIsSessionsExpanded(false);
+    setIsDarklineBusy(true);
+    try {
+      const outputPath = operation === DarklineOperation.Export
+        ? localItem.filePath.replace(/\.pdf$/i, '.darkline.md')
+        : undefined;
+      const result = await executeDarkline({
+        sessionId: localItem.latestSession.sessionId,
+        operation,
+        filePath: localItem.filePath,
+        ...request,
+        ...(outputPath ? { outputPath, format: DarklineExportFormat.Markdown } : {}),
+      });
+      if (!result.success) throw new Error(result.error || i18nService.t('darklineOperationFailed'));
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: operation === DarklineOperation.Export
+          ? i18nService.t('darklineExportedMarkdown')
+          : operation === DarklineOperation.Ocr
+            ? i18nService.t('darklineOcrCompleted')
+            : i18nService.t('darklineOperationCompleted'),
+      }));
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
+      }));
+    } finally {
+      setIsDarklineBusy(false);
+    }
+  };
+
+  const runDarklineSearch = (): void => {
+    const query = window.prompt(i18nService.t('darklineSearchPrompt'))?.trim();
+    if (query) void runDarkline(DarklineOperation.Search, { query });
+  };
+
+  const runDarklineDiff = async (): Promise<void> => {
+    if (!localItem) return;
+    try {
+      const picked = await window.electron.dialog.selectFile({
+        title: i18nService.t('darklineSelectDiffPdf'),
+        filters: [{ name: 'PDF', extensions: ['pdf'] }],
+      });
+      if (!picked.success || !picked.path) return;
+      void runDarkline(DarklineOperation.Diff, { secondFilePath: picked.path });
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
+      }));
+    }
+  };
+
+  const runDarklineMerge = async (): Promise<void> => {
+    if (!localItem) return;
+    try {
+      const picked = await window.electron.dialog.selectFiles({
+        title: i18nService.t('darklineSelectMergePdf'),
+        filters: [{ name: 'PDF', extensions: ['pdf'] }],
+      });
+      const filePaths = Array.from(new Set([localItem.filePath, ...(picked.paths || [])]));
+      if (!picked.success || filePaths.length < 2) return;
+      void runDarkline(DarklineOperation.Merge, {
+        filePaths,
+        outputPath: darklineSiblingPath(localItem.filePath, 'merged'),
+      });
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
+      }));
+    }
+  };
+
+  const runDarklineSplit = (): void => {
+    const every = Number(window.prompt(i18nService.t('darklineSplitPrompt'), '1'));
+    if (!Number.isInteger(every) || every < 1 || !localItem) return;
+    void runDarkline(DarklineOperation.Split, {
+      outputPath: darklineSiblingPath(localItem.filePath, 'split-{n}'),
+      every,
+    });
+  };
+
+  const runDarklineRotate = (): void => {
+    const degrees = Number(window.prompt(i18nService.t('darklineRotatePrompt'), '90'));
+    if (![90, 180, 270, -90, -180, -270].includes(degrees) || !localItem) return;
+    void runDarkline(DarklineOperation.Rotate, {
+      outputPath: darklineSiblingPath(localItem.filePath, 'rotated'),
+      degrees,
+    });
+  };
+
+  const openDarklineWebViewer = async (): Promise<void> => {
+    if (!localItem) return;
+    setActivePopover(undefined);
+    try {
+      const result = await openDarklineWebViewerWindow({ filePath: localItem.filePath });
+      if (!result.success) {
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: result.error || i18nService.t('darklineOperationFailed'),
+        }));
+      }
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
+      }));
+    }
   };
 
   const runAction = (action: LibraryItemActionValue): void => {
@@ -336,7 +456,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                 ? <StarSolidIcon className="h-4 w-4" />
                 : <StarIcon className="h-4 w-4" />}
             </PreviewHeaderAction>
-            {hasPreviewMenuItems && (
+            {(hasPreviewMenuItems || canUseDarkline) && (
               <PreviewHeaderAction
                 label={i18nService.t('moreActions')}
                 onClick={togglePopover}
@@ -381,6 +501,111 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                       </button>
                     );
                   })}
+                  {canUseDarkline && (
+                    <>
+                      <div className="my-1 border-t border-border/70" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void runDarkline(DarklineOperation.Info); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <InformationCircleIcon className="h-4 w-4" />
+                        {i18nService.t('darklineInfo')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void runDarkline(DarklineOperation.Text); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineText')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={runDarklineSearch}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineSearch')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void runDarkline(DarklineOperation.Export); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineExportMarkdown')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void runDarkline(DarklineOperation.Ocr); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineOcr')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void runDarklineDiff(); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineDiff')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void runDarklineMerge(); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineMerge')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={runDarklineSplit}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineSplit')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={runDarklineRotate}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <DocumentTextIcon className="h-4 w-4" />
+                        {i18nService.t('darklineRotate')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isDarklineBusy}
+                        onClick={() => { void openDarklineWebViewer(); }}
+                        className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        <GlobeAltIcon className="h-4 w-4" />
+                        {i18nService.t('darklineOpenWebViewer')}
+                      </button>
+                    </>
+                  )}
                   {hasRelatedSessionsAction && (
                     <>
                       <button
