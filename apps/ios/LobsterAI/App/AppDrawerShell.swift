@@ -2016,15 +2016,17 @@ struct AppDrawer: View {
 
             if let user = currentUser {
                 HStack(spacing: 0) {
-                    DailyCheckInView(
-                        user: user,
-                        isActive: isActive,
-                        onLoginRequired: onCheckInLogin,
-                        onBalanceChanged: onCheckInBalanceChanged,
-                        sharedStore: dailyCheckInStore,
-                        hidesWhenClaimed: true
-                    )
-                    .id(RemoteAuthService.ownerKey(for: user))
+                    if user.supportsDailyCheckIn {
+                        DailyCheckInView(
+                            user: user,
+                            isActive: isActive,
+                            onLoginRequired: onCheckInLogin,
+                            onBalanceChanged: onCheckInBalanceChanged,
+                            sharedStore: dailyCheckInStore,
+                            hidesWhenClaimed: true
+                        )
+                        .id(RemoteAuthService.ownerKey(for: user))
+                    }
 
                     Button {
                         LobsterHaptics.play(.selectionChanged)

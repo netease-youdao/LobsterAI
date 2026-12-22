@@ -85,6 +85,11 @@ struct DailyCheckInFeedback: Equatable {
 }
 
 final class DailyCheckInStore: ObservableObject {
+    static func makeIfEligible(for user: LoginUser?) -> DailyCheckInStore? {
+        guard let user, user.supportsDailyCheckIn else { return nil }
+        return DailyCheckInStore(user: user)
+    }
+
     @Published private(set) var context: DailyCheckInContext?
     @Published private(set) var claiming = false
     @Published private(set) var loadError: String?
@@ -160,7 +165,7 @@ final class DailyCheckInStore: ObservableObject {
     }
 
     func reload() {
-        guard !loading, !claiming else { return }
+        guard user.supportsDailyCheckIn, !loading, !claiming else { return }
         loading = true
         loadError = nil
         // This native container implements the existing desktop activity contract.
@@ -220,7 +225,7 @@ final class DailyCheckInStore: ObservableObject {
     }
 
     func claim(entry: String = "drawer", onFeedback: ((DailyCheckInFeedback) -> Void)? = nil, onBalanceChanged: @escaping () -> Void) {
-        guard !claiming, !loading, let context, context.claimable else { return }
+        guard user.supportsDailyCheckIn, !claiming, !loading, let context, context.claimable else { return }
         let analytics = AppAnalytics.beginUserAction(.checkIn, [.operation: "claim", .entry: entry])
         claiming = true
         feedback = nil

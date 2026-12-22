@@ -445,6 +445,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var pendingCameraDestination: String? = null
     private var selectedRecommendation by mutableStateOf<HomeCapability?>(null)
     private var timer: CountDownTimer? = null
+    private var workspaceStage by mutableStateOf<WorkspaceStage?>(null)
+    private var workspaceOffer by mutableStateOf<WorkspaceOffer?>(null)
+    private var workspaceChoice: ((Long?) -> Unit)? = null
+    private var signingOut by mutableStateOf(false)
     private var showLogoutConfirmation by mutableStateOf(false)
     private var showLeaveConfirmation by mutableStateOf(false)
     // Login enables same-account synchronization, matching the iOS bootstrap.
@@ -888,7 +892,10 @@ class MainActivity : AdaptiveOrientationActivity() {
             else runCatching {
                 val session = LoginGateway.currentSession(this)
                 // Refresh nickname/phone on every restore; the encrypted store may predate these fields.
-                accounts.save(session.identity)
+                val identity = session.identity
+                val owner = com.youdao.lobsterai.auth.accountOwnerId(identity.accountId, identity.ydUserId, identity.browserOrigin)
+                require(it.accountOwner == owner)
+                accounts.save(identity, it.enterpriseId)
             }.getOrNull()
         }
         if (user == null) {
@@ -1460,7 +1467,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         }
         val checkInState = remember(account?.ownerId, environment, sessionGeneration) {
-            account?.let { owner ->
+            account?.takeIf { it.enterpriseId == null }?.let { owner ->
                 val current = { LoginGateway.sessionGeneration() == sessionGeneration &&
                     user?.ownerId == owner.ownerId && AppConfiguration.capture() === environment }
                 DailyCheckInState(DailyCheckInService(token = { force, rejected ->
@@ -1752,7 +1759,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.PROFILE_FEEDBACK -> ProfileFeedbackScreen()
                                 Screen.PROFILE_ABOUT -> ProfileAboutScreen()
                                 Screen.LEGAL_DOCUMENT -> LegalDocumentScreen()
-                                Screen.LOGIN_METHOD -> LogoutCleanupGate { LoginMethodScreen() }
+                                Screen.LOGIN_METHOD -> workspaceStage?.let { stage ->
+                                    WorkspacePicker(stage, workspaceOffer?.teams.orEmpty(), languageStore.language,
+                                        choose = { workspaceChoice?.invoke(it) }, retry = ::discoverWorkspaces,
+                                        leave = { clearSignedInState(); screen = Screen.LOGIN_METHOD })
+                                } ?: LogoutCleanupGate { LoginMethodScreen() }
                                 Screen.LOGIN_PHONE -> LoginPhoneScreen()
                                 Screen.LOGIN_CODE -> LoginCodeScreen()
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
@@ -1817,11 +1828,19 @@ class MainActivity : AdaptiveOrientationActivity() {
                 onCancel = { showLogoutConfirmation = false },
                 onConfirm = {
                     showLogoutConfirmation = false
-                    AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") {
-                        clearSignedInState(manualLogout = true)
-                    }
-                    screen = Screen.HOME
+                    signingOut = true
                 })
+        }
+        if (signingOut) {
+            AccountProgress(L10n.text("profile.logout.progress"))
+            LaunchedEffect(Unit) {
+                androidx.compose.runtime.withFrameNanos { }
+                AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") {
+                    clearSignedInState(manualLogout = true)
+                }
+                screen = Screen.HOME
+                signingOut = false
+            }
         }
         remoteDeviceConfirmation?.let { device ->
             RemoteDeviceConfirmationDialog(
@@ -2030,7 +2049,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         ?: user?.maskedDisplayName ?: t("登录"),
                     subtitle = if (user == null) t("登录后同步任务") else drawerPlanName(),
                     avatarUrl = profileContent?.takeIf { profileOwnerId == account?.userId }?.avatarUrl ?: account?.avatarUrl,
-                    state = checkInState, isActive = isActive, language = languageStore.language,
+                    state = checkInState, signedIn = account != null, isActive = isActive, language = languageStore.language,
                     ownsState = false, claimScope = claimScope,
                     onLogin = { navigateFromDrawer {
                         checkInLoginEnvironment = AppConfiguration.capture()
@@ -5892,7 +5911,14 @@ class MainActivity : AdaptiveOrientationActivity() {
         PageScaffold(t("我的"), onBack = ::back, centered = true,
             compactProfileHeader = true) { modifier ->
             ProfileOverview(modifier = modifier,
-                name = account?.maskedDisplayName ?: profileContent?.displayName ?: t("未登录"),
+                name = account?.takeIf { it.enterpriseId != null }?.phone?.let { maskPhoneNumber(it, it) }
+                    ?: account?.maskedDisplayName ?: profileContent?.displayName ?: t("未登录"),
+                isTeam = account?.enterpriseId != null,
+                team = profileContent?.team?.takeIf { it.team.id == account?.enterpriseId },
+                openTeam = { path ->
+                    LoginGateway.browserLogin?.portalBase(AppConfiguration.apiBaseUrl.toExternalForm())
+                        ?.let { openAboutLink("$it#/enterprise/$path") }
+                },
                 language = languagePreferenceTitle(languageStore.preference),
                 balanceLabel = t("可用积分"), planName = profilePlanName(),
                 isFreeUser = profileContent?.subscription?.isTrial == true,
@@ -5902,8 +5928,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                     purchaseReturnScreen = Screen.PROFILE
                     requireLogin(Screen.PROFILE_PURCHASE)
                 }) else null,
-                onTrial = trialEntry(promotions),
-                onBilling = { requireLogin(Screen.PROFILE_BILLING) },
+                onTrial = if (account?.enterpriseId == null) trialEntry(promotions) else null,
+                onBilling = if (account?.enterpriseId == null) ({ requireLogin(Screen.PROFILE_BILLING) }) else null,
                 onUsage = { usageReturnScreen = Screen.PROFILE; requireLogin(Screen.PROFILE_USAGE) },
                 onLanguage = { recordNavigation(RLogContract.page(Screen.PROFILE_LANGUAGE.name), "profile"); screen = Screen.PROFILE_LANGUAGE },
                 appearance = appearanceStore, languageCode = languageStore.language,
@@ -6211,6 +6237,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         catch (error: Exception) { toast(error.message ?: "保存服务环境失败"); return }
         browserLogin.cancel()
         LoginGateway.environmentChanged()
+        if (user?.enterpriseId != null && user?.browserOrigin == null) {
+            clearSignedInState()
+            screen = Screen.LOGIN_METHOD
+        }
         user?.browserOrigin?.let { previousOrigin ->
             BusinessSessionStore(this, previousOrigin).clear()
             clearSignedInState(logoutProvider = false)
@@ -13342,17 +13372,63 @@ class MainActivity : AdaptiveOrientationActivity() {
             LoginGateway.exchangePhoneLogin(this) { result ->
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    result.onSuccess { session ->
-                        runCatching { accounts.save(session.identity) }
-                            .onSuccess { completeLogin(it, analytics) }
-                            .onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "账号票据不完整") }
+                    result.onSuccess {
+                        code = ""
+                        upstreamSms = null
+                        screen = Screen.LOGIN_METHOD
+                        discoverWorkspaces(analytics)
                     }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
                 }
             }
         }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
     }
 
+    private fun discoverWorkspaces() {
+        if (workspaceStage == WorkspaceStage.FAILED) discoverWorkspaces(AppAnalytics.begin(RLogAction.AUTH, "operation" to "login"))
+    }
+
+    private fun discoverWorkspaces(analytics: AnalyticsOperation) {
+        val generation = LoginGateway.sessionGeneration()
+        val environment = AppConfiguration.capture()
+        fun current() = generation == LoginGateway.sessionGeneration() && environment === AppConfiguration.capture()
+        fun failed(error: Exception) {
+            if (!current()) return
+            analytics.failure(error)
+            workspaceStage = WorkspaceStage.FAILED
+            workspaceOffer = null
+            workspaceChoice = null
+        }
+        workspaceStage = WorkspaceStage.LOADING
+        lifecycleScope.launch {
+            try {
+                val session = LoginGateway.currentSession(this@MainActivity)
+                val offer = withContext(Dispatchers.IO) { LoginGateway.discover(applicationContext, session) }
+                if (!current()) return@launch
+                workspaceOffer = offer
+                workspaceChoice = choose@{ team ->
+                    if (!current() || workspaceOffer !== offer || workspaceChoice == null) return@choose
+                    workspaceChoice = null
+                    if (offer.teams.isNotEmpty()) workspaceStage = WorkspaceStage.ENTERING
+                    lifecycleScope.launch select@{
+                        try {
+                            val tokens = withContext(Dispatchers.IO) { LoginGateway.select(applicationContext, offer, team) }
+                            if (!current() || workspaceOffer !== offer) return@select
+                            val identity = LoginGateway.currentSession(this@MainActivity).identity
+                            require(identity.accountId == session.identity.accountId && identity.ydUserId == session.identity.ydUserId)
+                            completeLogin(LoginGateway.installWorkspace(applicationContext, identity, team, tokens), analytics)
+                        } catch (error: Exception) { failed(error) }
+                    }
+                }
+                if (offer.teams.isEmpty()) workspaceChoice?.invoke(null)
+                else workspaceStage = WorkspaceStage.CHOOSING
+            } catch (error: Exception) { failed(error) }
+        }
+    }
+
     private fun completeLogin(account: LoginUser, analytics: AnalyticsOperation) {
+        workspaceStage = null
+        workspaceChoice = null
+        workspaceOffer = null
         code = ""
         agreed = false
         user = account
@@ -13370,6 +13446,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun clearSignedInState(logoutProvider: Boolean = true, manualLogout: Boolean = false) {
+        workspaceStage = null
+        workspaceChoice = null
+        workspaceOffer = null
+        busy = false
         workspace?.resetSchedules(deleted = !logoutProvider)
         scheduleAfterLogin = false
         code = ""
@@ -13408,6 +13488,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     private fun drawerPlanName(): String? {
         if (profileOwnerId != user?.userId) return null
+        if (user?.enterpriseId != null) return profileContent?.team?.team?.name
         val subscription = profileContent?.subscription ?: return null
         return if (subscription.isTrial) t("免费版")
         else subscription.displayName(languageStore.language) ?: t("查看套餐")

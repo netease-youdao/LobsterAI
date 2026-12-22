@@ -45,6 +45,7 @@ import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
+import { workspaceTeamId } from '../model/Workspace';
 import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
 import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
@@ -3759,7 +3760,7 @@ struct Index {
       this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
       this.giftLogin = false; this.awardCredits = ''; this.awardFailed = false; this.giftOwner = conn; this.giftKey = ''; this.giftScope = '';
     }
-    if (!conn || this.giftBusy || !this.pageVisible) { return; }
+    if (!conn || workspaceTeamId(conn.owner) || this.giftBusy || !this.pageVisible) { return; }
     this.giftLoadFailed = false;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
@@ -3782,6 +3783,7 @@ struct Index {
   }
   private async receiveGift(entry:string = 'drawer'):Promise<void> {
     const conn = businessFormsConnection();
+    if (workspaceTeamId(this.businessAccount?.owner)) return;
     if (!this.giftOwner || !currentGiftLogin(this.giftOwner)) { await this.refreshGift(); return; }
     if (this.giftLoadFailed) { this.showAward('',0); await this.refreshGift(); return; }
     if (!conn || !this.gift?.authenticated) { this.loginForGift(entry); return; }
@@ -4026,7 +4028,7 @@ struct Index {
                   GridCol() { this.card(item, index) }
                 }, (item: HomeCapability) => item.title)
               }.width('100%')
-              if (showsHomeGift(this.gift,this.giftBusy,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
+              if (!workspaceTeamId(this.businessAccount?.owner) && showsHomeGift(this.gift,this.giftBusy,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
                 HomeGiftBanner({
                   title:this.tr('每日积分礼'),action:this.tr(this.giftClaiming ? '领取中…' : '立即领取'),closeLabel:this.tr('关闭'),
                   large:largeCaseText(this.caseFontScale),loading:this.giftClaiming || (this.giftBusy && !this.gift),
@@ -4143,7 +4145,7 @@ struct Index {
             const main = this.agentCatalog?.items.find(a => a.agentId===this.agentCatalog?.defaultAgentId);
             if (main) this.selectAgent(main);
             this.selectSession('');
-          },homeDevice:this.selectedDesktop,devices:this.catalog.items,desktopBusy:this.syncingHistory,desktopFailed:this.historySyncFailed,desktopMore:this.catalogMore,desktopCount:this.catalogCount,loadMoreDesktop:() => this.loadMoreHistory(),retryDesktop:() => this.syncHistory(true),onCloudOpen:(task:CloudTaskParams) => this.openHomeCloud(task), unreadDone:this.unreadDone,unreadFailed:this.unreadFailed,giftAvailable:this.giftLogin || this.gift?.claimable === true,giftBusy:this.giftBusy,giftClaiming:this.giftClaiming,onGift:() => this.receiveGift(),devicesSelected:this.devicesOpen, deleteReason:(item:LocalConversation) => this.deletionReason(item),onDelete:(item:LocalConversation) => this.confirmDelete(item),selectedCloudId:this.devicesOpen || this.searchOpen ? '' : this.homeCloud[0]?.id || '',selectedId:this.devicesOpen || this.searchOpen || this.homeCloud.length ? '' : this.currentId, active:this.drawerOpen, onDevices:() => this.openDevices(),
+          },homeDevice:this.selectedDesktop,devices:this.catalog.items,desktopBusy:this.syncingHistory,desktopFailed:this.historySyncFailed,desktopMore:this.catalogMore,desktopCount:this.catalogCount,loadMoreDesktop:() => this.loadMoreHistory(),retryDesktop:() => this.syncHistory(true),onCloudOpen:(task:CloudTaskParams) => this.openHomeCloud(task), unreadDone:this.unreadDone,unreadFailed:this.unreadFailed,giftAvailable:!workspaceTeamId(this.businessAccount?.owner) && (this.giftLogin || this.gift?.claimable === true),giftBusy:this.giftBusy,giftClaiming:this.giftClaiming,onGift:() => this.receiveGift(),devicesSelected:this.devicesOpen, deleteReason:(item:LocalConversation) => this.deletionReason(item),onDelete:(item:LocalConversation) => this.confirmDelete(item),selectedCloudId:this.devicesOpen || this.searchOpen ? '' : this.homeCloud[0]?.id || '',selectedId:this.devicesOpen || this.searchOpen || this.homeCloud.length ? '' : this.currentId, active:this.drawerOpen, onDevices:() => this.openDevices(),
           onSearch:() => { analytics.page('search','drawer'); this.searchEntry++; this.searchFromDevices = this.devicesOpen; this.devicesOpen = false; this.searchOrigin = this.currentId; this.settle(false); this.searchOpen = true; this.searchDetail = false; }, accountLabel: this.accountLabel,
           sessions: this.sessions, onSelect: (id: string) => { this.selectSession(id); },
           onNewTask: () => { this.selectSession('',true); },

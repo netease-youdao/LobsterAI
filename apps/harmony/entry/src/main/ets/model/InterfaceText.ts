@@ -1,5 +1,17 @@
 // Product copy ported from the Android source-string catalog.
 const english:Record<string,string> = {
+  "用量概览": "Usage overview",
+  "团队管理后台": "Team console",
+  "我的额度": "My quota",
+  "所属团队": "Team",
+  "暂时无法进入空间": "Unable to open workspace",
+  "正在进入空间": "Opening workspace",
+  "正在加载空间": "Loading workspaces",
+  "成员": "Member",
+  "超级管理员": "Super admin",
+  "企业空间": "Team workspaces",
+  "个人空间": "Personal workspace",
+  "选择空间": "Choose a workspace",
   "权限模式": "Permission mode",
   "仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认": "Read and analyze only; modifying files or running commands requires confirmation",
   "工作区内自动读写和执行常规命令；越界或敏感操作时再确认": "Read, write, and run normal commands in workspace; confirm sensitive or external actions",

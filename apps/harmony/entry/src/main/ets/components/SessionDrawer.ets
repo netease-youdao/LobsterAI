@@ -1,3 +1,4 @@
+import { workspaceTeamId } from '../model/Workspace';
 import { glassMenu } from './GlassSurface';
 import { analytics } from '../model/AppAnalytics';
 import { localPreview } from '../auth/LocalPreview';
@@ -99,11 +100,13 @@ export struct SessionDrawer {
     } catch (_) {}
     if (!current()) return;
     try {
+      if (workspaceTeamId(conn.owner)) return;
       const plan = JSON.parse(await request('/api/subscription')) as AccountPlan;
       if (current()) this.plan = plan;
     } catch (_) {}
   }
   private subtitle():string {
+    if (workspaceTeamId(this.connection?.owner)) return this.tr('企业空间');
     if (!this.accountLabel) return this.tr('登录后同步任务');
     if (!this.plan) return '';
     const label = planLabel(this.plan,this.language);
