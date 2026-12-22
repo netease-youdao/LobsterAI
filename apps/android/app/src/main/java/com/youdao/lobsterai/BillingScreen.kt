@@ -1,8 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,11 +13,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -280,7 +275,6 @@ internal fun billingError(error: Throwable, language: AppLanguage): String = whe
 }
 
 @Composable private fun BillingHelp(language: AppLanguage) {
-    val context = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         HorizontalDivider(Modifier.padding(vertical = 8.dp), color = drawerPalette().separator)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -289,21 +283,6 @@ internal fun billingError(error: Throwable, language: AppLanguage): String = whe
         }
         Column(Modifier.padding(start = 26.dp)) {
             Text(billingText("scope", language), color = billSecondaryColor(), style = LobsterTypography.SecondaryBody)
-            val link: @Composable (String, String, Alignment) -> Unit = { label, url, alignment ->
-                Box(Modifier.clickable(role = Role.Button) {
-                    try { context.startActivity(Intent(if (url.startsWith("tel:")) Intent.ACTION_DIAL else Intent.ACTION_VIEW, Uri.parse(url))) }
-                    catch (_: android.content.ActivityNotFoundException) {
-                        Toast.makeText(context, billingText("linkFailed", language), Toast.LENGTH_SHORT).show()
-                    }
-                }.heightIn(min = 48.dp), contentAlignment = alignment) {
-                    Text(label, textDecoration = TextDecoration.Underline, style = LobsterTypography.SecondaryBody, color = billSecondaryColor())
-                }
-            }
-            val history: @Composable () -> Unit = { link(billingText("appleHistory", language), "https://reportaproblem.apple.com/", Alignment.CenterStart) }
-            val support: @Composable () -> Unit = { link(billingText("appleSupport", language), "https://support.apple.com/zh-cn/contact", Alignment.CenterStart) }
-            if (LocalDensity.current.fontScale > 1.3f) { history(); support() }
-            else Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) { history(); support() }
-            link(billingText("applePhone", language, "400-666-8800"), "tel:4006668800", Alignment.TopStart)
         }
     }
 }

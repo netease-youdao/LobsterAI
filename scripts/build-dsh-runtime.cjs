@@ -83,6 +83,41 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  {
+    patch: '24-win32-startup-feedback.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/runner.js',
+    expect: 'if (post(currentThread(), marker, 0, 0)) get(msg, null, marker, marker);',
+    occurrences: 1,
+  },
+  {
+    patch: '24-win32-startup-feedback.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
+    expect: 'dwFlags: 257 | 0x80,',
+    occurrences: 2,
+  },
+  {
+    patch: '23-goal-round-limit.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-goal/lib/index.js',
+    expect: 'request.maxGoalRounds ?? objectiveRoundLimit(request.objective) ?? defaultMaxGoalRounds',
+    occurrences: 1,
+  },
+  ...[
+    'await this.repairSessionMembership(duplicates)',
+    'await this.host.detachPreviousWorkspace(sessionId, this.id)',
+    'await confirmedWorkspaceDeletions(this)',
+    'forgetDeletedSession(id) {',
+  ].map(expect => ({
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace/lib/index.js',
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace/lib/workspace-deletions.mjs',
+    expect: 'export async function forgetWorkspaceSessions(',
+    occurrences: 1,
+  },
   ...[
     ['dsh-app-boot', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
     ['dsh-config-editor', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],

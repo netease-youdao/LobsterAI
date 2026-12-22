@@ -231,6 +231,9 @@ describe('resolveLobsterBrowserMcpCommand', () => {
       const tools = await client.listTools();
       expect(tools.tools.map(tool => tool.name)).toContain('list_pages');
       expect(tools.tools.map(tool => tool.name)).toContain('click');
+      const evaluateScript = tools.tools.find(tool => tool.name === 'evaluate_script');
+      // Some gateways require items even when script arguments accept any JSON value.
+      expect(evaluateScript?.inputSchema.properties?.args).toEqual({ type: 'array', items: {} });
       const savedLoginTool = tools.tools.find(tool => tool.name === BrowserCredentialLoginTool.Name);
       expect(savedLoginTool?.description).toContain('password is never returned to the Agent');
       const result = await client.callTool({ name: 'list_pages', arguments: {} });

@@ -41,7 +41,7 @@ internal object LoginGateway {
     fun businessAccessToken(context: Context, user: LoginUser, session: AuthSession,
                             forceRefresh: Boolean = false, rejectedToken: String? = null): String {
         check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) { "Authentication requires a worker thread" }
-        require(session.identity.ownerIdForSession() == user.ownerId) { "登录账号与票据不匹配" }
+        require(session.identity.ownerIdForSession() == user.accountOwner) { "登录账号与票据不匹配" }
         val stamp = epoch.get()
         val current = businessContext(context)
         current.scope.requireCurrent()
@@ -54,7 +54,7 @@ internal object LoginGateway {
                     expiry.value = SessionExpiry(user.ownerId, stamp)
                 throw AuthSessionExpired()
             }
-            check(epoch.get() == stamp && provider.currentSession(context).identity.ownerIdForSession() == user.ownerId) {
+            check(epoch.get() == stamp && provider.currentSession(context).identity.ownerIdForSession() == user.accountOwner) {
                 "账号已变化，请重新操作"
             }
             withSessionRecovery(context, user.ownerId, session) { fresh -> current.api.exchange(user, fresh) }
@@ -73,6 +73,26 @@ internal object LoginGateway {
 
     val browserLogin get() = provider.browserLogin
 
+    fun discover(context: Context, session: AuthSession): WorkspaceOffer {
+        val identity = session.identity
+        val user = LoginUser(identity.accountId, identity.ydUserId, identity.phone, identity.nickname)
+        val api = businessContext(context).api
+        return withSessionRecovery(context, user.accountOwner, session) { api.discover(user, it) }
+    }
+
+    fun select(context: Context, offer: WorkspaceOffer, team: Long?): BusinessTokens =
+        businessContext(context).api.select(offer, team)
+
+    fun installWorkspace(context: Context, identity: com.youdao.lobsterai.auth.AuthIdentity,
+                         team: Long?, tokens: BusinessTokens): LoginUser {
+        require(team == null || team > 0)
+        val owner = identity.ownerIdForSession()
+        val service = businessContext(context).service
+        service.install(team?.let { "$owner:enterprise:$it" } ?: owner, tokens)
+        return try { AccountStore(context).save(identity, team) }
+        catch (failure: Exception) { service.clear(); throw failure }
+    }
+
     fun acceptBrowserLogin(context: Context, grant: com.youdao.lobsterai.auth.BrowserAccountGrant,
                            scope: EnvironmentScope): LoginUser {
         scope.requireCurrent()
@@ -82,10 +102,7 @@ internal object LoginGateway {
         refreshes.invalidate()
         AndroidAttribution.forgetBearer()
         expiry.value = null
-        val service = businessContext(context).service
-        service.install(grant.identity.ownerIdForSession(), tokens)
-        return try { AccountStore(context).save(grant.identity) }
-        catch (failure: Exception) { service.clear(); throw failure }
+        return installWorkspace(context, grant.identity, grant.enterpriseId, tokens)
     }
 
     val isAvailable: Boolean get() = provider.isAvailable
@@ -114,6 +131,11 @@ internal object LoginGateway {
         expiry.value = null
         provider.exchangePhoneLogin(context, callback)
     }
+    private fun matchesClosureOwner(context: Context, owner: String, session: AuthSession): Boolean {
+        val account = AccountStore(context).read() ?: return false
+        return account.ownerId == owner && account.accountOwner == session.identity.ownerIdForSession()
+    }
+
     fun closureEligibility(context: Context, owner: String, callback: (Result<LobsterClosureEligibility>) -> Unit) {
         val app = context.applicationContext
         val stamp = epoch.get()
@@ -121,7 +143,7 @@ internal object LoginGateway {
             val result = runCatching {
                 val user = AccountStore(app).read() ?: throw AccountClosureChanged()
                 val session = provider.accountClosureSession(app)
-                if (user.ownerId != owner || epoch.get() != stamp || session.identity.ownerIdForSession() != owner) throw AccountClosureChanged()
+                if (user.ownerId != owner || epoch.get() != stamp || session.identity.ownerIdForSession() != user.accountOwner) throw AccountClosureChanged()
                 val service = HttpProfileService({ account, _, refresh, rejected -> businessAccessToken(app, account, session, refresh, rejected) })
                 var token = businessAccessToken(app, user, session)
                 fun read(): LobsterClosureEligibility = LobsterClosureEligibility.from(
@@ -133,7 +155,7 @@ internal object LoginGateway {
                 }
             }
             android.os.Handler(android.os.Looper.getMainLooper()).post {
-                val current = runCatching { epoch.get() == stamp && provider.accountClosureSession(app).identity.ownerIdForSession() == owner }.getOrDefault(false)
+                val current = runCatching { epoch.get() == stamp && matchesClosureOwner(app, owner, provider.accountClosureSession(app)) }.getOrDefault(false)
                 callback(if (current) result else Result.failure(AccountClosureChanged()))
             }
         }.start()
@@ -149,12 +171,12 @@ internal object LoginGateway {
         Thread {
             val result = runCatching {
                 val session = provider.accountClosureSession(app)
-                if (epoch.get() != stamp || session.identity.ownerIdForSession() != owner) throw AccountClosureChanged()
+                if (epoch.get() != stamp || !matchesClosureOwner(app, owner, session)) throw AccountClosureChanged()
                 provider.accountClosure(app, checkOnly, session)
             }
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 if (!checkOnly) closingAccount.set(false)
-                val current = runCatching { epoch.get() == stamp && provider.accountClosureSession(app).identity.ownerIdForSession() == owner }.getOrDefault(false)
+                val current = runCatching { epoch.get() == stamp && matchesClosureOwner(app, owner, provider.accountClosureSession(app)) }.getOrDefault(false)
                 callback(if (current) result else Result.failure(AccountClosureChanged()))
             }
         }.start()

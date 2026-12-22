@@ -3,9 +3,10 @@ import fs from 'fs';
 import path from 'path';
 
 import { hasSuccessfulFileProducer } from '../../shared/artifactPreview/declaredFiles';
+import { isConversationArtifactFileName } from '../../shared/artifactPreview/displayPolicy';
 import { getLibraryArtifactTypeForExtension, LibraryOrigin, LibraryRelationKind } from '../../shared/library/constants';
 import type { LibraryArtifactCandidate } from '../../shared/library/types';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { payloadHash, sameOwner } from './canonical';
@@ -17,6 +18,7 @@ import { DeliveryOutcomeState } from './remoteDeliveryOutcome';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot } from './remoteFileSnapshots';
 import { captureRemoteFileTelemetry, RemoteFileTelemetry as Telemetry, remoteFileTelemetryReason } from './remoteFileTelemetry';
+import { replyToolState } from './remoteReplyProjection';
 import { LocalDispatchOrigin, type RemoteRun, type RemoteStore } from './remoteStore';
 
 export interface DeliveredFileDependencies {
@@ -25,6 +27,13 @@ export interface DeliveredFileDependencies {
   access(filePath: string): { assertAllowed(): void };
   recordArtifact?(candidate: LibraryArtifactCandidate, owner: RemoteOwner, assertCurrent: () => void,
     validateIndexed: (file: LibraryIndexedFile) => void): Promise<boolean>;
+  baselineBudgetMs?: number;
+}
+
+interface DeliveryVersion {
+  identity: string;
+  sha256: string;
+  origin?: LiveDeliveryOrigin;
 }
 
 interface PreparedDelivery {
@@ -33,6 +42,7 @@ interface PreparedDelivery {
   cwd?: string;
   owner: RemoteOwner;
   baseline: DeliveryBaseline;
+  versions: ReadonlyMap<string, DeliveryVersion | null>;
 }
 
 interface PendingRun {
@@ -45,9 +55,10 @@ interface PendingRun {
   baseline?: DeliveryBaseline;
   current(): boolean;
   retryAt: number;
-  captured: Set<string>;
+  captured: Map<string, DeliveryVersion | null>;
   evidence?: DesktopDeliveryEvidence;
   restored?: DesktopReceipt[];
+  userStopped?: boolean;
   waiting?: Map<string, string>;
   checkpoint?: { key: string; digest: string; finishedAt: string };
 }
@@ -57,8 +68,22 @@ interface DeliveryCheckpoint extends DeliveryScope {
   digest: string; roots: DeliveryBaseline['roots']; receipts?: DesktopReceipt[];
   directories: Array<Omit<DeliveryBaseline['directories'][number], 'existingNames'> & { existingNames: string[] }>;
 }
-const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
-const MAX_DECK_HISTORY = 8;
+const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted]);
+const DeliveryTool = { Write: 'write', Edit: 'edit', Result: 'tool_result', Call: 'tool_use' } as const;
+
+function canCollect(run: RemoteRun, entry: PendingRun): boolean {
+  return run.status === RemoteRunStatus.Succeeded || (run.status === RemoteRunStatus.Cancelled && entry.userStopped === true);
+}
+
+// A cancelled approval or interrupted tool can leave a final result without a completed write.
+function completedToolEvidence(row: DeliveryMessage): boolean {
+  return row.type !== DeliveryTool.Result || (row.metadata.isFinal === true
+    && !row.metadata.toolFailureCode
+    && (!row.metadata.status || row.metadata.status === RemoteRunStatus.Succeeded)
+    && replyToolState(row.type, row.metadata) === RemoteRunStatus.Succeeded);
+}
+
+const MAX_DELIVERY_HISTORY = 8;
 const MAX_PENDING_RUNS = 32;
 const MAX_FINAL_AGE_MS = 10 * 60_000;
 const MAX_RECOVERY_AGE_MS = 24 * 60 * 60_000;
@@ -134,7 +159,7 @@ export class RemoteDeliveredFileSync {
     // Never substitute the next turn's boundary, messages or execution evidence.
     if (!entry.checkpoint || store.get<string>(`fileRunOrdinal:${sessionId}:${runId}`) !== ordinal) return null;
     const history = store.get<RemoteRun>(`runHistory:${sessionId}:${runId}`);
-    return history?.runId === runId && history.status === 'succeeded' && history.finishedAt === entry.checkpoint.finishedAt ? history : null;
+    return history?.runId === runId && canCollect(history, entry) && history.finishedAt === entry.checkpoint.finishedAt ? history : null;
   }
   private finish(entry: PendingRun): void {
     const key = deliveryKey(entry.sessionId, entry.runId);
@@ -143,13 +168,51 @@ export class RemoteDeliveredFileSync {
     this.pending.delete(key);
     const active = this.deps.store.run(entry.sessionId);
     if (!active || active.runId !== entry.runId || terminal.has(active.status)) {
+      // A stop can land between a successful write and the final reply. Retain
+      // only verified identities in the bounded live history before cleanup.
+      if (entry.baseline?.roots && this.explicitPublishAllowed(entry)) {
+        for (const receipt of this.ledger.listForRun(entry.sessionId, entry.runId, payloadHash(entry.owner))) {
+          if (receipt.syncEligibility !== DeliverySyncEligibility.Eligible) {
+            // A later link cannot replace the confirmation required by the original delivery.
+            entry.captured.set(receipt.filePath, null);
+            continue;
+          }
+          if (entry.captured.has(receipt.filePath)) continue;
+          entry.captured.set(receipt.filePath, { identity: receipt.fileIdentity, sha256: receipt.sha256, origin: receipt.origin });
+        }
+      }
       this.ledger.deleteForRun(entry.sessionId, entry.runId);
       void cleanupEmptyRunArtifactsDir(entry.cwd, entry.runId);
     }
   }
-  private finalReply(messages: DeliveryMessage[]): DeliveryMessage | undefined {
-    return messages.find(message => message.type === 'assistant' && message.metadata.isThinking !== true
+  private deliveryMessages(entry: PendingRun): DeliveryMessage[] {
+    const messages = this.messages(entry.sessionId, entry.runId);
+    return entry.userStopped ? messages.filter(completedToolEvidence) : messages;
+  }
+
+  private finalReply(messages: DeliveryMessage[], userStopped?: boolean): DeliveryMessage | undefined {
+    const reply = messages.find(message => message.type === 'assistant' && message.metadata.isThinking !== true
       && message.metadata.isStreaming !== true);
+    // Tool result content is omitted in messages(), so stdout cannot declare a delivery.
+    return reply ?? (userStopped ? messages.find(row => row.type === DeliveryTool.Result) : undefined);
+  }
+
+  private stoppedWrites(messages: DeliveryMessage[], cwd?: string, after?: DeliveryMessage): string[] {
+    const files: string[] = [];
+    for (const row of messages) {
+      // Messages are newest first. An earlier reply cannot select files written after it.
+      if (row === after) break;
+      if (row.type !== DeliveryTool.Call || row.metadata.toolName !== DeliveryTool.Write) continue;
+      const input = row.metadata.toolInput as { file_path?: unknown } | undefined;
+      if (typeof input?.file_path !== 'string') continue;
+      const file = localDeliveryPath(input.file_path, false)
+        ?? (cwd && !path.isAbsolute(input.file_path) ? localDeliveryPath(path.resolve(cwd, input.file_path), false) : null);
+      // Match the desktop card exclusions even for writes in a fully inventoried root.
+      if (!file || !isConversationArtifactFileName(file)
+        || file.split(path.sep).some(part => part.startsWith('.') || part.toLowerCase() === 'node_modules')) continue;
+      if (this.writtenEntry(messages, file, cwd)) files.push(file);
+    }
+    return files;
   }
   clear(preserve = false): void {
     for (const entry of this.pending.values()) {
@@ -162,18 +225,21 @@ export class RemoteDeliveredFileSync {
 
   // Only the live completion path can create a checkpoint. It contains metadata
   // and a digest of the declaration and tool evidence, never file or reply bytes.
-  checkpoint(sessionId: string, runId: string, scope: DeliveryScope): boolean {
+  checkpoint(sessionId: string, runId: string, scope: DeliveryScope, userStopped = false): boolean {
     const key = deliveryKey(sessionId, runId);
     const entry = this.pending.get(key);
     if (!entry?.baseline || entry.runId !== runId || !entry.current() || !sameOwner(scope.owner, entry.owner)) return false;
     if (entry.checkpoint) return false;
     const run = this.deps.store.run(sessionId);
     const ordinal = this.deps.store.get<string>(`fileRunOrdinal:${sessionId}`);
-    if (run?.status !== 'succeeded' || !run.finishedAt || !ordinal) return false;
-    const messages = this.messages(sessionId, runId);
-    const final = this.finalReply(messages);
+    if (!run || run.runId !== runId || !run.finishedAt || !ordinal) return false;
+    entry.userStopped = userStopped && run.status === RemoteRunStatus.Cancelled;
+    if (!canCollect(run, entry)) return false;
+    const messages = this.deliveryMessages(entry);
+    const final = this.finalReply(messages, entry.userStopped);
     // Leave no durable directory metadata for ordinary text-only turns.
     if (!final || final.content === null || (!deliveredFileDeclarations(final.content, entry.cwd, true).length
+      && !(entry.userStopped && this.stoppedWrites(messages, entry.cwd).length)
       && !this.presentDeclarations(messages, entry.cwd).length
       && !(isExplicitDeliveryEnabled() && this.ledger.hasExplicitDeliveries(sessionId, runId, payloadHash(entry.owner)))
       && ![...deliveredToolOutputs(messages, () => undefined).values()].some(output => output.generatedMedia))) return false;
@@ -197,10 +263,11 @@ export class RemoteDeliveredFileSync {
       if (!saved?.owner || !sameOwner(saved.owner, scope.owner) || saved.deviceId !== scope.deviceId || saved.environment !== scope.environment) continue;
       const { sessionId, runId, ordinal, finishedAt, owner, cwd, digest } = saved;
       if (row.key !== deliveryKey(sessionId, runId) || this.pending.has(row.key)) continue;
-      const boundary = store.get<DeliveryScope & { ordinal: string; finishedAt: string }>(`fileTerminalBoundary:${sessionId}:${runId}`);
+      const boundary = store.get<DeliveryScope & { ordinal: string; finishedAt: string; userStopped?: boolean }>(`fileTerminalBoundary:${sessionId}:${runId}`);
       const entry: PendingRun = {
+        userStopped: boundary?.userStopped === true,
         restored: Array.isArray(saved.receipts) ? saved.receipts.slice(0, 20) : [],
-        sessionId, ordinal, previous: [], owner, runId, cwd, retryAt: 0, captured: new Set(), checkpoint: { key: row.key, digest, finishedAt },
+        sessionId, ordinal, previous: [], owner, runId, cwd, retryAt: 0, captured: new Map(), checkpoint: { key: row.key, digest, finishedAt },
         current: () => this.pending.get(row.key) === entry && admitted(sessionId) && sameOwner(owner, store.owner(sessionId))
           && this.runFor(entry)?.finishedAt === finishedAt,
       };
@@ -208,7 +275,7 @@ export class RemoteDeliveredFileSync {
         || boundary.ordinal !== ordinal || boundary.finishedAt !== finishedAt || !Array.isArray(saved.roots)
         || !Array.isArray(saved.directories) || saved.directories.length > 2 || saved.roots.length > 2
         || saved.directories.some(dir => !Array.isArray(dir?.existingNames) || !dir.files)
-        || digest !== payloadHash(this.messages(sessionId, runId))) {
+        || digest !== payloadHash(this.deliveryMessages(entry))) {
         store.remove(row.key); continue;
       }
       entry.baseline = { roots: saved.roots, directories: saved.directories.map(dir => ({ ...dir, existingNames: new Set(dir.existingNames) })), current: entry.current };
@@ -246,7 +313,7 @@ export class RemoteDeliveredFileSync {
     const entry: PendingRun = {
       previous: latest && sameOwner(owner, latest.owner) && latest.baseline.current()
         && /^\d{1,30}$/u.test(latest.ordinal) && String(BigInt(latest.ordinal) + 1n) === ordinal ? history : [],
-      sessionId, ordinal, owner, runId: run.runId, retryAt: 0, captured: new Set(),
+      sessionId, ordinal, owner, runId: run.runId, retryAt: 0, captured: new Map(),
       // The first requested root is the session cwd, even if only the Desktop scan succeeds.
       cwd: roots[0] && path.isAbsolute(roots[0]) ? path.resolve(roots[0]) : undefined,
       current: () => this.pending.get(key) === entry && validEpoch() && sameOwner(owner, this.deps.store.owner(sessionId))
@@ -261,7 +328,8 @@ export class RemoteDeliveredFileSync {
     remoteFileDiagnostic('prepare_started', { sessionId, runId: run.runId, rootCount: Math.min(roots.length, 2), asynchronous: observedBefore !== undefined });
     try {
       const baseline = await captureDeliveryBaseline(roots.slice(0, 2), entry.current, observedBefore,
-        reason => remoteFileDiagnostic('baseline_rejected', { sessionId, runId: run.runId, reason }));
+        reason => remoteFileDiagnostic('baseline_rejected', { sessionId, runId: run.runId, reason }),
+        this.deps.baselineBudgetMs);
       remoteFileDiagnostic('baseline_finished', { sessionId, runId: run.runId, directoryCount: baseline.directories.length, current: entry.current() });
       if (!entry.current() || !baseline.roots?.length) {
         remoteFileDiagnostic('delivery_discarded', { sessionId, runId: run.runId, reason: !entry.current() ? 'CONTEXT_CHANGED' : 'BASELINE_EMPTY' });
@@ -272,7 +340,9 @@ export class RemoteDeliveredFileSync {
       if (this.deps.store.run(sessionId)?.finishedAt) this.prepared?.(sessionId, run.runId);
       // Keep metadata only. The next reply selects the path before any file bytes are read.
       if (this.latest.size >= MAX_PENDING_RUNS) this.latest.delete(this.latest.keys().next().value!);
-      this.latest.set(sessionId, [{ runId: run.runId, ordinal, cwd: entry.cwd, owner, baseline: { directories: baseline.directories, current: validEpoch } }, ...entry.previous.slice(0, MAX_DECK_HISTORY - 1)]);
+      this.latest.set(sessionId, [{
+        runId: run.runId, ordinal, cwd: entry.cwd, owner, baseline: { ...baseline, current: validEpoch }, versions: entry.captured,
+      }, ...entry.previous.slice(0, MAX_DELIVERY_HISTORY - 1)]);
       telemetry.emit(Telemetry.Stage, { stage: Telemetry.Discovery, outcome: Telemetry.Succeeded, run_id: run.runId });
     } catch (error) { this.finish(entry);
       remoteFileDiagnostic('prepare_failed', { sessionId, runId: run.runId, reason: remoteFileTelemetryReason(error) });
@@ -294,19 +364,20 @@ export class RemoteDeliveredFileSync {
     });
   }
 
-  private deckHistory(sessionId: string, entry: PendingRun): Array<{ delivery: PreparedDelivery; finishedAt: number }> {
+  private deliveryHistory(sessionId: string, entry: PendingRun): Array<{ delivery: PreparedDelivery; finishedAt: number }> {
     const history: Array<{ delivery: PreparedDelivery; finishedAt: number }> = [];
     for (const delivery of entry.previous) {
       if (!delivery.baseline.current() || delivery.cwd !== entry.cwd) break;
       try {
         const run = this.deps.store.get<{ runId: string; status: string; finishedAt: string }>(`runHistory:${sessionId}:${delivery.runId}`);
-        if (run?.runId !== delivery.runId || !terminal.has(run.status)) break;
+        if (run?.runId !== delivery.runId || !terminal.has(run.status)
+          || this.deps.store.get<string>(`fileRunOrdinal:${sessionId}:${delivery.runId}`) !== delivery.ordinal) break;
         const finishedAt = Date.parse(run.finishedAt);
         if (!Number.isFinite(finishedAt)) break;
-        // The adjacent turn can hand off a deck. Only interrupted chains extend this window.
-        if (run.status === 'succeeded' && history.length) break;
+        // Only interrupted chains can extend the handoff beyond the adjacent turn.
+        if (run.status === RemoteRunStatus.Succeeded && history.length) break;
         history.push({ delivery, finishedAt });
-        if (run.status === 'succeeded') break;
+        if (run.status === RemoteRunStatus.Succeeded) break;
       } catch { break; }
     }
     return history;
@@ -330,6 +401,10 @@ export class RemoteDeliveredFileSync {
   }
 
   private declarationCurrent(sessionId: string, runId: string, final: DeliveryMessage): boolean {
+    if (final.type === DeliveryTool.Result) {
+      return !!this.deps.store.db.prepare('SELECT 1 FROM cowork_messages WHERE id=? AND session_id=? AND type=? AND metadata=?')
+        .get(final.id, sessionId, final.type, final.rawMetadata);
+    }
     const row = this.deps.store.db.prepare(`SELECT content,metadata FROM cowork_messages
       WHERE id=? AND session_id=? AND type='assistant' AND length(content)<=65536 AND length(metadata)<=65536`)
       .get(final.id, sessionId) as { content: string; metadata: string } | undefined;
@@ -347,18 +422,24 @@ export class RemoteDeliveredFileSync {
     return row.matches === 2;
   }
 
-  private writtenEntry(messages: DeliveryMessage[], filePath: string, cwd?: string) {
+  private completedMutation(messages: DeliveryMessage[], filePath: string, cwd: string | undefined,
+    tool: typeof DeliveryTool.Write | typeof DeliveryTool.Edit) {
     const call = messages.find(message => {
-      if (message.type !== 'tool_use' || message.metadata.toolName !== 'write') return false;
+      if (message.type !== DeliveryTool.Call || message.metadata.toolName !== tool) return false;
       const input = message.metadata.toolInput as { file_path?: unknown; content?: unknown } | undefined;
-      if (typeof input?.file_path !== 'string' || typeof input.content !== 'string') return false;
+      if (typeof input?.file_path !== 'string' || (tool === DeliveryTool.Write && typeof input.content !== 'string')) return false;
       return input.file_path === filePath || !!cwd && !path.isAbsolute(input.file_path) && path.resolve(cwd, input.file_path) === filePath;
     });
-    if (!call || typeof call.metadata.toolUseId !== 'string') return;
+    if (!call || typeof call.metadata.toolUseId !== 'string' || !call.metadata.toolUseId) return;
     const result = messages.find(message =>
-      message.type === 'tool_result' && message.metadata.toolUseId === call.metadata.toolUseId &&
-      message.metadata.isFinal === true && message.metadata.isError !== true && message.metadata.isStreaming !== true);
-    if (!result) return;
+      message.type === DeliveryTool.Result && message.metadata.toolUseId === call.metadata.toolUseId);
+    if (result && completedToolEvidence(result)) return { call, result };
+  }
+
+  private writtenEntry(messages: DeliveryMessage[], filePath: string, cwd?: string) {
+    const mutation = this.completedMutation(messages, filePath, cwd, DeliveryTool.Write);
+    if (!mutation) return;
+    const { call, result } = mutation;
     const content = (call.metadata.toolInput as { content: string }).content;
     return { call, result, content, digest: createHash('sha256').update(content).digest('hex') };
   }
@@ -387,13 +468,14 @@ export class RemoteDeliveredFileSync {
       const run = this.runFor(entry)!;
       if (!terminal.has(run.status) || !entry.baseline || Date.now() < entry.retryAt) continue;
       const finishedAt = Date.parse(run.finishedAt || '');
-      if (run.status !== 'succeeded' || !Number.isFinite(finishedAt) || Date.now() - finishedAt > (entry.checkpoint ? MAX_RECOVERY_AGE_MS : MAX_FINAL_AGE_MS)) {
-        remoteFileDiagnostic('delivery_discarded', { sessionId, runId: entry.runId, reason: run.status !== 'succeeded' ? 'RUN_NOT_SUCCEEDED' : 'FINISH_TIME_INVALID_OR_EXPIRED' });
+      const eligible = canCollect(run, entry);
+      if (!eligible || !Number.isFinite(finishedAt) || Date.now() - finishedAt > (entry.checkpoint ? MAX_RECOVERY_AGE_MS : MAX_FINAL_AGE_MS)) {
+        remoteFileDiagnostic('delivery_discarded', { sessionId, runId: entry.runId, reason: !eligible ? 'RUN_NOT_SUCCEEDED' : 'FINISH_TIME_INVALID_OR_EXPIRED' });
         this.finish(entry); continue;
       }
-      const messages = this.messages(sessionId, run.runId);
+      const messages = this.deliveryMessages(entry);
       if (entry.checkpoint && payloadHash(messages) !== entry.checkpoint.digest) { this.finish(entry); continue; }
-      const final = this.finalReply(messages);
+      const final = this.finalReply(messages, entry.userStopped);
       // An oversized latest reply is not a truncated declaration or permission to replay an earlier reply.
       if (!final || final.content === null) {
         remoteFileDiagnostic('delivery_discarded', { sessionId, runId: entry.runId, reason: !final ? 'FINAL_REPLY_MISSING' : 'FINAL_REPLY_TOO_LARGE', messageCount: messages.length });
@@ -439,11 +521,18 @@ export class RemoteDeliveredFileSync {
           addDeclaration(receipt.filePath, RemoteFileDeliveryKind.Link);
         }
       }
+      const hasExplicitDelivery = declarations.length > 0;
       for (const item of deliveredFileDeclarations(final.content, entry.cwd, true)) {
-        addDeclaration(item.filePath, item.kind);
+        addDeclaration(item.filePath, entry.userStopped ? RemoteFileDeliveryKind.Link : item.kind);
       }
-      for (const presentedPath of this.presentDeclarations(messages, entry.cwd)) {
+      const presented = this.presentDeclarations(messages, entry.cwd);
+      for (const presentedPath of presented) {
         addDeclaration(presentedPath, RemoteFileDeliveryKind.Link);
+      }
+      // Explicit deliveries and present calls still select the files to publish.
+      if (entry.userStopped && !presented.length && !hasExplicitDelivery) {
+        const selection = declarations.length ? final : undefined;
+        for (const file of this.stoppedWrites(messages, entry.cwd, selection)) addDeclaration(file, RemoteFileDeliveryKind.Link);
       }
       // A text-only final reply can accompany a native media card. When the reply selects files, honor that selection.
       if (!declarations.length) {
@@ -453,7 +542,7 @@ export class RemoteDeliveredFileSync {
       }
       remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length,
         declarationCount: declarations.length, produced: produced || outputs.size > 0 || ledgerReceipts.length > 0, toolOutputCount: outputs.size, ledgerCount: ledgerReceipts.length });
-      let history: ReturnType<RemoteDeliveredFileSync['deckHistory']> | undefined;
+      let history: ReturnType<RemoteDeliveredFileSync['deliveryHistory']> | undefined;
       const messagesByRun = new Map<string, DeliveryMessage[]>();
       // Verify the written report first, irrespective of link order. Only its
       // explicitly declared, same-directory descendants are eligible as attachments.
@@ -513,7 +602,7 @@ export class RemoteDeliveredFileSync {
           remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'DELIVER_NEEDS_CONFIRMATION' });
           continue;
         }
-        const previousDeck = entry.previous.length > 0 && !explicitMedia && /\.pptx?$/iu.test(filePath);
+        const canResume = entry.previous.length > 0 && !explicitMedia && !isDeliverTool;
         const witness = witnessed.get(filePath);
         const validWitness = (): boolean => {
           const origin = this.desktopOrigin(entry);
@@ -521,12 +610,14 @@ export class RemoteDeliveredFileSync {
             && receiptCurrent(this.deps.store, sessionId, run.runId, witness, origin)
             && !this.claimedByAnotherTask(sessionId, filePath);
         };
-        if (!explicitMedia && !produced && !output && !previousDeck && !witness && !ledgerEligible) {
+        // A stop can leave a partially written file even when an unrelated command succeeded.
+        const verifiedWrite = writes.get(filePath);
+        const producedFile = entry.userStopped ? !!verifiedWrite : produced;
+        if (!explicitMedia && !producedFile && !output && !canResume && !witness && !ledgerEligible) {
           if (this.desktopAllowed(entry)) unavailable(RemoteFileReason.Final);
           remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' });
           continue;
         }
-        const verifiedWrite = writes.get(filePath);
         const continuedWebsite = !explicitMedia && policy.features.htmlPreviewBundle && /^index\.html?$/i.test(path.basename(filePath))
           && !newWebsiteDirectory(entry.baseline, path.dirname(filePath))
           && !path.basename(path.dirname(filePath)).startsWith('.') && entry.baseline.directories.some(dir => dir.path === path.dirname(path.dirname(filePath)));
@@ -534,9 +625,16 @@ export class RemoteDeliveredFileSync {
         const proof = verifiedWrite ? PartialDeliveryProof.Written : output ? PartialDeliveryProof.Produced
           : parentCurrent ? PartialDeliveryProof.Attachment : undefined;
         const partial = proof && !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep));
+        // A nested file has no per-file baseline. Only an exact successful edit can
+        // use its modification time instead of creation time in an inventoried root.
+        const edit = !entry.userStopped && !explicitMedia && !verifiedWrite && !output && !ledgerReceipt
+          && entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep) && path.dirname(filePath) !== dir.path)
+          ? this.completedMutation(messages, filePath, entry.cwd, DeliveryTool.Edit) : undefined;
         let usedWitness = false;
         let usedLedger = false;
+        let resumed: { digest: string; current: () => boolean } | undefined;
         const valid = (): boolean => entry.current() && current(sessionId)
+          && (!resumed || resumed.current())
           && (!usedWitness || validWitness())
           && (!usedLedger || (this.explicitPublishAllowed(entry)
             && (ledgerReceipt?.sourceKind === DeliveryReceiptSource.HookEdit || !this.claimedByAnotherTask(sessionId, filePath))))
@@ -544,6 +642,7 @@ export class RemoteDeliveredFileSync {
           && this.declarationCurrent(sessionId, run.runId, final)
           && (!partial || !this.claimedByAnotherTask(sessionId, filePath))
           && (!parentCurrent || parentCurrent())
+          && (!edit || (!this.claimedByAnotherTask(sessionId, filePath) && this.toolOutputCurrent(sessionId, edit.call, edit.result)))
           && (!verifiedWrite || this.toolOutputCurrent(sessionId, verifiedWrite.call, verifiedWrite.result))
           && (!output || this.toolOutputCurrent(sessionId, output.call, output.result, output.renderContent));
         const linkAttachments = (): void => {
@@ -589,19 +688,40 @@ export class RemoteDeliveredFileSync {
               }
             }
           }
-          if (!receipt && (explicitMedia || produced || output)) {
+          if (!receipt && (explicitMedia || producedFile || output)) {
             receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia || continuedWebsite && !!verifiedWrite,
-              reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile ? 'written' : 'created', proof);
+              reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile || edit ? 'written' : 'created', proof);
           }
-          if (!receipt && previousDeck) {
-            history ??= this.deckHistory(sessionId, entry);
+          if (!receipt && canResume) {
+            history ??= this.deliveryHistory(sessionId, entry);
             for (const { delivery: previous, finishedAt: previousFinish } of history) {
+              const version = previous.versions.get(filePath);
+              if (version === null) break;
+              // An interrupted reply cannot select an unpublished file from an older turn.
+              if (entry.userStopped && (!version || version.origin)) continue;
               let previousMessages = messagesByRun.get(previous.runId);
-              if (!previousMessages) {
-                previousMessages = this.messages(sessionId, previous.runId, true);
+              if (!version && !previousMessages) {
+                previousMessages = this.messages(sessionId, previous.runId, true).filter(completedToolEvidence);
                 messagesByRun.set(previous.runId, previousMessages);
               }
-              if (!this.producerNamedDeck(previousMessages, filePath, previous.cwd)) continue;
+              const write = !version && previousMessages ? this.writtenEntry(previousMessages, filePath, previous.cwd) : undefined;
+              if (version || write) {
+                const authorized = (): boolean => previous.baseline.current() && !this.claimedByAnotherTask(sessionId, filePath)
+                  && (!version?.origin || this.explicitPublishAllowed(entry)
+                    && desktopRunOrigin(this.deps.store, owner, sessionId, previous.runId) === version.origin)
+                  && (!write || this.toolOutputCurrent(sessionId, write.call, write.result));
+                if (!authorized()) break;
+                const candidate = await changedDeliveredFile(previous.baseline, filePath, previousFinish + 1, valid,
+                  !!version, undefined, 'written', version ?? PartialDeliveryProof.Written);
+                if (!candidate) break;
+                const [root] = candidate.directories;
+                if (!entry.baseline.roots?.some(dir => dir.path === root.path && dir.identity === root.identity)) break;
+                resumed = { digest: version ? version.sha256 : write.digest, current: authorized };
+                assert();
+                receipt = candidate;
+                break;
+              }
+              if (!/\.pptx?$/iu.test(filePath) || !previousMessages || !this.producerNamedDeck(previousMessages, filePath, previous.cwd)) continue;
               receipt = await changedDeliveredFile(previous.baseline, filePath, previousFinish + 1, valid, false, undefined, 'created');
               if (receipt) {
                 const stat = await fs.promises.lstat(filePath);
@@ -617,7 +737,7 @@ export class RemoteDeliveredFileSync {
           // Only a live desktop write can fill an incomplete directory inventory. Keep all
           // original root, ancestry, creation-time, access, policy and index checks.
           if (!receipt && witness && !proof && !explicitMedia && validWitness()
-            && !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep))) {
+            && (entry.userStopped || !entry.baseline.directories.some(dir => filePath.startsWith(dir.path + path.sep)))) {
             usedWitness = true;
             receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, false, undefined, 'created', PartialDeliveryProof.Produced);
             if (receipt && receipt.identity !== witness.identity) { unavailable(RemoteFileReason.Source); continue; }
@@ -634,13 +754,16 @@ export class RemoteDeliveredFileSync {
           snapshot = await captureRemoteFileSnapshot(filePath, this.deps.cacheRoot, owner, Number(receipt.sizeBytes), assert, previewRequiresUtf8(negotiated?.previewKind, name));
           assert();
           if (snapshot.identity !== receipt.identity) throw new Error(RemoteFileReason.Source);
+          if (resumed && snapshot.sha256 !== resumed.digest) { unavailable(RemoteFileReason.Source); continue; }
           if (usedLedger && (!ledgerReceipt || snapshot.sha256 !== ledgerReceipt.sha256)) {
             unavailable(RemoteFileReason.Source, snapshot.sizeBytes, isDeliverTool || undefined); continue;
           }
           if (usedWitness && (!witness?.sha256 || snapshot.sha256 !== witness.sha256)) {
             unavailable(RemoteFileReason.Source); continue;
           }
-          if (verifiedWrite && (partial || continuedWebsite) && snapshot.sha256 !== verifiedWrite.digest) {
+          // A verified edit receipt covers the final bytes even if write produced an earlier draft.
+          const sealedEdit = usedLedger && ledgerReceipt?.sourceKind === DeliveryReceiptSource.HookEdit;
+          if (!sealedEdit && verifiedWrite && (entry.userStopped || partial || continuedWebsite) && snapshot.sha256 !== verifiedWrite.digest) {
             unavailable(RemoteFileReason.Source);
             remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'WRITE_CONTENT_CHANGED' }); continue;
           }
@@ -662,7 +785,7 @@ export class RemoteDeliveredFileSync {
           assert();
           if (!recorded || !await accept(sessionId, final.id, run.runId, filePath, snapshot, assert)) throw new Error(RemoteFileReason.Source);
           retained = true;
-          entry.captured.add(filePath);
+          entry.captured.set(filePath, { identity: snapshot.identity, sha256: snapshot.sha256 });
           if (verifiedWrite?.digest === snapshot.sha256) linkAttachments();
           remoteFileDiagnostic('delivery_enqueued', { ...context, sizeBytes: snapshot.sizeBytes });
           telemetry.emit(Telemetry.Stage, { stage: Telemetry.Snapshot, outcome: Telemetry.Succeeded });

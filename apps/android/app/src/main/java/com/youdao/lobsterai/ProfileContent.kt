@@ -41,7 +41,10 @@ internal fun interface ProfileSubscriptionApi {
     fun fetchSubscription(accessToken: String): ProfileSubscription
 }
 
-internal data class ProfileSummary(val nickname: String?, val totalCreditsRemaining: BigDecimal?, val avatarUrl: String? = null)
+internal data class TeamProfile(val team: WorkspaceTeam, val canManage: Boolean, val remaining: BigDecimal, val limit: BigDecimal)
+
+internal data class ProfileSummary(val nickname: String?, val totalCreditsRemaining: BigDecimal?,
+                                   val avatarUrl: String? = null, val team: TeamProfile? = null)
 
 internal data class ProfileContent(
     val nickname: String?,
@@ -49,12 +52,14 @@ internal data class ProfileContent(
     val creditsBalance: String?,
     val subscription: ProfileSubscription? = null,
     val avatarUrl: String? = null,
+    val team: TeamProfile? = null,
 ) {
     companion object {
         fun from(summary: ProfileSummary, user: LoginUser): ProfileContent {
             val nickname = summary.nickname?.trim()?.takeIf(String::isNotEmpty)
             val name = maskPhoneNumber(nickname ?: user.baseDisplayName, user.phone)
-            val nonNegative = summary.totalCreditsRemaining?.max(BigDecimal.ZERO)
+            check(summary.team?.team?.id == user.enterpriseId)
+            val nonNegative = (summary.team?.remaining ?: summary.totalCreditsRemaining)?.max(BigDecimal.ZERO)
                 ?.setScale(2, RoundingMode.HALF_UP)
                 ?.stripTrailingZeros()
             return ProfileContent(
@@ -62,6 +67,7 @@ internal data class ProfileContent(
                 name,
                 nonNegative?.let { if (it.signum() == 0) "0" else it.toPlainString() },
                 avatarUrl = validatedAvatarUrl(summary.avatarUrl) ?: user.avatarUrl,
+                team = summary.team,
             )
         }
     }
@@ -96,6 +102,7 @@ internal class ProfileContentProvider(
             refreshed = true
             api.fetch(token)
         }
+        if (user.enterpriseId != null) return ProfileContent.from(summary, user)
         // Subscription availability must not prevent the original profile/credit balance from loading.
         val subscription = try {
             subscriptions?.fetchSubscription(token)
@@ -137,6 +144,12 @@ internal class HttpProfileService(
             nickname = data.optString("nickname").takeIf { data.has("nickname") && !data.isNull("nickname") },
             totalCreditsRemaining = credits,
             avatarUrl = data.optString("avatarUrl"),
+            team = data.optJSONObject("enterpriseContext")?.let { context ->
+                val team = WorkspaceTeam.parse(context)
+                val quota = context.getJSONObject("memberQuota")
+                TeamProfile(team, team.administrator && context.getJSONObject("permissions").getBoolean("manageEnterprise"),
+                    quota.getString("remaining").toBigDecimal(), quota.getString("limit").toBigDecimal())
+            },
         )
     }
 
@@ -152,9 +165,14 @@ internal class HttpProfileService(
         return subscription
     }
 
+    fun mobileBanners(token: String?) =
+        request("/api/client-banners/mobile?platform=android&clientVersion=${BuildConfig.VERSION_NAME}", token)
+
+    fun trialStatus(token: String) = request("/api/subscription-trial?platform=android", token)
+
     private fun request(
         path: String,
-        accessToken: String,
+        accessToken: String?,
     ): JSONObject {
         require(path.startsWith("/api/") && !path.contains(".."))
         environmentScope.requireCurrent()
@@ -167,7 +185,7 @@ internal class HttpProfileService(
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("Accept-Language", L10n.languageTag)
-            connection.setRequestProperty("Authorization", "Bearer $accessToken")
+            if (accessToken != null) connection.setRequestProperty("Authorization", "Bearer $accessToken")
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val bytes = stream?.use { input ->

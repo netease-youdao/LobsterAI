@@ -38,10 +38,11 @@ export class ImageTransform {
 }
 
 export interface PreviewDimensions {width:number; height:number}
-export function previewDecodeSize(width:number,height:number):PreviewDimensions {
+export function previewDecodeSize(width:number,height:number,maxEdge:number = 4096):PreviewDimensions {
+  if (!Number.isSafeInteger(maxEdge) || maxEdge < 1) throw new Error('Invalid image size limit');
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width<1 || height<1) throw new Error('无效的图片尺寸');
   let w = width, h = height;
-  while (w>4096 || h>4096 || w*h>4194304) {
+  while (w>maxEdge || h>maxEdge || w*h>4194304) {
     w = Math.max(1,Math.floor(w/2));
     h = Math.max(1,Math.floor(h/2));
   }

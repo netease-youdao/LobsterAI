@@ -147,6 +147,7 @@ import {
 import { buildDshMediaTurnInstruction } from '../dsh/dshMediaGenerationTool';
 import { pendingModelBinding } from '../dsh/dshPendingModelBinding';
 import { isDshPlanDeepSeek } from '../dsh/dshPlanDeepSeek';
+import { recoveredSteerMetadata } from '../dsh/dshRecoveredSteers';
 import { canRegisterDshInteraction, DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
 import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemoteResultMetadata';
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
@@ -1594,7 +1595,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       commit: metadata => {
         const live = this.activeTurns.get(sessionId);
         if ((live && live !== activeTurn) || originalRun !== this.store.remote?.run(sessionId)?.runId
-          || activeTurn.turnAborted || activeTurn.abortController.signal.aborted || this.desktopStops.isPending(sessionId)) return '';
+          || activeTurn.turnError || activeTurn.turnAborted || activeTurn.abortController.signal.aborted || this.desktopStops.isPending(sessionId)) return '';
         if (live) this.flushTurnBuffersForSteer(live);
         const message = this.store.addMessage(sessionId, {
           type: 'user',
@@ -1675,14 +1676,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     };
   }
 
-  async queryModelOperation(...[sessionId, operationId, proof]: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>): ReturnType<NonNullable<CoworkRuntime['queryModelOperation']>> {
+  async queryModelOperation(...[sessionId, operationId, proof, confirmNotReceived]: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>): ReturnType<NonNullable<CoworkRuntime['queryModelOperation']>> {
     if (!this.hostManager.isReady()) return false;
     const boundId = () => this.resolveExistingDshSessionId(sessionId)
       ?? pendingModelBinding(this.store.remote, sessionId, this.store.getSession(sessionId, 0)?.claudeSessionId).read();
     const nativeId = boundId();
     if (nativeId !== proof.nativeId) return false;
     const receipt = await this.hostManager.getClient().callOps(DshOpsAction.InspectModelOperation,
-      { sessionId: nativeId, operationId, targetHash: proof.targetHash }, AbortSignal.timeout(4_000));
+      { sessionId: nativeId, operationId, targetHash: proof.targetHash, confirmNotReceived }, AbortSignal.timeout(4_000));
     if (boundId() !== nativeId) return false;
     if (receipt.knownNotApplied === true) return RemoteInputOperationPhase.KnownNotApplied;
     if (receipt.matched === true && receipt.reasoningFallback === true) return { matched: true, reasoningFallback: true };
@@ -2851,8 +2852,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   async querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
     if (requestId && beforeApply && !this.isSessionActive(sessionId)) {
-      const pending = this.desktopStops.resumePending(sessionId, requestId, beforeApply);
-      if (pending) await pending;
+      const pending = this.desktopStops.observePending(sessionId, requestId, beforeApply);
+      if (pending) {
+        await pending;
+        return null; // The stop worker commits and publishes its own terminal result.
+      }
     }
     return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply, true);
   }
@@ -4134,6 +4138,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...editMetadata,
           ...(localMediaAttachments ? { localMediaAttachments } : {}),
           ...(imageAttachmentPreviews ? { imageAttachmentPreviews } : {}),
+          ...(params.stagedAttachments?.length ? recoveredSteerMetadata(this.store.remote, sessionId, desktopMessageId, imageAttachmentPreviews) : {}),
           ...(selectedTextSnippets ? { selectedTextSnippets } : {}),
           ...(browserAnnotations ? { browserAnnotations } : {}),
         };
@@ -4760,9 +4765,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
 
       await streamTask;
+      // The desktop stop worker must confirm the inbox before publishing a terminal receipt.
+      if (turn.turnAborted && this.desktopStops.isPending(sessionId)) return;
       if (submissionEvidence && !turn.detachedForHostStop) {
-        const evidence = await this.remoteEvidence.query(sessionId, requestId).catch((): null => null);
-        if (evidence && evidence.hasActiveRun !== true && isDshTerminalTurnStatus(evidence.status)) {
+        const evidence = await this.remoteEvidence.query(sessionId, requestId, undefined, false, () => turn.checkAccess?.()).catch((): null => null);
+        if (evidence && evidence.hasActiveRun === false && isDshTerminalTurnStatus(evidence.status)) {
           if (evidence.status === DshRemoteTurnStatus.Failed && turn.turnError) {
             this.emit('runTermination', sessionId, requestId, evidence.status, turn.turnError);
           } else {
@@ -5107,8 +5114,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (!turn.hasSubmissionEvidence) {
           this.emit('runTermination', coworkSessionId, '', turn.replyInterrupted ? 'interrupted' : 'cancelled');
         }
-        this.store.updateSession(coworkSessionId, { status: 'idle' });
-        this.emit('sessionStatus', coworkSessionId, 'idle');
+        if (!this.desktopStops.isPending(coworkSessionId)) {
+          this.store.updateSession(coworkSessionId, { status: 'idle' });
+          this.emit('sessionStatus', coworkSessionId, 'idle');
+        }
         this.emit('sessionStopped', coworkSessionId, {
           runIds: [dshSessionId],
           startedAt: turn.startedAt,

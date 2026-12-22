@@ -12,7 +12,11 @@ import { logSidebarExperienceDiagnostic } from './sidebarExperienceDiagnostics';
 export const openClientBannerLink = async (banner: ClientBanner): Promise<void> => {
   if (!hasClientBannerLink(banner)) return;
   if (isAppDeepLink(banner.linkUrl)) {
-    if (!openAppDeepLink(banner.linkUrl)) {
+    const prefillPrompt = banner.prefillPrompt?.trim();
+    const opened = prefillPrompt
+      ? openAppDeepLink(banner.linkUrl, { prefillPrompt })
+      : openAppDeepLink(banner.linkUrl);
+    if (!opened) {
       logSidebarExperienceDiagnostic('warn', `unsupported in-app banner link: ${banner.linkUrl}`);
     }
     return;

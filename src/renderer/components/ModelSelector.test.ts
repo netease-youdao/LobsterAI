@@ -81,6 +81,9 @@ test('opens the hover card only for models that have details to show', () => {
   expect(hasModelHoverDetails({ costMultiplier: 0.05 })).toBe(true);
   expect(hasModelHoverDetails({ supportsImage: true })).toBe(true);
   expect(hasModelHoverDetails({ description: 'Fast model' })).toBe(true);
+  expect(hasModelHoverDetails({ provider: 'DeepSeek' })).toBe(true);
+  expect(hasModelHoverDetails({ providerHost: 'api.siliconflow.cn' })).toBe(true);
+  expect(hasModelHoverDetails({ isServerModel: true, provider: 'LobsterAI' })).toBe(false);
   expect(hasModelHoverDetails({
     isServerModel: true,
     runtimeProfile: 'moonshot-kimi-k3',

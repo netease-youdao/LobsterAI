@@ -73,7 +73,48 @@ internal data class PurchasePlan(
     val monthlyCredits: BigDecimal = BigDecimal.ZERO,
     val hasMonthlyPresentation: Boolean = false,
     val monthlyPresentation: ServerMonthlyPresentation? = null,
+    val trial: TrialOffer? = null,
+    val checkoutPrice: SubscriptionPrice? = null,
 )
+
+internal data class EmployeeSubscriptionDiscount(val rate: BigDecimal, val originalFen: Long) {
+    private val rateText get() = rate.movePointRight(1).stripTrailingZeros().toPlainString()
+    val label: String get() = if (L10n.languageTag.startsWith("en"))
+        "Staff ${BigDecimal.ONE.subtract(rate).movePointRight(2).stripTrailingZeros().toPlainString()}% off"
+    else "员工${rateText}折"
+
+    val renewalNote: String get() = if (L10n.languageTag.startsWith("en"))
+        "Renews monthly at the staff price while eligible. Cancel anytime."
+    else "员工资格有效期间，每月按 $rateText 折自动续订，可随时取消。"
+
+    companion object {
+        fun read(data: JSONObject?, monthlyFen: Long?): EmployeeSubscriptionDiscount? {
+            val discount = data?.optJSONObject("employeeDiscount") ?: return null
+            val amount = discount.optString("monthlyAmountFen").toLongOrNull() ?: return null
+            val original = discount.optString("originalMonthlyAmountFen").toLongOrNull() ?: return null
+            val rate = discount.optString("subscriptionRate").toBigDecimalOrNull() ?: return null
+            if (amount != monthlyFen || amount <= 0 || amount >= original || rate <= BigDecimal.ZERO || rate >= BigDecimal.ONE) return null
+            // The server rounds the employee price to whole yuan, with a one-yuan minimum.
+            val expected = BigDecimal.valueOf(original, 2).multiply(rate).setScale(0, RoundingMode.HALF_UP).max(BigDecimal.ONE)
+            if (expected.compareTo(BigDecimal.valueOf(amount, 2)) != 0) return null
+            return EmployeeSubscriptionDiscount(rate, original)
+        }
+    }
+}
+
+internal data class SubscriptionPrice(
+    val amountFen: Long,
+    val discount: EmployeeSubscriptionDiscount?,
+    val trialUpgradeSamePlan: Boolean = false,
+) {
+    fun applyTo(plan: PurchasePlan): PurchasePlan {
+        val price = BigDecimal.valueOf(amountFen, 2)
+        val display = if (price.compareTo(plan.monthlyPrice) == 0) plan.displayPrice else subscriptionMoney(amountFen)
+        return plan.copy(displayPrice = display, checkoutPrice = this)
+    }
+}
+
+internal fun subscriptionMoney(fen: Long) = "¥" + BigDecimal.valueOf(fen, 2).stripTrailingZeros().toPlainString()
 
 internal data class SubscriptionBonusCampaign(val rate: BigDecimal, val endsAtElapsedMs: Long) {
     companion object {
@@ -125,10 +166,14 @@ internal data class PurchasePlanTier(val key: String, val options: List<Purchase
         options.firstOrNull { it.id == choice } ?: options.firstOrNull { it.id == currentPlanId } ?: options.first()
 }
 
-internal fun purchasePlanTiers(plans: List<PurchasePlan>): List<PurchasePlanTier> =
-    plans.groupBy { it.tierKey }.map { (key, options) ->
+internal fun purchasePlanTiers(plans: List<PurchasePlan>): List<PurchasePlanTier> {
+    // Only the authenticated checkout knows whether a legacy Standard trial can convert in place.
+    val hasReplacement = plans.any { it.planCode == "standard_v2" }
+    val visible = plans.filterNot { hasReplacement && it.planCode == "standard" && it.checkoutPrice?.trialUpgradeSamePlan != true }
+    return visible.groupBy { it.tierKey }.map { (key, options) ->
         PurchasePlanTier(key, options.sortedBy { it.monthlyPrice })
     }
+}
 
 internal data class PurchasePlanBenefit(val code: String, val text: String, val tooltip: String?)
 internal fun interface PurchasePlanLoading {
@@ -137,7 +182,7 @@ internal fun interface PurchasePlanLoading {
     fun withModelDiscount(plans: List<PurchasePlan>, language: String, scope: EnvironmentScope): List<PurchasePlan> = plans
 }
 
-/** Prices, credits and the set of selectable plans always come from the public catalog. */
+/** Public plan details. Signed-in checkout supplies each account's payable monthly price. */
 internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
     const val renewalUrl = "https://c.youdao.com/dict/hardware/law/auto_penewal.html"
     const val agreementUrl = "https://c.youdao.com/dict/hardware/law/service_terms.html"
@@ -199,7 +244,7 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
         val english = language.startsWith("en", ignoreCase = true)
         val locale = Locale.forLanguageTag(language)
         val seen = mutableSetOf<String>()
-        val plans = (0 until items.length()).mapNotNull { index ->
+        return (0 until items.length()).mapNotNull { index ->
             val item = items.optJSONObject(index) ?: return@mapNotNull null
             fun text(key: String) = if (item.isNull(key)) null else item.optString(key).trim().takeIf { it.isNotEmpty() }
             fun amount(key: String) = text(key)?.takeIf { it.matches(Regex("[0-9]+(\\.[0-9]+)?")) }
@@ -256,8 +301,6 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
                 if (english) text("tagEn") else text("tag"), item.optInt("sortOrder", 0),
                 if (features == null) emptyList() else monthlyBenefits(code, english), badge, firstMonth != null, code, price, credits)
         }.sortedBy { it.sortOrder }
-        // Portal offers the replacement Standard plan when both versions are listed.
-        return if (plans.any { it.planCode == "standard_v2" }) plans.filterNot { it.planCode == "standard" } else plans
     }
 
     private fun parsePresentation(node: JSONObject?, expectedLocale: String): ServerMonthlyPresentation? {

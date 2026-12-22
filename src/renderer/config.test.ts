@@ -3,10 +3,12 @@ import { expect, test } from 'vitest';
 
 import {
   defaultConfig,
+  extractProviderHost,
   getCustomProviderDefaultName,
   getProviderDisplayName,
   getVisibleProviders,
   isCustomProvider,
+  isUnnamedCustomProvider,
   ShortcutAction,
 } from './config';
 
@@ -72,6 +74,30 @@ test('getProviderDisplayName: custom provider with displayName uses it', () => {
 
 test('getProviderDisplayName: custom provider with undefined displayName uses default', () => {
   expect(getProviderDisplayName('custom_2', { displayName: undefined })).toBe('Custom2');
+});
+
+test('getProviderDisplayName: custom provider with whitespace-only displayName uses default', () => {
+  expect(getProviderDisplayName('custom_3', { displayName: '   ' })).toBe('Custom3');
+});
+
+test('isUnnamedCustomProvider detects unnamed custom slots and ignores built-in providers', () => {
+  expect(isUnnamedCustomProvider('custom_0')).toBe(true);
+  expect(isUnnamedCustomProvider('custom_0', { displayName: '' })).toBe(true);
+  expect(isUnnamedCustomProvider('custom_0', { displayName: '   ' })).toBe(true);
+  expect(isUnnamedCustomProvider('custom_0', { displayName: 'My Relay' })).toBe(false);
+  expect(isUnnamedCustomProvider('deepseek')).toBe(false);
+  expect(isUnnamedCustomProvider('deepseek', { displayName: '' })).toBe(false);
+});
+
+test('extractProviderHost strips credentials, path, and default ports while keeping non-default ports', () => {
+  expect(extractProviderHost('https://api.siliconflow.cn/v1')).toBe('api.siliconflow.cn');
+  expect(extractProviderHost('https://api.openai.com:443/v1')).toBe('api.openai.com');
+  expect(extractProviderHost('http://localhost:11434/v1')).toBe('localhost:11434');
+  expect(extractProviderHost('https://user:secret@relay.corp.internal/v1?foo=bar')).toBe('relay.corp.internal');
+  expect(extractProviderHost('api.example.com/v1')).toBe('api.example.com');
+  expect(extractProviderHost('')).toBeUndefined();
+  expect(extractProviderHost('   ')).toBeUndefined();
+  expect(extractProviderHost('not a valid url')).toBeUndefined();
 });
 
 test('defaultConfig uses OpenAI-compatible DeepSeek defaults', () => {

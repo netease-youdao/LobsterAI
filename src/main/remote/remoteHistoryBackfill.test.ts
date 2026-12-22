@@ -668,4 +668,21 @@ describe('history catch-up through the active writer', () => {
     expect(recovery.mock.calls.some(call => call.at(-1) === 'local')).toBe(true);
     expect(new Set(f.publications().map(p => p.objectId)).size).toBe(66);
   }, 30000);
+
+  it('never queues availability_tool_refresh or publishes historical tools while audit-only repair is paused', async () => {
+    const f = coverageFixture(70);
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_messages SET type='tool_use',content='',metadata=? WHERE id='m1'")
+        .run(JSON.stringify({ toolUseId: 'call_old_history', toolName: 'Bash' }));
+      f.db.prepare("UPDATE cowork_messages SET type='tool_result',content='ok',metadata=? WHERE id='m2'")
+        .run(JSON.stringify({ toolUseId: 'call_old_history', isFinal: true }));
+    });
+    f.context.recoveryCapabilities = [HistoryProtocol.Capability, HistoryProtocol.RepairPaused];
+    await f.controls();
+    await f.drain(120);
+    expect(f.batches).toHaveLength(0);
+    expect(f.publications().some(item => item.objectKind === 'tool' && item.objectId === 'call_old_history')).toBe(false);
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_tool_refresh').get()).toEqual({ n: 0 });
+    expect(f.db.prepare("SELECT tool_id FROM remote_live_tool_sources WHERE message_id='m1'").get()).toEqual({ tool_id: 'call_old_history' });
+  }, 30000);
 });

@@ -23,9 +23,14 @@ internal enum class RemoteDesktopVisualState(val title: String) {
     }
 }
 
-internal data class RemoteDeviceListItem(val device: RemoteDesktop, val presentation: RemoteDesktopVisualState) {
+internal data class RemoteDeviceListItem(
+    val device: RemoteDesktop,
+    val presentation: RemoteDesktopVisualState,
+    val isCurrent: Boolean,
+) {
     // Match the displayed presence during offline confirmation without changing task eligibility.
     val sortRank: Int = when {
+        isCurrent -> -1
         presentation.isOnlineConnected -> if (device.availableForHomeTask) 0 else 1
         presentation == RemoteDesktopVisualState.NEEDS_ACCESS -> 2
         device.hasReadAccess -> 3
@@ -35,17 +40,20 @@ internal data class RemoteDeviceListItem(val device: RemoteDesktop, val presenta
 
 internal fun orderedDeviceList(
     devices: List<RemoteDesktop>,
+    currentDeviceId: String? = null,
     presentationFor: (RemoteDesktop) -> RemoteDesktopVisualState,
-): List<RemoteDeviceListItem> = devices.map { RemoteDeviceListItem(it, presentationFor(it)) }
-    .sortedBy { it.sortRank }
+): List<RemoteDeviceListItem> = devices.map { device ->
+    RemoteDeviceListItem(device, presentationFor(device), device.id == currentDeviceId && device.hasReadAccess)
+}.sortedBy { it.sortRank }
 
 @Composable
 internal fun RemoteDeviceRows(
     devices: List<RemoteDesktop>,
+    currentDeviceId: String?,
     presentationFor: (RemoteDesktop) -> RemoteDesktopVisualState,
-    content: @Composable (RemoteDesktop, RemoteDesktopVisualState) -> Unit,
+    content: @Composable (RemoteDeviceListItem) -> Unit,
 ) {
-    orderedDeviceList(devices, presentationFor).forEach { (device, presentation) ->
-        key(device.id) { content(device, presentation) }
+    orderedDeviceList(devices, currentDeviceId, presentationFor).forEach { item ->
+        key(item.device.id) { content(item) }
     }
 }

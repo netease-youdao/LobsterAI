@@ -30,6 +30,7 @@ protocol AccountSessionRefreshing: AnyObject {
 
 protocol RemoteAuthSessionStoring: AnyObject {
     func authSession(for ownerKey: String) throws -> RemoteAuthSession?
+    func restoredUser(_ account: LoginUser) throws -> LoginUser?
     func save(authSession: RemoteAuthSession) throws
     func clearAuthSession()
 }

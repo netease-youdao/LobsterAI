@@ -108,13 +108,48 @@ function formatCompactTokenLabel(tokens: number): string {
     .replace('{count}', formatTokenCount(tokens));
 }
 
+interface MetricLabelContent {
+  node: React.ReactNode;
+  text: string;
+}
+
+function buildMetricLabel(parts: Array<string | null>): MetricLabelContent | null {
+  const present = parts.filter((part): part is string => Boolean(part));
+  if (present.length === 0) return null;
+  if (present.length === 1) {
+    return { node: present[0], text: present[0] };
+  }
+  return {
+    node: (
+      <>
+        {present.map((part, index) => (
+          <React.Fragment key={`${part}-${index}`}>
+            {index > 0 && (
+              <span
+                aria-hidden="true"
+                data-telemetry-separator="true"
+                className="mx-1 text-secondary/45"
+              >
+                ·
+              </span>
+            )}
+            <span>{part}</span>
+          </React.Fragment>
+        ))}
+      </>
+    ),
+    text: present.join(' · '),
+  };
+}
+
 interface TelemetryDetailPillProps {
   sessionId?: string;
   density: SessionTelemetryDensity;
   metricKey: TelemetryMetricKey;
   icon: React.ReactNode;
   dialogIcon: React.ReactNode;
-  label: string;
+  label: React.ReactNode;
+  labelText: string;
   leadingIndicator?: React.ReactNode;
   tooltipLines: string[];
   dialogTitle: string;
@@ -135,6 +170,7 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
   icon,
   dialogIcon,
   label,
+  labelText,
   leadingIndicator,
   tooltipLines,
   dialogTitle,
@@ -165,8 +201,8 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
   useIsomorphicLayoutEffect(() => {
     const buttonEl = buttonRef.current;
     if (!buttonEl || !stabilizeWidth) return;
-    if (lastLabelLengthRef.current === label.length && latchedWidthRef.current > 0) return;
-    lastLabelLengthRef.current = label.length;
+    if (lastLabelLengthRef.current === labelText.length && latchedWidthRef.current > 0) return;
+    lastLabelLengthRef.current = labelText.length;
     buttonEl.style.minWidth = '';
     const measuredWidth = Math.ceil(buttonEl.getBoundingClientRect().width);
     if (measuredWidth > latchedWidthRef.current) {
@@ -175,7 +211,7 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
     if (latchedWidthRef.current > 0) {
       buttonEl.style.minWidth = `${latchedWidthRef.current}px`;
     }
-  }, [label, stabilizeWidth]);
+  }, [labelText, stabilizeWidth]);
 
   const updatePlacement = useCallback(() => {
     const anchorEl = rootRef.current;
@@ -264,10 +300,10 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
         aria-label={tooltipLines[0]}
         aria-haspopup="dialog"
         aria-expanded={open}
-        className={`inline-flex h-5 max-w-full items-center gap-1 rounded-md px-1.5 text-[11px] leading-4 whitespace-nowrap transition-colors ${
+        className={`inline-flex min-h-[22px] max-w-full items-center gap-1.5 rounded-lg px-2 py-px text-[length:var(--lobster-text-sidebarMeta)] leading-5 whitespace-nowrap transition-colors ${
           open
-            ? 'bg-black/[0.06] text-foreground dark:bg-white/[0.1]'
-            : 'text-muted/85 hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.08]'
+            ? 'bg-surface-raised text-foreground'
+            : 'text-secondary hover:bg-surface-raised hover:text-foreground'
         }`}
       >
         {leadingIndicator}
@@ -390,10 +426,10 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
     ? i18nService.t('coworkSessionSpeedCompact').replace('{tps}', speed.formattedValue)
     : null;
   const activityLabel = isDetailed
-    ? [countsText, speedFullText].filter((part): part is string => Boolean(part)).join(' · ') || null
+    ? buildMetricLabel([countsText, speedFullText])
     : isCompact
-      ? speedCompactText ?? countsText
-      : speedFullText ?? countsText;
+      ? buildMetricLabel([speedCompactText ?? countsText])
+      : buildMetricLabel([speedFullText ?? countsText]);
   const hasActivityDetails = Boolean(
     speed || (activity && (activity.llmMs > 0 || activity.toolMs > 0 || activity.avgTtftMs !== null)),
   );
@@ -405,10 +441,10 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
     : null;
   const cacheLabel = cacheHit
     ? isDetailed
-      ? [compactTotalTokensText, cacheHitText].filter((part): part is string => Boolean(part)).join(' · ')
+      ? buildMetricLabel([compactTotalTokensText, cacheHitText])
       : isCompact
-        ? `${cacheHit.percentText}%`
-        : cacheHitText
+        ? buildMetricLabel([`${cacheHit.percentText}%`])
+        : buildMetricLabel([cacheHitText])
     : null;
 
   const pinToggleButton = onToggleVisible ? (
@@ -472,9 +508,10 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
             sessionId={sessionId}
             density={density}
             metricKey={TelemetryMetricKey.Speed}
-            icon={<GaugeIcon className="h-3 w-3 shrink-0" />}
+            icon={<GaugeIcon className="h-3.5 w-3.5 shrink-0" />}
             dialogIcon={<GaugeIcon className="h-3.5 w-3.5 shrink-0" />}
-            label={activityLabel}
+            label={activityLabel.node}
+            labelText={activityLabel.text}
             leadingIndicator={streamingDot}
             tooltipLines={[
               activityTooltipHeadline,
@@ -521,11 +558,11 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
         ) : (
           <span
             data-telemetry-metric={TelemetryMetricKey.Speed}
-            className="inline-flex h-5 shrink-0 items-center gap-1 px-1.5 text-[11px] leading-4 whitespace-nowrap text-muted/85"
+            className="inline-flex min-h-[22px] shrink-0 items-center gap-1.5 px-2 py-px text-[length:var(--lobster-text-sidebarMeta)] leading-5 whitespace-nowrap text-secondary"
           >
             {streamingDot}
-            <GaugeIcon className="h-3 w-3 shrink-0" />
-            <span className="tabular-nums">{activityLabel}</span>
+            <GaugeIcon className="h-3.5 w-3.5 shrink-0" />
+            <span className="tabular-nums">{activityLabel.node}</span>
           </span>
         )
       )}
@@ -534,9 +571,10 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
           sessionId={sessionId}
           density={density}
           metricKey={TelemetryMetricKey.Cache}
-          icon={<DatabaseIcon className="h-3 w-3 shrink-0" />}
+          icon={<DatabaseIcon className="h-3.5 w-3.5 shrink-0" />}
           dialogIcon={<DatabaseIcon className="h-3.5 w-3.5 shrink-0" />}
-          label={cacheLabel}
+          label={cacheLabel.node}
+          labelText={cacheLabel.text}
           leadingIndicator={!activityLabel ? streamingDot : undefined}
           tooltipLines={[
             i18nService.t('coworkSessionCacheHitTooltip').replace('{percent}', cacheHit.detailPercentText),
@@ -650,9 +688,9 @@ export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
       ref={rowRef}
       data-session-footer-row="true"
       data-footer-layout={layout.mode}
-      className="mt-1.5 flex min-h-5 items-center justify-center px-2"
+      className="mt-1.5 flex min-h-[22px] items-center justify-center px-2"
     >
-      <span className="pointer-events-none min-w-0 select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+      <span className="pointer-events-none min-w-0 select-none truncate text-center text-[length:var(--lobster-text-sidebarMeta)] leading-5 text-secondary/85">
         {disclaimer}
       </span>
       {layout.showTelemetry && (
@@ -660,7 +698,7 @@ export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
           <span
             aria-hidden="true"
             data-session-footer-divider="true"
-            className="mx-2 h-2.5 w-px shrink-0 bg-border/80"
+            className="ml-2.5 mr-0.5 h-3 w-px shrink-0 bg-foreground/15"
           />
           <SessionTelemetryBar
             sessionId={sessionId}

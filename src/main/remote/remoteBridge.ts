@@ -526,6 +526,7 @@ export class RemoteBridge {
     });
     this.deletions = deps.deletion ? new RemoteSessionDeletionClient({ ...deps.deletion, store: deps.store, security: deps.security,
       controlsAdmitted: () => deps.store.areControlsAdmitted(),
+      onCancelled: (localId, sessionId) => this.availability.deletionCancelled(localId, sessionId),
       context: () => this.owner && this.registration && this.targetId && sameOwner(this.owner, deps.getOwner()) ? {
         owner: this.owner, environment: this.remoteEnvironment(), deviceId: this.registration.deviceId, generation: this.generation, routeEpoch: this.accountGeneration,
         enabled: this.isCloudSyncEnabled() && !this.stopped && !this.syncPaused(),
@@ -571,7 +572,11 @@ export class RemoteBridge {
         return response;
       } }) : null;
     this.ownershipAssociations = new OwnershipAssociationStore(deps.store);
-    deps.store.setWake((urgent?: boolean) => { if (Date.now() >= this.transportRetryAt) this.availability.wake(); this.schedule(urgent || this.shuttingDown ? 0 : this.replySupported ? REMOTE_REPLY_SYNC_DELAY_MS : 1000); });
+    deps.store.setWake((urgent, localId) => {
+      if (Date.now() >= this.transportRetryAt) this.availability.wake(localId);
+      // Targeted hints supplement the normal post-commit wake. Leave command polling independent.
+      if (!localId) this.schedule(urgent || this.shuttingDown ? 0 : this.replySupported ? REMOTE_REPLY_SYNC_DELAY_MS : 1000);
+    });
     this.agentCatalog = deps.agentOwnership && deps.getAgentWorkspace ? new RemoteAgentCatalog(deps.store, deps.agentOwnership, deps.getAgentWorkspace,
       (owner, deviceId, agentId) => this.inputCapabilities.includes(RemoteInputCapability.Schema) ? deps.getAgentDefaultInput?.(owner, deviceId, agentId) : undefined,
       () => this.accountRoute === deps.getApiBaseUrl() && this.accountRouteEpoch === (deps.getRouteEpoch?.() ?? 0)
@@ -1335,14 +1340,21 @@ export class RemoteBridge {
   }
   private schedule(delay: number): void {
     if (this.stopped) return;
-    // Local writes cannot bypass a failed discovery/registration attempt's deadline.
-    delay = Math.max(delay, this.retryAfter - Date.now());
-    if (this.running && delay <= 1000) { this.tickRequested = true; return; }
-    const due = Date.now() + delay;
-    if (this.timer && this.scheduledAt <= due) return;
+    const now = Date.now();
+    // A registration failure can move the retry deadline past an already queued write.
+    const earliest = this.timer ? Math.min(this.scheduledAt, now + delay) : now + delay;
+    const due = Math.max(earliest, this.retryAfter);
+    if (this.running && due <= now) { this.tickRequested = true; return; }
+    if (this.timer && this.scheduledAt === due) return;
     if (this.timer) clearTimeout(this.timer);
     this.scheduledAt = due;
-    this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, Math.min(delay, 2_147_483_647));
+    // Writes during a tick keep their coalescing delay. Only a deadline that
+    // actually expires during I/O needs an immediate follow-up in finally.
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.running) this.tickRequested = true;
+      else void this.tick();
+    }, Math.min(due - now, 2_147_483_647));
     this.timer.unref?.();
   }
   private startDeletionSync(): void {
@@ -3538,6 +3550,12 @@ export class RemoteBridge {
     if (!saved) {
       const useV2 = this.retentionSupported || row.sync_protocol_version === RemoteRetention.Version;
       const checkOldBatch = this.deps.store.get<boolean>(`privacySnapshotState:${row.local_id}`) === true;
+      const unpublished = row.ack_seq === 0 && row.server_seq === '0' && !row.stream_epoch;
+      // A streaming session may still have unprojected edits. Check readiness
+      // before polling the server, then capture a fresh identity after the await.
+      if (unpublished && (useV2 || checkOldBatch) && this.deps.store.db.name !== ':memory:') {
+        this.importSnapshots.identity(row.local_id, this.owner!, this.registration!.deviceId, this.remoteEnvironment(), true);
+      }
       const state = useV2 || checkOldBatch ? await this.readSyncState(row, false, !useV2 && checkOldBatch) : null;
       assertCurrent();
       if (state?.activeImport) throw new RemoteSyncStateError('Remote active import is missing from local durable state');
@@ -3564,7 +3582,7 @@ export class RemoteBridge {
         manifest = { partCount: parts.length, recordCounts, manifestHash: payloadHash(parts.map(({ partNo, payloadHash: hash, byteSize }) => ({ partNo, payloadHash: hash, byteSize }))) };
         baseSourceSeq = snapshot.baseSourceSeq; snapshotEpoch = snapshot.snapshotEpoch;
       } else {
-        const firstImport = !state && row.ack_seq === 0 && row.server_seq === '0' && !row.stream_epoch;
+        const firstImport = !state && unpublished;
         const identity = this.importSnapshots.identity(row.local_id, this.owner!, this.registration!.deviceId, this.remoteEnvironment(), firstImport);
         if (identity.publishedPrefix) this.deps.store.holdInitialProjection(row.local_id);
         try {

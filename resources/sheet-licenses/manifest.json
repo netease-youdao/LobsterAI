@@ -1,4 +1,11 @@
 {
+  "font": {
+    "file": "LobsterCjkExtB-Regular.woff2",
+    "source": "https://github.com/Losketch/Plangothic-Project/releases/download/V2.9.5795/Plangothic-Web-V2.9.5795.zip",
+    "subset": "PlangothicP1-Regular.woff2, U+20000–U+2A6DF (CJK Extension B), renamed and unhinted",
+    "license": "OFL-1.1",
+    "sha256": "dbd88957c1fdc3e2ec28ee8a3bc08baa6bcd188fce9d0d3acacddf7eeb151da8"
+  },
   "scope": "Excel editor only; not a whole-application license audit",
   "roots": [
     "@univerjs/core",

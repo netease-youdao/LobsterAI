@@ -122,7 +122,7 @@ import type {
   CoworkSearchMessageCursor,
   CoworkSessionContentMatch,
 } from '../../shared/cowork/search';
-import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions, DelegatedRunSearchRequest } from '../../shared/cowork/sessionFilter';
 import type {
   CoworkSideChatActionResponse,
   CoworkSideChatCreateRequest,
@@ -144,7 +144,7 @@ import type {
   CoworkSideChatStreamPermissionResolvedEvent,
   CoworkSideChatStreamStatusEvent,
 } from '../../shared/cowork/sideChat';
-import type { CoworkSteerRequest, CoworkSteerResponse } from '../../shared/cowork/steer';
+import type { CoworkSteerRequest, CoworkSteerResponse, RecoveredSteer } from '../../shared/cowork/steer';
 import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
@@ -327,6 +327,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  readOnlyHistory?: boolean;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -1319,6 +1320,10 @@ interface IElectronAPI {
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
     continueLegacySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
+    listRecoveredSteers: (sessionId: string) => Promise<RecoveredSteer[]>;
+    prepareRecoveredSteer: (sessionId: string, id: string) => Promise<CoworkStagedAttachmentInput[]>;
+    deleteRecoveredSteer: (sessionId: string, id: string) => Promise<void>;
+    onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => () => void;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;
@@ -1327,6 +1332,7 @@ interface IElectronAPI {
     }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     getSession: (
       sessionId: string,
+      options?: { awaitRecovery?: boolean },
     ) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     markSessionViewed: (
       sessionId: string,
@@ -1485,6 +1491,7 @@ interface IElectronAPI {
       agentId: string;
       limit?: number;
       offset?: number;
+      crossAgentOnly?: boolean;
     }) => Promise<{
       success: boolean;
       runs?: Array<{
@@ -1498,6 +1505,10 @@ interface IElectronAPI {
         parentAgentId?: string | null;
         parentTitle?: string | null;
         parentUpdatedAt?: number | null;
+        callerAgentId?: string | null;
+        rootAgentId?: string | null;
+        promotedSessionId?: string | null;
+        updatedAt?: number;
         status: 'running' | 'done' | 'error';
         createdAt: number;
         endedAt: number | null;
@@ -1505,10 +1516,46 @@ interface IElectronAPI {
       hasMore?: boolean;
       error?: string;
     }>;
+    searchSubagentSessions?: (options?: DelegatedRunSearchRequest) => Promise<{
+      success: boolean;
+      runs?: Array<{
+        id: string;
+        agentId: string | null;
+        task: string | null;
+        label: string | null;
+        sessionKey: string | null;
+        childCoworkSessionId?: string | null;
+        parentSessionId: string;
+        parentAgentId?: string | null;
+        parentTitle?: string | null;
+        parentUpdatedAt?: number | null;
+        callerAgentId?: string | null;
+        rootAgentId?: string | null;
+        promotedSessionId?: string | null;
+        updatedAt?: number;
+        status: 'running' | 'done' | 'error';
+        createdAt: number;
+        endedAt: number | null;
+      }>;
+      error?: string;
+    }>;
+    promoteSubagentRun?: (options: {
+      parentSessionId: string;
+      runId: string;
+      initialPrompt?: string;
+    }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     deleteSubagentSession: (options: {
       parentSessionId: string;
       runId: string;
     }) => Promise<{ success: boolean; deleted?: boolean; error?: string }>;
+    onSubagentsChanged?: (
+      callback: (data: {
+        parentSessionId: string;
+        agentIds: string[];
+        runId?: string;
+        status?: 'running' | 'done' | 'error';
+      }) => void,
+    ) => () => void;
     listPendingPermissions?: () => Promise<{ success: boolean; items: Array<{ sessionId: string; request: CoworkPermissionRequest }> }>;
     respondToPermission: (options: {
       requestId: string;

@@ -18,9 +18,10 @@ import { type QuestionDecisionOutcome, RemoteQuestion } from '../../shared/remot
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
 import { lookupTranslation, t } from '../i18n';
-import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type PermissionRequest } from '../libs/agentEngine/types';
+import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type CoworkSessionRecoverySnapshot, type PermissionRequest } from '../libs/agentEngine/types';
+import { canConfirmDesktopRecovery } from '../libs/dsh/dshDesktopChildRecovery';
 import { inLocalGoalCommand, isGoalCommandPrompt, preparingLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
-import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash, sameOwner } from './canonical';
 import { closingDesktopTurn } from './desktopFollowUp';
@@ -79,6 +80,8 @@ interface InputFence extends CoworkModelProjection {
 interface RecoverySnapshotDiagnostic {
   runId: string | null;
   snapshotStatus: string;
+  hasActiveRun?: boolean;
+  activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason: DshRemoteTurnUnknownReason | null;
   foreignSourceKinds: string[] | null;
 }
@@ -198,11 +201,12 @@ export class SessionCommandService {
     const session = !fence && (run?.status === RemoteRunStatus.Running || run?.status === RemoteRunStatus.WaitingLocal)
       ? this.store.getSession(sessionId, 0) : null;
     const confirmingCompletion = run?.status === RemoteRunStatus.Running && session?.status === CoworkSessionStatusValue.Completed;
-    const confirmingStop = run?.status === RemoteRunStatus.Running && session?.status === CoworkSessionStatusValue.Idle
+    const confirmingStop = !!session && (run?.status === RemoteRunStatus.Running && session.status === CoworkSessionStatusValue.Idle
+      || run?.status === RemoteRunStatus.WaitingLocal && !this.store.remote.pendingDecisionStatus(sessionId, run.runId))
       && this.store.remote.get<{ runId: string }>(`desktopStop:${sessionId}`)?.runId === run.runId;
     // After the live stream is lost, resolving a local question removes its blocker
     // but cannot establish that the original DSH request has finished.
-    const recoveringDetached = !!session && (session.status === CoworkSessionStatusValue.Error || run?.status === RemoteRunStatus.WaitingLocal);
+    const recoveringDetached = !confirmingStop && !!session && (session.status === CoworkSessionStatusValue.Error || run?.status === RemoteRunStatus.WaitingLocal);
     if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion && !confirmingStop && !recoveringDetached) {
       return !run || terminal.has(run.status);
     }
@@ -210,20 +214,21 @@ export class SessionCommandService {
     if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION
       ? !this.runtime.queryModelOperation
       : !this.runtime.querySessionRecovery && !this.runtime.querySessionIdle) return false;
-    const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string; sessionKey?: string }>(`gatewayRun:${sessionId}`);
+    const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string; sessionKey?: string; localSteerIds?: string[] }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
     if ((confirmingCompletion || confirmingStop) && (!isDsh || !gatewayRunId)) return false;
-    const canRecoverDetached = () => !!run && !!gatewayRunId && isDsh
+    const inactiveDesktop = () => !!run && !!gatewayRunId && isDsh
       && this.runtime.isSessionActive?.(sessionId) === false
       && !this.runtime.getPendingQuestions?.().some(item => item.sessionId === sessionId)
       && !this.runtime.listPendingPermissions?.().some(item => item.sessionId === sessionId)
+      && this.store.remote.get(`desktopStop:${sessionId}`) === null
+      && classifyPersistedRunBinding(mapping, run.runId, this.store.getSession(sessionId, 0)?.claudeSessionId, true)
+        === LegacyRunClassification.ActiveDshBinding;
+    const canRecoverDetached = () => !!run && inactiveDesktop()
       && this.store.remote.get(`runCommand:${sessionId}`) === null
       && !this.store.remote.isPassiveRun(sessionId, run.runId)
-      && this.store.remote.get(`desktopStop:${sessionId}`) === null
       && this.store.remote.get(`pendingRunStop:${sessionId}`) === null
-      && classifyPersistedRunBinding(mapping, run.runId, this.store.getSession(sessionId, 0)?.claudeSessionId, true)
-        === LegacyRunClassification.ActiveDshBinding
       && !this.store.remote.pendingDecisionStatus(sessionId, run.runId);
     if (recoveringDetached && !canRecoverDetached()) return false;
     const lane = randomUUID(); this.configurationLane.set(sessionId, lane);
@@ -247,7 +252,11 @@ export class SessionCommandService {
     try {
       if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION) {
         if (!fence.proof || !fence.target || !this.runtime.queryModelOperation || this.runtime.isSessionActive?.(sessionId)) return false;
-        const matched = await this.runtime.queryModelOperation(sessionId, fence.operationId, fence.proof).catch(() => false);
+        const confirmNotReceived = fence.schemaVersion === 2 && fence.phase === RemoteInputOperationPhase.Dispatched
+          && !!fence.preparedProcessId && fence.preparedProcessId !== inputPreparationProcessId
+          && !fence.syncTargetId && !fence.remoteRunId && !mapping && (!run || terminal.has(run.status))
+          && this.store.remote.get(`runCommand:${sessionId}`) === null;
+        const matched = await this.runtime.queryModelOperation(sessionId, fence.operationId, fence.proof, confirmNotReceived).catch(() => false);
         if (!matched || generation !== this.ownershipOptions.getGeneration?.()
           || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)
           || this.store.remote.run(sessionId)?.runId !== run?.runId
@@ -338,6 +347,15 @@ export class SessionCommandService {
         timeout = undefined;
       }
       if (!snapshot) {
+        // A joined desktop stop settles the original run in its own transaction.
+        if (!fence && isDsh && run && gatewayRunId) {
+          const current = this.store.remote.run(sessionId);
+          if (current?.runId === run.runId && terminal.has(current.status)) {
+            try { assertQueryCurrent(); } catch { return false; }
+            try { this.ownershipOptions.onRecovered?.(sessionId); } catch { /* Already committed. */ }
+            return true;
+          }
+        }
         // Retired OpenClaw local model-switch fences have no tool side effects and cannot be queried on DSH.
         if (fence && this.runtime.queryModelOperation && fence.gatewayBootId !== DSH_REMOTE_BINDING_VERSION
           && !fence.proof && !fence.syncTargetId && !fence.remoteRunId
@@ -510,7 +528,8 @@ export class SessionCommandService {
           });
         }
       }
-      const confirmedCompletion = terminal.has(snapshot.status) && (confirmingCompletion || recoveringDetached);
+      const confirmedCompletion = (terminal.has(snapshot.status) || snapshot.idleChildrenConfirmed === true)
+        && (confirmingCompletion || recoveringDetached);
       if (run && gatewayRunId && snapshot.runId === gatewayRunId
         && (!isDsh || snapshot.gatewayBootId === DSH_REMOTE_BINDING_VERSION && snapshot.sessionKey === mapping?.sessionKey)
         && (run.status === RemoteRunStatus.Reconciling || confirmedCompletion)) {
@@ -525,8 +544,14 @@ export class SessionCommandService {
               this.store.remote.updateRun(sessionId, RemoteRunStatus.Running);
             }
           }
-        } else if (snapshot.hasActiveRun === false && terminal.has(snapshot.status)) {
-          const terminalStatus = snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+        } else if (snapshot.hasActiveRun === false && (terminal.has(snapshot.status) || snapshot.idleChildrenConfirmed)) {
+          const idleChildren = snapshot.idleChildrenConfirmed === true;
+          const canSettleChildren = () => !fence && (run.status === RemoteRunStatus.Reconciling || run.status === RemoteRunStatus.WaitingLocal
+            || confirmingCompletion && this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed)
+            && snapshot.status === DshRemoteTurnStatus.Unknown && inactiveDesktop()
+            && canConfirmDesktopRecovery(this.store.remote, sessionId, run.runId, this.ownershipOptions.recoveryTarget?.() ?? null, confirmingCompletion);
+          if (idleChildren && locallyActive) return false;
+          const terminalStatus = idleChildren ? RemoteRunStatus.Interrupted : snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
           if (locallyActive && run.status === RemoteRunStatus.Reconciling && this.runtime.reconcileTerminalActiveTurn) {
             const released = await this.runtime.reconcileTerminalActiveTurn(
               sessionId,
@@ -551,6 +576,11 @@ export class SessionCommandService {
             }
             if (payloadHash(this.store.remote.run(sessionId)) === payloadHash(run)) {
               this.store.runSessionTransaction(() => {
+                if (idleChildren) {
+                  assertQueryCurrent();
+                  if (!canSettleChildren()) return;
+                  this.store.remote.remove(`pendingRunStop:${sessionId}`);
+                }
                 this.store.remote.updateRun(sessionId, terminalStatus);
                 this.store.finalizeStreamingMessages?.(sessionId);
                 this.store.updateSession(sessionId, { status: terminalStatus === 'succeeded' ? 'completed' : terminalStatus === 'failed' ? 'error' : 'idle' }, { touchUpdatedAt: false });
@@ -570,6 +600,8 @@ export class SessionCommandService {
         this.recordRecoveryDiagnostic(sessionId, {
           runId: current?.runId ?? null,
           snapshotStatus: snapshot.status,
+          hasActiveRun: snapshot.hasActiveRun,
+          activity: snapshot.activity,
           unknownReason: snapshot.unknownReason ?? null,
           foreignSourceKinds,
         });
@@ -579,9 +611,11 @@ export class SessionCommandService {
           runStatus: current?.status ?? null,
           snapshotStatus: snapshot.status,
           snapshotHasActiveRun: snapshot.hasActiveRun ?? null,
+          snapshotActivity: snapshot.activity ?? null,
           snapshotUnknownReason: snapshot.unknownReason ?? null,
           snapshotForeignSourceKinds: foreignSourceKinds,
           gatewayRunIdMatched: Boolean(gatewayRunId && snapshot.runId === gatewayRunId),
+          localSteerCount: Array.isArray(mapping?.localSteerIds) ? mapping.localSteerIds.length : 0,
           hasInputFence: Boolean(this.store.remote.get(`inputFence:${sessionId}`)),
         });
       }
@@ -592,10 +626,10 @@ export class SessionCommandService {
     }
   }
 
-  private logRecoveryBlocked(sessionId: string, action: 'submit' | 'patchConfiguration'): void {
+  private recoveryBlockedMessage(sessionId: string, action: 'submit' | 'patchConfiguration'): string {
     const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
     const run = this.store.remote.run(sessionId);
-    const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string }>(`gatewayRun:${sessionId}`);
+    const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string; localSteerIds?: string[] }>(`gatewayRun:${sessionId}`);
     const sessionNativeId = this.store.getSession(sessionId, 0)?.claudeSessionId;
     const bindingKind = run
       ? classifyPersistedRunBinding(
@@ -620,13 +654,19 @@ export class SessionCommandService {
       runStartedAt: run?.startedAt ?? null,
       gatewayBootId: mapping?.gatewayBootId ?? null,
       bindingKind,
+      localSteerCount: Array.isArray(mapping?.localSteerIds) ? mapping.localSteerIds.length : 0,
       hasRunCommand: this.store.remote.get(`runCommand:${sessionId}`) !== null,
       dispatchOrigin: dispatch?.origin ?? null,
       dispatchPhase: dispatch?.phase ?? null,
       snapshotStatus: matchedDiagnostic?.snapshotStatus ?? null,
+      snapshotHasActiveRun: matchedDiagnostic?.hasActiveRun ?? null,
+      snapshotActivity: matchedDiagnostic?.activity ?? null,
       snapshotUnknownReason: matchedDiagnostic?.unknownReason ?? null,
       snapshotForeignSourceKinds: matchedDiagnostic?.foreignSourceKinds ?? null,
     });
+    if (fence) return t('remoteSessionRecoveryRequired');
+    if (action === 'submit' && matchedDiagnostic?.hasActiveRun && terminal.has(matchedDiagnostic.snapshotStatus)) return t('remoteTurnStillActive');
+    return t('remoteTurnRecoveryRequired');
   }
 
   /** Only a new-format fence written before the real dispatch boundary proves no RPC was sent. */
@@ -719,8 +759,7 @@ export class SessionCommandService {
     const run = this.store.remote.run(sessionId);
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId) || preparingLocalGoalCommand(sessionId) || this.runtime.isSessionActive?.(sessionId)) throw new RemoteInputError(RemoteInputReason.Busy);
     if (this.store.remote.get(`inputFence:${sessionId}`) || run?.status === 'reconciling') {
-      this.logRecoveryBlocked(sessionId, 'patchConfiguration');
-      const error = new RemoteInputError(RemoteInputReason.Busy); error.message = t('remoteSessionRecoveryRequired'); throw error;
+      const error = new RemoteInputError(RemoteInputReason.Busy); error.message = this.recoveryBlockedMessage(sessionId, 'patchConfiguration'); throw error;
     }
     if (run && !terminal.has(run.status)) throw new RemoteInputError(RemoteInputReason.Busy);
     const token = randomUUID(); this.configurationLane.set(sessionId, token);
@@ -816,7 +855,7 @@ export class SessionCommandService {
       this.observeRun(id, status, status === 'failed' ? remoteRunFailureMessage(failure) : undefined, gatewayRunId));
     runtime.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, (id, requestId) => {
       this.observeRun(id, 'reconciling', undefined, requestId);
-      this.recovery.gatewayReady();
+      this.recovery.requestReconciliation(id);
     });
     store.remote.setApprovalLifecycle({
       expire: now => runtime.expirePermissions?.(now),
@@ -874,8 +913,7 @@ export class SessionCommandService {
           return { success: false, error: t('dshStopAwaitingConfirmation'), recoveryRequired: true };
         }
         if (this.store.remote.get(`inputFence:${id}`) || status === RemoteRunStatus.Reconciling) {
-          this.logRecoveryBlocked(id, 'submit');
-          return { success: false, error: t('remoteSessionRecoveryRequired'), recoveryRequired: true };
+          return { success: false, error: this.recoveryBlockedMessage(id, 'submit'), recoveryRequired: true };
         }
         if (closing && (!closing.current() || status !== RemoteRunStatus.Succeeded)) return busy();
         if (preparingLocalGoalCommand(id) || this.runtime.isSessionActive?.(id)) return busy();

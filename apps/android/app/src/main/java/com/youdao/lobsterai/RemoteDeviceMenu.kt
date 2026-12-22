@@ -19,6 +19,7 @@ internal class DeviceMenuPosition(
     private val circleInset: Int,
     private val margin: Int,
     private val anchorGap: Int? = null,
+    private val selectionCenter: Int? = null,
     private val visibleBoundsInWindow: (() -> IntRect?)? = null,
 ) : PopupPositionProvider {
     var opensAbove by mutableStateOf(false)
@@ -35,12 +36,13 @@ internal class DeviceMenuPosition(
         val availableBelow = visible.bottom - margin - below
         val availableAbove = above + height - visible.top - margin
         val y = when {
+            selectionCenter != null -> anchorBounds.center.y - selectionCenter
             height <= availableBelow -> below
             height <= availableAbove -> above
             availableBelow >= availableAbove -> below
             else -> above
         }
-        opensAbove = y == above && above != below
+        opensAbove = selectionCenter == null && y == above && above != below
         val minX = visible.left + margin
         val minY = visible.top + margin
         return IntOffset(x.coerceIn(minX, (visible.right - margin - width).coerceAtLeast(minX)),
@@ -49,16 +51,17 @@ internal class DeviceMenuPosition(
 }
 
 @Composable
-internal fun deviceMenuPosition(outsideAnchor: Boolean = false): DeviceMenuPosition {
+internal fun deviceMenuPosition(outsideAnchor: Boolean = false, selectionCenter: Int? = null): DeviceMenuPosition {
     val density = LocalDensity.current
     val host = LocalView.current
-    return remember(density, host, outsideAnchor) {
+    return remember(density, host, outsideAnchor, selectionCenter) {
         val frame = Rect()
         val screen = IntArray(2)
         val window = IntArray(2)
         with(density) {
             DeviceMenuPosition(5.dp.roundToPx(), (if (outsideAnchor) 12.dp else 16.dp).roundToPx(),
-                anchorGap = if (outsideAnchor) 6.dp.roundToPx() else null) {
+                anchorGap = if (outsideAnchor) 6.dp.roundToPx() else null,
+                selectionCenter = selectionCenter) {
                 // Popup passes the visible frame's size, but its anchor is relative to the
                 // whole window. Keep the frame origin for edge-to-edge and split-screen hosts.
                 host.getWindowVisibleDisplayFrame(frame)

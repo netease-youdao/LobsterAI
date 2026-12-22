@@ -3,6 +3,7 @@ package com.youdao.lobsterai
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -26,10 +27,62 @@ class RemoteModelChangeNoticeTest {
     @get:org.junit.Rule val installation = ComposerAcceptedInstallationRule()
     private val inst get() = InstrumentationRegistry.getInstrumentation()
     private val warning = "在对话中途切换模型可能影响回答效果，并增加积分消耗。"
+    private val hint = "切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。"
     private val label = "模型已从 yd-fast 更改为 Qwen3.8-Flash"
 
     @Test fun lightInlineTipExpiresWithoutReopeningAndExitClearsRecord() = verify(false)
     @Test fun darkInlineTipMatchesLightBehavior() = verify(true)
+
+    @Test fun switchingRequiresConfirmationAndOnlyConfirmedOptOutPersists() {
+        val activity = foregroundUiTestActivity()
+        val prefs = activity.getSharedPreferences("remote_device_preferences_v1", android.content.Context.MODE_PRIVATE)
+        val original = prefs.all[SKIP_MODEL_SWITCH_CONFIRM] as? Boolean
+        val models = listOf("快速", "DeepSeek-Flash").map {
+            RemoteModelCatalogItem(it, "1", RemoteModelSource.SUBSCRIPTION, it, null, true, true, true,
+                listOf("off", "high"), "high")
+        }
+        try {
+            prefs.edit().remove(SKIP_MODEL_SWITCH_CONFIRM).commit()
+            inst.runOnMainSync {
+                activity.setContent {
+                    L10n.configure(AppLanguage.SIMPLIFIED_CHINESE)
+                    LobsterTheme {
+                        var picker by remember { mutableStateOf(false) }
+                        var selected by remember { mutableStateOf(models.first()) }
+                        Button(onClick = { picker = true }, modifier = Modifier.systemBarsPadding()) {
+                            Text("当前：" + selected.displayName)
+                        }
+                        if (picker) activity.ModelPickerSheet(
+                            models, selected.key, "high", "__keep_session__", null,
+                            onDismiss = { picker = false },
+                            onCommit = { key, _ -> selected = models.first { it.key == key }; picker = false },
+                            cachedModelForSwitch = { target -> selected.displayName.takeIf { target.key != selected.key } },
+                        )
+                    }
+                }
+            }
+            tap("当前：快速")
+            tap("DeepSeek-Flash")
+            await("切换模型？")
+            tap("不再询问")
+            tap("取消")
+            assertFalse(prefs.getBoolean(SKIP_MODEL_SWITCH_CONFIRM, false))
+            tap("当前：快速")
+            tap("DeepSeek-Flash")
+            await("切换模型？")
+            screenshot("model-switch.png")
+            tap("不再询问")
+            tap("切换模型")
+            tap("当前：DeepSeek-Flash")
+            tap("快速")
+            await("当前：快速")
+        } finally {
+            prefs.edit().apply {
+                if (original == null) remove(SKIP_MODEL_SWITCH_CONFIRM) else putBoolean(SKIP_MODEL_SWITCH_CONFIRM, original)
+            }.commit()
+            inst.runOnMainSync { activity.finish() }
+        }
+    }
 
     private fun verify(dark: Boolean) {
         val activity = foregroundUiTestActivity()
@@ -58,13 +111,16 @@ class RemoteModelChangeNoticeTest {
             screenshot(if (dark) "model-change-inline-dark.png" else "model-change-inline-light.png")
             await(warning, false)
             await(label)
-            val info = nodes(inst.uiAutomation.rootInActiveWindow).firstOrNull {
-                it.contentDescription?.contains("上下文缓存") == true
+            repeat(2) {
+                val info = nodes(inst.uiAutomation.rootInActiveWindow).first { it.contentDescription?.toString() == hint }
+                assertTrue(info.isClickable)
+                assertTrue(info.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                await(hint)
+                inst.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                await(label)
+                assertFalse(has(hint))
+                assertFalse(has(warning))
             }
-            assertNotNull(info)
-            assertFalse("Info icon must not reopen the tip", info!!.isClickable)
-            info.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            assertFalse(has(warning))
             tap("发送")
             await(label)
             await("继续拆分执行步骤")

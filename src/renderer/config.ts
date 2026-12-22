@@ -320,6 +320,33 @@ export const getCustomProviderDefaultName = (key: string): string => {
 };
 
 /**
+ * 判断自定义提供商是否未填写显示名称（为空或仅空白，将回退到 CustomN）。
+ */
+export const isUnnamedCustomProvider = (
+  providerKey: string,
+  providerConfig?: { displayName?: string },
+): boolean => {
+  if (!isCustomProvider(providerKey)) return false;
+  return !(typeof providerConfig?.displayName === 'string' && providerConfig.displayName.trim().length > 0);
+};
+
+/**
+ * 从提供商 baseUrl 中提取脱敏 host（保留非默认端口，移除凭据、路径和查询参数）。
+ */
+export const extractProviderHost = (baseUrl?: string): string | undefined => {
+  const trimmed = (baseUrl ?? '').trim();
+  if (!trimmed) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.host.trim().toLowerCase();
+    return host || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
  * 获取 provider 的显示名称，自定义 provider 优先使用 displayName，
  * 内置 provider 使用首字母大写的 key。
  */
@@ -329,7 +356,7 @@ export const getProviderDisplayName = (
 ): string => {
   if (isCustomProvider(providerKey)) {
     const name = providerConfig && typeof providerConfig.displayName === 'string'
-      ? providerConfig.displayName
+      ? providerConfig.displayName.trim()
       : '';
     return name || getCustomProviderDefaultName(providerKey);
   }

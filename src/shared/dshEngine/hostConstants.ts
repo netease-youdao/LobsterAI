@@ -11,6 +11,7 @@ export const DSH_OPS_ROUTE_PATH = '/api/lobsterai/ops';
 export const DSH_CHANNELS_READY_EVENT = 'channelsReady';
 export const DSH_POPO_PAIRING_EVENT = 'popoPairing';
 export const DSH_CHANNELS_ROUTE_PATH = '/api/lobsterai/channels';
+export const DSH_HOST_PID_FILENAME = 'dsh-host.pid.json';
 export const DSH_SESSION_ID_PREFIX = 'dsh:';
 export const DSH_QUESTION_REQUEST_ID_PREFIX = 'dsh-question:';
 // Remote approval IDs must match the v1 wire identifier alphabet.
@@ -145,6 +146,7 @@ export const DshOpsAction = {
   InspectUserTerminal: 'inspectUserTerminal',
   InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
+  RecoverDesktopSteers: 'recoverDesktopSteers',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
@@ -210,6 +212,7 @@ export type DshRemoteTurnUnknownReason = typeof DshRemoteTurnUnknownReason[keyof
 export const DshChannelsAction = {
   ListStatus: 'listStatus',
   SyncInstances: 'syncInstances',
+  Shutdown: 'shutdown',
   Send: 'send',
   ReplyFeedback: 'replyFeedback',
   ReadFeishuHistory: 'readFeishuHistory',

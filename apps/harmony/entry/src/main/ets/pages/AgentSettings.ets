@@ -479,7 +479,9 @@ struct AgentSettings {
         }.layoutWeight(1).width('100%').align(Alignment.Top)
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.surface'))
-      .bindSheet($$this.parametersOpen,this.parameters(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.parameterBars.sheet(this.barContext(),$r('app.color.surface')),onWillDisappear:() => this.parameterBars.hide(),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:modelThinkingHeight(this.parameterModel,!!this.parameterModel && this.modelKey(this.parameterModel) === this.draftModel),dragBar:false})
+      .bindSheet($$this.parametersOpen,this.parameters(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.parameterBars.sheet(this.barContext(),$r('app.color.surface')),onWillDisappear:() => this.parameterBars.hide(),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:modelThinkingHeight(this.parameterModel,!!this.parameterModel && this.modelKey(this.parameterModel) === this.draftModel),dragBar:false})
   }
   private title():string {
     switch (this.error) {
@@ -646,8 +648,8 @@ struct AgentSettings {
         Column({space:10}) {
           Row({space:10}) {
             if (this.savedOverview && !this.isSaving()) {
-              Image($r('app.media.device_check_circle_filled')).width(16.8).height(16.8)
-                .colorFilter(iconTint($r('app.color.history_success'))).accessibilityLevel('no')
+              Image($r('app.media.feedback_check_circle')).width(16.8).height(16.8)
+                .accessibilityLevel('no')
               Text(this.tr('设置已保存')).id('settings-saved').fontSize(14).lineHeight('20fp').layoutWeight(1)
             } else if (this.isSaving() || this.busy) {
               ActivityIndicator({diameter:16})
@@ -796,7 +798,9 @@ struct AgentSettings {
         }.constraintSize({maxWidth:(this.section < 0 || this.fromOverview) && this.isWide() ? 1080 : 680}).width('100%').padding({left:16,right:16,top:10,bottom:28})
       }.width('100%').layoutWeight(1).align(Alignment.Top)
     }.width('100%').height('100%').backgroundColor($r('app.color.drawer_canvas'))
-      .bindSheet($$this.editing,this.editor(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.editorBars.sheet(this.barContext(),$r('app.color.surface')),onWillDisappear:() => this.editorBars.hide(),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:false})
+      .bindSheet($$this.editing,this.editor(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.editorBars.sheet(this.barContext(),$r('app.color.surface')),onWillDisappear:() => this.editorBars.hide(),showClose:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'94%',dragBar:false})
       .onAreaChange((_old:Area,area:Area) => {
         this.viewportWidth = Number(area.width);
       })

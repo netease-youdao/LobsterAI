@@ -30,6 +30,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
 import {
+  DSH_HOST_PID_FILENAME,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
@@ -59,6 +60,7 @@ import {
   DshChannelsBridge,
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
+import type { ResolveActiveImScheduleDelivery } from '../../im/imScheduledDelivery';
 import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import { listEnrichedPlugins } from '../../ipcHandlers/dshHost/handlers';
 import {
@@ -126,6 +128,8 @@ import {
   LoopbackSelfTestOutcome,
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
+import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
+import { DshDelegatedRunPromoter } from './dshDelegatedRunPromoter';
 import {
   type ApprovalAllowRulePort,
   type HostToolProvider,
@@ -226,6 +230,7 @@ export interface DshBootstrapStartOptions {
 
 export interface DshBootstrapOptions {
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
+  resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
@@ -237,6 +242,7 @@ export interface DshBootstrapOptions {
     hasStoredMessage?: CoworkStore['hasStoredMessage'];
     suppressLegacyDshReimport?: CoworkStore['suppressLegacyDshReimport'];
     getMaxMessageTimestamp?: CoworkStore['getMaxMessageTimestamp'];
+    getAgent?: CoworkStore['getAgent'];
     listAgents?: CoworkStore['listAgents'];
     forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
@@ -582,6 +588,8 @@ export class DshBootstrap {
   readonly localDshBindingStore: LocalDshSessionBindingStore;
   readonly externalSessionSync: DshExternalSessionSync | null;
   readonly subagentSessions: DshSubagentSessions;
+  readonly delegatedMemoryRecorder: DshDelegatedMemoryRecorder;
+  readonly delegatedRunPromoter: DshDelegatedRunPromoter;
   readonly sideChatStore: CoworkSideChatStore;
   readonly sideChatManager: DshSideChatManager;
   readonly scheduler: LobsterScheduler;
@@ -615,6 +623,7 @@ export class DshBootstrap {
   private retentionStartupTimer: ReturnType<typeof setTimeout> | null = null;
   private retentionIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private readonly cleanShutdownMarkerPath: string;
+  private readonly hostPidFilePath: string;
   private initialShellPathProbe: Promise<string | null> | null = null;
 
   constructor(options: DshBootstrapOptions) {
@@ -652,6 +661,11 @@ export class DshBootstrap {
       options.userDataDir,
       DSH_PROFILE_DIR_NAME,
       DSH_CLEAN_SHUTDOWN_MARKER_FILENAME,
+    );
+    this.hostPidFilePath = path.join(
+      options.userDataDir,
+      DSH_PROFILE_DIR_NAME,
+      DSH_HOST_PID_FILENAME,
     );
 
     if (process.platform !== 'win32' && app.isPackaged) {
@@ -727,8 +741,63 @@ export class DshBootstrap {
       hostManager: this.hostManager,
     });
 
-    this.subagentSessions = new DshSubagentSessions(options.db, this.hostManager,
-      id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? []);
+    this.subagentSessions = new DshSubagentSessions(
+      options.db,
+      this.hostManager,
+      id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? [],
+      {
+        onSubagentsChanged: (payload) => {
+          this.broadcastSubagentsChanged(payload);
+        },
+        onDelegatedRunCompleted: ({ parentSessionId, runId }) => {
+          void this.delegatedMemoryRecorder.recordIfEligible(parentSessionId, runId);
+        },
+      },
+    );
+    this.delegatedMemoryRecorder = new DshDelegatedMemoryRecorder({
+      memoryService: this.memoryService,
+      isMemoryEnabled: () => options.getMemoryEnabled?.() ?? true,
+      getAgentName: (agentId) => (
+        options.coworkStore.getAgent?.(agentId)?.name
+        ?? options.coworkStore.listAgents?.().find(agent => agent.id === agentId)?.name
+        ?? agentId
+      ),
+      getRunWithParent: (runId) => this.subagentSessions.getSubagentRunWithParent(runId),
+      getSubTaskHistory: (parentSessionId, runId) => this.subagentSessions.getSubTaskHistory(parentSessionId, runId),
+      markDailyMemoryRecorded: (runId) => this.subagentSessions.markDailyMemoryRecorded(runId),
+    });
+    this.delegatedRunPromoter = new DshDelegatedRunPromoter({
+      coworkStore: {
+        getSession: (id, limit) => options.coworkStore.getSession(id, limit) as CoworkSession | null | undefined,
+        getAgent: (agentId) => (
+          options.coworkStore.getAgent?.(agentId)
+          ?? options.coworkStore.listAgents?.().find(agent => agent.id === agentId)
+          ?? null
+        ),
+        createSession: (...args) => {
+          if (!options.coworkStore.createSession) {
+            throw new Error('Session creation is not supported by the current store');
+          }
+          return options.coworkStore.createSession(...args);
+        },
+        addMessage: (sessionId, message, timestamp) => options.coworkStore.addMessage(sessionId, message, timestamp),
+        updateSession: (sessionId, updates) => options.coworkStore.updateSession(sessionId, updates),
+      },
+      subagentSessions: this.subagentSessions,
+      hostManager: this.hostManager,
+      beginPendingDshBinding: (sourceDshSessionId) => (
+        this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+      ),
+      recordLocalBinding: (coworkSessionId, dshSessionId) => {
+        this.externalSessionSync?.recordLocalBinding(coworkSessionId, dshSessionId);
+      },
+      syncSessionTitleToDsh: (coworkSessionId, title) => {
+        this.syncSessionTitleToDsh(coworkSessionId, title);
+      },
+      onSessionsChanged: (sessionIds) => {
+        this.broadcastSessionsChanged(sessionIds);
+      },
+    });
     this.hostManager.setRemoteToolGuard((sessionId, requestId, agentId, nativeId) => {
       const child = nativeId ? this.subagentSessions.getRemoteBinding(nativeId) : undefined;
       if (child && (child.targetAgentId !== agentId || child.remoteRequestId !== requestId || child.rootCoworkSessionId !== sessionId)) {
@@ -982,6 +1051,7 @@ export class DshBootstrap {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
       resolvePopoScheduleGroup: options.resolvePopoScheduleGroup,
+      resolveActiveImScheduleDelivery: options.resolveActiveImScheduleDelivery,
       allowRules: combinedAllowRules,
       toolProviders: options.toolProviders,
     });
@@ -1225,6 +1295,23 @@ export class DshBootstrap {
       if (win.isDestroyed()) continue;
       try {
         win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds });
+      } catch {
+        // ignore destroyed windows
+      }
+    }
+  }
+
+  private broadcastSubagentsChanged(payload: {
+    parentSessionId: string;
+    agentIds: string[];
+    runId?: string;
+    status?: string;
+  }): void {
+    if (typeof BrowserWindow?.getAllWindows !== 'function') return;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      try {
+        win.webContents.send(CoworkIpcChannel.SubagentsChanged, payload);
       } catch {
         // ignore destroyed windows
       }
@@ -1543,7 +1630,9 @@ export class DshBootstrap {
         }),
         reapOrphanedDshRuntimes({
           executablePath: this.executablePath,
+          runtimeDir: this.runtimeDir,
           cleanShutdownMarkerPath: this.cleanShutdownMarkerPath,
+          pidFilePath: this.hostPidFilePath,
         }).catch((): number => 0),
         this.initialShellPathProbe?.catch((): string | null => null) ?? Promise.resolve(null),
       ]);
@@ -1562,6 +1651,7 @@ export class DshBootstrap {
         await this.hostManager.start();
       }
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1600,6 +1690,7 @@ export class DshBootstrap {
       });
 
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1609,6 +1700,7 @@ export class DshBootstrap {
       }
 
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1708,6 +1800,7 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
+      await this.shutdownChannelsGracefully();
       await this.hostManager.restart({ repairProfile: options?.repairProfile });
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
@@ -1778,6 +1871,15 @@ export class DshBootstrap {
     }
   }
 
+  private async shutdownChannelsGracefully(): Promise<void> {
+    if (!this.channelsBundleDir || !this.hostManager.isReady()) return;
+    try {
+      await this.channelsBridge.shutdown(2_000);
+    } catch (error) {
+      console.warn('[DshBootstrap] Graceful IM channels shutdown failed:', error);
+    }
+  }
+
   async suspend(): Promise<void> {
     this.lifecycleGeneration += 1;
     this.started = false;
@@ -1793,6 +1895,7 @@ export class DshBootstrap {
     this.runtimeAdapter.stopAllSessions();
     try {
       await this.runtimeAdapter.waitForPendingStops(1_500);
+      await this.shutdownChannelsGracefully();
       await this.hostManager.stop();
       if (typeof writeDshCleanShutdownMarker === 'function') {
         writeDshCleanShutdownMarker(this.cleanShutdownMarkerPath, this.executablePath);
@@ -1820,6 +1923,7 @@ export class DshBootstrap {
     } catch {
       // Best-effort bounded grace window before tearing down host and bridge.
     }
+    await this.shutdownChannelsGracefully();
     this.bridgeWiring.dispose();
     try {
       await this.hostManager.stop();

@@ -32,7 +32,10 @@ class PurchasePlanCatalogTest {
         val replacement = plan("10").put("name", "standard_v2").put("monthlyPrice", 69)
         val other = plan("3").put("name", "advanced").put("monthlyPrice", 49)
         fun visible(vararg rows: JSONObject) =
-            HttpPurchasePlanCatalog.parse(JSONArray(rows.toList()), "zh-CN").map { it.id }
+            purchasePlanTiers(HttpPurchasePlanCatalog.parse(JSONArray(rows.toList()), "zh-CN")).map { it.options.first().id }
+        val catalog = HttpPurchasePlanCatalog.parse(JSONArray().put(legacy).put(replacement), "zh-CN")
+        val trial = catalog.map { if (it.id == "2") SubscriptionPrice(4900, null, trialUpgradeSamePlan = true).applyTo(it) else it }
+        assertEquals(listOf("2", "10"), purchasePlanTiers(trial).map { it.options.first().id })
         assertEquals(listOf("10", "3"), visible(legacy, replacement, other))
         assertEquals(listOf("10", "3"), visible(replacement, legacy, other))
         assertEquals(listOf("2", "3"), visible(legacy, other))

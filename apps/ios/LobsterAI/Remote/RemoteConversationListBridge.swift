@@ -67,6 +67,7 @@ struct RemoteConversationListBridge: UIViewRepresentable {
     let readingHistoryChanged: (Bool) -> Void
     var scrollInteraction: RemoteConversationScrollInteraction? = nil
     var verticalDragBegan: () -> Void = {}
+    var startsInHistory: Bool = false
     var isRevealed: Bool = true
     var onInitialPositionReady: (() -> Void)? = nil
     var onInitialLayoutMutated: (() -> Void)? = nil
@@ -143,6 +144,11 @@ struct RemoteConversationListBridge: UIViewRepresentable {
 
         func configure(_ value: RemoteConversationListBridge) {
             value.scrollInteraction?.coordinator = self
+            if configuration == nil && value.startsInHistory {
+                // ScrollViewReader will locate the requested historical response.
+                // The UIKit bridge must not race that anchor or follow live updates.
+                followsBottom = false
+            }
             let conversationChanged = configuration != nil &&
                 configuration?.snapshotToken != value.snapshotToken
             let resumeAfterExpansion = preservesExpansionPosition && conversationChanged

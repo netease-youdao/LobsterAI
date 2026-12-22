@@ -10,6 +10,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PurchasePreviewCatalogTest {
+    @Test fun accountAndUsageRequireAnEligiblePennyTrialAndShareTheMenuSwitch() {
+        val data = JSONObject().put("campaignCode", "standard-week").put("planId", 8)
+            .put("active", true).put("eligible", true).put("clientMenuEntryVisible", true)
+            .put("trialDays", 7).put("credits", 1000).put("price", "0.01")
+            .put("firstRenewalPrice", "69.00").put("renewalPrice", 69)
+        val offer = requireNotNull(TrialOffer.read(data))
+        assertEquals("69", offer.monthly)
+        assertTrue(offer.visibleInAccount(ProfileSubscription("free", null, null)))
+        assertFalse(offer.visibleInAccount(ProfileSubscription("active", "标准版", "Standard")))
+        assertFalse(offer.copy(available = false).visibleInAccount(null))
+        assertFalse(requireNotNull(TrialOffer.read(data.put("clientMenuEntryVisible", false))).visibleInAccount(null))
+        data.put("clientMenuEntryVisible", true)
+        for ((field, value) in mapOf("eligible" to false, "active" to false, "price" to "0.10",
+            "trialDays" to 3, "credits" to 500, "planId" to 0, "renewalPrice" to 0,
+            "firstRenewalPrice" to 34.50, "firstRenewalDiscountEnabled" to true)) {
+            assertNull(field, TrialOffer.read(JSONObject(data.toString()).put(field, value)))
+        }
+        data.put("firstRenewalPrice", 48).put("renewalPrice", 48).put("employeeDiscount",
+            JSONObject().put("subscriptionRate", "0.70").put("originalMonthlyAmountFen", 6900).put("monthlyAmountFen", 4800))
+        val staff = requireNotNull(TrialOffer.read(data))
+        assertEquals("48", staff.monthly)
+        assertEquals(6900L, staff.discount?.originalFen)
+    }
+
+    @Test fun employeeMonthlyPriceUsesAccountAmountOnceAndPreservesCredits() {
+        val plan = PurchasePlan("1", "标准版", "¥69", "5000", null, null, 1, emptyList(),
+            monthlyPrice = 69.toBigDecimal(), monthlyCredits = 5000.toBigDecimal())
+        val data = JSONObject().put("employeeDiscount", JSONObject().put("subscriptionRate", "0.70")
+            .put("originalMonthlyAmountFen", 6900).put("monthlyAmountFen", 4800))
+        val price = SubscriptionPrice(4800, EmployeeSubscriptionDiscount.read(data, 4800))
+        val displayed = price.applyTo(plan)
+        assertEquals("¥48", displayed.displayPrice)
+        assertEquals(6900L, displayed.checkoutPrice?.discount?.originalFen)
+        assertEquals(displayed, price.applyTo(displayed))
+        assertEquals(plan.monthlyCredits, displayed.monthlyCredits)
+        assertNull(EmployeeSubscriptionDiscount.read(JSONObject(), 4800))
+        assertNull(EmployeeSubscriptionDiscount.read(data, 1))
+        assertNull(EmployeeSubscriptionDiscount.read(data, 3450))
+    }
+
+    @Test fun employeeRateMustMatchTheMonthlyChargeForEveryTier() {
+        for ((original, monthly) in listOf(6900L to 4800L, 9900L to 6900L, 19900L to 13900L, 69900L to 48900L)) {
+            val terms = JSONObject().put("subscriptionRate", "0.70")
+                .put("originalMonthlyAmountFen", original).put("monthlyAmountFen", monthly)
+            val response = JSONObject().put("employeeDiscount", terms)
+            assertNotNull(EmployeeSubscriptionDiscount.read(response, monthly))
+            terms.put("subscriptionRate", "0.50")
+            assertNull(EmployeeSubscriptionDiscount.read(response, monthly))
+        }
+    }
+
     @Test fun agreementRemainsHttps() {
         assertTrue(HttpPurchasePlanCatalog.agreementUrl.startsWith("https://"))
     }

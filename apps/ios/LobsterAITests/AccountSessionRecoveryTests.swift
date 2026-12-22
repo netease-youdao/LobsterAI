@@ -16,6 +16,166 @@ import XCTest
     private func exchange() -> RemoteURLProtocolStub.Stub {
         .init(statusCode: 200, data: Data(#"{"code":0,"data":{"accessToken":"new-access","refreshToken":"new-refresh","user":{"userId":"1","yid":"yid-a"}}}"#.utf8))
     }
+    private func loginFlow(_ store: RecoveryCredentials) -> TeamLogin {
+        session = RemoteURLProtocolStub.session()
+        return TeamLogin(api: RemoteAPIClient(baseURL: URL(string: "https://example.test")!, session: session),
+                         credentials: store)
+    }
+
+    func testDailyCheckInFollowsSelectedWorkspaceForBothLoginMethods() {
+        for browser in [false, true] {
+            var account = user
+            account.usesBrowserSession = browser
+            XCTAssertTrue(account.supportsDailyCheckIn)
+            account.enterpriseID = 42
+            XCTAssertFalse(account.supportsDailyCheckIn)
+            account.enterpriseID = nil
+            XCTAssertTrue(account.supportsDailyCheckIn)
+        }
+    }
+
+    func testPersonalOnlySkipsSheetAndTeamSelectionUsesFinalCode() async {
+        for team in [nil, Int64(21)] {
+            let store = RecoveryCredentials()
+            let flow = loginFlow(store)
+            let done = expectation(description: "identity committed")
+            var selections = 0
+            var enteringLists: [[Int64]] = []
+            RemoteURLProtocolStub.install { request in
+                let payload: String
+                let mode = team == nil ? "personal" : "enterprise"
+                let id = team.map(String.init) ?? "null"
+                switch request.url?.path {
+                case "/api/auth/callback":
+                    payload = #"{"authCode":"first"}"#
+                case "/api/enterprise/identities":
+                    XCTAssertEqual(request.url?.query, "authCode=first")
+                    let list = team == nil ? "[]" : #"[{"enterpriseId":11,"role":"member"},{"enterpriseId":21,"role":"super_admin"}]"#
+                    payload = #"{"personal":{"userId":7},"enterprises":\#(list)}"#
+                case "/api/enterprise/identity/select":
+                    selections += 1
+                    let body = try JSONSerialization.jsonObject(with: RemoteURLProtocolStub.bodyData(for: request)) as? [String: Any]
+                    XCTAssertEqual(body?["accountMode"] as? String, mode)
+                    XCTAssertEqual(body?["enterpriseId"] as? Int64, team)
+                    XCTAssertEqual(body?["authCode"] as? String, "first")
+                    payload = #"{"authCode":"final","accountMode":"\#(mode)","enterpriseId":\#(id)}"#
+                case "/api/auth/exchange":
+                    let body = try JSONSerialization.jsonObject(with: RemoteURLProtocolStub.bodyData(for: request)) as? [String: String]
+                    XCTAssertEqual(body?["authCode"], "final")
+                    payload = #"{"user":{"userId":"7","accountMode":"\#(mode)","enterpriseId":\#(id)},"accessToken":"a","refreshToken":"r"}"#
+                default: throw URLError(.badURL)
+                }
+                return .init(statusCode: 200, data: Data(#"{"code":0,"data":\#(payload)}"#.utf8))
+            }
+            flow.update = { [weak flow] stage in
+                if case .entering(let teams) = stage {
+                    enteringLists.append(teams.map(\.id))
+                    XCTAssertNil(store.value)
+                }
+                if case .choosing(let teams) = stage {
+                    XCTAssertNotNil(team)
+                    XCTAssertEqual(teams.map(\.id), [11, 21])
+                    XCTAssertNil(store.value)
+                    flow?.choose(99)
+                    flow?.choose(team)
+                    flow?.choose(nil)
+                }
+                if case .failed = stage { XCTFail("Unexpected identity failure"); done.fulfill() }
+            }
+            flow.completed = { selected in
+                XCTAssertEqual(selected.enterpriseID, team)
+                XCTAssertEqual(store.value?.restoredUser(self.user)?.enterpriseID, team)
+                XCTAssertEqual(store.value?.ownerKey, team == nil ? "yid-a" : "yid-a:enterprise:21")
+                done.fulfill()
+            }
+            flow.start(user)
+            await fulfillment(of: [done], timeout: 3)
+            XCTAssertEqual(selections, 1)
+            XCTAssertEqual(enteringLists, team == nil ? [] : [[11, 21]])
+            session.invalidateAndCancel()
+        }
+    }
+
+    func testWorkspaceChoiceKeepsVerifiedAccountUntilSelection() async {
+        let provider = RecoveryLoginProvider(user: nil)
+        let store = RecoveryCredentials()
+        let flow = loginFlow(store)
+        let login = LoginClient(provider: provider, teamLogin: flow)
+        RemoteURLProtocolStub.install { request in
+            let body = request.url?.path == "/api/auth/callback"
+                ? #"{"code":0,"data":{"authCode":"first"}}"#
+                : #"{"code":0,"data":{"personal":{"userId":7},"enterprises":[{"enterpriseId":42,"role":"member"}]}}"#
+            return .init(statusCode: 200, data: Data(body.utf8))
+        }
+        let offered = expectation(description: "single team still requires choice")
+        let observer = login.$teamStage.sink { if case .choosing = $0 { offered.fulfill() } }
+        provider.currentUser = user
+        NotificationCenter.default.post(name: provider.stateChangeNotifications[0], object: provider)
+        login.refreshLoginState()
+        await fulfillment(of: [offered], timeout: 3)
+        observer.cancel()
+        XCTAssertNil(login.currentUser)
+        login.leaveFailedTeamLogin()
+        login.retryTeamLogin()
+        guard case .choosing = login.teamStage else { return XCTFail("Selection should stay open") }
+        XCTAssertEqual(provider.currentUser?.userID, user.userID)
+        XCTAssertEqual(provider.invalidations, 0)
+        XCTAssertNil(store.value)
+        XCTAssertTrue(login.requiresMandatoryLogin)
+    }
+
+    func testMismatchedSelectionCannotSwitchToAnotherTeamOrPersonal() {
+        let selection = TeamSelection(code: "initial", team: 42)
+        XCTAssertFalse(selection.matches(.init(authCode: "new", accountMode: .enterprise, enterpriseId: 41)))
+        XCTAssertFalse(selection.matches(.init(authCode: "new", accountMode: .personal, enterpriseId: nil)))
+    }
+
+    func testBrowserTeamSessionIsScopedToItsOwner() throws {
+        let payload = Data(#"{"sub":"9","accountMode":"enterprise","enterpriseId":42}"#.utf8).base64EncodedString()
+        let session = try RemoteAuthSession.browserSession(id: "9", access: "header.\(payload).signature", refresh: "r")
+        XCTAssertNil(session.restoredUser(user))
+        let browser = LoginUser(usesBrowserSession: true, userID: "9", ydUserID: nil, phone: nil, nickname: nil, avatarURL: nil)
+        XCTAssertEqual(session.restoredUser(browser)?.enterpriseID, 42)
+    }
+
+    func testColdStartRestoresOwnerBeforeObserversRequestCredentials() {
+        let store = RecoveryCredentials()
+        store.value = .init(ownerKey: "yid-a:enterprise:42", accessToken: "cached", refreshToken: "r")
+        let provider = RecoveryLoginProvider(user: user)
+        let login = LoginClient(provider: provider, teamLogin: loginFlow(store))
+        login.refreshLoginState()
+        XCTAssertEqual(login.currentUser?.enterpriseID, 42)
+        XCTAssertEqual(login.activeOwner, store.value?.ownerKey)
+        XCTAssertNil(login.teamStage)
+        login.logout { _ in }
+        XCTAssertNil(login.activeOwner)
+    }
+
+    func testOldRefreshCannotOverwriteNewTeamOrTriggerAnotherExchange() async {
+        let store = RecoveryCredentials()
+        store.value = .init(ownerKey: "yid-a", accessToken: "old", refreshToken: "refresh")
+        let newSession = RemoteAuthSession(ownerKey: "yid-a:enterprise:42", accessToken: "team", refreshToken: "r")
+        session = RemoteURLProtocolStub.session()
+        let auth = RemoteAuthService(api: RemoteAPIClient(baseURL: URL(string: "https://example.test")!, session: session),
+                                     credentials: store, isActiveOwner: { store.value?.ownerKey == $0 })
+        RemoteURLProtocolStub.install { request in
+            XCTAssertEqual(request.url?.path, "/api/auth/refresh")
+            return .init(statusCode: 200, data: Data(#"{"code":0,"data":{"accessToken":"late","refreshToken":"old"}}"#.utf8))
+        }
+        let cancelled = expectation(description: "old requests discarded")
+        cancelled.expectedFulfillmentCount = 2
+        let check: (Result<String, Error>) -> Void = { result in
+            guard case .failure(let error) = result else { return XCTFail("Expected cancellation") }
+            XCTAssertEqual(error as? AccountSessionRefreshError, .cancelled)
+            cancelled.fulfill()
+        }
+        auth.refreshAccessToken(for: user, completion: check)
+        store.value = newSession
+        auth.accessToken(for: user, completion: check)
+        await fulfillment(of: [cancelled], timeout: 3)
+        XCTAssertEqual(store.value?.accessToken, "team")
+    }
+
     func testCachedJWTDoesNotTouchAccountOrNetwork() {
         let store = RecoveryCredentials(); store.value = .init(ownerKey: "yid-a", accessToken: "cached", refreshToken: "refresh")
         let refresh = RecoveryRefresher(); let auth = service(store, refresh: refresh)
@@ -256,6 +416,23 @@ import XCTest
         XCTAssertFalse(login.isSessionExpired)
         XCTAssertEqual(provider.invalidations, 0)
     }
+    func testLogoutDetachesImmediatelyAndIgnoresRefreshAndRepeatedTapsDuringCleanup() {
+        let provider = RecoveryLoginProvider(user: user)
+        provider.holdLogout = true
+        let login = LoginClient(provider: provider)
+        login.logout { _ in }
+        login.refreshLoginState()
+        login.logout { _ in }
+        XCTAssertTrue(login.requiresMandatoryLogin)
+        XCTAssertNil(login.currentUser)
+        XCTAssertTrue(login.isLoggingOut)
+        XCTAssertEqual(provider.logouts, 1)
+        provider.currentUser = nil
+        provider.pendingLogout?(true)
+        XCTAssertFalse(login.isLoggingOut)
+        XCTAssertTrue(login.requiresMandatoryLogin)
+    }
+
     func testLateLogoutCannotClearNewLoginEvenForTheSameOwner() {
         let provider = RecoveryLoginProvider(user: user)
         provider.holdLogout = true
@@ -300,6 +477,7 @@ import XCTest
 
 private final class RecoveryCredentials: RemoteAuthSessionStoring {
     var value: RemoteAuthSession?
+    func restoredUser(_ account: LoginUser) throws -> LoginUser? { value?.restoredUser(account) }
     func authSession(for ownerKey: String) throws -> RemoteAuthSession? { value?.ownerKey == ownerKey ? value : nil }
     func save(authSession: RemoteAuthSession) throws { value = authSession }
     func clearAuthSession() { value = nil }

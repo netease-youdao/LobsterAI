@@ -4,6 +4,13 @@ import { UIContext } from '@kit.ArkUI';
 export class AccountSessionError extends Error {}
 
 export interface UpstreamSms { number: string; body: string; }
+export interface WorkspaceTeam { id:string; name:string; administrator:boolean }
+export interface WorkspaceLogin {
+  discover():Promise<WorkspaceTeam[]>;
+  select(id?:string):Promise<void>;
+  cancel():void;
+}
+
 export interface SmsLogin {
   sendCode(phone: string, ui: UIContext): Promise<UpstreamSms | undefined>;
   verifyCode(phone: string, code?: string): Promise<void>;
@@ -22,6 +29,8 @@ export interface AccountDisplay { name:string; avatarUrl?:string; }
 export interface AccountService {
   testServiceOrigin?:string;
   browser?:BrowserSignIn;
+  workspaces?:WorkspaceLogin;
+  portalBase?(origin:string):string;
   currentAccountId?():Promise<string>;
   currentAccount?():Promise<string>;
   currentDisplay?():Promise<AccountDisplay|undefined>;

@@ -17,6 +17,14 @@ export const AgentTaskRowVariant = {
 export type AgentTaskRowVariant =
   typeof AgentTaskRowVariant[keyof typeof AgentTaskRowVariant];
 
+export const AgentSidebarItemKind = {
+  Session: 'session',
+  DelegatedRun: 'delegated_run',
+} as const;
+
+export type AgentSidebarItemKind =
+  typeof AgentSidebarItemKind[keyof typeof AgentSidebarItemKind];
+
 export const PinnedTaskSortMode = {
   UpdatedAt: 'updated_at',
   Manual: 'manual',

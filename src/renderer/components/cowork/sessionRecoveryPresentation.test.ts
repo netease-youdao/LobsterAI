@@ -106,9 +106,11 @@ describe('SessionRecoveryNotice and AssistantTurnBlock deduplication', () => {
 
     const historyOnlyHtml = renderToStaticMarkup(React.createElement(SessionRecoveryNotice, {
       noticeKey: SessionRecoveryNoticeKey.HistoryRecovery,
+      onCheck: async () => {},
       onCreateFromHistory: () => {},
     }));
     expect(historyOnlyHtml).toContain(i18nService.t(SessionRecoveryNoticeKey.HistoryRecovery));
+    expect(historyOnlyHtml).toContain(i18nService.t('coworkHistoryRecoveryCheck'));
     expect(historyOnlyHtml).toContain(i18nService.t('coworkHistoryRecoveryButton'));
     expect(historyOnlyHtml).not.toContain(i18nService.t('coworkLegacyContinuationButton'));
   });

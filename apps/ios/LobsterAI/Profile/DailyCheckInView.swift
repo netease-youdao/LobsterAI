@@ -85,6 +85,11 @@ struct DailyCheckInFeedback: Equatable {
 }
 
 final class DailyCheckInStore: ObservableObject {
+    static func makeIfEligible(for user: LoginUser?) -> DailyCheckInStore? {
+        guard let user, user.supportsDailyCheckIn else { return nil }
+        return DailyCheckInStore(user: user)
+    }
+
     @Published private(set) var context: DailyCheckInContext?
     @Published private(set) var claiming = false
     @Published private(set) var loadError: String?
@@ -92,6 +97,9 @@ final class DailyCheckInStore: ObservableObject {
     @Published private(set) var needsLogin = false
     @Published private(set) var loginRequest = 0
     @Published private(set) var loading = false
+    var showsHomeBanner: Bool {
+        context?.state.claimedToday != true && (context?.visible == true || loadError != nil || needsLogin)
+    }
     // Background eligibility refreshes must not replace an already loaded gift.
     var showsLoadingIndicator: Bool { claiming || (loading && context == nil) }
     private var generation = 0
@@ -160,9 +168,8 @@ final class DailyCheckInStore: ObservableObject {
     }
 
     func reload() {
-        guard !loading, !claiming else { return }
+        guard user.supportsDailyCheckIn, !loading, !claiming else { return }
         loading = true
-        loadError = nil
         // This native container implements the existing desktop activity contract.
         // These are campaign compatibility parameters, not the iOS app version.
         // Match LobsterAI desktop 2026.10.23; host/auth still use RemoteAPIClient.
@@ -186,6 +193,7 @@ final class DailyCheckInStore: ObservableObject {
             guard case .success(let slot) = result, slot.slotState == "available",
                   let descriptor = slot.activity, descriptor.supported else {
                 self.loading = false
+                self.loadError = nil
                 self.context = nil
                 self.needsLogin = false
                 self.pendingKey = nil
@@ -215,12 +223,13 @@ final class DailyCheckInStore: ObservableObject {
                     || context.state.claimedToday { self.pendingKey = nil }
                 self.needsLogin = !context.authenticated
                 self.context = context
+                self.loadError = nil
             }
         }
     }
 
     func claim(entry: String = "drawer", onFeedback: ((DailyCheckInFeedback) -> Void)? = nil, onBalanceChanged: @escaping () -> Void) {
-        guard !claiming, !loading, let context, context.claimable else { return }
+        guard user.supportsDailyCheckIn, !claiming, !loading, let context, context.claimable else { return }
         let analytics = AppAnalytics.beginUserAction(.checkIn, [.operation: "claim", .entry: entry])
         claiming = true
         feedback = nil
@@ -323,13 +332,13 @@ struct DailyCheckInView: View {
 
     var body: some View {
         let showsEntry: Bool = {
+            if usesBanner { return store.showsHomeBanner }
             if hidesWhenClaimed {
                 // In compact drawer footer mode, surface the icon only while a reward can
                 // be claimed (or during an active claim), avoiding load flicker and hiding once claimed.
                 return !claimed && (store.claiming || store.context?.claimable == true || store.needsLogin)
             }
-            return !(usesBanner && claimed)
-                && (store.context?.visible == true || busy || store.loadError != nil || feedback != nil || store.needsLogin)
+            return store.context?.visible == true || busy || store.loadError != nil || feedback != nil || store.needsLogin
         }()
         // Use a concrete ZStack + zero-size anchor rather than Group so lifecycle observers,
         // timers, and preference publishers remain attached even when `showsEntry` becomes false.

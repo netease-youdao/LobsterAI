@@ -6,9 +6,9 @@ interface Context extends Descriptor { authenticated:boolean; lifecycleState:str
 interface Result { creditsGranted:number|string; claimedAt:string; expiresAt:string }
 interface Receipt { context:Context; result:Result }
 export interface Gift { code:string; revision:number; day:string; claimed:boolean; claimable:boolean; authenticated:boolean; reward:string }
-export function showsHomeGift(gift:Gift | undefined, busy:boolean, retry:boolean, login:boolean,
+export function showsHomeGift(gift:Gift | undefined, retry:boolean, login:boolean,
   owner:string, dismissed:string[]):boolean {
-  return !!owner && !dismissed.includes(owner) && !gift?.claimed && (!!gift || busy || retry || login);
+  return !!owner && !dismissed.includes(owner) && !gift?.claimed && (!!gift || retry || login);
 }
 type Request = (path:string,body?:string) => Promise<string>;
 export class GiftError extends Error {

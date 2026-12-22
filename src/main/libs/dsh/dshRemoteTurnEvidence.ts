@@ -8,6 +8,8 @@ import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
 import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
+import { isIdleChildCandidate } from './dshDesktopChildRecovery';
+import { recoverDesktopSteers, type SteerEvidence } from './dshRecoveredSteers';
 import type { DshTypertClient } from './dshTypertClient';
 
 /** Discriminator on persisted gatewayRun records. Older OpenClaw records have a boot UUID. */
@@ -25,6 +27,7 @@ interface Binding {
   runId: string;
   remoteRunId: string;
   localSteerIds?: string[];
+  localSteerClients?: Record<string, string>;
   transportStarted?: boolean;
 }
 
@@ -190,7 +193,8 @@ export class DshRemoteTurnEvidence {
     const id = 'desktop-steer-' + createHash('sha256')
       .update(JSON.stringify([binding.remoteRunId, requestId, clientSteerId])).digest('hex');
     if (!binding.localSteerIds?.includes(id)) {
-      store.put(`gatewayRun:${sessionId}`, { ...binding, localSteerIds: [...binding.localSteerIds ?? [], id] });
+      store.put(`gatewayRun:${sessionId}`, { ...binding, localSteerIds: [...binding.localSteerIds ?? [], id],
+        localSteerClients: { ...binding.localSteerClients, [id]: clientSteerId } });
     }
     return id;
   }
@@ -235,7 +239,8 @@ export class DshRemoteTurnEvidence {
       status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
   }
 
-  async query(sessionId: string, requestId?: string, beforeApply?: () => void, repairInterrupted = false): Promise<CoworkSessionRecoverySnapshot | null> {
+  async query(sessionId: string, requestId?: string, beforeApply?: () => void, repairInterrupted = false,
+    recoveryGuard = repairInterrupted ? beforeApply : undefined): Promise<CoworkSessionRecoverySnapshot | null> {
     const binding = this.binding(sessionId, requestId);
     if (!binding) {
       if (beforeApply && requestId) {
@@ -249,7 +254,8 @@ export class DshRemoteTurnEvidence {
     const cowork = this.getStore();
     const store = cowork.remote;
     const cursorKey = `dshReplayCursor:${sessionId}:${binding.runId}`;
-    let evidence: Evidence;
+    let evidence: Evidence & SteerEvidence & Pick<CoworkSessionRecoverySnapshot, 'activity'>;
+    let recovered = false;
     for (;;) {
       const afterSeq = beforeApply && store ? store.get<number>(cursorKey) ?? -1 : undefined;
       evidence = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, {
@@ -259,10 +265,32 @@ export class DshRemoteTurnEvidence {
       const current = this.binding(sessionId, binding.runId);
       if (current?.sessionKey !== binding.sessionKey || current.remoteRunId !== binding.remoteRunId) return null;
       beforeApply?.();
+      if (!recovered && recoveryGuard && store && binding.localSteerIds?.length
+        && (evidence.stranded?.length || evidence.discardedSteers?.length)
+        && store.get(`desktopStop:${sessionId}`) === null && !store.get(`inputFence:${sessionId}`)) {
+        const check = () => {
+          recoveryGuard();
+          const bound = this.binding(sessionId, binding.runId);
+          if (this.getClient() !== client || bound?.sessionKey !== binding.sessionKey || bound.remoteRunId !== binding.remoteRunId
+            || JSON.stringify(bound.localSteerIds) !== JSON.stringify(binding.localSteerIds)
+            || store.get(`runCommand:${sessionId}`) !== null || store.get(`desktopStop:${sessionId}`) !== null
+            || store.get(`inputFence:${sessionId}`)) throw new Error('Desktop steer ownership changed');
+          store.assertNoDeletionEffect(sessionId);
+        };
+        // An older Host may have disposed its inbox after the failure. Only
+        // restore those receipts for an unfinished dispatch of this desktop.
+        const restoreDisposed = (evidence.status === DshRemoteTurnStatus.Failed || evidence.status === DshRemoteTurnStatus.Interrupted)
+          && !!evidence.discardedSteers?.length
+          && store.run(sessionId)?.status === RemoteRunStatus.Reconciling && store.isPriorDesktopDispatch(sessionId, binding.remoteRunId);
+        recovered = await recoverDesktopSteers(store, client, sessionId, binding, evidence, check, restoreDisposed);
+        if (recovered) continue; // Only a fresh terminal snapshot can release the original run.
+      }
       if (repairInterrupted && beforeApply && evidence.mayRepairInterruptedTurn === true) {
         repairInterrupted = false;
         if (await client.callOps<boolean>(DshOpsAction.RepairInterruptedRemoteTurn, {
           sessionId: binding.sessionKey, requestId: binding.runId,
+          ...(binding.localSteerIds?.length && store?.get(`runCommand:${sessionId}`) === null
+            ? { localSteerIds: binding.localSteerIds } : {}),
         }, AbortSignal.timeout(4_000), beforeApply) === true) {
           beforeApply();
           continue; // Re-read the committed native terminal and replay through the normal cursor.
@@ -306,6 +334,34 @@ export class DshRemoteTurnEvidence {
       if (proof.recoveredCompletedCua && proof.turn === evidence.turn && proof.hasActiveRun === false && canRecoverReset()
         && proof.status === DshRemoteTurnStatus.Succeeded) evidence = proof;
     }
+    // Keep the ordinary remote outcome unknown. Only the local recovery
+    // transaction can consume this additional, read-only proof of inactivity.
+    let idleChildrenConfirmed = false;
+    const canInspectChildren = () => {
+      const status = store?.run(sessionId)?.status;
+      // A completed stream needs no transcript replay and may have no replay guard.
+      return status === RemoteRunStatus.Running
+        ? cowork.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed
+        : !!beforeApply && (status === RemoteRunStatus.Reconciling || status === RemoteRunStatus.WaitingLocal);
+    };
+    if (repairInterrupted && store && !binding.localSteerIds?.length
+      && evidence.status === DshRemoteTurnStatus.Unknown && isIdleChildCandidate(evidence) && canInspectChildren()
+      && store.get(`desktopStop:${sessionId}`) === null
+      && store.get(`runCommand:${sessionId}`) === null && store.get(`inputFence:${sessionId}`) === null) {
+      const check = () => {
+        beforeApply?.();
+        const current = this.binding(sessionId, binding.runId);
+        if (this.getClient() !== client || this.getStore().remote !== store || current?.sessionKey !== binding.sessionKey
+          || current.remoteRunId !== binding.remoteRunId || current.localSteerIds?.length) throw new Error('Desktop binding changed');
+      };
+      check();
+      const proof = await client.callOps<Evidence & { idleChildrenConfirmed?: boolean }>(DshOpsAction.InspectDesktopTurn, {
+        sessionId: binding.sessionKey, requestId: binding.runId, confirmChildren: { turn: evidence.turn },
+      }, AbortSignal.timeout(4_000), check);
+      check();
+      idleChildrenConfirmed = proof.idleChildrenConfirmed === true && proof.status === DshRemoteTurnStatus.Interrupted
+        && proof.turn === evidence.turn && proof.hasActiveRun === false;
+    }
     const status = evidence.status === DshRemoteTurnStatus.Queued ? DshRemoteTurnStatus.Running : evidence.status;
     // An accepted turn can disappear with a damaged journal tail. Only a previous
     // desktop that explicitly recorded "before POST" can corroborate an absent request.
@@ -333,7 +389,9 @@ export class DshRemoteTurnEvidence {
       sessionKey: binding.sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: binding.runId,
       // A proven admission failure ends only the desktop dispatch. No native turn exists to replay.
       status: finalStatus,
+      ...(idleChildrenConfirmed ? { idleChildrenConfirmed } : {}),
       ...(typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
+      ...(evidence.activity ? { activity: evidence.activity } : {}),
       ...(unknownReason ? { unknownReason } : {}),
       ...(foreignSourceKinds?.length ? { foreignSourceKinds } : {}),
     };
@@ -356,7 +414,7 @@ export class DshRemoteTurnEvidence {
     const params = { sessionId: binding.sessionKey, requestId: binding.runId };
     const stillBound = () => {
       const current = this.binding(sessionId, binding.runId);
-      return current?.sessionKey === binding.sessionKey && current.remoteRunId === binding.remoteRunId;
+      return this.getClient() === client && current?.sessionKey === binding.sessionKey && current.remoteRunId === binding.remoteRunId;
     };
     const check = () => {
       signal.throwIfAborted();
@@ -371,7 +429,7 @@ export class DshRemoteTurnEvidence {
     // Inspect first, so a late recovery request never cancels a different input.
     const initial = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, params, signal);
     if (!stillBound()) return false;
-    if (initial.status === DshRemoteTurnStatus.Cancelled) return true;
+    if (initial.status === DshRemoteTurnStatus.Cancelled) return initial.hasActiveRun === false;
     if (initial.status !== DshRemoteTurnStatus.Queued && initial.status !== DshRemoteTurnStatus.Running) return false;
     let evidence = await cancel();
     let attemptedTurn = evidence.turn;
@@ -385,6 +443,6 @@ export class DshRemoteTurnEvidence {
         evidence = await cancel();
       }
     }
-    return stillBound() && evidence.status === DshRemoteTurnStatus.Cancelled;
+    return stillBound() && evidence.status === DshRemoteTurnStatus.Cancelled && evidence.hasActiveRun === false;
   }
 }

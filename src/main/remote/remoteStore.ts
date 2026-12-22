@@ -284,12 +284,12 @@ export class RemoteStore {
   private taskCreditsSourceVersion: string | undefined;
   private projectionIdentity: { key: string; environment: string; owner: RemoteOwner; deviceId: string } | null = null;
   private fileEnvironment: string | null = null;
-  private fileTerminalBoundary: ((sessionId: string, runId: string) => void) | null = null;
+  private fileTerminalBoundary: ((sessionId: string, runId: string, userStopped?: boolean) => void) | null = null;
   private artifactProjection: ((sessionId: string, messageId: string) => RemoteArtifactProjection[]) | null = null;
   private approvalLifecycle: { expire(now: number): void; close(sessionId: string, runId: string, status: string): void } | null = null;
   private advanceCheckpoint: (() => number) | null = null;
   private enabledOwner: RemoteOwner | null = null;
-  private wake: (urgent?: boolean) => void = () => undefined;
+  private wake: (urgent?: boolean, localId?: string) => void = () => undefined;
   private urgentReplyChange = false;
   private agentSummary: ((sessionId: string, owner: RemoteOwner) => RemoteAgentSummary | null) | null = null;
 
@@ -751,8 +751,11 @@ export class RemoteStore {
       DO UPDATE SET revision=excluded.revision,record_json=excluded.record_json WHERE excluded.revision>=remote_object_state.revision`)
       .run(sessionId, row.object_key, row.revision, stableJson(record));
   }
-  setWake(listener: (urgent?: boolean) => void): void { this.wake = listener; }
-  setFileTerminalBoundary(listener: (sessionId: string, runId: string) => void): void { this.fileTerminalBoundary = listener; }
+  setWake(listener: (urgent?: boolean, localId?: string) => void): void { this.wake = listener; }
+  hintLiveSession(localId: string): void {
+    this.afterCommit(() => this.wake(false, localId));
+  }
+  setFileTerminalBoundary(listener: NonNullable<RemoteStore['fileTerminalBoundary']>): void { this.fileTerminalBoundary = listener; }
   setFileEnvironment(environment: string): void { this.fileEnvironment = environment; }
   setArtifactProjectionResolver(resolver: NonNullable<RemoteStore['artifactProjection']>): void { this.artifactProjection = resolver; }
   markFilesDirty(sessionId: string): void {
@@ -1582,6 +1585,7 @@ export class RemoteStore {
       if (target) this.put(`syncRunTarget:${runId}`, target.targetId);
       this.put(`runCommand:${sessionId}`, commandId);
       this.put(`runPublished:${runId}`, commandId === null);
+      this.hintLiveSession(sessionId);
       this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
     });
@@ -1736,17 +1740,24 @@ export class RemoteStore {
         finishedAt: terminal.has(status) ? iso(Date.now()) : null,
         error: error ? remoteError(47019, 'EXECUTION_FAILED', error) : null });
       if (terminal.has(status)) {
-        this.put(`terminalCleanup:${sessionId}:${previous.runId}`, { sessionId, runId: previous.runId, status });
-        this.afterCommit(() => this.fileTerminalBoundary?.(sessionId, previous.runId));
+        // Stop intents can be removed in this transaction. Keep the decision local to file delivery.
+        // Malformed optional evidence must never roll back the terminal transition.
+        const userStopped = status === RemoteRunStatus.Cancelled && (previous.status === RemoteRunStatus.Cancelling
+          || !!this.db.prepare(`SELECT 1 FROM remote_state WHERE key IN (?,?)
+            AND CASE WHEN json_valid(value) THEN json_extract(value,'$.runId') END=? LIMIT 1`)
+            .get(`desktopStop:${sessionId}`, `pendingRunStop:${sessionId}`, previous.runId));
+        this.put(`terminalCleanup:${sessionId}:${previous.runId}`, { sessionId, runId: previous.runId, status, userStopped });
+        this.afterCommit(() => this.fileTerminalBoundary?.(sessionId, previous.runId, userStopped));
       }
       this.put(`runHistory:${sessionId}:${previous.runId}`, this.run(sessionId));
+      this.hintLiveSession(sessionId);
       this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
     });
   }
   private terminalCleanupCursor?: string;
   private retryTerminalCleanup(): void {
-    const page = this.scanEntries<{ sessionId: string; runId: string; status: string; after?: string }>(
+    const page = this.scanEntries<{ sessionId: string; runId: string; status: string; userStopped?: boolean; after?: string }>(
       'terminalCleanup:', { after: this.terminalCleanupCursor, limit: 8 });
     this.terminalCleanupCursor = page.nextCursor || undefined;
     for (const row of page.rows) {
@@ -1754,7 +1765,7 @@ export class RemoteStore {
       const work = row.value;
       if (!work || typeof work.sessionId !== 'string' || typeof work.runId !== 'string' || !terminal.has(work.status)) continue;
       try {
-        this.fileTerminalBoundary?.(work.sessionId, work.runId);
+        this.fileTerminalBoundary?.(work.sessionId, work.runId, work.userStopped);
         this.approvalLifecycle?.close(work.sessionId, work.runId, work.status);
         const approvals = this.scanEntries<Record<string, any>>(`approval:${work.sessionId}:`, { after: work.after, limit: 50 });
         this.transaction(() => {

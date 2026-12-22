@@ -60,6 +60,17 @@ class RemoteDeviceMenuTest {
         assertEquals(16, place(768, LayoutDirection.Ltr).y)
     }
 
+    @Test fun thinkingOptionsAlignSelectionWithRowAndStayInsideWindow() {
+        fun place(center: Int, rowTop: Int = 680, direction: LayoutDirection = LayoutDirection.Ltr) =
+            DeviceMenuPosition(circleInset = 5, margin = 16, selectionCenter = center).calculatePosition(
+                IntRect(20, rowTop, 370, rowTop + 56), IntSize(390, 844), direction, IntSize(240, 120))
+        assertEquals(IntOffset(130, 674), place(34))
+        assertEquals(IntOffset(130, 622), place(86))
+        assertEquals(IntOffset(20, 622), place(86, direction = LayoutDirection.Rtl))
+        assertEquals(708, place(34, rowTop = 775).y)
+        assertEquals(16, place(86, rowTop = 10).y)
+    }
+
     @Test fun insetWindowUsesActualSafeFrameOriginForBottomAnchor() {
         val placement = DeviceMenuPosition(13, 42) { IntRect(0, 132, 1080, 2274) }
         assertEquals(IntOffset(408, 1693), placement.calculatePosition(IntRect(922, 2116, 1038, 2232),

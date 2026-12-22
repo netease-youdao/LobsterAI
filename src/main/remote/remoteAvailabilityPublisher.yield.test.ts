@@ -5,7 +5,9 @@ import { RemoteDeletion } from '../../shared/remote/deletions';
 import { AvailabilityDeletion } from './remoteAvailabilityDeletion';
 import * as health from './remoteAvailabilityHealth';
 import { type AvailabilityContext, RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
+import { AvailabilityTurn } from './remoteAvailabilityScheduling';
 import { ReplyModelDisplayVersion } from './remoteAvailabilityStore';
+import { HistoryProtocol } from './remoteHistoryProtocol';
 import { RemoteStore } from './remoteStore';
 
 vi.mock('./remoteLogSink', () => ({ enqueueRemoteLog: vi.fn() }));
@@ -24,7 +26,8 @@ function fixture(messageCount = 17, sessionCount = 1) {
   let context: AvailabilityContext = { scope: 'target:1:personal:desktop', owner, deviceId: 'desktop', generation: '1', supported: true };
   let admitted = true;
   const request = vi.fn(async () => { throw new Error('An acknowledged scan must not send HTTP'); });
-  const publisher = new RemoteAvailabilityPublisher({ store, context: () => context, admitted: () => admitted, request });
+  const admission = vi.fn(() => admitted);
+  const publisher = new RemoteAvailabilityPublisher({ store, context: () => context, admitted: admission, request });
   cleanup.push(() => publisher.dispose());
   const initialContext = context;
   for (let session = 0; session < sessionCount; session++) {
@@ -45,11 +48,186 @@ function fixture(messageCount = 17, sessionCount = 1) {
   }
   const recorded = vi.spyOn(health, 'recordAvailabilityObjectHealth');
   const live = (): Promise<void> => (publisher as any).live(initialContext);
-  return { db, store, publisher, request, recorded, live, context: initialContext,
+  return { db, store, publisher, request, recorded, live, admission, context: initialContext,
     setContext: (value: AvailabilityContext) => { context = value; }, setAdmitted: (value: boolean) => { admitted = value; } };
 }
 
+describe('availability session admission', () => {
+  it('revisits the first page after a write between pages before allowing the whole publisher to idle', async () => {
+    vi.useFakeTimers();
+    const f = fixture(0, 33);
+    try {
+      f.context.recoveryCapabilities = [HistoryProtocol.RepairPaused];
+      f.setAdmitted(false);
+      f.publisher.start();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(f.admission).toHaveBeenCalledTimes(32 * 3);
+      f.db.prepare("UPDATE remote_session_revisions SET revision=revision+1 WHERE session_id='local-0'").run();
+      await vi.advanceTimersByTimeAsync(1000);
+      const lastPage = f.admission.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.admission.mock.calls.length - lastPage).toBe(32 * 3);
+      await vi.advanceTimersByTimeAsync(1000);
+      f.admission.mockClear();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.admission).not.toHaveBeenCalled();
+      expect(f.request).not.toHaveBeenCalled();
+    } finally {
+      f.publisher.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('charges the shared SQL page before any lane starts admission and only reads it once', async () => {
+    const f = fixture(0, 3);
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const internal = f.publisher as any;
+    const store = f.store;
+    const page = store.controlBindings.bind(store);
+    const reads = vi.spyOn(store, 'controlBindings').mockImplementation((...args) => {
+      clock += 9;
+      return page(...args);
+    });
+    const budget = new AvailabilityTurn();
+    const firstYield = new Promise<number>(resolve => setImmediate(() => resolve(f.admission.mock.calls.length)));
+    const work = [internal.controls(f.context, budget), internal.live(f.context, budget), internal.history(f.context, budget)];
+    expect(await firstYield).toBe(0);
+    await Promise.all(work);
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(f.admission).toHaveBeenCalledTimes(9);
+  });
+
+  it('counts excluded sessions against one budget even when all three lanes are ready', async () => {
+    const f = fixture(0, 6);
+    vi.spyOn(performance, 'now').mockReturnValue(0);
+    f.setAdmitted(false);
+    const internal = f.publisher as any, budget = new AvailabilityTurn();
+    const firstYield = new Promise<number>(resolve => setImmediate(() => resolve(f.admission.mock.calls.length)));
+    const work = [internal.controls(f.context, budget), internal.live(f.context, budget), internal.history(f.context, budget)];
+    expect(await firstYield).toBe(8);
+    await Promise.all(work);
+    expect(f.admission).toHaveBeenCalledTimes(18);
+  });
+
+  it.each(['controls', 'live', 'history'] as const)('skips a session frozen mid-scan in %s and revisits it after migration', async method => {
+    const f = fixture(0, 2);
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    f.admission.mockImplementationOnce(() => {
+      clock += 9;
+      return false;
+    });
+    const freeze = f.db.prepare("UPDATE remote_sync SET migration_frozen=? WHERE local_id='local-1'");
+    const session = vi.spyOn(f.publisher.ledger, 'session');
+    const scan = () => (f.publisher as any)[method](f.context);
+    const change = new Promise<void>(resolve => setImmediate(() => {
+      freeze.run(1);
+      resolve();
+    }));
+    await scan();
+    await change;
+    expect(session).not.toHaveBeenCalledWith(f.context.scope, 'local-1');
+    expect(f.request).not.toHaveBeenCalled();
+
+    freeze.run(0);
+    await scan();
+    expect(session).toHaveBeenCalledWith(f.context.scope, 'local-1');
+  });
+
+  it.each(['controls', 'live', 'history'] as const)('yields during %s even if every session is excluded', async method => {
+    const f = fixture(0, 17);
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    f.admission.mockImplementation(() => {
+      clock += 9;
+      return false;
+    });
+    const firstYield = new Promise<number>(resolve => setImmediate(() => resolve(f.admission.mock.calls.length)));
+    await (f.publisher as any)[method](f.context);
+    expect(await firstYield).toBe(1);
+    expect(f.admission).toHaveBeenCalledTimes(17);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+});
+
 describe('availability live scan cooperative turns', () => {
+  it('retains clean multi-page tails past a slow rotation, catches edits and bounds fallback age', async () => {
+    const f = fixture(2, 65);
+    f.context.recoveryCapabilities = [HistoryProtocol.RepairPaused];
+    const now = Date.now();
+    const time = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const rotate = async (): Promise<void> => {
+      for (let i = 0; i < 3; i++) await f.live();
+    };
+    await rotate();
+    expect(f.recorded).toHaveBeenCalledTimes(130);
+    f.recorded.mockClear();
+    time.mockReturnValue(now + 15_000);
+    await rotate();
+    expect(f.recorded).not.toHaveBeenCalled();
+    f.store.markFilesDirty('local-42');
+    await rotate();
+    expect(f.recorded.mock.calls.map(call => call[2])).toEqual(['local-42', 'local-42']);
+    f.recorded.mockClear();
+    time.mockReturnValue(now + 90_000);
+    await rotate();
+    expect(f.recorded).toHaveBeenCalledTimes(130);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it('coalesces the initial display writes without keeping a transaction open across yields', async () => {
+    const f = fixture(64);
+    vi.spyOn(performance, 'now').mockReturnValue(0);
+    const commits: number[] = [];
+    f.db.exec(`CREATE TABLE IF NOT EXISTS remote_availability_health_acks(
+      scope TEXT, session_id TEXT, object_key TEXT, revision INTEGER, representation TEXT,
+      PRIMARY KEY(scope,session_id,object_key))`);
+    const count = f.db.prepare('SELECT COUNT(*) FROM remote_availability_health_acks').pluck();
+    const transaction = f.db.transaction.bind(f.db);
+    const observe = vi.spyOn(f.db, 'transaction');
+    observe.mockImplementation(fn => transaction((...args: unknown[]) => {
+      const before = Number(count.get());
+      const result = fn(...args);
+      const writes = Number(count.get()) - before;
+      if (writes) commits.push(writes);
+      return result;
+    }));
+    const checkpoint = new Promise<void>(resolve => setImmediate(() => {
+      expect(f.db.inTransaction).toBe(false);
+      resolve();
+    }));
+    await f.live();
+    await checkpoint;
+    expect(commits.length).toBeLessThan(12);
+    expect(Math.max(...commits)).toBeLessThanOrEqual(8);
+    expect(count.get()).toBe(64);
+    commits.length = 0;
+    await f.live();
+    expect(commits).toEqual([]);
+  });
+
+  it('rechecks only the changed tail across twelve busy sessions and periodically verifies the rest', async () => {
+    const f = fixture(64, 12);
+    f.context.recoveryCapabilities = [HistoryProtocol.RepairPaused];
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    await f.live();
+    expect(f.recorded).toHaveBeenCalledTimes(768);
+    f.recorded.mockClear();
+    for (let i = 0; i < 8; i++) await f.live();
+    expect(f.recorded).not.toHaveBeenCalled();
+    f.store.markFilesDirty('local-6');
+    await f.live();
+    expect(f.recorded).toHaveBeenCalledTimes(64);
+    expect(f.recorded.mock.calls.every(call => call[2] === 'local-6')).toBe(true);
+    f.recorded.mockClear();
+    vi.mocked(Date.now).mockReturnValue(now + 10_001);
+    await f.live();
+    expect(f.recorded).toHaveBeenCalledTimes(768);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
   it('lets an event-loop callback run after eight objects and visits every unchanged ACK exactly once', async () => {
     const f = fixture(); vi.spyOn(performance, 'now').mockReturnValue(0);
     let atYield = 0;

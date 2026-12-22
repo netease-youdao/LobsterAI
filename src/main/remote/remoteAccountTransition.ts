@@ -6,6 +6,12 @@ export class RemoteAccountTransition {
   private barrier: Promise<void> = Promise.resolve();
   private generation = 0;
 
+  /** A snapshot stays invalid even if another account has already finished starting. */
+  capture(): () => boolean {
+    const generation = this.generation;
+    return () => generation === this.generation;
+  }
+
   run(action: (current: () => boolean) => Promise<void>): Promise<void> {
     const generation = ++this.generation;
     const operation = this.tail.then(async () => {

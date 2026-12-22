@@ -150,6 +150,7 @@ internal fun DrawerRecentTaskRow(
     failedUnread: Boolean = false,
     needsAttention: Boolean = false,
     source: TaskSource? = null,
+    scheduled: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = drawerPalette()
@@ -171,10 +172,19 @@ internal fun DrawerRecentTaskRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (session?.isForked == true) 6.dp else 12.dp),
         ) {
-            val iconTint = if (selected || source == null) colors.secondary else colors.tertiary
-            if (source != null) LobsterIcon(if (source == TaskSource.CLOUD) LobsterIconName.Cloud else LobsterIconName.Computer,
-                12.5.dp, tint = iconTint, contentDescription = L10n.source(source.label))
-            if (session?.isForked == true) SessionForkIcon(tint = iconTint)
+            if (scheduled) {
+                val tint = if (selected) colors.secondary else colors.tertiary
+                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                    if (source != null) LobsterIcon(LobsterIconName.Cloud, 15.dp, tint = tint,
+                        modifier = Modifier.align(Alignment.TopStart))
+                    LobsterIcon(LobsterIconName.ActivitySchedule, if (source == null) 16.dp else 11.dp, tint = tint,
+                        modifier = if (source == null) Modifier else Modifier.align(Alignment.BottomEnd)
+                            .background(if (selected) colors.selectedSurface else MaterialTheme.colorScheme.background, CircleShape),
+                        contentDescription = scheduleTitle)
+                }
+            } else if (source != null) LobsterIcon(if (source == TaskSource.CLOUD) LobsterIconName.Cloud else LobsterIconName.Computer,
+                12.5.dp, tint = if (selected) colors.secondary else colors.tertiary, contentDescription = L10n.source(source.label))
+            if (session?.isForked == true) SessionForkIcon(tint = if (selected || source == null) colors.secondary else colors.tertiary)
             Text(title,
                 modifier = Modifier.weight(1f),
                 color = colors.primary,

@@ -20,7 +20,9 @@ enum ProfileEntry: Equatable {
 }
 
 struct ProfileView: View {
+    @Environment(\.mobilePromotion) private var promotion
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -43,8 +45,16 @@ struct ProfileView: View {
     @State private var feedbackBackRequest = 0
     @State private var activeAlert: ProfileAlert?
     @State private var showLogoutConfirmation = false
+    // The session is detached immediately. Keep only the displayed account details until dismissal.
+    private struct LogoutPresentation {
+        let owner: String
+        let user: LoginUser
+        let content: ProfileContent
+        let isFree: Bool
+        let planName: String
+    }
+    @State private var pendingLogout: LogoutPresentation?
     @State private var showClearCacheConfirmation = false
-    @State private var isLoggingOut = false
     @State private var isThemeMenuPresented = false
     @State private var themeRowFrame: CGRect = .zero
     @State private var cacheBreakdown: ProfileCacheBreakdown?
@@ -59,7 +69,7 @@ struct ProfileView: View {
     private var rootPage: ProfilePage { entry.rootPage }
     private var page: ProfilePage { navigationPath.last ?? rootPage }
     private var cacheBytes: Int64? { cacheBreakdown?.total }
-    private var isModalPresented: Bool { showLogoutConfirmation || showClearCacheConfirmation }
+    private var isModalPresented: Bool { showLogoutConfirmation || pendingLogout != nil || showClearCacheConfirmation }
 
     init(viewModel: ProfileViewModel,
          loginClient: LoginClient,
@@ -119,7 +129,21 @@ struct ProfileView: View {
         .accessibilityHidden(isModalPresented)
         .overlay(
             Group {
-                if showLogoutConfirmation {
+                if let owner = pendingLogout?.owner {
+                    LobsterLoadingOverlay(message: L10n.text("profile.logout.progress"), style: .compact)
+                        .accessibilityIdentifier("profile.logout.progress")
+                        .onAppear {
+                            // Let SwiftUI commit the progress screen before detaching account observers.
+                            DispatchQueue.main.async {
+                                guard !loginClient.isLoggingOut, pendingLogout?.owner == owner else { return }
+                                guard loginClient.activeOwner == owner else {
+                                    pendingLogout = nil
+                                    return
+                                }
+                                logout()
+                            }
+                        }
+                } else if showLogoutConfirmation {
                     logoutConfirmation
                 } else if showClearCacheConfirmation {
                     clearCacheConfirmation
@@ -131,7 +155,7 @@ struct ProfileView: View {
             viewModel.setActionError(nil)
             if let user = loginClient.currentUser {
                 viewModel.refresh(for: user)
-                if subscription.entitlements == nil { subscription.refresh() }
+                if user.enterpriseID == nil, subscription.entitlements == nil { subscription.refresh() }
             }
             refreshCacheSummary()
         }
@@ -206,7 +230,7 @@ struct ProfileView: View {
         case .billing, .usage, .usageActivity:
             if let user = loginClient.currentUser {
                 if destination == .billing {
-                    BillingView(service: BillingService(user: user, client: loginClient)) {
+                    BillingView(service: BillingService(user: user, client: loginClient), purchases: subscription) {
                         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                             loginClient.login { continuation.resume(with: $0) }
                         }
@@ -220,6 +244,7 @@ struct ProfileView: View {
                         loginClient: loginClient,
                         initialBalanceText: viewModel.content.creditsBalance,
                         isFreeUser: isFreeUser,
+                        showsTrial: showsTrial,
                         onUpgrade: { navigate(to: .purchase) }
                     ) { balance in
                         viewModel.updateCreditsBalance(balance, for: user)
@@ -274,6 +299,9 @@ struct ProfileView: View {
         .contentShape(Rectangle())
     }
 
+    private var displayedUser: LoginUser? { pendingLogout?.user ?? loginClient.currentUser }
+    private var displayedContent: ProfileContent { pendingLogout?.content ?? viewModel.content }
+
     private var mineContent: some View {
         GeometryReader { viewport in
             let split = LobsterDuoLayout.usesColumns(
@@ -283,9 +311,17 @@ struct ProfileView: View {
                 ScrollView(showsIndicators: false) {
                     LobsterAdaptiveColumns(split: split, spacing: split ? 20 : 0) {
                         VStack(spacing: 16) {
-                            accountPlanCard
+                            if let id = displayedUser?.enterpriseID {
+                                if let team = displayedContent.team, team.identity.id == id {
+                                    teamAccountCard(team)
+                                } else if viewModel.isLoading {
+                                    ProgressView().padding()
+                                }
+                            } else {
+                                accountPlanCard
+                            }
 
-                            if let errorMessage = viewModel.errorMessage ?? subscription.entitlementError {
+                            if let errorMessage = viewModel.errorMessage ?? (displayedUser?.enterpriseID == nil ? subscription.entitlementError : nil) {
                                 ProfileErrorView(message: errorMessage, retry: reloadAccountContent)
                             }
                         }
@@ -303,8 +339,10 @@ struct ProfileView: View {
                             }
 
                             profileCard {
-                                menuRow(title: L10n.text("billing.title"), symbol: "doc.text", action: { navigate(to: .billing) })
-                                profileDivider()
+                                if displayedUser?.enterpriseID == nil {
+                                    menuRow(title: L10n.text("billing.title"), symbol: "doc.text", action: { navigate(to: .billing) })
+                                    profileDivider()
+                                }
                                 menuRow(title: L10n.text("profile.privacy.title"), symbol: "lock", action: { navigate(to: .privacy) })
                                 profileDivider()
                                 menuRow(title: L10n.text("help.title"), symbol: "questionmark.circle", action: { navigate(to: .help) })
@@ -448,21 +486,94 @@ struct ProfileView: View {
     }
 
     private var isFreeUser: Bool {
-        subscription.entitlements?.membership.active != true
+        pendingLogout?.isFree ?? (subscription.entitlements?.membership.active != true)
+    }
+
+    private var profileAccountName: some View {
+        let user = displayedUser
+        let name = user?.maskedDisplayName ?? displayedContent.identity.displayName
+        let phone = user?.phone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = user?.enterpriseID != nil && !phone.isEmpty
+            ? LoginUser.maskPhoneNumber(in: phone, knownPhone: phone) : name
+        return Text(displayName)
+            .lobsterFont(.navigationTitle)
+            .foregroundColor(LobsterTheme.Colors.titleText)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    @ViewBuilder private func teamAccountCard(_ team: TeamContext) -> some View {
+        let quota = team.memberQuota
+        let remaining = APIProfileContentProvider.formattedCredits(quota.remaining)
+        let limit = APIProfileContentProvider.formattedCredits(quota.limit)
+        profileCard {
+            VStack(alignment: .leading, spacing: 12) {
+                profileAccountName
+                HStack {
+                    Text(L10n.text("team.name"))
+                        .foregroundColor(LobsterTheme.Colors.secondaryText)
+                    Text(team.identity.name)
+                    Text(team.identity.roleTitle)
+                        .lobsterFont(size: 12, weight: .medium)
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .lobsterFont(size: 15, weight: .regular)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            profileDivider(inset: 18)
+            VStack(spacing: 12) {
+                HStack {
+                    Text(L10n.text("team.quota"))
+                    Spacer()
+                    Text(L10n.text("team.credits", remaining, limit)).monospacedDigit()
+                }
+                .lobsterFont(size: 15, weight: .medium)
+                ProgressView(value: quota.limit > 0 ? min(1, max(0, NSDecimalNumber(decimal: quota.remaining / quota.limit).doubleValue)) : 0)
+                    .tint(.blue)
+                    .accessibilityHidden(true)
+            }
+            .padding(18)
+        }
+        profileCard {
+            if let url = team.portalURL(.console) {
+                menuRow(title: L10n.text("team.console"), symbol: "building.2") { openURL(url) }
+                profileDivider()
+            }
+            if let url = team.portalURL(.usage) {
+                menuRow(title: L10n.text("team.usage"), symbol: "chart.bar") { openURL(url) }
+            }
+        }
+    }
+
+    private var showsTrial: Bool {
+        guard let user = loginClient.currentUser, user.enterpriseID == nil else { return false }
+        return subscription.trialOffer != nil || promotion.canPreviewTrial
+    }
+
+    private var planActionTitle: String {
+        if subscription.offers.contains(where: { $0.employeeRegularProduct != nil }) {
+            return L10n.text("iap.employee.label")
+        }
+        if let plan = subscription.offers.first(where: {
+            subscription.canApplyEmployeeRenewal($0.id) && !subscription.isDowngradeAwaitingSchedule($0.id)
+        }) {
+            if subscription.employeePriceEnding(plan.id) { return L10n.text("iap.employee.extend") }
+            if subscription.employeeTrialPending(plan.id) { return L10n.text("iap.employee.apply") }
+            return L10n.text("iap.employee.label")
+        }
+        return isFreeUser ? L10n.source("升级") : L10n.text("purchase.entry.title")
     }
 
     /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
     private var accountPlanCard: some View {
-        let displayName = loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName
-        return profileCard {
+        profileCard {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
-                        Text(displayName)
-                            .lobsterFont(size: 17, weight: .semibold)
-                            .foregroundColor(LobsterTheme.Colors.titleText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        profileAccountName
                         Text(profilePlanName)
                             .lobsterFont(size: 11.5, weight: .medium)
                             .foregroundColor(isFreeUser ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.accent)
@@ -477,7 +588,7 @@ struct ProfileView: View {
                             )
                             .lineLimit(1)
                     }
-                    if isFreeUser {
+                    if isFreeUser && !showsTrial {
                         Text(L10n.source("升级解锁更多积分与权益"))
                             .lobsterFont(.caption)
                             .foregroundColor(LobsterTheme.Colors.secondaryText)
@@ -492,7 +603,7 @@ struct ProfileView: View {
                     os_log("Profile purchase screen opened; source=plan_row", log: AppLog.renderer, type: .info)
                     navigate(to: .purchase)
                 } label: {
-                    Text(isFreeUser ? L10n.source("升级") : L10n.text("purchase.entry.title"))
+                    Text(planActionTitle)
                         .lobsterFont(size: 14, weight: .semibold)
                         .foregroundColor(
                             isFreeUser
@@ -535,7 +646,7 @@ struct ProfileView: View {
                         .lobsterFont(size: 15, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                     Spacer(minLength: 8)
-                    Text(viewModel.content.creditsBalance ?? "—")
+                    Text(displayedContent.creditsBalance ?? "—")
                         .lobsterFont(size: 14.5, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
                         .monospacedDigit()
@@ -550,6 +661,9 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
+            if showsTrial {
+                TrialEntryButton(placement: .settings)
+            }
         }
     }
 
@@ -573,6 +687,7 @@ struct ProfileView: View {
     }
 
     private var profilePlanName: String {
+        if let pendingLogout { return pendingLogout.planName }
         guard let membership = subscription.entitlements?.membership else { return "—" }
         guard membership.active else { return L10n.text("iap.membership.free") }
         return membership.localizedPlanName ?? "—"
@@ -580,7 +695,7 @@ struct ProfileView: View {
 
     private func reloadAccountContent() {
         viewModel.load()
-        subscription.refresh()
+        if loginClient.currentUser?.enterpriseID == nil { subscription.refresh() }
     }
 
     private func monochromeSymbolIcon(_ systemName: String) -> some View {
@@ -815,9 +930,7 @@ struct ProfileView: View {
             Button(action: { showLogoutConfirmation = true }) {
                 HStack(spacing: 14) {
                     monochromeSymbolIcon("rectangle.portrait.and.arrow.right")
-                    Text(isLoggingOut
-                        ? L10n.text("profile.logout.progress")
-                        : L10n.text("profile.logout.action"))
+                    Text(L10n.text("profile.logout.action"))
                         .lobsterFont(size: 15, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                     Spacer(minLength: 8)
@@ -835,7 +948,6 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
-            .disabled(isLoggingOut)
 
             if let errorMessage = viewModel.actionErrorMessage {
                 Text(errorMessage)
@@ -869,8 +981,10 @@ struct ProfileView: View {
                         showLogoutConfirmation = false
                     }
                     logoutDialogButton(L10n.text("profile.logout.action"), color: LobsterTheme.Colors.notification) {
+                        guard let owner = loginClient.activeOwner, let user = loginClient.currentUser else { return }
+                        pendingLogout = LogoutPresentation(owner: owner, user: user, content: viewModel.content,
+                                                           isFree: isFreeUser, planName: profilePlanName)
                         showLogoutConfirmation = false
-                        logout()
                     }
                 }
                 .padding(.top, 20)
@@ -953,6 +1067,13 @@ struct ProfileView: View {
                         .padding(.top, 2)
                 }
 
+                if loginClient.currentUser != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        privacySectionHeader(L10n.text("iap.refund.section"))
+                        profileCard { refundConsentRow }
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 8) {
                     privacySectionHeader(L10n.text("profile.privacy.analytics_section_title"))
 
@@ -1028,6 +1149,48 @@ struct ProfileView: View {
             return L10n.text("profile.permission.settings")
         @unknown default:
             return L10n.text("profile.permission.settings")
+        }
+    }
+
+    private var refundConsentRow: some View {
+        let session = subscription.refundSession
+        return VStack(alignment: .leading, spacing: 8) {
+            if let review = subscription.refundReview {
+                // Allow opting out before the first purchase as well as withdrawing later.
+                Toggle(isOn: Binding(get: { review.checkoutConsentSelected }, set: { allowed in
+                    guard allowed != review.checkoutConsentSelected else { return }
+                    let change = IAPRefundChange.consent(allowed: allowed, revision: review.consentRevision, entryPoint: .settings)
+                    Task { await subscription.updateRefund(change, session: session) }
+                })) {
+                    Text(L10n.text("iap.refund.settings_title"))
+                        .lobsterFont(size: 15, weight: .regular)
+                        .foregroundColor(LobsterTheme.Colors.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .lobsterSwitch()
+                .frame(minHeight: 44)
+                .disabled(subscription.updatingRefund || subscription.purchaseInProgress)
+                .accessibilityIdentifier("profile.refund.consent")
+            } else if let error = subscription.refundError {
+                HStack {
+                    Text(error).lobsterFont(.caption)
+                    Spacer()
+                    Button(L10n.text("common.retry")) { Task { await subscription.updateRefund(session: session) } }
+                        .lobsterFont(.secondaryBody).frame(minHeight: 44)
+                }
+            } else {
+                LobsterActivityIndicator().frame(maxWidth: .infinity, minHeight: 44)
+            }
+            Text(L10n.text("iap.refund.privacy"))
+                .lobsterFont(.caption)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .task(id: session) { await subscription.updateRefund(session: session) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task { await subscription.updateRefund(session: session) }
         }
     }
 
@@ -1318,7 +1481,10 @@ struct ProfileView: View {
             }
             .lobsterFont(.emphasis)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                colorScheme == .light ? LobsterTheme.Colors.switchOn.opacity(0.12) : LobsterTheme.Colors.secondarySurface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
         }
         .buttonStyle(HomeRecentTaskButtonStyle())
     }
@@ -1374,11 +1540,9 @@ struct ProfileView: View {
     }
 
     private func logout() {
-        guard !isLoggingOut else { return }
-        isLoggingOut = true
         viewModel.setActionError(nil)
         loginClient.logout { result in
-            isLoggingOut = false
+            pendingLogout = nil
             switch result {
             case .success:
                 close()

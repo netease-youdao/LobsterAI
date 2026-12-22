@@ -11,6 +11,8 @@ import type { RemoteRun } from './remoteStore';
 import { remoteLogMessage } from './remoteSyncLog';
 
 const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted]);
+const RECONCILE_BACKOFF_MS = [0, 1000, 3000, 10000, 30000, 60000] as const;
+const RECONCILE_FLAP_RESET_MS = 5 * 60_000;
 const sameActor = (a: RemoteOwner | null, b: RemoteOwner | null): boolean => a === null ? b === null : sameOwner(a, b);
 const stopKey = (id: string): string => `pendingRunStop:${id}`;
 interface StopIntent { runId: string; owner: RemoteOwner | null; targetId: string | null }
@@ -29,6 +31,8 @@ export class RemoteRunRecovery {
   private stopped = false;
   private work: Promise<void> | null = null;
   private requested = false;
+  private reconcileDelay: number | null = null;
+  private readonly reconcileFlaps = new Map<string, { count: number; at: number }>();
   private readonly stops = new Map<string, { runId: string; work: Promise<boolean> }>();
 
   constructor(private readonly store: CoworkStore, private readonly runtime: CoworkRuntime, private readonly options: Options) {}
@@ -60,6 +64,7 @@ export class RemoteRunRecovery {
   private confirmStop(id: string, timeoutMs?: number): Promise<boolean> {
     const intent = this.intent(id);
     if (!intent) return Promise.resolve(false);
+    if (this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId === intent.runId) return Promise.resolve(false);
     const pending = this.stops.get(id);
     if (pending) return pending.runId === intent.runId ? pending.work : Promise.resolve(false);
     const generation = this.options.generation();
@@ -69,6 +74,7 @@ export class RemoteRunRecovery {
     const current = (): boolean => generation === this.options.generation()
       && sameActor(intent.owner, this.options.owner()) && intent.targetId === this.options.targetId()
       && this.store.remote.run(id)?.runId === intent.runId
+      && this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId !== intent.runId
       && payloadHash(this.store.remote.get(stopKey(id))) === payloadHash(intent)
       && binding === payloadHash(this.store.remote.get(`gatewayRun:${id}`))
       && guard === this.store.remote.deletionGuard(id).version;
@@ -108,10 +114,41 @@ export class RemoteRunRecovery {
   /** Called after ordinary handshake AND account recovery activation. */
   gatewayReady(): void {
     if (this.stopped) return;
+    this.reconcileFlaps.clear();
+    this.reconcileDelay = null;
     this.requested = true;
     if (this.work) return;
     if (this.timer) clearTimeout(this.timer);
     this.schedule(0, 0);
+  }
+
+  /** Bounded reconciliation trigger for runtime observation loss; never resets flap backoff indefinitely. */
+  requestReconciliation(id?: string): void {
+    if (this.stopped) return;
+    const runId = id ? this.store.remote.run(id)?.runId ?? '' : '';
+    const key = `${id ?? ''}:${runId}`;
+    const now = Date.now();
+    const previous = this.reconcileFlaps.get(key);
+    const count = previous && now - previous.at < RECONCILE_FLAP_RESET_MS ? previous.count + 1 : 1;
+    if (this.reconcileFlaps.size >= 256 && !this.reconcileFlaps.has(key)) {
+      this.reconcileFlaps.delete(this.reconcileFlaps.keys().next().value!);
+    }
+    this.reconcileFlaps.set(key, { count, at: now });
+    if (count > RECONCILE_BACKOFF_MS.length) {
+      if (count === RECONCILE_BACKOFF_MS.length + 1) {
+        remoteLogMessage('warn', '[RemoteRunRecovery] Paused rapid reconciliation loop', {
+          sessionId: id ?? null, runId: runId || null, attempts: count,
+        });
+      }
+      return;
+    }
+    const delay = RECONCILE_BACKOFF_MS[count - 1];
+    if (this.work) {
+      this.reconcileDelay = this.reconcileDelay === null ? delay : Math.max(this.reconcileDelay, delay);
+      return;
+    }
+    if (this.timer) return;
+    this.schedule(delay, 0);
   }
 
   private schedule(delay: number, attempt: number): void {
@@ -120,6 +157,7 @@ export class RemoteRunRecovery {
       this.timer = null;
       if (!this.options.canRecover()) return;
       this.requested = false;
+      this.reconcileDelay = null;
       this.work = this.recover().catch(error => {
         console.warn('[RemoteRunRecovery] Recovery deferred:', error);
         return true;
@@ -127,7 +165,11 @@ export class RemoteRunRecovery {
         this.work = null;
         if (this.stopped) return;
         if (this.requested) this.schedule(1000, attempt);
-        else if (pending && attempt < 3) this.schedule([1000, 3000, 10000][attempt], attempt + 1);
+        else if (this.reconcileDelay !== null) {
+          const nextDelay = this.reconcileDelay;
+          this.reconcileDelay = null;
+          this.schedule(nextDelay, Math.min(attempt + 1, 3));
+        } else if (pending && attempt < 3) this.schedule([1000, 3000, 10000][attempt], attempt + 1);
       });
     }, delay);
     this.timer.unref?.();
@@ -173,8 +215,12 @@ export class RemoteRunRecovery {
         if (run.status !== RemoteRunStatus.Reconciling && !intent) continue;
         visited.add(id);
         try {
+          let desktopStopRequested: boolean | null = null;
+          try {
+            desktopStopRequested = this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId === run.runId;
+          } catch { /* Malformed diagnostic state must not prevent reconciliation. */ }
           remoteLogMessage('debug', '[RemoteRunRecovery] Recovering run after Gateway readiness', {
-            sessionId: id, runId: run.runId, stopRequested: !!intent,
+            sessionId: id, runId: run.runId, stopRequested: !!intent, desktopStopRequested,
           });
           await this.options.reconcile(id);
           if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;

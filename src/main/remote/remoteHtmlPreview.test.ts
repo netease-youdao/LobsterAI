@@ -106,3 +106,111 @@ it.each(['../other.js', 'memory/private.js', 'module.wasm', 'https://elsewhere.i
     expect(result.bundle).toBeUndefined();
     expect(result.watch.names).toEqual(['app.js']);
   });
+
+it('keeps local styles, scripts and images when fonts are remote and a picture is missing', async () => {
+  const html = '<link rel="stylesheet" href="css/site.css"><img src="missing.jpg"><img src="cake.png"><script src="cart.js"></script>';
+  const f = await fixture(html, {
+    'css/site.css': '@import "https://fonts.invalid/font.css"; body{color:red;background:url(../cake.png)}',
+    'cake.png': 'cake', 'cart.js': 'cart()', 'private.json': 'private',
+  });
+  const result = await f.capture();
+  const archive = unzipSync(await fs.promises.readFile(result.bundle!.path));
+  expect(Object.keys(archive).sort()).toEqual(['cake.png', 'cart.js', 'css/site.css', 'sample.html']);
+  expect(Buffer.from(archive['sample.html']).toString()).toBe(html);
+  await f.write('missing.jpg', 'new');
+  expect(await htmlWatchSignature(f.entry, result.watch.names)).not.toBe(result.watch.signature);
+});
+
+it.each([950, 750])('keeps styles when an image of %i bytes exceeds the expanded or ZIP budget', async size => {
+  const f = await fixture('<img src="cake.png"><link rel="stylesheet" href="site.css">', {
+    'cake.png': 'x'.repeat(size), 'site.css': 'body{color:red}'.repeat(10),
+  });
+  const result = await f.capture({ ...policy, types: [{ ...policy.types[0], maxFileBytes: '1050' }] });
+  expect(Object.keys(unzipSync(await fs.promises.readFile(result.bundle!.path))).sort()).toEqual(['sample.html', 'site.css']);
+});
+
+it.each(['missing.js', '../other.js', 'memory/private.js', 'https://elsewhere.invalid/app.js'])(
+  'does not publish a partial application when a script is unavailable (%s)', async script => {
+    const f = await fixture(`<link rel="stylesheet" href="site.css"><script src="${script}"></script>`, {
+      'site.css': 'body{}', 'memory/private.js': 'private',
+    });
+    expect((await f.capture()).bundle).toBeUndefined();
+  });
+
+it.each([850, 600])('preserves imports and scripts before a %i byte image under tight limits', async size => {
+  const f = await fixture('<img src="big.jpg"><link rel="stylesheet" href="site.css"><script src="cart.js"></script>', {
+    'site.css': '@import "base.css";', 'base.css': 'body{color:red}'.repeat(8), 'cart.js': 'cart()', 'big.jpg': 'x'.repeat(size),
+  });
+  const result = await f.capture({ ...policy, types: [{ ...policy.types[0], maxFileBytes: '1050' }] });
+  expect(Object.keys(unzipSync(await fs.promises.readFile(result.bundle!.path))).sort())
+    .toEqual(['base.css', 'cart.js', 'sample.html', 'site.css']);
+});
+
+it('does not follow a linked image or bypass a disabled bundle policy', async () => {
+  const f = await fixture('<link rel="stylesheet" href="site.css"><img src="logo.png">', { 'site.css': 'body{}' });
+  const outside = path.join(f.dir, 'outside.png');
+  await fs.promises.writeFile(outside, 'private');
+  await fs.promises.symlink(outside, path.join(f.workspace, 'logo.png'));
+  const result = await f.capture();
+  expect(Object.keys(unzipSync(await fs.promises.readFile(result.bundle!.path))).sort()).toEqual(['sample.html', 'site.css']);
+  const disabled = await f.capture({ ...policy, features: { ...policy.features, htmlPreviewBundle: false } });
+  expect(disabled.bundle).toBeUndefined();
+  expect(disabled.watch.names).toEqual([]);
+});
+
+it('retains the original-only fallback for a missing image without a local stylesheet', async () => {
+  const f = await fixture('<script src="app.js"></script><img src="missing.png">', { 'app.js': 'ready()' });
+  expect((await f.capture()).bundle).toBeUndefined();
+});
+
+it('keeps CSS and JS with extensionless external stylesheets, fonts and images', async () => {
+  const html = '<link rel="stylesheet" href="site.css"><link rel="stylesheet" href="https://fonts.invalid/css2?family=Inter">'
+    + '<img src="//images.invalid/photo?id=1"><script src="cart.js"></script>';
+  const f = await fixture(html, {
+    'site.css': '@import "https://fonts.invalid/css?family=Title"; body{background:url(https://images.invalid/cover)}',
+    'cart.js': 'document.title="JS PASS"',
+  });
+  const result = await f.capture();
+  expect(result.watch.names).toEqual(['cart.js', 'site.css']);
+  const archive = unzipSync(await fs.promises.readFile(result.bundle!.path));
+  expect(Object.keys(archive).sort()).toEqual(['cart.js', 'sample.html', 'site.css']);
+  expect(Buffer.from(archive['sample.html']).toString()).toBe(html);
+});
+
+it('does not treat an external script as a stylesheet based on its suffix', async () => {
+  const f = await fixture('<link rel="stylesheet" href="site.css"><script src="https://cdn.invalid/app.css"></script>', {
+    'site.css': 'body{}',
+  });
+  expect((await f.capture()).bundle).toBeUndefined();
+});
+
+it('keeps srcset URL commas inside data and CDN URLs without collecting unrelated files', async () => {
+  const f = await fixture('<link rel="stylesheet" href="site.css">'
+    + '<picture><source srcset="data:image/png;base64,AAAA 1x, large.png 2x">'
+    + '<img srcset="https://images.invalid/resize,private.json 1x, small.png 2x"></picture>', {
+    'site.css': 'body{}', 'large.png': 'large', 'small.png': 'small', 'private.json': 'unrelated',
+  });
+  const result = await f.capture();
+  expect(result.watch.names).toEqual(['large.png', 'site.css', 'small.png']);
+  expect(Object.keys(unzipSync(await fs.promises.readFile(result.bundle!.path))).sort())
+    .toEqual(['large.png', 'sample.html', 'site.css', 'small.png']);
+});
+
+it('resolves quoted CSS filenames with parentheses and ignores commented-out imports', async () => {
+  const f = await fixture('<link rel="stylesheet" href="styles/site.css?v=2">', {
+    'styles/site.css': '/* @import "old.css"; */ body{background:url("../cake (1).png?v=1#photo")}',
+    'cake (1).png': 'picture', 'styles/old.css': 'unused',
+  });
+  const result = await f.capture();
+  expect(result.watch.names).toEqual(['cake (1).png', 'styles/site.css']);
+  expect(Object.keys(unzipSync(await fs.promises.readFile(result.bundle!.path))).sort())
+    .toEqual(['cake (1).png', 'sample.html', 'styles/site.css']);
+});
+
+it('keeps local images and scripts for inline-styled pages with a hosted font', async () => {
+  const f = await fixture('<style>@import "https://fonts.invalid/css2?family=Display";body{color:red}</style>'
+    + '<img src="logo.png"><script src="app.js"></script>', { 'logo.png': 'logo', 'app.js': 'ready()' });
+  const result = await f.capture();
+  expect(Object.keys(unzipSync(await fs.promises.readFile(result.bundle!.path))).sort())
+    .toEqual(['app.js', 'logo.png', 'sample.html']);
+});

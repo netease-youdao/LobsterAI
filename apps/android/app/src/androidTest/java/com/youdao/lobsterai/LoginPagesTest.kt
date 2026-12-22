@@ -27,7 +27,7 @@ class LoginPagesTest {
         val previousLanguage = AppLanguage.resolve(listOf(L10n.languageTag))
         L10n.configure(AppLanguage.SIMPLIFIED_CHINESE)
         try {
-            for (dark in listOf(false, true)) for (page in 0..4) {
+            for (dark in listOf(false, true)) for (page in 0..8) {
                 val configuration = Configuration(target.resources.configuration).apply {
                     uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
                         if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
@@ -47,6 +47,9 @@ class LoginPagesTest {
                                                 LoginSmsDialog(requireNotNull(com.youdao.lobsterai.auth.AuthSmsRequired.create("12345", "VERIFY")),
                                                     false, "尚未确认收到您发送的短信，请确认发送成功后稍候重试。", {}, {})
                                             }
+                                            in 5..8 -> WorkspacePicker(WorkspaceStage.entries[page - 5],
+                                                listOf(WorkspaceTeam(1, "设计团队", false), WorkspaceTeam(2, "研发团队", true)),
+                                                AppLanguage.SIMPLIFIED_CHINESE, {}, {}, {})
                                             else -> LoginPhonePage("13800000000", true, null, {}, {}, {})
                                         }
                                     }

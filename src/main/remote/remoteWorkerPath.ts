@@ -11,6 +11,7 @@ export const RemoteWorkerFile = {
   DisplaySupervisor: 'remoteDisplaySupervisorWorker.js',
   ProcessSupervisor: 'remoteProcessSupervisorWorker.cjs',
   SecurityJournal: 'remoteSecurityJournalWorker.js',
+  OsCryptKeyBackup: 'remoteOsCryptKeyBackupWorker.js',
   ImportSnapshot: 'remoteImportSnapshotWorker.js',
   HistoryGuard: 'remoteHistoryGuardWorker.cjs',
 } as const;

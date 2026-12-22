@@ -14,6 +14,8 @@ export const RemoteSettingsError = {
   AccountChanged: 'remoteAccountChanged',
   AccountNotReady: 'remoteAccountNotReady',
   CloudSyncRequired: 'remoteCloudSyncRequired',
+  ActiveWorkloads: 'remoteResetIdentityActiveWorkloads',
+  IdentityProbeIncomplete: 'remoteResetIdentityProbeIncomplete',
 } as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
 export const REMOTE_PROTOCOL_VERSION = 1;
@@ -180,7 +182,7 @@ export interface RemoteSettingsState {
   accessRequests: Array<{ requestId: string; mobileDevice: { deviceId: string; name: string; platform: string }; permissions: string[]; expiresAt?: string }>;
 }
 export interface RemoteConfigureRequest {
-  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retryFiles?: boolean; retrySessionId?: string;
+  expectedAccountEpoch?: string; reregister?: boolean; resetIdentity?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retryFiles?: boolean; retrySessionId?: string;
   enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
   name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
 }

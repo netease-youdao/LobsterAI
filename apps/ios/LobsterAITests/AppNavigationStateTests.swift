@@ -1,6 +1,70 @@
 import XCTest
 
 final class AppNavigationStateTests: XCTestCase {
+    func testScheduleAgentDraftKeepsMessageAndIdentityIndependentOfTheHomeDraft() {
+        let identity = UUID()
+        let home = "每日 08:00 整理新闻\n只保留前 3 条"
+        var tagged = ScheduleAgentDraft(identity: identity, text: home, prefix: "schedule:\n")
+        XCTAssertEqual(tagged.request(for: identity), "schedule:\n" + home)
+        XCTAssertNil(tagged.request(for: UUID()))
+        tagged.text += "，每条附链接"
+        XCTAssertEqual(tagged.request(for: identity), "schedule:\n" + home + "，每条附链接")
+        XCTAssertEqual(home, "每日 08:00 整理新闻\n只保留前 3 条")
+        tagged.text = " \n "
+        XCTAssertNil(tagged.request(for: identity))
+    }
+
+    func testCloudAgentTimeZoneRequiresScheduleCapabilityAndSurvivesPendingTurnEncoding() throws {
+        func capabilities(_ schedule: Bool, _ tools: Bool?) throws -> CloudCapabilities {
+            let policy = tools.map { "\"supportsAgentTools\":\($0)" } ?? ""
+            let document = """
+            {"protocolVersions":[1],"environmentId":"test","admission":{"available":true},
+             "features":{"scheduledTasks":\(schedule)},"schedulePolicy":{\(policy)}}
+            """
+            return try JSONDecoder().decode(CloudCapabilities.self, from: Data(document.utf8))
+        }
+        let enabled = try capabilities(true, true)
+        let shanghai = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let zone = enabled.scheduleTimeZone(shanghai)
+        XCTAssertEqual(zone, "Asia/Shanghai")
+        XCTAssertEqual(enabled.scheduleTimeZone(ScheduleDraft.gmt), "UTC")
+        XCTAssertNil(try capabilities(false, true).scheduleTimeZone(shanghai))
+        XCTAssertNil(try capabilities(true, false).scheduleTimeZone(shanghai))
+        XCTAssertNil(try capabilities(true, nil).scheduleTimeZone(shanghai))
+        let tagged = CloudInput(text: "schedule", assets: [], preferredSkills: nil, scheduleTimeZone: zone)
+        let data = try JSONEncoder().encode(tagged)
+        XCTAssertEqual(try JSONDecoder().decode(CloudInput.self, from: data).scheduleTimeZone, zone)
+        let legacy = try JSONDecoder().decode(CloudInput.self, from: Data(#"{"text":"plain","assets":[]}"#.utf8))
+        let oldBody = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String:Any])
+        XCTAssertNil(oldBody["scheduleTimeZone"])
+    }
+
+    func testScheduleCardStartsOneDetailRouteAndDiscardsItWhenLeaving() {
+        var state = AppNavigationState()
+        let identity = UUID()
+        state.select(.conversation(.drawer))
+        state.showScheduleDetail("sch", identity: identity)
+        XCTAssertEqual(state.destination, .schedules)
+        XCTAssertEqual(state.pendingScheduleDetail, .init(id: "sch", identity: identity))
+        XCTAssertNil(state.scheduleReturn)
+        state.select(.home)
+        state.select(.schedules)
+        XCTAssertNil(state.pendingScheduleDetail)
+    }
+
+    func testScheduleReturnRestoresSourceAndBlocksConversationDrawer() {
+        var state = AppNavigationState()
+        state.select(.schedules)
+        let origin = AppNavigationState.ScheduleReturn(occurrenceID: "occ", runID: "run", detailID: nil, results: true)
+        state.select(.conversation(.schedule(origin)))
+        XCTAssertTrue(state.showsSchedules)
+        XCTAssertEqual(state.scheduleReturn, origin)
+        XCTAssertFalse(state.allowsDrawerOpening)
+        state.conversationClosed()
+        XCTAssertEqual(state.destination, .schedules)
+        XCTAssertTrue(state.allowsDrawerOpening)
+    }
+
     func testSearchKeepsOnlyItsSourceVisibleThroughDetailRoundTrip() {
         for origin: AppNavigationState.Destination in [.home, .devices, .history, .conversation(.drawer)] {
             var state = AppNavigationState()

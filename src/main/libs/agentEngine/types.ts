@@ -282,6 +282,8 @@ export interface CoworkSessionRecoverySnapshot {
   sessionKey: string;
   runId?: string;
   hasActiveRun?: boolean;
+  idleChildrenConfirmed?: boolean;
+  activity?: { nextStep?: number; nextTurn?: number; linkedSteps?: number; children?: number; agentRunning?: boolean };
   status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
   unknownReason?: DshRemoteTurnUnknownReason;
   foreignSourceKinds?: string[];
@@ -325,7 +327,7 @@ export interface CoworkRuntime {
   hydrateSessionModes?(sessionId: string, checkAccess?: () => void): Promise<CoworkSessionModesSnapshot>;
   getKnownPlanState?(sessionId: string): CoworkPlanState | null;
   patchRemoteSession?(sessionId: string, patch: OpenClawSessionPatch, beforeDispatch: (proof?: CoworkModelOperationProof) => void, operationId: string, check: () => void, localWhenUnbound?: boolean): Promise<CoworkSessionPatchResult | void>;
-  queryModelOperation?(sessionId: string, operationId: string, proof: CoworkModelOperationProof): Promise<boolean | { matched: true; reasoningFallback: true } | typeof import('../../../shared/remote/input').RemoteInputOperationPhase.KnownNotApplied>;
+  queryModelOperation?(sessionId: string, operationId: string, proof: CoworkModelOperationProof, confirmNotReceived?: boolean): Promise<boolean | { matched: true; reasoningFallback: true } | typeof import('../../../shared/remote/input').RemoteInputOperationPhase.KnownNotApplied>;
   patchSession?(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult | void>;
   setSessionPermissionPreset?(preset: DshPermissionPreset, sessionId: string, checkAccess?: () => void, remoteOnly?: boolean): Promise<void>;
   getRecoveryGatewayBootId?(): string;

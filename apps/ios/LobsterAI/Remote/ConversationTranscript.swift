@@ -170,6 +170,11 @@ struct ConversationTranscript<Rows: View>: View {
     var spinnerGraceDelay: TimeInterval = 0
     var loadingMessage: String? = nil
     var onInitialReveal: (() -> Void)? = nil
+    var startsInHistory = false
+    var initialEntryID: String?
+    var onHistoryInteraction: (() -> Void)?
+    var onReturnToLatest: (() -> Void)?
+    @State private var resolvedEntry = false
     @ViewBuilder let rows: () -> Rows
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -198,6 +203,10 @@ struct ConversationTranscript<Rows: View>: View {
         spinnerGraceDelay: TimeInterval = 0,
         loadingMessage: String? = nil,
         onInitialReveal: (() -> Void)? = nil,
+        startsInHistory: Bool = false,
+        initialEntryID: String? = nil,
+        onHistoryInteraction: (() -> Void)? = nil,
+        onReturnToLatest: (() -> Void)? = nil,
         @ViewBuilder rows: @escaping () -> Rows
     ) {
         self.snapshotToken = snapshotToken
@@ -215,6 +224,10 @@ struct ConversationTranscript<Rows: View>: View {
         self.spinnerGraceDelay = spinnerGraceDelay
         self.loadingMessage = loadingMessage
         self.onInitialReveal = onInitialReveal
+        self.startsInHistory = startsInHistory
+        self.initialEntryID = initialEntryID
+        self.onHistoryInteraction = onHistoryInteraction
+        self.onReturnToLatest = onReturnToLatest
         self.rows = rows
         _isRevealed = State(initialValue: !waitsForInitialReveal)
     }
@@ -232,7 +245,11 @@ struct ConversationTranscript<Rows: View>: View {
                     loadHistory: beginHistoryLoad, readingHistoryChanged: { reading in
                         isReadingHistory = reading
                         if reading { generation &+= 1 }
-                    }, scrollInteraction: interaction, verticalDragBegan: dismissConversationKeyboard,
+                    }, scrollInteraction: interaction, verticalDragBegan: {
+                        if startsInHistory { resolvedEntry = true; onHistoryInteraction?() }
+                        dismissConversationKeyboard()
+                    },
+                    startsInHistory: startsInHistory,
                     isRevealed: isRevealed,
                     onInitialPositionReady: { revealCoordinator.markPositionAnchored() },
                     onInitialLayoutMutated: { revealCoordinator.markLayoutMutated() }
@@ -269,13 +286,18 @@ struct ConversationTranscript<Rows: View>: View {
                     }
                 }
                 .onAppear {
-                    scheduleBottomLayout()
+                    if startsInHistory { locateInitialEntry(proxy) }
+                    else { scheduleBottomLayout() }
                     revealCoordinator.start(waitsForInitialReveal: waitsForInitialReveal) {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                             isRevealed = true
                         }
                         onInitialReveal?()
                     }
+                }
+                .onChange(of: initialEntryID) { _ in locateInitialEntry(proxy) }
+                .onChange(of: startsInHistory) { searching in
+                    if !searching { returnToLatest() }
                 }
                 .onChange(of: snapshotToken) { _ in scheduleBottomLayout() }
                 .onChange(of: layoutRevision) { _ in scheduleBottomLayout() }
@@ -309,7 +331,7 @@ struct ConversationTranscript<Rows: View>: View {
         if #available(iOS 18.0, *) {
             List(content: rows)
                 .listStyle(.plain)
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(startsInHistory ? .top : .bottom, for: .initialOffset)
         } else {
             List(content: rows)
                 .listStyle(.plain)
@@ -324,8 +346,28 @@ struct ConversationTranscript<Rows: View>: View {
         return true
     }
 
+    private func locateInitialEntry(_ proxy: ScrollViewProxy) {
+        guard startsInHistory, !resolvedEntry, let id = initialEntryID else { return }
+        let stamp = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            guard generation == stamp, !resolvedEntry else { return }
+            resolvedEntry = true
+            isReadingHistory = true
+            proxy.scrollTo(id, anchor: .top)
+            revealCoordinator.markPositionAnchored()
+        }
+    }
+
+    private func returnToLatest() {
+        resolvedEntry = true
+        generation &+= 1
+        historyAnchor = nil
+        isReadingHistory = false
+        scrollToBottomRequest &+= 1
+    }
+
     private func scheduleBottomLayout() {
-        guard !isReadingHistory, !isLoadingHistory else { return }
+        guard !startsInHistory, !isReadingHistory, !isLoadingHistory else { return }
         generation &+= 1
         let stamp = generation
         // Give List time to apply its diff before asking UIKit to clamp the offset.
@@ -354,10 +396,8 @@ struct ConversationTranscript<Rows: View>: View {
     private var returnToBottomButton: some View {
         Button {
             LobsterHaptics.play(.selectionChanged)
-            generation &+= 1
-            historyAnchor = nil
-            isReadingHistory = false
-            scrollToBottomRequest &+= 1
+            if startsInHistory, let onReturnToLatest { onReturnToLatest() }
+            else { returnToLatest() }
         } label: {
             returnToBottomChrome {
                 Image(systemName: "arrow.down")
@@ -1454,6 +1494,7 @@ private struct ConversationArtifactReader: View {
 
     @State private var showsSource = false
     @State private var spreadsheetFailed = false
+    @State private var presentationFailed = false
     @State private var textPage: TextPreviewPage?
     @State private var pageIndex = 0
     @State private var textLoadFailed = false
@@ -1646,8 +1687,10 @@ private struct ConversationArtifactReader: View {
                 textPreview
             } else if let spreadsheet, !spreadsheetFailed {
                 SpreadsheetPreview(url: item.url, format: spreadsheet) { spreadsheetFailed = true }
+            } else if !presentationFailed, PPTXPreview.supports(item.url, fileExtension: descriptor.fileExtension) {
+                PPTXPreview(url: item.url) { presentationFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
-                RemoteQuickLookPreview(url: item.url)
+                RemoteQuickLookPreview(url: item.url, title: item.name)
             } else {
                 unsupportedExportView
             }

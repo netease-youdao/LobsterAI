@@ -26,7 +26,14 @@ import {
   DshSkillInstallAction,
 } from '../../../shared/dshEngine/hostConstants';
 import { t } from '../../i18n';
-import { readPopoScheduleDelivery, type ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
+import {
+  type ActiveImScheduleDelivery,
+  formatScheduleCreateDeliveryNote,
+  formatScheduleDeliverySummary,
+  type ResolveActiveImScheduleDelivery,
+  resolveScheduleToolDelivery,
+} from '../../im/imScheduledDelivery';
+import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import { type LobsterMemoryService, WorkspaceFileName } from '../../memory/lobsterMemoryService';
 import {
   appendProjectTag,
@@ -330,7 +337,8 @@ function formatScheduledTaskLine(task: ScheduledTask): string {
     : undefined;
   const preview = promptText.replace(/\s+/g, ' ').trim().slice(0, 80);
   const cwdPart = workingDirectory ? ` | 目录: ${workingDirectory}` : '';
-  return `- [${task.id}] ${task.name}（${status}）| ${formatScheduleSummary(task.schedule)} | 下次执行: ${nextRun}${cwdPart} | 指令: ${preview}`;
+  const deliveryPart = ` | 投递: ${formatScheduleDeliverySummary(task.delivery)}`;
+  return `- [${task.id}] ${task.name}（${status}）| ${formatScheduleSummary(task.schedule)} | 下次执行: ${nextRun}${deliveryPart}${cwdPart} | 指令: ${preview}`;
 }
 
 function parseScheduleFromArgs(
@@ -410,6 +418,7 @@ export function executeLobsterScheduleTool(
   agentId: string,
   workspaceDir?: string,
   resolvePopoGroup?: (group: string) => ScheduledTask['delivery'] | undefined,
+  resolveActiveIm?: () => ActiveImScheduleDelivery | undefined,
 ): { ok: boolean; mutated: boolean; text: string; task?: ScheduledTask; tasks?: ScheduledTask[]; deletedId?: string } {
   const action = typeof args.action === 'string' ? args.action.trim() : '';
 
@@ -438,6 +447,12 @@ export function executeLobsterScheduleTool(
       const workingDirectory = trimmedWorkspaceDir && isAbsolute(trimmedWorkspaceDir)
         ? trimmedWorkspaceDir
         : undefined;
+      const { delivery } = resolveScheduleToolDelivery({
+        action: LobsterScheduleAction.Create,
+        args,
+        resolveActiveIm,
+        resolvePopoGroup,
+      });
       const input: ScheduledTaskInput = {
         name,
         description: '',
@@ -450,15 +465,16 @@ export function executeLobsterScheduleTool(
           message: prompt,
           ...(workingDirectory ? { workingDirectory } : {}),
         },
-        delivery: readPopoScheduleDelivery(args, resolvePopoGroup) ?? { mode: DeliveryMode.None },
+        delivery: delivery ?? { mode: DeliveryMode.None },
         agentId: agentId || 'main',
       };
       const task = scheduler.createTask(input);
+      const deliveryNote = formatScheduleCreateDeliveryNote(task.delivery);
       return {
         ok: true,
         mutated: true,
         task,
-        text: `已创建定时任务：\n${formatScheduledTaskLine(task)}`,
+        text: `已创建定时任务：\n${formatScheduledTaskLine(task)}${deliveryNote ? `\n${deliveryNote}` : ''}`,
       };
     }
 
@@ -469,12 +485,14 @@ export function executeLobsterScheduleTool(
       if (!existing) throw new Error(`未找到 ID 为 "${taskId}" 的定时任务`);
 
       const patch: Partial<ScheduledTaskInput> = {};
-      const delivery = readPopoScheduleDelivery(args, resolvePopoGroup);
+      const { delivery } = resolveScheduleToolDelivery({
+        action: LobsterScheduleAction.Update,
+        args,
+        existingDelivery: existing.delivery,
+        resolveActiveIm,
+        resolvePopoGroup,
+      });
       if (delivery) {
-        if (args.popoAtUids === undefined && delivery.accountId === existing.delivery.accountId
-          && delivery.to === existing.delivery.to && delivery.channel === existing.delivery.channel) {
-          delivery.popoAtUids = existing.delivery.popoAtUids;
-        }
         patch.delivery = delivery;
       }
       if (typeof args.name === 'string' && args.name.trim().length > 0) {
@@ -556,6 +574,7 @@ export function wireDshHostBridge(options: {
   isMemoryEnabled?: () => boolean;
   scheduler?: LobsterSchedulerBridgePort;
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
+  resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   onScheduleMutated?: () => void;
   allowRules?: ApprovalAllowRulePort;
   toolProviders?: HostToolProvider[];
@@ -679,8 +698,14 @@ export function wireDshHostBridge(options: {
     if (req.remoteRequestId && (req.args.action !== LobsterScheduleAction.List || !req.coworkSessionId || !scheduler.withSessionAccess)) {
       throw new Error(t('remoteScheduleReadOnly'));
     }
-    const execute = () => executeLobsterScheduleTool(scheduler, req.args, req.agentId, req.workspaceDir,
-      group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined);
+    const execute = () => executeLobsterScheduleTool(
+      scheduler,
+      req.args,
+      req.agentId,
+      req.workspaceDir,
+      group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined,
+      () => req.coworkSessionId ? options.resolveActiveImScheduleDelivery?.(req.coworkSessionId) : undefined,
+    );
     const result = scheduler.withSessionAccess ? scheduler.withSessionAccess(req.coworkSessionId, execute) : execute();
     if (result.mutated) {
       onScheduleMutated?.();

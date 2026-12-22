@@ -1,0 +1,101 @@
+package com.youdao.lobsterai
+
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
+
+/** Exercise the real workspace, event projection and card controls with no live schedule writes. */
+class CloudScheduleAgentDeviceTest {
+    @get:Rule val accepted = ComposerAcceptedInstallationRule()
+    private val inst get() = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun taggedTurnReviewAndPlanLinkUseOneConfirmedToolCall() {
+        val turns = CopyOnWriteArrayList<JSONObject>()
+        val decisions = CopyOnWriteArrayList<JSONObject>()
+        val opened = AtomicReference<String>()
+        val task = cloudObject("id" to "thread", "version" to "1", "canContinue" to true)
+        val run = cloudObject("id" to "turn", "taskId" to "thread", "status" to "succeeded")
+        val proposal = cloudObject("operation" to "create", "action" to "review", "title" to "Daily news",
+            "prompt" to "Summarize headlines", "model" to scheduleDeviceModel, "expiresAt" to Instant.now().plusSeconds(600).toString(),
+            "nextFireAt" to "2099-03-04T08:30:00Z",
+            "rule" to cloudObject("frequency" to "daily", "localTime" to "08:30", "timeZone" to "UTC"))
+        val receipt = JSONObject(proposal.toString()).apply {
+            remove("expiresAt")
+            put("action", "created").put("scheduleId", "plan").put("status", "active").put("version", "1")
+        }
+        fun tool(revision: String, result: JSONObject?) = cloudObject("runId" to "turn", "toolCallId" to "call",
+            "firstSeq" to "2", "revision" to revision, "name" to "schedule_create", "schedule" to result,
+            "status" to if (result == null) "running" else "succeeded")
+        fun event(seq: String, revision: String, result: JSONObject) = cloudObject("taskId" to "thread", "runId" to "turn",
+            "eventType" to "tool.upsert", "seq" to seq, "payload" to tool(revision, result))
+        withScheduleWorkspace({ path, body ->
+            when (path) {
+                "tasks" -> {
+                    val turn = requireNotNull(body)
+                    turns.add(turn)
+                    cloudObject("requestId" to turn.getString("requestId"), "inputMessageId" to "input", "task" to task, "run" to run)
+                }
+                "tasks/thread/snapshot" -> cloudObject("task" to task, "run" to run, "snapshotSeq" to "2",
+                    "tools" to cloudObject("items" to JSONArray().put(tool("1", null))))
+                "tasks/thread/runs/turn/tools/call/schedule-confirm" -> {
+                    decisions.add(requireNotNull(body))
+                    receipt
+                }
+                else -> error("Unexpected schedule request $path")
+            }
+        }) { activity, ws ->
+            val text = "Daily at 08:30 summarize headlines"
+            runBlocking {
+                assertTrue(ws.beginScheduleChat(text))
+                assertTrue(turns.isEmpty())
+                val id = ws.send(scheduleTaggedPrompt(requireNotNull(ws.scheduleDraft)), 0, null) { error("Unexpected file") }
+                ws.open(id)
+                ws.refresh(id)
+            }
+            val input = turns.single().getJSONObject("input")
+            assertEquals(text, untagSchedulePrompt(input.getString("text")))
+            assertEquals(ws.caps.scheduleTimeZone("standard"), input.field("scheduleTimeZone"))
+            assertTrue(ws.applyEvent(event("3", "2", proposal)))
+            assertTrue(decisions.isEmpty())
+            inst.runOnMainSync {
+                activity.setContent {
+                    LobsterTheme {
+                        Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState())) {
+                            ws.snapshot?.cloudTimelineEntries()?.forEach { row ->
+                                row.scheduleCard?.let { CloudScheduleAgentCard(ws, it, true, opened::set) }
+                            }
+                        }
+                    }
+                }
+            }
+            scheduleDeviceLabel(ScheduleOperation.CREATE.label, click = true)
+            scheduleDeviceLabel(scheduleText("任务详情", "Task details"), click = true)
+            assertEquals("plan", opened.get())
+            val decision = decisions.single()
+            assertEquals(2, decision.length())
+            assertEquals("2", decision.get("revision"))
+            assertEquals(true, decision.get("approve"))
+            inst.runOnMainSync {
+                assertEquals("3", ws.appliedSeq)
+                assertTrue(ws.applyEvent(event("4", "3", receipt)))
+                assertEquals("4", ws.appliedSeq)
+                val card = ws.snapshot!!.cloudTimelineEntries().mapNotNull { it.scheduleCard }.single()
+                assertEquals(ScheduleAgentAction.CREATED, card.card.action)
+                assertEquals("3", card.revision)
+            }
+        }
+    }
+}

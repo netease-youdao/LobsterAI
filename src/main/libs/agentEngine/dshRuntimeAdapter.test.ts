@@ -1391,7 +1391,7 @@ describe('DshRuntimeAdapter', () => {
     expect(emitted[2].metadata?.imageEdits).toEqual(messages[2].metadata?.imageEdits);
   });
 
-  test('forwards the transport error from the DSH stream with the confirmed failed request ID', async () => {
+  test.each([false, true, undefined])('only forwards a stream error with a confirmed inactive request (hasActiveRun=%s)', async hasActiveRun => {
     const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
     const message = 'terminated: other side closed (UND_ERR_SOCKET)';
     const client = {
@@ -1409,16 +1409,24 @@ describe('DshRuntimeAdapter', () => {
         bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
     });
     const evidence = vi.spyOn(DshRemoteTurnEvidence.prototype, 'query').mockResolvedValueOnce({
-      status: 'failed', runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+      status: DshRemoteTurnStatus.Failed, runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION, hasActiveRun,
     });
     const terminal = vi.fn();
+    const reconcile = vi.fn();
+    adapter.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, reconcile);
     adapter.on('error', vi.fn());
     adapter.on('runTermination', terminal);
     try {
       await adapter.continueSession('local', 'hello', { requestId: 'request',
         localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
-      expect(evidence).toHaveBeenCalledWith('local', 'request');
-      expect(terminal).toHaveBeenCalledWith('local', 'request', 'failed', message);
+      expect(evidence).toHaveBeenCalledWith('local', 'request', undefined, false, expect.any(Function));
+      if (hasActiveRun === false) {
+        expect(terminal).toHaveBeenCalledWith('local', 'request', DshRemoteTurnStatus.Failed, message);
+        expect(reconcile).not.toHaveBeenCalled();
+      } else {
+        expect(terminal).not.toHaveBeenCalled();
+        expect(reconcile).toHaveBeenCalledWith('local', 'request');
+      }
     } finally {
       evidence.mockRestore();
     }

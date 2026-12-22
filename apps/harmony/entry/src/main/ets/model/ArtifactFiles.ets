@@ -1,11 +1,31 @@
 import { protectCacheFile } from './ProfileCache';
 import { util } from '@kit.ArkTS';
 import { common, wantConstant } from '@kit.AbilityKit';
+import { systemDateTime } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
+import { previewDecodeSize } from './ImageTransform';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
+import { filePreview } from '@kit.PreviewKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { Artifact, ext, safeName } from './Artifacts';
+
+export async function decodeArtifactImage(path:string, current:() => boolean, maxEdge?:number):Promise<image.PixelMap | undefined> {
+  const file = await fileIo.open(path,fileIo.OpenMode.READ_ONLY);
+  try {
+    const source = image.createImageSource(file.fd);
+    try {
+      const info = await source.getImageInfo();
+      if (!current()) return undefined;
+      const desiredSize = previewDecodeSize(info.size.width,info.size.height,maxEdge);
+      const bitmap = await source.createPixelMap({desiredSize});
+      if (current()) return bitmap;
+      await bitmap.release();
+      return undefined;
+    } finally { await source.release(); }
+  } finally { await fileIo.close(file); }
+}
 
 export async function exportArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext): Promise<boolean> {
   const uris = await new picker.DocumentViewPicker(ctx).save({ newFileNames: [safeName(file.name)] });
@@ -59,6 +79,28 @@ async function namedUri(file: Artifact, path: string): Promise<string> {
     } finally { if (await fileIo.access(tmp)) { await fileIo.unlink(tmp); } }
   }
   return fileUri.getUriFromPath(named);
+}
+
+let nextOfficeOpen = 0;
+
+export async function previewOffice(name: string, path: string, ctx: common.UIAbilityContext, current: () => boolean): Promise<boolean> {
+  try {
+    const uri = await namedUri({name},path);
+    if (!current() || !await filePreview.canPreview(ctx,uri)) return false;
+    // Preview Kit silently ignores repeated openPreview calls within one second.
+    let now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+    while (now < nextOfficeOpen && current()) {
+      await new Promise<void>(resolve => setTimeout(resolve,nextOfficeOpen - now));
+      now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+    }
+    if (!current()) return false;
+    nextOfficeOpen = now + 1000;
+    // The named URI has the correct extension even for MIME-only downloads.
+    await filePreview.openPreview(ctx,{uri, title:name, mimeType:''});
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 export async function openArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext, current: () => boolean): Promise<void> {

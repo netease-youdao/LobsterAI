@@ -45,6 +45,7 @@ interface DirectoryWatchEntry {
 interface LibraryIndexServiceOptions {
   store: LibraryLocalStore;
   userDataPath: string;
+  excludedDirs?: string[];
   onChanged: (payload: LibraryChangedPayload) => void;
   getMetadata: <T>(key: string) => T | undefined;
   setMetadata: <T>(key: string, value: T) => void;
@@ -59,6 +60,7 @@ const LibraryIndexMetadataKey = {
 
 const DirectoryWatchResult = {
   Watching: 'watching',
+  Excluded: 'excluded',
   DirectoryMissing: 'directory_missing',
   Unavailable: 'unavailable',
 } as const;
@@ -116,9 +118,31 @@ const getSanitizedFsError = (message: string, error: unknown): Error => {
   return new Error(`${message}${code ? ` (${code})` : ''}`);
 };
 
+const normalizeComparablePath = (filePath: string): string => {
+  const normalized = path.normalize(path.resolve(filePath));
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? normalized.toLowerCase()
+    : normalized;
+};
+
+const collectComparableDirs = (dirs: string[]): string[] => {
+  const result = new Set<string>();
+  for (const dir of dirs) {
+    if (!dir) continue;
+    result.add(normalizeComparablePath(dir));
+    try {
+      result.add(normalizeComparablePath(fs.realpathSync(dir)));
+    } catch {
+      // Directory may not exist yet at startup; keep the resolved logical path.
+    }
+  }
+  return [...result];
+};
+
 export class LibraryIndexService {
   private readonly store: LibraryLocalStore;
   private readonly userDataPath: string;
+  private readonly excludedDirs: string[];
   private readonly onChanged: (payload: LibraryChangedPayload) => void;
   private readonly getMetadata: LibraryIndexServiceOptions['getMetadata'];
   private readonly setMetadata: LibraryIndexServiceOptions['setMetadata'];
@@ -134,6 +158,16 @@ export class LibraryIndexService {
   constructor(options: LibraryIndexServiceOptions) {
     this.store = options.store;
     this.userDataPath = path.resolve(options.userDataPath);
+    // Exclude app-managed caches and log directories (such as remote.log) so logging cannot
+    // self-trigger artifact size updates and live-sync republish loops.
+    this.excludedDirs = collectComparableDirs([
+      path.join(this.userDataPath, 'library'),
+      path.join(this.userDataPath, 'logs'),
+      path.join(this.userDataPath, 'dsh-profile', 'logs'),
+      path.join(this.userDataPath, 'computer-use', 'logs'),
+      path.join(this.userDataPath, 'openclaw', 'logs'),
+      ...(options.excludedDirs ?? []),
+    ]);
     this.onChanged = options.onChanged;
     this.getMetadata = options.getMetadata;
     this.setMetadata = options.setMetadata;
@@ -380,8 +414,8 @@ export class LibraryIndexService {
     const normalized = path.normalize(filePath);
     const segments = normalized.split(path.sep);
     if (segments.includes('node_modules') || segments.includes('.cowork-temp')) return true;
-    const libraryCachePath = path.join(this.userDataPath, 'library');
-    return normalized === libraryCachePath || normalized.startsWith(`${libraryCachePath}${path.sep}`);
+    const comparable = normalizeComparablePath(normalized);
+    return this.excludedDirs.some(dir => comparable === dir || comparable.startsWith(`${dir}${path.sep}`));
   }
 
   private scheduleCandidateRetry(candidate: LibraryArtifactCandidate, attempt: number, actor?: RemoteOwner | null, assertCurrentOwner?: () => void, validateIndexed?: (indexed: LibraryIndexedFile) => void): void {
@@ -417,7 +451,7 @@ export class LibraryIndexService {
       const directory = path.dirname(item.filePath);
       if (unwatchedDirectories.has(directory)) continue;
       const result = this.addWatch(item.itemId, item.filePath);
-      if (result === DirectoryWatchResult.Watching) continue;
+      if (result === DirectoryWatchResult.Watching || result === DirectoryWatchResult.Excluded) continue;
       unwatchedDirectories.add(directory);
       if (result === DirectoryWatchResult.DirectoryMissing) missingDirectoryCount += 1;
     }
@@ -430,6 +464,9 @@ export class LibraryIndexService {
 
   private addWatch(itemId: string, filePath: string): DirectoryWatchResult {
     if (this.stopped) return DirectoryWatchResult.Unavailable;
+    if (this.isExcludedPath(filePath) || path.extname(filePath).toLowerCase() === '.log') {
+      return DirectoryWatchResult.Excluded;
+    }
     const directory = path.dirname(filePath);
     const baseName = path.basename(filePath);
     let entry = this.watchers.get(directory);
@@ -499,7 +536,7 @@ export class LibraryIndexService {
   }
 
   private async verifyTrackedItem(itemId: string, filePath?: string): Promise<boolean> {
-    if (!filePath) return false;
+    if (!filePath || this.isExcludedPath(filePath)) return false;
     try {
       const stats = await fs.promises.stat(filePath);
       if (!stats.isFile()) {

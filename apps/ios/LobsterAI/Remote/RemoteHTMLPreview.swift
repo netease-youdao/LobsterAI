@@ -151,7 +151,7 @@ final class RemoteHTMLPreviewOrigin: NSObject, WKURLSchemeHandler {
               let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
             task.didFailWithError(URLError(.fileDoesNotExist)); return
         }
-        let policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'"
+        let policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; base-uri 'self'; form-action 'none'; frame-src 'none'; worker-src 'none'"
         let headers = ["Content-Type": type, "Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff"]
         guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers) else {
             task.didFailWithError(URLError(.badServerResponse)); return

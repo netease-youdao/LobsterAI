@@ -23,11 +23,12 @@ import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
 import { RootState } from '../../store';
 import {
+  selectActiveDelegatedRun,
   selectCompletedUnreadSessionIds,
   selectCurrentSessionId,
   selectPendingPermissionSessionIds,
 } from '../../store/selectors/coworkSelectors';
-import { setDraftCollaborationMode } from '../../store/slices/coworkSlice';
+import { dismissDeletedDelegatedRun, setActiveDelegatedRun, setDraftCollaborationMode } from '../../store/slices/coworkSlice';
 import { CoworkCollaborationMode } from '../../types/cowork';
 import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
 import AgentCreateModal from '../agent/AgentCreateModal';
@@ -39,6 +40,7 @@ import {
   type CoworkSwitchAgentEventDetail,
   CoworkUiEvent,
 } from '../cowork/constants';
+import { requestSubagentSelection } from '../cowork/pendingSubagentSelection';
 import AgentSidebarFilteredView from './AgentSidebarFilteredView';
 import AgentTaskRow from './AgentTaskRow';
 import AgentTreeNode, { AgentAvatar } from './AgentTreeNode';
@@ -47,7 +49,7 @@ import {
   createSessionBatchItem,
   createSessionBatchKey,
 } from './batchSelection';
-import { AgentTaskRowVariant } from './constants';
+import { AgentSidebarItemKind, AgentTaskRowVariant } from './constants';
 import MyAgentSidebarHeader from './MyAgentSidebarHeader';
 import PinnedTasksSection from './PinnedTasksSection';
 import {
@@ -56,6 +58,7 @@ import {
   type SidebarTaskFilter,
 } from './taskFilter';
 import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
+import { buildDelegatedTaskNode, mergeAgentSidebarTaskNodes } from './useAgentDelegatedRuns';
 import { toAgentSidebarTaskNode, useAgentSidebarState } from './useAgentSidebarState';
 import { useSidebarTaskFilterResults } from './useSidebarTaskFilterResults';
 
@@ -163,6 +166,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const dispatch = useDispatch();
   const currentSessionId = useSelector(selectCurrentSessionId);
+  const activeDelegatedRun = useSelector(selectActiveDelegatedRun);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [createAgentSource, setCreateAgentSource] = useState<'home_agent_sidebar' | 'home_agent_sidebar_empty'>(
     'home_agent_sidebar',
@@ -185,6 +189,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     patchTaskPreview,
     removeTaskPreview,
     removeTaskPreviews,
+    removeDelegatedRunPreview,
     reorderPinnedTasks,
     removeAgentTaskPreviews,
     retryLoadTasks,
@@ -197,7 +202,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     togglePinnedSectionCollapsed,
     expandPinnedSection,
     setPinnedTaskSortMode,
-  } = useAgentSidebarState(taskFilter.showScheduled !== false);
+  } = useAgentSidebarState(taskFilter.showScheduled !== false, taskFilter.showDelegated !== false);
   const isTaskFilterActive = isSidebarTaskFilterActive(taskFilter);
   const filterResults = useSidebarTaskFilterResults(taskFilter);
   const completedUnreadSessionIds = useSelector(selectCompletedUnreadSessionIds);
@@ -208,23 +213,24 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     const deletedIds = new Set(deletedSessionIds);
     const completedUnreadSet = new Set(completedUnreadSessionIds);
     const pendingPermissionSet = new Set(pendingPermissionSessionIds);
-    return filterResults.sessions.flatMap((session) => {
-      if (deletedIds.has(session.id)) return [];
-      const task = toAgentSidebarTaskNode(
-        session,
-        currentSessionId,
-        completedUnreadSet,
-        pendingPermissionSet,
-      );
+    const sessions = filterResults.sessions
+      .filter(session => !deletedIds.has(session.id))
+      .map(session => toAgentSidebarTaskNode(session, currentSessionId, completedUnreadSet, pendingPermissionSet));
+    const delegated = filterResults.delegatedRuns
+      .filter(run => !deletedIds.has(run.parentSessionId))
+      .map(run => buildDelegatedTaskNode(run, activeDelegatedRun?.id ?? null, agentNodes));
+    return mergeAgentSidebarTaskNodes(sessions, delegated).flatMap(task => {
       // Tasks of disabled or removed agents have no row in the sidebar either.
       const agent = agentById.get(task.agentId);
       return agent ? [{ agent, task }] : [];
     });
   }, [
+    activeDelegatedRun?.id,
     agentNodes,
     completedUnreadSessionIds,
     currentSessionId,
     deletedSessionIds,
+    filterResults.delegatedRuns,
     filterResults.sessions,
     isTaskFilterActive,
     pendingPermissionSessionIds,
@@ -256,6 +262,21 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [hasInstalledExperts]);
 
   const handleSelectTask = useCallback(async (task: AgentSidebarTaskNode) => {
+    if (task.itemKind === AgentSidebarItemKind.DelegatedRun && task.delegatedRun) {
+      onTaskSelected?.({
+        agentType: isDefaultAgentId(task.agentId) ? 'main' : 'custom',
+        isCurrentSession: activeDelegatedRun?.id === task.id,
+        taskStatus: task.status,
+      });
+      if (task.agentId !== currentAgentId) {
+        agentService.switchAgent(task.agentId);
+        void coworkService.loadSessions(task.agentId);
+      }
+      dispatch(setActiveDelegatedRun(task.delegatedRun));
+      onShowCowork();
+      return null;
+    }
+
     onTaskSelected?.({
       agentType: isDefaultAgentId(task.agentId) ? 'main' : 'custom',
       isCurrentSession: task.id === currentSessionId,
@@ -293,7 +314,25 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     } finally {
       coworkService.finishSessionNavigation(task.id);
     }
-  }, [currentAgentId, currentSessionId, onShowCowork, onTaskSelected]);
+  }, [activeDelegatedRun?.id, currentAgentId, currentSessionId, dispatch, onShowCowork, onTaskSelected]);
+
+  const handleOpenDelegatedSource = useCallback(async (task: AgentSidebarTaskNode) => {
+    const run = task.delegatedRun;
+    if (!run?.parentSessionId) return;
+    const sourceAgentId = run.rootAgentId?.trim() || run.parentAgentId?.trim() || AgentId.Main;
+    try {
+      if (sourceAgentId !== currentAgentId) {
+        agentService.switchAgent(sourceAgentId, { targetSessionId: run.parentSessionId });
+        await coworkService.loadSessions(sourceAgentId);
+      }
+      onShowCowork();
+      await coworkService.loadSession(run.parentSessionId, {
+        beforeApply: () => requestSubagentSelection(run),
+      });
+    } finally {
+      coworkService.finishSessionNavigation(run.parentSessionId);
+    }
+  }, [currentAgentId, onShowCowork]);
 
   useEffect(() => {
     const handleSwitchAgent = (event: Event) => {
@@ -382,6 +421,18 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [taskFilter.showScheduled, agentNodes, collapseAgent, collapseTasks, currentAgentId, expandAgent, expandTasks, onShowCowork]);
 
   const handleDeleteTask = async (task: AgentSidebarTaskNode) => {
+    if (task.itemKind === AgentSidebarItemKind.DelegatedRun && task.delegatedRun) {
+      const result = await coworkService.deleteDelegatedRun(task.delegatedRun.parentSessionId, task.delegatedRun.id);
+      onSidebarAction?.(result.success ? 'task_delete_success' : 'task_delete_failed', {
+        ...getTaskActionParams(task),
+        result: result.success ? 'success' : 'failed',
+      });
+      if (!result.success) throw new Error(result.error || i18nService.t('deleteTaskFailed'));
+      removeDelegatedRunPreview(task.id);
+      dispatch(dismissDeletedDelegatedRun(task.id));
+      return;
+    }
+
     const result = await coworkService.deleteSessionWithResult(task.id);
     onSidebarAction?.(result.success ? 'task_delete_success' : 'task_delete_failed', {
       ...getTaskActionParams(task),
@@ -592,6 +643,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         onRenameTask={handleRenameTask}
         onToggleSelection={onToggleSelection}
         onEnterBatchMode={handleEnterBatchMode}
+        onOpenDelegatedSource={(task) => void handleOpenDelegatedSource(task)}
         onSidebarAction={onSidebarAction}
         getTaskActionParams={getTaskActionParams}
       />
@@ -651,6 +703,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         }}
         isSelectionDisabled={isOutsideBatchAgent}
         showBatchOption={!isBatchMode}
+        onOpenDelegatedSource={() => void handleOpenDelegatedSource(task)}
         onSelect={() => void handleSelectTask(task)}
         onDelete={() => handleDeleteTask(task)}
         onShare={() => handleShareTask(task)}
@@ -701,7 +754,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       return;
     }
 
-    const items = batchAgent.tasks.map((task): AgentSidebarBatchItem => createSessionBatchItem(task.id));
+    const items = batchAgent.tasks
+      .filter((task) => task.itemKind !== AgentSidebarItemKind.DelegatedRun)
+      .map((task): AgentSidebarBatchItem => createSessionBatchItem(task.id));
     onBatchSelectableItemsChange(items);
   }, [agentNodes, batchAgentId, onBatchSelectableItemsChange]);
 

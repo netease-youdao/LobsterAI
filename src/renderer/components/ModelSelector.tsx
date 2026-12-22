@@ -3,6 +3,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ClockIcon,
+  Cog6ToothIcon,
   GiftIcon,
   LockClosedIcon,
   PuzzlePieceIcon,
@@ -21,7 +22,8 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ModelPresetId } from '../../shared/modelPresets/constants';
-import { getProviderIcon, ProviderIconId } from '../providers/uiRegistry';
+import { getProviderIcon, hasProviderIcon, ProviderIconId } from '../providers/uiRegistry';
+import { AppDeepLinkEvent, type AppDeepLinkTarget } from '../services/appDeepLink';
 import { authService } from '../services/auth';
 import { dshHostService, mapDshPluginModelsToStoreModels } from '../services/dshHost';
 import { getPortalPricingUrl } from '../services/endpoints';
@@ -45,11 +47,21 @@ import UltimateModelIcon from './icons/UltimateModelIcon';
 import VipDiamondLineIcon from './icons/VipDiamondLineIcon';
 import ModelAccessPromptPopover from './modelSelector/ModelAccessPromptPopover';
 import ModelContextWindowControl from './modelSelector/ModelContextWindowControl';
+import {
+  estimateGroupedModelListHeight,
+  formatModelProviderLabel,
+  getCustomProviderAccentClassName,
+  groupModelsByProvider,
+  type ModelProviderSection,
+  resolveCustomModelProviderLabel,
+} from './modelSelector/modelProviderGrouping';
 import ModelThinkingMenu, {
   getModelThinkingLevelLabel,
 } from './modelSelector/ModelThinkingMenu';
 import { useModelPurchaseOffer } from './modelSelector/useModelPurchaseOffer';
 import PurchaseOfferCountdown from './PurchaseOfferCountdown';
+import { formatCompactTokenCount } from './settings/modelProviderUtils';
+import { SettingsTabId } from './settings/settingsTabs';
 import Tooltip, { TooltipPosition } from './ui/Tooltip';
 
 interface ModelSelectorProps {
@@ -95,6 +107,8 @@ const DROPDOWN_MAX_HEIGHT = 380; // list max-h-72 plus the tab area and current-
 // Long names truncate consistently instead of pushing the other columns around.
 const DROPDOWN_WIDTH = 360;
 const MODEL_ITEM_HEIGHT = 36; // py-2 row with a 20px line
+const GROUPED_MODEL_ITEM_HEIGHT = 34; // py-1.5 row (32px) + 2px sibling gap
+const PROVIDER_HEADER_HEIGHT = 42; // tinted sticky provider header bar + vertical rhythm
 const LIST_VERTICAL_PADDING = 8; // scroll container py-1
 const LIST_MAX_HEIGHT = 288; // default cap for the scrollable model list (18rem)
 const LIST_MIN_HEIGHT = MODEL_ITEM_HEIGHT * 3 + LIST_VERTICAL_PADDING; // never collapse below three rows
@@ -103,7 +117,7 @@ const DROPDOWN_TRIGGER_GAP = 4; // matches mt-1/mb-1 and the +4 offset in portal
 const DROPDOWN_TABS_BLOCK_HEIGHT = 49; // group tabs block: p-2 + p-0.5 + py-1.5 + leading-4 + border-b
 const DROPDOWN_FOOTER_HEIGHT = 33; // current-model footer: py-2 + leading-4 + border-t
 const DROPDOWN_BORDER_HEIGHT = 2;
-const HOVER_CARD_WIDTH = 220;
+const HOVER_CARD_WIDTH = 236;
 const HOVER_CARD_VIEWPORT_MARGIN = 8;
 const HOVER_CLOSE_DELAY = 180;
 const THINKING_MENU_WIDTH = 210;
@@ -112,6 +126,8 @@ const CONTEXT_WINDOW_MENU_WIDTH = HOVER_CARD_WIDTH;
 // look disconnected, and no overlap that makes the panels look stacked.
 const CASCADE_OVERLAP = 0;
 const MODEL_ICON_CLASS_NAME = 'h-[18px] w-[18px]';
+const PROVIDER_HEADER_ICON_CLASS_NAME = 'h-4 w-4';
+const HOVER_CARD_PROVIDER_ICON_CLASS_NAME = 'h-3.5 w-3.5';
 export const CascadeSide = {
   Left: 'left',
   Right: 'right',
@@ -530,9 +546,12 @@ export function hasModelHoverDetails(
     Model,
     | 'agenticReady'
     | 'costMultiplier'
+    | 'contextWindow'
     | 'contextWindowOptions'
     | 'description'
     | 'isServerModel'
+    | 'provider'
+    | 'providerHost'
     | 'runtimeProfile'
     | 'supportsImage'
     | 'supportsThinking'
@@ -551,7 +570,8 @@ export function hasModelHoverDetails(
     || !!model.supportsImage
     || !!model.supportsThinking
     || !!model.thinkingConfig
-    || isModelAgenticBlocked(model);
+    || isModelAgenticBlocked(model)
+    || (!model.isServerModel && Boolean(model.provider?.trim() || model.providerHost?.trim()));
 }
 
 /**
@@ -575,6 +595,10 @@ const MODEL_ICON_PROVIDER_HINTS: Array<{ pattern: RegExp; providerName: Provider
   { pattern: /claude|anthropic/i, providerName: ProviderName.Anthropic },
   { pattern: /gemini/i, providerName: ProviderName.Gemini },
   { pattern: /gpt|openai/i, providerName: ProviderName.OpenAI },
+  { pattern: /grok/i, providerName: ProviderName.Xai },
+  { pattern: /mimo|xiaomi/i, providerName: ProviderName.Xiaomi },
+  { pattern: /stepfun|step-/i, providerName: ProviderName.StepFun },
+  { pattern: /ernie|qianfan/i, providerName: ProviderName.Qianfan },
   { pattern: /hy3|youdao/i, providerName: ProviderName.Youdaozhiyun },
 ];
 
@@ -610,6 +634,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const [listMaxHeight, setListMaxHeight] = React.useState<number>(LIST_MAX_HEIGHT);
   const [activeGroup, setActiveGroup] = React.useState<ModelSelectorGroup>(ModelSelectorGroup.Server);
   const [moreModelsExpanded, setMoreModelsExpanded] = React.useState(false);
+  const [collapsedProviders, setCollapsedProviders] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [scrollToSelectedTick, setScrollToSelectedTick] = React.useState(0);
   const containerRef = React.useRef<HTMLDivElement>(null);
   const dropdownRef = React.useRef<HTMLDivElement>(null);
   const scrollContainerRef = React.useRef<HTMLDivElement>(null);
@@ -649,8 +675,19 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const currentModelMetadata = selectedValue
     ? availableModels.find(model => isSameModelIdentity(model, selectedValue)) : undefined;
   const selectedModel = React.useMemo(() => selectedValue && currentModelMetadata
-    ? { ...selectedValue, busy: currentModelMetadata.busy, accessible: currentModelMetadata.accessible,
-      contextWindow: currentModelMetadata.contextWindow, contextWindowOptions: currentModelMetadata.contextWindowOptions }
+    ? {
+      ...selectedValue,
+      provider: currentModelMetadata.provider ?? selectedValue.provider,
+      providerHost: currentModelMetadata.providerHost ?? selectedValue.providerHost,
+      isUnnamedCustomProvider: currentModelMetadata.isUnnamedCustomProvider ?? selectedValue.isUnnamedCustomProvider,
+      busy: currentModelMetadata.busy,
+      accessible: currentModelMetadata.accessible,
+      contextWindow: currentModelMetadata.contextWindow ?? selectedValue.contextWindow,
+      contextWindowOptions: currentModelMetadata.contextWindowOptions,
+      maxTokens: currentModelMetadata.maxTokens ?? selectedValue.maxTokens,
+      supportsImage: currentModelMetadata.supportsImage ?? selectedValue.supportsImage,
+      supportsThinking: currentModelMetadata.supportsThinking ?? selectedValue.supportsThinking,
+    }
     : selectedValue, [selectedValue, currentModelMetadata]);
   const isPluginModelSelected = selectedModel?.isDshPluginModel === true;
   const isCustomModelSelected = Boolean(selectedModel?.providerKey
@@ -658,7 +695,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     && !selectedModel.isDshPluginModel
     && selectedModel.providerKey !== ProviderName.LobsteraiServer);
   const customProviderName = isCustomModelSelected || isPluginModelSelected
-    ? resolveCustomModelProviderName(selectedModel, currentModelMetadata)
+    ? resolveCustomModelProviderLabel(selectedModel, currentModelMetadata)
     : '';
   const showCustomProviderName = Boolean(customProviderName) && !hideCustomProviderName;
   const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
@@ -691,7 +728,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     return ModelSelectorGroup.User;
   };
   const selectedModelGroup = getModelGroup(selectedModel);
-  const showCurrentModelFooter = shouldShowGroupTabs && selectedModel !== null && selectedModelGroup !== null;
   const getPreferredGroup = (): ModelSelectorGroup => {
     const selectedGroup = getModelGroup(selectedModel);
     if (selectedGroup && isGroupAvailable(selectedGroup)) return selectedGroup;
@@ -700,6 +736,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     return ModelSelectorGroup.DshPlugin;
   };
   const visibleGroup = isGroupAvailable(activeGroup) ? activeGroup : getPreferredGroup();
+  const shouldGroupVisibleModelsByProvider = visibleGroup === ModelSelectorGroup.User
+    || visibleGroup === ModelSelectorGroup.DshPlugin;
+  const showManageModelsAction = !anchorAccessPrompt
+    && visibleGroup === ModelSelectorGroup.User
+    && userModels.length > 0;
+  const showCurrentModelFooter = (shouldShowGroupTabs && selectedModel !== null && selectedModelGroup !== null)
+    || showManageModelsAction;
   const visibleModels = shouldShowGroupTabs
     ? (visibleGroup === ModelSelectorGroup.Server
       ? serverModels
@@ -709,13 +752,29 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     : availableModels;
   const visibleSections = partitionModelSelectorModels(visibleModels);
   // Keep the list height identical across tabs so switching never resizes the dropdown.
-  const largestGroupRowCount = Math.max(
-    countVisibleModelSelectorRows(serverModels, moreModelsExpanded),
-    countVisibleModelSelectorRows(userModels, moreModelsExpanded),
-    countVisibleModelSelectorRows(dshPluginModels, moreModelsExpanded),
-  ) + (defaultLabel ? 1 : 0);
+  const extraFooterRows = defaultLabel ? 1 : 0;
+  const serverGroupHeight = Math.min(
+    (countVisibleModelSelectorRows(serverModels, moreModelsExpanded) + extraFooterRows) * MODEL_ITEM_HEIGHT + LIST_VERTICAL_PADDING,
+    LIST_MAX_HEIGHT,
+  );
+  const userGroupHeight = estimateGroupedModelListHeight({
+    models: userModels,
+    rowHeight: GROUPED_MODEL_ITEM_HEIGHT,
+    headerHeight: PROVIDER_HEADER_HEIGHT,
+    verticalPadding: LIST_VERTICAL_PADDING,
+    maxHeight: LIST_MAX_HEIGHT,
+    extraRows: extraFooterRows,
+  });
+  const pluginGroupHeight = estimateGroupedModelListHeight({
+    models: dshPluginModels,
+    rowHeight: GROUPED_MODEL_ITEM_HEIGHT,
+    headerHeight: PROVIDER_HEADER_HEIGHT,
+    verticalPadding: LIST_VERTICAL_PADDING,
+    maxHeight: LIST_MAX_HEIGHT,
+    extraRows: extraFooterRows,
+  });
   const stableListMinHeight = shouldShowGroupTabs
-    ? Math.min(largestGroupRowCount * MODEL_ITEM_HEIGHT + LIST_VERTICAL_PADDING, LIST_MAX_HEIGHT)
+    ? Math.max(serverGroupHeight, userGroupHeight, pluginGroupHeight)
     : undefined;
   const showSelectedModelUnavailableFallback = serverModelLoadStatus !== ServerModelLoadStatus.Ready
     && shouldRenderSelectedModelUnavailableFallback(
@@ -739,13 +798,18 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const triggerLabel = selectedModel?.presetId
     ? modelPresetName(selectedModel.presetId)
     : selectedModel?.name ?? defaultLabel ?? i18nService.t('selectModel');
+  const triggerTooltipContent = (isCustomModelSelected || isPluginModelSelected) && customProviderName
+    ? `${triggerLabel} · ${customProviderName}`
+    : triggerLabel;
   const triggerTextClassName = compact
     ? 'font-normal text-[13px] leading-5'
     : 'font-medium text-sm';
   const triggerIconClassName = compact ? 'h-3.5 w-3.5' : 'h-4 w-4';
   const resolveModelIconProviderKey = (model: Model): string => {
     const providerKey = model.providerKey?.trim();
-    if (providerKey && providerKey !== ProviderName.LobsteraiServer && !model.isDshPluginModel) return providerKey;
+    if (providerKey && providerKey !== ProviderName.LobsteraiServer && !model.isDshPluginModel) {
+      return providerKey;
+    }
 
     const searchableText = `${model.presetId ? modelPresetName(model.presetId) : model.name} ${model.id}`;
     return MODEL_ICON_PROVIDER_HINTS.find(({ pattern }) => pattern.test(searchableText))?.providerName
@@ -765,6 +829,24 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const existingClassName = icon.props.className ? `${icon.props.className} ` : '';
     return React.cloneElement(icon, {
       className: `${existingClassName}${MODEL_ICON_CLASS_NAME}`,
+    });
+  };
+  const renderProviderBadgeIcon = (
+    providerKey: string,
+    options: { isCustomSlot?: boolean; isPlugin?: boolean; className?: string } = {},
+  ): React.ReactNode => {
+    const { isCustomSlot = false, isPlugin = false, className = PROVIDER_HEADER_ICON_CLASS_NAME } = options;
+    if (isCustomSlot) {
+      return <CustomProviderIcon className={`${className} ${getCustomProviderAccentClassName(providerKey)}`} />;
+    }
+    if (isPlugin && !hasProviderIcon(providerKey)) {
+      return <PuzzlePieceIcon className={`${className} text-indigo-600 dark:text-indigo-300`} />;
+    }
+    const icon = getProviderIcon(providerKey);
+    if (!React.isValidElement<{ className?: string }>(icon)) return icon;
+    const existingClassName = icon.props.className ? `${icon.props.className} ` : '';
+    return React.cloneElement(icon, {
+      className: `${existingClassName}${className}`,
     });
   };
 
@@ -957,6 +1039,20 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     };
   }, [isOpen, portal, resolvedDirection, updatePortalPosition, updateInPlacePlacement, resolveListMaxHeight, resolvePortalHorizontalBounds]);
 
+  const syncStickyProviderHeaders = React.useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const containerTop = container.getBoundingClientRect().top;
+    container.querySelectorAll<HTMLElement>('[data-provider-section]').forEach((section) => {
+      const header = section.querySelector<HTMLElement>('[data-provider-section-header]');
+      if (!header) return;
+      const sectionRect = section.getBoundingClientRect();
+      const stuck = sectionRect.top < containerTop - 1
+        && sectionRect.bottom > containerTop + header.offsetHeight;
+      header.toggleAttribute('data-stuck', stuck);
+    });
+  }, []);
+
   React.useLayoutEffect(() => {
     if (!isOpen || !selectedModelKey) return;
 
@@ -970,7 +1066,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const targetScrollTop = selectedOffsetTop - ((scrollContainer.clientHeight - selectedItem.offsetHeight) / 2);
     const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
     scrollContainer.scrollTop = Math.min(Math.max(0, targetScrollTop), maxScrollTop);
-  }, [isOpen, selectedModelKey, visibleGroup, visibleModels.length, listMaxHeight]);
+    syncStickyProviderHeaders();
+  }, [isOpen, selectedModelKey, visibleGroup, visibleModels.length, listMaxHeight, scrollToSelectedTick, syncStickyProviderHeaders]);
+
+  React.useLayoutEffect(() => {
+    if (!isOpen || !shouldGroupVisibleModelsByProvider) return;
+    syncStickyProviderHeaders();
+  }, [isOpen, shouldGroupVisibleModelsByProvider, visibleGroup, visibleModels.length, collapsedProviders, syncStickyProviderHeaders]);
 
   React.useLayoutEffect(() => {
     if (!isOpen || !moreModelsExpanded || !revealMoreModelsOnExpandRef.current) return;
@@ -1011,6 +1113,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       setMoreModelsExpanded(
         selectedModel?.moreModel === true && getModelGroup(selectedModel) === preferredGroup,
       );
+      const selectedProviderKey = selectedModel?.providerKey?.trim();
+      if (selectedProviderKey) {
+        setCollapsedProviders((prev) => {
+          if (!prev.has(selectedProviderKey)) return prev;
+          const next = new Set(prev);
+          next.delete(selectedProviderKey);
+          return next;
+        });
+      }
       setIsOpen(true);
     } else {
       setIsOpen(false);
@@ -1427,7 +1538,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     setIsContextWindowMenuOpen(true);
   };
 
-  const renderModelItem = (model: Model) => {
+  const renderModelItem = (model: Model, groupedChild = false) => {
     const selected = isSelected(model);
     const agenticBlocked = isModelAgenticBlocked(model);
     const restricted = model.accessible === false;
@@ -1435,6 +1546,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const accountUnavailable = model.isServerModel === true && accountConnectionState !== null;
     const blocked = restricted || agenticBlocked || busy || accountUnavailable;
     const hasThinkingProtocol = supportsConfigurableModelThinkingProtocol(model);
+    const showCostMultiplierColumn = !groupedChild && (
+      visibleGroup === ModelSelectorGroup.Server
+      || (!shouldShowGroupTabs && model.isServerModel === true)
+    );
 
     // English badge labels are about twice as wide; keep their icons (with
     // tooltips) so the custom tag and the model name keep their room.
@@ -1442,14 +1557,31 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const iconOnlyBadges = language === 'en';
     const customTagLabel = model.customTag ? resolveModelCustomTagLabel(model.customTag, language) : undefined;
 
-    const showCostMultiplier = model.costMultiplier != null && (model.costMultiplier > 0 || !!model.presetId || model.limitedFreeActive === true);
+    const showCostMultiplier = showCostMultiplierColumn
+      && model.costMultiplier != null
+      && (model.costMultiplier > 0 || !!model.presetId || model.limitedFreeActive === true);
     const costMultiplierLabel = showCostMultiplier
       ? `x${model.costMultiplier?.toFixed(2)}`
       : undefined;
 
-    // Names truncate; tags sit side by side in an auto-width column (capped so
-    // the name keeps room), with the server-configured custom tag last.
-    // Multiplier and status keep fixed columns so they stay aligned.
+    // Server rows show per-model brand icons and a cost-multiplier column.
+    // Provider-grouped rows omit the repeated brand icon (owned by the section
+    // header above) and reclaim full width for model names.
+    const rowGridClass = groupedChild
+      ? 'grid-cols-[minmax(0,1fr)_auto_16px] gap-x-1.5 px-2 py-1.5'
+      : showCostMultiplierColumn
+        ? 'grid-cols-[20px_minmax(0,1fr)_auto_40px_16px] gap-x-1 px-2.5 py-2'
+        : 'grid-cols-[20px_minmax(0,1fr)_auto_16px] gap-x-1 px-2.5 py-2';
+    const rowStateClass = accountUnavailable
+      ? 'cursor-not-allowed opacity-60'
+      : busy
+        ? 'cursor-not-allowed'
+        : blocked
+          ? 'cursor-pointer opacity-60 hover:bg-surface-raised'
+          : selected
+            ? (groupedChild ? 'bg-primary/10 text-foreground' : 'bg-surface-raised')
+            : (groupedChild ? 'hover:bg-surface-raised/70 hover:text-foreground' : 'hover:bg-surface-raised');
+
     return (
       <button
         ref={selected ? selectedItemRef : undefined}
@@ -1463,23 +1595,21 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         onBlur={handleModelHoverEnd}
         aria-disabled={blocked}
         aria-haspopup={thinkingSelectionEnabled && hasThinkingProtocol ? 'menu' : undefined}
-        className={`grid w-full grid-cols-[20px_minmax(0,1fr)_auto_40px_16px] items-center gap-x-1 rounded-lg px-2.5 py-2 text-left text-foreground transition-colors ${
-          accountUnavailable
-            ? 'cursor-not-allowed opacity-60'
-            : busy
-            ? 'cursor-not-allowed'
-            : blocked
-              ? 'cursor-pointer opacity-60 hover:bg-surface-raised'
-            : selected
-              ? 'bg-surface-raised'
-              : 'hover:bg-surface-raised'
-        }`}
+        className={`grid w-full ${rowGridClass} items-center rounded-lg text-left text-foreground transition-colors ${rowStateClass}`}
       >
-        <span className={`flex h-5 w-5 shrink-0 items-center justify-center text-secondary ${busy ? 'opacity-50 grayscale' : ''}`}>
-          {renderProviderIcon(model)}
-        </span>
+        {!groupedChild && (
+          <span className={`flex h-5 w-5 shrink-0 items-center justify-center text-secondary ${busy ? 'opacity-50 grayscale' : ''}`}>
+            {renderProviderIcon(model)}
+          </span>
+        )}
         <span
-          className={`min-w-0 truncate text-[13px] leading-5 ${selected ? 'font-medium' : 'font-normal'} ${busy ? 'text-secondary opacity-50' : ''}`}
+          className={`min-w-0 truncate text-[13px] leading-5 ${
+            selected
+              ? 'font-medium text-foreground'
+              : groupedChild
+                ? 'font-normal text-foreground/85'
+                : 'font-normal'
+          } ${busy ? 'text-secondary opacity-50' : ''}`}
           title={hasModelHoverDetails(model) ? undefined : model.name}
         >
           {model.presetId ? modelPresetName(model.presetId) : model.name}
@@ -1527,9 +1657,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             </span>
           )}
         </span>
-        <span className={`min-w-0 truncate text-left text-[11px] leading-4 tabular-nums text-secondary ${busy ? 'opacity-50' : ''}`} title={costMultiplierLabel}>
-          {costMultiplierLabel}
-        </span>
+        {showCostMultiplierColumn && (
+          <span className={`min-w-0 truncate text-left text-[11px] leading-4 tabular-nums text-secondary ${busy ? 'opacity-50' : ''}`} title={costMultiplierLabel}>
+            {costMultiplierLabel}
+          </span>
+        )}
         <span className="flex h-4 w-4 shrink-0 items-center justify-center">
           {restricted && !agenticBlocked && !busy && (
             <LockClosedIcon className="h-3.5 w-3.5 text-secondary" />
@@ -1542,36 +1674,119 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
+  const toggleProviderSection = (providerKey: string) => {
+    setCollapsedProviders((prev) => {
+      const next = new Set(prev);
+      if (next.has(providerKey)) {
+        next.delete(providerKey);
+      } else {
+        next.add(providerKey);
+      }
+      return next;
+    });
+  };
+
+  const renderProviderSectionHeader = (
+    section: ModelProviderSection,
+    options: { collapsible: boolean; collapsed: boolean; isPlugin: boolean },
+  ) => {
+    const { collapsible, collapsed, isPlugin } = options;
+    const fullLabel = formatModelProviderLabel({
+      provider: section.providerLabel,
+      providerHost: section.providerHost,
+      isUnnamedCustomProvider: section.isUnnamedCustomProvider,
+    });
+    const showUnnamedHost = section.isUnnamedCustomProvider && Boolean(section.providerHost);
+    const headerContent = (
+      <>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="flex h-4 w-4 shrink-0 items-center justify-center text-foreground">
+            {renderProviderBadgeIcon(section.providerKey, {
+              isCustomSlot: section.isCustomProviderSlot,
+              isPlugin,
+            })}
+          </span>
+          <span className="min-w-0 truncate text-[13px] font-semibold leading-5 text-foreground">
+            {section.providerLabel}
+          </span>
+          {showUnnamedHost && (
+            <>
+              <span className="shrink-0 text-[11px] leading-4 text-secondary/70" aria-hidden="true">·</span>
+              <span className="min-w-0 truncate font-mono text-[11px] font-normal leading-4 text-secondary">
+                {section.providerHost}
+              </span>
+            </>
+          )}
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5">
+          <span className="rounded-full bg-surface px-1.5 py-0.5 text-[11px] font-medium leading-none tabular-nums text-secondary">
+            {section.items.length}
+          </span>
+          {collapsible && (
+            <ChevronDownIcon
+              className={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${collapsed ? '-rotate-90' : ''}`}
+              aria-hidden="true"
+            />
+          )}
+        </span>
+      </>
+    );
+
+    const barClassName = 'flex w-full items-center justify-between gap-2 rounded-lg bg-surface-raised/80 px-2.5 py-1.5 text-left transition-colors';
+    return (
+      <div
+        data-provider-section-header=""
+        className="sticky top-0 z-10 bg-surface pb-1 pt-1.5 data-[stuck]:border-b data-[stuck]:border-border-subtle/80"
+      >
+        {collapsible ? (
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            title={fullLabel}
+            onClick={() => toggleProviderSection(section.providerKey)}
+            className={`${barClassName} hover:bg-surface-raised`}
+          >
+            {headerContent}
+          </button>
+        ) : (
+          <div title={fullLabel} className={barClassName}>
+            {headerContent}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // The server orders models by entitlement before applying busy availability.
   // Preserve that order so a service outage cannot move a model to the bottom.
   const renderModelRows = (models: Model[]) => {
-    if (visibleGroup !== ModelSelectorGroup.DshPlugin) {
-      return models.map(renderModelItem);
+    if (!shouldGroupVisibleModelsByProvider) {
+      return models.map(model => renderModelItem(model, false));
     }
-    const grouped: Array<{ providerKey: string; providerLabel: string; items: Model[] }> = [];
-    for (const model of models) {
-      const key = model.providerKey || model.provider || '';
-      const last = grouped[grouped.length - 1];
-      if (last && last.providerKey === key) {
-        last.items.push(model);
-      } else {
-        grouped.push({
-          providerKey: key,
-          providerLabel: model.provider || key,
-          items: [model],
-        });
-      }
-    }
-    return grouped.map((section, index) => (
-      <div key={section.providerKey || `plugin-group-${index}`} className={index > 0 ? 'mt-1.5' : undefined}>
-        {section.providerLabel && (
-          <div className="px-2.5 pb-1 pt-1 text-[11px] font-medium leading-4 text-secondary">
-            {section.providerLabel}
-          </div>
-        )}
-        {section.items.map(renderModelItem)}
-      </div>
-    ));
+    const grouped = groupModelsByProvider(models);
+    const collapsible = grouped.length >= 2;
+    const isPlugin = visibleGroup === ModelSelectorGroup.DshPlugin;
+    return grouped.map((section, index) => {
+      const collapsed = collapsible && collapsedProviders.has(section.providerKey);
+      return (
+        <div
+          key={section.providerKey || `provider-group-${index}`}
+          data-provider-section=""
+          className={index > 0 ? 'mt-2' : undefined}
+        >
+          {section.providerLabel && renderProviderSectionHeader(section, {
+            collapsible,
+            collapsed,
+            isPlugin,
+          })}
+          {!collapsed && (
+            <div className="ml-[18px] mt-0.5 space-y-0.5 border-l border-border-subtle pl-2">
+              {section.items.map(model => renderModelItem(model, true))}
+            </div>
+          )}
+        </div>
+      );
+    });
   };
 
   const renderMoreModelsSection = () => {
@@ -1606,6 +1821,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const hasThinkingProtocol = supportsConfigurableModelThinkingProtocol(hoveredModel);
     const thinkingConfigurable = thinkingSelectionEnabled && canConfigureModelThinking(hoveredModel);
     const showThinkingBadge = !!hoveredModel.presetId || hoveredModel.supportsThinking;
+    const showProviderDetails = !hoveredModel.isServerModel
+      && !hoveredModel.presetId
+      && Boolean(hoveredModel.provider?.trim() || hoveredModel.providerHost?.trim());
+    const hoveredProviderKey = hoveredModel.providerKey?.trim() ?? '';
+    const isHoveredCustomSlot = hoveredProviderKey.startsWith('custom_');
+    const hoveredContextWindowLabel = !hoveredModel.isServerModel && hoveredModel.contextWindow
+      ? formatCompactTokenCount(hoveredModel.contextWindow)
+      : undefined;
     const card = (
       <div
         ref={hoverCardRef}
@@ -1614,9 +1837,52 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         onMouseLeave={handleModelHoverEnd}
         onFocus={cancelHoverClose}
         onBlur={handleModelHoverEnd}
-        className="w-[220px] rounded-xl border border-border bg-surface p-3 shadow-popover pointer-events-auto"
+        className="w-[236px] rounded-xl border border-border bg-surface p-3 shadow-popover pointer-events-auto"
       >
-        <div className="text-[13px] font-semibold text-foreground leading-5">{hoveredModel.presetId ? modelPresetName(hoveredModel.presetId) : hoveredModel.name}</div>
+        <div className="break-words text-[13px] font-semibold leading-5 text-foreground">
+          {hoveredModel.presetId ? modelPresetName(hoveredModel.presetId) : hoveredModel.name}
+        </div>
+        {showProviderDetails && (
+          <div className="mt-2 space-y-1.5 rounded-lg border border-border/60 bg-surface-raised/60 px-2.5 py-2">
+            {hoveredModel.provider?.trim() && (
+              <div className="flex items-center justify-between gap-2 text-[11px] leading-4">
+                <span className="shrink-0 text-secondary">{i18nService.t('modelHoverProviderLabel')}</span>
+                <span className="flex min-w-0 items-center gap-1 font-medium text-foreground">
+                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-secondary">
+                    {renderProviderBadgeIcon(hoveredProviderKey, {
+                      isCustomSlot: isHoveredCustomSlot,
+                      isPlugin: hoveredModel.isDshPluginModel === true,
+                      className: HOVER_CARD_PROVIDER_ICON_CLASS_NAME,
+                    })}
+                  </span>
+                  <span className="truncate">{hoveredModel.provider.trim()}</span>
+                </span>
+              </div>
+            )}
+            {hoveredModel.providerHost?.trim() && (
+              <div className="flex items-center justify-between gap-2 text-[11px] leading-4">
+                <span className="shrink-0 text-secondary">{i18nService.t('modelHoverEndpointHostLabel')}</span>
+                <span className="min-w-0 truncate font-mono text-secondary" title={hoveredModel.providerHost.trim()}>
+                  {hoveredModel.providerHost.trim()}
+                </span>
+              </div>
+            )}
+            {hoveredModel.id && (
+              <div className="border-t border-border/60 pt-1.5">
+                <div className="text-[10px] leading-3 text-secondary">{i18nService.t('modelHoverModelIdLabel')}</div>
+                <div className="mt-0.5 break-all font-mono text-[11px] leading-4 text-foreground">
+                  {hoveredModel.id}
+                </div>
+              </div>
+            )}
+            {hoveredContextWindowLabel && (
+              <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-1.5 text-[11px] leading-4">
+                <span className="shrink-0 text-secondary">{i18nService.t('modelHoverContextWindowLabel')}</span>
+                <span className="font-mono text-foreground">{hoveredContextWindowLabel}</span>
+              </div>
+            )}
+          </div>
+        )}
         {hoveredModel.busy && (
           <div className="mt-2 border-t border-border pt-2">
             <p className="flex items-start gap-1.5 text-[11px] leading-4 text-red-600 dark:text-red-400">
@@ -1768,23 +2034,79 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     </div>
   );
 
+  const handleOpenModelSettings = () => {
+    setIsOpen(false);
+    window.dispatchEvent(new CustomEvent<AppDeepLinkTarget>(AppDeepLinkEvent.Navigate, {
+      detail: { kind: 'settings', tab: SettingsTabId.Model },
+    }));
+  };
+
+  const handleFooterJumpToSelected = () => {
+    if (!selectedModel || !selectedModelGroup) return;
+    setActiveGroup(selectedModelGroup);
+    const selectedProviderKey = selectedModel.providerKey?.trim();
+    if (selectedProviderKey) {
+      setCollapsedProviders((prev) => {
+        if (!prev.has(selectedProviderKey)) return prev;
+        const next = new Set(prev);
+        next.delete(selectedProviderKey);
+        return next;
+      });
+    }
+    setScrollToSelectedTick(tick => tick + 1);
+  };
+
   const renderCurrentModelFooter = () => {
-    if (!showCurrentModelFooter || !selectedModel || !selectedModelGroup) return null;
-    const inOtherGroup = selectedModelGroup !== visibleGroup;
+    if (!showCurrentModelFooter) return null;
+    const selectedName = selectedModel
+      ? (selectedModel.presetId ? modelPresetName(selectedModel.presetId) : selectedModel.name)
+      : '';
+    const inOtherGroup = selectedModelGroup !== null && selectedModelGroup !== visibleGroup;
+    const footerTitle = selectedName
+      ? (customProviderName ? `${selectedName} · ${customProviderName}` : selectedName)
+      : undefined;
     return (
-      <button
-        type="button"
-        onClick={() => setActiveGroup(selectedModelGroup)}
-        className="flex w-full items-center gap-1.5 border-t border-border/60 px-3 py-2 text-left transition-colors hover:bg-surface-raised"
-      >
-        <span className="shrink-0 text-[11px] leading-4 text-secondary">
-          {i18nService.t('modelSelectorCurrentModel')}
-        </span>
-        <span className="min-w-0 truncate text-[12px] font-medium leading-4 text-foreground">
-          {selectedModel.presetId ? modelPresetName(selectedModel.presetId) : selectedModel.name}
-        </span>
-        {inOtherGroup && <ChevronRightIcon className="ml-auto h-3 w-3 shrink-0 text-secondary" />}
-      </button>
+      <div className="flex items-center border-t border-border/60">
+        {selectedModel && selectedModelGroup ? (
+          <button
+            type="button"
+            title={footerTitle}
+            onClick={handleFooterJumpToSelected}
+            className="flex min-w-0 flex-1 items-center gap-1.5 px-3 py-2 text-left transition-colors hover:bg-surface-raised"
+          >
+            <span className="shrink-0 text-[11px] leading-4 text-secondary">
+              {i18nService.t('modelSelectorCurrentModel')}
+            </span>
+            <span className="min-w-0 truncate text-[12px] font-medium leading-4 text-foreground">
+              {selectedName}
+            </span>
+            {customProviderName && (
+              <>
+                <span className="shrink-0 text-[11px] leading-4 text-secondary/70" aria-hidden="true">·</span>
+                <span className="min-w-0 max-w-[120px] truncate text-[11px] leading-4 text-secondary">
+                  {customProviderName}
+                </span>
+              </>
+            )}
+            {inOtherGroup && <ChevronRightIcon className="ml-auto h-3 w-3 shrink-0 text-secondary" />}
+          </button>
+        ) : (
+          <div className="flex-1 px-3 py-2 text-[11px] leading-4 text-secondary">
+            {defaultLabel ?? i18nService.t('modelGroupUser')}
+          </div>
+        )}
+        {showManageModelsAction && (
+          <button
+            type="button"
+            onClick={handleOpenModelSettings}
+            title={i18nService.t('modelSelectorManageModels')}
+            aria-label={i18nService.t('modelSelectorManageModels')}
+            className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+          >
+            <Cog6ToothIcon className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -1815,11 +2137,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       )}
       <div
         ref={scrollContainerRef}
+        onScroll={shouldGroupVisibleModelsByProvider ? syncStickyProviderHeaders : undefined}
         style={{
           maxHeight: listMaxHeight,
           minHeight: stableListMinHeight !== undefined ? Math.min(stableListMinHeight, listMaxHeight) : undefined,
         }}
-        className="model-selector-scroll overflow-y-auto px-1.5 py-1"
+        className={`model-selector-scroll overflow-y-auto px-1.5 ${shouldGroupVisibleModelsByProvider ? 'pb-1.5 pt-0' : 'py-1'}`}
       >
         {defaultLabel && (
           <button
@@ -1847,17 +2170,17 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     >
       <Tooltip
         className={iconOnly ? undefined : triggerMaxWidthClass}
-        content={triggerLabel}
+        content={triggerTooltipContent}
         position={TooltipPosition.Top}
         delay={300}
         multiline
-        disabled={!iconOnly || isOpen || Boolean(restrictedPrompt)}
+        disabled={(!iconOnly && !(hideCustomProviderName && Boolean(customProviderName))) || isOpen || Boolean(restrictedPrompt)}
       >
         <button
           type="button"
           disabled={disabled}
           onClick={toggleOpen}
-          aria-label={iconOnly ? `${i18nService.t('model')}: ${triggerLabel}` : undefined}
+          aria-label={iconOnly ? `${i18nService.t('model')}: ${triggerTooltipContent}` : undefined}
           aria-expanded={isOpen}
           className={`flex min-w-0 items-center overflow-hidden hover:bg-surface-raised text-foreground transition-colors disabled:opacity-70 disabled:cursor-wait ${triggerClassName} ${selectedModel?.busy ? 'text-secondary opacity-60 grayscale' : ''} ${isOpen ? 'bg-surface-raised' : ''}`}
         >
@@ -1880,7 +2203,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {showCustomProviderName && (
                 <>
                   <span className="shrink-0 opacity-50" aria-hidden="true">·</span>
-                  <span className="min-w-0 max-w-[80px] truncate">{customProviderName}</span>
+                  <span className="min-w-0 max-w-[120px] truncate">{customProviderName}</span>
                 </>
               )}
             </span>
@@ -1899,7 +2222,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {showCustomProviderName && (
                 <>
                   <span className="shrink-0 opacity-50" aria-hidden="true">·</span>
-                  <span className="min-w-0 max-w-[80px] truncate">{customProviderName}</span>
+                  <span className="min-w-0 max-w-[120px] truncate">{customProviderName}</span>
                 </>
               )}
             </span>

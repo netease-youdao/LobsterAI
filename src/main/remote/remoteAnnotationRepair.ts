@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 
+import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import type { RemoteAvailabilityStore } from './remoteAvailabilityStore';
 import type { RecoveryCandidate } from './remoteLiveRecovery';
 import { assertRemoteSidecarHeadroom } from './remoteSidecarHeadroom';
@@ -11,6 +12,7 @@ interface LedgerStatements {
   previous: Database.Statement;
   page: Database.Statement;
   upsert: Database.Statement;
+  checked: Map<string, string>;
 }
 
 const ledgerStatements = new WeakMap<Database.Database, LedgerStatements>();
@@ -21,7 +23,8 @@ function getLedgerStatements(db: Database.Database): LedgerStatements {
   if (!cached) {
     cached = {
       previous: db.prepare('SELECT writer_generation,object_cursor FROM availability_annotation_scan WHERE scope=? AND local_id=?'),
-      page: db.prepare(`SELECT object_id FROM availability_objects
+      checked: new Map(),
+      page: db.prepare(`SELECT object_id,source_revision,CASE WHEN json_valid(result) THEN json_extract(result,'$.annotationDisplayVersion') END AS version FROM availability_objects
         WHERE scope=? AND local_id=? AND object_id>? AND object_id<'message;' ORDER BY object_id LIMIT ?`),
       upsert: db.prepare(`INSERT INTO availability_annotation_scan VALUES(?,?,?,?) ON CONFLICT(scope,local_id)
         DO UPDATE SET writer_generation=excluded.writer_generation,object_cursor=excluded.object_cursor`),
@@ -47,9 +50,12 @@ export function annotationRepairCandidates(core: Database.Database, ledger: Remo
   const ledgerDb = ledger.db;
   const stmts = getLedgerStatements(ledgerDb);
   const previous = stmts.previous.get(scope, localId) as { writer_generation: string; object_cursor: string } | undefined;
-  const cursor = previous?.writer_generation === writerGeneration && /^message:[A-Za-z0-9_-]{1,64}$/u.test(previous.object_cursor)
+  const saved = previous?.writer_generation === writerGeneration && /^message:[A-Za-z0-9_-]{1,64}$/u.test(previous.object_cursor)
     ? previous.object_cursor : 'message:';
-  const page = stmts.page.all(scope, localId, cursor, ScanLimit) as Array<{ object_id: string }>;
+  const key = JSON.stringify([scope, localId, writerGeneration, saved]);
+  const cursor = stmts.checked.get(key) || saved;
+  const page = stmts.page.all(scope, localId, cursor, ScanLimit) as Array<{ object_id: string; source_revision: string; version: number | null }>;
+  stmts.checked.delete(key);
   const result: RecoveryCandidate[] = [];
   let next = '';
   if (page.length) {
@@ -60,11 +66,17 @@ export function annotationRepairCandidates(core: Database.Database, ledger: Remo
       if (!/^[A-Za-z0-9_-]{1,64}$/u.test(objectId)) continue;
       const row = source.get(localId, objectId) as { revision: number; deleted: number; type: string; sequence: number } | undefined;
       if (!row || row.deleted || row.type !== 'user') continue;
+      if (item.version === RemoteAnnotationDisplayVersion && item.source_revision === String(row.revision)) continue;
       result.push({ object_id: objectId, revision: row.revision, kind: 'message', position: row.sequence, annotationCheck: true });
       if (result.length === CandidateLimit) break;
     }
   }
-  if (previous?.writer_generation !== writerGeneration || previous.object_cursor !== next) {
+  // Do not dirty the sidecar just to rotate over already checked pages.
+  // On eviction or restart we repeat a bounded scan from the durable cursor.
+  if (page.length && !result.length && page.every(item => item.version === RemoteAnnotationDisplayVersion)) {
+    if (stmts.checked.size >= 2048) stmts.checked.delete(stmts.checked.keys().next().value!);
+    stmts.checked.set(key, page.length === ScanLimit ? next : 'message:');
+  } else if ((next || previous?.object_cursor) && (previous?.writer_generation !== writerGeneration || previous.object_cursor !== next)) {
     assertRemoteSidecarHeadroom(ledgerDb.name, 256, 0);
     stmts.upsert.run(scope, localId, writerGeneration, next);
   }

@@ -218,6 +218,7 @@ export interface CoworkMessage {
 
 // Cowork session
 export interface CoworkSession {
+  readOnlyHistory?: boolean;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -469,6 +470,10 @@ export interface SubagentSessionSummary {
   parentAgentId?: string | null;
   parentTitle?: string | null;
   parentUpdatedAt?: number | null;
+  callerAgentId?: string | null;
+  rootAgentId?: string | null;
+  promotedSessionId?: string | null;
+  updatedAt?: number;
   status: SubagentSessionStatus;
   createdAt: number;
   endedAt: number | null;

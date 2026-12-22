@@ -16,6 +16,7 @@ import {
 } from '../shared/agent';
 import { CoworkSessionSource } from '../shared/cowork/constants';
 import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
+import { DSH_SESSION_ID_PREFIX } from '../shared/dshEngine/hostConstants';
 import { ModelThinkingLevel } from '../shared/providers/modelThinking';
 
 vi.mock('electron', () => ({
@@ -32,7 +33,7 @@ import { buildExternalDshMessageId,DshExternalMessagePartKind } from './libs/age
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { LocalDshSessionBindingStore } from './libs/dsh/localDshSessionBindingStore';
 import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
-import { EXTERNAL_SESSION_ORDER_REPAIR_KEY, FORK_TOOL_USE_ID_REPAIR_KEY, SqliteStore } from './sqliteStore';
+import { EXTERNAL_SESSION_ORDER_REPAIR_KEY, FORK_TOOL_USE_ID_REPAIR_KEY, ORPHANED_DSH_RUNS_REPAIR_KEY, SqliteStore } from './sqliteStore';
 
 let tempDirs: string[] = [];
 
@@ -156,6 +157,38 @@ test.each(['unbound', 'compaction-only', 'continued'] as const)(
     }
   },
 );
+
+test('cleans only orphaned native DSH runs and their cached messages on upgrade', async () => {
+  const dataPath = createTempUserDataPath();
+  const initial = await SqliteStore.create(dataPath);
+  const db = initial.getDatabase();
+  const store = new CoworkStore(db);
+  const live = store.createSession('Live', dataPath, '', 'local', []);
+  const independent = store.createSession('Kept', dataPath, '', 'local', []);
+  store.addMessage(independent.id, { type: 'user', content: 'independent' });
+  const add = db.prepare(`INSERT INTO subagent_runs
+    (id, session_key, parent_session_id, child_cowork_session_id, created_at) VALUES (?, ?, ?, ?, 1)`);
+  const orphan = DSH_SESSION_ID_PREFIX + 'orphan';
+  const visible = DSH_SESSION_ID_PREFIX + 'visible';
+  add.run(orphan, orphan, 'deleted', independent.id);
+  add.run(visible, visible, live.id, null);
+  add.run('legacy', 'agent:main:subagent:legacy', 'not-imported', null);
+  db.exec(`INSERT INTO subagent_messages (id, run_id, type, content, created_at)
+    SELECT id, id, 'user', 'saved', 1 FROM subagent_runs`);
+  initial.delete(ORPHANED_DSH_RUNS_REPAIR_KEY);
+  initial.close();
+
+  const upgraded = await SqliteStore.create(dataPath);
+  try {
+    const repaired = upgraded.getDatabase();
+    expect(repaired.prepare('SELECT id FROM subagent_runs ORDER BY id').pluck().all()).toEqual([visible, 'legacy']);
+    expect(repaired.prepare('SELECT run_id FROM subagent_messages ORDER BY run_id').pluck().all()).toEqual([visible, 'legacy']);
+    expect(new CoworkStore(repaired).getSession(independent.id)?.messages[0]?.content).toBe('independent');
+    expect(upgraded.get(ORPHANED_DSH_RUNS_REPAIR_KEY)).toBe(true);
+  } finally {
+    upgraded.close();
+  }
+});
 
 test('restores historical external session order once and preserves later conversations and pins', async () => {
   const dataPath = createTempUserDataPath();

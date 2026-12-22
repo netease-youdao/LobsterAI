@@ -72,6 +72,17 @@ test('input attachments remain in transcript order and outside the generated fil
   assert.ok(rows.every(row => !row.artifacts));
 });
 
+test('tool previews stay out of the reply when structured output is missing', () => {
+  const tool = { ...message('output', []), contentState:'desktop_only', preview:'<path>filler.txt</path>' };
+  const rows = timelineParts([
+    message('read', [input]), tool, { ...tool, messageId:'empty', contentState:'complete' },
+    { messageId:'answer', role:'assistant', contentState:'desktop_only', preview:'Final answer' }
+  ], []);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].call.input, input);
+  assert.equal(rows[1].plainText, 'Final answer');
+});
+
 test('desktop-only replies, incomplete projections and streaming placeholders follow Android display precedence', () => {
   const row = extra => timelineParts([{messageId:'a',role:'assistant',...extra}],[])[0];
   assert.equal(row({contentState:'desktop_only',blocks:[input],text:'摘要'}).plainText,'摘要');

@@ -91,22 +91,35 @@ export default function SelectionSurface({ state }: { state: DesktopCompanionSta
   }, [command]);
   usePointerPassThrough(selection?.id, setPassThrough);
 
-  useEffect(() => api.onSelection(next => {
-    const previous = selectionRef.current;
-    selectionRef.current = next;
-    setSelection(next);
-    if (!next || next.id !== previous?.id || next.action !== previous?.action) {
-      clearTimeout(copiedTimer.current);
-      setStream(null);
-      setTurns([]);
-      setQuestion('');
-      setError('');
-      setInput('');
-      setCopied(false);
-      setCopyError('');
-      setMinimumCardHeight(undefined);
-    }
-  }), [api]);
+  useEffect(() => {
+    let active = true;
+    let receivedPush = false;
+    const accept = (next: DesktopCompanionSelection | null) => {
+      if (!active) return;
+      const previous = selectionRef.current;
+      selectionRef.current = next;
+      setSelection(next);
+      if (!next || next.id !== previous?.id || next.action !== previous?.action) {
+        clearTimeout(copiedTimer.current);
+        setStream(null);
+        setTurns([]);
+        setQuestion('');
+        setError('');
+        setInput('');
+        setCopied(false);
+        setCopyError('');
+        setMinimumCardHeight(undefined);
+      }
+    };
+    const unsubscribe = api.onSelection(next => {
+      receivedPush = true;
+      accept(next);
+    });
+    void api.getSelection().then(next => {
+      if (!receivedPush && next) accept(next);
+    }).catch(() => {});
+    return () => { active = false; unsubscribe(); };
+  }, [api]);
 
   useEffect(() => () => clearTimeout(copiedTimer.current), []);
 

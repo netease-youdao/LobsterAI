@@ -16,6 +16,19 @@ class RemoteActivityLayoutTest {
         RemoteContentBlock(type, text, null, id, if (type.startsWith("tool_")) id else null, name)
     private fun message(id: String, blocks: List<RemoteContentBlock>) =
         RemoteMessageItem(id, "1", "1", "assistant", "", false, blocks, "complete")
+    @Test fun toolPreviewsNeverSplitActivityOrBecomeTheAnswer() {
+        val read = message("read", listOf(block("tool_input", "call", "read"))).copy(role = "tool")
+        val output = message("output", emptyList()).copy(role = "tool", contentState = "desktop_only",
+            preview = "<path>filler.txt</path>")
+        val empty = output.copy(id = "empty", contentState = "complete")
+        val answer = message("answer", emptyList()).copy(contentState = "desktop_only", preview = "Final answer")
+        val sections = RemoteActivityLayout.sections(listOf(read, output, empty, answer))
+        assertEquals(2, sections.size)
+        val partition = RemoteActivityLayout.partition(sections, false, emptyList())
+        assertEquals("read", partition.folded.single().blocks.single().messageId)
+        assertEquals(answer, partition.visible.single().message)
+    }
+
     @Test fun stoppedTurnUsesOneFooterEvenWithoutAnAnswer() {
         val user = message("user", emptyList()).copy(role = "user", runId = "run")
         val thought = message("thinking", listOf(block("thinking", "work"))).copy(runId = "run")

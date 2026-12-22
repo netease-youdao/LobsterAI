@@ -6,6 +6,8 @@ import {
   type WorkspaceDirectoryEntry,
   WorkspaceDirectoryEntryKind,
 } from '../../../shared/artifactPreview/blankDocument';
+import { t } from '../../i18n';
+import { workspaceErrorMessage } from './errors';
 
 export const MAX_WORKSPACE_DIRECTORY_ENTRIES = 500;
 
@@ -53,7 +55,7 @@ export async function listWorkspaceDirectoryEntries(
 ): Promise<ListWorkspaceDirectoryResponse> {
   const trimmedRoot = rootDirectory.trim();
   if (!trimmedRoot || !path.isAbsolute(trimmedRoot)) {
-    return { success: false, error: 'No valid working directory available' };
+    return { success: false, error: t('workspaceDirectoryInvalid') };
   }
 
   const resolvedRoot = path.resolve(trimmedRoot);
@@ -65,7 +67,7 @@ export async function listWorkspaceDirectoryEntries(
       success: false,
       rootPath: resolvedRoot,
       directoryPath: resolvedTarget,
-      error: 'Target directory must stay inside the workspace root',
+      error: t('workspaceDirectoryOutsideRoot'),
     };
   }
 
@@ -78,7 +80,7 @@ export async function listWorkspaceDirectoryEntries(
       success: false,
       rootPath: resolvedRoot,
       directoryPath: resolvedTarget,
-      error: error instanceof Error ? error.message : 'Directory does not exist',
+      error: workspaceErrorMessage(error, t('workspaceDirectoryReadFailed')),
     };
   }
 
@@ -87,7 +89,7 @@ export async function listWorkspaceDirectoryEntries(
       success: false,
       rootPath: resolvedRoot,
       directoryPath: resolvedTarget,
-      error: 'Target path is not a directory',
+      error: t('workspaceDirectoryInvalid'),
     };
   }
 
@@ -99,7 +101,7 @@ export async function listWorkspaceDirectoryEntries(
       success: false,
       rootPath: resolvedRoot,
       directoryPath: resolvedTarget,
-      error: error instanceof Error ? error.message : 'Failed to read directory',
+      error: workspaceErrorMessage(error, t('workspaceDirectoryReadFailed')),
     };
   }
 

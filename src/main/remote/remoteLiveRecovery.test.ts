@@ -431,4 +431,42 @@ describe('recovery scheduling and durable ACK regressions', () => {
     }
     expect(f.publisher.sessionHealth('local')).toMatchObject({ degraded: false });
   });
+
+  it('does not queue redundant tool refreshes when recentLiveCandidates already indexed normal tool messages', async () => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    f.store.transaction(() => {
+      f.db.prepare("DELETE FROM cowork_messages WHERE id='message'").run();
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)')
+        .run('tu-normal', 'local', 'tool_use', '', JSON.stringify({ toolUseId: 'call_normal', toolName: 'Read' }), 2, 1);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)')
+        .run('tr-normal', 'local', 'tool_result', 'done', JSON.stringify({ toolUseId: 'call_normal', isFinal: true }), 3, 2);
+    });
+    await f.controls();
+    for (let tick = 0; tick < 8; tick++) {
+      (f.publisher as any).liveScan.clear();
+      await f.live();
+    }
+    const toolCalls = f.request.mock.calls.filter(call => call[0] === '/sync/live-projections' && call[2].objectKind === 'tool');
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls[0][2].representation).toBe('complete');
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_tool_refresh').get()).toEqual({ n: 0 });
+
+    const recovery = new RemoteLiveRecovery(f.publisher.ledger);
+    const rev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='tr-normal'").get() as { revision: number }).revision;
+    expect(recovery.recordToolSource(f.db, f.context.scope, 'local', {
+      messageId: 'tr-normal', toolId: 'call_normal', sourceRevision: String(rev),
+    })).toBe(false);
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_tool_refresh').get()).toEqual({ n: 0 });
+  });
+
+  it('updates core tool-source index without queuing tool refresh when queueRefresh is false', () => {
+    const f = metadataFixture();
+    const recovery = new RemoteLiveRecovery(f.publisher.ledger);
+    expect(recovery.recordToolSource(f.db, f.context.scope, 'local', {
+      messageId: 'message', toolId: 'call', sourceRevision: String(f.revision),
+    }, { queueRefresh: false })).toBe(true);
+    expect(f.db.prepare("SELECT tool_id FROM remote_live_tool_sources WHERE message_id='message'").get()).toEqual({ tool_id: 'call' });
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_tool_refresh').get()).toEqual({ n: 0 });
+  });
 });

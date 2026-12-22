@@ -174,3 +174,44 @@ describe('mobile file attachment display', () => {
     expect(extractRemoteMessageFileAttachments(content)).toEqual({ text: content, attachments: [] });
   });
 });
+
+describe('mixed image and file display parts', () => {
+  test('renders both local image previews and multiple file cards in the same message', () => {
+    const content = [
+      '结合这张图和两份文件一起总结',
+      '输入文件: /Users/me/attachments/report.pdf',
+      '输入文件: /Users/me/attachments/notes.docx',
+    ].join('\n');
+    const result = getUserMessageDisplayParts(content, {
+      localMediaAttachments: [
+        { localPath: '/Users/me/attachments/report.pdf', mimeType: 'application/pdf', name: 'report.pdf' },
+        { localPath: '/Users/me/attachments/notes.docx', mimeType: 'application/octet-stream', name: 'notes.docx' },
+        { localPath: '/Users/me/attachments/popo-image-1.webp', mimeType: 'image/webp', name: 'popo-image-1.webp' },
+      ],
+    });
+    expect(result).toEqual({
+      text: '结合这张图和两份文件一起总结\n\n![](file:///Users/me/attachments/popo-image-1.webp)',
+      attachments: [
+        { path: '/Users/me/attachments/report.pdf', name: 'report.pdf', isDirectory: false },
+        { path: '/Users/me/attachments/notes.docx', name: 'notes.docx', isDirectory: false },
+      ],
+      pastedTexts: [],
+    });
+  });
+
+  test('renders both image preview and file card when message has no caption text', () => {
+    const result = getUserMessageDisplayParts('输入文件: /Users/me/attachments/report.pdf', {
+      localMediaAttachments: [
+        { localPath: '/Users/me/attachments/report.pdf', mimeType: 'application/pdf', name: 'report.pdf' },
+        { localPath: '/Users/me/attachments/popo-image-1.png', mimeType: 'image/png', name: 'popo-image-1.png' },
+      ],
+    });
+    expect(result).toEqual({
+      text: '![](file:///Users/me/attachments/popo-image-1.png)',
+      attachments: [
+        { path: '/Users/me/attachments/report.pdf', name: 'report.pdf', isDirectory: false },
+      ],
+      pastedTexts: [],
+    });
+  });
+});

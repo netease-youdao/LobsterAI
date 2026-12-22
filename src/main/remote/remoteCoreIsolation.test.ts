@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteHistoryStore } from './remoteHistoryStore';
 import { RemoteStore } from './remoteStore';
 
@@ -21,6 +22,18 @@ function fixture() {
 afterEach(() => { for (const db of databases.splice(0)) if (db.open) db.close(); });
 
 describe('core writes independent of optional synchronization', () => {
+  it('settles cancellation without authorizing delivery when a stop intent is damaged', () => {
+    const { store, db, create } = fixture();
+    create('s');
+    store.beginRun('s', 'run');
+    const boundary = vi.fn();
+    store.setFileTerminalBoundary(boundary);
+    db.prepare('INSERT INTO remote_state VALUES(?,?)').run('desktopStop:s', '{');
+    store.updateRun('s', RemoteRunStatus.Cancelled);
+    expect(store.run('s')?.status).toBe(RemoteRunStatus.Cancelled);
+    expect(boundary).toHaveBeenCalledWith('s', 'run', false);
+  });
+
   it('keeps owner, run and messages durable when optional schema initialization fails', () => {
     const { store, db, create } = fixture();
     db.exec('CREATE VIEW remote_projection AS SELECT 1 AS unavailable');
