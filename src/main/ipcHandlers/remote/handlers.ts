@@ -12,6 +12,7 @@ import { sameOwner } from '../../remote/canonical';
 import { configureRemoteSettings } from '../../remote/configureRemoteSettings';
 import type { RemoteBridge } from '../../remote/remoteBridge';
 import { withRemoteConnectionAccount } from '../../remote/remoteConnectionIpc';
+import type { RemoteIdentityRecoveryOutcome } from '../../remote/remoteIdentityRecovery';
 import { RemoteInitializationError} from '../../remote/remoteInitialization';
 import { remotePerformance, RemotePerformanceStage } from '../../remote/remotePerformanceLog';
 import type { RemoteSettingsController } from '../../remote/remoteSettingsController';
@@ -28,6 +29,8 @@ export function registerRemoteHandlers(deps: {
   controller(): RemoteSettingsController | null;
   bridge(retry?: boolean): RemoteBridge;
   recoverForEnable(): Promise<RemoteBridge>;
+  recoverLossless?(): Promise<RemoteBridge | null>;
+  resetIdentity?(): Promise<{ bridge: RemoteBridge; outcome: RemoteIdentityRecoveryOutcome }>;
   hasBridge?(): boolean;
   retryAccount(): Promise<void>;
   onCloudSyncEnabled?(owner: RemoteOwner): void;
@@ -90,9 +93,10 @@ export function registerRemoteHandlers(deps: {
       const disablingSync = changes.enabled === false || changes.cloudSyncEnabled === false;
       if (disablingSync) disableRevision++;
       if (disablingSync && changes.remoteControlEnabled !== true && changes.name === undefined && !changes.retry && !changes.retryFiles && !changes.workspace
-        && !changes.removeWorkspaceId && !changes.reregister && !changes.retrySessionId) return deps.disable();
+        && !changes.removeWorkspaceId && !changes.reregister && !changes.resetIdentity && !changes.retrySessionId) return deps.disable();
       try {
-        const enabling = changes.cloudSyncEnabled === true || changes.enabled === true || changes.remoteControlEnabled === true;
+        const resettingIdentity = changes.resetIdentity === true;
+        const enabling = resettingIdentity || changes.cloudSyncEnabled === true || changes.enabled === true || changes.remoteControlEnabled === true;
         const revision = disableRevision;
         if (changes.retry || enabling) {
           const epoch = getRemoteAccountEpoch();
@@ -108,6 +112,31 @@ export function registerRemoteHandlers(deps: {
         const previousState = deps.controller()?.state() ?? deps.state?.();
         const wasCloudSyncEnabled = Boolean(previousState?.cloudSyncEnabled ?? previousState?.enabled);
         const currentFailure = previousState?.initializationFailure;
+        if (resettingIdentity) {
+          if (!deps.resetIdentity) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+          const { bridge } = await deps.resetIdentity();
+          if (configureEpoch !== getRemoteAccountEpoch()) throw new Error(RemoteSettingsError.AccountChanged);
+          if (revision !== disableRevision) throw new Error('Remote enable superseded');
+          const configured = await remotePerformance.async(RemotePerformanceStage.RemoteConfigure, () => bridge.configure({ cloudSyncEnabled: true }));
+          const nextState = deps.controller()?.state() ?? readRemoteState();
+          const isNowCloudSyncEnabled = Boolean(nextState?.cloudSyncEnabled ?? nextState?.enabled);
+          if (
+            !wasCloudSyncEnabled
+            && isNowCloudSyncEnabled
+            && !nextState?.recoveryNewTasksOnly
+            && configureOwner
+            && configureEpoch === getRemoteAccountEpoch()
+            && sameOwner(configureOwner, getCurrentRemoteOwner())
+          ) {
+            try { deps.onCloudSyncEnabled?.(configureOwner); }
+            catch (error) { console.warn('[CloudSync] Post-enable agent restoration failed:', error); }
+          }
+          return configured;
+        }
+        const pureRecheck = changes.retry === true && changes.enabled === undefined
+          && changes.cloudSyncEnabled === undefined && changes.remoteControlEnabled === undefined
+          && changes.name === undefined && !changes.workspace && !changes.removeWorkspaceId
+          && !changes.retryFiles && !changes.reregister && !changes.retrySessionId;
         const manualInitialize = changes.retry === true || (enabling && (
           currentFailure === RemoteInitializationFailure.DependencyUnavailable
           || currentFailure === RemoteInitializationFailure.SecureStorageUnavailable
@@ -116,10 +145,21 @@ export function registerRemoteHandlers(deps: {
         let bridge: RemoteBridge;
         try { bridge = remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => initializeRemoteBridge(manualInitialize)); }
         catch (error) {
-          if (!(error instanceof RemoteInitializationError) || error.failure !== RemoteInitializationFailure.IdentityUnreadable
-            || !(changes.cloudSyncEnabled === true || changes.enabled === true)) throw error;
-          bridge = await deps.recoverForEnable();
-          if (configureEpoch !== getRemoteAccountEpoch()) throw new Error(RemoteSettingsError.AccountChanged);
+          if (error instanceof RemoteInitializationError && error.failure === RemoteInitializationFailure.IdentityUnreadable) {
+            if (changes.cloudSyncEnabled === true || changes.enabled === true) {
+              bridge = await deps.recoverForEnable();
+              if (configureEpoch !== getRemoteAccountEpoch()) throw new Error(RemoteSettingsError.AccountChanged);
+            } else if (pureRecheck && deps.recoverLossless) {
+              const recovered = await deps.recoverLossless();
+              if (configureEpoch !== getRemoteAccountEpoch()) throw new Error(RemoteSettingsError.AccountChanged);
+              if (!recovered) throw error;
+              bridge = recovered;
+            } else {
+              throw error;
+            }
+          } else {
+            throw error;
+          }
         }
         if (enabling && revision !== disableRevision) throw new Error('Remote enable superseded');
         const configured = await remotePerformance.async(RemotePerformanceStage.RemoteConfigure, () => bridge.configure(changes));

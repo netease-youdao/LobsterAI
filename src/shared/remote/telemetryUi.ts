@@ -1,5 +1,5 @@
 export const RemoteTelemetryUiAction = { Open: 'open', Enable: 'enable', Disable: 'disable', RetryConnection: 'retry_connection',
-  RetryTask: 'retry_task', Refresh: 'refresh', KeepAwake: 'keep_awake', Configure: 'configure' } as const;
+  RetryTask: 'retry_task', Refresh: 'refresh', KeepAwake: 'keep_awake', Configure: 'configure', ResetIdentity: 'reset_identity' } as const;
 export const RemoteTelemetryUiStage = { Open: 'open', Click: 'click', Result: 'result' } as const;
 export const RemoteTelemetryUiSurface = { Popover: 'remote_popover', Devices: 'remote_devices', Settings: 'settings' } as const;
 export interface RemoteTelemetryUiInput {

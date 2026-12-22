@@ -1483,6 +1483,7 @@ const coworkSlice = createSlice({
 
     updateCurrentSessionRecoveryTokens(state, action: PayloadAction<{
       sessionId: string;
+      readOnlyHistory?: boolean;
       legacyContinuationToken?: string;
       historyRecoveryToken?: string;
     }>) {
@@ -1492,6 +1493,7 @@ const coworkSlice = createSlice({
         state.currentSession.legacyContinuationToken || state.currentSession.historyRecoveryToken,
       );
       const hasTokens = Boolean(legacyContinuationToken || historyRecoveryToken);
+      if (action.payload.readOnlyHistory !== undefined) state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
       state.currentSession.legacyContinuationToken = legacyContinuationToken;
       state.currentSession.historyRecoveryToken = historyRecoveryToken;
       // When previously-present recovery tokens clear, drop transient client-only

@@ -15,10 +15,36 @@ const harness = vi.hoisted(() => ({
     isStillValid?: () => boolean;
   }) => ({ outcome: 'needs_inline_confirm', summary: null })),
   refreshSummary: vi.fn(async () => null),
+  refreshSessionRecoveryTokens: vi.fn(async () => undefined),
   refresh: vi.fn(async () => undefined),
   management: { accountEpoch: null as string | null, data: null as RemoteConnectionsSnapshot | null, loading: false, error: null as string | null, operations: {} },
   resume: vi.fn(async () => true),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
+  states: [] as unknown[],
+  stateIndex: 0,
+}));
+vi.mock('react', async (importOriginal) => {
+  const original = await importOriginal<typeof import('react')>();
+  return {
+    ...original,
+    useState: (initial: unknown) => {
+      const index = harness.stateIndex++;
+      if (!(index in harness.states)) {
+        harness.states[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+      }
+      return [
+        harness.states[index],
+        (value: unknown) => {
+          harness.states[index] = typeof value === 'function'
+            ? (value as (prev: unknown) => unknown)(harness.states[index])
+            : value;
+        },
+      ];
+    },
+  };
+});
+vi.mock('../common/Modal', () => ({
+  default: ({ isOpen, children }: { isOpen?: boolean; children: React.ReactNode }) => (isOpen ? children : null),
 }));
 vi.mock('../../services/remoteSettings', () => ({ remoteSettingsService: {
   getSnapshot: () => harness.snapshot,
@@ -26,6 +52,7 @@ vi.mock('../../services/remoteSettings', () => ({ remoteSettingsService: {
   submit: harness.submit,
   refresh: harness.refresh,
 } }));
+vi.mock('../../services/cowork', () => ({ coworkService: { refreshSessionRecoveryTokens: harness.refreshSessionRecoveryTokens } }));
 vi.mock('../../services/remoteDeviceConnections', () => ({ remoteDeviceConnectionsService: {
   getSnapshot: () => harness.management, subscribe: () => () => undefined, refresh: harness.refresh, resume: harness.resume,
 } }));
@@ -40,7 +67,11 @@ vi.mock('../../services/ownershipBatch', () => ({
     refreshSummary: harness.refreshSummary,
   },
 }));
-vi.mock('react-redux', () => ({ useSelector: () => 1 }));
+vi.mock('react-redux', () => ({
+  useSelector: (select: (state: unknown) => unknown) => select({
+    auth: { accountGeneration: 1 }, cowork: { currentSession: { id: 'open-session' } },
+  }),
+}));
 vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   const runtime = await importOriginal<typeof import('react/jsx-dev-runtime')>();
   const jsxDEV: typeof runtime.jsxDEV = (...args) => {
@@ -57,13 +88,17 @@ const connected: RemoteSettingsState = {
   owner: { userId: 'user-a', scopeKey: 'personal' }, workspaces: [], accessRequests: [],
   connectionStatus: RemoteConnectionStatus.Online, settingsSyncStatus: RemoteSyncStatus.Synced,
 };
-const render = (loginAllowed = true) => {
+const renderWithState = (loginAllowed = true, preserveState = false) => {
   const onLogin = vi.fn();
   harness.buttons.length = 0;
+  if (!preserveState) harness.states = [];
+  harness.stateIndex = 0;
   const html = renderToStaticMarkup(React.createElement(RemoteDeviceSettings, { onLogin, loginAllowed }));
   const button = (key: string) => harness.buttons.find(props => props['aria-label'] === i18nService.t(key) || props.children === i18nService.t(key));
   return { html, onLogin, button };
 };
+const render = (loginAllowed = true) => renderWithState(loginAllowed, false);
+const rerender = (loginAllowed = true) => renderWithState(loginAllowed, true);
 const click = (button: React.ButtonHTMLAttributes<HTMLButtonElement> | undefined) => {
   expect(button).toBeDefined();
   button?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
@@ -77,6 +112,7 @@ beforeEach(() => {
     summary: null,
   });
   harness.refreshSummary.mockClear();
+  harness.refreshSessionRecoveryTokens.mockClear();
   harness.management = { accountEpoch: null, data: null, loading: false, error: null, operations: {} };
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
@@ -172,6 +208,9 @@ describe('current remote device settings', () => {
     expect(html).not.toContain(i18nService.t('remoteUnavailable'));
     expect(html).not.toContain('private credential details');
     expect(html.includes(i18nService.t('remoteLocalIdentityRecoveryHelp'))).toBe(
+      initializationFailure === RemoteInitializationFailure.IdentityUnreadable || initializationFailure === RemoteInitializationFailure.IdentityInvalid,
+    );
+    expect(Boolean(button('remoteResetIdentityAction'))).toBe(
       initializationFailure === RemoteInitializationFailure.IdentityUnreadable || initializationFailure === RemoteInitializationFailure.IdentityInvalid,
     );
     expect(button('remoteRenameDevice')?.disabled).toBe(true);
@@ -400,9 +439,77 @@ describe('current remote device settings', () => {
     }
   });
 
-  test('still explains a local disable that has not reached the cloud', () => {
+  test('still explains a local disable that has not reached the cloud, except when local initialization failed', () => {
     harness.snapshot.state = { ...connected, enabled: false, connected: false, settingsSyncStatus: RemoteSyncStatus.Pending };
     expect(render().html).toContain(i18nService.t('remoteDisabledPending'));
+
+    harness.snapshot.state = {
+      ...connected,
+      enabled: false,
+      connected: false,
+      settingsSyncStatus: RemoteSyncStatus.Pending,
+      initializationFailure: RemoteInitializationFailure.IdentityUnreadable,
+    };
+    const broken = render();
+    expect(broken.html).toContain(i18nService.t('remoteLocalIdentityUnreadable'));
+    expect(broken.html).not.toContain(i18nService.t('remoteDisabledPending'));
+  });
+
+  test('a pending reset does not announce the temporary disabled state as a local user choice', async () => {
+    harness.snapshot.state = { ...connected, enabled: false, initializationFailure: RemoteInitializationFailure.IdentityUnreadable };
+    click(render().button('remoteResetIdentityAction'));
+    let finish!: (saved: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    harness.submit.mockReturnValueOnce(pending);
+    click(rerender().button('remoteResetIdentityConfirm'));
+    harness.snapshot.state = { ...connected, enabled: false, connected: false, settingsSyncStatus: RemoteSyncStatus.Pending };
+    expect(rerender().html).not.toContain(i18nService.t('remoteDisabledPending'));
+    finish(false);
+    await pending;
+    expect(harness.refreshSessionRecoveryTokens).not.toHaveBeenCalled();
+    expect(rerender().html).toContain(i18nService.t('remoteDisabledPending'));
+  });
+
+  test('requires explicit modal confirmation before submitting resetIdentity and refreshes ownership summary on success', async () => {
+    harness.snapshot.state = {
+      ...connected,
+      enabled: false,
+      cloudSyncEnabled: false,
+      remoteControlEnabled: false,
+      connected: false,
+      initializationFailure: RemoteInitializationFailure.IdentityUnreadable,
+    };
+    const initial = render();
+    click(initial.button('remoteResetIdentityAction'));
+    expect(harness.submit).not.toHaveBeenCalled();
+
+    const modalView = rerender();
+    expect(modalView.html).toContain(i18nService.t('remoteResetIdentityModalTitle'));
+    expect(modalView.html).toContain(i18nService.t('remoteResetIdentityModalPointPreserve'));
+    expect(modalView.html).toContain(i18nService.t('remoteResetIdentityModalPointSync'));
+    expect(modalView.html).toContain(i18nService.t('remoteResetIdentityModalPointOldDevice'));
+
+    harness.submit.mockImplementationOnce(async () => {
+      harness.snapshot.state = {
+        ...connected,
+        enabled: true,
+        cloudSyncEnabled: true,
+        remoteControlEnabled: false,
+        initializationFailure: undefined,
+        recoveryNewTasksOnly: true,
+      };
+      return true;
+    });
+    click(modalView.button('remoteResetIdentityConfirm'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(harness.submit).toHaveBeenCalledWith({ resetIdentity: true });
+    expect(harness.refreshSummary).toHaveBeenCalledWith({ force: true });
+    expect(harness.refreshSessionRecoveryTokens).toHaveBeenCalledWith('open-session');
+    const afterReset = rerender();
+    expect(afterReset.html).not.toContain(i18nService.t('remoteResetIdentityModalTitle'));
+    expect(afterReset.html).toContain(i18nService.t('remoteResetIdentitySuccess'));
   });
 
   test('does not show a stale retained-slot hint once this computer is online', () => {

@@ -6,9 +6,10 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { RemoteHistoryRestore, RemoteSecurityJournalFile } from '../../shared/remote/constants';
-import { identityDirectory, loadRemoteIdentity, remoteIdentityRoot } from './installationIdentity';
-import { recoverRemoteIdentity } from './remoteIdentityRecovery';
+import { RemoteHistoryRestore, RemoteInitializationFailure, RemoteSecurityJournalFile } from '../../shared/remote/constants';
+import { identityDirectory, loadRemoteIdentity, RemoteIdentityError, RemoteIdentityErrorReason, remoteIdentityRoot } from './installationIdentity';
+import { disableIntentKey, readRemoteDisableIntent } from './remoteDisableIntent';
+import { recoverRemoteIdentity, RemoteIdentityRecoveryMode, RemoteIdentityRecoveryOutcome } from './remoteIdentityRecovery';
 import { profileCipher } from './remoteProfileCipher';
 import { RemoteSecurityCoordinator } from './remoteSecurityCoordinator';
 import { RemoteSecurityJournal } from './remoteSecurityJournal';
@@ -277,4 +278,106 @@ test('startup leaves a bound database and its active sidecars untouched', async 
   expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
   expect(fs.readFileSync(sidecar, 'utf8')).toBe('active ledger');
   expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
+});
+
+test('lossless-only mode never detaches an unbound database when no key backup matches', async () => {
+  const f = setup();
+  await expect(recoverRemoteIdentity({ ...f, mode: RemoteIdentityRecoveryMode.LosslessOnly })).rejects.toThrow();
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
+});
+
+test('explicit reset safely detaches a bound database with pendingDisable, supports second reset, and handles missing/invalid identity', async () => {
+  const f = setup();
+  const route = 'https://example.com';
+  f.store.put('databaseInstance', f.original.databaseId);
+  f.db.exec("INSERT INTO cowork_sessions VALUES ('bound-1','task',1,1,'idle','dsh:bound')");
+  f.store.transaction(() => f.store.assignNew('bound-1', f.owner, 'local_create'));
+  f.store.put('settings:target-1:alice:personal', { enabled: false, workspaces: [] });
+  f.store.put('controlQueue:target-1:alice:personal', [{ id: 'disable-1', enabled: false }]);
+  f.store.put(disableIntentKey(f.owner, route), { id: 'disable-1', targetId: 'target-1' });
+  expect(readRemoteDisableIntent(f.store, f.owner, route)).not.toBeNull();
+  const originalBytes = fs.readFileSync(path.join(f.directory, 'identity.bin'));
+  const syncKeyRing = vi.fn();
+
+  const firstOutcome = await recoverRemoteIdentity({
+    ...f,
+    mode: RemoteIdentityRecoveryMode.ExplicitReset,
+    syncKeyRing,
+  });
+  expect(firstOutcome).toBe(RemoteIdentityRecoveryOutcome.ResetCompleted);
+  const firstNs = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  expect(firstNs).toBeTruthy();
+  expect(f.store.get(RemoteHistoryRestore.NewTasksOnly)).toBe(true);
+  expect(readRemoteDisableIntent(f.store, f.owner, route)).toBeNull();
+  expect(f.store.assertHistoryReader('bound-1', f.owner)).toBe(true);
+  expect(() => f.store.assertActor('bound-1', f.owner)).toThrow();
+  // Original ciphertext stays intact on disk; new namespace identity is synced to key ring.
+  expect(fs.readFileSync(path.join(f.directory, 'identity.bin'))).toEqual(originalBytes);
+  expect(syncKeyRing).toHaveBeenCalledWith(identityDirectory(remoteIdentityRoot(f.appData, firstNs), f.userData), f.userData);
+
+  // Second explicit reset when already in a restored namespace and its identity.bin is corrupted/invalid.
+  const firstDir = identityDirectory(remoteIdentityRoot(f.appData, firstNs), f.userData);
+  fs.writeFileSync(path.join(firstDir, 'identity.bin'), f.cipher.encryptString('{"broken":true}'));
+  const secondOutcome = await recoverRemoteIdentity({
+    ...f,
+    mode: RemoteIdentityRecoveryMode.ExplicitReset,
+    syncKeyRing,
+  });
+  expect(secondOutcome).toBe(RemoteIdentityRecoveryOutcome.ResetCompleted);
+  const secondNs = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  expect(secondNs).toBeTruthy();
+  expect(secondNs).not.toBe(firstNs);
+  expect(loadRemoteIdentity(remoteIdentityRoot(f.appData, secondNs), f.userData, f.cipher, false).databaseId).toBeTruthy();
+});
+
+test('a failed profile probe cannot turn an explicit reset into a new identity', async () => {
+  const f = setup();
+  f.store.put('databaseInstance', f.original.databaseId);
+  f.db.exec("INSERT INTO cowork_sessions VALUES ('live','task',1,1,'idle','dsh:live')");
+  f.store.transaction(() => f.store.assignNew('live', f.owner, 'local_create'));
+  f.probe.mockRejectedValue(new Error('child timed out'));
+  await expect(recoverRemoteIdentity({ ...f, mode: RemoteIdentityRecoveryMode.ExplicitReset }))
+    .rejects.toMatchObject({ diagnosticReason: RemoteIdentityErrorReason.ProbeIncomplete });
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+  expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
+  expect(loadRemoteIdentity(f.appData, f.userData, f.old, false)).toEqual(f.original);
+  expect(() => f.store.assertActor('live', f.owner)).not.toThrow();
+});
+
+test.each([RemoteIdentityErrorReason.ProbeNoCandidate, RemoteIdentityErrorReason.ProbeNoMatch])(
+  'a confirmed reset is still possible after %s', async reason => {
+    const f = setup();
+    f.store.put('databaseInstance', f.original.databaseId);
+    f.probe.mockRejectedValue(new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable, reason));
+    await expect(recoverRemoteIdentity({ ...f, mode: RemoteIdentityRecoveryMode.ExplicitReset }))
+      .resolves.toBe(RemoteIdentityRecoveryOutcome.ResetCompleted);
+  },
+);
+
+test('explicit reset prefers lossless recovery when the original key backup matches', async () => {
+  const f = setup();
+  f.store.put('databaseInstance', f.original.databaseId);
+  f.db.exec("INSERT INTO cowork_sessions VALUES ('bound-live','task',1,1,'idle','dsh:live')");
+  f.store.transaction(() => f.store.assignNew('bound-live', f.owner, 'local_create'));
+  const folder = path.join(f.directory, 'security-v1');
+  fs.mkdirSync(folder);
+  const journal = new RemoteSecurityJournal(f.original, {
+    read: async () => ({ current: null, previous: null }),
+    replace: async (_expected, content) => fs.writeFileSync(path.join(folder, RemoteSecurityJournalFile.Current), content),
+    close: () => {},
+  }, true);
+  await journal.initialize({ restored: false, hasConflict: false, head: null, legacyCheckpointVerified: true });
+  f.probe.mockImplementation(async (_profile, bytes) => bytes.map(f.old.decryptString));
+
+  const outcome = await recoverRemoteIdentity({
+    ...f,
+    mode: RemoteIdentityRecoveryMode.ExplicitReset,
+    syncKeyRing: vi.fn(),
+  });
+  expect(outcome).toBe(RemoteIdentityRecoveryOutcome.RecoveredLossless);
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  // Session stays writable (not downgraded to restored_readonly).
+  expect(() => f.store.assertActor('bound-live', f.owner)).not.toThrow();
 });

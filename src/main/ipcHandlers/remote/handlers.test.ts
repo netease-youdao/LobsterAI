@@ -197,3 +197,90 @@ it('invokes onCloudSyncEnabled only on false->true cloud sync transition when no
   await submit(event, { cloudSyncEnabled: true, expectedAccountEpoch: epoch });
   expect(onCloudSyncEnabled).toHaveBeenCalledTimes(1);
 });
+
+it('explicit identity reset reinitializes credentials and immediately turns cloud sync on', async () => {
+  handle.mockClear();
+  const frame = {};
+  const sender = { isDestroyed: () => false, mainFrame: frame };
+  const event = { sender, senderFrame: frame };
+  const epoch = 'epoch-1';
+  const owner = { userId: 'A', scopeKey: 'personal' };
+  let currentState: Record<string, unknown> = {
+    accountEpoch: epoch,
+    enabled: false,
+    cloudSyncEnabled: false,
+    remoteControlEnabled: false,
+    recoveryNewTasksOnly: true,
+    initializationFailure: RemoteInitializationFailure.IdentityUnreadable,
+  };
+  const configure = vi.fn(async (changes: { cloudSyncEnabled?: boolean }) => {
+    if (changes.cloudSyncEnabled) {
+      currentState = {
+        ...currentState,
+        enabled: true,
+        cloudSyncEnabled: true,
+        initializationFailure: undefined,
+      };
+    }
+    return currentState;
+  });
+  const resetIdentity = vi.fn(async () => ({ bridge: { configure }, outcome: 'reset_completed' }));
+  const onCloudSyncEnabled = vi.fn();
+  registerRemoteHandlers({
+    sender: () => sender,
+    owner: () => owner,
+    epoch: () => epoch,
+    state: () => currentState,
+    controller: () => ({ state: () => currentState, notify: vi.fn(), restoreKeepAwake: vi.fn() }),
+    bridge: () => { throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable); },
+    recoverForEnable: vi.fn(),
+    resetIdentity,
+    sampleDisplay: vi.fn(),
+    disable: vi.fn(),
+    retryAccount: vi.fn(async () => {}),
+    onCloudSyncEnabled,
+  } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+  const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+
+  const next = await submit(event, { resetIdentity: true, expectedAccountEpoch: epoch });
+  expect(resetIdentity).toHaveBeenCalledOnce();
+  expect(configure).toHaveBeenCalledExactlyOnceWith({ cloudSyncEnabled: true });
+  expect(next).toMatchObject({ enabled: true, cloudSyncEnabled: true });
+  expect(onCloudSyncEnabled).not.toHaveBeenCalled();
+});
+
+it('manual retry attempts lossless recovery without ever triggering reset', async () => {
+  handle.mockClear();
+  const frame = {};
+  const sender = { isDestroyed: () => false, mainFrame: frame };
+  const event = { sender, senderFrame: frame };
+  const epoch = 'epoch-1';
+  const configure = vi.fn(async () => {});
+  const recoverLossless = vi.fn(async () => null);
+  const resetIdentity = vi.fn();
+  const state = { enabled: false, initializationFailure: RemoteInitializationFailure.IdentityUnreadable };
+  registerRemoteHandlers({
+    sender: () => sender,
+    owner: () => ({ userId: 'A', scopeKey: 'personal' }),
+    epoch: () => epoch,
+    state: () => state,
+    controller: () => ({ state: () => state, notify: vi.fn(), restoreKeepAwake: vi.fn() }),
+    bridge: () => { throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable); },
+    recoverForEnable: vi.fn(),
+    recoverLossless,
+    resetIdentity,
+    sampleDisplay: vi.fn(),
+    disable: vi.fn(),
+    retryAccount: vi.fn(async () => {}),
+  } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+  const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+
+  await submit(event, { retry: true, expectedAccountEpoch: epoch });
+  expect(recoverLossless).toHaveBeenCalledOnce();
+  expect(resetIdentity).not.toHaveBeenCalled();
+  expect(configure).not.toHaveBeenCalled();
+
+  recoverLossless.mockResolvedValueOnce({ configure } as unknown as null);
+  await submit(event, { retry: true, expectedAccountEpoch: epoch });
+  expect(configure).toHaveBeenCalledOnce();
+});

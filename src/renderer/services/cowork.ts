@@ -2207,6 +2207,7 @@ class CoworkService {
       if (store.getState().cowork.currentSession?.id !== sessionId) return;
       store.dispatch(updateCurrentSessionRecoveryTokens({
         sessionId,
+        readOnlyHistory: result.session.readOnlyHistory,
         legacyContinuationToken: result.session.legacyContinuationToken,
         historyRecoveryToken: result.session.historyRecoveryToken,
       }));

@@ -218,6 +218,7 @@ export interface CoworkMessage {
 
 // Cowork session
 export interface CoworkSession {
+  readOnlyHistory?: boolean;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
