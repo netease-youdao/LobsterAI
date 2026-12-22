@@ -35,7 +35,7 @@ import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { ArtifactPreviewCard, InlineVideoGallery } from '../artifacts';
 import { ArtifactPreviewCardVariant } from '../artifacts/ArtifactPreviewCard';
 import InlineImageGallery from '../artifacts/imageEditor/InlineImageGallery';
-import { partitionTurnMediaForDisplay } from '../artifacts/inlineVideoLayout';
+import { buildGalleryImageMatcher, partitionTurnMediaForDisplay } from '../artifacts/inlineVideoLayout';
 import { partitionTurnFileArtifactsForDisplay } from '../artifacts/turnFileDeliverables';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
@@ -663,6 +663,10 @@ const AssistantTurnBlock: React.FC<{
     }),
     [artifacts, imageArtifacts, trailingReplyMessageIds, turn.assistantItems, videoArtifacts],
   );
+  const isGalleryImage = useMemo(
+    () => buildGalleryImageMatcher(mediaPartition.primaryImages, artifacts ?? [], turn.assistantItems),
+    [mediaPartition.primaryImages, artifacts, turn.assistantItems],
+  );
   const fileArtifactCards = useMemo(
     () => artifactCards.filter(artifact => (
       artifact.type !== ArtifactTypeValue.Image && artifact.type !== ArtifactTypeValue.Video
@@ -1017,6 +1021,7 @@ const AssistantTurnBlock: React.FC<{
         <AssistantMessageItem
           key={item.message.id}
           message={item.message}
+          isGalleryImage={isGalleryImage}
           resolveLocalFilePath={resolveLocalFilePath}
           mapDisplayText={mapDisplayText}
           showCopyButton={showInlineMeta}
