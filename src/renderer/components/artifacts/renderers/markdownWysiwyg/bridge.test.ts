@@ -170,6 +170,63 @@ describe('WYSIWYG Markdown bridge: GFM tables (alignment, multiline <br>, escape
     expect(reparsed.doc.firstChild!.childCount).toBe(4);
     expect(reparsed.doc.firstChild!.child(2).child(2).textContent).toBe('a | b');
   });
+
+  test('escapes backslashes and pipes cleanly in table inline code and image alt text', () => {
+    const codeMark = markdownWysiwygSchema.marks[MarkdownMark.Code].create();
+    const cellWithCode = (text: string) => markdownWysiwygSchema.nodes[MarkdownNode.TableCell].create(
+      null,
+      markdownWysiwygSchema.nodes[MarkdownNode.Paragraph].create(null, markdownWysiwygSchema.text(text, [codeMark])),
+    );
+    const cellWithImage = (alt: string) => markdownWysiwygSchema.nodes[MarkdownNode.TableCell].create(
+      null,
+      markdownWysiwygSchema.nodes[MarkdownNode.Paragraph].create(
+        null,
+        markdownWysiwygSchema.nodes[MarkdownNode.Image].create({ alt, src: 'https://example.com/a.png', title: null }),
+      ),
+    );
+    const headerRow = markdownWysiwygSchema.nodes[MarkdownNode.TableRow].create(null, [
+      markdownWysiwygSchema.nodes[MarkdownNode.TableHeader].create(
+        null,
+        markdownWysiwygSchema.nodes[MarkdownNode.Paragraph].create(null, markdownWysiwygSchema.text('Code')),
+      ),
+      markdownWysiwygSchema.nodes[MarkdownNode.TableHeader].create(
+        null,
+        markdownWysiwygSchema.nodes[MarkdownNode.Paragraph].create(null, markdownWysiwygSchema.text('Image')),
+      ),
+    ]);
+    const table = markdownWysiwygSchema.nodes[MarkdownNode.Table].create(null, [
+      headerRow,
+      markdownWysiwygSchema.nodes[MarkdownNode.TableRow].create(null, [
+        cellWithCode('a\\|b'),
+        cellWithImage('a\\b [c] | d\\'),
+      ]),
+      markdownWysiwygSchema.nodes[MarkdownNode.TableRow].create(null, [
+        cellWithCode('a\\\\|b'),
+        cellWithImage('tail\\'),
+      ]),
+    ]);
+    const doc = markdownWysiwygSchema.nodes[MarkdownNode.Doc].create(null, [table]);
+    const serialized = serializeDocToMarkdown(doc);
+
+    expect(serialized).toContain('`a\\|b`');
+    expect(serialized).toContain('`a\\\\\\|b`');
+    expect(serialized).toContain('![a\\\\b \\[c\\] \\| d\\\\](https://example.com/a.png)');
+    expect(serialized).toContain('![tail\\\\](https://example.com/a.png)');
+
+    const reparsed = parseMarkdownToDoc(serialized);
+    const reparsedTable = reparsed.doc.firstChild!;
+    expect(reparsedTable.type.name).toBe(MarkdownNode.Table);
+    expect(reparsedTable.childCount).toBe(3);
+    expect(reparsedTable.child(1).childCount).toBe(2);
+    expect(reparsedTable.child(2).childCount).toBe(2);
+    expect(reparsedTable.child(2).child(0).textContent).toBe('a\\\\|b');
+    const firstImg = reparsedTable.child(1).child(1).firstChild!.firstChild!;
+    expect(firstImg.type.name).toBe(MarkdownNode.Image);
+    expect(firstImg.attrs.alt).toBe('a\\b [c] | d\\');
+    const secondImg = reparsedTable.child(2).child(1).firstChild!.firstChild!;
+    expect(secondImg.type.name).toBe(MarkdownNode.Image);
+    expect(secondImg.attrs.alt).toBe('tail\\');
+  });
 });
 
 describe('WYSIWYG Markdown bridge: math, lists, code blocks, links, security', () => {

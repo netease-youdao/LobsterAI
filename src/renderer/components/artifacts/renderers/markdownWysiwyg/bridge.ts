@@ -626,9 +626,39 @@ function escapePlainText(text: string, inTableCell: boolean, atLineStart: boolea
   return out;
 }
 
+function escapeTableCodePipes(value: string): string {
+  // In GFM table cells, micromark keeps a pipe inside inline code only when an
+  // odd number of backslashes precedes it (even runs like `\\|` split the cell).
+  const parts: string[] = [];
+  let start = 0;
+  let index = value.indexOf('|');
+  while (index !== -1) {
+    let before = index;
+    while (before > start && value.charCodeAt(before - 1) === 92 /* '\\' */) {
+      before--;
+    }
+    parts.push(value.slice(start, index));
+    if ((index - before) % 2 === 0) parts.push('\\');
+    start = index;
+    index = value.indexOf('|', index + 1);
+  }
+  parts.push(value.slice(start));
+  return parts.join('');
+}
+
+function escapeImageAlt(alt: string, inTableCell: boolean): string {
+  let out = alt
+    .replace(/\\/g, '\\\\')
+    .replace(/([[\]])/g, '\\$1');
+  if (inTableCell) {
+    out = out.replace(/\|/g, '\\|');
+  }
+  return out;
+}
+
 function serializeInlineCode(value: string, inTableCell: boolean): string {
   // GFM table cells split on unescaped pipes even inside code spans.
-  const prepared = inTableCell ? value.replace(/\|/g, '\\|') : value;
+  const prepared = inTableCell ? escapeTableCodePipes(value) : value;
   let longestRun = 0;
   for (const match of prepared.matchAll(/`+/g)) {
     if (match[0].length > longestRun) longestRun = match[0].length;
@@ -733,7 +763,7 @@ function serializeInlineContent(parent: PmNode, inTableCell: boolean): string {
         atLineStart = !inTableCell;
         break;
       case MarkdownNode.Image: {
-        const alt = String(child.attrs.alt ?? '').replace(/\]/g, '\\]');
+        const alt = escapeImageAlt(String(child.attrs.alt ?? ''), inTableCell);
         const src = serializeDestination(String(child.attrs.src ?? ''));
         const title = serializeTitle(child.attrs.title);
         atomText = `![${alt}](${src}${title})`;

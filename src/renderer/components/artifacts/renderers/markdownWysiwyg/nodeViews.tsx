@@ -592,14 +592,18 @@ class HtmlBlockView implements NodeView {
 
   private sync(): void {
     const raw = String(this.node.attrs.raw ?? '').trim();
-    if (/^<!--[\s\S]*-->$/.test(raw)) {
-      const text = raw.replace(/^<!--/, '').replace(/-->$/, '').trim();
-      this.contentEl.innerHTML = '';
-      const badge = document.createElement('div');
-      badge.className = 'mdw-html-comment';
-      badge.textContent = `<!-- ${text || '…'} -->`;
-      this.contentEl.append(badge);
-      return;
+    const commentEndLength = raw.endsWith('--!>') ? 4 : raw.endsWith('-->') ? 3 : 0;
+    if (raw.startsWith('<!--') && commentEndLength > 0 && raw.length >= 4 + commentEndLength) {
+      const inner = raw.slice(4, raw.length - commentEndLength);
+      if (!inner.includes('-->') && !inner.includes('--!>')) {
+        const text = inner.trim();
+        this.contentEl.innerHTML = '';
+        const badge = document.createElement('div');
+        badge.className = 'mdw-html-comment';
+        badge.textContent = `<!-- ${text || '…'} -->`;
+        this.contentEl.append(badge);
+        return;
+      }
     }
     if (/^<details(?:\s[^>]*)?>/i.test(raw)) {
       const html = renderToStaticMarkup(
