@@ -156,6 +156,19 @@ internal object L10n {
     private val placeholder = Regex("%(?:lld|@)")
 
     private val chinese = mapOf(
+        "team.choose" to "选择空间",
+        "team.personal" to "个人空间",
+        "team.enterprise" to "企业空间",
+        "team.admin" to "超级管理员",
+        "team.member" to "成员",
+        "team.loading" to "正在加载空间",
+        "team.entering" to "正在进入空间",
+        "team.failed" to "暂时无法进入空间",
+        "team.name" to "所属团队",
+        "team.quota" to "我的额度",
+        "team.console" to "团队管理后台",
+        "team.usage" to "用量概览",
+        "team.credits" to "积分",
         "profile.logout.progress" to "正在退出...",
         "login.method.other" to "其他登录方式",
         "login.method.employee" to "网易员工登录",
@@ -196,6 +209,19 @@ internal object L10n {
     )
 
     private val english = mapOf(
+        "team.choose" to "Choose a workspace",
+        "team.personal" to "Personal workspace",
+        "team.enterprise" to "Team workspaces",
+        "team.admin" to "Super admin",
+        "team.member" to "Member",
+        "team.loading" to "Loading workspaces",
+        "team.entering" to "Opening workspace",
+        "team.failed" to "Unable to open workspace",
+        "team.name" to "Team",
+        "team.quota" to "My quota",
+        "team.console" to "Team console",
+        "team.usage" to "Usage overview",
+        "team.credits" to "credits",
         "profile.logout.progress" to "Logging Out...",
         "login.method.other" to "Other sign-in options",
         "login.method.employee" to "NetEase Employee Sign In",

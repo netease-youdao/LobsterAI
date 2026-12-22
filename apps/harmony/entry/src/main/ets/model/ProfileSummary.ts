@@ -4,7 +4,17 @@ import { interfaceText } from './InterfaceText';
 import { maskPhoneNumber } from './PhoneInput';
 import { credits } from './Usage';
 
-export interface AccountSummary { avatarUrl?:string; nickname?:string; totalCreditsRemaining?:string|number }
+export interface TeamQuota { remaining:string|number; limit:string|number }
+export interface TeamPermissions { manageEnterprise:boolean }
+export interface TeamProfile {
+  enterpriseId:string|number|bigint;
+  enterpriseName?:string;
+  enterpriseCode?:string;
+  role:string;
+  memberQuota:TeamQuota;
+  permissions:TeamPermissions;
+}
+export interface AccountSummary { enterpriseContext?:TeamProfile; avatarUrl?:string; nickname?:string; totalCreditsRemaining?:string|number }
 export interface AccountPlan { subscriptionStatus:string; planId?:string; planName?:string; planNameEn?:string }
 
 export function profileAvatar(value?:string):string {

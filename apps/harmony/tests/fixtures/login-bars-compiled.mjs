@@ -100,8 +100,7 @@ function fixture(theme) {
   return {login,flow,privacy,policy,code,Step,frame,color,dim,urls,routes,storage,events,releaseSave,accountService,buttons,copies};
 }
 
-test('logout immediately routes to login and only shows progress for slow local cleanup',async t => {
-  t.mock.timers.enable({apis:['setTimeout']});
+test('logout blocks repeated taps on the profile until local cleanup succeeds',async () => {
   const {policy,accountService,routes,storage}=fixture('base');
   let finish;
   let calls=0;
@@ -109,32 +108,28 @@ test('logout immediately routes to login and only shows progress for slow local 
   const pending=policy.logout();
   await policy.logout();
   assert.equal(calls,1);
-  assert.equal(routes.at(-1).url,'pages/LoginMethod');
+  assert.equal(routes.length,0);
+  assert.equal(policy.signingOut,true);
   assert.equal(storage.get('logoutPending'),true);
-  t.mock.timers.tick(299);
-  assert.ok(!storage.get('logoutProgress'));
-  t.mock.timers.tick(1);
-  assert.equal(storage.get('logoutProgress'),true);
   finish();
   await pending;
+  assert.equal(policy.signingOut,false);
   assert.equal(storage.get('logoutPending'),false);
-  assert.equal(storage.get('logoutProgress'),false);
   assert.equal(storage.get('mandatoryLogin'),true);
+  assert.equal(routes.at(-1).url,'pages/LoginMethod');
 });
 
-test('a local logout failure returns to settings and a fast retry never flashes progress',async t => {
-  t.mock.timers.enable({apis:['setTimeout']});
+test('a local logout failure keeps settings open and allows retry',async () => {
   const {policy,accountService,routes,storage,events}=fixture('base');
   accountService.signOut=async()=>{throw new Error('storage');};
   await policy.logout();
-  assert.equal(storage.get('mandatoryLogin'),false);
+  assert.equal(policy.signingOut,false);
+  assert.ok(!storage.get('mandatoryLogin'));
   assert.equal(storage.get('logoutPending'),false);
   assert.equal(routes.length,0);
   assert.equal(events.at(-1),'退出失败，请重试');
   accountService.signOut=async()=>{};
   await policy.logout();
-  t.mock.timers.tick(500);
-  assert.equal(storage.get('logoutProgress'),false);
   assert.equal(storage.get('mandatoryLogin'),true);
   assert.equal(routes.at(-1).url,'pages/LoginMethod');
 });

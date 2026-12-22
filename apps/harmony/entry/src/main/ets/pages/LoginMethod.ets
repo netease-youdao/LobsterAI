@@ -1,4 +1,5 @@
-import { ActivityIndicator } from '../components/ActivityIndicator';
+import { AccountProgress } from '../components/AccountProgress';
+import { WorkspaceTeam } from '../auth/AccountService';
 import { analytics } from '../model/AppAnalytics';
 import { LoginBrandMotion } from '../components/LoginBrandMotion';
 import { iconTint } from '../components/IconTint';
@@ -16,6 +17,8 @@ import { LoginCodeCooldowns } from '../model/VerificationCode';
 import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { SystemBarLayer } from '../model/AppTheme';
+
+enum WorkspaceStage { Idle, Loading, Choosing, Entering, Failed }
 
 interface LoginCapability {
   title: string;
@@ -52,6 +55,8 @@ struct LoginFlow {
   @StorageProp('employeeFailed') employeeFailed:boolean = false;
   @State @Watch('destinationChanged') phone: string = '';
   @State @Watch('destinationChanged') prefix: string = '86';
+  @State workspace:WorkspaceStage = WorkspaceStage.Idle;
+  @State teams:WorkspaceTeam[] = [];
   @State code: string = '';
   @Link @Watch('announceError') error: string;
   @State agreed: boolean = false;
@@ -97,6 +102,7 @@ struct LoginFlow {
   }
   aboutToDisappear(): void {
     this.active = false;
+    if (this.workspace !== WorkspaceStage.Idle) accountService.workspaces?.cancel();
     this.stopTimer();
     this.agreed = false;
     this.code = '';
@@ -189,6 +195,15 @@ struct LoginFlow {
       // The account provider performs verification and session creation in the same call.
       await accountService.sms.verifyCode(number, code);
       verification.success();
+      if (accountService.workspaces) {
+        if (!this.active) { accountService.workspaces.cancel(); return; }
+        this.challenge = undefined;
+        this.code = '';
+        this.stopTimer();
+        this.step = Step.Method;
+        await this.discoverWorkspaces();
+        return;
+      }
       analytics.begin('auth_action',{operation:'login'}).loginSucceeded();
       if (this.active) await this.signedIn();
     } catch (e) {
@@ -205,8 +220,49 @@ struct LoginFlow {
       }
       return;
     } finally {
-      if (this.active) this.busy = false;
+      if (this.active && this.workspace === WorkspaceStage.Idle) this.busy = false;
     }
+  }
+
+  private async discoverWorkspaces():Promise<void> {
+    if (!accountService.workspaces || this.workspace === WorkspaceStage.Loading) return;
+    this.workspace = WorkspaceStage.Loading;
+    try {
+      const teams = await accountService.workspaces.discover();
+      if (!this.active) return;
+      this.teams = teams;
+      if (teams.length) this.workspace = WorkspaceStage.Choosing;
+      else await this.enterWorkspace();
+    } catch (_) {
+      if (this.active) this.workspace = WorkspaceStage.Failed;
+    }
+  }
+
+  private async enterWorkspace(id?:string):Promise<void> {
+    if (!accountService.workspaces || this.workspace === WorkspaceStage.Entering) return;
+    if (this.teams.length) this.workspace = WorkspaceStage.Entering;
+    const operation = analytics.begin('auth_action',{operation:'login'});
+    try {
+      await accountService.workspaces.select(id);
+      operation.loginSucceeded();
+      if (this.active) await this.signedIn();
+    } catch (_) {
+      operation.failure();
+      if (this.active) this.workspace = WorkspaceStage.Failed;
+    }
+  }
+
+  private async leaveWorkspace():Promise<void> {
+    if (this.workspace !== WorkspaceStage.Failed) return;
+    this.workspace = WorkspaceStage.Loading;
+    accountService.workspaces?.cancel();
+    try {
+      await accountService.signOut?.();
+      this.teams = [];
+      this.workspace = WorkspaceStage.Idle;
+      this.busy = false;
+      this.agreed = false;
+    } catch (_) { this.workspace = WorkspaceStage.Failed; }
   }
 
   private openPolicy(file: string): void {
@@ -480,8 +536,73 @@ struct LoginFlow {
     }
   }
 
+  @Builder
+  workspaceRow(team?:WorkspaceTeam) {
+    Row({space:12}) {
+      if (team) {
+        Text(Array.from(team.name)[0]).fontSize(17).fontWeight(600).textAlign(TextAlign.Center)
+          .width(40).height(40).borderRadius(12).backgroundColor('#225853D1').fontColor($r('app.color.ink'))
+      } else {
+        Stack() {
+          Image($r('app.media.settings_user')).width(21).height(21).colorFilter(iconTint($r('app.color.coral')))
+        }.width(40).height(40).borderRadius(20).backgroundColor('#22EF6540')
+      }
+      Column({space:3}) {
+        Text(team ? team.name : this.tr('个人空间')).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+        if (team) {
+          Text(this.tr(team.administrator ? '超级管理员' : '成员')).fontSize(13).fontColor($r('app.color.secondary'))
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Image($r('app.media.profile_disclosure')).width(12).height(12).colorFilter(iconTint($r('app.color.secondary')))
+    }.width('100%').padding({left:14,right:14,top:12,bottom:12}).accessibilityGroup(true)
+      .accessibilityRole(AccessibilityRoleType.BUTTON).id(team ? 'login.team' : 'login.personal')
+      .onClick(() => this.enterWorkspace(team?.id))
+  }
+
+  @Builder
+  workspacePanel() {
+    Column({space:12}) {
+      Text(this.tr(this.workspace === WorkspaceStage.Failed ? '暂时无法进入空间' : '选择空间'))
+        .fontSize(21).fontWeight(600).fontColor($r('app.color.ink')).padding(4)
+      Scroll() {
+        Column({space:10}) {
+          if (this.workspace === WorkspaceStage.Failed) {
+            Button(this.tr('重试')).width('100%').onClick(() => this.discoverWorkspaces())
+            Button(this.tr('退出登录')).width('100%').backgroundColor(Color.Transparent)
+              .fontColor($r('app.color.login_error')).onClick(() => this.leaveWorkspace())
+          } else {
+            Column() { this.workspaceRow() }.backgroundColor($r('app.color.surface')).borderRadius(18)
+            Text(this.tr('企业空间')).fontSize(13).fontColor($r('app.color.secondary')).padding({left:4})
+            Column() {
+              ForEach(this.teams,(team:WorkspaceTeam,index:number) => {
+                if (index > 0) { Divider().strokeWidth(0.5).margin({left:66}).color($r('app.color.profile_separator')) }
+                this.workspaceRow(team)
+              },(team:WorkspaceTeam) => team.id)
+            }.backgroundColor($r('app.color.surface')).borderRadius(18)
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }.scrollBar(BarState.Off).constraintSize({maxHeight:Math.max(100,this.pageHeight*0.54-90)})
+    }.width('100%').constraintSize({maxWidth:500}).alignItems(HorizontalAlign.Start).padding(16)
+      .borderRadius(34).backgroundBlurStyle(BlurStyle.Thick).backgroundColor('#22566077')
+      .border({radius:34,width:0.5,color:$r('app.color.session_modal_border')}).id('login.identitySheet')
+  }
+
   build() {
-    if (this.step === Step.Phone || this.step === Step.Code) {
+    if (this.workspace !== WorkspaceStage.Idle) {
+      Stack() {
+        Column() {
+          Scroll() { this.hero() }.layoutWeight(1).scrollBar(BarState.Off)
+          if (this.workspace === WorkspaceStage.Loading) { Blank().height('44%') }
+          else { this.workspacePanel() }
+        }.width('100%').height('100%').padding({left:16,right:16,bottom:12})
+          .enabled(this.workspace === WorkspaceStage.Choosing || this.workspace === WorkspaceStage.Failed)
+          .accessibilityLevel(this.workspace === WorkspaceStage.Choosing || this.workspace === WorkspaceStage.Failed ? 'auto' : 'no-hide-descendants')
+        if (this.workspace === WorkspaceStage.Loading || this.workspace === WorkspaceStage.Entering) {
+          AccountProgress({label:this.tr(this.workspace === WorkspaceStage.Loading ? '正在加载空间' : '正在进入空间')})
+        }
+      }.width('100%').height('100%').onAreaChange((_,area) => { this.pageHeight = Number(area.height); })
+        .linearGradient({angle:180,colors:[[$r('app.color.login_top'),0],[$r('app.color.login_mid'),0.23],[$r('app.color.home_canvas'),0.68]]})
+    } else if (this.step === Step.Phone || this.step === Step.Code) {
       Stack() {
         Column() { this.loginForm() }.width('100%').height('100%').enabled(!this.challenge)
           .accessibilityLevel(this.challenge ? 'no-hide-descendants' : 'auto')
@@ -531,7 +652,6 @@ struct LoginFlow {
 @Component
 struct LoginMethod {
   @StorageProp('logoutPending') logoutPending:boolean = false;
-  @StorageProp('logoutProgress') logoutProgress:boolean = false;
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   private mandatory: boolean = AppStorage.get<boolean>('mandatoryLogin') === true;
   private async completeLogin():Promise<void> {
@@ -627,13 +747,6 @@ struct LoginMethod {
       LoginFlow({ methodsOpen: $methodsOpen, regionMenuOpen: $regionMenuOpen, error: $error, busy: $busy, sendingCode: $sendingCode, challenge: $challenge, step: $step, visiblePage: this.visiblePage, mandatory:this.mandatory, onSuccess:() => this.completeLogin().catch(() => console.warn('Login navigation interrupted')), onClose: () => { accountService.browser?.cancel(this.getUIContext().getHostContext() as common.UIAbilityContext); router.back(); } })
         .enabled(!this.logoutPending)
         .accessibilityLevel(this.logoutPending ? 'no-hide-descendants' : 'auto')
-      if (this.logoutPending && this.logoutProgress) {
-        Column().width('100%').height('100%').backgroundColor($r('app.color.modal_scrim'))
-        Column({space:16}) {
-          ActivityIndicator()
-          Text(interfaceText('正在退出...',this.language)).fontSize(15).fontColor($r('app.color.ink'))
-        }.padding(24).borderRadius(16).backgroundColor($r('app.color.surface')).border({width:1,color:$r('app.color.session_modal_border'),radius:16}).id('profile.logout.progress')
-      }
     }.width('100%').height('100%')
   }
 }

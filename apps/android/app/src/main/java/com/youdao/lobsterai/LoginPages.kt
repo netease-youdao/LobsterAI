@@ -125,22 +125,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
         Layout(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = pageHeight),
             content = {
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    LoginBrandLogo(Modifier.size(68.dp).loginEntrance(playEntrance, 10, 0), running = !motionPaused, halo = true)
-                    Spacer(Modifier.height(14.dp))
-                    Text("LobsterAI", color = LoginInk, fontSize = 23.sp, letterSpacing = (-.6).sp, fontWeight = FontWeight.Bold,
-                        maxLines = 1, modifier = Modifier.padding(horizontal = 24.dp))
-                    Spacer(Modifier.height(12.dp))
-                    LoginEyebrow(t("百万用户都喜欢的办公 Agent"), !motionPaused, Modifier.loginEntrance(playEntrance, 8, 50))
-                    Spacer(Modifier.height(if (compact) 20.dp else if (pageHeight >= 760.dp) 38.dp else 28.dp))
-                    BoxWithConstraints(Modifier.padding(horizontal = 16.dp).widthIn(max = 380.dp).fillMaxWidth()) {
-                        LoginCapabilityCarousel(
-                            modifier = Modifier.fillMaxWidth().loginEntrance(playEntrance, 12, 100),
-                            width = maxWidth, compact = compact, largeText = largeText,
-                            paused = motionPaused, language = language,
-                        )
-                    }
-                }
+                LoginWelcome(language, pageHeight, compact, largeText, motionPaused, playEntrance)
                 Column(Modifier.fillMaxWidth().loginEntrance(playEntrance, 14, 140), horizontalAlignment = Alignment.CenterHorizontally) {
                     Button(
                         onClick = { select(false) },
@@ -698,5 +683,27 @@ internal fun LoginCodePage(phone: String, code: String, busy: Boolean, seconds: 
         }
         if (busy) LobsterActivityIndicator(Modifier.padding(top = 18.dp).align(Alignment.CenterHorizontally))
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 18.dp), style = LobsterTypography.SecondaryBody) }
+    }
+}
+
+@Composable
+internal fun LoginWelcome(language: AppLanguage, pageHeight: Dp, compact: Boolean,
+                          largeText: Boolean, motionPaused: Boolean, playEntrance: Boolean = false) {
+    fun t(value: String) = L10n.source(value, language)
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        LoginBrandLogo(Modifier.size(68.dp).loginEntrance(playEntrance, 10, 0), running = !motionPaused, halo = true)
+        Spacer(Modifier.height(14.dp))
+        Text("LobsterAI", color = LoginInk, fontSize = 23.sp, letterSpacing = (-.6).sp, fontWeight = FontWeight.Bold,
+            maxLines = 1, modifier = Modifier.padding(horizontal = 24.dp))
+        Spacer(Modifier.height(12.dp))
+        LoginEyebrow(t("百万用户都喜欢的办公 Agent"), !motionPaused, Modifier.loginEntrance(playEntrance, 8, 50))
+        Spacer(Modifier.height(if (compact) 20.dp else if (pageHeight >= 760.dp) 38.dp else 28.dp))
+        BoxWithConstraints(Modifier.padding(horizontal = 16.dp).widthIn(max = 380.dp).fillMaxWidth()) {
+            LoginCapabilityCarousel(
+                modifier = Modifier.fillMaxWidth().loginEntrance(playEntrance, 12, 100),
+                width = maxWidth, compact = compact, largeText = largeText,
+                paused = motionPaused, language = language,
+            )
+        }
     }
 }
