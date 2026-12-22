@@ -209,8 +209,7 @@ if (process.platform === 'win32' && env.ELECTRON_RUN_AS_NODE === '1' && process.
       const getMessageW = user32.func('int __stdcall GetMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax)');
       const msgBuf = Buffer.alloc(64);
       peekMessageW(msgBuf, null, 0, 0, 0);
-      postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0);
-      getMessageW(msgBuf, null, 0, 0);
+      if (postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0)) getMessageW(msgBuf, null, 0, 0);
       break;
     } catch {
       // Fail silently; never block Computer Use MCP startup.

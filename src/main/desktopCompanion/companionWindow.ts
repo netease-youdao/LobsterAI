@@ -23,6 +23,15 @@ export const CompanionWindowLevel = {
 } as const;
 export type CompanionWindowLevel = typeof CompanionWindowLevel[keyof typeof CompanionWindowLevel];
 
+// Selection and stage have no drafts, but keep an unthrottled renderer while
+// hidden. Cancel the timer before measuring a new opening, even before show().
+export function releaseIdleCompanionWindow(win: BrowserWindow): NodeJS.Timeout | undefined {
+  if (process.platform !== 'win32') return;
+  return setTimeout(() => {
+    if (!win.isDestroyed() && !win.isVisible()) win.destroy();
+  }, 60_000).unref();
+}
+
 export function setCompanionWindowLevel(win: BrowserWindow, level: CompanionWindowLevel): void {
   win.setAlwaysOnTop(true, level);
   if (process.platform === 'darwin') {

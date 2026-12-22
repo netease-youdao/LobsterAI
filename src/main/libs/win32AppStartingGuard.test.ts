@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { runInNewContext } from 'vm';
 
 import {
   buildWin32AppStartingGuardCjsSource,
@@ -57,6 +58,30 @@ describe('win32AppStartingGuard', () => {
       'user32.dll:bool __stdcall PostThreadMessageW:4',
       'user32.dll:int __stdcall GetMessageW:4',
     ]);
+  });
+
+  test('neither the worker nor the generated preload waits on an empty queue after a failed post', () => {
+    const getMessage = vi.fn();
+    const post = vi.fn(() => false);
+    const loadKoffi = () => ({
+      load: () => ({
+        func: (sig: string) => {
+          if (sig.includes('GetMessageW')) return getMessage;
+          if (sig.includes('PostThreadMessageW')) return post;
+          return () => 1;
+        },
+      }),
+    });
+    const env = { ELECTRON_RUN_AS_NODE: '1' };
+    const electronVersion = '43.9.2';
+    expect(dismissWin32AppStartingCursor({ platform: 'win32', env, electronVersion, loadKoffi })).toBe(false);
+    runInNewContext(buildWin32AppStartingGuardCjsSource(null), {
+      process: { platform: 'win32', env, versions: { electron: electronVersion } },
+      require: loadKoffi,
+      Buffer,
+    });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(getMessage).not.toHaveBeenCalled();
   });
 
   test('dismissWin32AppStartingCursor falls back to bare koffi and never throws when unavailable', () => {

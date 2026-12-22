@@ -92,7 +92,8 @@ export function dismissWin32AppStartingCursor(options: DismissCursorOptions = {}
       const msgBuf = Buffer.alloc(MSG_BUFFER_BYTES);
       peekMessageW(msgBuf, null, 0, 0, 0);
       const threadId = getCurrentThreadId();
-      postThreadMessageW(threadId, WM_QUIT, 0, 0);
+      // GetMessageW blocks indefinitely if the post failed and the queue is empty.
+      if (!postThreadMessageW(threadId, WM_QUIT, 0, 0)) return false;
       getMessageW(msgBuf, null, 0, 0);
       return true;
     } catch {
@@ -124,7 +125,7 @@ export function buildWin32AppStartingGuardCjsSource(koffiModulePath: string | nu
     "      const getMessageW = user32.func('int __stdcall GetMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax)');",
     `      const msgBuf = Buffer.alloc(${MSG_BUFFER_BYTES});`,
     '      peekMessageW(msgBuf, null, 0, 0, 0);',
-    `      postThreadMessageW(getCurrentThreadId(), ${WM_QUIT}, 0, 0);`,
+    `      if (!postThreadMessageW(getCurrentThreadId(), ${WM_QUIT}, 0, 0)) return;`,
     '      getMessageW(msgBuf, null, 0, 0);',
     '      return;',
     '    } catch {',
