@@ -553,6 +553,7 @@ const ExternalLink: React.FC<ExternalLinkProps> = ({ href, anchorProps, children
 const MARKDOWN_IMAGE_MAX_HEIGHT = 384;
 
 interface MarkdownRenderContextValue {
+  hideImage?: (src: string) => boolean;
   spacing: MarkdownSpacing;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   onImageClick?: (image: { src: string; alt?: string | null }, element?: HTMLImageElement) => void;
@@ -705,8 +706,9 @@ const MarkdownTd: React.FC<any> = ({ node: _node, className: _className, childre
 );
 
 const MarkdownImage: React.FC<any> = ({ node: _node, className: _className, src, alt, ...props }) => {
-  const { spacing, resolveLocalFilePath, onImageClick } = useContext(MarkdownRenderContext);
+  const { spacing, resolveLocalFilePath, onImageClick, hideImage } = useContext(MarkdownRenderContext);
   const resolvedSrc = resolveMarkdownImageSrc(src, alt, resolveLocalFilePath);
+  if (resolvedSrc && hideImage?.(resolvedSrc)) return null;
   const altText = typeof alt === 'string' ? alt : null;
   // An image shown before (reopened task, remounted turn) reserves its final box,
   // so the content below it does not jump when it decodes again.
@@ -937,6 +939,7 @@ MemoMarkdownBlock.displayName = 'MemoMarkdownBlock';
 
 interface MarkdownContentProps {
   content: string;
+  hideImage?: (src: string) => boolean;
   messageId?: string;
   className?: string;
   spacing?: MarkdownSpacing;
@@ -949,6 +952,7 @@ interface MarkdownContentProps {
 
 const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
   content,
+  hideImage,
   messageId,
   className = '',
   spacing = 'normal',
@@ -967,8 +971,8 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
   const deferredTailRef = useRef<HTMLDivElement>(null);
 
   const renderContext = useMemo<MarkdownRenderContextValue>(
-    () => ({ spacing, resolveLocalFilePath, onImageClick }),
-    [spacing, resolveLocalFilePath, onImageClick],
+    () => ({ spacing, resolveLocalFilePath, onImageClick, hideImage }),
+    [spacing, resolveLocalFilePath, onImageClick, hideImage],
   );
   const compact = spacing === 'compact';
   const markdownTextClassName = compact ? 'text-markdown-body-compact' : 'text-markdown-body';

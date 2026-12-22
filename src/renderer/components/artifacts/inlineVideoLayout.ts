@@ -1,7 +1,12 @@
 import type { AssistantTurnItem } from '@/components/cowork/messageDisplayUtils';
 import { isBashLikeToolName, normalizeToolName } from '@/components/cowork/messageDisplayUtils';
-import { getArtifactIdentityKeys } from '@/services/artifactParser';
-import { type Artifact, ArtifactMediaOriginType } from '@/types/artifact';
+import {
+  getArtifactIdentityKeys,
+  hasToolResultMediaAssets,
+  normalizeArtifactFilePath,
+  shouldParseFilePathsFromToolResult,
+} from '@/services/artifactParser';
+import { type Artifact, ArtifactMediaOriginType, ArtifactTypeValue } from '@/types/artifact';
 
 export const VideoLoadState = {
   Idle: 'idle',
@@ -45,6 +50,49 @@ export interface TurnMediaPartition {
 
 const MAX_CACHED_VIDEO_METADATA = 200;
 const videoMetadataCache = new Map<string, VideoMediaMetadata>();
+
+function getImageResultMessageIds(turnItems: readonly AssistantTurnItem[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of turnItems) {
+    if (item.type === 'tool_group') {
+      const { toolUse, toolResult } = item.group;
+      if (toolResult && !toolResult.metadata?.isError && shouldParseFilePathsFromToolResult(toolUse.metadata?.toolName)) {
+        ids.add(toolResult.id);
+      }
+    } else if ((item.type === 'tool_result' || item.type === 'system') && hasToolResultMediaAssets(item.message)) {
+      ids.add(item.message.id);
+    }
+  }
+  return ids;
+}
+
+function imageSourceKey(src: string): string {
+  if (/^(?:https?|data|blob):/i.test(src)) return src;
+  const path = normalizeArtifactFilePath(src).replace(/\\/g, '/');
+  return /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
+}
+
+// Markdown itself can create gallery artifacts. Only suppress an inline image
+// when the same gallery item also came from a tool or a completion message.
+export function buildGalleryImageMatcher(
+  primaryImages: readonly Artifact[],
+  rawArtifacts: readonly Artifact[],
+  turnItems: readonly AssistantTurnItem[],
+): ((src: string) => boolean) | undefined {
+  if (!primaryImages.length) return undefined;
+  const outputIds = getImageResultMessageIds(turnItems);
+  if (!outputIds.size) return undefined;
+  const galleryKeys = new Set(primaryImages.flatMap(getArtifactIdentityKeys));
+  const sources = new Set<string>();
+  for (const artifact of rawArtifacts) {
+    if (artifact.type !== ArtifactTypeValue.Image || !outputIds.has(artifact.messageId)) continue;
+    if (!getArtifactIdentityKeys(artifact).some(key => galleryKeys.has(key))) continue;
+    for (const src of [artifact.filePath, artifact.remoteUrl, artifact.content]) {
+      if (src) sources.add(imageSourceKey(src));
+    }
+  }
+  return sources.size ? src => sources.has(imageSourceKey(src)) : undefined;
+}
 
 const VIDEO_GENERATION_TOOL_NAMES = new Set([
   'lobsteraivideogenerate',
