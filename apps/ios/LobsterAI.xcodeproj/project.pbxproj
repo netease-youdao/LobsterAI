@@ -172,6 +172,9 @@
 		B8C389B77E484CC877642436 /* ExpertAvatarHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE30AD97E295377B72A3728 /* ExpertAvatarHTTPClient.swift */; };
 		B9E8C4FC01EA4DE9B4B93F83 /* VoiceHoldTouchSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFFF6F00F2674031B20958BA /* VoiceHoldTouchSurface.swift */; };
 		BC7D86A0542549EBB91AC575 /* ModelIconStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C698B94EB55C413C860DF844 /* ModelIconStore.swift */; };
+		BD7100000000000000000001 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
+		BD7100000000000000000002 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
+		BD7200000000000000000024 /* TeamLoginOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7200000000000000000014 /* TeamLoginOverlay.swift */; };
 		BD7C93894A1749338D5171DE /* RemoteCommandServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C21B09CEB3C40F7BB8E769F /* RemoteCommandServiceTests.swift */; };
 		BE2000000000000000000000 /* BillingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE2000000000000000000100 /* BillingService.swift */; };
 		BE2000000000000000000001 /* BillingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE2000000000000000000101 /* BillingView.swift */; };
@@ -383,6 +386,8 @@
 		B10000000000000000000018 /* RemoteRealtimeCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRealtimeCoordinatorTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000019 /* RemoteSessionModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionModelsTests.swift; sourceTree = "<group>"; };
 		B8A7C0010000000000000002 /* LobsterHaptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterHaptics.swift; sourceTree = "<group>"; };
+		BD7100000000000000000010 /* TeamLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLogin.swift; sourceTree = "<group>"; };
+		BD7200000000000000000014 /* TeamLoginOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLoginOverlay.swift; sourceTree = "<group>"; };
 		BE2000000000000000000100 /* BillingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillingService.swift; sourceTree = "<group>"; };
 		BE2000000000000000000101 /* BillingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillingView.swift; sourceTree = "<group>"; };
 		BE2000000000000000000102 /* InvoiceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InvoiceSheet.swift; sourceTree = "<group>"; };
