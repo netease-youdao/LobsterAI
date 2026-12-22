@@ -2,7 +2,6 @@ import { ShareIcon } from '@heroicons/react/20/solid';
 import {
   ArrowTopRightOnSquareIcon,
   ArrowTurnDownRightIcon,
-  ChatBubbleLeftRightIcon,
   PuzzlePieceIcon,
 } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
@@ -60,7 +59,6 @@ interface AgentTaskRowProps {
   onToggleSelection: () => void;
   onEnterBatchMode: () => void;
   onOpenDelegatedSource?: () => void;
-  onPromoteDelegatedRun?: () => void;
   onSidebarAction?: (actionType: string, params?: {
     agentType?: 'main' | 'custom';
     hasActiveSubagent?: boolean;
@@ -103,7 +101,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   onToggleSelection,
   onEnterBatchMode,
   onOpenDelegatedSource,
-  onPromoteDelegatedRun,
   onSidebarAction,
   analyticsParams,
 }) => {
@@ -473,23 +470,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             >
               <ArrowTopRightOnSquareIcon className={menuIconClassName} />
               {i18nService.t('delegatedRunOpenSource')}
-            </button>
-          )}
-          {onPromoteDelegatedRun && (
-            <button
-              type="button"
-              role="menuitem"
-              disabled={isRunning}
-              title={isRunning ? i18nService.t('delegatedRunPromoteWaitRunning') : undefined}
-              onClick={(event) => {
-                event.stopPropagation();
-                closeMenu();
-                onPromoteDelegatedRun();
-              }}
-              className={`${menuItemClassName} disabled:cursor-not-allowed disabled:opacity-50`}
-            >
-              <ChatBubbleLeftRightIcon className={menuIconClassName} />
-              {i18nService.t('delegatedRunPromoteAction')}
             </button>
           )}
           <button

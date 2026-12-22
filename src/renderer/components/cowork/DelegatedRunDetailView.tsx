@@ -1,7 +1,6 @@
 import {
   ArrowTopRightOnSquareIcon,
   ArrowUpRightIcon,
-  ChatBubbleLeftRightIcon,
 } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent/constants';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
@@ -190,20 +189,6 @@ const DelegatedRunDetailView: React.FC<DelegatedRunDetailViewProps> = ({
     }
   }, [currentAgentId, rootAgentId, run]);
 
-  const handleIndependentConversation = async () => {
-    if (isRunning || isPromoting) return;
-    setIsPromoting(true);
-    try {
-      if (run.promotedSessionId) {
-        await coworkService.loadSession(run.promotedSessionId);
-        return;
-      }
-      await coworkService.promoteDelegatedRun({ parentSessionId: run.parentSessionId, runId: run.id });
-    } finally {
-      setIsPromoting(false);
-    }
-  };
-
   const handlePromptSubmit = useCallback(async (
     prompt: string,
     skillPrompt?: string,
@@ -313,18 +298,6 @@ const DelegatedRunDetailView: React.FC<DelegatedRunDetailViewProps> = ({
             >
               <span className="truncate">{sourceLinkLabel}</span>
               <ArrowUpRightIcon className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleIndependentConversation()}
-              disabled={isRunning || isPromoting}
-              title={isRunning ? i18nService.t('delegatedRunPromoteWaitRunning') : undefined}
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-foreground transition-colors enabled:hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isPromoting
-                ? <LoadingIcon className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                : <ChatBubbleLeftRightIcon className="h-3.5 w-3.5" aria-hidden="true" />}
-              {i18nService.t(run.promotedSessionId ? 'delegatedRunViewPromoted' : 'delegatedRunPromoteAction')}
             </button>
           </div>
         </div>

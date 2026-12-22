@@ -44,7 +44,6 @@ interface AgentTreeNodeProps {
   onToggleSelection: (selectionKey: string, agentId: string) => void;
   onEnterBatchMode: (task: AgentSidebarTaskNode) => void;
   onOpenDelegatedSource?: (task: AgentSidebarTaskNode) => void;
-  onPromoteDelegatedRun?: (task: AgentSidebarTaskNode) => void;
   onSidebarAction?: (actionType: string, params?: {
     agentType?: 'main' | 'custom';
     hasActiveSubagent?: boolean;
@@ -113,7 +112,6 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   onToggleSelection,
   onEnterBatchMode,
   onOpenDelegatedSource,
-  onPromoteDelegatedRun,
   onSidebarAction,
   getTaskActionParams,
 }) => {
@@ -547,7 +545,6 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                   onOpenDelegatedSource={item.task.itemKind === AgentSidebarItemKind.DelegatedRun
                     ? () => onOpenDelegatedSource?.(item.task)
                     : undefined}
-                  onPromoteDelegatedRun={onPromoteDelegatedRun && (() => onPromoteDelegatedRun(item.task))}
                   onSidebarAction={onSidebarAction}
                   analyticsParams={getTaskActionParams?.(item.task)}
                 />
