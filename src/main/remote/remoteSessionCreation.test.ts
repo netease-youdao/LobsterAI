@@ -3,6 +3,7 @@ import { EventEmitter } from 'events';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
@@ -1424,6 +1425,136 @@ it('continues an old desktop run in place only after the native boundary is reva
     expect(f.remote.run(id)).toBeNull();
     await expect(continueLegacySession(f.store, id, token, deps)).rejects.toThrow();
     expect(deps.fork).toHaveBeenCalledTimes(3);
+    f.bridge.stop(); f.db.close();
+  } finally { await removeFixtureDirectory(dir); }
+});
+
+it('recovers and deletes a crashed cold desktop turn with consumed and stranded steers plus pendingRunStop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cold-steer-repair-'));
+  const file = join(dir, 'test.sqlite');
+  try {
+    const { ensureRecoveredSteersTable, listRecoveredSteers } = await import('../libs/dsh/dshRecoveredSteers');
+    const hostPlugin = pathToFileURL(join(process.cwd(), 'dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
+    const {
+      remoteTurnOperation: runRemoteTurnOperation,
+      repairInterruptedRemoteTurn,
+      recoverDesktopSteers,
+    } = await import(hostPlugin);
+
+    let f = fixture(file);
+    ensureRecoveredSteersTable(f.db);
+    ensureTranscriptPageIndexes(f.db);
+    const { id } = f.store.createSession('steered', tmpdir(), '', 'local', [], AgentId.Main, '', { owner });
+    const native = 'session-steered-crash';
+    const requestId = 'desktop-root-req';
+    f.store.addMessage(id, { type: 'user', content: 'initial prompt', metadata: { requestId } });
+    f.store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + native, status: CoworkSessionStatusValue.Running });
+    const run = f.remote.beginRun(id);
+    f.remote.prepareLocalDispatch(id);
+    f.remote.markExecutionDispatch(id, run.runId);
+    f.remote.put(`gatewayRun:${id}`, {
+      sessionKey: native,
+      runId: requestId,
+      remoteRunId: run.runId,
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    });
+    const bindingEvidence = new DshRemoteTurnEvidence(() => f.store, () => null);
+    const steer1Id = bindingEvidence.bindDesktopSteer(id, native, requestId, 'client-steer-1')!;
+    const steer2Id = bindingEvidence.bindDesktopSteer(id, native, requestId, 'client-steer-2')!;
+    f.store.addMessage(id, {
+      type: 'user',
+      content: 'first steer',
+      metadata: { steer: true, parentRequestId: requestId, nativeSteerId: steer1Id },
+    });
+    f.remote.put(`pendingRunStop:${id}`, { owner, targetId: RemoteEnvironment.Test, runId: run.runId });
+    f.bridge.stop(); f.db.close();
+
+    // Restart with a cold journal that crashed mid-turn after consuming steer1 and queuing steer2 in next-step.
+    f = fixture(file);
+    ensureRecoveredSteersTable(f.db);
+    ensureTranscriptPageIndexes(f.db);
+    await f.remote.waitRunRecovery();
+    expect(f.remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+
+    const userItem = (rpcId: string, text: string, msgId = rpcId) => ({
+      id: msgId, role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text }],
+    });
+    const rootMsg = userItem(requestId, 'initial prompt', 'msg-root');
+    const steer1Msg = userItem(steer1Id, 'first steer', 'msg-steer-1');
+    const steer2Msg = userItem(steer2Id, 'second unsent steer', 'msg-steer-2');
+    const journal: Array<Record<string, unknown>> = [
+      { seq: 0, time: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [rootMsg] } },
+      { seq: 1, time: 2, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, time: 3, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+      { seq: 3, time: 4, type: 'user/message', data: rootMsg },
+      { seq: 4, time: 5, type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 0, inserted: [steer1Msg] } },
+      { seq: 5, time: 6, type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+      { seq: 6, time: 7, type: 'user/message', data: steer1Msg },
+      { seq: 7, time: 8, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'working after steer 1' }] } } },
+      { seq: 8, time: 9, type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 0, inserted: [steer2Msg] } },
+    ];
+    const handle = {
+      id: native, access: 'write', inheritedEventCount: 0, state: {},
+      read: async () => ({ events: [...journal] }),
+      append: async (rows: Array<Record<string, unknown>>) => { journal.push(...rows); },
+      flush: async () => undefined,
+      close: async () => undefined,
+    };
+    const hostCtx = {
+      get: (key: string) => key === 'sessionPersistence'
+        ? { open: async () => handle, stat: async () => ({ revision: journal.length }) }
+        : key === 'agents' || key === 'sessions'
+          ? { get: () => undefined }
+          : undefined,
+    };
+    const closers = (rows: Array<{ seq: number; time: number }>) => [
+      { seq: rows.length, time: rows.at(-1)!.time, type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
+    ];
+    const callOps = vi.fn(async (action: string, payload: Record<string, unknown>, signal: AbortSignal, check?: () => void) => {
+      signal.throwIfAborted();
+      check?.();
+      if (action === DshOpsAction.InspectRemoteTurn) return runRemoteTurnOperation(hostCtx, payload, false);
+      if (action === DshOpsAction.RepairInterruptedRemoteTurn) return repairInterruptedRemoteTurn(hostCtx, payload, closers);
+      if (action === DshOpsAction.RecoverDesktopSteers) return recoverDesktopSteers(hostCtx, payload);
+      throw new Error(`Unexpected ops action: ${action}`);
+    });
+    const client = { callOps } as unknown as DshTypertClient;
+    const evidence = new DshRemoteTurnEvidence(() => f.store, () => client, (localId, nativeId, req, page) => {
+      applyDshTranscriptPage({
+        remote: f.remote,
+        getSession: f.store.getSession.bind(f.store),
+        getTranscriptPageRows: f.store.getTranscriptPageRows.bind(f.store),
+        addMessage: f.store.addMessage.bind(f.store),
+        updateSession: f.store.updateSession.bind(f.store),
+        runSessionTransaction: f.store.runSessionTransaction.bind(f.store),
+        updateMessageContent: (sid, messageId, content, metadata) => { f.store.updateMessage(sid, messageId, { content, metadata }); },
+      }, localId, DSH_SESSION_ID_PREFIX + nativeId, req, page, () => {});
+    });
+    f.runtime.isSessionActive = () => false;
+    f.runtime.querySessionRecovery = (localId, req, _pid, check) => evidence.query(localId, req, check, true);
+
+    // Direct deletion while still reconciling triggers reconciliation, repairs the cold turn,
+    // preserves/cleans the stranded steer, settles the run, and deletes cleanly in one step.
+    let statusAtDelete: string | undefined;
+    let recoveredDraftsBeforeDelete: ReturnType<typeof listRecoveredSteers> = [];
+    let messagesAtDelete: string[] = [];
+    vi.spyOn(f.store, 'deleteSession').mockImplementation(sessionId => {
+      statusAtDelete = f.remote.run(sessionId)?.status;
+      recoveredDraftsBeforeDelete = listRecoveredSteers(f.remote, sessionId);
+      messagesAtDelete = f.store.getSession(sessionId)?.messages.map(m => m.content) ?? [];
+      f.db.prepare('DELETE FROM cowork_sessions WHERE id=?').run(sessionId);
+      return [];
+    });
+    const deletion = new SessionDeletionService(f.store, f.runtime as unknown as CoworkRuntime, vi.fn(), () => owner, undefined,
+      sessionId => f.service.reconcileSession(sessionId));
+    await deletion.deleteLocal(id);
+
+    expect(statusAtDelete).toBe(RemoteRunStatus.Interrupted);
+    expect(messagesAtDelete).toEqual(['initial prompt', 'first steer', 'working after steer 1']);
+    expect(recoveredDraftsBeforeDelete).toMatchObject([{ text: 'second unsent steer', attachments: [] }]);
+    expect(f.store.getSession(id)).toBeNull();
+    expect(listRecoveredSteers(f.remote, id)).toEqual([]);
+
     f.bridge.stop(); f.db.close();
   } finally { await removeFixtureDirectory(dir); }
 });

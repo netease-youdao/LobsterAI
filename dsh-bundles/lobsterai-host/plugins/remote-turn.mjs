@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
 import { confirmDesktopChildren } from './desktop-child-recovery.mjs';
+import { INTERRUPTED_TURN, isInterruptedTurnNotice } from './interrupted-turn-context.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
 import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput } from './returned-desktop-input.mjs';
 
@@ -71,6 +72,7 @@ function isStepContext(message, ids) {
   // native producer's receipt and never extend this exception to the inbox.
   if (source.kind === CUA_ACTIVITY) return ids.get(message.id) === source.kind && isCuaNotice(message);
   if (source.kind === PTC_MODE) return ids.get(message.id) === source.kind && isPtcResetNotice(message);
+  if (source.kind === INTERRUPTED_TURN) return ids.get(message.id) === source.kind && isInterruptedTurnNotice(message);
   if (source.kind === 'agent-instructions') return source.form === 'instructions' && Array.isArray(source.changes);
   return (source.kind === 'runtime-context' || source.kind === 'time-context')
     && source.form === 'snapshot' && Array.isArray(source.sections);
@@ -653,8 +655,26 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const unsettledChildren = !localTurn && openTurn === null && queued.length === 0 && !ambiguousChildren && (!sharedTurn || localSteps)
     && parentTerminal !== null && activeChildren.size > 0 && ![...activeChildren].some(id => externalChildren.has(id))
     ? [...activeChildren] : undefined;
-  const mayRepair = accepted && status === 'running' && !ambiguousChildren && !sharedTurn
-    && ownedTurn !== null && ownedTurn === openTurn && !activeChildren.size && queued.length === 0;
+  const passive = item => hasMessageId(item) && !inheritedIds.has(item.id) && !claimedMessages.has(item.id)
+    && (matchesPlanNotice(item, planNotices.get(item.id)?.active)
+      || matchesPolicyNotice(item, policyNotices.get(item.id)?.text)
+      || matchesJobNotice(item, jobNotices.get(item.id))
+      || isVerifiedContinuation(item, continuationNotices)
+      || ['working-directory', 'skill-catalog', 'model-selection', 'tool-jobs', 'lobsterai-output-continuation'].includes(item.source?.kind)
+        && attestedContext(item, passiveIds, originalInputs));
+  const unused = item => !duplicateSteers.has(item.rpcId) && !deliveredSteers.has(item.rpcId) && !claimedMessages.has(item.id);
+  const isRecoverableSteer = item => {
+    const rpcId = sourceId(item);
+    return Boolean(rpcId) && item.source?.kind === 'user' && stepSteers.get(item.id) === rpcId && unused({ id: item.id, rpcId });
+  };
+  const repairableQueue = queued.length === 0
+    || (consumedOwnMessage && ownedTurn === lastTurn && !queues['next-turn'].length
+      && !queuedSettlements.size && !queuedRelays.size && !registeredJobs.size
+      && !claimedSteers.size && !pendingPolicyMessages.size
+      && new Set(queued.map(item => item.id)).size === queued.length
+      && queued.every(item => passive(item) || isRecoverableSteer(item)));
+  const mayRepair = accepted && status === 'running' && !ambiguousChildren && !foreignInput && (!sharedTurn || localSteps)
+    && ownedTurn !== null && ownedTurn === openTurn && !activeChildren.size && repairableQueue;
   const stoppedNotices = desktopStop && onlyStoppedNotices(queued);
   const finalStatus = localTurn ? 'running' : status;
   // A failed parent can leave a next-step input behind indefinitely. Only a
@@ -665,18 +685,11 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     && !activeChildren.size && !queuedSettlements.size && !queuedRelays.size && !pendingCalls.size
     && !registeredJobs.size && !claimedSteers.size && !pendingPolicyMessages.size
     && (failedTurn || finalStatus === 'succeeded');
-  const passive = item => hasMessageId(item) && !inheritedIds.has(item.id) && !claimedMessages.has(item.id)
-    && (matchesPlanNotice(item, planNotices.get(item.id)?.active)
-      || matchesPolicyNotice(item, policyNotices.get(item.id)?.text)
-      || matchesJobNotice(item, jobNotices.get(item.id))
-      || ['working-directory', 'skill-catalog', 'model-selection', 'tool-jobs'].includes(item.source?.kind)
-        && attestedContext(item, passiveIds, originalInputs));
-  const unused = item => !duplicateSteers.has(item.rpcId) && !deliveredSteers.has(item.rpcId) && !claimedMessages.has(item.id);
   const stranded = [];
   const recoverable = closed && new Set(queued.map(item => item.id)).size === queued.length && queued.every(item => {
     if (passive(item)) return true;
     const rpcId = sourceId(item);
-    if (!failedTurn || !rpcId || item.source.kind !== 'user' || stepSteers.get(item.id) !== rpcId || !unused({ id: item.id, rpcId })) return false;
+    if (!failedTurn || !isRecoverableSteer(item)) return false;
     stranded.push({ id: item.id, rpcId, content: item.content });
     return true;
   });
@@ -1207,9 +1220,10 @@ async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
 
 // Only DSH's exclusive writer can establish that an open journal tail lost its owner.
 export async function repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) {
-  const { sessionId, requestId } = payload ?? {};
+  const { sessionId, requestId, localSteerIds } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId
-    || ctx.get('agents')?.get(sessionId)) return false;
+    || (localSteerIds !== undefined && (!Array.isArray(localSteerIds) || localSteerIds.some(id => typeof id !== 'string' || !id)))
+    || ctx.get('agents')?.get(sessionId) || ctx.get('sessions')?.get(sessionId)) return false;
   const persistence = ctx.get('sessionPersistence');
   if (!persistence) return false;
   let writer;
@@ -1220,15 +1234,18 @@ export async function repairInterruptedRemoteTurn(ctx, payload, interruptedTurnC
     throw error;
   }
   try {
+    if (ctx.get('agents')?.get(sessionId) || ctx.get('sessions')?.get(sessionId)) return false;
     const { events } = await writer.read(0);
-    const inspect = rows => inspectRemoteTurn(rows, writer.inheritedEventCount, requestId);
+    const steers = Array.isArray(localSteerIds) && localSteerIds.length ? localSteerIds : undefined;
+    const inspect = rows => inspectRemoteTurn(rows, writer.inheritedEventCount, requestId, undefined, undefined, steers);
     const current = inspect(events);
     if (!current._mayRepair) return false;
     // Use the same tool-result and turn closers as native resume, without activating an agent.
     const closers = interruptedTurnClosers(events);
     if (!closers.length) return false;
     const repaired = inspect([...events, ...closers]);
-    if (repaired.status !== 'interrupted' || repaired.hasActiveRun) return false;
+    const onlyRecoverableSteers = Boolean(steers && repaired._closedQueue && repaired.stranded?.length);
+    if (repaired.status !== 'interrupted' || (repaired.hasActiveRun && !onlyRecoverableSteers)) return false;
     await writer.append(closers);
     await writer.flush();
     return true;
