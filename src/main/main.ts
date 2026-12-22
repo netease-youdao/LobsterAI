@@ -397,6 +397,7 @@ import {
 import { readDecisionModelConfig, registerDecisionModelHandlers } from './ipcHandlers/decisionModel/handlers';
 import {
   isAllowedDshEmbedWebviewUrl,
+  registerDshHostConnectionNotifications,
   registerDshHostHandlers,
 } from './ipcHandlers/dshHost/handlers';
 import { registerWorkbenchHandlers } from './ipcHandlers/dshHost/workbenchHandlers';
@@ -2910,13 +2911,15 @@ const getDshBootstrap = (): DshBootstrap => {
       const token = dshBootstrap.mcpOAuthManager.getToken(server.id);
       if (token && !token.githubAppSlug) dshBootstrap.mcpOAuthManager.deleteToken(server.id);
     }
-    dshBootstrap.hostManager.on('connectionChange', () => {
-      if (dshBootstrap?.hostManager.getDisconnectedAt() !== null) {
+    registerDshHostConnectionNotifications(dshBootstrap.hostManager, {
+      onDisconnect: () => {
         void processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
-      }
-      for (const win of BrowserWindow.getAllWindows()) {
-        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
-      }
+      },
+      notifyRenderer: () => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
+        }
+      },
     });
     dshBootstrap.hostManager.on('pluginInstallState', (progress: unknown) => {
       for (const win of BrowserWindow.getAllWindows()) {
