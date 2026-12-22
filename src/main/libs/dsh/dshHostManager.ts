@@ -25,6 +25,7 @@ import {
   DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
+  DSH_HOST_PID_FILENAME,
   DSH_PROFILE_DIR_NAME,
   DSH_PROFILE_NAME,
   DshHostBundleEnvVar,
@@ -50,6 +51,7 @@ import type {
   ModelThinkingLevel,
 } from '../../../shared/providers/modelThinking';
 import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
+import { clearDshHostPidRecord, writeDshHostPidRecord } from '../dshOrphanReaper';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
@@ -694,6 +696,7 @@ export function buildIsolatedDshChildEnv(params: {
 export class DshHostManager extends EventEmitter {
   private readonly options: DshHostManagerOptions;
   private readonly dshHomeDir: string;
+  private readonly hostPidFilePath: string;
   private readonly profileDir: string;
   private readonly workspacesDir: string;
   private readonly emailConfigDir: string;
@@ -761,6 +764,7 @@ export class DshHostManager extends EventEmitter {
     super();
     this.options = options;
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
+    this.hostPidFilePath = path.join(this.dshHomeDir, DSH_HOST_PID_FILENAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
     this.pluginRecovery = new PluginRecovery(this.profileDir, () => isAutomaticBaseMode(this.profileRecovery));
     this.workspacesDir = path.join(options.userDataDir, WORKSPACES_DIR_NAME);
@@ -1654,6 +1658,15 @@ export class DshHostManager extends EventEmitter {
         launchUrl = undefined;
       };
       child.once('spawn', (createMs: number) => {
+        if (
+          typeof child.pid === 'number'
+          && !child.closed
+          && child.exitCode === null
+          && child.signalCode == null
+          && typeof writeDshHostPidRecord === 'function'
+        ) {
+          writeDshHostPidRecord(this.hostPidFilePath, child.pid, this.options.executablePath);
+        }
         if (settled) return;
         clearTimeout(timer);
         spawnStartedAt = performance.now();
@@ -1690,6 +1703,9 @@ export class DshHostManager extends EventEmitter {
       });
 
       child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        if (typeof child.pid === 'number' && typeof clearDshHostPidRecord === 'function') {
+          clearDshHostPidRecord(this.hostPidFilePath, child.pid);
+        }
         if (this.child !== child) return;
         this.child = null;
         this.releaseTemporaryProfile();

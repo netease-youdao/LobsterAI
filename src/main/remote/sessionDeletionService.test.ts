@@ -247,3 +247,64 @@ test('still refuses deleting an unbound reconciling task if reconcileSession lea
   expect(mobileReconcile).not.toHaveBeenCalled();
   expect(fMobile.exists()).toBe(true);
 });
+
+test('uses stopDesktopSession for local ActiveDshBinding runs, keeps cancelSessionConfirmed for mobile runs, and checks batch targets', async () => {
+  const f = fixture(['first', 'second']);
+  const stopDesktopSession = vi.fn(async (id: string, checkAccess?: () => void) => {
+    checkAccess?.();
+    f.remote.updateRun(id, RemoteRunStatus.Cancelled);
+    return true;
+  });
+  Object.assign(f.runtime, { stopDesktopSession });
+  for (const id of ['first', 'second']) {
+    f.remote.put(`gatewayRun:${id}`, {
+      remoteRunId: `run-${id}`,
+      runId: `desktop-${id}`,
+      sessionKey: `session-${id}`,
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+      localSteerIds: ['desktop-steer-1'],
+    });
+  }
+  f.runtime.isSessionActive.mockReturnValue(true);
+
+  await f.service.deleteLocal('first');
+  expect(stopDesktopSession).toHaveBeenCalledExactlyOnceWith('first', expect.any(Function));
+  expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+  expect(f.exists('first')).toBe(false);
+  expect(f.deletedRuns.get('first')?.status).toBe(RemoteRunStatus.Cancelled);
+
+  // Mobile-originated DSH run still goes through cancelSessionConfirmed, never stopDesktopSession.
+  stopDesktopSession.mockClear();
+  f.remote.put('runCommand:second', 'mobile-cmd-2');
+  await f.service.deleteLocal('second');
+  expect(stopDesktopSession).not.toHaveBeenCalled();
+  expect(f.runtime.cancelSessionConfirmed).toHaveBeenCalledExactlyOnceWith('second');
+  expect(f.exists('second')).toBe(false);
+
+  // Batch target mutation during stopDesktopSession aborts before deletion.
+  const fBatch = fixture(['first', 'second']);
+  let resolveStop!: (ok: boolean) => void;
+  let capturedCheck: (() => void) | undefined;
+  Object.assign(fBatch.runtime, {
+    stopDesktopSession: vi.fn((_id: string, checkAccess?: () => void) => {
+      capturedCheck = checkAccess;
+      return new Promise<boolean>(resolve => { resolveStop = resolve; });
+    }),
+  });
+  for (const id of ['first', 'second']) {
+    fBatch.remote.put(`gatewayRun:${id}`, {
+      remoteRunId: `run-${id}`,
+      runId: `desktop-${id}`,
+      sessionKey: `session-${id}`,
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    });
+  }
+  fBatch.runtime.isSessionActive.mockReturnValue(true);
+  const batchOp = fBatch.service.deleteLocalBatch(['first', 'second']);
+  fBatch.remote.advanceDeletionGuard('second');
+  expect(() => capturedCheck?.()).toThrow();
+  resolveStop(false);
+  await expect(batchOp).rejects.toThrow();
+  expect(fBatch.exists('first')).toBe(true);
+  expect(fBatch.exists('second')).toBe(true);
+});

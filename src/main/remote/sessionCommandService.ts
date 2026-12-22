@@ -214,7 +214,7 @@ export class SessionCommandService {
     if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION
       ? !this.runtime.queryModelOperation
       : !this.runtime.querySessionRecovery && !this.runtime.querySessionIdle) return false;
-    const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string; sessionKey?: string }>(`gatewayRun:${sessionId}`);
+    const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string; sessionKey?: string; localSteerIds?: string[] }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
     if ((confirmingCompletion || confirmingStop) && (!isDsh || !gatewayRunId)) return false;
@@ -615,6 +615,7 @@ export class SessionCommandService {
           snapshotUnknownReason: snapshot.unknownReason ?? null,
           snapshotForeignSourceKinds: foreignSourceKinds,
           gatewayRunIdMatched: Boolean(gatewayRunId && snapshot.runId === gatewayRunId),
+          localSteerCount: Array.isArray(mapping?.localSteerIds) ? mapping.localSteerIds.length : 0,
           hasInputFence: Boolean(this.store.remote.get(`inputFence:${sessionId}`)),
         });
       }
@@ -628,7 +629,7 @@ export class SessionCommandService {
   private recoveryBlockedMessage(sessionId: string, action: 'submit' | 'patchConfiguration'): string {
     const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
     const run = this.store.remote.run(sessionId);
-    const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string }>(`gatewayRun:${sessionId}`);
+    const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string; localSteerIds?: string[] }>(`gatewayRun:${sessionId}`);
     const sessionNativeId = this.store.getSession(sessionId, 0)?.claudeSessionId;
     const bindingKind = run
       ? classifyPersistedRunBinding(
@@ -653,6 +654,7 @@ export class SessionCommandService {
       runStartedAt: run?.startedAt ?? null,
       gatewayBootId: mapping?.gatewayBootId ?? null,
       bindingKind,
+      localSteerCount: Array.isArray(mapping?.localSteerIds) ? mapping.localSteerIds.length : 0,
       hasRunCommand: this.store.remote.get(`runCommand:${sessionId}`) !== null,
       dispatchOrigin: dispatch?.origin ?? null,
       dispatchPhase: dispatch?.phase ?? null,

@@ -705,8 +705,14 @@ export function apply(ctx) {
           }
           case 'inspectSessionIdle':
             return jsonResponse({ ok: true, result: await inspectSessionIdle(ctx, payload) });
-          case 'repairInterruptedRemoteTurn':
-            return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+          case 'repairInterruptedRemoteTurn': {
+            const id = payload?.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: false });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'recoverDesktopSteers': {
             const id = payload?.sessionId;
             if (modelWrites.has(id)) return jsonResponse({ ok: true, result: false });
