@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from 'react';
 
 import { agentService } from '../../services/agent';
 import { i18nService } from '../../services/i18n';
-import { showToast } from '../../utils/localFileActions';
 import { useExpertLoginGate } from './useExpertLoginGate';
 
 const UpdateAction = { Update: 'update', Dismiss: 'dismiss' } as const;
@@ -55,7 +54,6 @@ export default function ExpertUpdateAction({ agentId, revision, active = true, o
     try {
       const status = await agentService.upgradePreset(agentId, revision);
       if (status === ExpertUpgradeStatus.Updated) {
-        showToast(t('expertUpdated'));
         onDismiss?.();
       } else if (status === ExpertUpgradeStatus.Busy) {
         setBusy(true);
@@ -80,7 +78,6 @@ export default function ExpertUpdateAction({ agentId, revision, active = true, o
     try {
       const saved = await agentService.dismissPresetUpdate(agentId, revision);
       if (saved) {
-        showToast(t('expertUpdateDismissed'));
         onDismiss?.();
       } else {
         setError('expertUpgradeUnavailable');

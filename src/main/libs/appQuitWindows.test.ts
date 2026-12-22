@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   getAllWindows: vi.fn(),
+  appendSwitch: vi.fn(),
 }));
 
-vi.mock('electron', () => ({ BrowserWindow: mocks }));
+vi.mock('electron', () => ({ BrowserWindow: mocks, app: { commandLine: mocks } }));
 
 import { hideAppWindowsForQuit } from './appQuitWindows';
 
@@ -20,7 +21,25 @@ function makeWindow() {
 }
 
 describe('hideAppWindowsForQuit', () => {
-  beforeEach(() => { mocks.getAllWindows.mockReset(); });
+  beforeEach(() => { vi.resetAllMocks(); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  test('keeps macOS renderers at foreground priority before hiding them for final shutdown', () => {
+    vi.stubGlobal('process', { ...process, platform: 'darwin' });
+    mocks.getAllWindows.mockReturnValue([makeWindow()]);
+    hideAppWindowsForQuit();
+
+    expect(mocks.appendSwitch).toHaveBeenCalledExactlyOnceWith('disable-renderer-backgrounding');
+    expect(mocks.appendSwitch).toHaveBeenCalledBefore(mocks.getAllWindows);
+  });
+
+  test.each(['linux', 'win32'])('leaves renderer prioritization unchanged on %s', (platform) => {
+    vi.stubGlobal('process', { ...process, platform });
+    mocks.getAllWindows.mockReturnValue([]);
+    hideAppWindowsForQuit();
+
+    expect(mocks.appendSwitch).not.toHaveBeenCalled();
+  });
 
   test('hides windows synchronously while retaining them for storage cleanup', () => {
     const windows = [makeWindow(), makeWindow()];

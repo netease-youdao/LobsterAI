@@ -1,20 +1,35 @@
 import type Database from 'better-sqlite3';
 
 import { AgentId } from '../../../shared/agent/constants';
+import {
+  type CoworkSubagentsChangedPayload,
+  SubagentRunStatusValue,
+} from '../../../shared/cowork/constants';
 import { DSH_DELEGATE_MAX_DEPTH, DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import { SubagentMessageStore } from '../../subagentMessageStore';
-import { type SubagentRun, SubagentRunStore } from '../../subagentRunStore';
+import {
+  type ListSubagentRunsByAgentOptions,
+  type SearchDelegatedRunsOptions,
+  type SubagentRun,
+  SubagentRunStore,
+  type SubagentRunWithParent,
+} from '../../subagentRunStore';
 import { isDshBackedSessionId, stripDshSessionPrefix } from '../agentEngine/dshRuntimeAdapter';
 import { parseStoredMessageMetadata } from '../storedMessageMetadata';
 import type { DshHostManager, DshSubagentAgentBinding } from './dshHostManager';
 import { DshChildEvent, readDshChildHistory, record } from './dshSubagentHistory';
 import type { DshTypertClient } from './dshTypertClient';
 
-const RunStatus = { Running: 'running', Done: 'done', Error: 'error' } as const;
+const RunStatus = SubagentRunStatusValue;
 const ChildMode = { External: 'external', OneShot: 'one-shot', Continuable: 'continuable', Unknown: 'unknown' } as const;
 const DEFAULT_REPLAY_BINDING_LIMIT = 500;
+
+export interface DshSubagentSessionsCallbacks {
+  onSubagentsChanged?: (payload: CoworkSubagentsChangedPayload) => void;
+  onDelegatedRunCompleted?: (event: { parentSessionId: string; runId: string }) => void;
+}
 
 interface Parent {
   storedId: string | null;
@@ -42,6 +57,7 @@ export class DshSubagentSessions {
       getClient(): Pick<DshTypertClient, 'getSessionProjections' | 'getSessionEvents'>;
     },
     private readonly getStoredMessages: (id: string) => CoworkMessage[],
+    private readonly callbacks?: DshSubagentSessionsCallbacks,
   ) {
     this.runs = new SubagentRunStore(db);
     this.messages = new SubagentMessageStore(db);
@@ -64,6 +80,27 @@ export class DshSubagentSessions {
     }
     db.exec(`CREATE INDEX IF NOT EXISTS idx_dsh_subagent_bindings_root
       ON dsh_subagent_agent_bindings(root_cowork_session_id)`);
+    const subagentCols = db.pragma('table_info(subagent_runs)') as Array<{ name: string }>;
+    if (subagentCols.length > 0 && !subagentCols.some(column => column.name === 'daily_memory_recorded')) {
+      db.exec('ALTER TABLE subagent_runs ADD COLUMN daily_memory_recorded INTEGER NOT NULL DEFAULT 0');
+    }
+  }
+
+  private emitChanged(payload: CoworkSubagentsChangedPayload): void {
+    const agentIds = Array.from(new Set(payload.agentIds.map(id => id.trim()).filter(Boolean)));
+    try {
+      this.callbacks?.onSubagentsChanged?.({ ...payload, agentIds });
+    } catch (error) {
+      console.warn('[DshSubagent] Failed to emit subagent change notification:', error);
+    }
+  }
+
+  private notifyDelegatedRunCompleted(parentSessionId: string, runId: string): void {
+    try {
+      this.callbacks?.onDelegatedRunCompleted?.({ parentSessionId, runId });
+    } catch (error) {
+      console.warn('[DshSubagent] Failed to invoke delegated completion callback:', error);
+    }
   }
 
   private parent(id: string): Parent | undefined {
@@ -109,8 +146,18 @@ export class DshSubagentSessions {
     ).run(childSessionId, parentDshSessionId, rootCoworkSessionId, targetAgentId, createdAt, binding.remoteRequestId ?? null);
     this.directParentByChildId.set(childSessionId, parentDshSessionId);
     const runId = DSH_SESSION_ID_PREFIX + childSessionId;
-    this.db.prepare('UPDATE subagent_runs SET agent_id = ? WHERE id = ? AND parent_session_id = ?')
+    const previousRun = this.runs.getSubagentRun(runId);
+    const updated = this.db.prepare('UPDATE subagent_runs SET agent_id = ? WHERE id = ? AND parent_session_id = ?')
       .run(targetAgentId, runId, rootCoworkSessionId);
+    if (updated.changes > 0 && previousRun?.agentId !== targetAgentId) {
+      const affected = [targetAgentId, ...(previousRun?.agentId ? [previousRun.agentId] : [])];
+      this.emitChanged({
+        parentSessionId: rootCoworkSessionId,
+        agentIds: affected,
+        runId,
+        status: previousRun?.status,
+      });
+    }
   }
 
   deleteAgentBinding(childSessionId: string): void {
@@ -155,6 +202,12 @@ export class DshSubagentSessions {
       if (binding?.targetAgentId && existing.agentId !== binding.targetAgentId) {
         this.db.prepare('UPDATE subagent_runs SET agent_id = ? WHERE id = ? AND parent_session_id = ?')
           .run(binding.targetAgentId, id, parentId);
+        this.emitChanged({
+          parentSessionId: parentId,
+          agentIds: [binding.targetAgentId, ...(existing.agentId ? [existing.agentId] : [])],
+          runId: id,
+          status: existing.status,
+        });
       }
       return id;
     }
@@ -172,6 +225,12 @@ export class DshSubagentSessions {
       task: null,
       status: RunStatus.Running,
       createdAt: entry.createdAt,
+    });
+    this.emitChanged({
+      parentSessionId: parentId,
+      agentIds: [agentId],
+      runId: id,
+      status: RunStatus.Running,
     });
     return id;
   }
@@ -197,17 +256,36 @@ export class DshSubagentSessions {
   setDelegatedAgent(parentId: string, runId: string, targetAgentId: string): void {
     const normalized = targetAgentId.trim();
     if (!normalized) return;
+    const existing = this.runs.getSubagentRun(runId);
     this.db.prepare('UPDATE subagent_runs SET agent_id = ? WHERE id = ? AND parent_session_id = ?')
       .run(normalized, runId, parentId);
+    if (existing && existing.parentSessionId === parentId && existing.agentId !== normalized) {
+      this.emitChanged({
+        parentSessionId: parentId,
+        agentIds: [normalized, ...(existing.agentId ? [existing.agentId] : [])],
+        runId,
+        status: existing.status,
+      });
+    }
   }
 
   observeNotice(parentId: string, data: Record<string, unknown>, time: unknown): void {
     const source = record(data.source);
     if (source.kind !== DshChildEvent.Settled || typeof source.senderSessionId !== 'string') return;
     const id = DSH_SESSION_ID_PREFIX + source.senderSessionId;
-    if (this.runs.getSubagentRun(id)?.parentSessionId !== parentId) return;
+    const existing = this.runs.getSubagentRun(id);
+    if (existing?.parentSessionId !== parentId) return;
     const status = source.stopReason === 'completed' ? RunStatus.Done : RunStatus.Error;
     this.runs.updateSubagentRunStatus(id, status, typeof time === 'number' ? time : undefined);
+    this.emitChanged({
+      parentSessionId: parentId,
+      agentIds: [existing.agentId || AgentId.Main],
+      runId: id,
+      status,
+    });
+    if (status === RunStatus.Done) {
+      this.notifyDelegatedRunCompleted(parentId, id);
+    }
   }
 
   async listSubagentRuns(parentId: string): Promise<SubagentRun[]> {
@@ -254,10 +332,29 @@ export class DshSubagentSessions {
       const run = this.runs.getSubagentRun(id);
       if (run) {
         if (timing.active) {
-          if (run.status !== RunStatus.Running) this.runs.updateSubagentRunStatus(id, RunStatus.Running, null);
+          if (run.status !== RunStatus.Running) {
+            this.runs.updateSubagentRunStatus(id, RunStatus.Running, null);
+            this.emitChanged({
+              parentSessionId: rootCoworkSessionId,
+              agentIds: [run.agentId || AgentId.Main],
+              runId: id,
+              status: RunStatus.Running,
+            });
+          }
         } else if (typeof closed === 'boolean') {
           const status = closed ? RunStatus.Done : RunStatus.Error;
-          if (status !== run.status) this.runs.updateSubagentRunStatus(id, status);
+          if (status !== run.status) {
+            this.runs.updateSubagentRunStatus(id, status);
+            this.emitChanged({
+              parentSessionId: rootCoworkSessionId,
+              agentIds: [run.agentId || AgentId.Main],
+              runId: id,
+              status,
+            });
+            if (status === RunStatus.Done) {
+              this.notifyDelegatedRunCompleted(rootCoworkSessionId, id);
+            }
+          }
         }
       }
       if (depth < DSH_DELEGATE_MAX_DEPTH && !visited.has(entry.id)) {
@@ -277,11 +374,55 @@ export class DshSubagentSessions {
     }));
   }
 
-  listSubagentRunsByAgent(agentId: string, limit: number, offset: number, actor?: RemoteOwner | null) {
+  listSubagentRunsByAgent(
+    agentId: string,
+    limit: number,
+    offset: number,
+    actor?: RemoteOwner | null,
+    options?: ListSubagentRunsByAgentOptions,
+  ) {
     const size = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 20;
     const start = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
-    const runs = this.runs.listSubagentRunsByAgent(agentId, size, start, actor);
-    return { runs, hasMore: start + runs.length < this.runs.countSubagentRunsByAgent(agentId, actor) };
+    const runs = this.runs.listSubagentRunsByAgent(agentId, size, start, actor, options);
+    return {
+      runs,
+      hasMore: start + runs.length < this.runs.countSubagentRunsByAgent(agentId, actor, options),
+    };
+  }
+
+  searchCrossAgentSubagentRuns(
+    query: string,
+    limit: number,
+    actor?: RemoteOwner | null,
+    allowedAgentIds?: string[],
+    options?: SearchDelegatedRunsOptions,
+  ): SubagentRunWithParent[] {
+    return this.runs.searchCrossAgentSubagentRuns(query, limit, actor, allowedAgentIds, options);
+  }
+
+  getSubagentRunWithParent(runId: string): SubagentRunWithParent | null {
+    return this.runs.getSubagentRunWithParent(runId);
+  }
+
+  setPromotedSession(runId: string, promotedSessionId: string): void {
+    const existing = this.runs.getSubagentRun(runId);
+    this.runs.updateSubagentRunChildSession(runId, promotedSessionId);
+    if (existing) {
+      this.emitChanged({
+        parentSessionId: existing.parentSessionId,
+        agentIds: [existing.agentId || AgentId.Main],
+        runId,
+        status: existing.status,
+      });
+    }
+  }
+
+  markDailyMemoryRecorded(runId: string): boolean {
+    return this.runs.markDailyMemoryRecorded(runId);
+  }
+
+  listAgentIdsByParentSession(parentSessionId: string): string[] {
+    return this.runs.listAgentIdsByParentSession(parentSessionId);
   }
 
   async getSubTaskHistory(parentId: string, runId: string): Promise<CoworkMessage[]> {
@@ -350,6 +491,11 @@ export class DshSubagentSessions {
       this.runs.deleteSubagentRun(runId);
     })();
     this.directParentByChildId.delete(childId);
+    this.emitChanged({
+      parentSessionId: parentId,
+      agentIds: [run.agentId || AgentId.Main],
+      runId,
+    });
     return true;
   }
 }

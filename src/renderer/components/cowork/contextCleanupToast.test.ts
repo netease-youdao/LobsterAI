@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 
 import type { ContextCleanupUndoResult } from '../../../shared/contextCleanup/types';
 import { i18nService } from '../../services/i18n';
-import { type ToastEventDetail, ToastPlacement } from '../Toast';
+import { type ToastEventDetail, ToastPlacement, ToastTone } from '../Toast';
 import {
   CONTEXT_CLEANUP_UNDO_TOAST_DURATION_MS,
   showContextCleanupUndoToast,
@@ -29,6 +29,7 @@ describe('showContextCleanupUndoToast', () => {
     expect(dispatched).toHaveLength(1);
     const initial = dispatched[0];
     expect(initial.placement).toBe(ToastPlacement.Top);
+    expect(initial.tone).toBe(ToastTone.Success);
     expect(initial.durationMs).toBe(CONTEXT_CLEANUP_UNDO_TOAST_DURATION_MS);
     expect(initial.actionLabel).toBe(i18nService.t('contextCleanupToastUndo'));
     expect(initial.message).toContain('104');
@@ -45,6 +46,7 @@ describe('showContextCleanupUndoToast', () => {
     expect(onUndone).toHaveBeenCalledTimes(1);
     expect(dispatched[1]).toEqual({
       message: i18nService.t('contextCleanupToastUndone').replace('{count}', '104'),
+      tone: ToastTone.Success,
       placement: ToastPlacement.Top,
     });
   });
@@ -95,6 +97,7 @@ describe('showContextCleanupUndoToast', () => {
     expect(onUndone).not.toHaveBeenCalled();
     expect(dispatched[1]).toEqual({
       message: i18nService.t('contextCleanupToastUndoFailed'),
+      tone: ToastTone.Error,
       placement: ToastPlacement.Top,
     });
 
@@ -118,6 +121,7 @@ describe('showContextCleanupUndoToast', () => {
     expect(onUndone).not.toHaveBeenCalled();
     expect(dispatched[1]).toEqual({
       message: i18nService.t('contextCleanupToastUndoFailed'),
+      tone: ToastTone.Error,
       placement: ToastPlacement.Top,
     });
   });

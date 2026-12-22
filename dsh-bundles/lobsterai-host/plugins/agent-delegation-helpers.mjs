@@ -6,6 +6,7 @@
  */
 
 export const SUBAGENT_TOOL_NAME = 'subagent';
+export const SEND_MESSAGE_TOOL_NAME = 'send_message';
 export const SELF_AGENT_ID = 'self';
 export const DELEGATE_AGENT_TOOL_NAME = 'delegate_agent';
 export const LIST_COLLABORATORS_TOOL_NAME = 'list_collaborator_agents';
@@ -23,7 +24,6 @@ const GENERIC_HEADING_RE = /^(?:角色|角色定位|角色与规则|角色设定
 const LEADING_ROLE_LABEL_RE = /^(?:角色定位|角色设定|角色|定位|职责|目标|核心职责|主要职责|简介|描述|role|identity|persona|purpose|summary|description)\s*[:：]\s*/i;
 const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const GENERIC_AGENT_LABELS = new Set(['main', 'default', 'assistant', '主 agent', '主agent', '默认助手', '默认']);
-const LIST_AGENTS_GUIDANCE_RE = /Use list_agents\(\{\}\) to find your collaborator agents and their names\./g;
 
 export function isValidDshAgentName(value) {
   return typeof value === 'string' && DSH_AGENT_NAME_RE.test(value) && value !== ROOT_RESERVED_NAME;
@@ -408,19 +408,19 @@ export function buildUnifiedSubagentSectionPrompt({ hasCollaborators = false, re
   return paragraphs.join('\n\n');
 }
 
-/**
- * Rewrite DSH `dsh-tool-subagent-control`'s `subagent:identity` context so
- * models never confuse `list_agents({})` (already-started subagents in the
- * current tree) with LobsterAI's configured specialist roster.
- */
-export function rewriteSubagentIdentityContext(text, hasCollaborators = false) {
-  if (typeof text !== 'string' || !text) return text;
-  if (!LIST_AGENTS_GUIDANCE_RE.test(text)) return text;
-  LIST_AGENTS_GUIDANCE_RE.lastIndex = 0;
-  const replacement = hasCollaborators
-    ? 'Use list_agents({}) only to inspect already-started subagents in this session\'s tree (it does NOT list configured specialist agents; check "Available Specialist Agents" below and call `subagent({ agent_id, description, prompt })` to delegate to a specialist).'
-    : 'Use list_agents({}) to inspect already-started subagents in this session\'s tree and their names.';
-  return text.replace(LIST_AGENTS_GUIDANCE_RE, replacement);
+/** Describe tools available to the root at request time, including after a spawn. */
+export function formatRootSubagentIdentity(name, { canDelegate, canMessage, hasCollaborators }) {
+  const lines = [`You are the root agent. Your name is ${JSON.stringify(name)}.`];
+  if (canDelegate) {
+    lines.push(hasCollaborators
+      ? 'Start a new delegation with `subagent({ agent_id, description, prompt })` using an ID from "Available Specialist Agents".'
+      : 'Start a new subtask with `subagent({ description, prompt })`.');
+  }
+  if (canMessage) {
+    lines.push('Use `send_message` only for an existing member of this tree, addressed by its tree name. A specialist ID or display name does not start a delegation.');
+    lines.push('Use list_agents({}) to inspect already-started subagents in this tree. It does NOT list configured specialist agents.');
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -436,7 +436,7 @@ export function formatCollaboratorRosterPrompt(collaborators, options = {}) {
   const shown = collaborators.slice(0, maxInline);
   const lines = [
     '## Available Specialist Agents',
-    `Proactively delegate matching tasks by calling \`${SUBAGENT_TOOL_NAME}\` with \`agent_id\` set to one of the specialists below (runs with that specialist's own persona, memory, skills, working directory, and model). Pass a self-contained \`prompt\` with absolute paths, then end your turn when only waiting; use \`send_message\` for follow-ups.`,
+    `Proactively delegate matching tasks by calling \`${SUBAGENT_TOOL_NAME}\` with \`agent_id\` set to one of the specialists below (runs with that specialist's own persona, memory, skills, working directory, and model). Pass a self-contained \`prompt\` with absolute paths, then end your turn when only waiting. For follow-ups use the tree name returned at creation.`,
     '',
     ...shown.map(formatAgentRow),
   ];

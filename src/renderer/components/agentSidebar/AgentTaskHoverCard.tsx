@@ -1,3 +1,4 @@
+import { ArrowTurnDownRightIcon } from '@heroicons/react/24/outline';
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -81,6 +82,9 @@ interface AgentTaskHoverCardProps {
   isScheduledTask: boolean;
   isExternalDshSession?: boolean;
   imPlatformLabel?: string | null;
+  delegatedSourceLabel?: string | null;
+  delegatedParentLabel?: string | null;
+  delegatedStatusLabel?: string | null;
   meta: AgentTaskHoverCardMeta;
 }
 
@@ -94,6 +98,9 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
   isScheduledTask,
   isExternalDshSession = false,
   imPlatformLabel,
+  delegatedSourceLabel,
+  delegatedParentLabel,
+  delegatedStatusLabel,
   meta,
 }) => {
   const cardRef = useRef<HTMLDivElement>(null);
@@ -117,17 +124,19 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
   );
   const workspace = formatTaskWorkspaceDisplay(cwd, meta.agentWorkingDirectory);
   const updatedLabel = formatTaskHoverUpdatedTime(timestamp);
-  const statusLabel = indicator === AgentSidebarIndicator.PendingPermission
-    ? i18nService.t('myAgentSidebarPendingPermission')
-    : indicator === AgentSidebarIndicator.Running
-      ? i18nService.t('myAgentSidebarRunning')
-      : indicator === AgentSidebarIndicator.CompletedUnread
-        ? i18nService.t('myAgentSidebarUnreadResult')
-        : null;
-  const sourceLabel = isScheduledTask
-    ? i18nService.t('myAgentSidebarScheduledTask')
-    : imPlatformLabel
-      || (isExternalDshSession ? i18nService.t('myAgentSidebarExternalDshTask') : null);
+  const statusLabel = delegatedStatusLabel
+    ?? (indicator === AgentSidebarIndicator.PendingPermission
+      ? i18nService.t('myAgentSidebarPendingPermission')
+      : indicator === AgentSidebarIndicator.Running
+        ? i18nService.t('myAgentSidebarRunning')
+        : indicator === AgentSidebarIndicator.CompletedUnread
+          ? i18nService.t('myAgentSidebarUnreadResult')
+          : null);
+  const sourceLabel = delegatedSourceLabel
+    || (isScheduledTask
+      ? i18nService.t('myAgentSidebarScheduledTask')
+      : imPlatformLabel
+        || (isExternalDshSession ? i18nService.t('myAgentSidebarExternalDshTask') : null));
 
   return createPortal(
     <div
@@ -168,6 +177,13 @@ const AgentTaskHoverCard: React.FC<AgentTaskHoverCardProps> = ({
                 {statusLabel}
               </span>
             )}
+          </div>
+        )}
+
+        {delegatedParentLabel && (
+          <div className="flex min-w-0 items-center gap-2">
+            <ArrowTurnDownRightIcon className="h-3.5 w-3.5 shrink-0 text-secondary/85" aria-hidden="true" />
+            <span className="min-w-0 truncate text-foreground/80">{delegatedParentLabel}</span>
           </div>
         )}
 

@@ -1,3 +1,4 @@
+import { COWORK_SESSION_FILTER_DEFAULT_LIMIT } from '@shared/cowork/sessionFilter';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -7,25 +8,28 @@ import {
   selectCoworkSessions,
   selectPendingPermissionSessionIds,
 } from '../../store/selectors/coworkSelectors';
-import type { CoworkSessionSummary } from '../../types/cowork';
+import type { CoworkSessionSummary, SubagentSessionSummary } from '../../types/cowork';
 import {
+  buildDelegatedRunFilter,
   buildSidebarTaskFilterQuery,
   isSidebarTaskFilterActive,
   reconcileSidebarTaskFilterResults,
   type SidebarTaskFilter,
   type SidebarTaskRuntimeState,
 } from './taskFilter';
+import { getDelegatedRunTimestamp } from './useAgentDelegatedRuns';
 
 /** Coalesces bursts of session updates (a streaming turn) into one query. */
 const REFRESH_DEBOUNCE_MS = 250;
 
 export interface SidebarTaskFilterResults {
   sessions: CoworkSessionSummary[];
+  delegatedRuns: SubagentSessionSummary[];
   isLoading: boolean;
   hasError: boolean;
 }
 
-const EMPTY_RESULTS: SidebarTaskFilterResults = { sessions: [], isLoading: false, hasError: false };
+const EMPTY_RESULTS: SidebarTaskFilterResults = { sessions: [], delegatedRuns: [], isLoading: false, hasError: false };
 
 /**
  * Sessions matching the sidebar filter across all agents. Queries the main
@@ -47,6 +51,7 @@ export const useSidebarTaskFilterResults = (filter: SidebarTaskFilter): SidebarT
     [liveSessions],
   );
   const [queried, setQueried] = useState<CoworkSessionSummary[]>([]);
+  const [runs, setRuns] = useState<SubagentSessionSummary[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -55,22 +60,23 @@ export const useSidebarTaskFilterResults = (filter: SidebarTaskFilter): SidebarT
 
   useEffect(() => {
     if (!isActive) return undefined;
-    return window.electron?.cowork?.onSessionsChanged?.(() => setRefreshKey(key => key + 1));
-  }, [isActive]);
+    const refresh = () => setRefreshKey(key => key + 1);
+    const unsubscribeSessions = window.electron?.cowork?.onSessionsChanged?.(refresh);
+    const unsubscribeRuns = filter.showDelegated === false ? undefined : window.electron?.cowork?.onSubagentsChanged?.(refresh);
+    return () => {
+      unsubscribeSessions?.();
+      unsubscribeRuns?.();
+    };
+  }, [filter.showDelegated, isActive]);
 
   useEffect(() => {
     const requestId = ++requestIdRef.current;
-    if (!isActive) {
-      lastQueriedFilterRef.current = null;
-      setQueried([]);
-      setIsLoading(false);
-      setHasError(false);
-      return undefined;
-    }
-    const query = buildSidebarTaskFilterQuery(filter, runtime);
+    const now = Date.now();
+    const query = isActive ? buildSidebarTaskFilterQuery(filter, runtime, now) : null;
     if (!query) {
       lastQueriedFilterRef.current = null;
       setQueried([]);
+      setRuns([]);
       setIsLoading(false);
       setHasError(false);
       return undefined;
@@ -78,18 +84,25 @@ export const useSidebarTaskFilterResults = (filter: SidebarTaskFilter): SidebarT
     const isFilterChange = (
       lastQueriedFilterRef.current?.status !== filter.status
       || (lastQueriedFilterRef.current?.showScheduled !== false) !== (filter.showScheduled !== false)
+      || (lastQueriedFilterRef.current?.showDelegated !== false) !== (filter.showDelegated !== false)
       || lastQueriedFilterRef.current?.time !== filter.time
     );
     setIsLoading(true);
     const runQuery = () => {
       lastQueriedFilterRef.current = filter;
-      void coworkService.listFilteredSessions(query).then((result) => {
+      const runFilter = buildDelegatedRunFilter(filter, now);
+      void Promise.all([
+        coworkService.listFilteredSessions(query),
+        runFilter ? coworkService.searchDelegatedRuns('', COWORK_SESSION_FILTER_DEFAULT_LIMIT, runFilter) : null,
+      ]).then(([result, delegated]) => {
         if (requestId !== requestIdRef.current) return;
-        if (!result.success) {
-          console.warn('[CoworkSidebarFilter] failed to load filtered tasks:', result.error);
+        const failed = !result.success || delegated?.success === false;
+        if (failed) {
+          console.warn('[CoworkSidebarFilter] failed to load filtered tasks:', result.error ?? delegated?.error);
         }
         setQueried(result.success ? result.sessions ?? [] : []);
-        setHasError(!result.success);
+        setRuns(delegated?.success ? delegated.runs ?? [] : []);
+        setHasError(failed);
         setIsLoading(false);
       });
     };
@@ -103,10 +116,15 @@ export const useSidebarTaskFilterResults = (filter: SidebarTaskFilter): SidebarT
 
   return useMemo(() => {
     if (!isActive) return EMPTY_RESULTS;
+    const runFilter = buildDelegatedRunFilter(filter);
     return {
       sessions: reconcileSidebarTaskFilterResults(queried, liveSessions, filter, runtime),
+      delegatedRuns: runFilter ? runs.filter(run => (
+        (!runFilter.status || run.status === runFilter.status)
+        && (runFilter.updatedSince === undefined || getDelegatedRunTimestamp(run) >= runFilter.updatedSince)
+      )) : [],
       isLoading,
       hasError,
     };
-  }, [filter, hasError, isActive, isLoading, liveSessions, queried, runtime]);
+  }, [filter, hasError, isActive, isLoading, liveSessions, queried, runs, runtime]);
 };
