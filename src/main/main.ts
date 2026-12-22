@@ -2545,7 +2545,8 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
-      resolveImScheduleDelivery: (sessionId, group) => imInboundHandler?.resolveImScheduleDelivery(sessionId, group),
+      resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
+      resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
       toolProviders: [
         createFeishuHistoryToolProvider(
           sessionId => imInboundHandler?.getFeishuHistory(sessionId),

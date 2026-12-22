@@ -107,16 +107,18 @@ export function listScheduledTaskChannels(): Array<{
           const nimAccountId = key === 'nim'
             ? ((i.instanceId ?? '').slice(0, 8) || deriveNimRuntimeAccountId(inst))
             : null;
-          const accountId = nimAccountId ?? (i.instanceId ?? '').slice(0, OPENCLAW_ACCOUNT_ID_LENGTH);
-          const popoInstanceId = key === RetainedImPlatform.Popo ? i.instanceId : undefined;
-          const ambiguousPrefix = popoInstanceId && instances.some(other => other !== inst
-            && (other as { instanceId?: string } | null)?.instanceId?.startsWith(accountId));
+          const shortAccountId = nimAccountId ?? (i.instanceId ?? '').slice(0, OPENCLAW_ACCOUNT_ID_LENGTH);
+          const fullInstanceId = isRetainedImPlatform(key) ? (i.instanceId?.trim() || undefined) : undefined;
+          const ambiguousPrefix = Boolean(
+            fullInstanceId && shortAccountId && instances.some(other => other !== inst
+              && (other as { instanceId?: string } | null)?.instanceId?.startsWith(shortAccountId)),
+          );
           return {
-            accountId: popoInstanceId ?? accountId,
+            accountId: fullInstanceId ?? shortAccountId,
             // Leave unnamed instances empty; the renderer falls back to an
             // ordinal label instead of exposing an account id fragment.
             instanceName: (i.instanceName ?? '').trim(),
-            filterAccountId: ambiguousPrefix ? popoInstanceId : accountId || undefined,
+            filterAccountId: ambiguousPrefix ? fullInstanceId : shortAccountId || undefined,
           };
         })
         .filter((e) => e.accountId);

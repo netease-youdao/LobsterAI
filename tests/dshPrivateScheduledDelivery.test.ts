@@ -48,8 +48,13 @@ test('limits restored recipients and retries persistence after a temporary write
   expect(new DirectRecipientStore(RetainedImPlatform.Weixin, 'bot').entries.get('two')).toBe('new');
 });
 
-test('routes to full POPO instance IDs and filters by a legacy prefix only when it is unique', () => {
+test('routes retained multi-instance channels to full instance IDs and filters by a legacy prefix only when unique', () => {
   initScheduledTaskHelpers({ getIMGatewayManager: () => ({ getConfig: () => ({
+    feishu: { instances: [
+      { instanceId: 'aaaa1111-full', instanceName: 'Feishu A', enabled: true },
+      { instanceId: 'bbbb2222-one', instanceName: 'Feishu B1', enabled: true },
+      { instanceId: 'bbbb2222-two', instanceName: 'Feishu B2', enabled: true },
+    ] },
     popo: { instances: [
       { instanceId: '11111111-full', instanceName: 'One', enabled: true },
       { instanceId: '22222222-full', instanceName: 'Two', enabled: true },
@@ -58,11 +63,15 @@ test('routes to full POPO instance IDs and filters by a legacy prefix only when 
     ] },
   }) }) });
   try {
-    const channel = PlatformRegistry.channelOf(RetainedImPlatform.Popo);
+    const feishuChannel = PlatformRegistry.channelOf(RetainedImPlatform.Feishu);
+    const popoChannel = PlatformRegistry.channelOf(RetainedImPlatform.Popo);
     expect(listScheduledTaskChannels()).toEqual([
-      { value: channel, label: 'One', accountId: '11111111-full', filterAccountId: '11111111' },
-      { value: channel, label: 'Two', accountId: '22222222-full', filterAccountId: '22222222-full' },
-      { value: channel, label: 'Three', accountId: '22222222-other', filterAccountId: '22222222-other' },
+      { value: feishuChannel, label: 'Feishu A', accountId: 'aaaa1111-full', filterAccountId: 'aaaa1111' },
+      { value: feishuChannel, label: 'Feishu B1', accountId: 'bbbb2222-one', filterAccountId: 'bbbb2222-one' },
+      { value: feishuChannel, label: 'Feishu B2', accountId: 'bbbb2222-two', filterAccountId: 'bbbb2222-two' },
+      { value: popoChannel, label: 'One', accountId: '11111111-full', filterAccountId: '11111111' },
+      { value: popoChannel, label: 'Two', accountId: '22222222-full', filterAccountId: '22222222-full' },
+      { value: popoChannel, label: 'Three', accountId: '22222222-other', filterAccountId: '22222222-other' },
     ]);
   } finally {
     initScheduledTaskHelpers({ getIMGatewayManager: () => null });

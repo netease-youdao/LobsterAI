@@ -604,15 +604,15 @@ describe('DshImInboundHandler', () => {
     await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
     const [session] = sessions.values();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, 'daily weather', expect.objectContaining({
-      imDeliveryInstruction: expect.stringContaining('this private chat'),
+      imDeliveryInstruction: expect.stringContaining('automatically delivered back to this chat'),
     }));
-    expect(handler.resolveImScheduleDelivery('other-session')).toBeUndefined();
-    expect(handler.resolveImScheduleDelivery(session.id)).toEqual({
+    expect(handler.resolveActiveImScheduleDelivery('other-session')).toBeUndefined();
+    expect(handler.resolveActiveImScheduleDelivery(session.id)?.delivery).toEqual({
       mode: DeliveryMode.Announce, channel: PlatformRegistry.channelOf(platform), accountId: instanceId, to,
     });
     runtime.emit('complete', session.id);
     await pending;
-    expect(handler.resolveImScheduleDelivery(session.id)).toBeUndefined();
+    expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
   });
 
   test('isolates simultaneous private schedules and limits explicit POPO groups to the requesting bot', async () => {
@@ -626,19 +626,21 @@ describe('DshImInboundHandler', () => {
     await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledTimes(2));
     const sessionA = imStore.getSessionMapping('direct:alice@example.com', 'popo:bot-A' as Platform)!.coworkSessionId;
     const sessionB = imStore.getSessionMapping('direct:alice@example.com', 'popo:bot-B' as Platform)!.coworkSessionId;
-    const resolveA = handler.resolveImScheduleDelivery.bind(handler, sessionA);
-    const resolveB = handler.resolveImScheduleDelivery.bind(handler, sessionB);
-    expect(resolveA()).toMatchObject({ accountId: 'bot-A', to: event.chatId });
-    expect(resolveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
+    const resolveActiveA = () => handler.resolveActiveImScheduleDelivery(sessionA)?.delivery;
+    const resolveActiveB = () => handler.resolveActiveImScheduleDelivery(sessionB)?.delivery;
+    const resolveGroupA = handler.resolvePopoScheduleGroup.bind(handler, sessionA);
+    const resolveGroupB = handler.resolvePopoScheduleGroup.bind(handler, sessionB);
+    expect(resolveActiveA()).toMatchObject({ accountId: 'bot-A', to: event.chatId });
+    expect(resolveActiveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
     const groupArgs = { popoGroup: '123', popoAtUids: ['bob@example.com'] };
-    expect(readPopoScheduleDelivery(groupArgs, resolveA)).toMatchObject({
+    expect(readPopoScheduleDelivery(groupArgs, resolveGroupA)).toMatchObject({
       accountId: 'bot-A', to: '123', popoAtUids: groupArgs.popoAtUids,
     });
-    expect(() => readPopoScheduleDelivery(groupArgs, resolveB)).toThrow();
+    expect(() => readPopoScheduleDelivery(groupArgs, resolveGroupB)).toThrow();
     runtime.emit('complete', sessionA);
     await first;
-    expect(resolveA()).toBeUndefined();
-    expect(resolveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
+    expect(resolveActiveA()).toBeUndefined();
+    expect(resolveActiveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
     runtime.emit('complete', sessionB);
     await second;
   });
@@ -653,16 +655,17 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
-    expect(handler.resolveImScheduleDelivery(session.id)).toBeUndefined();
-    expect(handler.resolveImScheduleDelivery(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
-    expect(handler.resolveImScheduleDelivery(session.id, '8072584')).toBeUndefined();
+    expect(handler.resolveActiveImScheduleDelivery(session.id)?.delivery).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
     const options = { imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
-    expect(handler.resolveImScheduleDelivery(session.id, 'current')).toBeUndefined();
+    expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });
@@ -1815,6 +1818,81 @@ describe('DshImInboundHandler', () => {
     expect(stopDesktopSession).toHaveBeenCalledTimes(2);
     expect(stopDesktopSession).toHaveBeenLastCalledWith('cowork-session-1');
     expect(runtime.stopSession).not.toHaveBeenCalled();
+
+    handler.dispose();
+  });
+
+  test('resolves active IM origin schedule delivery during a live turn and injects generic schedule guidance', async () => {
+    const { handler, runtime, sessions } = createFixture();
+
+    // 1. Feishu topic group resolves exact topic route and injects schedule guidance.
+    let releaseFeishu!: () => void;
+    const feishuStarted = new Promise<void>(resolve => { releaseFeishu = resolve; });
+    runtime.startSession.mockImplementationOnce(async () => { releaseFeishu(); });
+
+    const feishuTurn = handler.enqueue({
+      platform: RetainedImPlatform.Feishu,
+      instanceId: 'feishu-bot-uuid',
+      chatId: 'oc_TopicGroup',
+      chatType: 'group',
+      senderId: 'ou_alice',
+      text: '每天早上 9 点提醒我',
+      messageId: 'om_msg_1',
+      replyContext: { threadId: 'omt_thread_1', rootMessageId: 'om_root_1' },
+    });
+    await feishuStarted;
+    const [feishuSession] = sessions.values();
+    expect(handler.resolveActiveImScheduleDelivery(feishuSession.id)).toEqual({
+      platform: RetainedImPlatform.Feishu,
+      chatType: 'group',
+      isTopic: true,
+      delivery: {
+        mode: 'announce',
+        channel: 'feishu',
+        accountId: 'feishu-bot-uuid',
+        to: 'oc_TopicGroup#__feishu_reply_to=om_root_1&__feishu_thread_id=omt_thread_1',
+      },
+    });
+    expect(runtime.startSession).toHaveBeenLastCalledWith(
+      feishuSession.id,
+      expect.any(String),
+      expect.objectContaining({
+        imPlatform: RetainedImPlatform.Feishu,
+        imDeliveryInstruction: expect.stringContaining('lobster_schedule'),
+      }),
+    );
+    runtime.emit('complete', feishuSession.id);
+    await feishuTurn;
+    expect(handler.resolveActiveImScheduleDelivery(feishuSession.id)).toBeUndefined();
+
+    // 2. QQ group preserves the `group:` prefix while active.
+    let releaseQQ!: () => void;
+    const qqStarted = new Promise<void>(resolve => { releaseQQ = resolve; });
+    runtime.startSession.mockImplementationOnce(async () => { releaseQQ(); });
+    const qqTurn = handler.enqueue({
+      platform: RetainedImPlatform.QQ,
+      instanceId: 'qq-bot-1',
+      chatId: 'QQ_GROUP_OPENID',
+      chatType: 'group',
+      senderId: 'qq_user_1',
+      text: '每小时巡检',
+      messageId: 'qq-msg-1',
+    });
+    await qqStarted;
+    const qqSession = [...sessions.values()][1];
+    expect(handler.resolveActiveImScheduleDelivery(qqSession.id)).toEqual({
+      platform: RetainedImPlatform.QQ,
+      chatType: 'group',
+      delivery: {
+        mode: 'announce',
+        channel: 'qqbot',
+        accountId: 'qq-bot-1',
+        to: 'group:QQ_GROUP_OPENID',
+      },
+    });
+    runtime.emit('complete', qqSession.id);
+    await qqTurn;
+    expect(handler.resolveActiveImScheduleDelivery(qqSession.id)).toBeUndefined();
 
     handler.dispose();
   });

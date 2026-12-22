@@ -59,7 +59,8 @@ import {
   DshChannelsBridge,
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
-import type { DshImInboundHandler } from '../../im/dshImInboundHandler';
+import type { ResolveActiveImScheduleDelivery } from '../../im/imScheduledDelivery';
+import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import { listEnrichedPlugins } from '../../ipcHandlers/dshHost/handlers';
 import {
   decodePlainOrBase64McpOAuthToken,
@@ -225,7 +226,8 @@ export interface DshBootstrapStartOptions {
 }
 
 export interface DshBootstrapOptions {
-  resolveImScheduleDelivery?: DshImInboundHandler['resolveImScheduleDelivery'];
+  resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
+  resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
@@ -981,7 +983,8 @@ export class DshBootstrap {
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
-      resolveImScheduleDelivery: options.resolveImScheduleDelivery,
+      resolvePopoScheduleGroup: options.resolvePopoScheduleGroup,
+      resolveActiveImScheduleDelivery: options.resolveActiveImScheduleDelivery,
       allowRules: combinedAllowRules,
       toolProviders: options.toolProviders,
     });
