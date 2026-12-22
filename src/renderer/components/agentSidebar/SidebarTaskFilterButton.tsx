@@ -139,12 +139,20 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
     isSelected: filter.time === time,
     next: { ...filter, time },
   }));
-  const sources: MenuOption[] = [{
-    key: 'scheduled',
-    label: i18nService.t('sidebarIncludeScheduled'),
-    isSelected: filter.showScheduled !== false,
-    next: { ...filter, showScheduled: filter.showScheduled === false },
-  }];
+  const sources: MenuOption[] = [
+    {
+      key: 'scheduled',
+      label: i18nService.t('sidebarIncludeScheduled'),
+      isSelected: filter.showScheduled !== false,
+      next: { ...filter, showScheduled: filter.showScheduled === false },
+    },
+    {
+      key: 'delegated',
+      label: i18nService.t('sidebarIncludeDelegated'),
+      isSelected: filter.showDelegated !== false,
+      next: { ...filter, showDelegated: filter.showDelegated === false },
+    },
+  ];
   const allOptions = [...statusOptions, ...timeOptions, ...sources];
   const allOptionsRef = useRef(allOptions);
   allOptionsRef.current = allOptions;
@@ -325,7 +333,11 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
                 tabIndex={-1}
                 className={`${menuItemClassName} text-secondary`}
                 onClick={() => {
-                  onChange({ ...DEFAULT_SIDEBAR_TASK_FILTER, showScheduled: filter.showScheduled });
+                  onChange({
+                    ...DEFAULT_SIDEBAR_TASK_FILTER,
+                    showScheduled: filter.showScheduled,
+                    showDelegated: filter.showDelegated,
+                  });
                   closeAndFocusTrigger();
                 }}
               >

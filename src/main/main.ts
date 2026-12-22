@@ -555,6 +555,7 @@ import {
   DevelopmentProtocolSwitch,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
+import { createDshAccountConfigSync } from './libs/dsh/dshAccountConfigSync';
 import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
 import {
   buildDshHostAgentSpecs,
@@ -3354,8 +3355,9 @@ const syncOpenClawConfig = async (options: {
   error?: string;
 }> => {
   try {
-    const bootstrap = getDshBootstrap();
     if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    const currentAccount = remoteAccountTransition.capture();
+    const bootstrap = getDshBootstrap();
     const providers: Record<string, LobsterProviderConfig> = {};
 
     for (const provider of resolveAllEnabledProviderConfigs()) {
@@ -3603,7 +3605,9 @@ const syncOpenClawConfig = async (options: {
       ...normalizeBrowserHostnamePolicyList(normalizedBrowserWebAccess.blockedHostnames),
     ]));
 
-    if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    if (!currentAccount() || !remoteCredentialsAllowed) {
+      return { success: false, changed: false, error: t('authAccountChanged') };
+    }
     const result = await bootstrap.syncAllConfig({
       providers,
       modelAuthProxyUrl: proxyUrl,
@@ -3638,7 +3642,7 @@ const syncOpenClawConfig = async (options: {
       );
     }
 
-    if (options.restartGatewayIfRunning && bootstrap.hostManager.isReady()) {
+    if (options.restartGatewayIfRunning && currentAccount() && bootstrap.hostManager.isReady()) {
       await bootstrap.restart();
     }
 
@@ -3656,6 +3660,9 @@ const syncOpenClawConfig = async (options: {
     return { success: false, changed: false, error: message };
   }
 };
+
+const syncAccountConfig = createDshAccountConfigSync(remoteAccountTransition, reason =>
+  syncOpenClawConfig({ reason, restartGatewayIfRunning: false }));
 
 const coworkPermissionSessions = new Map<string, string>();
 const coworkRuntimePermissionIds = new Set<string>();
@@ -5657,12 +5664,9 @@ if (!gotTheLock) {
         console.log('[DSH] Deferred app_config sync to the system proxy watcher.');
         return;
       }
-      const syncResult = await syncOpenClawConfig({
-        reason: 'app-config-change',
+      await syncAccountConfig('app-config-change').catch(error => {
+        console.error('[DSH] Failed to sync config after app_config update:', error);
       });
-      if (!syncResult.success) {
-        console.error('[DSH] Failed to sync config after app_config update:', syncResult.error);
-      }
     }
   });
 
@@ -6298,10 +6302,7 @@ if (!gotTheLock) {
       });
     },
     onRefreshSuccess: result => {
-      syncOpenClawConfig({
-        reason: `token-refresh:${result.reason}`,
-        restartGatewayIfRunning: false,
-      }).catch((error) => {
+      syncAccountConfig(`token-refresh:${result.reason}`).catch((error) => {
         console.warn('[Auth] post-refresh OpenClaw config sync failed:', error);
       });
     },
@@ -6385,7 +6386,10 @@ if (!gotTheLock) {
         }
       } finally {
         for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId], deletedSessionIds: [sessionId] });
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            window.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId], deletedSessionIds: [sessionId] });
+            window.webContents.send(CoworkIpcChannel.SubagentsChanged, { parentSessionId: sessionId, agentIds: [] });
+          }
         }
       }
       if (cleanupFailed) throw new Error('Session runtime cleanup is pending');
@@ -7165,13 +7169,14 @@ if (!gotTheLock) {
       );
       const syncPromise = syncServerModelConfigIfNeeded({
         ...configSyncOptions,
-        sync: () => syncOpenClawConfig({
-          reason: options.reason,
-          restartGatewayIfRunning: false,
-        }),
+        sync: () => syncAccountConfig(options.reason),
       });
       if (options.awaitConfigSync) {
         await syncPromise;
+        if (authAccountGeneration !== requestAccountGeneration
+          || !isMediaAccountScopeSnapshotCurrent(requestAccountScope, getCurrentMediaAccountScope())) {
+          throw new Error(t('authAccountChanged'));
+        }
       } else {
         syncPromise.catch((error) => {
           console.warn('[Auth:getModels] failed to sync OpenClaw config after loading server models:', error);
@@ -9116,7 +9121,7 @@ if (!gotTheLock) {
       // The auth quota gate is enforced in the main process. Let config sync
       // decide whether its rendered changes require a restart instead of
       // forcing one before the post-login server-model metadata sync.
-      syncOpenClawConfig({ reason: MEDIA_ENTITLEMENT_SYNC_REASON, restartGatewayIfRunning: false }).catch((error) => {
+      syncAccountConfig(MEDIA_ENTITLEMENT_SYNC_REASON).catch((error) => {
         console.warn('[Auth] failed to sync OpenClaw config after quota gate changed:', error);
       });
       return true;
@@ -9168,10 +9173,7 @@ if (!gotTheLock) {
           : options.reason === AuthSessionChangeReason.RefreshRejected
             ? 'auth-session-expired-server-models-cleared'
             : 'auth-logout-server-models-cleared';
-        syncOpenClawConfig({
-          reason: syncReason,
-          restartGatewayIfRunning: false,
-        }).catch(error => {
+        syncAccountConfig(syncReason).catch(error => {
           console.warn('[Auth] failed to sync OpenClaw config after auth cleanup:', error);
         });
       }
@@ -9458,10 +9460,7 @@ if (!gotTheLock) {
         updateServerModelMetadata(startingServerModels);
         cachedSubscriptionStatus = startingQuotaGateState.subscriptionStatus;
         cachedMediaGenerationEntitled = startingQuotaGateState.mediaGenerationEntitled;
-        syncOpenClawConfig({
-          reason: 'auth-exchange-rollback',
-          restartGatewayIfRunning: false,
-        }).catch(syncError => {
+        syncAccountConfig('auth-exchange-rollback').catch(syncError => {
           console.warn('[Auth] failed to sync OpenClaw config after exchange rollback:', syncError);
         });
         console.warn('[Auth] rolled back local credentials after an incomplete exchange');
@@ -13444,7 +13443,11 @@ if (!gotTheLock) {
     owner: getCurrentRemoteOwner,
     canRead: canViewCoworkSession,
     canViewAgent: id => getCoworkStore().agentOwnership.canView(id, getCurrentRemoteOwner()),
+    listVisibleAgents: () => getCoworkStore().listAgents().filter(agent => agent.enabled),
     getSubagentSessions: () => getDshBootstrap().subagentSessions,
+    promoteSubagentRun: (parentSessionId, runId, checkAccess) => (
+      getDshBootstrap().delegatedRunPromoter.promoteRun(parentSessionId, runId, checkAccess)
+    ),
   });
 
   // ── Side Chat IPC ──────────────────────────────────────────────────────

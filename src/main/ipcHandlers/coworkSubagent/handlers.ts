@@ -1,6 +1,9 @@
 import { ipcMain } from 'electron';
 
-import { CoworkIpcChannel } from '../../../shared/cowork/constants';
+import { isDefaultAgentProfileName } from '../../../shared/agent/constants';
+import { CoworkIpcChannel, type PromoteSubagentRunRequest, SubagentRunStatusValue } from '../../../shared/cowork/constants';
+import type { DelegatedRunSearchRequest } from '../../../shared/cowork/sessionFilter';
+import type { CoworkSession } from '../../coworkStore';
 import { t } from '../../i18n';
 import type { DshSubagentSessions } from '../../libs/dsh/dshSubagentSessions';
 
@@ -9,8 +12,14 @@ export interface CoworkSubagentHandlerDeps {
   owner?(): import('../../../shared/remote/constants').RemoteOwner | null;
   canRead?(id: string): boolean;
   canViewAgent(agentId: string): boolean;
+  listVisibleAgents: () => Array<{ id: string; name: string }>;
   getSubagentSessions: () => Pick<DshSubagentSessions,
-    'getSubTaskHistory' | 'listSubagentRuns' | 'listSubagentRunsByAgent' | 'deleteSubagentSession'>;
+    'getSubTaskHistory' | 'listSubagentRuns' | 'listSubagentRunsByAgent' | 'searchCrossAgentSubagentRuns' | 'deleteSubagentSession'>;
+  promoteSubagentRun?: (
+    parentSessionId: string,
+    runId: string,
+    checkAccess?: () => void,
+  ) => Promise<CoworkSession>;
 }
 
 export function registerCoworkSubagentHandlers(deps: CoworkSubagentHandlerDeps): void {
@@ -64,15 +73,68 @@ export function registerCoworkSubagentHandlers(deps: CoworkSubagentHandlerDeps):
 
   ipcMain.handle(
     CoworkIpcChannel.SubagentListByAgent,
-    async (_event, options: { agentId: string; limit?: number; offset?: number }) => {
+    async (_event, options: { agentId: string; limit?: number; offset?: number; crossAgentOnly?: boolean }) => {
       if (!deps.canViewAgent(options.agentId)) return { success: false, error: t('agentAccessUnavailable') };
       const result = getSubagentSessions().listSubagentRunsByAgent(
         options.agentId,
         options.limit ?? 20,
         options.offset ?? 0,
         deps.owner?.(),
+        options.crossAgentOnly ? { crossAgentOnly: true } : undefined,
       );
       return { success: true, ...result };
+    },
+  );
+
+  ipcMain.handle(
+    CoworkIpcChannel.SubagentSearch,
+    async (_event, options: DelegatedRunSearchRequest = {}) => {
+      try {
+        const query = options.query?.trim() ?? '';
+        const needle = query.toLowerCase();
+        const visible = deps.listVisibleAgents().filter(agent => deps.canViewAgent(agent.id));
+        const matchingAgentIds = needle ? visible.filter(agent => {
+          const displayName = isDefaultAgentProfileName(agent) ? t('defaultAgentDisplayName') : agent.name.trim() || agent.id;
+          return displayName.toLowerCase().includes(needle);
+        }).map(agent => agent.id) : [];
+        const { status, updatedSince } = options;
+        if (status !== undefined && !Object.values(SubagentRunStatusValue).includes(status)) {
+          return { success: true, runs: [] };
+        }
+        const runs = getSubagentSessions().searchCrossAgentSubagentRuns(
+          query,
+          options.limit ?? 30,
+          deps.owner?.(),
+          visible.map(agent => agent.id),
+          { matchingAgentIds, status, updatedSince: Number.isFinite(updatedSince) ? updatedSince : undefined },
+        );
+        return { success: true, runs };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Failed to search delegated tasks',
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    CoworkIpcChannel.SubagentPromote,
+    async (_event, options: PromoteSubagentRunRequest) => {
+      try {
+        if (!deps.promoteSubagentRun) {
+          return { success: false, error: 'Promoting delegated tasks is not available' };
+        }
+        const check = captureSession(options.parentSessionId);
+        const session = await deps.promoteSubagentRun(options.parentSessionId, options.runId, check);
+        check();
+        return { success: true, session };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Failed to continue delegated task as independent conversation',
+        };
+      }
     },
   );
 

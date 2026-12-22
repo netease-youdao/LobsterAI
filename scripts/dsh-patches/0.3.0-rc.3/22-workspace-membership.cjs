@@ -34,13 +34,33 @@ const repair = `
 	}`;
 
 const edits = [
+  ['import { randomUUID } from "node:crypto";', `import { randomUUID } from "node:crypto";
+import { confirmedWorkspaceDeletions, forgetWorkspaceSessions } from "./workspace-deletions.mjs";`],
   ['this.validateStoredState(this.state);', `const duplicates = new Set();
 		this.validateStoredState(this.state, duplicates);`],
   ['validateStoredState(state) {', `validateStoredState(state, duplicates) {`],
   ['if (holder !== void 0) throw', `if (holder !== void 0 && duplicates) duplicates.add(sessionId);
 				else if (holder !== void 0) throw`],
   ['await this.indexLiveSessions();', `await this.indexLiveSessions();
+		const deleted = await confirmedWorkspaceDeletions(this);
+		await forgetWorkspaceSessions(this, deleted);
+		for (const id of deleted) {
+			this.host.deletedSessions.add(id);
+			duplicates.delete(id);
+		}
 		if (duplicates.size) await this.repairSessionMembership(duplicates);`],
+  ['async sessionKnown(id) {', `async sessionKnown(id) {
+		if (this.host.deletedSessions.has(id)) return false;`],
+  ['async attachSession(sessionId) {', `async attachSession(sessionId) {
+		if (this.host.deletedSessions.has(sessionId)) return;`],
+  // A delayed agent/created event or an old syncAgents snapshot may race deletion.
+  ['this.host.rememberSessionPath(sessionId, cwd);', `if (this.host.deletedSessions.has(sessionId)) return;
+			this.host.rememberSessionPath(sessionId, cwd);`],
+  ['async indexLiveSessions() {', `forgetDeletedSession(id) {
+		this.host.deletedSessions.add(id);
+		return this.enqueueOperation(() => forgetWorkspaceSessions(this, new Set([id])));
+	}
+	async indexLiveSessions() {`],
   ['rebuildEntities() {', repair.trimStart() + '\n\trebuildEntities() {'],
   // Persist the validated destination first. A failure between writes is
   // recoverable by the same startup repair. detachSession() would also prune
@@ -49,6 +69,7 @@ const edits = [
 		});
 		if (this.record.sessionIds.includes(sessionId)) await this.host.detachPreviousWorkspace(sessionId, this.id);`],
   ['table: () => this.requireTable(),', `table: () => this.requireTable(),
+		deletedSessions: new Set(),
 		detachPreviousWorkspace: async (sessionId, destination) => {
 			for (const [id, entity] of this.entities) {
 				if (id === destination || !entity.record.sessionIds.includes(sessionId)) continue;
@@ -66,9 +87,10 @@ const edits = [
 ];
 
 module.exports = {
-  description: 'repair duplicate workspace membership after session cwd changes',
+  description: 'repair workspace membership after session moves and confirmed deletions',
   apply(runtimeRoot) {
     const file = path.join(runtimeRoot, 'node_modules/@deepseek-ai/dsh-workspace/lib/index.js');
+    fs.copyFileSync(path.join(__dirname, 'workspace-deletions.mjs'), path.join(path.dirname(file), 'workspace-deletions.mjs'));
     let source = fs.readFileSync(file, 'utf8');
     if (edits.every(([, after]) => source.includes(after))) return 'already applied';
     for (const [before, after] of edits) {

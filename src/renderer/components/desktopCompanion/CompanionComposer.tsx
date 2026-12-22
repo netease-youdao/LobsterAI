@@ -33,7 +33,8 @@ import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import CoworkPromptInput, { type CoworkPromptInputRef } from '../cowork/CoworkPromptInput';
 import { buildCoworkStartPlan, COWORK_START_BLOCK_MESSAGE_KEYS, resolveCoworkStartBlock } from '../cowork/coworkStartRequest';
 import { useHomeStartContext } from '../cowork/useHomeStartContext';
-import Toast, { type ToastEventDetail } from '../Toast';
+import { type ToastEventDetail, ToastStack } from '../Toast';
+import { useToastQueue } from '../useToastQueue';
 import { beginCompanionTask, companionPreflightFailure } from './analytics';
 import { bootstrapCompanionComposer, refreshCompanionComposer } from './companionComposerBootstrap';
 import CompanionContextBar from './CompanionContextBar';
@@ -45,8 +46,6 @@ import { useMeasuredSurface } from './useMeasuredSurface';
 const t = (key: string) => i18nService.t(key);
 /** The composer here starts new tasks, so it shares the home page's draft key. */
 const HOME_DRAFT_KEY = '__home__';
-const TOAST_MS = 2_200;
-const ACTION_TOAST_MS = 6_000;
 
 function isComposerRoom(target: Element | null): boolean {
   return !target || target === document.documentElement || target === document.body
@@ -74,8 +73,13 @@ export default function CompanionComposer() {
   const dispatch = useDispatch();
   const [ready, setReady] = useState(false);
   const { state: companion } = useDesktopCompanionState();
-  const [toast, setToast] = useState<ToastEventDetail | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout>>();
+  const {
+    toasts,
+    showToast,
+    dismissToast,
+    pauseToast,
+    resumeToast,
+  } = useToastQueue();
   const cardRef = useRef<HTMLDivElement>(null);
   const motionRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<CoworkPromptInputRef>(null);
@@ -99,14 +103,6 @@ export default function CompanionComposer() {
   useMeasuredSurface(cardRef, visible);
   const playExit = useComposerMotion(motionRef, ready && visible, placement, companion?.panelOpenRevision ?? 0);
 
-  const showToast = useCallback((value: string | ToastEventDetail) => {
-    const detail = typeof value === 'string' ? { message: value } : value;
-    if (!detail.message) return;
-    setToast(detail);
-    clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), detail.actionLabel && detail.onAction ? ACTION_TOAST_MS : TOAST_MS);
-  }, []);
-
   useEffect(() => {
     let active = true;
     void bootstrapCompanionComposer()
@@ -126,7 +122,6 @@ export default function CompanionComposer() {
       active = false;
       window.removeEventListener('app:showToast', onToast);
       stops.forEach(stop => stop());
-      clearTimeout(toastTimer.current);
     };
   }, [api, showToast]);
 
@@ -430,16 +425,14 @@ export default function CompanionComposer() {
             onGoalCommand={command => submit(command)}
           />
         </div>
-        {toast && (
-          <Toast
-            contained
-            message={toast.message}
-            actionLabel={toast.actionLabel}
-            onAction={toast.onAction}
-            closeLabel={t('close')}
-            onClose={() => setToast(null)}
-          />
-        )}
+        <ToastStack
+          contained
+          toasts={toasts}
+          closeLabel={t('close')}
+          onDismiss={dismissToast}
+          onPause={pauseToast}
+          onResume={resumeToast}
+        />
       </div>
     </div>
   );

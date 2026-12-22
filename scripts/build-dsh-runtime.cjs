@@ -89,12 +89,23 @@ const PATCH_SENTINELS = [
     expect: 'request.maxGoalRounds ?? objectiveRoundLimit(request.objective) ?? defaultMaxGoalRounds',
     occurrences: 1,
   },
-  ...['await this.repairSessionMembership(duplicates)', 'await this.host.detachPreviousWorkspace(sessionId, this.id)'].map(expect => ({
+  ...[
+    'await this.repairSessionMembership(duplicates)',
+    'await this.host.detachPreviousWorkspace(sessionId, this.id)',
+    'await confirmedWorkspaceDeletions(this)',
+    'forgetDeletedSession(id) {',
+  ].map(expect => ({
     patch: '22-workspace-membership.cjs',
     file: 'node_modules/@deepseek-ai/dsh-workspace/lib/index.js',
     expect,
     occurrences: 1,
   })),
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace/lib/workspace-deletions.mjs',
+    expect: 'export async function forgetWorkspaceSessions(',
+    occurrences: 1,
+  },
   ...[
     ['dsh-app-boot', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
     ['dsh-config-editor', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],

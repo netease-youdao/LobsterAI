@@ -470,6 +470,10 @@ export interface SubagentSessionSummary {
   parentAgentId?: string | null;
   parentTitle?: string | null;
   parentUpdatedAt?: number | null;
+  callerAgentId?: string | null;
+  rootAgentId?: string | null;
+  promotedSessionId?: string | null;
+  updatedAt?: number;
   status: SubagentSessionStatus;
   createdAt: number;
   endedAt: number | null;

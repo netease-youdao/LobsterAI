@@ -313,6 +313,11 @@ import {
   hasPendingConversationSearch,
   takePendingConversationSearch,
 } from './pendingConversationSearch';
+import {
+  clearPendingSubagentSelection,
+  consumePendingSubagentSelection,
+  subagentSelectionForSession,
+} from './pendingSubagentSelection';
 import { buildPermissionModalPresentation } from './permissionModalPresentation';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
@@ -2813,7 +2818,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setIsExpandedConversationPreviewOpen(false);
     setSubagents([]);
     setSubagentsLoading(false);
-    setSelectedSubagent(null);
+    // StrictMode replays this effect after the one-shot source selection has been consumed.
+    setSelectedSubagent(previous => subagentSelectionForSession(previous, sessionId));
     loadedFileIdsRef.current = new Set();
     localServiceProjectResolutionKeysRef.current = new Map();
     for (const timer of localServiceProjectRetryTimersRef.current.values()) {
@@ -3335,29 +3341,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const handleSelectSubagentEvent = (event: Event) => {
       const detail = (event as CustomEvent<SubagentSessionSummary | null>).detail;
       if (!detail) {
+        clearPendingSubagentSelection();
         setSelectedSubagent(null);
         return;
       }
       if (!sessionId || detail.parentSessionId !== sessionId) return;
-      setSelectedSubagent(detail);
-      setSessionSubagentPreviewTabOpen(true);
-      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Subagents);
-      dispatch(activateArtifactSubagentTab({ sessionId }));
-      void fetchSubagents(sessionId, { showLoading: subagents.length === 0 });
+      clearPendingSubagentSelection();
+      handleSelectSubagent(detail);
     };
 
     window.addEventListener(CoworkUiEvent.SelectSubagent, handleSelectSubagentEvent);
+    const pending = sessionId && consumePendingSubagentSelection(sessionId);
+    if (pending) handleSelectSubagent(pending);
     return () => {
       window.removeEventListener(CoworkUiEvent.SelectSubagent, handleSelectSubagentEvent);
     };
-  }, [
-    dispatch,
-    fetchSubagents,
-    sessionId,
-    setSessionActiveSpecialPreviewTab,
-    setSessionSubagentPreviewTabOpen,
-    subagents.length,
-  ]);
+  }, [handleSelectSubagent, sessionId]);
 
   const handleToggleArtifactPanelExpanded = useCallback(() => {
     setIsArtifactPanelExpanded(value => {

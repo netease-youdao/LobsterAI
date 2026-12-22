@@ -17,14 +17,14 @@
  * 4. Keeps `delegate_agent` visible ONLY on resumed legacy sessions whose
  *    `requestHeader().tools` already admitted it (zero KV-cache regression).
  * 5. Registers the authoritative `tool:subagent` system prompt section,
- *    rewrites `subagent:identity` via `system-prompt/assemble` so `list_agents`
+ *    scopes the root `subagent:identity` provider so `list_agents`
  *    is never mistaken for the specialist roster, and injects the required
  *    `lobsterai:collaborators` runtime context right after `subagent:identity`.
  */
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
-import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
+import { delegationDepthOf, ROOT_AGENT_NAME } from '@deepseek-ai/dsh-subagent';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
   buildUnifiedSubagentSectionPrompt,
@@ -33,14 +33,15 @@ import {
   deriveDelegationChildName,
   detectUnintendedSpecialistTarget,
   formatCollaboratorRosterPrompt,
+  formatRootSubagentIdentity,
   isExplicitSelfAgentId,
   LIST_COLLABORATORS_TOOL_NAME,
   MAX_INLINE_COLLABORATORS,
   resolveCollaboratorDescription,
   resolveCollaborators,
   resolveTargetAgentInput,
-  rewriteSubagentIdentityContext,
   SELF_AGENT_ID,
+  SEND_MESSAGE_TOOL_NAME,
   SUBAGENT_TOOL_NAME,
 } from './agent-delegation-helpers.mjs';
 import { isDefaultLobsterAgentPreset, resolveAssemblyAgentPresetId } from './persona-helpers.mjs';
@@ -643,27 +644,28 @@ export function apply(ctx) {
     },
   });
 
-  const disposeIdentityRewrite = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-    const result = await next();
-    const agent = context?.agent;
-    if (!agent || !Array.isArray(result?.contexts)) return result;
-    if (ctx.tools.get(SUBAGENT_TOOL_NAME, context.scope) !== unifiedSubagentTool) {
-      return result;
-    }
-    const hasCollaborators = getAvailableCollaboratorsForAgent(agent).length > 0;
-    for (const entry of result.contexts) {
-      if (entry && entry.name === 'subagent:identity' && typeof entry.text === 'string') {
-        entry.text = rewriteSubagentIdentityContext(entry.text, hasCollaborators);
-      }
-    }
-    return result;
+  // DSH refreshContext() re-reads registered providers after system-prompt/assemble.
+  // Scope the override to the root so children keep DSH's parent routing instructions.
+  ctx.on('agent/created', ({ agent }) => {
+    if (!agent.session?.header || agent.session.header.origin) return;
+    if (resolveSessionContext(ctx, state, resolveSessionId(agent))?.sideChat) return;
+    agent.ctx.systemPrompt.context({
+      name: 'subagent:identity',
+      order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+      required: true,
+      interpolate: false,
+      text: ({ scope }) => formatRootSubagentIdentity(ROOT_AGENT_NAME, {
+        canDelegate: ctx.tools.get(SUBAGENT_TOOL_NAME, scope) === unifiedSubagentTool,
+        canMessage: Boolean(ctx.tools.get(SEND_MESSAGE_TOOL_NAME, scope)),
+        hasCollaborators: getAvailableCollaboratorsForAgent(agent).length > 0,
+      }),
+    });
   });
 
   ctx.effect(() => () => {
     disposeDelegationTools();
     disposeSubagentSection();
     disposeCollaboratorsContext();
-    disposeIdentityRewrite();
     state.pluginsReady.agentDelegation = false;
   }, 'lobster-agent-delegation cleanup');
 

@@ -116,7 +116,7 @@ import type { CoworkGoalActionRequest } from '../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkCollaborationMode, CoworkPlanState } from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
-import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions, DelegatedRunSearchRequest } from '../shared/cowork/sessionFilter';
 import {
   type CoworkSideChatActionResponse,
   type CoworkSideChatCreateRequest,
@@ -1166,10 +1166,38 @@ contextBridge.exposeInMainWorld('electron', {
     }) => ipcRenderer.invoke(CoworkIpcChannel.SubTaskHistory, options),
     listSubagentSessions: (parentSessionId: string) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentList, { parentSessionId }),
-    listSubagentSessionsByAgent: (options: { agentId: string; limit?: number; offset?: number }) =>
-      ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    listSubagentSessionsByAgent: (options: {
+      agentId: string;
+      limit?: number;
+      offset?: number;
+      crossAgentOnly?: boolean;
+    }) => ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    searchSubagentSessions: (options?: DelegatedRunSearchRequest) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentSearch, options ?? {}),
+    promoteSubagentRun: (options: { parentSessionId: string; runId: string; initialPrompt?: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentPromote, options),
     deleteSubagentSession: (options: { parentSessionId: string; runId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentDelete, options),
+    onSubagentsChanged: (
+      callback: (data: {
+        parentSessionId: string;
+        agentIds: string[];
+        runId?: string;
+        status?: 'running' | 'done' | 'error';
+      }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        data: {
+          parentSessionId: string;
+          agentIds: string[];
+          runId?: string;
+          status?: 'running' | 'done' | 'error';
+        },
+      ) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.SubagentsChanged, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.SubagentsChanged, handler);
+    },
 
     // Media task management
     cancelMediaTask: (taskId: string) =>

@@ -2561,6 +2561,39 @@ test.each([false, true])('single and batch deletions publish unique artifact/ses
   });
 });
 
+test.each([false, true])('removes only the deleted parents’ subagent history in the session transaction (batch=%s)', batch => {
+  for (const id of ['source', 'second', 'kept', 'promoted']) insertSession(id);
+  insertMessage('standalone', 'promoted', 'user', 'continue here', null, 10);
+  db.exec(`
+    CREATE TABLE subagent_messages (id TEXT PRIMARY KEY, run_id TEXT, content TEXT);
+    CREATE TABLE dsh_subagent_agent_bindings (child_session_id TEXT PRIMARY KEY, root_cowork_session_id TEXT);
+    CREATE TABLE dsh_deleted_subagents (parent_session_id TEXT, child_id TEXT);
+    INSERT INTO subagent_runs VALUES
+      ('outer', 'source', 'promoted'), ('nested', 'source', NULL),
+      ('another', 'second', NULL), ('untouched', 'kept', NULL);
+    INSERT INTO subagent_messages SELECT id, id, 'saved transcript' FROM subagent_runs;
+    INSERT INTO dsh_subagent_agent_bindings SELECT id, parent_session_id FROM subagent_runs;
+    INSERT INTO dsh_deleted_subagents SELECT parent_session_id, id FROM subagent_runs;
+  `);
+  const remove = () => batch ? store.deleteSessions(['source', 'second', 'source']) : store.deleteSession('source');
+  const checkHistory = (ids: string[]) => {
+    for (const query of [
+      'SELECT id FROM subagent_runs',
+      'SELECT run_id FROM subagent_messages',
+      'SELECT child_session_id FROM dsh_subagent_agent_bindings',
+      'SELECT child_id FROM dsh_deleted_subagents',
+    ]) expect(db.prepare(query).pluck().all().sort()).toEqual(ids);
+  };
+  expect(() => store.runSessionTransaction(() => {
+    remove();
+    throw new Error('rollback');
+  })).toThrow('rollback');
+  checkHistory(['another', 'nested', 'outer', 'untouched']);
+  remove();
+  checkHistory(batch ? ['untouched'] : ['another', 'untouched']);
+  expect(store.getSession('promoted')?.messages.map(message => message.content)).toEqual(['continue here']);
+});
+
 test('commits DSH deletion receipts with the session and retries pending files on restart', async () => {
   insertSession('deleted');
   insertSession('retained');
