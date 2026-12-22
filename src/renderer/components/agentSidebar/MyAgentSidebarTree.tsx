@@ -334,13 +334,6 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     }
   }, [currentAgentId, onShowCowork]);
 
-  const handlePromoteDelegatedRun = useCallback((task: AgentSidebarTaskNode) => {
-    const run = task.delegatedRun;
-    if (!run) return;
-    onShowCowork();
-    void coworkService.promoteDelegatedRun({ parentSessionId: run.parentSessionId, runId: run.id });
-  }, [onShowCowork]);
-
   useEffect(() => {
     const handleSwitchAgent = (event: Event) => {
       const detail = (event as CustomEvent<CoworkSwitchAgentEventDetail>).detail;
@@ -651,7 +644,6 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         onToggleSelection={onToggleSelection}
         onEnterBatchMode={handleEnterBatchMode}
         onOpenDelegatedSource={(task) => void handleOpenDelegatedSource(task)}
-        onPromoteDelegatedRun={handlePromoteDelegatedRun}
         onSidebarAction={onSidebarAction}
         getTaskActionParams={getTaskActionParams}
       />
@@ -712,7 +704,6 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         isSelectionDisabled={isOutsideBatchAgent}
         showBatchOption={!isBatchMode}
         onOpenDelegatedSource={() => void handleOpenDelegatedSource(task)}
-        onPromoteDelegatedRun={() => handlePromoteDelegatedRun(task)}
         onSelect={() => void handleSelectTask(task)}
         onDelete={() => handleDeleteTask(task)}
         onShare={() => handleShareTask(task)}
