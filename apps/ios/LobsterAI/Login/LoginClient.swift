@@ -12,6 +12,8 @@ struct LoginUser {
     let nickname: String?
     let avatarURL: URL?
 
+    var supportsDailyCheckIn: Bool { enterpriseID == nil }
+
     var displayName: String {
         if let nickname = nickname, !nickname.isEmpty {
             return nickname
@@ -145,7 +147,6 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     private let provider: LoginProviding
 
     @Published private(set) var teamStage: TeamLogin.Stage?
-    @Published private(set) var loginScreenID = UUID()
     private let teamLogin: TeamLogin?
     private var loginRevision = AppConfiguration.requestRevision
 
@@ -251,11 +252,12 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
             let analytics = AppAnalytics.begin(.auth, [.operation: "logout"])
             DiagnosticLog.record("logout_started")
             os_log("Logout requested", log: AppLog.account, type: .info)
-            // Detach business observers immediately. Account closure owns its own completion page.
+            // Block credential use first. Start cookie deletion before synchronous view-model resets.
             if !isClosingAccount {
                 isLoggingOut = true
-                currentUser = nil
+                activeOwner = nil
             }
+            let started = ProcessInfo.processInfo.systemUptime
             provider.logout { [weak self] success in
                 self?.performOnMain {
                     guard let self = self else { return }
@@ -266,7 +268,9 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
                     }
                     analytics.record(stage: "end", outcome: success ? "success" : "failed")
                     self.isLoggingOut = false
-                    DiagnosticLog.record("logout_completed success=\(success)")
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                    os_log("Logout finished in %{public}ld ms", log: AppLog.account, type: .info, elapsed)
+                    DiagnosticLog.record("logout_completed success=\(success) duration_ms=\(elapsed)")
                     if success {
                         if self.currentUser != nil { self.currentUser = nil }
                         self.errorMessage = nil
@@ -280,6 +284,10 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
                         completion(.failure(.logoutFailed))
                     }
                 }
+            }
+            // A synchronous completion (or a newer login) already resolved the session.
+            if isLoggingOut, sessionGeneration == stamp {
+                currentUser = nil
             }
         }
     }
@@ -452,17 +460,16 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
     func selectTeam(_ id: Int64?) { teamLogin?.choose(id) }
 
     func retryTeamLogin() {
-        guard let account = teamLogin?.candidate else { return }
+        guard case .failed = teamStage, let account = teamLogin?.candidate else { return }
         teamLogin?.start(account)
     }
 
-    func cancelTeamLogin() {
-        guard teamStage != nil else { return }
+    func leaveFailedTeamLogin() {
+        guard case .failed = teamStage else { return }
         teamLogin?.cancel()
         teamStage = nil
         provider.invalidateLocalSession { [weak self] _ in
             guard let self else { return }
-            self.loginScreenID = UUID()
             if self.isLoginInProgress { self.finishLogin(success: false) }
         }
     }

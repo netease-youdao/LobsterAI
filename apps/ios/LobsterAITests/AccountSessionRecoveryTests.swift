@@ -22,12 +22,25 @@ import XCTest
                          credentials: store)
     }
 
+    func testDailyCheckInFollowsSelectedWorkspaceForBothLoginMethods() {
+        for browser in [false, true] {
+            var account = user
+            account.usesBrowserSession = browser
+            XCTAssertTrue(account.supportsDailyCheckIn)
+            account.enterpriseID = 42
+            XCTAssertFalse(account.supportsDailyCheckIn)
+            account.enterpriseID = nil
+            XCTAssertTrue(account.supportsDailyCheckIn)
+        }
+    }
+
     func testPersonalOnlySkipsSheetAndTeamSelectionUsesFinalCode() async {
         for team in [nil, Int64(21)] {
             let store = RecoveryCredentials()
             let flow = loginFlow(store)
             let done = expectation(description: "identity committed")
             var selections = 0
+            var enteringLists: [[Int64]] = []
             RemoteURLProtocolStub.install { request in
                 let payload: String
                 let mode = team == nil ? "personal" : "enterprise"
@@ -55,6 +68,10 @@ import XCTest
                 return .init(statusCode: 200, data: Data(#"{"code":0,"data":\#(payload)}"#.utf8))
             }
             flow.update = { [weak flow] stage in
+                if case .entering(let teams) = stage {
+                    enteringLists.append(teams.map(\.id))
+                    XCTAssertNil(store.value)
+                }
                 if case .choosing(let teams) = stage {
                     XCTAssertNotNil(team)
                     XCTAssertEqual(teams.map(\.id), [11, 21])
@@ -74,11 +91,12 @@ import XCTest
             flow.start(user)
             await fulfillment(of: [done], timeout: 3)
             XCTAssertEqual(selections, 1)
+            XCTAssertEqual(enteringLists, team == nil ? [] : [[11, 21]])
             session.invalidateAndCancel()
         }
     }
 
-    func testCancelAfterNativeNotificationNeverPublishesProvisionalUser() async {
+    func testWorkspaceChoiceKeepsVerifiedAccountUntilSelection() async {
         let provider = RecoveryLoginProvider(user: nil)
         let store = RecoveryCredentials()
         let flow = loginFlow(store)
@@ -97,11 +115,12 @@ import XCTest
         await fulfillment(of: [offered], timeout: 3)
         observer.cancel()
         XCTAssertNil(login.currentUser)
-        login.cancelTeamLogin()
-        login.selectTeam(42)
+        login.leaveFailedTeamLogin()
+        login.retryTeamLogin()
+        guard case .choosing = login.teamStage else { return XCTFail("Selection should stay open") }
+        XCTAssertEqual(provider.currentUser?.userID, user.userID)
+        XCTAssertEqual(provider.invalidations, 0)
         XCTAssertNil(store.value)
-        XCTAssertNil(login.teamStage)
-        XCTAssertNil(provider.currentUser)
         XCTAssertTrue(login.requiresMandatoryLogin)
     }
 

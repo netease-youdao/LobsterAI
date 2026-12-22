@@ -10,13 +10,16 @@
 "common.reload" = "Reload";
 "common.back" = "Back";
 
-"team.choose" = "Choose an identity";
-"team.personal" = "Personal account";
+"team.choose" = "Choose a workspace";
+"team.enterprise_spaces" = "Enterprise workspaces";
+"team.personal" = "Personal workspace";
 "team.admin" = "Super admin";
 "team.member" = "Member";
 "team.unnamed" = "Team %@";
-"team.loading" = "Signing in";
-"team.failed" = "Couldn’t sign in. Please try again.";
+"team.loading" = "Loading workspaces";
+"team.entering" = "Opening workspace";
+"team.failed" = "Couldn’t open workspace";
+"team.sign_out" = "Sign out";
 "team.name" = "Team";
 "team.quota" = "My quota";
 "team.credits" = "%@ / %@ credits";

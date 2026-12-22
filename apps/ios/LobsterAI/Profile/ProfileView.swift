@@ -44,6 +44,15 @@ struct ProfileView: View {
     @State private var feedbackBackRequest = 0
     @State private var activeAlert: ProfileAlert?
     @State private var showLogoutConfirmation = false
+    // The session is detached immediately. Keep only the displayed account details until dismissal.
+    private struct LogoutPresentation {
+        let owner: String
+        let user: LoginUser
+        let content: ProfileContent
+        let isFree: Bool
+        let planName: String
+    }
+    @State private var pendingLogout: LogoutPresentation?
     @State private var showClearCacheConfirmation = false
     @State private var isThemeMenuPresented = false
     @State private var themeRowFrame: CGRect = .zero
@@ -59,7 +68,7 @@ struct ProfileView: View {
     private var rootPage: ProfilePage { entry.rootPage }
     private var page: ProfilePage { navigationPath.last ?? rootPage }
     private var cacheBytes: Int64? { cacheBreakdown?.total }
-    private var isModalPresented: Bool { showLogoutConfirmation || showClearCacheConfirmation }
+    private var isModalPresented: Bool { showLogoutConfirmation || pendingLogout != nil || showClearCacheConfirmation }
 
     init(viewModel: ProfileViewModel,
          loginClient: LoginClient,
@@ -119,7 +128,21 @@ struct ProfileView: View {
         .accessibilityHidden(isModalPresented)
         .overlay(
             Group {
-                if showLogoutConfirmation {
+                if let owner = pendingLogout?.owner {
+                    LobsterLoadingOverlay(message: L10n.text("profile.logout.progress"), style: .compact)
+                        .accessibilityIdentifier("profile.logout.progress")
+                        .onAppear {
+                            // Let SwiftUI commit the progress screen before detaching account observers.
+                            DispatchQueue.main.async {
+                                guard !loginClient.isLoggingOut, pendingLogout?.owner == owner else { return }
+                                guard loginClient.activeOwner == owner else {
+                                    pendingLogout = nil
+                                    return
+                                }
+                                logout()
+                            }
+                        }
+                } else if showLogoutConfirmation {
                     logoutConfirmation
                 } else if showClearCacheConfirmation {
                     clearCacheConfirmation
@@ -274,6 +297,9 @@ struct ProfileView: View {
         .contentShape(Rectangle())
     }
 
+    private var displayedUser: LoginUser? { pendingLogout?.user ?? loginClient.currentUser }
+    private var displayedContent: ProfileContent { pendingLogout?.content ?? viewModel.content }
+
     private var mineContent: some View {
         GeometryReader { viewport in
             let split = LobsterDuoLayout.usesColumns(
@@ -283,8 +309,8 @@ struct ProfileView: View {
                 ScrollView(showsIndicators: false) {
                     LobsterAdaptiveColumns(split: split, spacing: split ? 20 : 0) {
                         VStack(spacing: 16) {
-                            if let id = loginClient.currentUser?.enterpriseID {
-                                if let team = viewModel.content.team, team.identity.id == id {
+                            if let id = displayedUser?.enterpriseID {
+                                if let team = displayedContent.team, team.identity.id == id {
                                     teamAccountCard(team)
                                 } else if viewModel.isLoading {
                                     ProgressView().padding()
@@ -293,7 +319,7 @@ struct ProfileView: View {
                                 accountPlanCard
                             }
 
-                            if let errorMessage = viewModel.errorMessage ?? (loginClient.currentUser?.enterpriseID == nil ? subscription.entitlementError : nil) {
+                            if let errorMessage = viewModel.errorMessage ?? (displayedUser?.enterpriseID == nil ? subscription.entitlementError : nil) {
                                 ProfileErrorView(message: errorMessage, retry: reloadAccountContent)
                             }
                         }
@@ -311,7 +337,7 @@ struct ProfileView: View {
                             }
 
                             profileCard {
-                                if loginClient.currentUser?.enterpriseID == nil {
+                                if displayedUser?.enterpriseID == nil {
                                     menuRow(title: L10n.text("billing.title"), symbol: "doc.text", action: { navigate(to: .billing) })
                                     profileDivider()
                                 }
@@ -458,24 +484,29 @@ struct ProfileView: View {
     }
 
     private var isFreeUser: Bool {
-        subscription.entitlements?.membership.active != true
+        pendingLogout?.isFree ?? (subscription.entitlements?.membership.active != true)
     }
 
-    /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
+    private var profileAccountName: some View {
+        let user = displayedUser
+        let name = user?.maskedDisplayName ?? displayedContent.identity.displayName
+        let phone = user?.phone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = user?.enterpriseID != nil && !phone.isEmpty
+            ? LoginUser.maskPhoneNumber(in: phone, knownPhone: phone) : name
+        return Text(displayName)
+            .lobsterFont(.navigationTitle)
+            .foregroundColor(LobsterTheme.Colors.titleText)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
     @ViewBuilder private func teamAccountCard(_ team: TeamContext) -> some View {
         let quota = team.memberQuota
         let remaining = APIProfileContentProvider.formattedCredits(quota.remaining)
         let limit = APIProfileContentProvider.formattedCredits(quota.limit)
         profileCard {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Image(systemName: "person.circle")
-                        .font(.system(size: 38))
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                        .accessibilityHidden(true)
-                    Text(loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName)
-                        .lobsterFont(size: 19, weight: .semibold)
-                }
+                profileAccountName
                 HStack {
                     Text(L10n.text("team.name"))
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
@@ -516,16 +547,11 @@ struct ProfileView: View {
     }
 
     private var accountPlanCard: some View {
-        let displayName = loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName
-        return profileCard {
+        profileCard {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
-                        Text(displayName)
-                            .lobsterFont(size: 17, weight: .semibold)
-                            .foregroundColor(LobsterTheme.Colors.titleText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        profileAccountName
                         Text(profilePlanName)
                             .lobsterFont(size: 11.5, weight: .medium)
                             .foregroundColor(isFreeUser ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.accent)
@@ -598,7 +624,7 @@ struct ProfileView: View {
                         .lobsterFont(size: 15, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                     Spacer(minLength: 8)
-                    Text(viewModel.content.creditsBalance ?? "—")
+                    Text(displayedContent.creditsBalance ?? "—")
                         .lobsterFont(size: 14.5, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
                         .monospacedDigit()
@@ -636,6 +662,7 @@ struct ProfileView: View {
     }
 
     private var profilePlanName: String {
+        if let pendingLogout { return pendingLogout.planName }
         guard let membership = subscription.entitlements?.membership else { return "—" }
         guard membership.active else { return L10n.text("iap.membership.free") }
         return membership.localizedPlanName ?? "—"
@@ -929,8 +956,10 @@ struct ProfileView: View {
                         showLogoutConfirmation = false
                     }
                     logoutDialogButton(L10n.text("profile.logout.action"), color: LobsterTheme.Colors.notification) {
+                        guard let owner = loginClient.activeOwner, let user = loginClient.currentUser else { return }
+                        pendingLogout = LogoutPresentation(owner: owner, user: user, content: viewModel.content,
+                                                           isFree: isFreeUser, planName: profilePlanName)
                         showLogoutConfirmation = false
-                        logout()
                     }
                 }
                 .padding(.top, 20)
@@ -1439,6 +1468,7 @@ struct ProfileView: View {
     private func logout() {
         viewModel.setActionError(nil)
         loginClient.logout { result in
+            pendingLogout = nil
             switch result {
             case .success:
                 close()

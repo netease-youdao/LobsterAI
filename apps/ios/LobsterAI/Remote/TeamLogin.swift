@@ -57,6 +57,7 @@ final class TeamLogin {
     enum Stage {
         case loading
         case choosing([TeamIdentity])
+        case entering([TeamIdentity])
         case failed
     }
     private struct Identities: Decodable {
@@ -151,7 +152,9 @@ final class TeamLogin {
         guard isCurrent(stamp), let pending,
               id == nil || pending.identities.enterprises.contains(where: { $0.id == id }) else { return }
         self.pending = nil
-        update?(.loading)
+        if !pending.identities.enterprises.isEmpty {
+            update?(.entering(pending.identities.enterprises))
+        }
         let selection = TeamSelection(code: pending.code, team: id)
         task = api.selectIdentity(selection) { [weak self] result in
             guard let self, self.isCurrent(stamp) else { return }

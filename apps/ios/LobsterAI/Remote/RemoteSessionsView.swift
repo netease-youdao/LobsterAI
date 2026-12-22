@@ -1146,33 +1146,6 @@ struct RemoteDeleteSessionDialog: View {
     }
 }
 
-/// Modal progress stays over the current detail and never changes the conversation layout.
-struct RemoteSessionDeletionLoadingView: View {
-    var body: some View {
-        ZStack {
-            LobsterTheme.Colors.overlay
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture { }
-            VStack(spacing: 16) {
-                LobsterActivityIndicator()
-                    .accessibilityHidden(true)
-                Text(L10n.source("任务正在删除"))
-                    .lobsterFont(.secondaryBody)
-                    .foregroundColor(LobsterTheme.Colors.primaryText)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(24)
-            .lobsterModalSurface(cornerRadius: 16)
-            .padding(.horizontal, 32)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isModal)
-        .accessibilityIdentifier("session-deletion-loading")
-    }
-}
-
 struct RemoteWorkspaceSessionView: View {
     @ObservedObject var viewModel: RemoteSessionsViewModel
     let session: RemoteSessionSummary
