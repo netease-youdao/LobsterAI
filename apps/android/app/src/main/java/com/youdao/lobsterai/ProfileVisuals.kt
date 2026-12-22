@@ -178,6 +178,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
     beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null, onTrial: (() -> Unit)? = null,
+    isTeam: Boolean = false, team: TeamProfile? = null, openTeam: (String) -> Unit = {},
     balance: @Composable () -> Unit) {
     val colors = drawerPalette()
     val secondaryText = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
@@ -189,7 +190,24 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     Column(modifier.fillMaxSize().background(profileCanvas()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(Modifier.weight(1f).widthIn(max = 720.dp).fillMaxWidth().verticalScroll(rememberScrollState()).navigationContentInset()
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp)) {
-            Column(Modifier.fillMaxWidth().profileCard()) {
+            if (isTeam) Column(Modifier.fillMaxWidth().profileCard()) {
+                Text(name, Modifier.padding(18.dp), color = titleTextColor(), style = LobsterTypography.CardTitle)
+                if (team == null) Box(Modifier.padding(18.dp)) { balance() }
+                else {
+                    val id = team.team.id
+                    val role = L10n.text(if (team.team.administrator) "team.admin" else "team.member", languageCode)
+                    Text(L10n.text("team.name", languageCode) + "   " + team.team.name + " · " + role,
+                        Modifier.padding(horizontal = 18.dp), color = colors.primary)
+                    Text(L10n.text("team.quota", languageCode) + "   " + UsageFormat.credits(team.remaining) +
+                        " / " + UsageFormat.credits(team.limit) + " " + L10n.text("team.credits", languageCode),
+                        Modifier.padding(18.dp), color = colors.primary)
+                    HorizontalDivider(color = colors.separator)
+                    if (team.canManage) ProfileMenuRow(L10n.text("team.console", languageCode), LobsterIconName.Users,
+                        onClick = { openTeam("console/$id/overview") })
+                    ProfileMenuRow(L10n.text("team.usage", languageCode), LobsterIconName.UsageChart,
+                        onClick = { openTeam("profile/$id") })
+                }
+            } else Column(Modifier.fillMaxWidth().profileCard()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {

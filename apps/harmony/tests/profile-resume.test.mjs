@@ -1,5 +1,6 @@
 import {analytics,recordingAnalytics} from './fixtures/analytics.mjs';
 import test from 'node:test';
+import { workspaceTeamId } from '../entry/src/main/ets/model/Workspace.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -20,7 +21,7 @@ function handlers(file,names,globals={}) {
     return lines.slice(start,end+1);
   });
   return runInNewContext(stripTypeScriptTypes(errors+'\nnew class {\n'+methods.join('\n')+'\n}'),{
-    analytics,BusinessReadUnauthorized,$r:value=>value,localPreview:false,...globals
+    workspaceTeamId,json:{parse:JSON.parse,BigIntMode:{PARSE_AS_BIGINT:1}},analytics,BusinessReadUnauthorized,$r:value=>value,localPreview:false,...globals
   });
 }
 

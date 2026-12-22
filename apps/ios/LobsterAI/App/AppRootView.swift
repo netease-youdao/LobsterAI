@@ -97,7 +97,7 @@ struct AppRootView: View {
         _homeViewModel = StateObject(wrappedValue: homeViewModel)
         _profileViewModel = StateObject(wrappedValue: profileViewModel)
         self.loginClient = loginClient
-        _dailyCheckInStore = State(initialValue: loginClient.currentUser.map { DailyCheckInStore(user: $0) })
+        _dailyCheckInStore = State(initialValue: DailyCheckInStore.makeIfEligible(for: loginClient.currentUser))
         _dailyCheckInOwner = State(initialValue: loginClient.currentUser.map { RemoteAuthService.ownerKey(for: $0) })
         _launchAdCoordinator = StateObject(wrappedValue: ColdLaunchAdCoordinator(
             provider: coldLaunchAdProvider,
@@ -235,10 +235,9 @@ struct AppRootView: View {
 
     private var rootContentStack: some View {
         ZStack {
-            if loginClient.requiresMandatoryLogin {
+            if loginClient.requiresMandatoryLogin && !(isShowingProfile && loginClient.isLoggingOut) {
                 MandatoryLoginRootHostView(loginClient: loginClient)
                     .id(languageStore.locale.identifier)
-                    .ignoresSafeArea()
             } else {
                 AppDrawerShell(isPresented: $isDrawerPresented,
                                allowsOpening: !isShowingProfile && navigation.allowsDrawerOpening && !conversationBlocksDrawerOpening,
@@ -396,7 +395,8 @@ struct AppRootView: View {
             manualDisconnectAlertPresenter
             sessionListActionLayer.zIndex(9)
             if isSessionDeletionLoading {
-                RemoteSessionDeletionLoadingView()
+                LobsterLoadingOverlay(message: L10n.source("任务正在删除"))
+                    .accessibilityIdentifier("session-deletion-loading")
                     .zIndex(10)
             }
         }
@@ -516,7 +516,7 @@ struct AppRootView: View {
             let owner = user.map { RemoteAuthService.ownerKey(for: $0) }
             if dailyCheckInOwner != owner {
                 dailyCheckInStore?.invalidate()
-                dailyCheckInStore = user.map { DailyCheckInStore(user: $0) }
+                dailyCheckInStore = DailyCheckInStore.makeIfEligible(for: user)
                 dailyCheckInOwner = owner
             }
             resetBusinessNavigation(preservingLoginRequest: navigationOwner == nil && owner != nil)
@@ -542,11 +542,9 @@ struct AppRootView: View {
                 isDeviceSwitcherPresented = false
                 remoteDevicesViewModel.reset()
                 remoteSessionsViewModel.reset()
-                if isShowingProfile && !loginClient.isAccountClosurePresented {
+                if isShowingProfile && !loginClient.isAccountClosurePresented && !loginClient.isLoggingOut {
                     os_log("Profile dismissed after login state cleared", log: AppLog.renderer, type: .info)
-                    withAnimation(.easeIn(duration: 0.22)) {
-                        isShowingProfile = false
-                    }
+                    isShowingProfile = false
                 }
             }
         }
@@ -882,15 +880,15 @@ struct AppRootView: View {
     }
 
     @ViewBuilder private var businessPages: some View {
-        let profileCoversRoot = (loginClient.isLoggedIn || loginClient.isAccountClosurePresented)
-            && isShowingProfile && !navigation.showsHistory && !navigation.showsSearch
+        let showsProfile = isShowingProfile && (loginClient.isLoggedIn || loginClient.isAccountClosurePresented || loginClient.isLoggingOut)
+        let profileCoversRoot = showsProfile && !navigation.showsHistory && !navigation.showsSearch
         GeometryReader { geometry in
             ZStack {
                 HomeView(viewModel: homeViewModel, remoteSessionsViewModel: remoteSessionsViewModel,
                          newTaskGeneration: newTaskGeneration, openDrawer: openDrawer, openDevices: openDeviceSwitcher,
                          openConnectComputer: { openDevices(entry: "home_status_banner") },
                          isMascotActive: navigation.destination == .home && !drawerContentActive && !overlaysCoverReadContent,
-                         dailyCheckInBanner: HomeDailyCheckInBanner(
+                         dailyCheckInBanner: loginClient.currentUser?.supportsDailyCheckIn == false ? nil : HomeDailyCheckInBanner(
                             user: loginClient.currentUser,
                             sharedStore: dailyCheckInStore,
                             isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
@@ -948,7 +946,7 @@ struct AppRootView: View {
                     .zIndex(0.5)
                 }
 
-                if (loginClient.isLoggedIn || loginClient.isAccountClosurePresented) && isShowingProfile {
+                if showsProfile {
                     ProfileView(
                         viewModel: profileViewModel,
                         loginClient: loginClient,
@@ -1318,6 +1316,7 @@ struct AppRootView: View {
     private func openCreditsFromHome() {
         trialProductID = nil
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
+        if user.enterpriseID != nil { openProfile(); return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "home_credits"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
@@ -1536,6 +1535,7 @@ struct AppRootView: View {
 
     private func showPromotionCheckout() {
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
+        if user.enterpriseID != nil { openProfile(); return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "account_offer"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
@@ -1630,7 +1630,7 @@ struct AppRootView: View {
         closeDrawer()
         AppAnalytics.record(.navigation, [.page: "usage", .entry: entry])
         profileViewModel.loadIfNeeded(for: user)
-        profileEntry = .credits
+        profileEntry = user.enterpriseID == nil ? .credits : .settings
         isShowingProfile = true
     }
 
@@ -2503,44 +2503,19 @@ struct InstallationConsentRootView: View {
 
 private struct MandatoryLoginRootHostView: View {
     @ObservedObject var loginClient: LoginClient
-    @State private var showLogoutProgress = false
 
     var body: some View {
-        MandatoryLoginControllerContainer(loginClient: loginClient)
-            .background(LobsterTheme.Colors.surface.ignoresSafeArea())
-            .accessibilityIdentifier("app.mandatoryLoginRoot")
-            .allowsHitTesting(!loginClient.isLoggingOut)
-            .accessibilityHidden(loginClient.isLoggingOut)
-            .overlay {
-                if loginClient.isLoggingOut && showLogoutProgress { logoutProgress }
+        Group {
+            if let stage = loginClient.teamStage {
+                TeamLoginOverlay(stage: stage, choose: loginClient.selectTeam,
+                                 retry: loginClient.retryTeamLogin, signOut: loginClient.leaveFailedTeamLogin)
+            } else {
+                MandatoryLoginControllerContainer(loginClient: loginClient)
+                    .ignoresSafeArea()
             }
-            .task(id: loginClient.isLoggingOut) {
-                showLogoutProgress = false
-                guard loginClient.isLoggingOut else { return }
-                do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
-                showLogoutProgress = true
-            }
-    }
-
-    private var logoutProgress: some View {
-        ZStack {
-            LobsterTheme.Colors.overlay.ignoresSafeArea()
-                .accessibilityHidden(true)
-            VStack(spacing: 16) {
-                ProgressView().progressViewStyle(.circular).accessibilityHidden(true)
-                Text(L10n.text("profile.logout.progress"))
-                    .lobsterFont(.secondaryBody)
-                    .foregroundColor(LobsterTheme.Colors.primaryText)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(24)
-            .lobsterModalSurface(cornerRadius: 16)
-            .padding(.horizontal, 32)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isModal)
-            .accessibilityIdentifier("profile.logout.progress")
         }
+        .background(LobsterTheme.Colors.surface.ignoresSafeArea())
+        .accessibilityIdentifier("app.mandatoryLoginRoot")
     }
 }
 

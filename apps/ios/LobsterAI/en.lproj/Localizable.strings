@@ -10,6 +10,21 @@
 "common.reload" = "Reload";
 "common.back" = "Back";
 
+"team.choose" = "Choose a workspace";
+"team.enterprise_spaces" = "Enterprise workspaces";
+"team.personal" = "Personal workspace";
+"team.admin" = "Super admin";
+"team.member" = "Member";
+"team.unnamed" = "Team %@";
+"team.loading" = "Loading workspaces";
+"team.entering" = "Opening workspace";
+"team.failed" = "Couldn’t open workspace";
+"team.sign_out" = "Sign out";
+"team.name" = "Team";
+"team.quota" = "My quota";
+"team.credits" = "%@ / %@ credits";
+"team.console" = "Team console";
+"team.usage" = "Usage overview";
 "login.title" = "Phone Sign-In";
 "login.headline" = "Welcome to LobsterAI";
 "login.phone.placeholder" = "Phone number";

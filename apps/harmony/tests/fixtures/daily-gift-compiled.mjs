@@ -1,3 +1,4 @@
+import { workspaceTeamId } from '../../entry/src/main/ets/model/Workspace.ts';
 import {analytics} from './analytics.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -17,7 +18,7 @@ const index=program('pages/Index');
 function fixture(replies) {
   const initial={owner:'one',origin:'https://example.invalid',headers:{Authorization:'old'},login:1};
   const f={conn:initial,calls:[],routes:[],renewals:0,closed:0};
-  const scope={analytics,businessFormsConnection:()=>f.conn,sameBusinessLogin:(a,b)=>a.login===b.login,GiftError,
+  const scope={workspaceTeamId,analytics,businessFormsConnection:()=>f.conn,sameBusinessLogin:(a,b)=>a.login===b.login,GiftError,
     accountService:{async refreshBusinessAuthorization(owner,origin,old){
       assert.deepEqual([owner,origin,old],[initial.owner,initial.origin,'old']);
       f.renewals++;

@@ -21,21 +21,57 @@ internal class BusinessAuthApi(
     override fun refresh(refreshToken: String): BusinessTokens = tokens(post("/api/auth/refresh",
         JSONObject().put("refreshToken", refreshToken)))
 
-    fun exchange(user: LoginUser, session: AuthSession): BusinessTokens {
+    private fun callback(user: LoginUser, session: AuthSession): String {
         val callback = post("/api/auth/callback", JSONObject().put("source", "electron")
             .put("username", user.displayName.take(100)),
             "DICT_SESS=${session.sessionCookie}; DICT_LOGIN=${session.loginCookie}")
         val code = callback.optString("authCode").takeIf { it.isNotBlank() && it != "null" }
             ?: error("认证响应缺少授权码")
-        return tokens(post("/api/auth/exchange", JSONObject().put("authCode", code)))
+        return code
     }
+
+    fun discover(user: LoginUser, session: AuthSession): WorkspaceOffer {
+        val code = callback(user, session)
+        val query = java.net.URLEncoder.encode(code, "UTF-8")
+        val identities = post("/api/enterprise/identities?authCode=$query", null)
+        return WorkspaceOffer.parse(code, identities)
+    }
+
+    fun select(offer: WorkspaceOffer, team: Long?): BusinessTokens {
+        require(team == null || offer.teams.any { it.id == team })
+        return selectCode(offer.code, team, offer.userId)
+    }
+
+    fun exchange(user: LoginUser, session: AuthSession): BusinessTokens {
+        val code = callback(user, session)
+        if (user.enterpriseId != null) return selectCode(code, user.enterpriseId, null)
+        val data = post("/api/auth/exchange", JSONObject().put("authCode", code))
+        val identity = data.getJSONObject("user")
+        check(identity.optString("accountMode", "personal") == "personal" && identity.isNull("enterpriseId"))
+        return tokens(data)
+    }
+
+    private fun selectCode(code: String, team: Long?, expectedUser: String?): BusinessTokens {
+        val selection = JSONObject().put("authCode", code)
+            .put("accountMode", if (team == null) "personal" else "enterprise")
+        team?.let { selection.put("enterpriseId", it) }
+        val result = post("/api/enterprise/identity/select", selection)
+        check(matchesWorkspace(result, team))
+        val finalCode = result.get("authCode") as String
+        check(finalCode.isNotBlank())
+        val data = post("/api/auth/exchange", JSONObject().put("authCode", finalCode))
+        val user = data.getJSONObject("user")
+        check(matchesWorkspace(user, team) && (expectedUser == null || user.getString("userId") == expectedUser))
+        return tokens(data)
+    }
+
     private fun tokens(data: JSONObject) = BusinessTokens(data.getString("accessToken"), data.getString("refreshToken"))
 
-    private fun post(path: String, body: JSONObject, cookie: String? = null): JSONObject {
+    private fun post(path: String, body: JSONObject?, cookie: String? = null): JSONObject {
         environmentScope.requireCurrent()
         val connection = connection(URL(baseUrl, path))
         try {
-            connection.requestMethod = "POST"
+            connection.requestMethod = if (body == null) "GET" else "POST"
             connection.connectTimeout = 20_000
             connection.readTimeout = 30_000
             connection.instanceFollowRedirects = false
@@ -44,8 +80,10 @@ internal class BusinessAuthApi(
             connection.setRequestProperty("Accept-Language", L10n.languageTag)
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             cookie?.let { connection.setRequestProperty("Cookie", it) }
-            connection.doOutput = true
-            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (body != null) {
+                connection.doOutput = true
+                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val bytes = stream?.use { input ->
@@ -63,7 +101,7 @@ internal class BusinessAuthApi(
             val envelope = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
                 ?: throw BusinessAuthException(status, -1, "认证响应格式错误")
             val code = envelope.optInt("code", -1)
-            Log.i("LobsterAuth", "Business auth response path=$path http=$status code=$code")
+            Log.i("LobsterAuth", "Business auth response path=${path.substringBefore('?')} http=$status code=$code")
             if (status !in 200..299 || code != 0) {
                 val message = envelope.optString("message").takeIf { it.isNotBlank() && it != "null" }?.take(160)
                 throw BusinessAuthException(status, code, message ?: "登录服务暂不可用，请稍后重试")

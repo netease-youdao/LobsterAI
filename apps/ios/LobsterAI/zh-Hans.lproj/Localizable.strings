@@ -10,6 +10,21 @@
 "common.reload" = "重新加载";
 "common.back" = "返回";
 
+"team.choose" = "选择空间";
+"team.enterprise_spaces" = "企业空间";
+"team.personal" = "个人空间";
+"team.admin" = "超级管理员";
+"team.member" = "成员";
+"team.unnamed" = "团队 %@";
+"team.loading" = "正在加载空间";
+"team.entering" = "正在进入空间";
+"team.failed" = "暂时无法进入空间";
+"team.sign_out" = "退出登录";
+"team.name" = "所属团队";
+"team.quota" = "我的额度";
+"team.credits" = "%@ / %@ 积分";
+"team.console" = "团队管理后台";
+"team.usage" = "用量概览";
 "login.title" = "手机号登录";
 "login.headline" = "欢迎登录 LobsterAI";
 "login.phone.placeholder" = "请输入手机号";

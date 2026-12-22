@@ -44,7 +44,7 @@ import kotlinx.coroutines.launch
 internal fun DailyCheckInAccountRow(name: String, subtitle: String?,
     state: DailyCheckInState?, isActive: Boolean, language: AppLanguage,
     onAccount: () -> Unit, onLogin: () -> Unit, onBalanceChanged: () -> Unit,
-    avatarUrl: String? = null, ownsState: Boolean = true, claimScope: CoroutineScope? = null, onSettings: () -> Unit = onAccount) {
+    avatarUrl: String? = null, signedIn: Boolean = state != null, ownsState: Boolean = true, claimScope: CoroutineScope? = null, onSettings: () -> Unit = onAccount) {
     val localScope = rememberCoroutineScope()
     val scope = claimScope ?: localScope
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -62,7 +62,7 @@ internal fun DailyCheckInAccountRow(name: String, subtitle: String?,
     val busy = state?.loading == true || state?.claiming == true
     val show = state != null && !claimed && (state.claiming || state.context?.claimable == true || state.needsLogin)
     Box {
-        DrawerAccountRow(name, subtitle, signedIn = state != null, avatarUrl = avatarUrl,
+        DrawerAccountRow(name, subtitle, signedIn = signedIn, avatarUrl = avatarUrl,
             onSettings = onSettings, settingsLabel = storageText("设置", "Settings", language), trailing = if (show) ({
             val label = checkInText(if (state?.claiming == true) "claiming" else if (claimed) "claimed" else "title", language)
             IconButton(onClick = {

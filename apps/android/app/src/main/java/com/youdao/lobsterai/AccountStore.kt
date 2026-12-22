@@ -20,8 +20,10 @@ internal data class LoginUser(
     val profileNickname: String? = null,
     val avatarUrl: String? = null,
     val browserOrigin: String? = null,
+    val enterpriseId: Long? = null,
 ) {
-    val ownerId: String get() = accountOwnerId(accountId, ydUserId, browserOrigin)
+    val accountOwner: String get() = accountOwnerId(accountId, ydUserId, browserOrigin)
+    val ownerId: String get() = enterpriseId?.let { "$accountOwner:enterprise:$it" } ?: accountOwner
     // Existing persistence call sites use userId as the owner namespace. Keep that contract explicit.
     val userId: String get() = ownerId
     fun authIdentity() = AuthIdentity(accountId, ydUserId, phone, nickname, avatarUrl, browserOrigin)
@@ -78,14 +80,15 @@ internal class AccountStore(context: Context) {
                 // An unreadable optional image must not invalidate the account identity.
                 null
             }
-            LoginUser(id, ydId, phone, nickname, profileNickname, avatarUrl, origin)
+            LoginUser(id, ydId, phone, nickname, profileNickname, avatarUrl, origin,
+                prefs.getString("enterprise_id", null)?.let { requireNotNull(decrypt(it).toLongOrNull()?.takeIf { id -> id > 0 }) })
         } catch (_: Exception) {
             clear()
             null
         }
     }
 
-    fun save(user: AuthIdentity): LoginUser {
+    fun save(user: AuthIdentity, enterpriseId: Long? = null): LoginUser {
         val id = user.accountId.takeIf(String::isNotBlank) ?: error("登录成功但没有用户标识")
         // The SDK persists the actual cookies. Do not duplicate them in our preferences.
         val phone = user.phone?.trim()?.takeIf(String::isNotEmpty)
@@ -93,7 +96,7 @@ internal class AccountStore(context: Context) {
         // Android's account SDK returns the phone username from getNickname() for SMS login.
         // It is not equivalent to iOS's real nickname and must not outrank the phone fallback.
         val sdkNickname = user.nickname?.trim()?.takeIf(String::isNotEmpty)
-        val storedProfileNickname = read()?.takeIf { it.accountId == id && it.browserOrigin == user.browserOrigin }?.profileNickname
+        val storedProfileNickname = read()?.takeIf { it.accountId == id && it.browserOrigin == user.browserOrigin && it.enterpriseId == enterpriseId }?.profileNickname
         val identity = LoginUser(
             accountId = id,
             ydUserId = ydId,
@@ -102,8 +105,10 @@ internal class AccountStore(context: Context) {
             profileNickname = storedProfileNickname,
             avatarUrl = validatedAvatarUrl(user.avatarUrl),
             browserOrigin = user.browserOrigin,
+            enterpriseId = enterpriseId,
         )
         check(prefs.edit().putString("id", encrypt(identity.accountId))
+            .putEncryptedOrRemove("enterprise_id", enterpriseId?.toString())
             .putEncryptedOrRemove("browser_origin", identity.browserOrigin)
             .putEncryptedOrRemove("yd_id", identity.ydUserId)
             .putEncryptedOrRemove("phone", identity.phone)

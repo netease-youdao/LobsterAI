@@ -683,6 +683,55 @@ struct LobsterActivityIndicator: View {
     }
 }
 
+struct LobsterLoadingOverlay: View {
+    enum Style { case modal, compact }
+
+    let message: String
+    var style: Style = .modal
+
+    var body: some View {
+        ZStack {
+            LobsterTheme.Colors.overlay
+                .opacity(style == .compact ? 0.4 : 1)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { }
+            indicator.padding(.horizontal, 32)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    @ViewBuilder private var indicator: some View {
+        switch style {
+        case .compact:
+            HStack(spacing: 10) {
+                LobsterActivityIndicator(size: 18).accessibilityHidden(true)
+                label
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(color: LobsterTheme.Colors.navigationControlShadow, radius: 8, y: 3)
+        case .modal:
+            VStack(spacing: 16) {
+                LobsterActivityIndicator().accessibilityHidden(true)
+                label
+            }
+            .padding(24)
+            .lobsterModalSurface(cornerRadius: 16)
+        }
+    }
+
+    private var label: some View {
+        Text(message)
+            .lobsterFont(.secondaryBody)
+            .foregroundColor(LobsterTheme.Colors.primaryText)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 private struct ComposerNoticeBottomSafeAreaKey: EnvironmentKey {
     static let defaultValue: CGFloat = 0
 }

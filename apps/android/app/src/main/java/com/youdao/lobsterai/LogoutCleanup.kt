@@ -54,7 +54,7 @@ internal fun LogoutCleanupGate(content: @Composable () -> Unit) {
                 delay(300)
                 showProgress = true
             }
-            if (showProgress) ModalLoadingDialog(L10n.text("profile.logout.progress"))
+            if (showProgress) AccountProgress(L10n.text("profile.logout.progress"))
         }
     }
 }
