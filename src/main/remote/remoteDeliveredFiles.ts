@@ -46,11 +46,11 @@ export const PartialDeliveryProof = { Written: 'written', Produced: 'produced', 
 type PartialDeliveryProof = typeof PartialDeliveryProof[keyof typeof PartialDeliveryProof];
 
 /** Only complete, stable directory scans may establish that an output did not exist. */
-export async function captureDeliveryBaseline(roots: string[], current: () => boolean, observedBefore?: number, diagnostic?: DeliveryRejectionDiagnostic): Promise<DeliveryBaseline> {
+export async function captureDeliveryBaseline(roots: string[], current: () => boolean, observedBefore?: number, diagnostic?: DeliveryRejectionDiagnostic, budgetMs = REMOTE_DELIVERY_BASELINE_BUDGET_MS): Promise<DeliveryBaseline> {
   const scannedAt = observedBefore ?? Date.now();
   const directories: Array<DeliveryDirectory | undefined> = [];
   const identities: Array<DeliveryRoot | undefined> = [];
-  const deadline = performance.now() + REMOTE_DELIVERY_BASELINE_BUDGET_MS;
+  const deadline = performance.now() + budgetMs;
   let accepting = true;
   const withinBudget = (): boolean => accepting && performance.now() < deadline;
   const active = (): boolean => withinBudget() && permitted(current);
@@ -106,7 +106,7 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
   };
   try {
     const selected = [...new Set(roots.slice(0, MAX_ROOTS).filter(value => path.isAbsolute(value)).map(value => path.resolve(value)))];
-    await Promise.race([Promise.all(selected.map(scan)), new Promise<void>(resolve => { timer = setTimeout(resolve, REMOTE_DELIVERY_BASELINE_BUDGET_MS); })]);
+    await Promise.race([Promise.all(selected.map(scan)), new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); })]);
   } finally {
     accepting = false;
     if (timer) clearTimeout(timer);

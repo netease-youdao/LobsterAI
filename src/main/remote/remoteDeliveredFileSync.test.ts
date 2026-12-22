@@ -10,6 +10,7 @@ import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants
 import type { RemoteFilePolicy } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { initializeLibraryTables } from '../library/libraryMigrations';
+import { REMOTE_DELIVERY_BASELINE_BUDGET_MS } from './remoteDeliveredFiles';
 import { RemoteDeliveredFileSync } from './remoteDeliveredFileSync';
 import type { RemoteFileSnapshot } from './remoteFileSnapshots';
 import { RemoteStore } from './remoteStore';
@@ -30,7 +31,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function fixture() {
+function fixture(baselineBudgetMs = 10_000) {
   const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'delivered-files-test-'));
   disposables.push(() => fs.rmSync(directory, { recursive: true, force: true }));
   const workspace = path.join(directory, 'workspace');
@@ -77,7 +78,7 @@ function fixture() {
     events.push('record');
     return true;
   });
-  const sync = new RemoteDeliveredFileSync({ store, cacheRoot, access, recordArtifact });
+  const sync = new RemoteDeliveredFileSync({ store, cacheRoot, access, recordArtifact, baselineBudgetMs });
   const accept = vi.fn((_sessionId: string, _messageId: string, _runId: string, _filePath: string, _snapshot: RemoteFileSnapshot) => {
     events.push('accept');
     return true;
@@ -317,7 +318,7 @@ describe('delivered files require live preparation and current successful-run ev
   });
 
   test('optional preparation never waits for a stuck directory scan or publishes unverified output', async () => {
-    const f = fixture();
+    const f = fixture(REMOTE_DELIVERY_BASELINE_BUDGET_MS);
     vi.spyOn(fs.promises,'lstat').mockImplementation(() => new Promise<fs.Stats>(() => {}));
     f.sync.startPreparation('s',[f.workspace,f.desktop],owner,() => true);
     // The engine can immediately finish its run even though optional directory IO never returns.

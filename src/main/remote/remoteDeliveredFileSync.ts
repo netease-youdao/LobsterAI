@@ -27,6 +27,7 @@ export interface DeliveredFileDependencies {
   access(filePath: string): { assertAllowed(): void };
   recordArtifact?(candidate: LibraryArtifactCandidate, owner: RemoteOwner, assertCurrent: () => void,
     validateIndexed: (file: LibraryIndexedFile) => void): Promise<boolean>;
+  baselineBudgetMs?: number;
 }
 
 interface DeliveryVersion {
@@ -327,7 +328,8 @@ export class RemoteDeliveredFileSync {
     remoteFileDiagnostic('prepare_started', { sessionId, runId: run.runId, rootCount: Math.min(roots.length, 2), asynchronous: observedBefore !== undefined });
     try {
       const baseline = await captureDeliveryBaseline(roots.slice(0, 2), entry.current, observedBefore,
-        reason => remoteFileDiagnostic('baseline_rejected', { sessionId, runId: run.runId, reason }));
+        reason => remoteFileDiagnostic('baseline_rejected', { sessionId, runId: run.runId, reason }),
+        this.deps.baselineBudgetMs);
       remoteFileDiagnostic('baseline_finished', { sessionId, runId: run.runId, directoryCount: baseline.directories.length, current: entry.current() });
       if (!entry.current() || !baseline.roots?.length) {
         remoteFileDiagnostic('delivery_discarded', { sessionId, runId: run.runId, reason: !entry.current() ? 'CONTEXT_CHANGED' : 'BASELINE_EMPTY' });
