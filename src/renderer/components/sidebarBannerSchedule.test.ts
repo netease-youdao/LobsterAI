@@ -101,6 +101,39 @@ describe('sidebar banner schedule', () => {
     expect(getActiveCachedBanners(schedule, 1000).map(item => item.id)).toEqual([46, 47]);
   });
 
+  test('preserves trimmed prefillPrompt and ignores malformed prefillPrompt values', () => {
+    const withPrompt: ClientBanner = {
+      ...banner(),
+      id: 49,
+      linkUrl: 'lobsterai://view/cowork?model=kimi-k3.2-flash',
+      prefillPrompt: '  写一封属于 2026 年的信  ',
+    };
+    const withBlankPrompt: ClientBanner = {
+      ...banner(),
+      id: 50,
+      linkUrl: 'lobsterai://view/cowork',
+      prefillPrompt: '   ',
+    };
+    const withMalformedPrompt = {
+      ...banner(),
+      id: 51,
+      linkUrl: 'lobsterai://view/cowork',
+      prefillPrompt: 123 as unknown as string,
+    };
+    const schedule = createCachedBannerSchedule({
+      serverTime: SERVER_TIME,
+      nextRefreshAt: null,
+      clientVersion: CLIENT_VERSION,
+      banners: [withPrompt, withBlankPrompt, withMalformedPrompt],
+    }, 1000)!;
+
+    expect(schedule.banners.map(item => ({ id: item.id, prefillPrompt: item.prefillPrompt }))).toEqual([
+      { id: 49, prefillPrompt: '写一封属于 2026 年的信' },
+      { id: 50, prefillPrompt: null },
+      { id: 51, prefillPrompt: undefined },
+    ]);
+  });
+
   test('respects the remote feature flag for active and cached promotions', () => {
     const schedule = createCachedBannerSchedule({
       serverTime: SERVER_TIME,

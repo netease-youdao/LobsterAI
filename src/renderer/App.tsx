@@ -105,6 +105,7 @@ import {
 } from './services/authGate';
 import { configService } from './services/config';
 import { coworkService } from './services/cowork';
+import { cancelPendingCoworkDeepLink, executeCoworkDeepLink } from './services/coworkDeepLink';
 import {
   DSH_OPEN_EMBEDDED_PLUGIN_EVENT,
   DSH_PLUGINS_CHANGED_EVENT,
@@ -1100,6 +1101,7 @@ const App: React.FC = () => {
       if (isAuthGateRestricted) return;
       const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
       if (!target) return;
+      cancelPendingCoworkDeepLink();
       if (target.kind === RemoteControlDeepLink) {
         if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
         return;
@@ -1111,14 +1113,25 @@ const App: React.FC = () => {
         return;
       }
       setShowSettings(false);
-      if (target.view === MainView.Cowork) handleNewChat();
-      else if (target.view === MainView.Experts) handleShowExperts();
+      if (target.view === MainView.Cowork) {
+        if (target.modelId || target.prefillPrompt) {
+          const shouldClearInput = mainView === MainView.Cowork && !currentSessionId;
+          void executeCoworkDeepLink({
+            modelId: target.modelId,
+            prefillPrompt: target.prefillPrompt,
+            shouldClearInput,
+            onOpenCowork: () => setMainView(MainView.Cowork),
+          });
+        } else {
+          handleNewChat();
+        }
+      } else if (target.view === MainView.Experts) handleShowExperts();
       else if (target.view === MainView.Library) handleShowLibrary();
       else setMainView(target.view);
     };
     window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
     return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [accountGeneration, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
+  }, [accountGeneration, currentSessionId, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted, mainView]);
 
   const handleCreateSkillByChat = useCallback(() => {
     dispatch(setDraftPrompt({ sessionId: '__home__', draft: i18nService.t('skillCreatorPrompt') }));
