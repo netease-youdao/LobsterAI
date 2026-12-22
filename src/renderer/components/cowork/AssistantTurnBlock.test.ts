@@ -6,11 +6,13 @@ import { expect, test, vi } from 'vitest';
 
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../../../shared/cowork/llmTurnUsage';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
+import { collectSessionArtifacts } from '../../services/artifactDetection';
 import { i18nService } from '../../services/i18n';
 import { type Artifact, ArtifactMediaOriginType, ArtifactTypeValue } from '../../types/artifact';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock from './AssistantTurnBlock';
 import ConversationTurnsView from './ConversationTurnsView';
+import { MARKDOWN_PREVIEW_IMAGE_ATTR } from './imagePreviewNavigation';
 import { buildConversationTurns, buildDisplayItems } from './messageDisplayUtils';
 
 const renderTurn = (
@@ -499,6 +501,83 @@ test('places result file cards above the reply meta row even without credit usag
   expect(html.match(/class="cowork-message-meta /g)).toHaveLength(1);
   expect(html).toContain('claude-sonnet-4');
   expect(html.indexOf('artifact-preview-card-group')).toBeLessThan(html.indexOf('class="cowork-message-meta '));
+});
+
+const renderImageReply = (content: string, assets: { filePath?: string; url?: string }[]) => {
+  const messages: CoworkMessage[] = [
+    userWithUsage,
+    {
+      id: 'generate', type: 'tool_use', content: '', timestamp: 2000,
+      metadata: { toolName: 'lobsterai_image_generate', toolUseId: 'generate' },
+    },
+    {
+      id: 'generated', type: 'tool_result', content: 'ok', timestamp: 3000,
+      metadata: {
+        toolUseId: 'generate',
+        toolResultDetails: { assets: assets.map(asset => ({ ...asset, type: ArtifactTypeValue.Image })) },
+      },
+    },
+    { id: 'reply', type: 'assistant', content, timestamp: 4000 },
+  ];
+  return renderTurn(messages, false, false, { artifacts: collectSessionArtifacts(messages, 'session-1') });
+};
+
+test.each([
+  ['C:/work/poster.png', 'C:\\work\\poster.png'],
+  ['file:///C:/work/winter%20poster.png', 'C:\\work\\winter poster.png'],
+  ['/tmp/poster.png', '/tmp/poster.png'],
+])('shows a generated image referenced by %s only in the gallery', (src, filePath) => {
+  const html = renderImageReply(`Ready\n\n![duplicate](${src})\n\nDescription`, [{ filePath }]);
+  expect(html.match(/<img\b/g)).toHaveLength(1);
+  expect(html).not.toContain('alt="duplicate"');
+  expect(html).toMatch(/Ready[\s\S]*Description[\s\S]*<img/);
+});
+
+test('keeps both generated images and unrelated inline references with matching filenames', () => {
+  const url = 'https://example.org/poster.png?id=1';
+  const html = renderImageReply([
+    '![duplicate](/output/poster.png)',
+    `![duplicate](${url})`,
+    '![reference](/input/poster.png)',
+    '![other version](https://example.org/poster.png?id=2)',
+  ].join('\n\n'), [{ filePath: '/output/poster.png' }, { url }]);
+  const images = html.match(/<img\b[^>]*>/g) ?? [];
+  const inline = images.filter(tag => tag.includes(MARKDOWN_PREVIEW_IMAGE_ATTR));
+  expect(inline).toHaveLength(2);
+  expect(inline[0]).toContain('alt="reference"');
+  expect(inline[1]).toContain('alt="other version"');
+  expect(images.filter(tag => tag.includes('/output/poster.png'))).toHaveLength(1);
+  expect(images.filter(tag => tag.includes(url))).toHaveLength(1);
+});
+
+test('keeps an inline illustration also mentioned by a search result', () => {
+  const url = 'https://example.org/illustration.png';
+  const messages: CoworkMessage[] = [
+    userWithUsage,
+    { id: 'search', type: 'tool_use', timestamp: 2000, content: '',
+      metadata: { toolName: 'web_search', toolUseId: 'search' } },
+    { id: 'result', type: 'tool_result', timestamp: 3000, content: url,
+      metadata: { toolUseId: 'search' } },
+    { id: 'reply', type: 'assistant', timestamp: 4000, content: `See ![figure](${url}) here.` },
+  ];
+  const html = renderTurn(messages, false, false, { artifacts: collectSessionArtifacts(messages, 'session-1') });
+  expect(html).toContain(MARKDOWN_PREVIEW_IMAGE_ATTR);
+});
+
+test('only suppresses a restored image once its completion artifact is available', () => {
+  const filePath = '/tmp/restored.png';
+  const messages: CoworkMessage[] = [
+    userWithUsage,
+    { id: 'reply', type: 'assistant', timestamp: 2000, content: '![restored](/tmp/restored.png)' },
+    {
+      id: 'completion', type: 'system', timestamp: 3000, content: 'Saved generated image: /tmp/restored.png',
+      metadata: { toolResultDetails: { assets: [{ type: ArtifactTypeValue.Image, filePath }] } },
+    },
+  ];
+  expect(renderTurn(messages, false)).toContain(MARKDOWN_PREVIEW_IMAGE_ATTR);
+  const html = renderTurn(messages, false, false, { artifacts: collectSessionArtifacts(messages, 'session-1') });
+  expect(html).not.toContain(MARKDOWN_PREVIEW_IMAGE_ATTR);
+  expect(html.match(/<img\b/g)).toHaveLength(1);
 });
 
 test('places inline image artifacts above the reply meta row', () => {

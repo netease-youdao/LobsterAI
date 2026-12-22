@@ -8,8 +8,6 @@ import type { DshImInboundEvent } from './dshImInboundHandler';
 
 const CURRENT_GROUP = 'current';
 
-export type ResolvePopoScheduleGroup = (sessionId: string, group: string) => ScheduledTaskDelivery | undefined;
-
 export function popoScheduleGroupRoute(
   event: DshImInboundEvent,
   requested: string,
