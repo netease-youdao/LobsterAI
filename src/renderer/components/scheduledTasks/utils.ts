@@ -478,7 +478,7 @@ export function channelOptionMatchesSelection(
 ): boolean {
   if (option.value !== channelValue) return false;
   return !option.accountId || option.accountId === accountId || Boolean(
-    accountId && PlatformRegistry.platformOfChannel(channelValue) === RetainedImPlatform.Popo && option.filterAccountId === accountId,
+    accountId && option.filterAccountId === accountId,
   );
 }
 

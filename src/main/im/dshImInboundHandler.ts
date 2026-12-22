@@ -4,8 +4,6 @@
 // assistant reply back via `DshChannelsBridge`.
 
 import { classifyErrorKey } from '../../common/coworkErrorClassify';
-import { DeliveryMode } from '../../scheduledTask/constants';
-import type { ScheduledTaskDelivery } from '../../scheduledTask/types';
 import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPayload,
@@ -15,8 +13,13 @@ import {
   type RetainedImPlatform as RetainedImPlatformType,
 } from '../../shared/dshEngine/hostConstants';
 import { ImSlashCommand } from '../../shared/im/commands';
+import {
+  buildFeishuTopicConversationId,
+  type FeishuReplyRoute,
+  parseFeishuReplyRoute,
+} from '../../shared/im/feishuTopicRoute';
 import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyFeedbackState } from '../../shared/im/replyFeedback';
-import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
+import { ImPeerKind } from '../../shared/platform';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage } from '../coworkStore';
 import { lookupTranslation, t } from '../i18n';
@@ -42,15 +45,17 @@ import {
   type ImRouteCoworkStorePort,
   type ImRouteIMStorePort,
   inboundBot,
+  readFeishuThread,
   resolveImConversationRoute,
   resolveImQueueIdentity,
   syncFeishuTopicMappingsAndTitle,
 } from './imConversationRoute';
 import { ImReplyMessageType, isDeepSeekInhouse, stripInhouseThinking, stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply, withImReplyFooter } from './imReplyProgress';
+import { buildImOriginScheduleDelivery, imScheduleInstruction } from './imScheduledDelivery';
 import { saveInboundFile } from './inboundFile';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
-import { popoScheduleGroupRoute, popoScheduleInstruction } from './popoScheduledDelivery';
+import { popoScheduleGroupRoute } from './popoScheduledDelivery';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { FeishuOpenClawConfig } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -430,22 +435,42 @@ export class DshImInboundHandler {
     return undefined;
   }
 
-  resolveImScheduleDelivery(sessionId: string, popoGroup?: string): ScheduledTaskDelivery | undefined {
+  resolveActiveImScheduleDelivery(sessionId: string) {
+    for (const { activeRun } of this.conversations.values()) {
+      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
+      const event = activeRun.events[activeRun.events.length - 1];
+      const platform = event.platform.trim().toLowerCase();
+      if (!isRetainedImPlatform(platform)) return undefined;
+      const instance = inboundBot(event);
+      const sourceId = imAutomationSourceId(platform, instance);
+      if (!canUseAutomationSource(this.deps.coworkStore, sourceId)) return undefined;
+      let feishuReplyRoute: FeishuReplyRoute | null = null;
+      if (platform === RetainedImPlatform.Feishu) {
+        const thread = readFeishuThread(event);
+        if (thread && !thread.replyToMessageId) {
+          const topicConversationId = buildFeishuTopicConversationId(event.chatId.trim(), thread.threadId);
+          const mappingPlatform = buildMappingPlatform(platform, instance);
+          const cached = this.deps.imStore.getConversationReplyRoute(mappingPlatform, topicConversationId)
+            ?? (mappingPlatform !== platform
+              ? this.deps.imStore.getConversationReplyRoute(platform, topicConversationId)
+              : null);
+          if (cached?.to) {
+            feishuReplyRoute = parseFeishuReplyRoute(cached.to);
+          }
+        }
+      }
+      return buildImOriginScheduleDelivery({ ...event, instanceId: instance }, { feishuReplyRoute });
+    }
+    return undefined;
+  }
+
+  resolvePopoScheduleGroup(sessionId: string, group: string) {
     for (const { activeRun } of this.conversations.values()) {
       if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
       const event = activeRun.events[activeRun.events.length - 1];
       const instance = inboundBot(event);
-      if (popoGroup === undefined) {
-        const platform = event.platform.trim().toLowerCase();
-        if (event.chatType === ImPeerKind.Group || !isRetainedImPlatform(platform)) return undefined;
-        const chatId = event.chatId.trim();
-        // Bare numeric POPO targets are interpreted as groups by the scheduler.
-        const to = platform === RetainedImPlatform.Popo && /^\d+$/.test(chatId)
-          ? `${ImPeerKind.Direct}:${chatId}` : chatId;
-        return { mode: DeliveryMode.Announce, channel: PlatformRegistry.channelOf(platform), accountId: instance, to };
-      }
       const agent = event.agentId || 'main';
-      return popoScheduleGroupRoute({ ...event, instanceId: instance }, popoGroup, id => {
+      return popoScheduleGroupRoute({ ...event, instanceId: instance }, group, id => {
         const platform = buildMappingPlatform(RetainedImPlatform.Popo, instance);
         const store = this.deps.imStore;
         return Boolean(store.getSessionMapping(`${ImPeerKind.Group}:${id}`, platform, agent)
@@ -1105,11 +1130,7 @@ export class DshImInboundHandler {
         canResumeClaim?.() === false ? {} : feedback(request), { finalOnly })
       : undefined;
     let outcome: ImTurnOutcome;
-    const instructions = [imDeliveryInstruction(platform)];
-    if (latestEvent.chatType !== ImPeerKind.Group) {
-      instructions.push('When creating a scheduled task with lobster_schedule, the scheduler automatically delivers the final reply to this private chat. Omit popoGroup and popoAtUids unless the user requests a POPO group. Keep the task prompt about the content, without delivery scripts or messaging tools.');
-    }
-    if (platform === RetainedImPlatform.Popo) instructions.push(popoScheduleInstruction(latestEvent));
+    const instructions = [imDeliveryInstruction(platform), imScheduleInstruction(latestEvent)];
     if (platform === RetainedImPlatform.Feishu && latestEvent.messageId) {
       const reply = latestEvent.replyContext;
       run.feishuHistory = {

@@ -403,8 +403,10 @@ describe('wireDshHostBridge', () => {
       },
       memoryService,
       scheduler,
-      resolveImScheduleDelivery: (sessionId, group) =>
-        sessionId === 'private-session' && group === undefined ? directDelivery : undefined,
+      resolveActiveImScheduleDelivery: (sessionId) =>
+        sessionId === 'private-session'
+          ? { platform: RetainedImPlatform.Feishu, chatType: 'direct', delivery: directDelivery }
+          : undefined,
       onScheduleMutated,
     });
 
@@ -552,6 +554,129 @@ describe('wireDshHostBridge', () => {
     });
     expect(scheduler.listTasks()).toHaveLength(0);
     expect(onScheduleMutated).toHaveBeenCalledTimes(6);
+
+    wired.dispose();
+  });
+
+  test('defaults lobster_schedule create to active IM origin, allows desktop opt-out, and preserves delivery on update', async () => {
+    const workspacesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-bridge-im-sched-'));
+    cleanupPaths.push(workspacesDir);
+    const memoryService = new LobsterMemoryService(workspacesDir);
+    openServices.push(memoryService);
+
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    openDbs.push(db);
+    const scheduler = new LobsterScheduler({ db });
+
+    const handlers = new Map<string, DshBridgeToolHandler>();
+    const wired = wireDshHostBridge({
+      hostManager: {
+        registerBridgeToolHandler: (name, fn) => {
+          handlers.set(name, fn);
+          return () => handlers.delete(name);
+        },
+        setFallbackBridgeToolHandler: () => undefined,
+        setApprovalEvaluator: () => undefined,
+        syncHostTools: async () => ({ ok: true }),
+      },
+      memoryService,
+      scheduler,
+      resolveActiveImScheduleDelivery: (sessionId) => {
+        if (sessionId === 'im-weixin-session') {
+          return {
+            platform: 'weixin',
+            chatType: 'direct',
+            delivery: {
+              mode: DeliveryMode.Announce,
+              channel: 'openclaw-weixin',
+              to: 'WxId_Alice@im.wechat',
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const schedHandler = handlers.get(BUILTIN_SCHEDULE_TOOL_NAME)!;
+
+    // 1. Created from IM session without deliveryTarget -> auto-binds IM origin + shows delivery summary & WeChat note.
+    const imCreated = await schedHandler({
+      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'im-weixin-session',
+      agentId: 'main',
+      args: {
+        action: LobsterScheduleAction.Create,
+        name: '早间新闻',
+        prompt: '整理三条 AI 新闻',
+        scheduleKind: 'cron',
+        cronExpr: '0 9 * * *',
+      },
+    }) as { ok: boolean; task: { id: string; delivery: Record<string, unknown> }; text: string };
+    expect(imCreated.task.delivery).toEqual({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'WxId_Alice@im.wechat',
+    });
+    expect(imCreated.text).toContain('投递:');
+    expect(imCreated.text).toContain('微信');
+
+    // 2. Updating timing from desktop without deliveryTarget retains the IM delivery route.
+    const imUpdated = await schedHandler({
+      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'desktop-session',
+      agentId: 'main',
+      args: {
+        action: LobsterScheduleAction.Update,
+        taskId: imCreated.task.id,
+        cronExpr: '30 8 * * *',
+      },
+    }) as { ok: boolean; task: { delivery: Record<string, unknown> } };
+    expect(imUpdated.task.delivery).toEqual(imCreated.task.delivery);
+
+    // 3. Explicit deliveryTarget="desktop" during create in IM keeps the task local.
+    const desktopOptOut = await schedHandler({
+      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'im-weixin-session',
+      agentId: 'main',
+      args: {
+        action: LobsterScheduleAction.Create,
+        name: '本地汇总',
+        prompt: '仅在客户端记录',
+        scheduleKind: 'every',
+        everyMinutes: 60,
+        deliveryTarget: 'desktop',
+      },
+    }) as { ok: boolean; task: { delivery: Record<string, unknown> } };
+    expect(desktopOptOut.task.delivery).toEqual({ mode: DeliveryMode.None });
+
+    // 4. Explicit deliveryTarget="current_chat" outside an active IM turn throws.
+    expect(() => schedHandler({
+      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'desktop-session',
+      agentId: 'main',
+      args: {
+        action: LobsterScheduleAction.Create,
+        name: '无效路由',
+        prompt: '测试',
+        scheduleKind: 'every',
+        everyMinutes: 60,
+        deliveryTarget: 'current_chat',
+      },
+    })).toThrow();
+
+    // 5. Explicit deliveryTarget="desktop" on update clears previous IM delivery.
+    const switchedToDesktop = await schedHandler({
+      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'im-weixin-session',
+      agentId: 'main',
+      args: {
+        action: LobsterScheduleAction.Update,
+        taskId: imCreated.task.id,
+        deliveryTarget: 'desktop',
+      },
+    }) as { ok: boolean; task: { delivery: Record<string, unknown> } };
+    expect(switchedToDesktop.task.delivery).toEqual({ mode: DeliveryMode.None });
 
     wired.dispose();
   });
