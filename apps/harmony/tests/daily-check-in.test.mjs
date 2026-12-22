@@ -7,17 +7,17 @@ import {readGift,claimGift,GiftError,showsHomeGift} from '../entry/src/main/ets/
 test('home gift dismissal lasts for one process and one account',()=>{
   const eligible={claimed:false,claimable:true};
   const dismissed=['account-a'];
-  assert.equal(showsHomeGift(eligible,false,false,false,'account-a',dismissed),false);
-  assert.equal(showsHomeGift(eligible,false,false,false,'account-b',dismissed),true);
-  assert.equal(showsHomeGift(eligible,false,false,false,'account-a',[]),true);
-  assert.equal(showsHomeGift(eligible,false,false,false,'',[]),false);
-  assert.equal(showsHomeGift({claimed:true},true,false,false,'account-a',[]),false);
+  assert.equal(showsHomeGift(eligible,false,false,'account-a',dismissed),false);
+  assert.equal(showsHomeGift(eligible,false,false,'account-b',dismissed),true);
+  assert.equal(showsHomeGift(eligible,false,false,'account-a',[]),true);
+  assert.equal(showsHomeGift(eligible,false,false,'',[]),false);
 });
-test('home gift supports loading, retry and reauthentication but hides unavailable campaigns',()=>{
-  assert.equal(showsHomeGift(undefined,true,false,false,'a',[]),true);
-  assert.equal(showsHomeGift(undefined,false,true,false,'a',[]),true);
-  assert.equal(showsHomeGift(undefined,false,false,true,'a',[]),true);
-  assert.equal(showsHomeGift(undefined,false,false,false,'a',[]),false);
+test('home gift stays hidden until loaded and after claiming, including failed refreshes',()=>{
+  assert.equal(showsHomeGift(undefined,false,false,'a',[]),false);
+  assert.equal(showsHomeGift({claimed:true},false,false,'a',[]),false);
+  assert.equal(showsHomeGift({claimed:true},true,false,'a',[]),false);
+  assert.equal(showsHomeGift(undefined,true,false,'a',[]),true);
+  assert.equal(showsHomeGift(undefined,false,true,'a',[]),true);
 });
 
 test('same claim key replays the receipt and an already claimed activity cannot be claimed again',async t=>{

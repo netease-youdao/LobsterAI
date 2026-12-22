@@ -36,7 +36,7 @@ class DailyCheckInTest {
             return context()
         }
     }
-    @Test fun homeBannerShowsLoadingThenHidesForClaimedAccounts() = runBlocking {
+    @Test fun homeBannerWaitsForInitialStatusAndStaysHiddenIfClaimed() = runBlocking {
         for (claimed in listOf(false, true)) {
             val api = Api().apply { this.claimed = claimed; readGate = CompletableDeferred() }
             val state = DailyCheckInState(api)
@@ -45,7 +45,7 @@ class DailyCheckInTest {
             yield()
             assertTrue(state.loading)
             assertTrue(state.showsLoadingIndicator)
-            assertTrue(state.showsHomeBanner)
+            assertFalse(state.showsHomeBanner)
             api.readGate!!.complete(Unit)
             request.join()
             assertEquals(!claimed, state.showsHomeBanner)
@@ -58,7 +58,14 @@ class DailyCheckInTest {
         assertTrue(state.loadFailed)
         assertTrue(state.showsHomeBanner)
         api.failRead = false
-        state.refresh()
+        api.readGate = CompletableDeferred()
+        val retry = launch { state.refresh() }
+        yield()
+        assertTrue(state.loading)
+        assertTrue(state.showsHomeBanner)
+        api.readGate!!.complete(Unit)
+        retry.join()
+        assertFalse(state.loadFailed)
         assertTrue(state.showsHomeBanner)
         state.invalidate()
         assertFalse(state.showsHomeBanner)
