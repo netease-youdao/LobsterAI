@@ -32,6 +32,8 @@ vi.mock('../dshOrphanReaper', () => ({
   reapOrphanedDshRuntimes: orphanReapMock,
   clearDshCleanShutdownMarker: vi.fn(),
   writeDshCleanShutdownMarker: vi.fn(),
+  writeDshHostPidRecord: vi.fn(),
+  clearDshHostPidRecord: vi.fn(),
 }));
 
 vi.mock('../../migration/legacyOpenClawMigrator', async () => {
@@ -734,6 +736,61 @@ describe('DshBootstrap.syncAllConfig', () => {
       slowBackfill.resolve({ status: 'skipped', tasksImported: 0, runsImported: 0 });
     } finally {
       await bootstrap.stop();
+      db.close();
+    }
+  });
+
+  test('gracefully shuts down IM channels before stopping or restarting DSH host', async () => {
+    const userDataDir = createTempDir();
+    const db = new Database(path.join(userDataDir, 'lobsterai.sqlite'));
+    db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER)');
+    const bootstrap = new DshBootstrap({
+      userDataDir,
+      db,
+      skillsDir: path.join(userDataDir, 'SKILLs'),
+      coworkStore: {
+        runSessionTransaction: operation => operation(),
+        getSession: () => null,
+        addMessage: () => ({ id: 'm1', type: 'user', content: '', timestamp: Date.now() }),
+        updateMessageContent: () => undefined,
+        updateSession: () => undefined,
+      },
+      getDefaultCwd: () => userDataDir,
+      runtimePaths: {
+        runtimeDir: path.join(userDataDir, 'runtime'),
+        hostBundleDir: path.join(userDataDir, 'host-bundle'),
+        channelsBundleDir: path.join(userDataDir, 'channels-bundle'),
+      },
+      executablePath: process.execPath,
+      skipElectronRunAsNode: true,
+    });
+
+    try {
+      const order: string[] = [];
+      vi.spyOn(bootstrap.hostManager, 'isReady').mockReturnValue(true);
+      vi.spyOn(bootstrap.channelsBridge, 'shutdown').mockImplementation(async () => {
+        order.push('channels.shutdown');
+      });
+      vi.spyOn(bootstrap.hostManager, 'stop').mockImplementation(async () => {
+        order.push('host.stop');
+      });
+      vi.spyOn(bootstrap.hostManager, 'restart').mockImplementation(async () => {
+        order.push('host.restart');
+      });
+      vi.spyOn(bootstrap['bridgeWiring'], 'syncDynamicHostTools').mockResolvedValue({ ok: true });
+      vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
+
+      await bootstrap.restart();
+      expect(order).toEqual(['channels.shutdown', 'host.restart']);
+
+      order.length = 0;
+      await bootstrap.suspend();
+      expect(order).toEqual(['channels.shutdown', 'host.stop']);
+
+      order.length = 0;
+      await bootstrap.stop();
+      expect(order).toEqual(['channels.shutdown', 'host.stop']);
+    } finally {
       db.close();
     }
   });

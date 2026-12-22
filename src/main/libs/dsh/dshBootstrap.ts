@@ -30,6 +30,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
 import {
+  DSH_HOST_PID_FILENAME,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
@@ -622,6 +623,7 @@ export class DshBootstrap {
   private retentionStartupTimer: ReturnType<typeof setTimeout> | null = null;
   private retentionIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private readonly cleanShutdownMarkerPath: string;
+  private readonly hostPidFilePath: string;
   private initialShellPathProbe: Promise<string | null> | null = null;
 
   constructor(options: DshBootstrapOptions) {
@@ -659,6 +661,11 @@ export class DshBootstrap {
       options.userDataDir,
       DSH_PROFILE_DIR_NAME,
       DSH_CLEAN_SHUTDOWN_MARKER_FILENAME,
+    );
+    this.hostPidFilePath = path.join(
+      options.userDataDir,
+      DSH_PROFILE_DIR_NAME,
+      DSH_HOST_PID_FILENAME,
     );
 
     if (process.platform !== 'win32' && app.isPackaged) {
@@ -1623,7 +1630,9 @@ export class DshBootstrap {
         }),
         reapOrphanedDshRuntimes({
           executablePath: this.executablePath,
+          runtimeDir: this.runtimeDir,
           cleanShutdownMarkerPath: this.cleanShutdownMarkerPath,
+          pidFilePath: this.hostPidFilePath,
         }).catch((): number => 0),
         this.initialShellPathProbe?.catch((): string | null => null) ?? Promise.resolve(null),
       ]);
@@ -1642,6 +1651,7 @@ export class DshBootstrap {
         await this.hostManager.start();
       }
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1680,6 +1690,7 @@ export class DshBootstrap {
       });
 
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1689,6 +1700,7 @@ export class DshBootstrap {
       }
 
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1788,6 +1800,7 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
+      await this.shutdownChannelsGracefully();
       await this.hostManager.restart({ repairProfile: options?.repairProfile });
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
@@ -1858,6 +1871,15 @@ export class DshBootstrap {
     }
   }
 
+  private async shutdownChannelsGracefully(): Promise<void> {
+    if (!this.channelsBundleDir || !this.hostManager.isReady()) return;
+    try {
+      await this.channelsBridge.shutdown(2_000);
+    } catch (error) {
+      console.warn('[DshBootstrap] Graceful IM channels shutdown failed:', error);
+    }
+  }
+
   async suspend(): Promise<void> {
     this.lifecycleGeneration += 1;
     this.started = false;
@@ -1873,6 +1895,7 @@ export class DshBootstrap {
     this.runtimeAdapter.stopAllSessions();
     try {
       await this.runtimeAdapter.waitForPendingStops(1_500);
+      await this.shutdownChannelsGracefully();
       await this.hostManager.stop();
       if (typeof writeDshCleanShutdownMarker === 'function') {
         writeDshCleanShutdownMarker(this.cleanShutdownMarkerPath, this.executablePath);
@@ -1900,6 +1923,7 @@ export class DshBootstrap {
     } catch {
       // Best-effort bounded grace window before tearing down host and bridge.
     }
+    await this.shutdownChannelsGracefully();
     this.bridgeWiring.dispose();
     try {
       await this.hostManager.stop();

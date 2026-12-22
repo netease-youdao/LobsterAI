@@ -511,6 +511,9 @@ export class DshImInboundHandler {
 
     const parsedCommand = parseInboundSlashCommand(event);
     if (parsedCommand) {
+      console.debug(
+        `[DshImInbound] Dispatching slash command platform=${platform} instance=${instanceId} command=${parsedCommand.command} messageId=${event.messageId ?? 'none'}`,
+      );
       const store = this.deps.coworkStore;
       if (store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(sourceId) ?? null) === false) {
         console.warn(`[DshImInbound] Command agent access denied platform=${platform} agent=${agentId}`);
@@ -787,7 +790,10 @@ export class DshImInboundHandler {
     replyFooter?: string,
   ): Promise<boolean> {
     try {
-      if (canAccess?.() === false || !canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return false;
+      if (canAccess?.() === false || !canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) {
+        console.warn(`[DshImInbound] Reply suppressed by access check platform=${platform} instance=${instanceId}`);
+        return false;
+      }
       await this.deps.sendReply({
         platform,
         instanceId,

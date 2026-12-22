@@ -6,12 +6,16 @@ import { describe, expect, test, vi } from 'vitest';
 
 import {
   clearDshCleanShutdownMarker,
+  clearDshHostPidRecord,
   findOrphanedDshRuntimes,
   isDshWebCommand,
+  isWindowsDshWebCommand,
   parseProcessTable,
   type ProcessTableRow,
+  readDshHostPidRecord,
   reapOrphanedDshRuntimes,
   writeDshCleanShutdownMarker,
+  writeDshHostPidRecord,
 } from './dshOrphanReaper';
 import { buildDshWebArgs } from './dshRuntime';
 
@@ -205,6 +209,136 @@ describe('reapOrphanedDshRuntimes', () => {
         isAlive: () => false,
       });
       expect(listProcesses).toHaveBeenCalledTimes(2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('matches Windows quoted and unquoted DSH commands while rejecting other executables and plugin CLI runs', () => {
+    const winExec = 'C:\\Users\\Alice\\AppData\\Local\\Programs\\LobsterAI\\LobsterAI.exe';
+    const quotedCmd = `"${winExec}" --expose-internals --max-old-space-size=2048 --require "C:\\Users\\Alice\\AppData\\Roaming\\LobsterAI\\dsh-profile\\win32-app-starting-guard.cjs" "C:\\Users\\Alice\\AppData\\Roaming\\LobsterAI\\dsh-profile\\dsh-launcher\\launch.mjs" --profile lobsterai --no-open --host 127.0.0.1 --port 0`;
+    expect(isWindowsDshWebCommand(quotedCmd, winExec, winExec.toLowerCase())).toBe(true);
+    expect(
+      isWindowsDshWebCommand(
+        'C:/LobsterAI/LobsterAI.exe --expose-internals C:/LobsterAI/dsh-launcher/launch.mjs --profile lobsterai --no-open',
+        'C:\\LobsterAI\\LobsterAI.exe',
+      ),
+    ).toBe(true);
+    expect(
+      isWindowsDshWebCommand(
+        `"${winExec}" --expose-internals "C:\\launch.mjs" plugin --profile lobsterai add foo`,
+        winExec,
+      ),
+    ).toBe(false);
+    expect(isWindowsDshWebCommand(quotedCmd, 'C:\\Other\\LobsterAI.exe', winExec)).toBe(false);
+    expect(isWindowsDshWebCommand('"C:\\Windows\\System32\\notepad.exe"', winExec)).toBe(false);
+    for (const tail of [
+      'fixture.cjs lookalike --profile sample --no-open',
+      'fixture.cjs --profile lobsterai --no-open',
+      'fixture.cjs C:/app/dsh-launcher/launch.mjs --profile lobsterai --no-open',
+      'C:/app/dsh-launcher/launch.mjs --profile sample --no-open',
+      'C:/app/dsh-launcher/launch.mjs --profile lobsterai --no-open --host 0.0.0.0 --port 0',
+    ]) {
+      expect(isWindowsDshWebCommand(`"${winExec}" --expose-internals ${tail}`, winExec, winExec)).toBe(false);
+    }
+  });
+
+  test('checks the tracked home, fallback entry and creation time before terminating a Windows host', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), '中文 用户-'));
+    const pidFilePath = path.join(dir, 'dsh-host.pid.json');
+    const executablePath = 'C:/程序 目录/Electron.exe';
+    const runtimeDir = 'C:/程序 目录/resources/app.asar/dsh-runtime';
+    const entry = path.win32.join(dir, 'dsh-launcher', 'launch.mjs');
+    const command = (script: string) => `"${executablePath}" --expose-internals --max-old-space-size=2048 "${script}" --profile lobsterai-base-0123456789abcdef --no-open --host 127.0.0.1 --port 0`;
+    try {
+      const sendSignal = vi.fn();
+      const run = async (script: string, offsetMs: number) => {
+        writeDshHostPidRecord(pidFilePath, 2345, executablePath);
+        const createdAt = readDshHostPidRecord(pidFilePath)!.startedAt + offsetMs;
+        return reapOrphanedDshRuntimes({
+          platform: 'win32', pidFilePath, executablePath, runtimeDir, sendSignal,
+          isAlive: () => !sendSignal.mock.calls.length,
+          inspectWindowsProcess: async () => ({ executablePath, commandLine: command(script), createdAt }),
+        });
+      };
+      expect(await run('C:/other/dsh-launcher/launch.mjs', -5)).toBe(0);
+      expect(await run('C:/other/lib/bin.js', -5)).toBe(0);
+      expect(await run(entry, 5_000)).toBe(0);
+      expect(await run(entry.replace('中文', '\uFFFD'), -5)).toBe(0);
+      expect(fs.existsSync(pidFilePath)).toBe(true);
+      expect(sendSignal).not.toHaveBeenCalled();
+      expect(await run(entry, -5)).toBe(1);
+      expect(sendSignal).toHaveBeenCalledWith(2345, 'SIGTERM');
+      sendSignal.mockClear();
+      expect(await run(`${runtimeDir}/lib/bin.js`, -5)).toBe(1);
+      expect(sendSignal).toHaveBeenCalledWith(2345, 'SIGTERM');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('tracks and reaps verified Windows orphaned DSH runtime by PID file without harming unrelated PIDs', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-win-pid-'));
+    const pidFilePath = path.join(dir, 'dsh-host.pid.json');
+    const winExec = 'C:\\Users\\Alice\\AppData\\Local\\Programs\\LobsterAI\\LobsterAI.exe';
+    const winCmd = `"${winExec}" --expose-internals "${path.win32.join(dir, 'dsh-launcher', 'launch.mjs')}" --profile lobsterai --no-open --host 127.0.0.1 --port 0`;
+    try {
+      // 1. Expected-PID guard prevents an old child exit from removing a newer child's PID record.
+      writeDshHostPidRecord(pidFilePath, 2222, winExec);
+      expect(readDshHostPidRecord(pidFilePath)?.pid).toBe(2222);
+      clearDshHostPidRecord(pidFilePath, 1111);
+      expect(readDshHostPidRecord(pidFilePath)?.pid).toBe(2222);
+
+      // 2. Live verified Windows orphan is terminated and its PID file cleared.
+      const alive = new Set([2222]);
+      const signals: Array<[number, NodeJS.Signals]> = [];
+      const reaped = await reapOrphanedDshRuntimes({
+        platform: 'win32',
+        executablePath: winExec,
+        pidFilePath,
+        isAlive: (pid) => alive.has(pid),
+        sendSignal: (pid, signal) => {
+          signals.push([pid, signal]);
+          alive.delete(pid);
+        },
+        inspectWindowsProcess: async () => ({ executablePath: winExec, commandLine: winCmd, createdAt: Date.now() - 500 }),
+      });
+      expect(reaped).toBe(1);
+      expect(signals).toEqual([[2222, 'SIGTERM']]);
+      expect(fs.existsSync(pidFilePath)).toBe(false);
+
+      // 3. Reused PID owned by another app is NOT killed, and stale PID file is cleaned up.
+      writeDshHostPidRecord(pidFilePath, 3333, winExec);
+      const reusedSignals: Array<[number, NodeJS.Signals]> = [];
+      const reusedReaped = await reapOrphanedDshRuntimes({
+        platform: 'win32',
+        executablePath: winExec,
+        pidFilePath,
+        isAlive: () => true,
+        sendSignal: (pid, signal) => reusedSignals.push([pid, signal]),
+        inspectWindowsProcess: async () => ({
+          executablePath: 'C:\\Windows\\System32\\notepad.exe',
+          commandLine: '"C:\\Windows\\System32\\notepad.exe"',
+          createdAt: Date.now() - 500,
+        }),
+      });
+      expect(reusedReaped).toBe(0);
+      expect(reusedSignals).toEqual([]);
+      expect(fs.existsSync(pidFilePath)).toBe(false);
+
+      // 4. Already-exited PID clears stale file without spawning process inspection.
+      writeDshHostPidRecord(pidFilePath, 4444, winExec);
+      const inspectNeverCalled = vi.fn(async () => null);
+      const deadReaped = await reapOrphanedDshRuntimes({
+        platform: 'win32',
+        executablePath: winExec,
+        pidFilePath,
+        isAlive: () => false,
+        inspectWindowsProcess: inspectNeverCalled,
+      });
+      expect(deadReaped).toBe(0);
+      expect(inspectNeverCalled).not.toHaveBeenCalled();
+      expect(fs.existsSync(pidFilePath)).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

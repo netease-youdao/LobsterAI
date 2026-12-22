@@ -164,6 +164,33 @@ export function stompFrame(command, headers = {}) {
   return [command, ...Object.entries(headers).map(([k, v]) => k + ':' + v), '', '\0'].join('\n');
 }
 
+export function parseStompFrame(rawFrame) {
+  const normalized = rawFrame.replace(/\r\n/g, '\n');
+  const splitAt = normalized.indexOf('\n\n');
+  const headerSection = splitAt >= 0 ? normalized.slice(0, splitAt) : normalized;
+  const body = splitAt >= 0 ? normalized.slice(splitAt + 2) : '';
+  const lines = headerSection.split('\n');
+  const command = lines[0] || '';
+  const headers = {};
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    if (!(key in headers)) {
+      headers[key] = line.slice(colon + 1).trim();
+    }
+  }
+  return { command, headers, body };
+}
+
+export function parseStompServerHeartbeatMs(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return 0;
+  const [sxRaw] = headerValue.split(',');
+  const sx = Number(sxRaw?.trim());
+  return Number.isFinite(sx) && sx > 0 ? sx : 0;
+}
+
 export function decryptPopoEvent(ciphertext, key) {
   const bytes = Buffer.from(key);
   if (bytes.length !== 32) throw new Error('Invalid POPO AES key length');
