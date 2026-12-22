@@ -1,7 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BaseChannelDriver, ReplyPhase } from './base-driver.mjs';
-import { downloadFileAttachment, fetchBinaryWithLimit } from './media-utils.mjs';
+import {
+  detectImageMime,
+  downloadFileAttachment,
+  fetchBinaryWithLimit,
+  isImageAttachment,
+  sniffImageMime,
+} from './media-utils.mjs';
 import { PopoApi, popoMessage, readMercuryEvent, stompFrame } from './popo-protocol.mjs';
 import { listenPopoWebhook } from './popo-webhook.mjs';
 
@@ -135,6 +141,22 @@ export class PopoChannelDriver extends BaseChannelDriver {
     });
   }
 
+  async downloadPopoFile(file, signal) {
+    if (file.downloadUrl) {
+      try {
+        return await fetchBinaryWithLimit(file.downloadUrl, { signal, allowEmpty: true });
+      } catch (err) {
+        if (signal.aborted || !file.fileId) throw err;
+        console.warn(
+          '[POPO] Direct attachment download failed, falling back to fileId API:',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    if (!file.fileId) throw new Error('POPO file attachment missing downloadUrl and fileId');
+    return this.api.downloadFile(file.fileId);
+  }
+
   async handleEvent(event) {
     const msg = popoMessage(event, this.robotUid);
     if (!msg || !this.abortController || this.abortController.signal.aborted) return;
@@ -158,7 +180,7 @@ export class PopoChannelDriver extends BaseChannelDriver {
     } else if (policy !== 'open' && !(policy === 'allowlist' && allowed) && !(policy === 'pairing' && allowed)) {
       return;
     }
-    const { files = [], audio, mentionUids, ...message } = msg;
+    const { files = [], images = [], audio, mentionUids, ...message } = msg;
     const attachments = [];
     if (audio) {
       if (audio.url) {
@@ -176,7 +198,32 @@ export class PopoChannelDriver extends BaseChannelDriver {
       }
     }
     for (const file of files) {
-      attachments.push(await downloadFileAttachment(file.name, () => this.api.downloadFile(file.fileId)));
+      attachments.push(await downloadFileAttachment(file.name, () => this.downloadPopoFile(file, signal)));
+    }
+    const failedImageUrls = [];
+    for (const [index, image] of images.entries()) {
+      try {
+        const { buffer, contentType } = await fetchBinaryWithLimit(image.url, { signal });
+        if (!sniffImageMime(buffer) && !isImageAttachment(contentType, image.url)) {
+          throw new Error(`Unexpected inline image content-type (${contentType || 'unknown'})`);
+        }
+        const { mimeType, ext } = detectImageMime(buffer, contentType);
+        attachments.push({
+          kind: 'image',
+          mimeType,
+          dataBase64: buffer.toString('base64'),
+          sizeBytes: buffer.byteLength,
+          name: `popo-image-${index + 1}.${ext}`,
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        console.warn('[POPO] Inline image download failed:', err instanceof Error ? err.message : String(err));
+        failedImageUrls.push(image.url);
+      }
+    }
+    if (failedImageUrls.length) {
+      const fallback = failedImageUrls.map(url => `[img]${url}[/img]`).join('\n');
+      message.text = message.text ? `${fallback}\n${message.text}` : fallback;
     }
     if (signal.aborted) return;
     await this.onInbound({ ...message,
