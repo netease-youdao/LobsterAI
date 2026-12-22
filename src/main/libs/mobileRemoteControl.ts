@@ -29,6 +29,7 @@ import {
 import { listRemoteInputModels } from '../remote/remoteInputModels';
 import { RemoteModelCatalog } from '../remote/remoteModelCatalog';
 import { remoteNetworkTransport } from '../remote/remoteNetworkTransport';
+import { backUpActiveOsCryptKey } from '../remote/remoteOsCryptKeyBackupLifecycle';
 import { profileCipher } from '../remote/remoteProfileCipher';
 import { RemoteRegistrationIdentityStore } from '../remote/remoteRegistrationIdentity';
 import { RemoteSecurityCoordinator } from '../remote/remoteSecurityCoordinator';
@@ -99,10 +100,15 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     const namespace = remoteStore.get<string>(RemoteHistoryRestore.NamespaceKey);
     const rawUserData = app.getPath('userData');
     const identityRoot = remoteIdentityRoot(app.getPath('appData'), namespace);
-    const cipher = profileCipher(identityDirectory(identityRoot, rawUserData), safeStorage);
+    const activeIdentityDir = identityDirectory(identityRoot, rawUserData);
+    const cipher = profileCipher(activeIdentityDir, safeStorage);
     const identity = loadRemoteIdentity(identityRoot, rawUserData, cipher, !hasIdentityEvidence(remoteStore));
     stage = RemoteInitializationStage.Fence;
     const fence = createRemoteDatabaseFence(identityRoot, rawUserData, cipher, identity);
+    if (process.platform === 'win32') {
+      try { backUpActiveOsCryptKey(activeIdentityDir, rawUserData); }
+      catch { /* Best-effort key ring backup cannot block normal remote initialization. */ }
+    }
     const canonicalUserData = fs.realpathSync(rawUserData);
     stage = RemoteInitializationStage.SecurityJournal;
     const profile = crypto.createHash('sha256').update(canonicalUserData).digest('hex');

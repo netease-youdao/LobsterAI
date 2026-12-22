@@ -1,5 +1,5 @@
 import { RemoteInitializationFailure } from '../../shared/remote/constants';
-import { RemoteIdentityError } from './installationIdentity';
+import { RemoteIdentityError, type RemoteIdentityErrorReason } from './installationIdentity';
 
 type Failure = typeof RemoteInitializationFailure[keyof typeof RemoteInitializationFailure];
 const AUTOMATIC_RETRY_MS = 30_000;
@@ -24,6 +24,7 @@ export interface RemoteInitializationDiagnostic {
   stage?: RemoteInitializationStage;
   errorType: string;
   errorCode?: string;
+  reason?: RemoteIdentityErrorReason;
 }
 
 const ALLOWED_ERROR_TYPES = new Set([
@@ -65,7 +66,10 @@ export class RemoteInitializationStageError extends Error {
 }
 
 export class RemoteInitializationError extends Error {
-  constructor(readonly failure: Failure) { super(failure); this.name = 'RemoteInitializationError'; }
+  constructor(readonly failure: Failure, readonly diagnosticReason?: RemoteIdentityErrorReason) {
+    super(failure);
+    this.name = 'RemoteInitializationError';
+  }
 }
 
 interface Dependencies {
@@ -91,7 +95,10 @@ export class RemoteInitializationRecovery {
   ensure(manual = false): void { this.attempt(manual, false); }
 
   retryRecovered(): void {
-    if (this.currentFailure === RemoteInitializationFailure.IdentityUnreadable) this.lastAttemptAt = -Infinity;
+    if (this.currentFailure === RemoteInitializationFailure.IdentityUnreadable
+      || this.currentFailure === RemoteInitializationFailure.IdentityInvalid) {
+      this.lastAttemptAt = -Infinity;
+    }
     this.ensure(true);
   }
 
@@ -118,9 +125,14 @@ export class RemoteInitializationRecovery {
       this.currentFailure = underlying instanceof RemoteIdentityError || underlying instanceof RemoteInitializationError
         ? underlying.failure : RemoteInitializationFailure.DependencyUnavailable;
       // Do not forward raw exceptions, paths, decrypted JSON or native cipher messages.
+      const identityReason = (underlying instanceof RemoteIdentityError || underlying instanceof RemoteInitializationError)
+        ? underlying.diagnosticReason
+        : undefined;
       const diagnostic = this.currentFailure === RemoteInitializationFailure.DependencyUnavailable
         ? classifyRemoteInitializationDiagnostic(underlying, stage)
-        : undefined;
+        : identityReason
+          ? { ...(stage ? { stage } : {}), errorType: underlying instanceof Error ? underlying.name : 'Error', reason: identityReason }
+          : undefined;
       if (previous !== this.currentFailure) this.report(this.currentFailure, diagnostic);
       this.schedule();
       throw new RemoteInitializationError(this.currentFailure);

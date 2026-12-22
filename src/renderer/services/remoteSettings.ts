@@ -23,6 +23,9 @@ const sameIdentity = (left: SettingsIdentity, right: SettingsIdentity): boolean 
 );
 
 const confirmsChanges = (state: RemoteSettingsState, changes: RemoteConfigureRequest): boolean => {
+  if (changes.resetIdentity) {
+    return !state.initializationFailure && !state.accountTransitionPending && (state.cloudSyncEnabled ?? state.enabled) === true;
+  }
   if ((state.initializationFailure || state.accountTransitionPending) && (changes.enabled || changes.cloudSyncEnabled || changes.remoteControlEnabled)) return false;
   if ((changes.enabled === false || changes.cloudSyncEnabled === false) && state.localDisableUnsaved) return false;
   const fields = ['enabled', 'cloudSyncEnabled', 'remoteControlEnabled', 'keepAwakeEnabled', 'name'] as const;
@@ -160,9 +163,10 @@ export class RemoteSettingsService {
     try { interactionId = crypto.randomUUID(); } catch { /* Settings remain available without analytics. */ }
     const enabling = changes.enabled === true || changes.cloudSyncEnabled === true || changes.remoteControlEnabled === true;
     const disabling = changes.enabled === false || changes.cloudSyncEnabled === false || changes.remoteControlEnabled === false;
-    const action = changes.retrySessionId || changes.retryFiles ? RemoteTelemetryUiAction.RetryTask : changes.retry ? RemoteTelemetryUiAction.RetryConnection
-      : enabling ? RemoteTelemetryUiAction.Enable : disabling ? RemoteTelemetryUiAction.Disable
-        : changes.keepAwakeEnabled !== undefined ? RemoteTelemetryUiAction.KeepAwake : RemoteTelemetryUiAction.Configure;
+    const action = changes.resetIdentity ? RemoteTelemetryUiAction.ResetIdentity
+      : changes.retrySessionId || changes.retryFiles ? RemoteTelemetryUiAction.RetryTask : changes.retry ? RemoteTelemetryUiAction.RetryConnection
+        : enabling ? RemoteTelemetryUiAction.Enable : disabling ? RemoteTelemetryUiAction.Disable
+          : changes.keepAwakeEnabled !== undefined ? RemoteTelemetryUiAction.KeepAwake : RemoteTelemetryUiAction.Configure;
     this.telemetry(RemoteTelemetryUiSurface.Settings, action, RemoteTelemetryUiStage.Click, interactionId, undefined, initial.accountEpoch);
     this.submitting = true;
     this.update({ busy: true, error: null });
@@ -187,6 +191,12 @@ export class RemoteSettingsService {
       }
       if (error instanceof Error && error.message.includes(RemoteSettingsError.AccountNotReady)) {
         this.update({ error: RemoteSettingsError.AccountNotReady });
+        return false;
+      }
+      const resetError = error instanceof Error && [RemoteSettingsError.ActiveWorkloads, RemoteSettingsError.IdentityProbeIncomplete]
+        .find(reason => error.message.includes(reason));
+      if (resetError) {
+        this.update({ error: resetError });
         return false;
       }
       return await this.reconcile(initial, changes, generation);
@@ -264,7 +274,9 @@ export class RemoteSettingsService {
       }
       this.accept(current);
       const confirmed = this.snapshot.state !== null && confirmsChanges(this.snapshot.state, changes);
-      this.update({ error: confirmed ? null : 'remoteSaveFailed' });
+      const hasInitializationFailure = Boolean(this.snapshot.state?.initializationFailure);
+      const isEnableAttempt = Boolean(changes.enabled || changes.cloudSyncEnabled || changes.remoteControlEnabled);
+      this.update({ error: confirmed || (hasInitializationFailure && isEnableAttempt) ? null : 'remoteSaveFailed' });
       return confirmed;
     } catch {
       if (generation === this.generation) {

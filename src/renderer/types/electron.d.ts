@@ -327,6 +327,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  readOnlyHistory?: boolean;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
