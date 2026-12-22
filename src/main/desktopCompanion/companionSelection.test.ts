@@ -60,7 +60,7 @@ class FakeWindow extends EventEmitter {
   showInactive() { this.visible = true; }
   hide() { this.visible = false; }
   focus() {}
-  destroy() { this.destroyed = true; }
+  destroy() { this.destroyed = true; this.emit('closed'); }
 }
 
 let preferences = { ...DEFAULT_DESKTOP_COMPANION_PREFERENCES, enabled: true };
@@ -980,6 +980,30 @@ describe('selection analytics', () => {
       });
       expect(misses()).toEqual([]);
     });
+
+    test('releases an idle toolbar on Windows and cancels release before the next reveal', () => onPlatform('win32', () => {
+      const controller = create({ createWindow: () => {
+        win = new FakeWindow();
+        return win as never;
+      } });
+      select('first', 'notepad.exe');
+      const first = win;
+      controller.hide();
+      vi.advanceTimersByTime(59_999);
+      select('reopened', 'notepad.exe');
+      vi.advanceTimersByTime(1);
+      expect(first.destroyed).toBe(false);
+      expect(win).toBe(first);
+      controller.hide();
+      vi.advanceTimersByTime(60_000);
+      expect(first.destroyed).toBe(true);
+      expect(controller.browserWindow).toBeNull();
+      select('new', 'notepad.exe');
+      expect(win).not.toBe(first);
+      controller.setContentSize({ width: 420, height: 80 });
+      expect(win.visible).toBe(true);
+      controller.dispose();
+    }));
 
     test('defers cold lazy window reveal until measured and exposes currentSelection for pull-on-mount', () => {
       const controller = create();

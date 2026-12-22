@@ -22,8 +22,7 @@ if (isMainThread) {
       );
       const msgBuf = Buffer.alloc(64);
       peekMessageW(msgBuf, null, 0, 0, 0);
-      postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0);
-      getMessageW(msgBuf, null, 0, 0);
+      if (postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0)) getMessageW(msgBuf, null, 0, 0);
     } catch {
       // Fail silently; never block worker startup.
     }

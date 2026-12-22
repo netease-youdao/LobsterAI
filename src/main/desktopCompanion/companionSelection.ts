@@ -46,6 +46,7 @@ import {
 } from '../../shared/desktopCompanion/selectionActions';
 import type { CompanionAnalytics } from './companionAnalytics';
 import { isCompanionTextTooLarge } from './companionClipboard';
+import { releaseIdleCompanionWindow } from './companionWindow';
 import type { CompanionQuickAnswerService } from './quickAnswerService';
 import { type SelectionGesture, SelectionGestureTracker } from './selectionGesture';
 import { isScreenshotApp, SelectionKeyEffect, selectionKeyEffect,type SelectionKeyEvent } from './selectionKeys';
@@ -260,6 +261,7 @@ export class CompanionSelectionController {
   private hook: SelectionHookLike | null = null;
   private running = false;
   private window: BrowserWindow | null = null;
+  private idleTimer?: NodeJS.Timeout;
   private windowMeasured = false;
   private selection: DesktopCompanionSelection | null = null;
   private anchor: CompanionSelectionAnchor | null = null;
@@ -515,6 +517,7 @@ export class CompanionSelectionController {
       this.quickAnswer.abortOwnedBy(win.webContents.id);
       win.hide();
       win.setFocusable(false);
+      this.idleTimer = releaseIdleCompanionWindow(win);
     }
     this.sendSelection();
   }
@@ -615,11 +618,13 @@ export class CompanionSelectionController {
   }
 
   private ensureWindow(): BrowserWindow {
+    clearTimeout(this.idleTimer);
     if (this.window && !this.window.isDestroyed()) return this.window;
     const win = this.host.createWindow(DesktopCompanionSurface.Selection, false);
     this.windowMeasured = false;
     win.on('closed', () => {
       if (this.window === win) {
+        clearTimeout(this.idleTimer);
         this.window = null;
         this.windowMeasured = false;
       }
