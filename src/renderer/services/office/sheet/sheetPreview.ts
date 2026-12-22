@@ -20,7 +20,10 @@ export function getSheetPreviewKey(sessionId: string, filePath: string | undefin
 
 /** Text has already been decoded from the original bytes; binary workbooks retain their own codecs. */
 export function readSheetPreview(XLSX: Pick<typeof import('xlsx'), 'read'>, data: ArrayBuffer | string, fileName: string): WorkBook {
-  return typeof data === 'string'
-    ? XLSX.read(data, { type: 'string', FS: fileName.toLowerCase().endsWith(DelimitedTextExtension.Tsv) ? '\t' : undefined })
-    : XLSX.read(new Uint8Array(data), { type: 'array', cellStyles: true });
+  if (typeof data === 'string') {
+    return XLSX.read(data, { type: 'string', FS: fileName.toLowerCase().endsWith(DelimitedTextExtension.Tsv) ? '\t' : undefined });
+  }
+  // The pinned SheetJS patch exposes the resolved font, rich runs and selected format section.
+  const options = { type: 'array', cellStyles: true, cellDisplay: true, cellHTML: false } as const;
+  return XLSX.read(new Uint8Array(data), options);
 }

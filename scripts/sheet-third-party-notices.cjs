@@ -86,7 +86,26 @@ function collect(directory) {
 }
 
 for (const name of roots) collect(resolveDependency(root, name));
+// This local fallback is shared by the read-only sheet preview and the Excel editor.
+const font = {
+  file: 'LobsterCjkExtB-Regular.woff2',
+  source: 'https://github.com/Losketch/Plangothic-Project/releases/download/V2.9.5795/Plangothic-Web-V2.9.5795.zip',
+  subset: 'PlangothicP1-Regular.woff2, U+20000–U+2A6DF (CJK Extension B), renamed and unhinted',
+  license: 'OFL-1.1',
+  sha256: 'dbd88957c1fdc3e2ec28ee8a3bc08baa6bcd188fce9d0d3acacddf7eeb151da8',
+};
+const fontLicense = fs.readFileSync(path.join(output, 'upstream/Plangothic-OFL.txt'));
+if (hash(fs.readFileSync(path.join(root, 'src/renderer/assets/office-fonts', font.file))) !== font.sha256
+    || hash(fontLicense) !== 'fe4ddef88d2705569740a4b6c59e1a73315e1a55fb0a0d054bd791977681f8cb') {
+  throw new Error('Review the Excel Extension B font and its license before updating the manifest.');
+}
+noticeSections.push({
+  id: font.file,
+  text: [`## ${font.file} — ${font.license}`, font.subset, font.source,
+    'Copyright (c) 2024 by Fitzgerald P. Köeingsegg. All rights reserved.', fontLicense.toString('utf8').trim()].join('\n\n'),
+});
 const manifest = {
+  font,
   scope: 'Excel editor only; not a whole-application license audit',
   roots,
   packages: [...packages.values()].sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version)),
