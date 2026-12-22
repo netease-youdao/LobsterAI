@@ -52,6 +52,11 @@ export function apply(ctx) {
   // its current enabled instances again, including ownership and auth filtering.
   let superseded = false;
   let pending = Promise.resolve();
+  const shutdown = () => {
+    superseded = true;
+    // An in-flight sync can itself be waiting for a driver that needs aborting.
+    return manager.dispose();
+  };
   const ready = notifyElectronBridge({ type: 'channelsReady' }, AbortSignal.timeout(5000)).then(response => {
     if (!superseded && Array.isArray(response?.instances)) {
       pending = manager.syncInstances(response.instances);
@@ -98,6 +103,11 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result });
           }
 
+          case 'shutdown': {
+            await shutdown();
+            return jsonResponse({ ok: true, result: { disposed: true } });
+          }
+
           case 'feishuReplyFeedback': {
             if (!superseded) await ready;
             const result = await manager.replyFeedback({ ...payload, platform: 'feishu', legacyInlineCard: true,
@@ -114,8 +124,9 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result: await manager.replyFeedback(payload) });
 
           case 'send': {
-            if (!superseded) await ready;
             const p = payload && typeof payload === 'object' ? payload : {};
+            // An online bot can receive commands while another is still connecting.
+            if (!superseded && !manager.isConnected(p.platform, p.instanceId)) await ready;
             const result = await manager.send({
               platform: p.platform,
               instanceId: p.instanceId,
@@ -163,9 +174,5 @@ export function apply(ctx) {
     },
   });
 
-  ctx.effect(() => async () => {
-    superseded = true;
-    await pending.catch(() => {});
-    await manager.dispose();
-  }, 'lobster-channels-service cleanup');
+  ctx.effect(() => shutdown, 'lobster-channels-service cleanup');
 }

@@ -4455,7 +4455,9 @@ const getIMGatewayManager = () => {
         const event = parseDshImInboundEvent(payload);
         if (event) {
           bindCoworkRuntimeForwarder();
-          void dshImInboundHandler.enqueue(event);
+          void dshImInboundHandler.enqueue(event).catch((error) => {
+            console.error(`[DshImInbound] Failed to handle inbound event platform=${event.platform}:`, error);
+          });
           return { ok: true, handled: true };
         }
       }

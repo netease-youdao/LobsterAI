@@ -486,4 +486,180 @@ describe('DSH POPO', () => {
       ],
     }));
   });
+
+  test('parses STOMP frame headers and negotiated server heart-beat values', async () => {
+    const { parseStompFrame, parseStompServerHeartbeatMs } = await import(protocolPath);
+    const parsed = parseStompFrame('ERROR\r\nMessage:duplicate session\r\nreceipt-id:r-1\r\n\r\nbody detail');
+    expect(parsed).toEqual({
+      command: 'ERROR',
+      headers: { message: 'duplicate session', 'receipt-id': 'r-1' },
+      body: 'body detail',
+    });
+    expect(parseStompServerHeartbeatMs('10000,10000')).toBe(10_000);
+    expect(parseStompServerHeartbeatMs('0,10000')).toBe(0);
+    expect(parseStompServerHeartbeatMs(undefined)).toBe(0);
+  });
+
+  test('sends STOMP UNSUBSCRIBE and DISCONNECT and awaits matching RECEIPT on graceful stop', async () => {
+    const { PopoChannelDriver } = await import(driverPath);
+    const { stompFrame } = await import(protocolPath);
+    const sentFrames: string[] = [];
+    const close = vi.fn();
+    class Socket {
+      static CLOSING = 2;
+      static OPEN = 1;
+      static current: Socket;
+      readyState = 1;
+      onopen?: () => void;
+      onmessage?: (e: { data: string }) => void;
+      onclose?: (e: { code: number; reason?: string }) => void;
+      close = close;
+      send = vi.fn((frame: string) => {
+        sentFrames.push(frame);
+        if (frame.startsWith('DISCONNECT\n')) {
+          const match = /receipt:([^\n]+)/.exec(frame);
+          if (match) {
+            queueMicrotask(() => {
+              this.onmessage?.({ data: stompFrame('RECEIPT', { 'receipt-id': match[1] }) });
+            });
+          }
+        }
+      });
+      constructor(readonly url: URL) { Socket.current = this; }
+    }
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const data = url.endsWith('/token')
+        ? { accessToken: 'tok', accessExpiredAt: Date.now() + 3600_000 }
+        : { onceToken: 'once', robotUid: 'my-bot' };
+      return Response.json({ errcode: 0, data });
+    }));
+    const logInfo = vi.fn();
+    const logWarn = vi.fn();
+    const driver = new PopoChannelDriver({
+      instanceId: 'graceful',
+      config: account,
+      onInbound: vi.fn(),
+      disconnectGraceMs: 2_000,
+      log: { info: logInfo, warn: logWarn },
+    });
+    const start = driver.start();
+    await vi.waitFor(() => expect(Socket.current).toBeDefined());
+    Socket.current.onopen?.();
+    Socket.current.onmessage?.({ data: stompFrame('CONNECTED', { 'heart-beat': '10000,10000' }) });
+    await start;
+
+    const subscribeFrame = sentFrames.find(f => f.startsWith('SUBSCRIBE\n')) ?? '';
+    const subId = /id:([^\n]+)/.exec(subscribeFrame)?.[1];
+    expect(subId).toBeTruthy();
+
+    await driver.stop();
+    expect(sentFrames.some(f => f.startsWith('UNSUBSCRIBE\n') && f.includes(`id:${subId}`))).toBe(true);
+    expect(sentFrames.some(f => f.startsWith('DISCONNECT\n') && f.includes('receipt:'))).toBe(true);
+    expect(close).toHaveBeenCalledWith(1000, 'shutdown');
+    expect(logInfo).toHaveBeenCalledWith(expect.stringContaining('acked=true'));
+    expect(driver.getStatus().state).toBe('stopped');
+  });
+
+  test.each([false, true])('does not report a RECEIPT on timeout or peer close (peerClose=%s)', async peerClose => {
+    const { PopoChannelDriver } = await import(driverPath);
+    const { stompFrame } = await import(protocolPath);
+    const sentFrames: string[] = [];
+    const close = vi.fn();
+    class Socket {
+      static CLOSING = 2;
+      static OPEN = 1;
+      static current: Socket;
+      readyState = 1;
+      onopen?: () => void;
+      onmessage?: (e: { data: string }) => void;
+      close = close;
+      onclose?: (e: { code: number }) => void;
+      send = vi.fn((frame: string) => {
+        sentFrames.push(frame);
+        if (peerClose && frame.startsWith('DISCONNECT\n')) {
+          queueMicrotask(() => {
+            this.readyState = 3;
+            this.onclose?.({ code: 1000 });
+          });
+        }
+      });
+      constructor(readonly url: URL) { Socket.current = this; }
+    }
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const data = url.endsWith('/token')
+        ? { accessToken: 'tok', accessExpiredAt: Date.now() + 3600_000 }
+        : { onceToken: 'once', robotUid: 'my-bot' };
+      return Response.json({ errcode: 0, data });
+    }));
+    const logInfo = vi.fn();
+    const driver = new PopoChannelDriver({
+      instanceId: 'timeout-stop',
+      config: account,
+      onInbound: vi.fn(),
+      disconnectGraceMs: 30,
+      log: { info: logInfo, warn: vi.fn() },
+    });
+    const start = driver.start();
+    await vi.waitFor(() => expect(Socket.current).toBeDefined());
+    Socket.current.onopen?.();
+    Socket.current.onmessage?.({ data: stompFrame('CONNECTED') });
+    await start;
+
+    await driver.stop();
+    expect(sentFrames.some(f => f.startsWith('UNSUBSCRIBE\n'))).toBe(true);
+    expect(sentFrames.some(f => f.startsWith('DISCONNECT\n'))).toBe(true);
+    expect(close).toHaveBeenCalledTimes(peerClose ? 0 : 1);
+    expect(logInfo).toHaveBeenCalledWith(expect.stringContaining('acked=false'));
+    expect(logInfo).not.toHaveBeenCalledWith(expect.stringContaining('acked=true'));
+  });
+
+  test('reconnects when negotiated STOMP server heart-beat goes silent', async () => {
+    const { PopoChannelDriver } = await import(driverPath);
+    const { stompFrame } = await import(protocolPath);
+    const sockets: Socket[] = [];
+    class Socket {
+      static CLOSING = 2;
+      static OPEN = 1;
+      readyState = 1;
+      onopen?: () => void;
+      onmessage?: (e: { data: string }) => void;
+      close = vi.fn(() => { this.readyState = 3; });
+      send = vi.fn();
+      constructor(readonly url: URL) { sockets.push(this); }
+    }
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const data = url.endsWith('/token')
+        ? { accessToken: 'tok', accessExpiredAt: Date.now() + 3600_000 }
+        : { onceToken: 'once-' + sockets.length, robotUid: 'my-bot' };
+      return Response.json({ errcode: 0, data });
+    }));
+    const logWarn = vi.fn();
+    const driver = new PopoChannelDriver({
+      instanceId: 'hb-timeout',
+      config: account,
+      onInbound: vi.fn(),
+      heartbeatMs: 30,
+      disconnectGraceMs: 10,
+      log: { info: vi.fn(), warn: logWarn },
+    });
+    try {
+      const start = driver.start();
+      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+      sockets[0].onopen?.();
+      sockets[0].onmessage?.({ data: stompFrame('CONNECTED', { 'heart-beat': '30,30' }) });
+      await start;
+
+      // Server stops sending heartbeats -> socket closes and monitorMercury reconnects.
+      await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 2_500 });
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('STOMP server heartbeat timed out'));
+      sockets[1].onopen?.();
+      sockets[1].onmessage?.({ data: stompFrame('CONNECTED', { 'heart-beat': '30,30' }) });
+      expect(driver.getStatus().state).toBe('connected');
+    } finally {
+      await driver.stop();
+    }
+  });
 });

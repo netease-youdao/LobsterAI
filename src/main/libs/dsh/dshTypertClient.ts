@@ -986,6 +986,18 @@ export class DshTypertClient extends EventEmitter {
   }
 
   /**
+   * Send an authenticated JSON POST to an owner-only DSH route (such as
+   * `/api/lobsterai/channels`), reusing peer-cookie renewal on 401.
+   */
+  postAuthenticatedRoute(
+    route: string,
+    body: string,
+    signal?: AbortSignal,
+  ): Promise<DshHttpResponse> {
+    return this.postWithPeer(route, body, signal);
+  }
+
+  /**
    * Open a multiplexed Typert Remote stream on `/api/remote.mux`.
    */
   async *openStream<TItem = unknown>(

@@ -130,13 +130,16 @@ export class BaseChannelDriver {
   async start() {
     if (this.abortController) return;
     this.abortController = new AbortController();
+    const { signal } = this.abortController;
     if (this.logStartup) {
       this.startup = { attempt: ++nextStartupAttempt, since: performance.now(), seen: new Set() };
     }
     this.setState('connecting', null);
     try {
-      await this.connect(this.abortController.signal);
+      await this.connect(signal);
     } catch (error) {
+      // stop() owns the final state once it has cancelled this attempt.
+      if (signal.aborted) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       this.setState('error', msg);
       throw error;
