@@ -3761,7 +3761,6 @@ struct Index {
       this.giftLogin = false; this.awardCredits = ''; this.awardFailed = false; this.giftOwner = conn; this.giftKey = ''; this.giftScope = '';
     }
     if (!conn || workspaceTeamId(conn.owner) || this.giftBusy || !this.pageVisible) { return; }
-    this.giftLoadFailed = false;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
     this.giftBusy = true;
@@ -3771,6 +3770,7 @@ struct Index {
         const scope = next ? JSON.stringify([next.code,next.revision,next.day]) : '';
         if (this.giftScope !== scope || next?.claimed) { this.giftKey = ''; }
         this.giftScope = scope; this.gift = next; this.giftLogin = !!next && !next.authenticated;
+        this.giftLoadFailed = false;
       }
     } catch (e) {
       if (current()) {
@@ -4028,7 +4028,7 @@ struct Index {
                   GridCol() { this.card(item, index) }
                 }, (item: HomeCapability) => item.title)
               }.width('100%')
-              if (!workspaceTeamId(this.businessAccount?.owner) && showsHomeGift(this.gift,this.giftBusy,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
+              if (!workspaceTeamId(this.businessAccount?.owner) && showsHomeGift(this.gift,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
                 HomeGiftBanner({
                   title:this.tr('每日积分礼'),action:this.tr(this.giftClaiming ? '领取中…' : '立即领取'),closeLabel:this.tr('关闭'),
                   large:largeCaseText(this.caseFontScale),loading:this.giftClaiming || (this.giftBusy && !this.gift),
