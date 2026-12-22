@@ -53,6 +53,7 @@ import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
+import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
@@ -1603,8 +1604,11 @@ export class DshHostManager extends EventEmitter {
   private spawnAndWaitForLaunchUrl(
     launchEntryPath: string, childEnv: NodeJS.ProcessEnv, startRequestedAt: number,
   ): Promise<string> {
+    fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
+    const win32CursorGuard = ensureWin32AppStartingGuardScript(this.dshHomeDir);
     const args = [
       ...DSH_NODE_EXEC_ARGV,
+      ...(win32CursorGuard ? ['--require', win32CursorGuard] : []),
       launchEntryPath,
       '--profile',
       this.launchProfile,
@@ -1614,7 +1618,6 @@ export class DshHostManager extends EventEmitter {
       '--port',
       '0',
     ];
-    fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
     if (this.child && !this.child.closed) throw new Error('Previous DSH host is still terminating');
     const requestedAt = performance.now();
     const child = new SupervisedProcess({

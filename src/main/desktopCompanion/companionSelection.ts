@@ -350,7 +350,6 @@ export class CompanionSelectionController {
         this.watchPermission();
       } else {
         this.status = this.startHook() ? CompanionCapability.Ready : CompanionCapability.Unsupported;
-        if (this.status === CompanionCapability.Ready) this.ensureWindow();
       }
     }
     if (previous !== this.status) this.host.publish();

@@ -148,7 +148,8 @@ export class RemoteNetworkTransport {
       let child: NetworkChild;
       const finishDiagnostic = remotePerformance.begin(PerformanceStage.NetworkWorker);
       const options: ForkOptions = { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-        execArgv: [`--max-old-space-size=${Limit.WorkerMemoryMb}`], stdio: ['ignore','ignore','ignore','ipc'], serialization: 'json' };
+        execArgv: [`--max-old-space-size=${Limit.WorkerMemoryMb}`], stdio: ['ignore','ignore','ignore','ipc'], serialization: 'json',
+        windowsHide: true };
       try {
         child = this.spawn ? this.spawn(this.filename, [], options) : new SupervisedProcess({ fork: this.filename, options });
       } catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); telemetry.emit(TelemetryEvent.WorkerExit, { phase: 'starting', reason: 'WORKER_SPAWN_ERROR' }); throw error; }
