@@ -57,10 +57,15 @@ export class SessionDeletionService {
     for (const sessionId of ids) {
       assertCurrentTargets();
       let run = this.store.remote.run(sessionId);
+      const bindingKindFor = (targetRun: typeof run) => targetRun
+        ? classifyPersistedRunBinding(
+          this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
+          targetRun.runId,
+        )
+        : null;
       if (this.reconcileSession && run?.status === RemoteRunStatus.Reconciling
         && this.runtime.isSessionActive?.(sessionId) === false && this.store.remote.get(`runCommand:${sessionId}`) === null
-        && classifyPersistedRunBinding(this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`), run.runId)
-          === LegacyRunClassification.ActiveDshBinding) {
+        && bindingKindFor(run) === LegacyRunClassification.ActiveDshBinding) {
         await this.reconcileSession(sessionId).catch(() => false);
         assertCurrentTargets();
         run = this.store.remote.run(sessionId);
@@ -69,7 +74,14 @@ export class SessionDeletionService {
         }
       }
       if (this.runtime.isSessionActive?.(sessionId) === true || run && !terminal.has(run.status)) {
-        const confirmed = await this.runtime.cancelSessionConfirmed?.(sessionId);
+        const useDesktopStop = Boolean(
+          this.runtime.stopDesktopSession
+          && this.store.remote.get(`runCommand:${sessionId}`) === null
+          && bindingKindFor(run) === LegacyRunClassification.ActiveDshBinding,
+        );
+        const confirmed = useDesktopStop
+          ? await this.runtime.stopDesktopSession!(sessionId, assertCurrentTargets)
+          : await this.runtime.cancelSessionConfirmed?.(sessionId);
         // A stop response must not mutate a replaced run or a later account generation.
         assertCurrentTargets();
         const currentRun = this.store.remote.run(sessionId);
@@ -77,12 +89,7 @@ export class SessionDeletionService {
           // A retired pre-DSH OpenClaw reconciling run cannot be queried or stopped on DSH.
           // When not active in this runtime, allow user-initiated deletion without forging a
           // synthetic Cancelled status on the historical run record.
-          const bindingKind = currentRun
-            ? classifyPersistedRunBinding(
-              this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
-              currentRun.runId,
-            )
-            : null;
+          const bindingKind = bindingKindFor(currentRun);
           const retiredOpenClaw = Boolean(
             this.runtime.isSessionActive?.(sessionId) !== true
             && currentRun?.status === RemoteRunStatus.Reconciling

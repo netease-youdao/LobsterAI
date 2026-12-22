@@ -289,6 +289,8 @@ export class DshRemoteTurnEvidence {
         repairInterrupted = false;
         if (await client.callOps<boolean>(DshOpsAction.RepairInterruptedRemoteTurn, {
           sessionId: binding.sessionKey, requestId: binding.runId,
+          ...(binding.localSteerIds?.length && store?.get(`runCommand:${sessionId}`) === null
+            ? { localSteerIds: binding.localSteerIds } : {}),
         }, AbortSignal.timeout(4_000), beforeApply) === true) {
           beforeApply();
           continue; // Re-read the committed native terminal and replay through the normal cursor.

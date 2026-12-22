@@ -16,6 +16,7 @@ type End = typeof terminal[number];
 type Intent = { requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
 type Status = SteerEvidence & { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
   accepted?: boolean; canFinalizeChildren?: boolean; idleChildrenConfirmed?: boolean; childDiscardConfirmed?: boolean;
+  mayRepairInterruptedTurn?: boolean;
   pendingItem?: string; activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
 
@@ -254,10 +255,24 @@ export class DshDesktopStop {
       observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
       let attemptedTurn = observation.canCancel === false ? undefined : observation.turn;
       let attemptedFinalization = false;
-      if (observation.status === DshRemoteTurnStatus.Unknown
+      let attemptedRepair = false;
+      if ((observation.status === DshRemoteTurnStatus.Unknown && observation.mayRepairInterruptedTurn !== true)
         || (observation.status === DshRemoteTurnStatus.Running && observation.canCancel === false)) report(false);
       for (;;) {
         check();
+        if (!attemptedRepair && observation.status === DshRemoteTurnStatus.Unknown && observation.mayRepairInterruptedTurn === true) {
+          attemptedRepair = true;
+          const repaired = await client.callOps<boolean>(DshOpsAction.RepairInterruptedRemoteTurn, {
+            sessionId: intent.nativeId, requestId: intent.requestId,
+            ...(params.localSteerIds?.length ? { localSteerIds: params.localSteerIds } : {}),
+          }, signal, check);
+          check();
+          if (repaired === true) {
+            observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
+            continue;
+          }
+          report(false);
+        }
         const discard = observation.canFinalizeChildren === true && observation.status === DshRemoteTurnStatus.Running;
         if (discard || observation.status === DshRemoteTurnStatus.Unknown && isIdleChildCandidate(observation)) {
           const turn = observation.turn;
@@ -335,9 +350,11 @@ export class DshDesktopStop {
           }
           this.deps.runSessionTransaction(() => {
             check();
+            const clearPendingRunStop = confirmingInput || confirmingChildren
+              || (attemptedRepair && canConfirmDesktopRecovery(store, id, intent.runId, intent.route));
             this.deps.settle(id, intent.requestId, observation.status as End);
             store.remove(prefix + id);
-            if (confirmingInput || confirmingChildren) store.remove('pendingRunStop:' + id);
+            if (clearPendingRunStop) store.remove('pendingRunStop:' + id);
           });
           return true;
         }
