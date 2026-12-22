@@ -389,4 +389,61 @@ describe('executeDshScheduledTask', () => {
       deliveryStatus: RunDeliveryStatus.NotRequested,
     });
   });
+
+  test('injects IM delivery guidance and sends proactive message for non-POPO announce tasks', async () => {
+    const runtime = new Runtime();
+    runtime.startSession.mockImplementation(async (sessionId: string) => {
+      queueMicrotask(() => runtime.emit('complete', sessionId));
+    });
+    const sendProactiveMessage = vi.fn(async () => ({ delivered: true }));
+    const task = makeTask({
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'feishu',
+        accountId: 'feishu-bot-uuid',
+        to: 'oc_TopicGroup#__feishu_reply_to=om_Root1&__feishu_thread_id=omt_Thread1',
+      },
+    });
+
+    const result = await executeDshScheduledTask(
+      {
+        hostManager: { isReady: () => true, start: vi.fn(async () => undefined) },
+        runtimeAdapter: runtime,
+        coworkStore: {
+          prepareScheduledTaskSession: () => 'cw-feishu-sched-1',
+          getScheduledRunSummary: () => '今日早报内容',
+        },
+        getDefaultCwd: () => '/tmp/ops',
+        channelsBundleDir: '/tmp/channels',
+        channelsBridge: { sendProactiveMessage },
+      },
+      task,
+      new AbortController().signal,
+      'run-feishu-1',
+    );
+
+    expect(runtime.startSession).toHaveBeenCalledWith(
+      'cw-feishu-sched-1',
+      'Check status',
+      expect.objectContaining({
+        agentId: 'agent-ops',
+        autoApprove: true,
+        requestId: 'run-feishu-1',
+        imDeliveryInstruction: expect.stringContaining('feishu'),
+      }),
+    );
+    expect(sendProactiveMessage).toHaveBeenCalledWith({
+      platform: 'feishu',
+      instanceId: 'feishu-bot-uuid',
+      chatId: 'oc_TopicGroup#__feishu_reply_to=om_Root1&__feishu_thread_id=omt_Thread1',
+      text: '今日早报内容',
+      workspaceRoot: '/tmp/ops',
+    });
+    expect(result).toEqual({
+      sessionId: 'cw-feishu-sched-1',
+      summary: '今日早报内容',
+      deliveryStatus: RunDeliveryStatus.Delivered,
+      deliveryError: null,
+    });
+  });
 });

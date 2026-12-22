@@ -50,7 +50,7 @@ class FakeWindow extends EventEmitter {
   destroyed = false;
   focusable = false;
   bounds = { x: 0, y: 0, width: 0, height: 0 };
-  webContents = Object.assign(new EventEmitter(), { id: 77, send: vi.fn() });
+  webContents = Object.assign(new EventEmitter(), { id: 77, send: vi.fn(), isLoading: vi.fn(() => false) });
   isDestroyed() { return this.destroyed; }
   isVisible() { return this.visible; }
   getBounds() { return this.bounds; }
@@ -979,6 +979,18 @@ describe('selection analytics', () => {
         FakeHook.last!.emit('mouse-up', { x: win.bounds.x + PAD + 60, y: win.bounds.y + PAD + 10, button: 0 });
       });
       expect(misses()).toEqual([]);
+    });
+
+    test('defers cold lazy window reveal until measured and exposes currentSelection for pull-on-mount', () => {
+      const controller = create();
+      win.webContents.isLoading.mockReturnValue(true);
+      select('first cold selection', 'notepad.exe');
+      expect(controller.currentSelection).toMatchObject({ text: 'first cold selection', appId: 'notepad.exe' });
+      vi.advanceTimersByTime(200);
+      expect(win.visible).toBe(false);
+      controller.setContentSize({ width: 420, height: 80 });
+      expect(win.visible).toBe(true);
+      controller.dispose();
     });
   });
 });

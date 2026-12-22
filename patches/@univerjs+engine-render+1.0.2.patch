@@ -1,8 +1,19 @@
 diff --git a/node_modules/@univerjs/engine-render/lib/cjs/index.js b/node_modules/@univerjs/engine-render/lib/cjs/index.js
-index 255f64d..df3cbab 100644
+index 255f64d..c370e17 100644
 --- a/node_modules/@univerjs/engine-render/lib/cjs/index.js
 +++ b/node_modules/@univerjs/engine-render/lib/cjs/index.js
-@@ -25749,10 +25749,30 @@ function getShrinkToFitScale(contentWidth, availableWidth, fontSize) {
+@@ -12069,4 +12069,10 @@
+ 			}
+ 			if (isMandatoryBreak) {
++				// An empty paragraph still consumes one line of the cell's font.
++				if (!currentLine.height) {
++					const metrics = FontCache.getMeasureText("A", this._fontStyle);
++					currentLine.height = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent;
++					currentLine.baseline = metrics.fontBoundingBoxAscent;
++				}
+ 				this._lines.push(currentLine);
+ 				totalHeight += currentLine.height;
+@@ -25749,10 +25755,30 @@ function getShrinkToFitScale(contentWidth, availableWidth, fontSize) {
  	if (contentWidth <= availableWidth || contentWidth <= 0 || availableWidth <= 0 || fontSize <= 0) return 1;
  	return Math.max(1 / fontSize, availableWidth / contentWidth);
  }
@@ -34,10 +45,21 @@ index 255f64d..df3cbab 100644
  	for (let decimalPlaces = 0; decimalPlaces < GENERAL_NUMBER_MAX_SIGNIFICANT_DIGITS; decimalPlaces++) {
  		const pattern = decimalPlaces === 0 ? "0E+00" : `0.${"#".repeat(decimalPlaces)}E+00`;
 diff --git a/node_modules/@univerjs/engine-render/lib/es/index.js b/node_modules/@univerjs/engine-render/lib/es/index.js
-index 04f7bc0..7b396e1 100644
+index 04f7bc0..9f65777 100644
 --- a/node_modules/@univerjs/engine-render/lib/es/index.js
 +++ b/node_modules/@univerjs/engine-render/lib/es/index.js
-@@ -25748,10 +25748,30 @@ function getShrinkToFitScale(contentWidth, availableWidth, fontSize) {
+@@ -12068,4 +12068,10 @@
+ 			}
+ 			if (isMandatoryBreak) {
++				// An empty paragraph still consumes one line of the cell's font.
++				if (!currentLine.height) {
++					const metrics = FontCache.getMeasureText("A", this._fontStyle);
++					currentLine.height = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent;
++					currentLine.baseline = metrics.fontBoundingBoxAscent;
++				}
+ 				this._lines.push(currentLine);
+ 				totalHeight += currentLine.height;
+@@ -25748,10 +25754,30 @@ function getShrinkToFitScale(contentWidth, availableWidth, fontSize) {
  	if (contentWidth <= availableWidth || contentWidth <= 0 || availableWidth <= 0 || fontSize <= 0) return 1;
  	return Math.max(1 / fontSize, availableWidth / contentWidth);
  }
@@ -69,10 +91,21 @@ index 04f7bc0..7b396e1 100644
  	for (let decimalPlaces = 0; decimalPlaces < GENERAL_NUMBER_MAX_SIGNIFICANT_DIGITS; decimalPlaces++) {
  		const pattern = decimalPlaces === 0 ? "0E+00" : `0.${"#".repeat(decimalPlaces)}E+00`;
 diff --git a/node_modules/@univerjs/engine-render/lib/index.js b/node_modules/@univerjs/engine-render/lib/index.js
-index 04f7bc0..7b396e1 100644
+index 04f7bc0..9f65777 100644
 --- a/node_modules/@univerjs/engine-render/lib/index.js
 +++ b/node_modules/@univerjs/engine-render/lib/index.js
-@@ -25748,10 +25748,30 @@ function getShrinkToFitScale(contentWidth, availableWidth, fontSize) {
+@@ -12068,4 +12068,10 @@
+ 			}
+ 			if (isMandatoryBreak) {
++				// An empty paragraph still consumes one line of the cell's font.
++				if (!currentLine.height) {
++					const metrics = FontCache.getMeasureText("A", this._fontStyle);
++					currentLine.height = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent;
++					currentLine.baseline = metrics.fontBoundingBoxAscent;
++				}
+ 				this._lines.push(currentLine);
+ 				totalHeight += currentLine.height;
+@@ -25748,10 +25754,30 @@ function getShrinkToFitScale(contentWidth, availableWidth, fontSize) {
  	if (contentWidth <= availableWidth || contentWidth <= 0 || availableWidth <= 0 || fontSize <= 0) return 1;
  	return Math.max(1 / fontSize, availableWidth / contentWidth);
  }

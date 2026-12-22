@@ -108,7 +108,15 @@ export function useArtifactSelectedTextAction(options: {
     const startElement = nodeToElement(range.startContainer);
     const endElement = nodeToElement(range.endContainer);
     const text = selection.toString().trim();
-    if (!text || !startElement || !endElement || !container.contains(startElement) || !container.contains(endElement)) {
+    if (
+      !text
+      || !startElement
+      || !endElement
+      || !container.contains(startElement)
+      || !container.contains(endElement)
+      || startElement.closest('[data-md-editor-toolbar]')
+      || endElement.closest('[data-md-editor-toolbar]')
+    ) {
       closeSelectedTextAction();
       return;
     }
@@ -145,6 +153,10 @@ export function useArtifactSelectedTextAction(options: {
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (target instanceof Element && target.closest('[data-cowork-selected-text-action]')) {
+        return;
+      }
+      if (target instanceof Element && target.closest('[data-md-editor-toolbar]')) {
+        closeSelectedTextAction({ clearSelection: false, suppressNextMouseUp: true });
         return;
       }
       closeSelectedTextAction({ clearSelection: true, suppressNextMouseUp: true });

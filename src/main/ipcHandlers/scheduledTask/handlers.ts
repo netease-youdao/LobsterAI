@@ -83,6 +83,7 @@ function normalizeImAnnounceDeliveryTo(
   }
   const parsed = parseImConversationId(rawTo);
   if (platform === RetainedImPlatform.Telegram && parseTelegramGroupTopic(parsed.peerId)) return parsed.peerId;
+  const preserveQQGroupPrefix = platform === RetainedImPlatform.QQ && parsed.peerKind === ImPeerKind.Group;
   let candidate: string;
   if (
     parsed.peerKind === ImPeerKind.Direct ||
@@ -105,12 +106,12 @@ function normalizeImAnnounceDeliveryTo(
       const mappingParsed = parseImConversationId(mapping.imConversationId);
       const mappingPeer = mappingParsed.peerId.trim();
       if (mappingPeer.toLowerCase() === lowerCandidate && hasMixedCase(mappingPeer)) {
-        return mappingPeer;
+        return preserveQQGroupPrefix ? `${ImPeerKind.Group}:${mappingPeer}` : mappingPeer;
       }
     }
   }
 
-  return candidate;
+  return preserveQQGroupPrefix ? `${ImPeerKind.Group}:${candidate}` : candidate;
 }
 
 export interface ScheduledTaskHandlerDeps {
@@ -589,7 +590,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         const imStore = getIMGatewayManager()?.getIMStore();
         if (!imStore) return { success: true, conversations: [] };
         const selectedAccountId = filterAccountId ?? accountId;
-        if (deps.canUseImInstance?.(platform, selectedAccountId) === false) return { success: true, conversations: [] };
+        if (deps.canUseImInstance?.(platform, accountId ?? selectedAccountId) === false) return { success: true, conversations: [] };
         const imSettings = imStore.getIMSettings?.();
         const platformAgentBindings = imSettings
           ? (imSettings.platformAgentBindings ?? {})

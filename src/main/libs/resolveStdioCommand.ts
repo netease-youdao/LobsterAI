@@ -14,6 +14,7 @@ import path from 'path';
 import type { McpServerRecord } from '../mcp/mcpStore';
 import { getElectronNodeRuntimePath } from './coworkUtil';
 import { findSpawnableSystemNodePath } from './nodeRuntime';
+import { buildWin32AppStartingGuardCjsSource, resolveKoffiModulePath } from './win32AppStartingGuard';
 
 export interface ResolvedStdioCommand {
   command: string;
@@ -67,9 +68,10 @@ function ensureWindowsHideInitScript(): string | null {
     const dir = path.join(app.getPath('userData'), 'mcp-bridge', 'bin');
     fs.mkdirSync(dir, { recursive: true });
     const scriptPath = path.join(dir, WINDOWS_HIDE_INIT_SCRIPT_NAME);
+    const content = WINDOWS_HIDE_INIT_SCRIPT_CONTENT + buildWin32AppStartingGuardCjsSource(resolveKoffiModulePath());
     const existing = fs.existsSync(scriptPath) ? fs.readFileSync(scriptPath, 'utf8') : '';
-    if (existing !== WINDOWS_HIDE_INIT_SCRIPT_CONTENT) {
-      fs.writeFileSync(scriptPath, WINDOWS_HIDE_INIT_SCRIPT_CONTENT, 'utf8');
+    if (existing !== content) {
+      fs.writeFileSync(scriptPath, content, 'utf8');
     }
     return scriptPath;
   } catch (e) {

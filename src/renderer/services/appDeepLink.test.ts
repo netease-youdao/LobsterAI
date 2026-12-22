@@ -19,6 +19,46 @@ describe('app deep links', () => {
     });
     expect(parseAppDeepLink('lobsterai://view/scheduledTasks')).toEqual({ kind: 'view', view: 'scheduledTasks' });
     expect(parseAppDeepLink('lobsterai://view/skills')).toEqual({ kind: 'view', view: 'skills' });
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=kimi-k3.2-flash')).toEqual({
+      kind: 'view',
+      view: MainView.Cowork,
+      modelId: 'kimi-k3.2-flash',
+    });
+    expect(parseAppDeepLink('lobsterai://view/cowork/?model=preset%3Abalanced')).toEqual({
+      kind: 'view',
+      view: MainView.Cowork,
+      modelId: 'preset:balanced',
+    });
+  });
+
+  test('attaches prefillPrompt only when navigating to view/cowork', () => {
+    expect(parseAppDeepLink('lobsterai://view/cowork', {
+      prefillPrompt: '  2026年快要结束了，\n请给我写一封信吧。  ',
+    })).toEqual({
+      kind: 'view',
+      view: MainView.Cowork,
+      prefillPrompt: '2026年快要结束了，\n请给我写一封信吧。',
+    });
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=kimi-k3.2-flash', {
+      prefillPrompt: '介绍一下你自己',
+    })).toEqual({
+      kind: 'view',
+      view: MainView.Cowork,
+      modelId: 'kimi-k3.2-flash',
+      prefillPrompt: '介绍一下你自己',
+    });
+    expect(parseAppDeepLink('lobsterai://view/experts', { prefillPrompt: 'ignored' })).toEqual({
+      kind: 'view',
+      view: MainView.Experts,
+    });
+    expect(parseAppDeepLink('lobsterai://settings/model', { prefillPrompt: 'ignored' })).toEqual({
+      kind: 'settings',
+      tab: SettingsTabId.Model,
+    });
+    expect(parseAppDeepLink('lobsterai://view/cowork', { prefillPrompt: '   ' })).toEqual({
+      kind: 'view',
+      view: MainView.Cowork,
+    });
   });
 
   test('respects the release flag for phone connection and device settings links', () => {
@@ -48,6 +88,14 @@ describe('app deep links', () => {
     expect(parseAppDeepLink('lobsterai://settings/billing')).toBeNull();
     expect(parseAppDeepLink('lobsterai://view/unknown')).toBeNull();
     expect(parseAppDeepLink('lobsterai://settings/im?x=1')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=kimi&x=1')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=kimi&model=deepseek')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?prompt=hello')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=bad+space')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/cowork?model=kimi#frag')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://view/skills?model=kimi-k3.2-flash')).toBeNull();
   });
 
   test('names a destination the way the app labels it', () => {

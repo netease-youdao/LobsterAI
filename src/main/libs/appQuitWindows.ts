@@ -1,7 +1,12 @@
-import { BrowserWindow } from 'electron';
+import { app, BrowserWindow } from 'electron';
 
 /** Give immediate feedback while keeping renderers alive for graceful cleanup. */
 export function hideAppWindowsForQuit(): void {
+  // Chromium can queue a priority change for a renderer whose Mach port is
+  // already gone by the time it runs. Only pin priority after quit is committed.
+  if (process.platform === 'darwin') {
+    app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  }
   const startedAt = Date.now();
   let hiddenCount = 0;
   for (const window of BrowserWindow.getAllWindows()) {

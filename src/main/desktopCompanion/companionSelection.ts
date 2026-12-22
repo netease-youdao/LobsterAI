@@ -56,6 +56,7 @@ const INVALID_COORDINATE = -99999;
 const PAUSE_MS = 60 * 60_000;
 const PERMISSION_POLL_MS = 2_000;
 const SHOW_FALLBACK_MS = 150;
+const COLD_SHOW_FALLBACK_MS = 2_000;
 const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn', 'AltGraph', 'OS']);
 const LEFT_BUTTON = 0;
 // Reads after a selection gesture that selection-hook reported nothing for, each timed from
@@ -259,6 +260,7 @@ export class CompanionSelectionController {
   private hook: SelectionHookLike | null = null;
   private running = false;
   private window: BrowserWindow | null = null;
+  private windowMeasured = false;
   private selection: DesktopCompanionSelection | null = null;
   private anchor: CompanionSelectionAnchor | null = null;
   private size: CompanionSize = { ...DesktopCompanionSize.Toolbar };
@@ -311,6 +313,10 @@ export class CompanionSelectionController {
     return this.window && !this.window.isDestroyed() ? this.window : null;
   }
 
+  get currentSelection(): DesktopCompanionSelection | null {
+    return this.selection;
+  }
+
   get selectionAnchor(): CompanionSelectionAnchor | null {
     return this.selection && this.anchor ? { ...this.anchor } : null;
   }
@@ -350,7 +356,6 @@ export class CompanionSelectionController {
         this.watchPermission();
       } else {
         this.status = this.startHook() ? CompanionCapability.Ready : CompanionCapability.Unsupported;
-        if (this.status === CompanionCapability.Ready) this.ensureWindow();
       }
     }
     if (previous !== this.status) this.host.publish();
@@ -478,6 +483,7 @@ export class CompanionSelectionController {
 
   /** The renderer measures the bare toolbar or card; toolbar placement also reserves menu space. */
   setContentSize(size: CompanionSize): void {
+    this.windowMeasured = true;
     if (!this.selection) return;
     const previousMenuUp = this.selection.menuUp;
     const max = this.maxSize(this.selection);
@@ -518,6 +524,7 @@ export class CompanionSelectionController {
     this.hide();
     this.window?.destroy();
     this.window = null;
+    this.windowMeasured = false;
   }
 
   dispose(): void {
@@ -529,6 +536,7 @@ export class CompanionSelectionController {
     this.hook = null;
     this.window?.destroy();
     this.window = null;
+    this.windowMeasured = false;
   }
 
   private maxSize(selection: DesktopCompanionSelection): CompanionSize {
@@ -609,7 +617,13 @@ export class CompanionSelectionController {
   private ensureWindow(): BrowserWindow {
     if (this.window && !this.window.isDestroyed()) return this.window;
     const win = this.host.createWindow(DesktopCompanionSurface.Selection, false);
-    win.on('closed', () => { if (this.window === win) this.window = null; });
+    this.windowMeasured = false;
+    win.on('closed', () => {
+      if (this.window === win) {
+        this.window = null;
+        this.windowMeasured = false;
+      }
+    });
     // Only a drag by the user emits will-move; a card moved out of the way stays open.
     win.on('will-move', () => this.onUserMove());
     win.on('move', () => this.updateToolbarPosition());
@@ -662,6 +676,7 @@ export class CompanionSelectionController {
     this.passThrough = true;
     this.moved = false;
     this.endCapture();
+    const wasCold = !this.window || this.window.isDestroyed() || !this.windowMeasured;
     const win = this.ensureWindow();
     if (!win.isDestroyed()) {
       this.quickAnswer.abortOwnedBy(win.webContents.id);
@@ -673,9 +688,11 @@ export class CompanionSelectionController {
     this.place();
     this.sendSelection();
     // Wait for the renderer to measure itself so the toolbar never flashes at the wrong size.
+    // On a lazily created cold window, give Chromium time to boot before falling back.
     this.pendingShow = true;
     clearTimeout(this.showTimer);
-    this.showTimer = setTimeout(() => this.reveal(), SHOW_FALLBACK_MS);
+    const fallbackMs = wasCold && win.webContents.isLoading?.() ? COLD_SHOW_FALLBACK_MS : SHOW_FALLBACK_MS;
+    this.showTimer = setTimeout(() => this.reveal(), fallbackMs);
   }
 
   private onMouseDown = (data: MouseEventData): void => {

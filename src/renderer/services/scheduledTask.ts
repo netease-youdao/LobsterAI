@@ -15,6 +15,11 @@ import type {
   ScheduledTaskStorageCleanResult,
   ScheduledTaskStorageSummary,
 } from '../../scheduledTask/types';
+import {
+  APP_SHOW_TOAST_EVENT,
+  type ToastEventDetail,
+  ToastTone,
+} from '../components/Toast';
 import { store } from '../store';
 import { captureAccountContext } from '../store/accountSessionBoundary';
 import {
@@ -38,8 +43,10 @@ import {
 } from '../store/slices/scheduledTaskSlice';
 import { i18nService } from './i18n';
 
-function showToast(message: string): void {
-  window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
+function showToast(message: string, tone: ToastTone = ToastTone.Error): void {
+  window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+    detail: { message, tone },
+  }));
 }
 
 function hasTaskDataAnomaly(task: ScheduledTask): boolean {
@@ -65,7 +72,7 @@ function checkTasksForAnomalies(tasks: ScheduledTask[]): void {
 
   const name = anomalous[0].name;
   const msg = i18nService.t('scheduledTasksDataAnomalyWarning').replace('{name}', name);
-  showToast(msg);
+  showToast(msg, ToastTone.Warning);
 }
 
 function describeRunFilter(filter?: RunFilter): Record<string, string | undefined> | null {
@@ -192,7 +199,7 @@ export class ScheduledTaskService {
           const msg = i18nService
             .t('scheduledTasksDataAnomalyWarning')
             .replace('{name}', result.task.name);
-          showToast(msg);
+          showToast(msg, ToastTone.Warning);
         }
         store.dispatch(addTask(result.task));
         return result.task.id;
@@ -276,7 +283,7 @@ export class ScheduledTaskService {
     if (current()) {
       void this.refreshNotices();
       if (deleted < uniqueIds.length) {
-        showToast(i18nService.t('scheduledTasksClearFinishedPartial'));
+        showToast(i18nService.t('scheduledTasksClearFinishedPartial'), ToastTone.Warning);
         await this.loadTasks();
       }
       if (deletedSessions > 0) {
@@ -324,7 +331,6 @@ export class ScheduledTaskService {
     if (!api) return;
     const current = captureAccountContext(() => store.getState().auth);
 
-    const task = store.getState().scheduledTask.tasks.find(t => t.id === id);
     // Optimistic: flip the task to "running" right away so the button/status
     // react instantly instead of waiting for the next gateway status poll.
     store.dispatch(markTaskRunning(id));
@@ -334,12 +340,6 @@ export class ScheduledTaskService {
       if (!result?.success) {
         throw new Error(result?.error || 'Failed to run task');
       }
-      const name = task?.name?.trim();
-      showToast(
-        name
-          ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
-          : i18nService.t('scheduledTasksRunStartedToastGeneric'),
-      );
     } catch (err: unknown) {
       if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
