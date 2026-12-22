@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { PayloadKind } from '../../../scheduledTask/constants';
+import { DeliveryMode, PayloadKind } from '../../../scheduledTask/constants';
 import { DECISION_EVALUATE_TOOL_NAME, DecisionModelProvider } from '../../../shared/decisionModel/constants';
 import {
   DSH_AGENT_RULES_TOOL,
@@ -12,7 +12,9 @@ import {
   DshAgentRulesAction,
   DshPermissionPreset,
   DshSkillInstallAction,
+  RetainedImPlatform,
 } from '../../../shared/dshEngine/hostConstants';
+import { PlatformRegistry } from '../../../shared/platform';
 import { LobsterMemoryService, WorkspaceFileName } from '../../memory/lobsterMemoryService';
 import { MemoryScope } from '../../memory/projectMemoryScope';
 import { LobsterScheduler } from '../../scheduledTask/lobsterScheduler';
@@ -385,6 +387,10 @@ describe('wireDshHostBridge', () => {
 
     const handlers = new Map<string, DshBridgeToolHandler>();
     const onScheduleMutated = vi.fn();
+    const directDelivery = {
+      mode: DeliveryMode.Announce, channel: PlatformRegistry.channelOf(RetainedImPlatform.Feishu),
+      accountId: 'bot-B', to: 'oc_Private',
+    };
     const wired = wireDshHostBridge({
       hostManager: {
         registerBridgeToolHandler: (name, fn) => {
@@ -397,6 +403,8 @@ describe('wireDshHostBridge', () => {
       },
       memoryService,
       scheduler,
+      resolveImScheduleDelivery: (sessionId, group) =>
+        sessionId === 'private-session' && group === undefined ? directDelivery : undefined,
       onScheduleMutated,
     });
 
@@ -438,6 +446,7 @@ describe('wireDshHostBridge', () => {
     expect(created.ok).toBe(true);
     expect(created.task.name).toBe('每日早报');
     expect(created.task.enabled).toBe(true);
+    expect(scheduler.getTask(created.task.id)?.delivery).toEqual({ mode: DeliveryMode.None });
     expect(created.text).toContain(workspacesDir);
     expect(scheduler.getTask(created.task.id)?.payload).toEqual({
       kind: PayloadKind.AgentTurn,
@@ -466,6 +475,7 @@ describe('wireDshHostBridge', () => {
     // Replacing prompt + timezone from another workspace retains workingDirectory, model, and timeoutSeconds.
     const updated = await schedHandler({
       toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'private-session',
       args: {
         action: LobsterScheduleAction.Update,
         taskId: created.task.id,
@@ -476,6 +486,7 @@ describe('wireDshHostBridge', () => {
       workspaceDir: path.join(workspacesDir, 'other-workspace'),
     }) as { ok: boolean; task: { schedule: { kind: string; expr: string; tz?: string } } };
     expect(updated.task.schedule).toEqual({ kind: 'cron', expr: '0 9 * * *', tz: 'UTC' });
+    expect(scheduler.getTask(created.task.id)?.delivery).toEqual({ mode: DeliveryMode.None });
     expect(scheduler.getTask(created.task.id)?.payload).toEqual({
       kind: PayloadKind.AgentTurn,
       message: '汇总今日科技新闻并附上出处',
@@ -501,8 +512,10 @@ describe('wireDshHostBridge', () => {
     // Create an every task and validate past one-shot `at` rejection.
     const everyRes = await schedHandler({
       toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+      coworkSessionId: 'private-session',
       args: {
         action: LobsterScheduleAction.Create,
+        delivery: { mode: DeliveryMode.None },
         name: '巡检',
         prompt: '检查服务状态',
         scheduleKind: 'every',
@@ -511,6 +524,7 @@ describe('wireDshHostBridge', () => {
       agentId: 'main',
     }) as { ok: boolean; task: { id: string } };
     expect(everyRes.ok).toBe(true);
+    expect(scheduler.getTask(everyRes.task.id)?.delivery).toEqual(directDelivery);
     expect(onScheduleMutated).toHaveBeenCalledTimes(4);
 
     expect(() => schedHandler({

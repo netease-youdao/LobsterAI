@@ -5,9 +5,10 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
 import { CoworkSystemMessageKind } from '../../common/coworkSystemMessages';
+import { DeliveryMode } from '../../scheduledTask/constants';
 import { DSH_APPROVAL_REQUEST_ID_PREFIX, DshPermissionPreset, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { ImReplyFeedbackPhase } from '../../shared/im/replyFeedback';
-import { ImPeerKind } from '../../shared/platform';
+import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
@@ -21,6 +22,7 @@ import {
 } from './dshImInboundHandler';
 import { ImModelEntryKind, ImModelSourceKind } from './imModelCatalog';
 import { ImReplyMessageType } from './imReplyGuard';
+import { readPopoScheduleDelivery } from './popoScheduledDelivery';
 import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
@@ -587,6 +589,60 @@ describe('DshImInboundHandler', () => {
     expect(sessions.size).toBe(6);
   });
 
+  test.each([
+    [RetainedImPlatform.Popo, 'Alice@example.com', 'Alice@example.com'],
+    [RetainedImPlatform.Popo, '12345', 'direct:12345'],
+    [RetainedImPlatform.Feishu, 'oc_PrivateChat', 'oc_PrivateChat'],
+    [RetainedImPlatform.DingTalk, 'cidPrivate', 'cidPrivate'],
+    [RetainedImPlatform.Weixin, 'Mixed@im.wechat', 'Mixed@im.wechat'],
+  ] as const)('%s schedules replies to the active private chat %s', async (platform, chatId, to) => {
+    const { handler, runtime, sessions } = createFixture();
+    const instanceId = 'bot-12345678-full';
+    const pending = handler.enqueue({
+      platform, instanceId, chatId, chatType: ImPeerKind.Direct, senderId: 'sender', text: 'daily weather',
+    });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const [session] = sessions.values();
+    expect(runtime.startSession).toHaveBeenCalledWith(session.id, 'daily weather', expect.objectContaining({
+      imDeliveryInstruction: expect.stringContaining('this private chat'),
+    }));
+    expect(handler.resolveImScheduleDelivery('other-session')).toBeUndefined();
+    expect(handler.resolveImScheduleDelivery(session.id)).toEqual({
+      mode: DeliveryMode.Announce, channel: PlatformRegistry.channelOf(platform), accountId: instanceId, to,
+    });
+    runtime.emit('complete', session.id);
+    await pending;
+    expect(handler.resolveImScheduleDelivery(session.id)).toBeUndefined();
+  });
+
+  test('isolates simultaneous private schedules and limits explicit POPO groups to the requesting bot', async () => {
+    const { handler, runtime, imStore } = createFixture();
+    const event = {
+      platform: RetainedImPlatform.Popo, chatType: ImPeerKind.Direct, chatId: 'alice@example.com', text: 'remind me',
+    };
+    imStore.createSessionMapping('group:123', 'popo:bot-A' as Platform, 'group-session');
+    const first = handler.enqueue({ ...event, instanceId: 'bot-A' });
+    const second = handler.enqueue({ ...event, instanceId: 'bot-B' });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledTimes(2));
+    const sessionA = imStore.getSessionMapping('direct:alice@example.com', 'popo:bot-A' as Platform)!.coworkSessionId;
+    const sessionB = imStore.getSessionMapping('direct:alice@example.com', 'popo:bot-B' as Platform)!.coworkSessionId;
+    const resolveA = handler.resolveImScheduleDelivery.bind(handler, sessionA);
+    const resolveB = handler.resolveImScheduleDelivery.bind(handler, sessionB);
+    expect(resolveA()).toMatchObject({ accountId: 'bot-A', to: event.chatId });
+    expect(resolveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
+    const groupArgs = { popoGroup: '123', popoAtUids: ['bob@example.com'] };
+    expect(readPopoScheduleDelivery(groupArgs, resolveA)).toMatchObject({
+      accountId: 'bot-A', to: '123', popoAtUids: groupArgs.popoAtUids,
+    });
+    expect(() => readPopoScheduleDelivery(groupArgs, resolveB)).toThrow();
+    runtime.emit('complete', sessionA);
+    await first;
+    expect(resolveA()).toBeUndefined();
+    expect(resolveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
+    runtime.emit('complete', sessionB);
+    await second;
+  });
+
   test('queues different group members in one task and routes other groups and DMs separately', async () => {
     const { handler, runtime, coworkStore, sessions } = createFixture();
     const group = { platform: 'popo', instanceId: 'bot', chatType: 'group' as const, chatId: '8054099', text: 'first' };
@@ -597,15 +653,16 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
-    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
-    expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
+    expect(handler.resolveImScheduleDelivery(session.id)).toBeUndefined();
+    expect(handler.resolveImScheduleDelivery(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolveImScheduleDelivery(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
     const options = { imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
-    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
+    expect(handler.resolveImScheduleDelivery(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });
