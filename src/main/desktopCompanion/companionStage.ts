@@ -18,7 +18,7 @@ import type { CompanionFileKind } from '../../shared/desktopCompanion/fileKinds'
 import { type CompanionSize, resolveCompanionStageBounds } from '../../shared/desktopCompanion/geometry';
 import { type CompanionLauncherAction, isCompanionLauncherAction } from '../../shared/desktopCompanion/launcher';
 import type { CompanionAnalytics } from './companionAnalytics';
-import { CompanionWindowLevel, setCompanionWindowLevel } from './companionWindow';
+import { CompanionWindowLevel, releaseIdleCompanionWindow, setCompanionWindowLevel } from './companionWindow';
 
 const NONE: DesktopCompanionStage = { kind: DesktopCompanionStageKind.None };
 const SHOW_FALLBACK_MS = 150;
@@ -56,6 +56,7 @@ export function normalizeStageAttachments(value: unknown): DesktopCompanionAttac
  */
 export class CompanionStageController {
   private window: BrowserWindow | null = null;
+  private idleTimer?: NodeJS.Timeout;
   private current: DesktopCompanionStage = NONE;
   private size: CompanionSize = { ...DesktopCompanionSize.Launcher };
   private hovering = false;
@@ -144,7 +145,10 @@ export class CompanionStageController {
     this.dragInFlight = false;
     if (this.current.kind === DesktopCompanionStageKind.None) return;
     this.current = NONE;
-    if (this.window && !this.window.isDestroyed()) this.window.hide();
+    if (this.window && !this.window.isDestroyed()) {
+      this.window.hide();
+      this.idleTimer = releaseIdleCompanionWindow(this.window);
+    }
     this.host.publish();
   }
 
@@ -220,12 +224,18 @@ export class CompanionStageController {
   }
 
   private ensureWindow(): BrowserWindow {
+    clearTimeout(this.idleTimer);
     if (this.window && !this.window.isDestroyed()) return this.window;
     const win = this.host.createWindow(DesktopCompanionSurface.Stage, false);
     win.webContents.once('did-finish-load', () => {
       if (this.window === win && this.pendingShow) this.scheduleShowFallback();
     });
-    win.on('closed', () => { if (this.window === win) this.window = null; });
+    win.on('closed', () => {
+      if (this.window === win) {
+        clearTimeout(this.idleTimer);
+        this.window = null;
+      }
+    });
     this.window = win;
     return win;
   }

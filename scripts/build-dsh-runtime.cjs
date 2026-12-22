@@ -84,6 +84,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '24-win32-startup-feedback.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/runner.js',
+    expect: 'if (post(currentThread(), marker, 0, 0)) get(msg, null, marker, marker);',
+    occurrences: 1,
+  },
+  {
+    patch: '24-win32-startup-feedback.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
+    expect: 'dwFlags: 257 | 0x80,',
+    occurrences: 2,
+  },
+  {
     patch: '23-goal-round-limit.cjs',
     file: 'node_modules/@deepseek-ai/dsh-goal/lib/index.js',
     expect: 'request.maxGoalRounds ?? objectiveRoundLimit(request.objective) ?? defaultMaxGoalRounds',
