@@ -4,6 +4,8 @@
 // assistant reply back via `DshChannelsBridge`.
 
 import { classifyErrorKey } from '../../common/coworkErrorClassify';
+import { DeliveryMode } from '../../scheduledTask/constants';
+import type { ScheduledTaskDelivery } from '../../scheduledTask/types';
 import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPayload,
@@ -14,7 +16,7 @@ import {
 } from '../../shared/dshEngine/hostConstants';
 import { ImSlashCommand } from '../../shared/im/commands';
 import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyFeedbackState } from '../../shared/im/replyFeedback';
-import { ImPeerKind } from '../../shared/platform';
+import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage } from '../coworkStore';
 import { lookupTranslation, t } from '../i18n';
@@ -428,13 +430,22 @@ export class DshImInboundHandler {
     return undefined;
   }
 
-  resolvePopoScheduleGroup(sessionId: string, group: string) {
+  resolveImScheduleDelivery(sessionId: string, popoGroup?: string): ScheduledTaskDelivery | undefined {
     for (const { activeRun } of this.conversations.values()) {
       if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
       const event = activeRun.events[activeRun.events.length - 1];
       const instance = inboundBot(event);
+      if (popoGroup === undefined) {
+        const platform = event.platform.trim().toLowerCase();
+        if (event.chatType === ImPeerKind.Group || !isRetainedImPlatform(platform)) return undefined;
+        const chatId = event.chatId.trim();
+        // Bare numeric POPO targets are interpreted as groups by the scheduler.
+        const to = platform === RetainedImPlatform.Popo && /^\d+$/.test(chatId)
+          ? `${ImPeerKind.Direct}:${chatId}` : chatId;
+        return { mode: DeliveryMode.Announce, channel: PlatformRegistry.channelOf(platform), accountId: instance, to };
+      }
       const agent = event.agentId || 'main';
-      return popoScheduleGroupRoute({ ...event, instanceId: instance }, group, id => {
+      return popoScheduleGroupRoute({ ...event, instanceId: instance }, popoGroup, id => {
         const platform = buildMappingPlatform(RetainedImPlatform.Popo, instance);
         const store = this.deps.imStore;
         return Boolean(store.getSessionMapping(`${ImPeerKind.Group}:${id}`, platform, agent)
@@ -1095,6 +1106,9 @@ export class DshImInboundHandler {
       : undefined;
     let outcome: ImTurnOutcome;
     const instructions = [imDeliveryInstruction(platform)];
+    if (latestEvent.chatType !== ImPeerKind.Group) {
+      instructions.push('When creating a scheduled task with lobster_schedule, the scheduler automatically delivers the final reply to this private chat. Omit popoGroup and popoAtUids unless the user requests a POPO group. Keep the task prompt about the content, without delivery scripts or messaging tools.');
+    }
     if (platform === RetainedImPlatform.Popo) instructions.push(popoScheduleInstruction(latestEvent));
     if (platform === RetainedImPlatform.Feishu && latestEvent.messageId) {
       const reply = latestEvent.replyContext;
