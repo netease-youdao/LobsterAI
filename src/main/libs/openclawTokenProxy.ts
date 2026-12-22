@@ -371,6 +371,11 @@ function isCompletedBilledRequest(trace: ProxyRequestTrace): boolean {
   return true;
 }
 
+function serverTraceForLog(id: string | null): string {
+  if (!id) return 'none';
+  return /^(?:[a-f\d]{8,64}|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})$/i.test(id) ? id : 'other';
+}
+
 function finishProxyRequest(
   trace: ProxyRequestTrace | undefined,
   outcome: ProxyRequestOutcomeValue,
@@ -396,7 +401,7 @@ function finishProxyRequest(
     stats.lastSeenAt = now;
   }
   const message = `[OpenClawTokenProxy] LLM request finished trace=${trace.traceId} span=${trace.spanId}`
-    + ` serverTrace=${trace.serverTraceId ?? 'none'} status=${trace.status ?? 'none'} outcome=${outcome}`
+    + ` serverTrace=${serverTraceForLog(trace.serverTraceId)} status=${trace.status ?? 'none'} outcome=${outcome}`
     + `${detail ? ` ${detail}` : ''} durationMs=${Math.max(0, now - trace.startedAt)}`;
   if (completed) {
     console.log(message);
@@ -767,7 +772,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           }
         } catch (error) {
           if (signal.aborted) return;
-          console.warn('[OpenClawTokenProxy] OAuth upstream request failed for %s:', providerId, error);
+          console.warn('[OpenClawTokenProxy] OAuth upstream request failed', proxyNetworkLogCode(error));
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'application/json' });
             res.end(buildUpstreamRequestFailureBody(error));
@@ -948,13 +953,19 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       finishProxyRequest(requestTrace, ProxyRequestOutcome.DownstreamClosed);
       return;
     }
-    console.error('[OpenClawTokenProxy] request handling error:', err);
+    console.error('[OpenClawTokenProxy] request handling error', proxyNetworkLogCode(err));
     finishProxyRequest(requestTrace, ProxyRequestOutcome.ProxyError);
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'application/json' });
       res.end(buildUpstreamRequestFailureBody(err));
     }
   }
+}
+
+function proxyNetworkLogCode(error: unknown): string {
+  const code = error instanceof Error ? CHROMIUM_NET_ERROR_PATTERN.exec(error.message)?.[1] : undefined;
+  return code && /^ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|NAME_NOT_RESOLVED|TIMED_OUT|HTTP2_PING_FAILED|NETWORK_CHANGED|INTERNET_DISCONNECTED)$/.test(code)
+    ? code : 'other';
 }
 
 /**
@@ -1212,6 +1223,8 @@ type ProxySSEStreamScanState = {
   eventCount: number;
   lastEventName: string | null;
   lastPayloadShape: string | null;
+  errorEventName: string | null;
+  errorPayloadShape: string | null;
   startedAt: number;
   downstreamClosedAt: number | null;
   downstreamCancellationRequested: boolean;
@@ -1232,6 +1245,8 @@ function createProxySSEStreamScanState(
     eventCount: 0,
     lastEventName: null,
     lastPayloadShape: null,
+    errorEventName: null,
+    errorPayloadShape: null,
     startedAt: now,
     downstreamClosedAt: null,
     downstreamCancellationRequested: false,
@@ -1239,6 +1254,24 @@ function createProxySSEStreamScanState(
     inspectionContext,
     membershipRevocationNotified: false,
   };
+}
+
+// Keys, event names and codes are provider-controlled too. A length/charset
+// check alone would still log tokens, account identifiers and arbitrary text.
+const SSE_DIAGNOSTIC_NAMES = new Set([
+  'id', 'object', 'created', 'model', 'choices', 'usage', 'system_fingerprint', 'error', 'type',
+  'code', 'message', 'data', 'index', 'delta', 'role', 'content', 'reasoning', 'reasoning_content',
+  'tool_calls', 'function_call', 'finish_reason', 'text', 'thinking', 'stop', 'length', 'end_turn',
+  'message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta',
+  'content_block_stop', 'response.failed', 'response.incomplete', 'response.completed', 'ping',
+  'server_error', 'proxy_error', 'incomplete_response', 'network_error', 'upstream_error',
+  'invalid_request_error', 'invalid_parameter', 'invalid_api_key', 'authentication_error',
+  'permission_error', 'access_denied', 'content_filter', 'content_policy_violation', 'insufficient_quota',
+  'context_length_exceeded', 'rate_limit_error', 'rate_limit_exceeded', 'overloaded_error', 'bad_gateway',
+]);
+
+function sseDiagnosticName(value: string): string {
+  return SSE_DIAGNOSTIC_NAMES.has(value) ? value : 'other';
 }
 
 function summarizeProxySSEPayloadShape(payload: string): string {
@@ -1254,25 +1287,30 @@ function summarizeProxySSEPayloadShape(payload: string): string {
     if (!isRecord(parsed)) {
       return Array.isArray(parsed) ? 'json-array' : typeof parsed;
     }
-    const keys = Object.keys(parsed).sort().slice(0, 8);
+    const keys = Object.keys(parsed).map(sseDiagnosticName).sort().slice(0, 8);
     const parts: string[] = [`keys=${keys.join(',') || 'none'}`];
-    if (typeof parsed.type === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(parsed.type)) {
-      parts.push(`type=${parsed.type}`);
+    if (typeof parsed.type === 'string') {
+      parts.push(`type=${sseDiagnosticName(parsed.type)}`);
+    }
+    const nestedError = toOptionalRecord(parsed.error);
+    if (typeof nestedError?.type === 'string') {
+      parts.push(`errorType=${sseDiagnosticName(nestedError.type)}`);
     }
     const code = getErrorCode(parsed);
-    if (code !== undefined && /^[a-zA-Z0-9_.:-]{1,40}$/.test(String(code))) {
-      parts.push(`code=${String(code)}`);
+    if (code !== undefined) {
+      const value = String(code);
+      parts.push(`code=${/^[45]\d{2}(?:\d{2})?$/.test(value) ? value : sseDiagnosticName(value)}`);
     }
     const choices = toArray(parsed.choices);
     if (choices.length > 0 && isRecord(choices[0])) {
       const firstChoice = choices[0];
       const delta = toOptionalRecord(firstChoice.delta);
       if (delta) {
-        const deltaKeys = Object.keys(delta).sort().slice(0, 6);
+        const deltaKeys = Object.keys(delta).map(sseDiagnosticName).sort().slice(0, 6);
         parts.push(`delta=${deltaKeys.join(',') || 'empty'}`);
       }
-      if (typeof firstChoice.finish_reason === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(firstChoice.finish_reason)) {
-        parts.push(`finish=${firstChoice.finish_reason}`);
+      if (typeof firstChoice.finish_reason === 'string') {
+        parts.push(`finish=${sseDiagnosticName(firstChoice.finish_reason)}`);
       }
     }
     return parts.join(';');
@@ -1474,12 +1512,16 @@ function inspectProxySSEPacket(
 
   if (parsed.event || parsed.payload) {
     scanState.eventCount += 1;
-    scanState.lastEventName = parsed.event || null;
+    scanState.lastEventName = parsed.event ? sseDiagnosticName(parsed.event) : null;
     scanState.lastPayloadShape = summarizeProxySSEPayloadShape(parsed.payload);
   }
   recordPromptUsageFromPayload(scanState.requestTrace, parsed.payload);
   const terminalKind = classifyTerminalProxySSEPacket(parsed);
   if (terminalKind) {
+    if (terminalKind === ProxySSETerminalKind.Error) {
+      scanState.errorEventName = scanState.lastEventName;
+      scanState.errorPayloadShape = scanState.lastPayloadShape;
+    }
     recordProxySSETerminalKind(scanState, terminalKind);
   }
 }
@@ -1728,6 +1770,13 @@ function abortProxyResponse(res: http.ServerResponse): void {
   res.destroy();
 }
 
+function formatProxySSEErrorDetail(scanState: ProxySSEStreamScanState): string {
+  if (scanState.terminalKind !== ProxySSETerminalKind.Error) {
+    return '';
+  }
+  return ` errorEvent=${scanState.errorEventName ?? 'none'} errorShape=${scanState.errorPayloadShape ?? 'none'}`;
+}
+
 function formatProxySSEOutcome(
   outcome: string,
   scanState: ProxySSEStreamScanState,
@@ -1740,9 +1789,9 @@ function formatProxySSEOutcome(
   const trace = scanState.requestTrace;
   const diagnosticShape = !scanState.sawTerminalPacket
     ? ` lastEvent=${scanState.lastEventName ?? 'none'} lastShape=${scanState.lastPayloadShape ?? 'none'}`
-    : '';
+    : formatProxySSEErrorDetail(scanState);
   return `[OpenClawTokenProxy] upstream SSE outcome=${outcome}`
-    + (trace ? ` trace=${trace.traceId} span=${trace.spanId} serverTrace=${trace.serverTraceId ?? 'none'}` : '')
+    + (trace ? ` trace=${trace.traceId} span=${trace.spanId} serverTrace=${serverTraceForLog(trace.serverTraceId)}` : '')
     + ` terminal=${scanState.terminalKind ?? 'none'}`
     + ` events=${scanState.eventCount}`
     + ` durationMs=${durationMs}`
@@ -1778,7 +1827,7 @@ function observeProxyResponseClose(
       finishProxyRequest(
         scanState.requestTrace,
         resolveDownstreamClosedOutcome(scanState),
-        `events=${scanState.eventCount}`,
+        `events=${scanState.eventCount}${formatProxySSEErrorDetail(scanState)}`,
       );
     }
   });
@@ -1814,7 +1863,7 @@ function endProxyResponseAfterScan(
     finishProxyRequest(
       scanState.requestTrace,
       resolveDownstreamClosedOutcome(scanState),
-      `events=${scanState.eventCount}`,
+      `events=${scanState.eventCount}${formatProxySSEErrorDetail(scanState)}`,
     );
     return;
   }
@@ -1830,7 +1879,7 @@ function endProxyResponseAfterScan(
       scanState.terminalKind === ProxySSETerminalKind.Error
         ? ProxyRequestOutcome.UpstreamError
         : ProxyRequestOutcome.Completed,
-      `terminal=${scanState.terminalKind ?? 'none'} events=${scanState.eventCount}`,
+      `terminal=${scanState.terminalKind ?? 'none'} events=${scanState.eventCount}${formatProxySSEErrorDetail(scanState)}`,
     );
   }
   if (!res.destroyed && !res.writableEnded) {
@@ -1851,10 +1900,10 @@ function abortProxyResponseAfterReadError(
     const outcome = scanState.downstreamClosedAt === null
       ? 'transport_error'
       : 'transport_error_after_downstream_close';
-    console.error(formatProxySSEOutcome(outcome, scanState), error);
+    console.error(formatProxySSEOutcome(outcome, scanState), proxyNetworkLogCode(error));
     finishProxyRequest(scanState.requestTrace, ProxyRequestOutcome.TransportError, `events=${scanState.eventCount}`);
   } else {
-    console.error('[OpenClawTokenProxy] upstream stream read error', error);
+    console.error('[OpenClawTokenProxy] upstream stream read error', proxyNetworkLogCode(error));
   }
   abortProxyResponse(res);
 }
@@ -1883,12 +1932,12 @@ function pipeNodeReadableResponseWithQuotaScan(
       destroyableStream.destroy();
       return true;
     } catch (error) {
-      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed:', error);
+      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed', proxyNetworkLogCode(error));
       return false;
     }
   }, scanState);
   res.on('error', (err) => {
-    console.debug('[OpenClawTokenProxy] response write error:', err);
+    console.debug('[OpenClawTokenProxy] response write error', proxyNetworkLogCode(err));
   });
 
   stream.on('data', (chunk: Buffer | Uint8Array | string) => {
@@ -1930,12 +1979,12 @@ function pipeWebReadableResponseWithQuotaScan(
       return false;
     }
     void reader.cancel('Downstream response closed').catch((error) => {
-      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed:', error);
+      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed', proxyNetworkLogCode(error));
     });
     return true;
   }, scanState);
   res.on('error', (err) => {
-    console.debug('[OpenClawTokenProxy] response write error:', err);
+    console.debug('[OpenClawTokenProxy] response write error', proxyNetworkLogCode(err));
   });
 
   const pump = (): void => {

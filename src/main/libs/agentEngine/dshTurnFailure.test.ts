@@ -16,6 +16,7 @@ import {
   buildPersistedDshErrorMetadata,
   DshStreamDropFailureCode,
   formatDshTurnFailure,
+  getDshFailureLogCode,
   logGatewayRetry,
   normalizedGatewayMessage,
   parseDshLlmRetryEvent,
@@ -98,6 +99,13 @@ describe('shouldSettleDshReconnectAsFailed', () => {
     expect(shouldSettleDshReconnectAsFailed(activeReconnect, 'TRANSPORT', 'terminated')).toBe(true);
     expect(shouldSettleDshReconnectAsFailed(activeReconnect, 'STREAM_CLOSED', 'stream closed')).toBe(true);
     expect(shouldSettleDshReconnectAsFailed(activeReconnect, 'TIMEOUT', 'timed out')).toBe(true);
+  });
+
+  test('only allows known DSH codes in failure logs', () => {
+    expect(getDshFailureLogCode(DshStreamDropFailureCode.StreamClosed)).toBe(DshStreamDropFailureCode.StreamClosed);
+    expect(getDshFailureLogCode('QA-LOG-CANARY')).toBe('other');
+    expect(getDshFailureLogCode('AUTH\nsecret')).toBe('other');
+    expect(getDshFailureLogCode(null)).toBe('none');
   });
 
   test('logs gateway timing by step without provider name, URL or response body', () => {
@@ -185,6 +193,49 @@ describe('formatDshTurnFailure', () => {
       error: formatted.errorText,
       errorDetail: formatted.errorDetail,
       [MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY]: true,
+    });
+  });
+
+  test('handles reclassified STREAM_CLOSED incomplete-response retries and exhausted failure cleanly', () => {
+    const retry = parseDshLlmRetryEvent({
+      retry: 1,
+      maxRetries: 3,
+      delayMs: 500,
+      failure: {
+        code: DshStreamDropFailureCode.StreamClosed,
+        message: 'The model failed to generate a complete response. Please retry.',
+      },
+    });
+    expect(retry).toMatchObject({
+      attempt: 1,
+      maxAttempts: 3,
+      errorCode: DshStreamDropFailureCode.StreamClosed,
+      error: 'The model failed to generate a complete response. Please retry.',
+    });
+
+    const formatted = formatDshTurnFailure({
+      message: 'The model failed to generate a complete response. Please retry.',
+      code: DshStreamDropFailureCode.StreamClosed,
+      autoCompactionOutcome: TurnAutoCompactionOutcome.None,
+      provider: 'lobsterai-server',
+      model: 'deepseek-flash',
+      reconnectState: {
+        messageId: 'msg-reconnect',
+        status: ModelReconnectStatus.Failed,
+        attempt: 3,
+        maxAttempts: 3,
+        startedAt: 1000,
+        error: 'The model failed to generate a complete response. Please retry.',
+        errorCode: DshStreamDropFailureCode.StreamClosed,
+      },
+    });
+    expect(formatted.errorText).toBe(t('coworkErrorModelStreamInterrupted', { attempts: 3 }));
+    expect(formatted.modelStreamInterrupted).toBe(true);
+    expect(formatted.errorDetail).toMatchObject({
+      provider: 'lobsterai-server',
+      model: 'deepseek-flash',
+      modelSource: CoworkErrorModelSource.LobsterAIPlan,
+      providerErrorType: DshStreamDropFailureCode.StreamClosed,
     });
   });
 
