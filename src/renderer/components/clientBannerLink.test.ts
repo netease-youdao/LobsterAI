@@ -58,6 +58,21 @@ describe('openClientBannerLink', () => {
     expect(openExternalMock).not.toHaveBeenCalled();
   });
 
+  test('passes prefillPrompt to openAppDeepLink for cowork banners', async () => {
+    openAppDeepLinkMock.mockReturnValue(true);
+
+    await openClientBannerLink({
+      ...makeBanner('lobsterai://view/cowork?model=kimi-k3.2-flash'),
+      prefillPrompt: '  请给我写一封 2026 年的信  ',
+    });
+
+    expect(openAppDeepLinkMock).toHaveBeenCalledWith(
+      'lobsterai://view/cowork?model=kimi-k3.2-flash',
+      { prefillPrompt: '请给我写一封 2026 年的信' },
+    );
+    expect(openExternalMock).not.toHaveBeenCalled();
+  });
+
   test('opens web URLs externally', async () => {
     await openClientBannerLink(makeBanner('https://example.com/promo'));
 
