@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { createRequire } from 'module';
 import path from 'path';
 
 export const WIN32_APP_STARTING_GUARD_FILENAME = 'win32-app-starting-guard.cjs';
@@ -43,9 +44,12 @@ export function resolveKoffiModulePath(): string | null {
 }
 
 function loadKoffiDefault(moduleId: string): KoffiModuleLike {
-  // Indirect require keeps Rollup/Vite worker bundles from trying to inline koffi.
-  const dynamicRequire = Function('return require')() as NodeRequire;
-  return dynamicRequire(moduleId) as KoffiModuleLike;
+  // Prefer module-scoped require in CJS worker bundles (never `Function('return require')()`,
+  // which runs in global scope where `require` is undefined in CJS modules).
+  if (typeof require === 'function') {
+    return require(moduleId) as KoffiModuleLike;
+  }
+  return createRequire(path.join(process.cwd(), 'package.json'))(moduleId) as KoffiModuleLike;
 }
 
 /**

@@ -104,4 +104,17 @@ describe('win32AppStartingGuard', () => {
       'entry.mjs',
     ]);
   });
+
+  test.skipIf(process.platform !== 'win32')(
+    'dismissWin32AppStartingCursor succeeds with default koffi loader on Windows',
+    () => {
+      expect(
+        dismissWin32AppStartingCursor({
+          platform: 'win32',
+          env: { ELECTRON_RUN_AS_NODE: '1' },
+          electronVersion: '43.9.2',
+        }),
+      ).toBe(true);
+    },
+  );
 });

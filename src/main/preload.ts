@@ -350,6 +350,7 @@ contextBridge.exposeInMainWorld('electron', {
     panelReady: revision => ipcRenderer.invoke(DesktopCompanionIpc.PanelReady, revision),
     stageCommand: command => ipcRenderer.invoke(DesktopCompanionIpc.StageCommand, command),
     resizeSurface: size => ipcRenderer.send(DesktopCompanionIpc.ResizeSurface, size),
+    getSelection: () => ipcRenderer.invoke(DesktopCompanionIpc.GetSelection),
     selectionCommand: command => ipcRenderer.invoke(DesktopCompanionIpc.SelectionCommand, command),
     startQuickAnswer: request => ipcRenderer.invoke(DesktopCompanionIpc.QuickAnswerStart, request),
     abortQuickAnswer: requestId => ipcRenderer.invoke(DesktopCompanionIpc.QuickAnswerAbort, requestId),
