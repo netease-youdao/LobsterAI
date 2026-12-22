@@ -63,6 +63,7 @@ internal suspend fun CloudWorkspace.watchActivity() = coroutineScope {
                 val ack = frames.nextFrame()
                 require(ack.field("type") == "task-activity.subscribed" && ack.field("requestId") == request)
                 backoff = 2
+                schedules.subscribed = true
                 updates.trySend(Unit)
                 var missed = 0
                 while (isActive) {
@@ -75,14 +76,17 @@ internal suspend fun CloudWorkspace.watchActivity() = coroutineScope {
                     api.checkScope()
                     missed = 0
                     when (JSONObject(received.getOrNull() ?: break).field("type")) {
-                        "task-activity.invalidated" -> updates.trySend(Unit)
+                        "task-activity.invalidated" -> {
+                            schedules.requestRefresh()
+                            updates.trySend(Unit)
+                        }
                         "pong" -> Unit
                         else -> break
                     }
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Obtain a fresh ticket on reconnect. */ }
-            finally { frames.cancel(); socket?.cancel() }
+            finally { schedules.subscribed = false; frames.cancel(); socket?.cancel() }
             delay(backoff * 1000)
             backoff = minOf(30, backoff * 2)
         }

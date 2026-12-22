@@ -5,7 +5,12 @@ import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles
 import type { ModelThinkingConfig, ModelThinkingLevel } from '@shared/providers/modelThinking';
 
 import type { ModelPresetId } from '../../../shared/modelPresets/constants';
-import { defaultConfig, getProviderDisplayName } from '../../config';
+import {
+  defaultConfig,
+  extractProviderHost,
+  getProviderDisplayName,
+  isUnnamedCustomProvider,
+} from '../../config';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { resetAccountSessionData } from '../accountSessionBoundary';
 
@@ -26,6 +31,8 @@ export interface Model {
   name: string;
   provider?: string; // 模型所属的提供商
   providerKey?: string; // 模型所属的提供商 key（用于唯一标识）
+  providerHost?: string; // 供应商 baseUrl 提取的脱敏域名（未命名自定义渠道兜底及详情卡展示）
+  isUnnamedCustomProvider?: boolean; // 自定义供应商是否未填自定义名称（回退为 CustomN）
   openClawProviderId?: string; // OpenClaw runtime provider id
   runtimeProfile?: ModelRuntimeProfile; // 受控的运行时兼容档案
   supportsImage?: boolean;
@@ -112,13 +119,20 @@ function buildInitialModels(): Model[] {
   if (defaultConfig.providers) {
     Object.entries(defaultConfig.providers).forEach(([providerName, config]) => {
       if (config.enabled && config.models) {
+        const providerHost = extractProviderHost(config.oauthBaseUrl || config.baseUrl);
+        const unnamedCustomProvider = isUnnamedCustomProvider(providerName, config);
         config.models.forEach(model => {
           models.push({
             id: model.id,
             name: model.name,
             provider: getProviderDisplayName(providerName, config),
             providerKey: providerName,
+            ...(providerHost ? { providerHost } : {}),
+            ...(unnamedCustomProvider ? { isUnnamedCustomProvider: true } : {}),
             supportsImage: model.supportsImage ?? false,
+            ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+            ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+            ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
           });
         });
       }

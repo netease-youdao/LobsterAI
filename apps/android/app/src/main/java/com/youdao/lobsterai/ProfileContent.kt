@@ -165,9 +165,14 @@ internal class HttpProfileService(
         return subscription
     }
 
+    fun mobileBanners(token: String?) =
+        request("/api/client-banners/mobile?platform=android&clientVersion=${BuildConfig.VERSION_NAME}", token)
+
+    fun trialStatus(token: String) = request("/api/subscription-trial?platform=android", token)
+
     private fun request(
         path: String,
-        accessToken: String,
+        accessToken: String?,
     ): JSONObject {
         require(path.startsWith("/api/") && !path.contains(".."))
         environmentScope.requireCurrent()
@@ -180,7 +185,7 @@ internal class HttpProfileService(
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("Accept-Language", L10n.languageTag)
-            connection.setRequestProperty("Authorization", "Bearer $accessToken")
+            if (accessToken != null) connection.setRequestProperty("Authorization", "Bearer $accessToken")
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val bytes = stream?.use { input ->

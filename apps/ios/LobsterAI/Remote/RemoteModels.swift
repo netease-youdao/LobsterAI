@@ -70,6 +70,7 @@ struct CloudFailure: Decodable {
 }
 
 struct RemoteErrorDetails: Decodable {
+    var field, currentVersion: String?
     var error: CloudFailure? = nil
     var diagnosticId: String? = nil
     let reason: String?

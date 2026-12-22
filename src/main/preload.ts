@@ -1107,7 +1107,8 @@ contextBridge.exposeInMainWorld('electron', {
       forkedFromMessageId?: string | null;
       title?: string;
     }) => ipcRenderer.invoke(CoworkIpcChannel.ForkSession, options),
-    getSession: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.GetSession, sessionId),
+    getSession: (sessionId: string, options?: { awaitRecovery?: boolean }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GetSession, sessionId, options),
     markSessionViewed: (sessionId: string) =>
       ipcRenderer.invoke(CoworkIpcChannel.MarkSessionViewed, sessionId),
     setActiveSession: (sessionId: string | null) =>

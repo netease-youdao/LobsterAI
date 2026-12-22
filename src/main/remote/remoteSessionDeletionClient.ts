@@ -26,6 +26,7 @@ export interface SessionDeletionDependencies {
   store: RemoteStore; service: SessionDeletionService; runtime: CoworkRuntime;
   context(): Context | null;
   controlsAdmitted?(): boolean;
+  onCancelled?(localId: string, sessionId: string): void;
   request(path: string, method?: string, body?: unknown): Promise<any>;
   security?: { commit<T>(operationId: string, operation: unknown, apply: () => T): Promise<T> };
   reconcileStop(sessionId: string): Promise<boolean>;
@@ -256,7 +257,9 @@ export class RemoteSessionDeletionClient {
       telemetry.emit(TelemetryEvent.SyncStage, { stage: 'server_confirmed', outcome: 'succeeded', reconcile_trigger: 'receipt_missing' }); return;
     }
     if (remote.state === RemoteDeletion.Cancelled && !entry.permit && !entry.receipt) {
-      entry.phase = RemoteDeletion.Cancelled; this.releaseFence(entry); this.save(entry); return;
+      entry.phase = RemoteDeletion.Cancelled; this.releaseFence(entry); this.save(entry);
+      this.deps.onCancelled?.(entry.target.localSessionId, entry.target.sessionId);
+      return;
     }
     if (entry.phase === Settled) return;
     if (entry.permitRequestPending && entry.permitRequest) {

@@ -327,6 +327,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  readOnlyHistory?: boolean;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -1331,6 +1332,7 @@ interface IElectronAPI {
     }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     getSession: (
       sessionId: string,
+      options?: { awaitRecovery?: boolean },
     ) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     markSessionViewed: (
       sessionId: string,

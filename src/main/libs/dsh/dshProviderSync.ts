@@ -120,7 +120,7 @@ const CONFIGURABLE_THINKING_KEYS: readonly ModelThinkingLevel[] = [
 ];
 
 const isPositiveModelLimit = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value > 0;
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
 /**
  * Clamp `maxTokens` so it never exceeds `contextWindow` (avoiding upstream 400
@@ -524,6 +524,10 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
               ? Math.max(1, Math.floor(contextWindow / 2))
               : KIMI_K3_DEFAULT_REQUEST_MAX_TOKENS,
           );
+        } else if (isLobsterPlanProxy && rawMaxTokens !== undefined) {
+          // The server chose a request budget. A catalog-only capacity would
+          // otherwise fall back to the bridge's generic 128K default ceiling.
+          defaultMaxTokens = maxTokens;
         }
 
         const baseThinkingLevelMap = profileDef
@@ -575,6 +579,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           ...(m.contextWindows?.length ? { contextWindows: m.contextWindows } : {}),
           ...(m.contextWindowDefault ? { contextWindowDefault: m.contextWindowDefault } : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(isLobsterPlanProvider && rawMaxTokens === undefined ? { maxTokensIsDefault: true } : {}),
           ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
           ...(nativeOutputLimit ? { nativeOutputLimit } : {}),
           ...(!isCatalogRouted || m.supportsImage !== undefined

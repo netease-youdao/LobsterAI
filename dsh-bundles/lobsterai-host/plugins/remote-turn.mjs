@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
+import { confirmDesktopChildren } from './desktop-child-recovery.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
+import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput } from './returned-desktop-input.mjs';
 
 // Session-local durable evidence. Inherited input belongs to the original request's session.
 const UNKNOWN = 'unknown';
@@ -256,6 +258,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const sessionCatalogById = new Map();
   const sessionCatalogByName = new Map();
   let status = UNKNOWN;
+  let childDiscardSeq;
   let parentTerminal = null;
   let turnForeignSources = new Set();
   let unknownReason;
@@ -280,10 +283,13 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   // during the turn woken by the first. Only the original stop can discard it.
   const onlyStoppedNotices = items => accepted && parentTerminal === CANCELLED && status === 'running'
     && openTurn === null && ownedTurn === lastTurn && !ambiguousChildren && !foreignInput
-    && !activeChildren.size && !queuedRelays.size && !registeredJobs.size && !pendingCalls.size
-    && items.length > 0 && !queues['next-turn'].length && items.length === queuedSettlements.size
-    && items.every(message => isAuthorizedSettlement(message, true)
-      && message.source.form === 'notice' && !externalChildren.has(message.source.senderSessionId));
+    && !activeChildren.size && !registeredJobs.size && !pendingCalls.size && !claimedSteers.size
+    && items.length > 0 && !queues['next-turn'].length && items.length === queuedSettlements.size + queuedRelays.size
+    && new Set(items.map(item => item.id)).size === items.length
+    && items.every(message => !externalChildren.has(message.source?.senderSessionId)
+      && (isAuthorizedSettlement(message, true) && message.source.form === 'notice'
+        || isAuthorizedRelay(message, true) && message.source.form === 'relay'
+          && [...queuedSettlements.values()].includes(message.source.senderSessionId)));
   const claim = (message, inboxTarget) => {
     if (openTurn === null || attestedContext(message, passiveIds, originalInputs)) return;
     const notice = planNotices.get(message.id);
@@ -487,8 +493,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
         || data.start + count > queue.length) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.JournalInvalid };
       const removed = queue.splice(data.start, count, ...data.inserted);
       if (inherited) { for (const message of data.inserted) inheritedIds.add(message.id); continue; }
-      // Commit the verified discard at its own sequence, before any successor runs.
-      if (data.target === 'next-step' && data.outcome === 'canceled' && !queue.length && onlyStoppedNotices(removed)) status = CANCELLED;
+      if (data.target === 'next-step' && data.outcome === 'canceled' && !queue.length && onlyStoppedNotices(removed)) {
+        if (removed.some(item => item.source.kind === 'agent-message')) childDiscardSeq = seq;
+        status = CANCELLED;
+      }
       if (data.outcome === 'canceled' && removed.some(owns)) { status = CANCELLED; unknownReason = undefined; unknownForeignSources = undefined; }
       else if (!data.outcome) for (const message of removed) claim(message, data.target);
       for (const message of removed) {
@@ -691,6 +699,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       && (!activeChildren.size || mayCancelChildren && ![...activeChildren].some(id => externalChildren.has(id))),
     cancellableChildren: mayCancelChildren ? [...activeChildren].filter(id => !externalChildren.has(id)) : [],
     ...(stoppedNotices ? { _stoppedNotices: queued } : {}),
+    ...(childDiscardSeq !== undefined && finalStatus === CANCELLED ? { _childDiscardSeq: childDiscardSeq } : {}),
     ...(unsettledChildren ? { _pendingChildren: unsettledChildren, _parentTerminal: parentTerminal } : {}),
     ...(mayRepair ? { _mayRepair: true } : {}) };
 }
@@ -984,8 +993,29 @@ export async function recoverDesktopSteers(ctx, payload) {
 }
 
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
+  const result = await readRemoteTurn(ctx, payload, cancel, desktopStop);
+  if (result._childDiscardSeq === undefined) return result;
+  // The parent journal records removal, not child inactivity. Recheck even
+  // on cache hits and after a lost reply, once the reader has been closed.
+  const { _childDiscardSeq, ...evidence } = result;
+  if (evidence.hasActiveRun !== false) return { status: UNKNOWN, hasActiveRun: true };
+  const proof = await confirmDesktopChildren(ctx, {
+    sessionId: payload.sessionId, requestId: payload.requestId, confirmChildren: { turn: evidence.turn },
+  }, false, inspectRemoteTurn, analyzeSessionEventsIdle, inspectChildJournal, _childDiscardSeq);
+  return proof.childDiscardConfirmed ? { ...evidence, childDiscardConfirmed: true } : { status: UNKNOWN, hasActiveRun: true };
+}
+
+async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.InvalidPayload };
+  if (payload.confirmChildren !== undefined) {
+    if (!desktopStop || payload.confirmReturnedInput !== undefined) return { status: UNKNOWN };
+    return confirmDesktopChildren(ctx, payload, cancel, inspectRemoteTurn, analyzeSessionEventsIdle, inspectChildJournal);
+  }
+  if (payload.confirmReturnedInput !== undefined) {
+    if (!desktopStop || !cancel || !payload.confirmReturnedInput) return { status: UNKNOWN };
+    return confirmReturnedDesktopInput(ctx, payload, inspectRemoteTurn, analyzeSessionEventsIdle);
+  }
   if ((payload.confirmNotReceived === true || payload.confirmContinuation === true) && !cancel && !desktopStop) {
     // A normal read may race another Host's writer or reuse a replay window.
     // Only attest absence in the complete log while holding the sole writer.
@@ -1032,6 +1062,8 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
   const key = replay ? JSON.stringify([sessionId, requestId, payload.localSteerIds ?? null]) : undefined;
   const agent = ctx.get('agents')?.get(sessionId);
   if (agent) {
+    if (hasUnflushedDesktopInput(agent) && (!desktopStop || !cancel || !await flushDesktopInput(ctx, agent)
+      || ctx.get('agents')?.get(sessionId) !== agent)) return { status: UNKNOWN, hasActiveRun: true };
     const inspect = () => {
       const revision = replay && Number.isSafeInteger(agent.session.seq) ? agent.session.seq : undefined;
       let evidence = replay && replayPage(agent.session, key, revision, payload.afterSeq);
@@ -1056,6 +1088,9 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     };
     let evidence = inspect();
     if (evidence._stoppedNotices && agent.status === 'idle') {
+      if (evidence._stoppedNotices.some(item => item.source.kind === 'agent-message')) {
+        return { ...stripInternal(evidence), canFinalizeChildren: true };
+      }
       if (!cancel) return { ...stripInternal(evidence), canFinalizeStop: true };
       const notices = evidence._stoppedNotices;
       const seq = agent.session.seq;
@@ -1127,6 +1162,9 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
     if (recoverCua && handle.access === 'write' && handle.id === sessionId && !ctx.get('agents')?.get(sessionId)) {
       evidence = recoverCompletedStop(events, handle.inheritedEventCount, payload, evidence, cancel);
+    }
+    if (evidence._stoppedNotices?.some(item => item.source.kind === 'agent-message')) {
+      return { ...stripInternal(evidence), canFinalizeChildren: true, canCancel: false };
     }
     if (evidence._stoppedNotices && cancel && handle.access === 'write' && handle.id === sessionId
       && events.every((event, index) => event.seq === index) && Number.isFinite(events.at(-1)?.time)

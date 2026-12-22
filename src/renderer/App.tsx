@@ -85,7 +85,13 @@ import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeSt
 import { resolveWhatsNewInfo } from './components/update/appUpdateStageModel';
 import AppUpdateWhatsNewDialog from './components/update/AppUpdateWhatsNewDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
-import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
+import {
+  defaultConfig,
+  extractProviderHost,
+  getProviderDisplayName,
+  isUnnamedCustomProvider,
+  ShortcutAction,
+} from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
@@ -1461,18 +1467,37 @@ const App: React.FC = () => {
     });
 
     if (config.providers) {
-      const allModels: { id: string; name: string; provider?: string; providerKey?: string; openClawProviderId?: string; supportsImage?: boolean }[] = [];
+      const allModels: {
+        id: string;
+        name: string;
+        provider?: string;
+        providerKey?: string;
+        providerHost?: string;
+        isUnnamedCustomProvider?: boolean;
+        openClawProviderId?: string;
+        supportsImage?: boolean;
+        supportsThinking?: boolean;
+        contextWindow?: number;
+        maxTokens?: number;
+      }[] = [];
       Object.entries(config.providers).forEach(([providerName, providerConfig]) => {
         if (providerConfig.enabled && providerConfig.models) {
           const openClawProviderId = ProviderRegistry.getOpenClawProviderIdForConfig(providerName, providerConfig);
-          providerConfig.models.forEach((model: { id: string; name: string; supportsImage?: boolean }) => {
+          const providerHost = extractProviderHost(providerConfig.oauthBaseUrl || providerConfig.baseUrl);
+          const unnamedCustomProvider = isUnnamedCustomProvider(providerName, providerConfig);
+          providerConfig.models.forEach((model) => {
             allModels.push({
               id: model.id,
               name: model.name,
               provider: getProviderDisplayName(providerName, providerConfig),
               providerKey: providerName,
+              ...(providerHost ? { providerHost } : {}),
+              ...(unnamedCustomProvider ? { isUnnamedCustomProvider: true } : {}),
               openClawProviderId,
               supportsImage: model.supportsImage ?? false,
+              ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+              ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+              ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
             });
           });
         }

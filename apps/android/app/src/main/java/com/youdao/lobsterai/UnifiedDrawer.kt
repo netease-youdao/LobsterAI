@@ -236,7 +236,8 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
                 CloudDrawerTaskActions(ws, record, busy, deleteCloud) {
                     DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, session.id == selectedCloud,
                         loading = session.runStatus in cloudDrawerLoadingStates, needsAttention = session.needsDrawerAttention,
-                        session = session, active = active, source = TaskSource.CLOUD.takeIf { showSource }) { openCloud(session.id) }
+                        session = session, active = active, source = TaskSource.CLOUD.takeIf { showSource },
+                        scheduled = record.isScheduledTask()) { openCloud(session.id) }
                 }
             } else {
                 val loadingTask = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||

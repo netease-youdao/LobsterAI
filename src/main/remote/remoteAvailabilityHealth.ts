@@ -51,12 +51,45 @@ function queries(db: Database.Database): HealthStatements {
   }
   return saved;
 }
-export function recordAvailabilityObjectHealth(store: RemoteStore, scope: string, localId: string, key: string, revision: string, representation: string): void {
+type HealthEvidence = [scope: string, localId: string, key: string, revision: number, representation: string];
+
+// A batch lives only for the synchronous portion of an acknowledged scan.
+// Never hold a SQLite transaction across a yield or a transport request.
+export class AvailabilityHealthBatch {
+  private pending: HealthEvidence[] = [];
+  private prepared?: ReturnType<typeof prepareWrites>;
+
+  constructor(private readonly store: RemoteStore) {}
+
+  get writes(): ReturnType<typeof prepareWrites> {
+    return this.prepared ??= queries(this.store.db).writes;
+  }
+
+  add(row: HealthEvidence): void {
+    this.pending.push(row);
+    if (this.pending.length === 8) this.flush();
+  }
+
+  flush(): void {
+    const writes = this.prepared;
+    this.prepared = undefined;
+    if (!writes || !this.pending.length) return;
+    const rows = this.pending;
+    this.pending = [];
+    this.store.db.transaction(() => {
+      for (const row of rows) writes.write.run(...row);
+    })();
+  }
+}
+
+export function recordAvailabilityObjectHealth(store: RemoteStore, scope: string, localId: string, key: string, revision: string,
+  representation: string, batch?: AvailabilityHealthBatch): void {
   if (!/^[0-9]{1,16}$/u.test(revision) || !Number.isSafeInteger(Number(revision))) throw new Error('REMOTE_HEALTH_REVISION_INVALID');
-  const { writes } = queries(store.db), next = Number(revision);
+  const writes = batch?.writes ?? queries(store.db).writes, next = Number(revision);
   const current = writes.current.get(scope, localId, key) as { revision: number; representation: string } | undefined;
   if (current && (current.revision > next || current.revision === next && current.representation === representation)) return;
-  writes.write.run(scope, localId, key, next, representation);
+  if (batch) batch.add([scope, localId, key, next, representation]);
+  else writes.write.run(scope, localId, key, next, representation);
 }
 export function availabilitySourceHealth(store: RemoteStore, scope: string, localId: string): { pending: number; oldest: number | null; unavailable: boolean; desktopOnly: boolean } {
   const saved = queries(store.db), reads = saved.reads ??= prepareReads(store.db);

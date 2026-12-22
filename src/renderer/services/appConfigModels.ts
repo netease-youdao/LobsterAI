@@ -1,5 +1,9 @@
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../../shared/providers';
-import { getProviderDisplayName } from '../config';
+import {
+  extractProviderHost,
+  getProviderDisplayName,
+  isUnnamedCustomProvider,
+} from '../config';
 import { store } from '../store';
 import { setAvailableModels, setDefaultSelectedModel } from '../store/slices/modelSlice';
 import type { ApiConfig } from './api';
@@ -12,8 +16,13 @@ export interface ProviderModelOption {
   name: string;
   provider?: string;
   providerKey?: string;
+  providerHost?: string;
+  isUnnamedCustomProvider?: boolean;
   openClawProviderId?: string;
   supportsImage?: boolean;
+  supportsThinking?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 /**
@@ -35,17 +44,24 @@ export function applyAppConfigToStore(log?: (label: string) => void): ProviderMo
     Object.entries(config.providers).forEach(([providerName, providerConfig]) => {
       if (providerConfig.enabled && providerConfig.models) {
         const openClawProviderId = ProviderRegistry.getOpenClawProviderIdForConfig(providerName, providerConfig);
+        const providerHost = extractProviderHost(providerConfig.oauthBaseUrl || providerConfig.baseUrl);
+        const unnamedCustomProvider = isUnnamedCustomProvider(providerName, providerConfig);
         if (providerName === ProviderName.Minimax && providerConfig.authType === ProviderAuthType.OAuth) {
           log?.('MiniMax OAuth provider resolved to OpenClaw minimax-portal');
         }
-        providerConfig.models.forEach((model: { id: string; name: string; supportsImage?: boolean }) => {
+        providerConfig.models.forEach((model) => {
           providerModels.push({
             id: model.id,
             name: model.name,
             provider: getProviderDisplayName(providerName, providerConfig),
             providerKey: providerName,
+            ...(providerHost ? { providerHost } : {}),
+            ...(unnamedCustomProvider ? { isUnnamedCustomProvider: true } : {}),
             openClawProviderId,
             supportsImage: model.supportsImage ?? false,
+            ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+            ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+            ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
           });
         });
       }

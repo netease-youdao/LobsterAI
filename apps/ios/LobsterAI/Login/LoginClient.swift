@@ -317,6 +317,7 @@ final class LoginClient: ObservableObject, AccountSessionRefreshing {
                     self.isClosingAccount = false; completion(.failure(error)); return
                 }
                 analytics.record(stage: "server_result", outcome: "success")
+                try? ScheduleJournal.destroy(owner: owner)
                 self.logout { result in
                     self.isClosingAccount = false
                     guard self.sessionGeneration == stamp + 1 else {

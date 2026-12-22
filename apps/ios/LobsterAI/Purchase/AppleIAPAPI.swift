@@ -1,13 +1,23 @@
 import Foundation
+import StoreKit
 import os.log
 
 @MainActor protocol AppleIAPServing {
     func catalog(for user: LoginUser) async throws -> IAPCatalog
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser) async throws -> IAPPurchasePreflight
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?, introTrial: Bool?, declineIntroTrial: Bool) async throws -> IAPPurchasePreflight
     func sync(jws: String, context: String?, user: LoginUser) async throws -> IAPSyncResult
     func result(id: String, user: LoginUser) async throws -> IAPSyncResult
     func entitlements(for user: LoginUser) async throws -> IAPEntitlements
+    func refundReview(_ change: IAPRefundChange?, user: LoginUser) async throws -> IAPRefundReview
 }
+
+#if REMOTE_UNIT_TESTS
+extension AppleIAPServing {
+    func refundReview(_ change: IAPRefundChange?, user: LoginUser) async throws -> IAPRefundReview {
+        throw IAPError.unavailable
+    }
+}
+#endif
 
 /// Separate transport: IAP accepts only a personal access token, never shared cookies.
 @MainActor final class AppleIAPAPI: AppleIAPServing {
@@ -31,8 +41,18 @@ import os.log
     }
 
     func catalog(for user: LoginUser) async throws -> IAPCatalog { try await request("products", user: user) }
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser) async throws -> IAPPurchasePreflight {
-        let body = try IAPPreflightRequest(productId: product, idempotencyKey: key.uuidString, history: history).encoded()
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction? = nil, grantUpgrade: String? = nil, introTrial: Bool? = nil, declineIntroTrial: Bool = false) async throws -> IAPPurchasePreflight {
+        var signedAppTransaction: String?
+        if introTrial == false {
+            guard #available(iOS 16.0, *) else { throw IAPPreflightIssue.unavailable }
+            guard let transaction = try? await AppTransaction.shared else { throw IAPPreflightIssue.historyNotReady }
+            guard case .verified = transaction else { throw IAPPreflightIssue.historyRejected }
+            signedAppTransaction = transaction.jwsRepresentation
+        }
+        let body = try IAPPreflightRequest(productId: product, idempotencyKey: key.uuidString, history: history,
+                                           employeeOffer: employeeOffer, grantUpgrade: grantUpgrade,
+                                           introTrial: introTrial, signedAppTransaction: signedAppTransaction,
+                                           declineIntroTrial: declineIntroTrial ? true : nil).encoded()
         do { return try await request("v2/purchase-context", user: user, body: body) }
         catch IAPError.server(_, 42201, _) { throw IAPPreflightIssue.historyRejected }
     }
@@ -47,6 +67,11 @@ import os.log
         return try await request("sync-results/" + segment, user: user)
     }
     func entitlements(for user: LoginUser) async throws -> IAPEntitlements { try await request("entitlements", user: user) }
+    func refundReview(_ change: IAPRefundChange?, user: LoginUser) async throws -> IAPRefundReview {
+        guard let change else { return try await request("refund-review", user: user) }
+        let (path, data) = try change.encoded()
+        return try await request(path, user: user, body: data)
+    }
 
     private func token(_ user: LoginUser, refresh: Bool) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
@@ -116,6 +141,10 @@ import os.log
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(L10n.language.rawValue, forHTTPHeaderField: "Accept-Language")
+            if path == "products" {
+                request.setValue("1", forHTTPHeaderField: "X-Grant-Upgrade")
+                request.setValue("1", forHTTPHeaderField: "X-Employee-Subscription")
+            }
             request.httpBody = body
             guard (request.httpBody?.count ?? 0) <= 256 * 1024 else { throw IAPError.invalidResponse }
             let networkStart = ProcessInfo.processInfo.systemUptime

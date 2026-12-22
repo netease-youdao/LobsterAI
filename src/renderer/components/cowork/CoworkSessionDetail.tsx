@@ -1425,13 +1425,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron.platform === 'win32';
   const toggleArtifactPanelShortcutHint = useShortcutHint(ShortcutAction.ToggleArtifacts);
   const currentSession = useSelector(selectCurrentSession);
-  useRemoteSessionRead(currentSession);
+  const readOnlyHistory = currentSession?.readOnlyHistory === true;
+  useRemoteSessionRead(readOnlyHistory ? null : currentSession);
   const sessionId = currentSession?.id;
   const pendingPermissions = useSelector(selectPendingPermissions);
   const enterpriseAccountContext = useSelector(selectEnterpriseAccountContext);
   const isStreaming = useSelector(selectIsStreaming);
   const recovery = useDshMessageRecovery(currentSession?.id, isStreaming);
-  const remoteManaged = useSelector(selectRemoteManaged);
+  // Restored history shares the local action restrictions of IM sessions, but has its own notice.
+  const remoteManaged = useSelector(selectRemoteManaged) || readOnlyHistory;
   const lastMessageContent = useSelector(selectLastMessageContent);
   const messagesLength = useSelector(selectCurrentMessagesLength);
   const skills = useSelector((state: RootState) => state.skill.skills);
@@ -8098,7 +8100,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         {recoveryPresentation.primaryNoticeKey && recoveryActions && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
             <SessionRecoveryNotice
+              key={currentSession.id}
               noticeKey={recoveryPresentation.primaryNoticeKey}
+              onCheck={recoveryPresentation.hasHistoryRecovery && !recoveryPresentation.hasLegacyContinuation
+                ? () => coworkService.refreshSessionRecoveryTokens(currentSession.id, true) : undefined}
               onContinueLegacy={recoveryActions.onContinueLegacy}
               onCreateFromHistory={recoveryActions.onCreateFromHistory}
               busy={recoveryActions.busy}
@@ -8278,7 +8283,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               <div ref={setSteerPreviewPortalTarget} />
             </div>
           )}
-          <CoworkPromptInput
+          {readOnlyHistory ? (
+            <div role="status" className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm text-secondary">
+              <span>{i18nService.t('coworkReadOnlyHistory')}</span>
+              {onNewChat && (
+                <button type="button" onClick={onNewChat} className="shrink-0 font-medium text-primary hover:underline">
+                  {i18nService.t('newChat')}
+                </button>
+              )}
+            </div>
+          ) : <CoworkPromptInput
             ref={promptInputRef}
             onSubmit={handlePromptSubmit}
             onFollowUpBegin={followSubmittedMessage}
@@ -8344,7 +8358,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 className={isArtifactPanelExpanded ? '-mr-1' : undefined}
               />
             ) : undefined}
-          />
+          />}
         </div>
       </div>
       {isArtifactPanelExpanded && isExpandedPromptInputHidden && (

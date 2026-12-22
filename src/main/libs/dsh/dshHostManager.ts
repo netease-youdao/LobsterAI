@@ -102,6 +102,8 @@ export interface DshHostProviderModelSpec {
   contextWindows?: Array<{ id: string; label?: string; contextWindow: number }>;
   contextWindowDefault?: string;
   maxTokens?: number;
+  /** A fallback for normal requests only, not a declared model capability. */
+  maxTokensIsDefault?: boolean;
   defaultMaxTokens?: number;
   /** Let DSH end the turn on truncation and fit the output budget to the available context. */
   nativeOutputLimit?: boolean;

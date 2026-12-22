@@ -100,8 +100,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remotePermissionRequired: '需要操作确认',
     remoteReviewOnDesktop: '请在电脑端查看并确认此操作。',
     remoteSecureStorageUnavailable: '系统安全存储暂不可用，恢复后将重新检查远程连接。',
-    remoteIdentityUnreadable: '本机远程凭据无法读取。原有数据已保留，请恢复原凭据及其安全存储后重新检查。',
-    remoteIdentityInvalid: '本机远程凭据校验失败。原有数据已保留，请联系技术支持恢复。',
+    remoteIdentityUnreadable: '本机远程凭据无法读取。原有本地数据已保留，可在设备管理中重新检查或重新生成本机凭据。',
+    remoteIdentityInvalid: '本机远程凭据校验失败。原有本地数据已保留，可在设备管理中重新检查或重新生成本机凭据。',
     remoteLocalStorageUnavailable: '无法访问本机远程凭据文件，请检查文件权限和磁盘后重新检查。',
     remoteInitializationUnavailable: '本机远程模块未能初始化，请重新检查或联系技术支持。',
     ...messageEditTranslations.zh,
@@ -256,6 +256,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     feishuVerifyFailed: '验证失败',
 
     // Cowork working directory checks
+    workspaceSessionUnavailable: '无法使用此会话的工作目录，请检查当前账号和会话状态。',
+    workspaceDirectoryInvalid: '工作目录无效，请重新选择文件夹。',
+    workspaceDirectoryMissing: '找不到文件夹，请检查磁盘连接或重新选择文件夹。',
+    workspaceDirectoryPermissionDenied: '权限不足，请检查文件夹的访问权限。',
+    workspaceDirectoryOutsideRoot: '只能浏览当前工作目录内的文件夹。',
+    workspaceDirectoryReadFailed: '无法读取文件夹，请检查工作目录后重试。',
+    workspaceCreateDocumentFailed: '无法新建文档，请检查工作目录后重试。',
     coworkWorkingDirectoryMissing:
       '工作目录不可用：{path}。外接磁盘可能未连接，或文件夹已被移动、重命名或删除。请重新连接磁盘或恢复该文件夹，或改用其他文件夹。',
     coworkWorkingDirectoryNotFolder: '所选工作目录是文件而不是文件夹：{path}。请选择其他文件夹。',
@@ -731,8 +738,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remotePermissionRequired: 'Permission required',
     remoteReviewOnDesktop: 'Review this operation on the desktop.',
     remoteSecureStorageUnavailable: 'Secure system storage is temporarily unavailable. Remote access will be checked again after recovery.',
-    remoteIdentityUnreadable: 'Local remote credentials cannot be read. Existing data is preserved. Restore the original credentials and secure storage, then check again.',
-    remoteIdentityInvalid: 'Local remote credentials failed validation. Existing data is preserved. Contact support for recovery.',
+    remoteIdentityUnreadable: 'Local remote credentials cannot be read. Existing local data is preserved. Check again or regenerate local credentials in Device Management.',
+    remoteIdentityInvalid: 'Local remote credentials failed validation. Existing local data is preserved. Check again or regenerate local credentials in Device Management.',
     remoteLocalStorageUnavailable: 'Local remote credential files cannot be accessed. Check file permissions and disk access, then check again.',
     remoteInitializationUnavailable: 'The local remote module could not initialize. Check again or contact support.',
     ...messageEditTranslations.en,
@@ -896,6 +903,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     feishuVerifyFailed: 'Verification failed',
 
     // Cowork working directory checks
+    workspaceSessionUnavailable: 'This session’s working folder is unavailable. Check your account and session.',
+    workspaceDirectoryInvalid: 'The working folder is invalid. Choose another folder.',
+    workspaceDirectoryMissing: 'Folder not found. Check the drive connection or choose another folder.',
+    workspaceDirectoryPermissionDenied: 'Access denied. Check the folder permissions.',
+    workspaceDirectoryOutsideRoot: 'Choose a folder within the current workspace.',
+    workspaceDirectoryReadFailed: 'Cannot read the folder. Check the working folder and try again.',
+    workspaceCreateDocumentFailed: 'Cannot create the document. Check the working folder and try again.',
     coworkWorkingDirectoryMissing:
       'The working folder is unavailable: {path}. An external drive may be disconnected, or the folder was moved, renamed or deleted. Reconnect the drive or restore the folder, or use a different folder.',
     coworkWorkingDirectoryNotFolder: 'The selected working folder is a file, not a folder: {path}. Choose another folder.',

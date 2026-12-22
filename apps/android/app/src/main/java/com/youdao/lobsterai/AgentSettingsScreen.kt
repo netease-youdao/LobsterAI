@@ -621,21 +621,22 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                         it.ref == value.optString("modelRef") && it.version == value.optString("modelVersion")
                     }
                     Column(Modifier.fillMaxWidth().profileCard().padding(18.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                            if (section == RemoteAgentSettingsSection.MODEL || section == RemoteAgentSettingsSection.COLLABORATION)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    val title = when (section) {
-                                        RemoteAgentSettingsSection.MODEL -> "默认模型"
-                                        RemoteAgentSettingsSection.COLLABORATION -> "协作成员"
-                                        else -> null
+                            if (section == RemoteAgentSettingsSection.MODEL || section == RemoteAgentSettingsSection.COLLABORATION) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        val title = when (section) {
+                                            RemoteAgentSettingsSection.MODEL -> "默认模型"
+                                            RemoteAgentSettingsSection.COLLABORATION -> "协作成员"
+                                            else -> null
+                                        }
+                                        title?.let { Text(t(it), style = LobsterTypography.CardTitle) }
                                     }
-                                    title?.let { Text(t(it), style = LobsterTypography.CardTitle) }
-                                }
-                                if (displayedSection == sectionName && editable && canSave &&
-                                    (section != RemoteAgentSettingsSection.MODEL || pickerModels.isNotEmpty())) {
-                                    RemotePickerDoneButton(onClick = { AppAnalytics.record(RLogAction.AGENT_SETTINGS, "operation" to "open_editor", "section" to section.wire); editingRevision = data.optString("revision"); editing = true },
-                                        title = t(if (section == RemoteAgentSettingsSection.MODEL) "更改模型" else "管理协作"))
+                                    if (displayedSection == sectionName && editable && canSave &&
+                                        (section != RemoteAgentSettingsSection.MODEL || pickerModels.isNotEmpty())) {
+                                        RemotePickerDoneButton(onClick = { AppAnalytics.record(RLogAction.AGENT_SETTINGS, "operation" to "open_editor", "section" to section.wire); editingRevision = data.optString("revision"); editing = true },
+                                            title = t(if (section == RemoteAgentSettingsSection.MODEL) "更改模型" else "管理协作"))
+                                    }
                                 }
                             }
                             when (section) {

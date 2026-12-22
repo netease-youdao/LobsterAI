@@ -10,6 +10,7 @@ import { type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork
 import {
   isModelSwitchConfirmSkipped,
   MODEL_SWITCH_CONFIRM_SKIP_STORAGE_KEY,
+  resolveModelChangePairDisplayNames,
   resolveModelSwitchConfirmation,
   setModelSwitchConfirmSkipped,
 } from './modelSwitchConfirm';
@@ -300,6 +301,74 @@ describe('resolveModelSwitchConfirmation', () => {
     expect(result).toEqual({
       previousModelName: 'DeepSeek Flash',
       nextModelName: 'Opus 4',
+    });
+  });
+
+  test('disambiguates same-name models from different providers with provider labels', () => {
+    const relayA: Model = {
+      id: 'deepseek-v4.1-flash-1017',
+      name: 'DeepSeek-V4.1-Flash-1017',
+      provider: '公司中转',
+      providerKey: 'custom_0',
+      openClawProviderId: 'custom_0',
+    };
+    const unnamedRelayB: Model = {
+      id: 'deepseek-v4.1-flash-1017',
+      name: 'DeepSeek-V4.1-Flash-1017',
+      provider: 'Custom1',
+      providerKey: 'custom_1',
+      providerHost: 'api.siliconflow.cn',
+      isUnnamedCustomProvider: true,
+      openClawProviderId: 'custom_1',
+    };
+    const models = [relayA, unnamedRelayB];
+
+    const confirmation = resolveModelSwitchConfirmation({
+      session: makeSession({ modelOverride: 'custom_0/deepseek-v4.1-flash-1017' }),
+      availableModels: models,
+      currentEffectiveModel: relayA,
+      nextModel: unnamedRelayB,
+      sessionModelIsInvalid: false,
+    });
+
+    expect(confirmation).toEqual({
+      previousModelName: 'DeepSeek-V4.1-Flash-1017 (公司中转)',
+      nextModelName: 'DeepSeek-V4.1-Flash-1017 (Custom1 · api.siliconflow.cn)',
+    });
+
+    expect(resolveModelChangePairDisplayNames({
+      previousModelRef: 'custom_0/deepseek-v4.1-flash-1017',
+      nextModelRef: 'custom_1/deepseek-v4.1-flash-1017',
+      models,
+    })).toEqual({
+      previousModelName: 'DeepSeek-V4.1-Flash-1017 (公司中转)',
+      nextModelName: 'DeepSeek-V4.1-Flash-1017 (Custom1 · api.siliconflow.cn)',
+    });
+  });
+
+  test('disambiguates same-name switch between a plan model and a custom model', () => {
+    const planSameName: Model = {
+      id: 'deepseek-v4.1-flash-YoudaoInner',
+      name: 'DeepSeek-V4.1-Flash',
+      providerKey: ProviderName.LobsteraiServer,
+      isServerModel: true,
+      accessible: true,
+    };
+    const customSameName: Model = {
+      id: 'deepseek-v4.1-flash',
+      name: 'DeepSeek-V4.1-Flash',
+      provider: 'DeepSeek',
+      providerKey: ProviderName.DeepSeek,
+      openClawProviderId: ProviderName.DeepSeek,
+    };
+
+    expect(resolveModelChangePairDisplayNames({
+      previousModelRef: `${ProviderName.LobsteraiServer}/${planSameName.id}`,
+      nextModelRef: `${ProviderName.DeepSeek}/${customSameName.id}`,
+      models: [planSameName, customSameName],
+    })).toEqual({
+      previousModelName: 'DeepSeek-V4.1-Flash (套餐模型)',
+      nextModelName: 'DeepSeek-V4.1-Flash (DeepSeek)',
     });
   });
 });

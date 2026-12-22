@@ -71,10 +71,15 @@ internal fun mergeCloudTaskRow(row: JSONObject, known: JSONObject?): JSONObject 
     val versionOrder = RemoteSessionReadState.compare(known.field("version"), row.field("version")) ?: 0
     val newer = if (versionOrder > 0) known else row
     val older = if (versionOrder > 0) row else known
-    val merged = if (versionOrder > 0) JSONObject(row.toString()).apply {
+    val combined = if (versionOrder > 0) JSONObject(row.toString()).apply {
         for (key in known.keys()) put(key, known.get(key))
         if (!known.has("run")) remove("run")
     } else row
+    val origin = newer.opt("isScheduledTask") as? Boolean ?: older.opt("isScheduledTask") as? Boolean
+        ?: true.takeIf { newer.isScheduledTask() || older.isScheduledTask() }
+    val merged = if (origin != null && combined.opt("isScheduledTask") != origin) {
+        JSONObject(combined.toString()).put("isScheduledTask", origin)
+    } else combined
     val previousRun = older.optJSONObject("run") ?: return merged
     val runId = previousRun.field("runId") ?: return merged
     val currentRun = newer.optJSONObject("run")
@@ -90,7 +95,24 @@ internal fun mergeCloudTaskRow(row: JSONObject, known: JSONObject?): JSONObject 
 
 internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPreferences, private val owner: String,
                              private val currentTaskAttribution: () -> TaskAttribution? = { null }) {
-    private var caps by mutableStateOf<JSONObject?>(null)
+    var caps by mutableStateOf<JSONObject?>(null); private set
+    val schedules = CloudScheduleStore(this, prefs, owner)
+    var scheduleNavigation by mutableStateOf(ScheduleNavigation())
+    var scheduleDraft by mutableStateOf<String?>(null)
+    var scheduleDecisions = ScheduleDecisions(); private set
+    val supportsScheduleAgent get() = caps.offersScheduleAgent
+
+    fun resetSchedules(deleted: Boolean = false) {
+        schedules.reset(deleted)
+        scheduleDraft = null
+        scheduleNavigation = ScheduleNavigation()
+        scheduleDecisions = ScheduleDecisions()
+    }
+
+    fun applyScheduleReceipt(reference: ScheduleCardReference, receipt: JSONObject) {
+        snapshot = snapshot?.withScheduleReceipt(reference, receipt)
+    }
+
     var catalog by mutableStateOf<JSONObject?>(null); private set
     var creationOptions by mutableStateOf<JSONObject?>(null); private set
     var creationMode by mutableStateOf("standard"); private set
@@ -253,6 +275,7 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
             if (env.isEmpty() || (0 until versions.length()).none { versions.optInt(it) == 1 }) {
                 clearCreationOptions()
                 clearAllTurnUsages()
+                resetSchedules()
                 caps = null
                 catalogProblem = CatalogProblem.UNSUPPORTED
                 return
@@ -260,6 +283,7 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
             loadingCapabilities = false
             if (api.environment != null && (api.environment != env || previousIdentity != api.identity)) {
                 close()
+                resetSchedules()
                 clearAllTurnUsages()
                 listGeneration++
                 listBusy = false
@@ -270,6 +294,8 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
                 tasks = emptyList(); cursor = null; catalog = null; creationOptions = null; model = null; skills = emptySet(); picked = null
             }
             api.environment = env
+            if (caps.offersSchedules && !value.offersSchedules) resetSchedules()
+            if (!value.offersScheduleAgent) scheduleDraft = null
             caps = value
             if (!turnCredits) {
                 clearAllTurnUsages()
@@ -325,6 +351,7 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
             catalogProblem = when {
                 loadingCapabilities && e is CloudFailure && e.status in setOf(404, 501) -> {
                     clearCreationOptions()
+                    resetSchedules()
                     caps = null
                     CatalogProblem.UNSUPPORTED
                 }
@@ -347,6 +374,7 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
 
     fun select(value: Boolean) {
         if (cloud != value) AppAnalytics.record(RLogAction.DEVICE, "operation" to "switch_location", "outcome" to if (value) "cloud" else "computer")
+        if (!value) scheduleDraft = null
         picked = value; cloud = value
         if (api.environment != null) prefs.edit().putBoolean(prefKey, value).apply()
     }
@@ -429,6 +457,7 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
             val toolsPage = copy.getJSONObject("tools").getJSONArray("items")
             val index = (0 until toolsPage.length()).firstOrNull { toolsPage.getJSONObject(it).field("toolCallId") == callId }
             val previous = index?.let(toolsPage::getJSONObject)
+            if (!validScheduleToolUpdate(event, data, previous)) return false
             val revision = data.field("revision")?.toLongOrNull() ?: return false
             if (revision != (previous?.optLong("revision") ?: 0L) + 1) return false
             val row = JSONObject(data.toString()).put("firstSeq", previous?.field("firstSeq") ?: seq.toString())
@@ -586,6 +615,10 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
         summary.put("run", latest?.let {
             cloudObject("runId" to it.field("id"), "status" to it.field("status"), "phase" to it.field("phase"))
         } ?: JSONObject.NULL)
+        if (summary.isNull("isScheduledTask") &&
+            next.optJSONObject("messages")?.cloudRows("items")?.any { it.field("runId").isScheduledRun() } == true) {
+            summary.put("isScheduledTask", true)
+        }
         val latestSummary = mergeCloudTaskRow(summary, detailSummaries[id])
         detailSummaries[id] = latestSummary
         tasks = tasks.map { row ->
@@ -637,6 +670,7 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
     }
 
     fun retire(id: String) {
+        schedules.removeTask(id)
         listGeneration++
         listBusy = false
         clearTurnUsagesForTask(id)
@@ -832,7 +866,9 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
                         cloudObject("id" to it.id, "version" to it.version)
                     })
                 }
-                cloudObject("requestId" to cloudUuid(), "input" to cloudObject("text" to text, "assets" to assets, "preferredSkills" to preferred),
+                val executionMode = if (id == null) mode else task?.field("executionMode") ?: "standard"
+                cloudObject("requestId" to cloudUuid(), "input" to cloudObject("text" to text, "assets" to assets,
+                    "preferredSkills" to preferred, "scheduleTimeZone" to caps.scheduleTimeZone(executionMode)),
                     "executionMode" to mode.takeIf { id == null && it == "file_processing" },
                     "expectedVersion" to version, "catalogVersion" to catalogVersion?.takeIf { id == null },
                     "model" to selected?.let { cloudObject("modelRef" to it.getString("modelRef"), "version" to it.getString("version")) })

@@ -60,9 +60,12 @@ internal fun JSONObject.cloudSummary(): RemoteSessionSummary {
         status)
 }
 
+internal const val SCHEDULE_CARD_SECTION = "scheduleCard"
+
 internal data class CloudTimelineRow(val section: String, val key: String, val item: JSONObject, val files: List<JSONObject> = emptyList(),
     val steps: List<CloudTimelineRow> = emptyList(), val folded: List<CloudTimelineRow> = emptyList(),
-    val runId: String? = item.field("runId"), val timestamps: List<Long> = emptyList(), val liveActivity: Boolean = false)
+    val runId: String? = item.field("runId"), val timestamps: List<Long> = emptyList(), val liveActivity: Boolean = false,
+    val scheduleCard: ScheduleCardReference? = null)
 
 private fun CloudTimelineRow.hasAnswerContent(body: String? = null): Boolean =
     item.optJSONObject("contentRef") != null || (body ?: item.cloudMessage().body).isNotBlank() ||
@@ -214,7 +217,22 @@ internal fun JSONObject.cloudTimelineEntries(): List<CloudTimelineRow> {
         }
     }
     flushTurn()
-    return entries
+    // Cards belong to the turn, outside the collapsible tool process. Never parse assistant text for actions.
+    val task = optJSONObject("task")?.field("id") ?: return entries
+    val cards = timeline.mapNotNull { row ->
+        if (row.section != "tools") return@mapNotNull null
+        val card = ScheduleCardReference.from(task, row.item) ?: return@mapNotNull null
+        CloudTimelineRow(SCHEDULE_CARD_SECTION, "$SCHEDULE_CARD_SECTION/${card.run}/${card.call}", row.item, scheduleCard = card)
+    }
+    if (cards.isEmpty()) return entries
+    val grouped = cards.groupBy { it.runId }
+    val ends = entries.associateBy { it.runId }
+    return buildList {
+        for (entry in entries) {
+            add(entry)
+            if (entry === ends[entry.runId]) grouped[entry.runId]?.let { addAll(it) }
+        }
+    }
 }
 
 /** Maps each runId to the last visible assistant message row key that can host the turn's footer credits. */
@@ -241,7 +259,7 @@ internal fun JSONObject.cloudToolTitle(run: JSONObject?, translate: (String) -> 
         "cloud_web_fetch" -> translate("读取网页")
         "ask_user_question" -> translate("询问用户")
         "cloud_exec", "bash", "exec", "shell" -> translate("运行命令")
-        else -> name ?: translate("工具调用")
+        else -> ScheduleAgentOperation.entries.firstOrNull { it.tool == name }?.label ?: name ?: translate("工具调用")
     }
     val state = cloudToolStatus(run)
     if (isExecutingCloudTool() && run?.field("status") == "running" && liveToolLabel() != "正在调用工具") {

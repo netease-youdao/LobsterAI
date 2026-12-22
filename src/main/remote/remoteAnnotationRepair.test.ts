@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { annotationRepairCandidates } from './remoteAnnotationRepair';
+import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { RemoteAvailabilityStore } from './remoteAvailabilityStore';
 
 const cleanup: Array<() => void> = [];
@@ -64,4 +65,19 @@ it('reuses prepared statements and skips no-op cursor writes on empty sessions',
     corePrepare.mockRestore();
     ledgerPrepare.mockRestore();
   }
+});
+
+it('advances past verified pages without writing and still catches a revised user beyond the live window', () => {
+  const f = fixture();
+  for (let n = 0; n < 70; n++) f.add(String(n).padStart(3, '0'));
+  f.ledger.db.prepare('UPDATE availability_objects SET result=?')
+    .run(JSON.stringify({ annotationDisplayVersion: RemoteAnnotationDisplayVersion }));
+  const changes = f.ledger.db.prepare('SELECT total_changes()').pluck();
+  const start = changes.get();
+  for (let n = 0; n < 6; n++) expect(f.scan()).toEqual([]);
+  expect(changes.get()).toBe(start);
+  f.core.exec("UPDATE remote_live_revisions SET revision=8 WHERE object_id='068'");
+  expect(f.scan()).toEqual([]);
+  expect(f.scan()).toEqual([]);
+  expect(f.scan()).toMatchObject([{ object_id: '068', revision: 8, annotationCheck: true }]);
 });

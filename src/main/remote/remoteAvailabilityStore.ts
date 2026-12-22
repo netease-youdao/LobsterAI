@@ -164,7 +164,13 @@ export class RemoteAvailabilityStore {
       for (const column of ['object_id', 'object_kind', 'request_hash', 'resolution_body', 'resolution_receipt']) {
         if (!columns.has(column)) database.exec(`ALTER TABLE availability_requests ADD COLUMN ${column} TEXT`);
       }
-      database.exec('CREATE INDEX IF NOT EXISTS idx_availability_request_object ON availability_requests(scope,lane,local_id,object_kind,object_id)');
+      // Scheduling hints live with the sealed operation, outside its immutable bytes and hash.
+      for (const [column, type] of [['wait_key', 'TEXT'], ['wait_until', 'INTEGER'], ['wait_count', 'INTEGER']]) {
+        if (!columns.has(column)) database.exec(`ALTER TABLE availability_requests ADD COLUMN ${column} ${type}`);
+      }
+      database.exec(`CREATE INDEX IF NOT EXISTS idx_availability_request_object ON availability_requests(scope,lane,local_id,object_kind,object_id);
+        CREATE INDEX IF NOT EXISTS idx_availability_request_wait ON availability_requests(scope,local_id,wait_key,wait_until)
+          WHERE wait_key IS NOT NULL AND resolution_receipt IS NULL`);
       // The locator commits before any caller can send a request sealed in this ledger.
       core?.prepare("UPDATE remote_control_ledger_locator SET phase='ready' WHERE id=1 AND phase='prepared'").run();
       this.database = database;
