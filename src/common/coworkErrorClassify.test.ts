@@ -351,6 +351,22 @@ test('model response timeout: OpenClaw request timeout', () => {
   expect(classifyError('LLM request timed out.')).toBe('coworkErrorModelResponseTimeout');
 });
 
+// ==================== Incomplete mid-stream responses ====================
+
+test.each([
+  'The model failed to generate a complete response. Please retry.',
+  'The provider ended the response before it was complete.',
+  'Upstream error: The model stopped before completing the response.',
+  'The provider reported a failure while generating the response.',
+  'Incomplete response returned, reason: unexpected_eof',
+])('incomplete response: maps to coworkErrorIncompleteResponse (%s)', (error) => {
+  expect(classifyError(error)).toBe(CoworkErrorI18nKey.IncompleteResponse);
+});
+
+test('incomplete response: content filter reason stays classified as content moderation', () => {
+  expect(classifyError('Incomplete response returned, reason: content_filter')).toBe('coworkErrorContentFiltered');
+});
+
 // ==================== Network errors ====================
 
 test('network: ECONNREFUSED', () => {

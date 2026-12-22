@@ -84,6 +84,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '25-openai-stream-error.cjs',
+    file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
+    expect: 'onLobsterStreamError: options?.onLobsterStreamError,',
+    occurrences: 1,
+  },
+  {
+    patch: '25-openai-stream-error.cjs',
+    file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
+    expect: 'options?.onLobsterStreamError?.(error.error.code, error.error.type);',
+    occurrences: 1,
+  },
+  {
     patch: '24-win32-startup-feedback.cjs',
     file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/runner.js',
     expect: 'if (post(currentThread(), marker, 0, 0)) get(msg, null, marker, marker);',

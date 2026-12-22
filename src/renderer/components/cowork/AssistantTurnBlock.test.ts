@@ -4,8 +4,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Provider } from 'react-redux';
 import { expect, test, vi } from 'vitest';
 
+import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { CoworkErrorModelSource } from '../../../shared/cowork/errorDetail';
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../../../shared/cowork/llmTurnUsage';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
+import { ProviderName } from '../../../shared/providers/constants';
 import { collectSessionArtifacts } from '../../services/artifactDetection';
 import { i18nService } from '../../services/i18n';
 import { type Artifact, ArtifactMediaOriginType, ArtifactTypeValue } from '../../types/artifact';
@@ -231,6 +234,21 @@ test('suppresses the orphan credit footer for a zero-completion failed turn with
   expect(htmlWithError).not.toContain('积分消耗');
   expect(htmlWithError).not.toContain('积分获取失败');
   expect(htmlWithError).not.toContain('class="cowork-message-meta ');
+});
+
+test.each([
+  [{ provider: ProviderName.LobsteraiServer }, CoworkErrorI18nKey.ModelServiceUnavailable],
+  [{ modelSource: CoworkErrorModelSource.LobsterAIPlan }, CoworkErrorI18nKey.ModelServiceUnavailable],
+  [{ provider: ProviderName.Moonshot }, CoworkErrorI18nKey.InsufficientBalance],
+] as const)('shows the correct balance guidance for %o', (errorDetail, expected) => {
+  const html = renderTurn([
+    { id: 'question', type: 'user', content: 'Hello', timestamp: 1000 },
+    {
+      id: 'failure', type: 'system', content: '', timestamp: 2000,
+      metadata: { error: '[insufficient_quota] The budget is not available.', errorDetail },
+    },
+  ], false);
+  expect(html).toContain(i18nService.t(expected));
 });
 
 test('mounts a conversation turn containing only the user message and persisted usage', () => {

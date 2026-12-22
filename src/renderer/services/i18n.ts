@@ -4108,6 +4108,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorModelOverloaded: '模型服务当前繁忙或容量不足，请稍后重试。',
     coworkErrorContentFiltered: '内容未通过安全审核，请修改后重试。',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
+    coworkErrorIncompleteResponse: '模型未能生成完整回复，请稍后重试。',
     coworkErrorSessionStartFailed: '会话启动失败：{error}',
     coworkErrorSessionContinueFailed: '发送消息失败：{error}',
     coworkModelSwitchFailed: '模型切换失败，请稍后重试。',
@@ -10975,6 +10976,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorContentFiltered:
       'Content did not pass the safety review. Please modify and try again.',
     coworkErrorServerError: 'Server error occurred. Please try again later.',
+    coworkErrorIncompleteResponse: 'The model failed to generate a complete response. Please try again.',
     coworkErrorSessionStartFailed: 'Failed to start session: {error}',
     coworkErrorSessionContinueFailed: 'Failed to send message: {error}',
     coworkModelSwitchFailed: 'Failed to switch model. Please try again later.',
