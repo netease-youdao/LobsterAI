@@ -1,4 +1,7 @@
+import { dismissWin32AppStartingCursor } from '../libs/win32AppStartingGuard';
 import { ensureOsCryptKeyRing } from './remoteOsCryptKeyBackup';
+
+dismissWin32AppStartingCursor();
 
 // On fast exits Chromium can publish Local State only after all Electron
 // quit callbacks have returned. Never create a profile or identity directory.

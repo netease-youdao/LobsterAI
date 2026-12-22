@@ -42,6 +42,7 @@ export const DesktopCompanionIpc = {
   StagePassThrough: 'desktop-companion:stage-pass-through',
   ResizeSurface: 'desktop-companion:resize-surface',
   Selection: 'desktop-companion:selection',
+  GetSelection: 'desktop-companion:get-selection',
   SelectionCommand: 'desktop-companion:selection-command',
   QuickAnswerStart: 'desktop-companion:quick-answer-start',
   QuickAnswerAbort: 'desktop-companion:quick-answer-abort',
@@ -370,6 +371,7 @@ export interface DesktopCompanionBridge extends LanguageToolsBridge, CompanionSc
   panelReady(revision: number): Promise<boolean>;
   stageCommand(command: DesktopCompanionStageCommand): Promise<void>;
   resizeSurface(size: CompanionSurfaceSize): void;
+  getSelection(): Promise<DesktopCompanionSelection | null>;
   selectionCommand(command: DesktopCompanionSelectionCommand): Promise<void>;
   startQuickAnswer(request: CompanionQuickAnswerRequest): Promise<CompanionQuickAnswerResult>;
   abortQuickAnswer(requestId: string): Promise<void>;

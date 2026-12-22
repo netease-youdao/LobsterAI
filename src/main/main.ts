@@ -579,6 +579,7 @@ import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
 import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
 import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
 import { resolveEffectiveDshReasoningEffort } from './libs/dsh/dshModelSelection';
+import { createDshOfficeToolProvider } from './libs/dsh/dshOfficeToolProvider';
 import {
   findDshPluginModel,
   parseRawProviderModelRef,
@@ -2558,6 +2559,7 @@ const getDshBootstrap = (): DshBootstrap => {
           turnSignal: id => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(id),
           execute: (request, sessionId) => getAgentBrowserHost().handleToolRequest(request, sessionId),
         }),
+        createDshOfficeToolProvider(officeEditing),
         neteaseMailDesktop.host,
         createDshMediaGenerationProvider(
           request => getMcpRuntime().executeMediaGeneration(request),
@@ -3496,22 +3498,8 @@ const syncOpenClawConfig = async (options: {
           });
         }
       }
-      const officeServers = officeEditing.mcpServers(generatedDir, {
-        electronNodeRuntimePath: getElectronNodeRuntimePath(),
-        bridgeSecret: getMcpRuntime().getBridgeSecret(),
-        callbackUrl: id => getMcpRuntime().getEditorCallbackUrl(id),
-      });
-      for (const [officeName, srv] of Object.entries(officeServers)) {
-        mcpServers.push({
-          id: officeName,
-          name: officeName,
-          enabled: true,
-          transportType: "stdio",
-          command: srv.command,
-          args: srv.args,
-          env: srv.env,
-        });
-      }
+      // Office editors (Word/Excel/PPT) are exposed via native DSH HostToolProvider
+      // (`createDshOfficeToolProvider`) instead of three separate stdio child processes.
     } catch (mcpErr) {
       console.warn("[DSH] Failed to collect MCP servers during config sync:", mcpErr);
     }

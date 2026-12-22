@@ -1,5 +1,6 @@
 import diagnosticsChannel from 'diagnostics_channel';
 
+import { dismissWin32AppStartingCursor } from '../libs/win32AppStartingGuard';
 import {
   remoteNetworkBinaryDownload,
   RemoteNetworkBodyEncoding,
@@ -17,6 +18,8 @@ import {
   remoteSocketPeerCloseReason,
   remoteTransportSystemCode,
 } from './remoteNetworkProtocol';
+
+dismissWin32AppStartingCursor();
 
 interface Request {
   controller: AbortController; lane: RemoteNetworkLane;
