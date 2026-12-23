@@ -10,6 +10,7 @@ import CryptoKit
         var awaitingApple: Bool
         var employeeOffer: IAPEmployeeAction? = nil
         var grantVersion: String? = nil
+        var introTrial: Bool? = nil
         var createdAt = Date()
         // Absent in older files. A real Ask to Buy result must remain protected,
         // even if an older subscription currently grants the same entitlement.

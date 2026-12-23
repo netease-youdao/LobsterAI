@@ -13,6 +13,7 @@ struct IAPTransaction {
     var originalID: String? = nil
     var expirationDate: Date? = nil
     var revokedOrUpgraded = false
+    var isFreeTrial = false
 }
 
 // Only errors thrown by Product.purchase, never verification errors or task cancellation.
@@ -25,7 +26,7 @@ enum IAPStorePurchase { case success(IAPTransaction), pending, cancelled }
     func purchaseHistory(groupID: String) async throws -> IAPHistorySnapshot
     func employeeRenewal(productID: String, originalID: String, nextProductID: String) async throws -> IAPEmployeeRenewal
     func products(ids: [String]) async throws -> [IAPStoreProduct]
-    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion?) async throws -> IAPStorePurchase
+    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion?, introEligibilityJws: String?) async throws -> IAPStorePurchase
     func restore() async throws
     /// Only returns evidence after verifying the app's sandbox environment and an
     /// entirely empty Apple history. A missing/unsupported proof must never reset state.
@@ -243,12 +244,24 @@ enum IAPRecoveryEntry {
                                                            timeoutError: IAPStoreReadTimeout()) { [productReader] in
             try await productReader(ids)
         }
+        #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+        if AppConfiguration.environment == .test {
+            Task {
+                let country = await Storefront.current?.countryCode ?? "unknown"
+                for product in products {
+                    let intro = product.subscription?.introductoryOffer
+                    IAPDiagnostics.record("store_quote storefront=\(country) currency=\(product.priceFormatStyle.currencyCode) price=\(product.price) free_intro=\(intro?.paymentMode == .freeTrial)")
+                }
+            }
+        }
+        #endif
         var results: [(product: Product, quote: IAPStoreProduct)] = []
         for product in products {
             guard product.type == .autoRenewable, let subscription = product.subscription,
                   subscription.subscriptionPeriod.unit == .month, subscription.subscriptionPeriod.value == 1 else { continue }
+            let currency = product.priceFormatStyle.currencyCode
             var freeWeek = false
-            if let intro = subscription.introductoryOffer, intro.paymentMode == .freeTrial,
+            if currency == "CNY", let intro = subscription.introductoryOffer, intro.paymentMode == .freeTrial,
                intro.periodCount == 1, (intro.period.unit == .week && intro.period.value == 1 ||
                                        intro.period.unit == .day && intro.period.value == 7) {
                 freeWeek = try await Self.withStoreKitTimeout(readTimeoutNanoseconds, timeoutEvent: "apple_intro_timeout",
@@ -260,15 +273,13 @@ enum IAPRecoveryEntry {
             if #available(iOS 16.4, *) { level = subscription.groupLevel > 0 ? subscription.groupLevel : nil }
             else { level = nil }
             let promotions = subscription.promotionalOffers.compactMap { offer -> IAPMonthlyPromotion? in
-                guard let id = offer.id, offer.type == .promotional, offer.paymentMode == .payAsYouGo,
+                guard currency == "CNY", let id = offer.id, offer.type == .promotional, offer.paymentMode == .payAsYouGo,
                       offer.period.unit == .month, offer.period.value == 1 else { return nil }
-                let price = IAPDisplay.price(offer.price, style: product.priceFormatStyle, original: offer.displayPrice)
-                return IAPMonthlyPromotion(id: id, price: offer.price, displayPrice: price, months: offer.periodCount)
+                return IAPMonthlyPromotion(id: id, price: offer.price, months: offer.periodCount)
             }.sorted { $0.id < $1.id }
             let quote = IAPStoreProduct(id: product.id, displayName: product.displayName,
-                                       displayPrice: IAPDisplay.price(product.price, style: product.priceFormatStyle, original: product.displayPrice),
                                        subscriptionGroupID: subscription.subscriptionGroupID, groupLevel: level,
-                                       freeWeek: freeWeek, price: product.price, currency: product.priceFormatStyle.currencyCode,
+                                       freeWeek: freeWeek, price: product.price, currency: currency,
                                        promotions: promotions)
             results.append((product, quote))
         }
@@ -292,15 +303,12 @@ enum IAPRecoveryEntry {
                   renewal.autoRenewPreference == nextProductID else { continue }
             let currentType: Transaction.OfferType?, nextType: Transaction.OfferType?
             let currentID: String?, nextID: String?
-            let freeIntro: Bool
             if #available(iOS 17.2, *) {
                 currentType = transaction.offer?.type
                 currentID = transaction.offer?.id
-                freeIntro = transaction.offer?.paymentMode.map { $0 == .freeTrial } ?? (transaction.price == 0)
             } else {
                 currentType = transaction.offerType
                 currentID = transaction.offerID
-                freeIntro = transaction.price == 0
             }
             if #available(iOS 18.0, *) {
                 nextType = renewal.offer?.type
@@ -323,7 +331,7 @@ enum IAPRecoveryEntry {
             }
             return IAPEmployeeRenewal(productID: productID, originalID: originalID,
                                       currentOfferID: currentType == .promotional ? currentID : nil,
-                                      nextOfferID: nextID, isTrial: currentType == .introductory && freeIntro,
+                                      nextOfferID: nextID, isTrial: Self.isFreeTrial(transaction),
                                       expiration: end, nextPrice: renewal.renewalPrice, nextCurrency: currency,
                                       currentPrice: transaction.price, currentCurrency: currentCurrency)
         }
@@ -331,21 +339,21 @@ enum IAPRecoveryEntry {
     }
 
     func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval,
-                  promotion: IAPSignedPromotion? = nil) async throws -> IAPStorePurchase {
+                  promotion: IAPSignedPromotion? = nil, introEligibilityJws: String? = nil) async throws -> IAPStorePurchase {
         guard historyGeneration == self.historyGeneration else { throw IAPPreflightIssue.changed }
         guard ProcessInfo.processInfo.systemUptime < eligibilityDeadline else { throw IAPPreflightIssue.expired }
         guard AppStore.canMakePayments else { throw IAPError.paymentsUnavailable }
         // A passive catalog refresh can complete while the server is signing this offer.
-        guard let entry = loaded[quote.id], entry.quote == quote else { throw IAPPreflightIssue.changed }
+        guard quote.hasCnyPrice, let entry = loaded[quote.id], entry.quote == quote else { throw IAPPreflightIssue.changed }
         let product = entry.product
         let started = ProcessInfo.processInfo.systemUptime
         IAPDiagnostics.record("apple_request_start")
         defer { IAPDiagnostics.record("apple_request_end elapsed_ms=\(IAPDiagnostics.elapsed(since: started))") }
         let result: Product.PurchaseResult
-        var options: Set<Product.PurchaseOption> = [.appAccountToken(token)]
-        if promotion != nil || quote.freeWeek || loaded.values.contains(where: { $0.quote.subscriptionGroupID != quote.subscriptionGroupID }) {
-            // A different storefront may not have the displayed price or the same free trial.
-            options.insert(.onStorefrontChange { _ in false })
+        // A storefront change invalidates the displayed CNY quote, including ordinary subscriptions.
+        var options: Set<Product.PurchaseOption> = [.appAccountToken(token), .onStorefrontChange { _ in false }]
+        if let introEligibilityJws {
+            options.insert(.introductoryOfferEligibility(compactJWS: introEligibilityJws))
         }
         if let promotion {
             guard quote.promotions.contains(where: { $0.id == promotion.id }) else {
@@ -462,6 +470,14 @@ enum IAPRecoveryEntry {
             if let item = try? Self.transaction(result) { await receive(item) }
         }
     }
+    private static func isFreeTrial(_ transaction: Transaction) -> Bool {
+        if #available(iOS 17.2, *) {
+            return transaction.offer?.type == .introductory
+                && (transaction.offer?.paymentMode.map { $0 == .freeTrial } ?? (transaction.price == 0))
+        }
+        return transaction.offerType == .introductory && transaction.price == 0
+    }
+
     fileprivate static func transaction(_ result: VerificationResult<Transaction>) throws -> IAPTransaction {
         guard case .verified(let transaction) = result, transaction.productType == .autoRenewable else {
             os_log("IAP transaction failed local verification or type check", log: AppLog.network, type: .error)
@@ -469,7 +485,8 @@ enum IAPRecoveryEntry {
         }
         return IAPTransaction(id: String(transaction.id), productID: transaction.productID, purchaseDate: transaction.purchaseDate, accountToken: transaction.appAccountToken,
                               jws: result.jwsRepresentation, finish: { await transaction.finish() }, originalID: String(transaction.originalID),
-                              expirationDate: transaction.expirationDate, revokedOrUpgraded: transaction.revocationDate != nil || transaction.isUpgraded)
+                              expirationDate: transaction.expirationDate, revokedOrUpgraded: transaction.revocationDate != nil || transaction.isUpgraded,
+                              isFreeTrial: isFreeTrial(transaction))
     }
 }
 

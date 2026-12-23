@@ -64,6 +64,15 @@ struct MobileAd: Decodable, Identifiable, Equatable {
     var top: MobileAd? { visible(header) }
     var sheet: MobileAd? { visible(modal) }
 
+    #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+    // A dismissal changes display frequency, not the account's campaign audience.
+    @Published private var trialAudienceUntil: Int64 = 0
+
+    func hasTrialCampaign(for user: LoginUser?) -> Bool {
+        user != nil && account == Self.identity(user) && trialAudienceUntil > estimatedTime
+    }
+    #endif
+
     private func visible(_ ad: MobileAd?) -> MobileAd? {
         guard let ad, ad.offlineAtEpochMs > estimatedTime, ad.image == nil || ad.artwork != nil else { return nil }
         return ad
@@ -153,6 +162,9 @@ struct MobileAd: Decodable, Identifiable, Equatable {
         let identity = Self.identity(user)
         if identity != account {
             account = identity
+            #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+            trialAudienceUntil = 0
+            #endif
             header = nil
             modal = nil
             closedTop = nil
@@ -177,6 +189,9 @@ struct MobileAd: Decodable, Identifiable, Equatable {
                     $0.supported(loggedIn: user != nil, trialEligible: trialEligible)
                 }
                 let headers = items.filter { !$0.isSheet }
+                #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+                trialAudienceUntil = items.filter { $0.linkUrl == MobileAd.trial }.map(\.offlineAtEpochMs).max() ?? 0
+                #endif
                 header = headers.contains { $0.key == closedTop } ? nil : select(headers, retaining: header)
                 let modals = items.filter(\.isSheet)
                 let candidates = Self.modalShownFor.contains(account) ? modals.filter { $0.key == modal?.key } : modals
@@ -185,6 +200,9 @@ struct MobileAd: Decodable, Identifiable, Equatable {
                 loadImage(for: modal)
                 interval = result.nextRefreshAtEpochMs - result.serverTimeEpochMs
             } else {
+                #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+                trialAudienceUntil = 0
+                #endif
                 header = nil
                 modal = nil
             }
@@ -196,6 +214,7 @@ struct MobileAd: Decodable, Identifiable, Equatable {
 
 struct MobilePromotionContext {
     var top: MobileAd?
+    var canPreviewTrial = false
     var open: (String) -> Void = { _ in }
     var close: (MobileAd) -> Void = { _ in }
 }
@@ -211,17 +230,28 @@ extension EnvironmentValues {
     }
 }
 
+private enum TrialStyle {
+    static let accent = Color(dynamicLight: 0x7039F5, dark: 0xB69BFF)
+    static let ink = Color(dynamicLight: 0x19182D, dark: 0xFFFFFF)
+    static let secondary = Color(dynamicLight: 0x565573, dark: 0xB5B4CC)
+    static let purple = LinearGradient(colors: [0x6A50F4, 0x8651FB, 0xC27EFF].map { Color(dynamicLight: $0, dark: $0) },
+                                       startPoint: .leading, endPoint: .trailing)
+
+    static func headline(_ text: String, highlighting price: String) -> AttributedString {
+        var title = AttributedString(text)
+        if let highlight = title.range(of: price) {
+            title[highlight].foregroundColor = accent
+        }
+        return title
+    }
+}
+
 struct TrialEntryButton: View {
     enum Placement { case settings, usage }
 
     let placement: Placement
     @Environment(\.mobilePromotion) private var promotion
-
-    private let ink = Color(dynamicLight: 0x532B08, dark: 0xFFE7BC)
-    private let secondary = Color(dynamicLight: 0x724213, dark: 0xF4CD92)
-    private let gold = LinearGradient(colors: [Color(dynamicLight: 0xFFF2D6, dark: 0x382A1D),
-                                               Color(dynamicLight: 0xFFD995, dark: 0x543619)],
-                                      startPoint: .leading, endPoint: .trailing)
+    @Environment(\.sizeCategory) private var sizeCategory
 
     var body: some View {
         let title = L10n.text("trial.invitation")
@@ -233,26 +263,28 @@ struct TrialEntryButton: View {
             switch placement {
             case .settings:
                 HStack(spacing: 10) {
-                    Image(systemName: "gift.fill")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundColor(secondary)
-                        .frame(width: 24)
+                    if sizeCategory < .extraExtraLarge {
+                        Image("trial-crown").resizable().scaledToFit()
+                            .frame(width: 36, height: 30)
+                            .accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(title).lobsterFont(.cardTitle).foregroundColor(ink)
-                        Text(terms).lobsterFont(.caption).foregroundColor(secondary)
+                        Text(TrialStyle.headline(title, highlighting: L10n.text("trial.invitation_highlight")))
+                            .lobsterFont(.cardTitle).foregroundColor(TrialStyle.ink)
+                        Text(terms).lobsterFont(.caption).foregroundColor(TrialStyle.secondary)
                     }
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "arrow.right")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color(dynamicLight: 0xFFFFFF, dark: 0x382A1D))
+                        .foregroundColor(.white)
                         .frame(width: 28, height: 28)
-                        .background(Circle().fill(ink))
+                        .background(Circle().fill(TrialStyle.purple))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .background(gold)
+                .background(TrialCampaignBackground(entry: true))
                 .contentShape(Rectangle())
             case .usage:
                 HStack(spacing: 5) {
@@ -261,13 +293,14 @@ struct TrialEntryButton: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .bold))
                 }
-                .foregroundColor(ink)
+                .foregroundColor(TrialStyle.accent)
                 .padding(.leading, 14)
                 .padding(.trailing, 11)
                 .padding(.vertical, 9)
-                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(gold))
+                .background(TrialCampaignBackground(entry: true)
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous)))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(secondary.opacity(0.18), lineWidth: 0.5))
+                    .strokeBorder(TrialStyle.accent.opacity(0.22), lineWidth: 0.5))
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
@@ -278,70 +311,170 @@ struct TrialEntryButton: View {
     }
 }
 
-struct TrialCampaignBanner: View {
-    @Environment(\.sizeCategory) private var sizeCategory
-
-    private var headline: AttributedString {
-        var title = AttributedString(L10n.text("trial.hero.title"))
-        if let credits = title.range(of: L10n.text("trial.hero.highlight")) {
-            title[credits].foregroundColor = Color(dynamicLight: 0xE5FF57, dark: 0xE5FF57)
-        }
-        return title
-    }
+struct TrialCampaignBackground: View {
+    static let canvas = Color(dynamicLight: 0xFBFAFF, dark: 0x101019)
+    var entry = false
 
     var body: some View {
-        let showArt = sizeCategory < .extraExtraLarge
-        VStack(alignment: .leading, spacing: 4) {
-            Text(headline)
-                .lobsterFont(.sectionTitle)
-                .padding(.trailing, 20)
-            HStack(alignment: .top, spacing: 6) {
-                Text(L10n.text("trial.hero.subtitle"))
-                    .lobsterFont(.cardTitle)
-                    .padding(.top, 10)
-                    .layoutPriority(1)
-                if showArt {
-                    Image("trial-benefits").resizable().scaledToFit()
-                        .frame(maxWidth: 142, maxHeight: 88)
-                        .frame(maxWidth: .infinity, minHeight: 88, alignment: .bottomTrailing)
-                        .accessibilityHidden(true)
-                }
+        GeometryReader { geometry in
+            let blue = Color(dynamicLight: 0xDEE4FF, dark: 0x29255A)
+            let pink = Color(dynamicLight: 0xFFE3F4, dark: 0x402141)
+            let radius = entry ? geometry.size.width * 0.8 : geometry.size.height * 0.65
+            ZStack {
+                Self.canvas
+                RadialGradient(colors: [blue, blue.opacity(0)], center: .topLeading, startRadius: 0, endRadius: radius)
+                RadialGradient(colors: [pink, pink.opacity(0)], center: .topTrailing, startRadius: 0, endRadius: radius)
             }
-            .padding(.trailing, showArt ? 6 : 20)
         }
-        .foregroundColor(.white)
+        .accessibilityHidden(true)
+    }
+}
+
+struct TrialCampaignBanner: View {
+    let compact: Bool
+    @Environment(\.sizeCategory) private var sizeCategory
+    @ScaledMetric(relativeTo: .body) private var numberSize: CGFloat = 21
+    private let divider = Color(dynamicLight: 0xEAE7F8, dark: 0x39374B)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(TrialStyle.headline(L10n.text("trial.hero.title"), highlighting: L10n.text("trial.hero.highlight")))
+                .lobsterFont(size: 32, weight: .bold)
+                .foregroundColor(TrialStyle.ink)
+                .lineLimit(sizeCategory < .extraExtraLarge ? 1 : nil)
+                .minimumScaleFactor(0.76)
+                .padding(.horizontal, sizeCategory < .extraExtraLarge ? 24 : 0)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .overlay(alignment: .top) {
+                    if sizeCategory < .extraExtraLarge {
+                        HStack(alignment: .top, spacing: 0) {
+                            star(8, color: 0xAD86FF).offset(y: 8)
+                            star(14, color: 0xAD86FF).offset(x: 2, y: -6)
+                            Spacer()
+                            star(13, color: 0xF184ED)
+                        }
+                        .padding(.horizontal, 6)
+                    }
+                }
+                .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(L10n.text("trial.hero.subtitle")).lobsterFont(size: 18, weight: .medium).foregroundColor(TrialStyle.secondary)
+                Text(L10n.text("trial.hero.credits")).lobsterFont(size: 24, weight: .bold).foregroundColor(TrialStyle.accent)
+            }
+            .frame(minHeight: 30)
+            .padding(.top, compact ? 6 : 10)
+            .accessibilityElement(children: .combine)
+            benefits
+                .padding(.top, compact ? 20 : 32)
+            HStack(spacing: 5) {
+                Image(systemName: "desktopcomputer").font(.system(size: 13)).accessibilityHidden(true)
+                Text(L10n.text("trial.benefits.desktop")).lobsterFont(size: 11.5)
+            }
+            .foregroundColor(LobsterTheme.Colors.secondaryText)
+            .padding(.top, compact ? 16 : 24)
+        }
+        .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.leading, 20)
-        .padding(.top, 38)
-        .padding(.bottom, showArt ? 12 : 32)
-        .frame(maxWidth: .infinity, minHeight: 172, alignment: .topLeading)
-        .background(campaignBackground)
-        .accessibilityElement(children: .combine)
     }
 
-    private var campaignBackground: some View {
-        Canvas { context, size in
-            let pink = Color(dynamicLight: 0xD414EB, dark: 0xD414EB)
-            let blue = Color(dynamicLight: 0x52B9FF, dark: 0x52B9FF)
-            func glow(x: CGFloat, y: CGFloat, rx: CGFloat, ry: CGFloat, stops: [Gradient.Stop]) {
-                var layer = context
-                layer.translateBy(x: size.width * x, y: size.height * y)
-                layer.scaleBy(x: size.width * rx, y: size.height * ry)
-                layer.fill(Path(ellipseIn: CGRect(x: -1, y: -1, width: 2, height: 2)),
-                           with: .radialGradient(Gradient(stops: stops), center: .zero, startRadius: 0, endRadius: 1))
+    private func star(_ size: CGFloat, color: UInt) -> some View {
+        Image("trial-star").renderingMode(.template).resizable()
+            .foregroundColor(Color(dynamicLight: color, dark: color))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+
+    private var benefits: some View {
+        VStack(spacing: 0) {
+            benefitsHeader
+            let columns = sizeCategory.isAccessibilityCategory ? 2 : 3
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: columns),
+                      spacing: compact ? 12 : 18) {
+                feature("trial-ppt", L10n.text("trial.benefits.ppt"))
+                feature("trial-excel", L10n.text("trial.benefits.excel"))
+                feature("trial-data", L10n.text("trial.benefits.data"))
+                feature("trial-image", L10n.text("trial.benefits.image"))
+                feature("trial-video", L10n.text("trial.benefits.video"))
+                feature("trial-code", L10n.text("trial.benefits.code"))
             }
-            glow(x: 0.56, y: -0.04, rx: 0.64, ry: 1.08, stops: [
-                .init(color: pink.opacity(0.86), location: 0.04),
-                .init(color: pink.opacity(0.56), location: 0.43),
-                .init(color: pink.opacity(0), location: 0.90)
-            ])
-            glow(x: 0.17, y: 1.14, rx: 0.66, ry: 0.88, stops: [
-                .init(color: Color(dynamicLight: 0x31E1FF, dark: 0x31E1FF).opacity(0.78), location: 0),
-                .init(color: blue.opacity(0.5), location: 0.47),
-                .init(color: blue.opacity(0), location: 0.88)
-            ])
+            .padding(.horizontal, 8)
+            .padding(.vertical, compact ? 14 : 20)
+            divider.frame(height: 1).padding(.horizontal, 9)
+            if sizeCategory.isAccessibilityCategory {
+                VStack(spacing: 14) { quotas }
+                    .padding(.vertical, 18)
+            } else {
+                HStack(spacing: 0) { quotas }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, compact ? 14 : 18)
+            }
         }
-        .background(Color(dynamicLight: 0x5927F5, dark: 0x5927F5))
+        .background(Color(dynamicLight: 0xFFFFFF, dark: 0x1C1B2A))
+        .clipShape(RoundedRectangle(cornerRadius: 26))
+    }
+
+    private var benefitsHeader: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.text("trial.benefits.title"))
+                    .lobsterFont(size: 18, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+                Text(L10n.text("trial.benefits.subtitle"))
+                    .lobsterFont(.caption)
+                    .minimumScaleFactor(0.9)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if sizeCategory < .extraExtraLarge {
+                Image("trial-crown").resizable().scaledToFit().frame(width: compact ? 68 : 84, height: 68)
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.leading, 22)
+        .padding(.trailing, 10)
+        .frame(maxWidth: .infinity, minHeight: 72)
+        .background {
+            TrialStyle.purple
+                .overlay(alignment: .topTrailing) {
+                    ForEach([110.0, 132.0], id: \.self) { radius in
+                        Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                            .frame(width: 2 * radius, height: 2 * radius)
+                            .offset(x: radius, y: -radius)
+                    }
+                }
+                .clipped()
+        }
+    }
+
+    private func feature(_ image: String, _ label: String) -> some View {
+        VStack(spacing: 5) {
+            Image(image).resizable().scaledToFit().frame(width: 60, height: 54).accessibilityHidden(true)
+            Text(label).lobsterFont(size: 14.5, weight: .semibold).foregroundColor(TrialStyle.ink)
+                .frame(minHeight: 20)
+        }
+    }
+
+    @ViewBuilder private var quotas: some View {
+        quota(L10n.text("trial.benefits.voice_quota"), L10n.text("trial.benefits.voice"))
+        if !sizeCategory.isAccessibilityCategory { divider.frame(width: 1, height: 30) }
+        quota(L10n.text("trial.benefits.share_quota"), L10n.text("trial.benefits.share"))
+        if !sizeCategory.isAccessibilityCategory { divider.frame(width: 1, height: 30) }
+        quota(L10n.text("trial.benefits.deploy_quota"), L10n.text("trial.benefits.deploy"))
+    }
+
+    private func quota(_ value: String, _ label: String) -> some View {
+        var amount = AttributedString(value)
+        if let digits = amount.range(of: String(value.prefix(while: \.isNumber))) {
+            amount[digits].font = .system(size: numberSize, weight: .bold)
+        }
+        return VStack(spacing: 4) {
+            Text(amount).lobsterFont(size: 12, weight: .bold).foregroundColor(TrialStyle.accent).frame(minHeight: 27)
+            Text(label).lobsterFont(size: 12.5, weight: .medium).foregroundColor(TrialStyle.secondary).frame(minHeight: 18)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -431,27 +564,33 @@ struct MobilePromotionSheet: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 24).padding(.vertical, 28)
                     }
-                    .background(LobsterTheme.Colors.elevatedSurface)
                     .background(GeometryReader { proxy in
-                        Color.clear.preference(key: SheetHeight.self, value: proxy.size.height)
+                        Color.clear
+                            .onAppear { height = proxy.size.height }
+                            .onChange(of: proxy.size.height) { height = $0 }
                     })
                 }
-                .onPreferenceChange(SheetHeight.self) { height = $0 }
-                .frame(width: min(geometry.size.width - 16, 540), height: min(height, geometry.size.height - 16))
-                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .padding(.bottom, 8)
+                .frame(width: min(geometry.size.width, 540), height: min(height, max(0, geometry.size.height - 16)))
+                .padding(.bottom, geometry.safeAreaInsets.bottom)
+                .background(LobsterTheme.Colors.elevatedSurface)
+                .clipShape(SheetShape())
                 .accessibilityAddTraits(.isModal)
                 .accessibilityAction(.escape) { finish(nil) }
                 .onAppear(perform: mark)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .ignoresSafeArea(.container, edges: .bottom)
+        }
+    }
+
+    private struct SheetShape: Shape {
+        func path(in rect: CGRect) -> Path {
+            Path(UIBezierPath(roundedRect: rect, byRoundingCorners: [.topLeft, .topRight],
+                              cornerRadii: CGSize(width: 26, height: 26)).cgPath)
         }
     }
 
     @State private var height: CGFloat = 560
-    private struct SheetHeight: PreferenceKey {
-        static var defaultValue: CGFloat = 560
-        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-    }
 
     private func action(_ label: String, primary: Bool, target: String?) -> some View {
         Button { finish(target) } label: {

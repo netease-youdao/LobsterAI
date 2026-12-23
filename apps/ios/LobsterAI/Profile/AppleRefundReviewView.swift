@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor struct AppleRefundReviewView: View {
     @ObservedObject var model: AppleIAPCoordinator
     var trialPage = false
+    var previewSelection: Binding<Bool?>? = nil
     @State private var showingDetails = false
 
     var body: some View {
@@ -14,16 +15,16 @@ import SwiftUI
                     Button { showingDetails = true } label: {
                         Text(L10n.text("iap.refund.details")).underline(trialPage)
                     }
-                        .lobsterFont(.caption)
+                        .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
                         .lineLimit(1)
-                        .foregroundColor(trialPage ? LobsterTheme.Colors.primaryText : LobsterTheme.Colors.switchOn)
+                        .foregroundColor(trialPage ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.switchOn)
                         .frame(minHeight: 44)
                         .fixedSize(horizontal: true, vertical: false)
                         .accessibilityIdentifier("iap.refund.details")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                if review.offsetsEnabled && review.cases.contains(where: { $0.hasPending && $0.authorized }) {
+                if previewSelection == nil && review.offsetsEnabled && review.cases.contains(where: { $0.hasPending && $0.authorized }) {
                     Text(L10n.text("iap.refund.checkout", String(review.capPercent) + "%"))
                         .lobsterFont(.caption).foregroundColor(LobsterTheme.Colors.secondaryText)
                 }
@@ -39,25 +40,31 @@ import SwiftUI
             }
         }
         .sheet(isPresented: $showingDetails) {
-            AppleRefundDetails(model: model, session: session)
+            AppleRefundDetails(model: model, session: session, showCases: previewSelection == nil)
         }
     }
 
     private func checkbox(_ review: IAPRefundReview, _ session: Int) -> some View {
-        let selected = review.checkoutConsentSelected
+        let selected = previewSelection?.wrappedValue ?? review.checkoutConsentSelected
         return Button {
             LobsterHaptics.play(.selectionChanged)
+            if let previewSelection {
+                previewSelection.wrappedValue = !selected
+                return
+            }
             let change = IAPRefundChange.consent(allowed: !selected, revision: review.consentRevision)
             Task { await model.updateRefund(change, session: session) }
         } label: {
             HStack(spacing: 2) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(selected ? LobsterTheme.Colors.purchasePrimaryBorder : LobsterTheme.Colors.tertiaryText)
+                    .foregroundColor(selected
+                        ? (trialPage ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.purchasePrimaryBorder)
+                        : LobsterTheme.Colors.tertiaryText)
                     .frame(width: 40, height: 40)
                     .accessibilityHidden(true)
                 Text(L10n.text("iap.refund.consent_short"))
-                    .lobsterFont(.caption)
+                    .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
                     .foregroundColor(LobsterTheme.Colors.secondaryText)
                     .lineLimit(trialPage ? nil : 1)
                     .multilineTextAlignment(.leading)
@@ -81,6 +88,7 @@ import SwiftUI
 @MainActor private struct AppleRefundDetails: View {
     @ObservedObject var model: AppleIAPCoordinator
     let session: Int
+    let showCases: Bool
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -92,7 +100,7 @@ import SwiftUI
                             .lobsterFont(.secondaryBody)
                             .foregroundColor(LobsterTheme.Colors.primaryText)
                     }
-                    if session == model.refundSession, let review = model.refundReview {
+                    if showCases, session == model.refundSession, let review = model.refundReview {
                         ForEach(review.cases) { item in
                             card {
                                 AppleRefundItem(model: model, item: item, session: session,

@@ -1,6 +1,34 @@
 import XCTest
 
 final class UsageModelsTests: XCTestCase {
+    func testTrialShowsOnlySpendableCampaignCredits() throws {
+        let balance = try JSONDecoder().decode(UsageBalance.self, from: Data("""
+        {"totalCreditsRemaining":1000,"creditItems":[
+            {"type":"subscription","label":"标准","creditsRemaining":0.00,"expiresAt":"2026-12-30T11:07:00"},
+            {"type":"campaign","label":"新订阅用户活动","creditsRemaining":1000,"expiresAt":"2026-12-30T11:07:00"}
+        ]}
+        """.utf8))
+        XCTAssertEqual(balance.totalCreditsRemaining, 1000)
+        XCTAssertEqual(balance.creditItems.count, 2)
+        XCTAssertEqual(balance.availableCreditItems.map(\.type), ["campaign"])
+        XCTAssertEqual(balance.availableCreditItems.first?.creditsRemaining, 1000)
+        XCTAssertEqual(balance.availableCreditItems.first?.expiresAt, "2026-12-30T11:07:00")
+    }
+
+    func testAvailableCreditsKeepPaidItemsInOrderAndHandleExhaustion() throws {
+        let balance = try JSONDecoder().decode(UsageBalance.self, from: Data("""
+        {"totalCreditsRemaining":7700.01,"creditItems":[
+            {"type":"campaign","label":"新订阅用户活动","creditsRemaining":0},
+            {"type":"bonus","label":"限时赠送","creditsRemaining":700},
+            {"type":"subscription","label":"标准","creditsRemaining":7000},
+            {"type":"boost","label":"加油包","creditsRemaining":0.01}
+        ]}
+        """.utf8))
+        XCTAssertEqual(balance.availableCreditItems.map(\.type), ["bonus", "subscription", "boost"])
+        let empty = UsageBalance(totalCreditsRemaining: 0, creditItems: [balance.creditItems[0]])
+        XCTAssertTrue(empty.availableCreditItems.isEmpty)
+    }
+
     func testUsageSourcesDecodeWithoutChangingLedgerIdentityOrCredits() throws {
         for source in ["scheduled", "im"] {
             let data = Data("""

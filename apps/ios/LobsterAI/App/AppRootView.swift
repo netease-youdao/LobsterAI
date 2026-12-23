@@ -46,6 +46,7 @@ struct AppRootView: View {
     @State private var profileEntry: ProfileEntry = .settings
     @State private var isShowingPurchase = false
     @State private var trialProductID: String?
+    @State private var previewingTrial = false
     @StateObject private var promotions = MobilePromotions()
     @ObservedObject private var purchases = AppleIAPCoordinator.shared
     @Environment(\.openURL) private var openPromotionURL
@@ -184,10 +185,15 @@ struct AppRootView: View {
         }
     }
 
+    private var showsTrialPage: Bool {
+        guard let trialProductID else { return false }
+        return !purchases.isCurrentPlan(trialProductID)
+    }
+
     private var purchaseNavigation: some View {
         VStack(spacing: 0) {
             ZStack {
-                Text(L10n.text(trialProductID == nil ? "purchase.title" : "trial.page.title"))
+                Text(L10n.text(showsTrialPage ? "trial.page.title" : "purchase.title"))
                     .lobsterFont(.navigationTitle)
                     .foregroundColor(LobsterTheme.Colors.titleText)
                 HStack {
@@ -202,14 +208,20 @@ struct AppRootView: View {
 
     private var purchasePage: some View {
         VStack(spacing: 0) {
-            PurchaseView(model: purchases, trialProductID: trialProductID) {
+            PurchaseView(model: purchases, trialProductID: trialProductID, previewOnly: trialProductID != nil && previewingTrial) {
                 profileViewModel.refreshAfterEntitlementChange()
                 closePurchase()
             }
         }
         .lobsterTopBar { purchaseNavigation }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(LobsterTheme.Colors.purchaseCanvas.edgesIgnoringSafeArea(.all))
+        .background {
+            if showsTrialPage {
+                TrialCampaignBackground().ignoresSafeArea()
+            } else {
+                LobsterTheme.Colors.purchaseCanvas.ignoresSafeArea()
+            }
+        }
         .lobsterDuoPageInset()
         .lobsterEdgeSwipeBack(action: closePurchase)
         .onReceive(AppleIAPCoordinator.shared.$accountRefreshRevision.dropFirst()) { _ in
@@ -429,11 +441,12 @@ struct AppRootView: View {
             UIAccessibility.post(notification: .announcement, argument: message)
         }
         .environment(\.openPurchasePage, openPurchasePageFromOffer)
-        .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, open: openMobilePromotion,
+        .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, canPreviewTrial: canPreviewTrial,
+                                                               open: openMobilePromotion,
                                                                close: promotions.dismiss))
         .task(id: promotionIdentity) {
             await promotions.monitor(user: loginClient.currentUser, active: appIsActive,
-                                     trialEligible: purchases.trialOffer != nil)
+                                     trialEligible: campaignProductID != nil)
         }
         .task(id: recoveryIdentity) {
             guard let identity = recoveryIdentity else { return }
@@ -769,9 +782,26 @@ struct AppRootView: View {
         isDeviceSwitcherPresented || (isShowingProfile && !navigation.showsHistory) || blocksBusinessPages
     }
 
+    private var campaignProductID: String? {
+        #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+        return purchases.trialOffer?.id ?? purchases.trialPreviewID(for: loginClient.currentUser)
+        #else
+        return purchases.trialOffer?.id
+        #endif
+    }
+
+    private var canPreviewTrial: Bool {
+        #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+        return purchases.trialOffer == nil && campaignProductID != nil &&
+            promotions.hasTrialCampaign(for: loginClient.currentUser)
+        #else
+        return false
+        #endif
+    }
+
     private var promotionIdentity: String {
         [MobilePromotions.identity(loginClient.currentUser), AppConfiguration.requestRevision,
-         String(appIsActive), purchases.trialOffer?.id ?? ""].joined(separator: "|")
+         String(appIsActive), campaignProductID ?? ""].joined(separator: "|")
     }
 
     private var visiblePromotion: MobileAd? {
@@ -781,15 +811,17 @@ struct AppRootView: View {
               !loginClient.isSessionExpired, !loginClient.isLoginInProgress, !loginClient.isAccountClosurePresented,
               appUpdate.version == nil || appUpdate.dismissed, cloud.sharingRequest == nil,
               protocolBlockAlert == nil, !isShowingManualDisconnectAlert,
-              navigation.destination == .home || navigation.showsConversation else { return nil }
+              navigation.destination == .home else { return nil }
         return promotions.sheet
     }
 
     private func openMobilePromotion(_ link: String) {
         switch link {
         case MobileAd.trial:
-            guard let offer = purchases.trialOffer else { return }
-            trialProductID = offer.id
+            guard !isShowingPurchase, let id = campaignProductID, purchases.trialOffer != nil || canPreviewTrial else { return }
+            // Freeze the route at tap time. A later catalog refresh must not activate checkout.
+            previewingTrial = canPreviewTrial
+            trialProductID = id
             showPromotionCheckout()
         case MobileAd.purchase: openPurchasePageFromOffer()
         case MobileAd.settings: openProfile(entry: "mobile_ad")
@@ -2116,7 +2148,12 @@ private struct AppUpdateState {
     let revision = AppConfiguration.requestRevision
     var checked = false
     var version: String?
+    #if DEBUG
+    // Keep the Settings update entry without blocking the home screen or campaigns.
+    var dismissed = true
+    #else
     var dismissed = false
+    #endif
     var readyToPresent = false
 }
 

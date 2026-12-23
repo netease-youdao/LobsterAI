@@ -482,20 +482,20 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
         (newCheckout && current != null && current.deadline == null))
     val checkingTrial = trial?.available == true && trackedNumber == null && !retryEntry &&
         (catalog == null || (newCheckout && current == null))
-    if (trial != null) {
-        // The quote is cleared after checkout. Only reuse this trial's matching order for the card.
+    val shownTrial = if (trial != null) {
+        TrialOfferCard()
+        // After checkout only the matching trial order can supply the renewal price.
         val terms = q?.takeIf { payableDeadline != null } ?: order?.takeIf {
             knownOrder && !done && orderReadError == null && it.value("orderNo") == trackedNumber &&
                 it.value("planId") == trial.planId && it.value("campaignCode") == trial.campaign &&
                 verifiedTrial(it, "amountFen") && it.amountFen("firstRenewalAmountFen") == it.amountFen("renewalAmountFen")
         }
         val renewal = terms?.amountFen("renewalAmountFen")
-        val shown = if (terms != null && renewal != null) trial.copy(
+        if (terms != null && renewal != null) trial.copy(
             monthly = checkoutMoney(renewal).removePrefix("¥"),
             discount = EmployeeSubscriptionDiscount.read(terms, renewal),
-        ) else trial
-        TrialOfferCard(shown, formatQuoteCredits(terms?.value("renewalCredits")), checking = checkingTrial)
-    }
+        ) else trial.takeIf { checkingTrial }
+    } else null
     val information = orderReadError ?: order?.let(::wechatOrderMessage) ?: availabilityError ?: when {
         trial?.available == false -> problem("trial_unavailable")
         trial != null && trialOrGrantBlocksCheckout -> checkoutLabel("已有会员权益，请在用量与积分中查看", "See Usage & Credits for your current benefits.")
@@ -532,7 +532,8 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
     }
     Column(Modifier.fillMaxWidth().padding(top = if (trial != null) 24.dp else 0.dp),
         verticalArrangement = Arrangement.spacedBy(if (trial != null) 8.dp else 6.dp)) {
-        Button(modifier = Modifier.fillMaxWidth().heightIn(min = if (trial != null) 60.dp else 50.dp),
+        if (shownTrial != null) TrialRenewalNotice(shownTrial, checking = checkingTrial)
+        Button(modifier = Modifier.fillMaxWidth().heightIn(min = if (trial != null) 54.dp else 50.dp),
             colors = if (trial != null) trialActionButtonColors() else primaryActionButtonColors(),
             border = if (trial != null) trialActionBorder() else null,
             shape = RoundedCornerShape(if (trial != null) 15.dp else 13.dp),
@@ -560,7 +561,7 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
                 trial == null -> checkoutLabel("订阅套餐", "Subscribe")
                 trackedNumber != null -> checkoutLabel("查看订单", "View order")
                 !trial.available || trialOrGrantBlocksCheckout -> checkoutLabel("暂不可参加", "Unavailable")
-                else -> checkoutLabel("同意并开始体验", "Agree and start trial")
+                else -> checkoutLabel("¥0.01 体验 7 天", "Try 7 days for ¥0.01")
             }, style = if (trial != null) LobsterTypography.NavigationTitle.copy(fontSize = 18.sp) else LobsterTypography.CardTitle)
         }
         val terms = q?.value("termsUrl")?.takeIf { newCheckout && payableDeadline != null }

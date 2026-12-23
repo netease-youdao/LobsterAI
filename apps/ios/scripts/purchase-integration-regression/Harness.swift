@@ -76,7 +76,7 @@ final class LobsterLegalDocumentPresenter {
             displayName: "标准版", subscriptionGroupId: "group", period: "P1M", creditsPerPeriod: "5000", planId: "1",
             mainCreditsPerPeriod: "5000", bonusCreditsPerPeriod: "0", entitlementLevel: 1, purchasable: true, unavailableReason: nil)])
     }
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?) async throws -> IAPPurchasePreflight {
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?, introTrial: Bool?, declineIntroTrial: Bool) async throws -> IAPPurchasePreflight {
         if ProcessInfo.processInfo.arguments.contains("--persistent-unverified") {
             precondition(history.complete && history.signedTransactions == ["verified-chain", "old-opaque-jws"])
             if ProcessInfo.processInfo.arguments.contains("--invalid-server-proof") {
@@ -155,10 +155,10 @@ final class LobsterLegalDocumentPresenter {
     }
 }
 private let reviewOffers = [
-    IAPStoreProduct(id: "standard", displayName: "Standard", displayPrice: "$6.99", subscriptionGroupID: "group"),
-    IAPStoreProduct(id: "advanced", displayName: "Advanced", displayPrice: "$14.99", subscriptionGroupID: "group"),
-    IAPStoreProduct(id: "professional", displayName: "Professional", displayPrice: "$29.99", subscriptionGroupID: "group"),
-    IAPStoreProduct(id: "elite", displayName: "Elite", displayPrice: "$99.99", subscriptionGroupID: "group")
+    IAPStoreProduct(id: "standard", displayName: "Standard", subscriptionGroupID: "group", price: 69, currency: "CNY"),
+    IAPStoreProduct(id: "advanced", displayName: "Advanced", subscriptionGroupID: "group", price: 99, currency: "CNY"),
+    IAPStoreProduct(id: "professional", displayName: "Professional", subscriptionGroupID: "group", price: 199, currency: "CNY"),
+    IAPStoreProduct(id: "elite", displayName: "Elite", subscriptionGroupID: "group", price: 699, currency: "CNY")
 ]
 
 @MainActor private struct UnverifiedReceiptReader: IAPRecoveryReading {
@@ -202,12 +202,12 @@ private let reviewOffers = [
             throw IAPStoreReadTimeout()
         }
         if ProcessInfo.processInfo.arguments.contains("--legacy-unknown") { return reviewOffers }
-        let standard = IAPStoreProduct(id: "monthly", displayName: "标准版", displayPrice: "¥59", subscriptionGroupID: "group")
+        let standard = IAPStoreProduct(id: "monthly", displayName: "标准版", subscriptionGroupID: "group", price: 69, currency: "CNY")
         return ProcessInfo.processInfo.arguments.contains("--auto-availability")
-            ? [standard, .init(id: "advanced", displayName: "进阶版", displayPrice: "¥99", subscriptionGroupID: "group")]
+            ? [standard, .init(id: "advanced", displayName: "进阶版", subscriptionGroupID: "group", price: 99, currency: "CNY")]
             : [standard]
     }
-    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion?) async throws -> IAPStorePurchase {
+    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion?, introEligibilityJws: String?) async throws -> IAPStorePurchase {
         if ProcessInfo.processInfo.arguments.contains("--purchase-request-failure") {
             throw IAPStoreRequestFailure(underlying: URLError(.networkConnectionLost))
         }

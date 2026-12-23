@@ -251,14 +251,14 @@ struct UsageView: View {
                 .padding(.horizontal, 18)
 
             if let balance = model.balance {
-                if balance.creditItems.isEmpty {
+                let items = balance.availableCreditItems
+                if items.isEmpty {
                     Text(L10n.text("usage.no_credits"))
                         .lobsterFont(.secondaryBody)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
                         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
                         .padding(.horizontal, 18)
                 } else {
-                    let items = balance.creditItems
                     let visibleItems = expandedAllCredits ? items : Array(items.prefix(3))
                     ForEach(Array(visibleItems.enumerated()), id: \.offset) { index, credit in
                         HStack(alignment: .center, spacing: 12) {

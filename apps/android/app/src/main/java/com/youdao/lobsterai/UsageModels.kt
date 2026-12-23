@@ -70,7 +70,10 @@ internal object UsageFormat {
     fun time(value: String?) = value?.replace('T', ' ')?.take(16) ?: "—"
 }
 internal data class UsageCredit(val label: String, val labelEn: String?, val remaining: BigDecimal, val expires: String?)
-internal data class UsageBalance(val total: BigDecimal, val credits: List<UsageCredit>)
+internal data class UsageBalance(val total: BigDecimal, val credits: List<UsageCredit>) {
+    // Trial credits are granted separately from the zero-balance subscription.
+    val availableCredits get() = credits.filter { it.remaining.signum() > 0 }
+}
 internal data class UsageStats(val todayTokens: Long, val todayCredits: BigDecimal)
 internal data class UsageGroup(val sessionId: String, val turnId: String?, val sessionTitle: String?, val message: String?,
     val time: String?, val calls: Int, val credits: BigDecimal, val models: List<String>,

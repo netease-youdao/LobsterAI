@@ -216,7 +216,7 @@ import Combine
                                   try availabilityProduct(true, overrides: ["productId": "pro", "planId": "3"])]
         let store = IAPStoreStub()
         store.storeProducts = [("monthly",3), ("advance",2), ("pro",1)].map {
-            IAPStoreProduct(id: $0.0, displayName: $0.0, displayPrice: "$6", subscriptionGroupID: "group", groupLevel: $0.1)
+            IAPStoreProduct(id: $0.0, displayName: $0.0, subscriptionGroupID: "group", groupLevel: $0.1, price: 6, currency: "CNY")
         }
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
         model.configure(user: user)
@@ -1089,7 +1089,7 @@ import Combine
         api.additionalProducts = [try availabilityProduct(overrides: ["productId": "second", "planId": "2",
             "presentation": IAPFixture.presentation(order: 2)])]
         let store = IAPStoreStub()
-        store.storeProducts.append(.init(id: "second", displayName: "Second", displayPrice: "$9.99", subscriptionGroupID: "group"))
+        store.storeProducts.append(.init(id: "second", displayName: "Second", subscriptionGroupID: "group", price: 9.99, currency: "CNY"))
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0,
                                        catalogRecheckDelays: [0.03])
         model.configure(user: user); try await idle(model)
@@ -1230,7 +1230,7 @@ import Combine
         let api = IAPAPIStub()
         api.additionalProducts = [try availabilityProduct(overrides: ["productId": "second", "planId": "2"])]
         let store = IAPStoreStub(); store.holdPurchase = true
-        store.storeProducts.append(.init(id: "second", displayName: "Second", displayPrice: "$9.99", subscriptionGroupID: "group"))
+        store.storeProducts.append(.init(id: "second", displayName: "Second", subscriptionGroupID: "group", price: 9.99, currency: "CNY"))
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0,
                                        catalogRecheckDelays: [0.02])
         model.configure(user: user); try await idle(model)
@@ -1488,7 +1488,7 @@ import Combine
         let api = IAPAPIStub()
         api.additionalProducts = [try availabilityProduct(overrides: ["productId": "second", "planId": "2"])]
         let store = IAPStoreStub(); store.holdPurchase = true
-        store.storeProducts.append(.init(id: "second", displayName: "Second", displayPrice: "$9.99", subscriptionGroupID: "group"))
+        store.storeProducts.append(.init(id: "second", displayName: "Second", subscriptionGroupID: "group", price: 9.99, currency: "CNY"))
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0,
                                        catalogRecheckDelays: [0.02])
         model.configure(user: user); try await idle(model)
@@ -1615,6 +1615,7 @@ import Combine
 
     func testStandardTrialEntryRequiresServerPlacementAndMatchingStoreKitWeek() {
         var product = IAPFixture.product
+        product.introTrialEligible = true
         product.introTrialDays = 7
         product.introTrialCredits = "1000"
         var quote = IAPFixture.storeProduct
@@ -1641,17 +1642,57 @@ import Combine
         XCTAssertFalse(visible())
     }
 
+    func testAccountTrialDenialKeepsPaidOfferAndRequiresSignedExclusion() throws {
+        var product = IAPFixture.product
+        product.introTrialEligible = false
+        product.introTrialEntry = true
+        var quote = IAPFixture.storeProduct
+        quote.freeWeek = true
+        let offer = try XCTUnwrap(IAPOffer.intersect(.init(environment: "sandbox", products: [product]), [quote]).first)
+        XCTAssertTrue(offer.purchasable)
+        XCTAssertFalse(offer.offersStandardTrial)
+        XCTAssertFalse(offer.trialEntry)
+        var context = IAPFixture.context
+        XCTAssertThrowsError(try context.validateIntroTrial(true))
+        context.introTrialEligible = false
+        XCTAssertThrowsError(try context.validateIntroTrial(false))
+        context.introEligibilityJws = "fixture.signed.value"
+        XCTAssertNoThrow(try context.validateIntroTrial(false))
+        XCTAssertThrowsError(try context.validateIntroTrial(true))
+        context.introTrialEligible = true
+        XCTAssertThrowsError(try context.validateIntroTrial(true))
+        context.introEligibilityJws = nil
+        XCTAssertNoThrow(try context.validateIntroTrial(true))
+    }
+
     private let staffOfferID = "employee_standard_70"
 
     private func recurringStaffCatalog(_ api: IAPAPIStub, _ store: IAPStoreStub) {
         api.catalogProduct.employeeRegularProductId = "regular"
         api.catalogProduct.employeeRegularGroupId = "regular-group"
         store.storeProducts = [
-            .init(id: "monthly", displayName: "Standard", displayPrice: "¥48", subscriptionGroupID: "group",
+            .init(id: "monthly", displayName: "Standard", subscriptionGroupID: "group",
                   price: 48, currency: "CNY"),
-            .init(id: "regular", displayName: "Standard", displayPrice: "¥69", subscriptionGroupID: "regular-group",
+            .init(id: "regular", displayName: "Standard", subscriptionGroupID: "regular-group",
                   price: 69, currency: "CNY")
         ]
+    }
+
+    func testStaffStandardRemainsPaidWhenOnlyStoreKitOffersFreeWeek() throws {
+        let api = IAPAPIStub(), store = IAPStoreStub()
+        recurringStaffCatalog(api, store)
+        api.catalogProduct.introTrialEligible = false
+        store.storeProducts[0].freeWeek = true
+        store.storeProducts[1].freeWeek = true
+
+        let catalog = IAPCatalog(environment: "sandbox", products: [api.catalogProduct])
+        let offer = try XCTUnwrap(IAPOffer.intersect(catalog, store.storeProducts).first)
+        XCTAssertTrue(offer.purchasable)
+        XCTAssertTrue(offer.isEmployee)
+        XCTAssertEqual(offer.displayPrice, "¥48")
+        XCTAssertEqual(offer.regularPrice, "¥69")
+        XCTAssertFalse(offer.offersStandardTrial)
+        XCTAssertFalse(offer.trialEntry)
     }
 
     func testRecurringStaffPriceRequiresTwoMatchingStorefrontProducts() throws {
@@ -1681,6 +1722,30 @@ import Combine
         api.catalogProduct.employeeRegularGroupId = "regular-group"
         store.storeProducts.removeLast()
         XCTAssertFalse(try resolve().purchasable)
+    }
+
+    func testPaidStaffCheckoutExcludesFreeWeekEvenWhenTrialIsAvailable() async throws {
+        let api = IAPAPIStub(), store = IAPStoreStub()
+        recurringStaffCatalog(api, store)
+        api.catalogProduct.introTrialEligible = true
+        api.catalogProduct.introTrialDays = 7
+        api.catalogProduct.introTrialCredits = "1000"
+        api.catalogProduct.introTrialEntry = true
+        api.membershipActive = false
+        store.storeProducts[0].freeWeek = true
+        var context = IAPFixture.context
+        context.introTrialEligible = false
+        context.introEligibilityJws = "fixture.signed.value"
+        api.preflightResult = .init(eligibility: IAPFixture.preflight.eligibility, purchaseContext: context)
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user); try await idle(model)
+        XCTAssertEqual(model.trialOffer?.id, "monthly")
+        model.buy("monthly"); try await idle(model)
+        XCTAssertTrue(api.declinedTrial)
+        XCTAssertEqual(store.purchasedIDs, ["monthly"])
+        XCTAssertEqual(store.introExclusion, "fixture.signed.value")
+        model.configure(user: nil)
     }
 
     func testStaffCheckoutUsesBasePriceWithoutRedeemingAPromotion() async throws {
@@ -1725,16 +1790,18 @@ import Combine
 
     private func staffCatalog(_ api: IAPAPIStub, _ store: IAPStoreStub, trial: Bool = false) {
         api.catalogProduct.employeeOfferId = staffOfferID
+        api.catalogProduct.introTrialEligible = true
         api.catalogProduct.introTrialDays = 7
         api.catalogProduct.introTrialCredits = "1000"
         api.catalogProduct.introTrialEntry = true
         var context = IAPFixture.context
         context.employeeOfferId = staffOfferID
+        context.introTrialEligible = trial ? true : nil
         context.employeeOfferJws = trial ? nil : "signed.offer.fixture"
         api.preflightResult = .init(eligibility: IAPFixture.preflight.eligibility, purchaseContext: context)
-        store.storeProducts = [.init(id: "monthly", displayName: "Standard", displayPrice: "¥69",
+        store.storeProducts = [.init(id: "monthly", displayName: "Standard",
             subscriptionGroupID: "group", freeWeek: trial, price: 69, currency: "CNY",
-            promotions: [.init(id: staffOfferID, price: 48, displayPrice: "¥48", months: 12)])]
+            promotions: [.init(id: staffOfferID, price: 48, months: 12)])]
     }
 
     private func staffSource() -> IAPEntitlements.Source {
@@ -1789,7 +1856,7 @@ import Combine
         XCTAssertTrue(offer.store.freeWeek)
         XCTAssertTrue(offer.purchasable)
         for (id, price, duration) in [("other", 48, 12), (staffOfferID, 49, 12), (staffOfferID, 48, 1)] {
-            store.storeProducts[0].promotions = [.init(id: id, price: Decimal(price), displayPrice: "¥48", months: duration)]
+            store.storeProducts[0].promotions = [.init(id: id, price: Decimal(price), months: duration)]
             XCTAssertFalse(try resolve().purchasable)
         }
         store.storeProducts[0].promotions = []
@@ -1801,7 +1868,7 @@ import Combine
             XCTAssertTrue(IAPEmployeePrice.matches(regular: Decimal(base), discounted: Decimal(rate), currency: "CNY"))
         }
         XCTAssertFalse(IAPEmployeePrice.matches(regular: 69, discounted: 48, currency: "USD"))
-        XCTAssertTrue(IAPEmployeePrice.matches(regular: 10, discounted: 7, currency: "USD"))
+        XCTAssertFalse(IAPEmployeePrice.matches(regular: 10, discounted: 7, currency: "USD"))
     }
 
     func testFirstSubscriptionRequiresTrialThenExplicitSignedConfirmationOnTheSameProduct() async throws {
@@ -1815,7 +1882,7 @@ import Combine
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
         model.configure(user: user); try await idle(model)
         XCTAssertEqual(model.trialOffer?.id, "monthly")
-        model.buy("monthly"); try await idle(model)
+        model.buy("monthly", trial: true); try await idle(model)
         XCTAssertEqual(model.purchaseHistorySyncProductID, "monthly")
         store.onFinish = {
             api.membershipActive = true
@@ -1824,7 +1891,7 @@ import Combine
             store.storeProducts[0].freeWeek = false
             store.status = self.signedStatus(trial: true)
         }
-        model.synchronizeHistoryAndBuy("monthly"); try await idle(model)
+        model.synchronizeHistoryAndBuy("monthly", trial: true); try await idle(model)
         XCTAssertEqual(store.purchasedIDs, ["monthly"])
         XCTAssertEqual(api.employeeActions, [.trial])
         XCTAssertTrue(store.signedOfferIDs.isEmpty)
@@ -1846,7 +1913,7 @@ import Combine
     }
 
     func testRenewalChecksSignedAmountCurrencyAndOfferTogether() {
-        let offer = IAPMonthlyPromotion(id: staffOfferID, price: 48, displayPrice: "¥48", months: 12)
+        let offer = IAPMonthlyPromotion(id: staffOfferID, price: 48, months: 12)
         var status = signedStatus(next: staffOfferID)
         status.nextPrice = 48
         status.nextCurrency = "CNY"
@@ -2047,9 +2114,9 @@ import Combine
         api.membershipSources = [current]
         let store = IAPStoreStub()
         store.storeProducts = [
-            .init(id: "monthly", displayName: "Standard", displayPrice: "$6", subscriptionGroupID: "group", groupLevel: 3),
-            .init(id: "advanced", displayName: "Advanced", displayPrice: "$9", subscriptionGroupID: "group", groupLevel: 2),
-            .init(id: "elite", displayName: "Elite", displayPrice: "$12", subscriptionGroupID: "group", groupLevel: 1),
+            .init(id: "monthly", displayName: "Standard", subscriptionGroupID: "group", groupLevel: 3, price: 6, currency: "CNY"),
+            .init(id: "advanced", displayName: "Advanced", subscriptionGroupID: "group", groupLevel: 2, price: 9, currency: "CNY"),
+            .init(id: "elite", displayName: "Elite", subscriptionGroupID: "group", groupLevel: 1, price: 12, currency: "CNY"),
         ]
         var transaction = store.transaction()
         transaction.originalID = "chain"
@@ -2207,6 +2274,35 @@ import Combine
         model.configure(user: nil)
     }
 
+    func testFreeWeekSeparatesFirstPaidCreditsFromRecurringCredits() throws {
+        let store = IAPStoreProduct(id: "standard", displayName: "Standard", subscriptionGroupID: "group",
+                                    freeWeek: true, price: 69, currency: "CNY")
+        var offer = IAPOffer(store: store, credits: "7700", mainCredits: "7000", bonusCredits: "700",
+                             entitlementLevel: 1, purchasable: true, purchaseCredits: "8400.000000")
+        let regular = IAPDisplay.credits("7700")
+        XCTAssertEqual(offer.trialRenewalCredits, L10n.text("trial.credits.first_paid", IAPDisplay.credits("8400"), regular))
+        offer.store.price = 48
+        offer.employeeRegularProduct = store
+        XCTAssertEqual(offer.trialRenewalCredits, L10n.text("trial.credits.first_paid", IAPDisplay.credits("8400"), regular))
+        for first in ["7700.000000", "bad", nil] {
+            offer.purchaseCredits = first
+            XCTAssertEqual(offer.trialRenewalCredits, L10n.text("trial.credits.recurring", regular))
+        }
+    }
+
+    func testUpgradePreviewDecodesServerTimeAndSeparatesEstimateFromSettlement() throws {
+        let json = #"{"transactionId":"11","productId":"standard","targets":["advance"],"adjustmentCredits":"0","estimatedAtMs":1798010034000,"differenceMilliunits":"48330","currency":"CNY"}"#
+        let upgrade = try JSONDecoder().decode(IAPEntitlements.Upgrade.self, from: Data(json.utf8))
+        let store = IAPStoreProduct(id: "advance", displayName: "Advance", subscriptionGroupID: "group",
+                                    price: 99, currency: "CNY")
+        let offer = IAPOffer(store: store, credits: "11000", mainCredits: "10000", bonusCredits: "1000",
+                             entitlementLevel: 2, purchasable: true, purchaseCredits: "12000")
+        XCTAssertEqual(upgrade.estimatedAtMs, 1798010034000)
+        XCTAssertEqual(upgrade.estimate(for: offer)?.adjustment, 5858)
+        XCTAssertEqual(upgrade.estimate(for: offer)?.available, 17858)
+        XCTAssertNil(upgrade.settledMessage)
+    }
+
     func testUpgradePreviewUsesActualFirstPeriodTotalAndDisplaysSettledGrant() throws {
         var item = IAPFixture.productJSON
         item["mainCreditsPerPeriod"] = "20000"
@@ -2214,7 +2310,7 @@ import Combine
         item["creditsPerPeriod"] = "22000"
         item["purchaseCredits"] = "24000.000000"
         let product = try JSONDecoder().decode(IAPProduct.self, from: JSONSerialization.data(withJSONObject: item))
-        let store = IAPStoreProduct(id: "monthly", displayName: "Pro", displayPrice: "¥199",
+        let store = IAPStoreProduct(id: "monthly", displayName: "Pro",
                                     subscriptionGroupID: "group", price: 199, currency: "CNY")
         let catalog = IAPCatalog(environment: "sandbox", products: [product])
         var offer = try XCTUnwrap(IAPOffer.intersect(catalog, [store]).first)
@@ -2245,7 +2341,7 @@ import Combine
         XCTAssertNil(preview("10", currency: "USD"))
         XCTAssertNil(preview("invalid"))
         let ordinary = offer
-        offer.employeeOffer = .init(id: "employee", price: Decimal(1393) / 10, displayPrice: "¥139.30", months: 12)
+        offer.employeeOffer = .init(id: "employee", price: Decimal(1393) / 10, months: 12)
         XCTAssertEqual(preview("-13930")?.available, Decimal(21600))
         XCTAssertFalse(ordinary.matchesCheckout(offer))
         offer = ordinary
@@ -2274,8 +2370,8 @@ import Combine
         api.membershipSources = [source("22500")]
         let store = IAPStoreStub()
         store.storeProducts = [
-            .init(id: "advance", displayName: "Advance", displayPrice: "¥99", subscriptionGroupID: "group", groupLevel: 3),
-            .init(id: "monthly", displayName: "Pro", displayPrice: "¥199", subscriptionGroupID: "group", groupLevel: 2,
+            .init(id: "advance", displayName: "Advance", subscriptionGroupID: "group", groupLevel: 3, price: 99, currency: "CNY"),
+            .init(id: "monthly", displayName: "Pro", subscriptionGroupID: "group", groupLevel: 2,
                   price: 199, currency: "CNY")]
         store.outcome = .cancelled
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
@@ -2300,9 +2396,9 @@ import Combine
             .init(productId: "higher", productType: "auto_renewable_subscription", displayName: "Higher", subscriptionGroupId: "group", period: "P1M", creditsPerPeriod: "100", planId: "3", mainCreditsPerPeriod: "100", bonusCreditsPerPeriod: "0", entitlementLevel: 1, purchasable: true, unavailableReason: nil)]
         let store = IAPStoreStub()
         store.storeProducts = [
-            .init(id: "monthly", displayName: "Standard", displayPrice: "$99", subscriptionGroupID: "group", groupLevel: 4),
-            .init(id: "advance", displayName: "Advance", displayPrice: "$49", subscriptionGroupID: "group", groupLevel: 3),
-            .init(id: "higher", displayName: "Higher", displayPrice: "$1", subscriptionGroupID: "group", groupLevel: 2)]
+            .init(id: "monthly", displayName: "Standard", subscriptionGroupID: "group", groupLevel: 4, price: 99, currency: "CNY"),
+            .init(id: "advance", displayName: "Advance", subscriptionGroupID: "group", groupLevel: 3, price: 49, currency: "CNY"),
+            .init(id: "higher", displayName: "Higher", subscriptionGroupID: "group", groupLevel: 2, price: 1, currency: "CNY")]
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
         model.configure(user: user); try await idle(model)
         XCTAssertFalse(model.canPurchase("monthly"))
@@ -2315,7 +2411,7 @@ import Combine
         model.refresh(); try await idle(model)
         XCTAssertTrue(model.canPurchase("monthly"))
         XCTAssertEqual(model.checkoutExplanation(for: "monthly"), L10n.text("iap.change.downgrade_hint", "Advance"))
-        store.storeProducts = store.storeProducts.map { .init(id: $0.id, displayName: $0.displayName, displayPrice: $0.displayPrice, subscriptionGroupID: $0.subscriptionGroupID) }
+        store.storeProducts = store.storeProducts.map { .init(id: $0.id, displayName: $0.displayName, subscriptionGroupID: $0.subscriptionGroupID, price: $0.price, currency: $0.currency) }
         model.refresh(); try await idle(model)
         XCTAssertEqual(model.checkoutExplanation(for: "monthly"), L10n.text("iap.change.generic_hint"))
         model.configure(user: nil)
@@ -2583,6 +2679,62 @@ import Combine
         model.configure(user: nil)
     }
 
+    func testTrialSuccessUsesVerifiedPeriodAfterOfferDisappears() async throws {
+        for (environment, free) in [("sandbox", true), ("production", true), ("sandbox", false)] {
+            let api = IAPAPIStub()
+            let store = IAPStoreStub()
+            api.catalogEnvironment = environment
+            api.entitlementEnvironment = environment
+            api.catalogProduct.introTrialEligible = true
+            api.catalogProduct.introTrialDays = 7
+            api.catalogProduct.introTrialCredits = "1000"
+            api.catalogProduct.introTrialEntry = true
+            api.membershipActive = false
+            api.preflightResult = .init(eligibility: IAPFixture.preflight.eligibility,
+                purchaseContext: .init(contextId: "context", appAccountToken: IAPFixture.token, productId: "monthly",
+                                       environment: environment, expiresAt: "2099-01-01T00:00:00Z", introTrialEligible: true))
+            api.syncResult = .init(syncId: "sync", environment: environment, transactionId: "1", status: "completed",
+                                   finishAllowed: true, fulfillment: "granted", retryAfterSeconds: nil, supportReference: nil)
+            store.storeProducts[0].freeWeek = true
+            let sandbox = environment == "sandbox"
+            let end = Date().addingTimeInterval(sandbox ? 180 : 7 * 86400)
+            let raw = IAPFixture.dateString(end)
+            var transaction = store.transaction()
+            transaction.originalID = "current"
+            transaction.expirationDate = end
+            transaction.isFreeTrial = free
+            store.outcome = .success(transaction)
+            store.onFinish = { [weak store] in
+                store?.storeProducts[0].freeWeek = false
+                api.membershipActive = true
+                api.membershipSources = ["other", "current"].map { chain in
+                    .init(sourceId: chain, provider: "apple", planName: chain, state: "active", active: true,
+                          entitlementExpiresAt: chain == "current" ? raw : "2099-01-01T00:00:00Z", autoRenew: true,
+                          planId: "1", currentProductId: "monthly", originalTransactionId: chain)
+                }
+            }
+            let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+            model.configure(user: user)
+            try await idle(model)
+            XCTAssertFalse(model.trialCheckoutComplete)
+            XCTAssertEqual(model.trialOffer?.id, "monthly")
+            model.buy("monthly", trial: true)
+            try await idle(model)
+            XCTAssertNil(model.trialOffer)
+            XCTAssertTrue(model.trialCheckoutComplete)
+            let feedback = try XCTUnwrap(model.feedback)
+            XCTAssertEqual(feedback.kind, .success)
+            XCTAssertEqual(feedback.trialProductID, free ? "monthly" : nil)
+            let date = try XCTUnwrap(IAPDisplay.date(raw, includeSeconds: sandbox))
+            let key = free ? (sandbox ? "trial.success.sandbox_until" : "trial.success.until") : "iap.membership.sandbox_until"
+            let plan = free ? "current · " + L10n.text("trial.hero.credits") : "current"
+            XCTAssertEqual(feedback.message, plan + "\n" + L10n.text(key, date))
+            model.dismissFeedback()
+            XCTAssertTrue(model.trialCheckoutComplete)
+            model.configure(user: nil)
+        }
+    }
+
     func testSuccessAlertPrecedesSubscribedLabelEvenDuringRefresh() async throws {
         let api = IAPAPIStub(); let store = IAPStoreStub()
         let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
@@ -2674,17 +2826,83 @@ import Combine
         let catalog = IAPCatalog(environment: "sandbox", products: [IAPFixture.product, IAPFixture.product])
         XCTAssertEqual(IAPOffer.intersect(catalog, [IAPFixture.storeProduct]).count, 1)
         XCTAssertTrue(IAPOffer.intersect(catalog, []).isEmpty)
-        let wrongGroup = IAPStoreProduct(id: "monthly", displayName: "x", displayPrice: "$1", subscriptionGroupID: "other")
+        let wrongGroup = IAPStoreProduct(id: "monthly", displayName: "x", subscriptionGroupID: "other", price: 1, currency: "CNY")
         XCTAssertTrue(IAPOffer.intersect(catalog, [wrongGroup]).isEmpty)
     }
-    func testCurrencyDisplayOnlyRemovesZeroFractionWithoutRoundingPrices() {
-        let style = Decimal.FormatStyle.Currency(code: "CNY", locale: Locale(identifier: "zh_CN"))
-        XCTAssertEqual(IAPDisplay.price(Decimal(string: "49.00")!, style: style, original: "¥49.00"), "¥49")
-        XCTAssertEqual(IAPDisplay.price(Decimal(string: "0.01")!, style: style, original: "¥0.01"), "¥0.01")
-        XCTAssertEqual(IAPDisplay.price(Decimal(string: "6.99")!, style: style, original: "US$6.99"), "US$6.99")
-        let threeDigits = Decimal.FormatStyle.Currency(code: "KWD", locale: Locale(identifier: "en_US"))
-        XCTAssertEqual(IAPDisplay.price(Decimal(string: "1.001")!, style: threeDigits, original: "KWD 1.001"), "KWD 1.001")
-        XCTAssertEqual(IAPDisplay.price(Decimal(string: "49")!, style: style, original: "¥49"), "¥49")
+    func testCnyDisplayUsesYuanAndFen() {
+        XCTAssertEqual(IAPDisplay.cny(69), "¥69")
+        XCTAssertEqual(IAPDisplay.cny(0.01), "¥0.01")
+        XCTAssertEqual(IAPDisplay.cny(3.49), "¥3.49")
+    }
+
+    func testOnlyCnyQuotesEnableSubscriptionsAndTrialsInBothEnvironments() throws {
+        var fields = IAPFixture.productJSON
+        fields["referenceMonthlyPriceCny"] = "69.00"
+        fields["introTrialEligible"] = true
+        fields["introTrialDays"] = 7
+        fields["introTrialCredits"] = "1000"
+        fields["introTrialEntry"] = true
+        let product = try JSONDecoder().decode(IAPProduct.self, from: JSONSerialization.data(withJSONObject: fields))
+        for environment in ["sandbox", "production"] {
+            let catalog = IAPCatalog(environment: environment, products: [product])
+            var quote = IAPFixture.storeProduct
+            quote.freeWeek = true
+            quote.price = Decimal(string: "6.99")!
+            for currency in ["USD", "JPY", "EUR", ""] {
+                quote.currency = currency
+                let offer = try XCTUnwrap(IAPOffer.intersect(catalog, [quote]).first)
+                XCTAssertFalse(offer.purchasable)
+                XCTAssertFalse(offer.offersStandardTrial)
+                XCTAssertEqual(offer.unavailableReason, "cny_price_unavailable")
+                XCTAssertEqual(offer.displayPrice, "¥69")
+                XCTAssertEqual(offer.store, quote)
+            }
+            quote.currency = "CNY"
+            quote.price = Decimal(string: "69.99")!
+            let live = try XCTUnwrap(IAPOffer.intersect(catalog, [quote]).first)
+            XCTAssertTrue(live.purchasable)
+            XCTAssertTrue(live.offersStandardTrial)
+            XCTAssertEqual(live.displayPrice, "¥69.99")
+        }
+    }
+
+    func testMissingOrMalformedReferenceCannotRelabelAForeignPrice() throws {
+        var quote = IAPFixture.storeProduct
+        quote.currency = "USD"
+        for raw in [nil, "0", "-69", "USD 6.99", "not a price"] as [String?] {
+            var fields = IAPFixture.productJSON
+            fields["referenceMonthlyPriceCny"] = raw
+            let product = try JSONDecoder().decode(IAPProduct.self, from: JSONSerialization.data(withJSONObject: fields))
+            let catalog = IAPCatalog(environment: "sandbox", products: [product])
+            let offer = try XCTUnwrap(IAPOffer.intersect(catalog, [quote]).first)
+            XCTAssertEqual(offer.displayPrice, "—")
+            XCTAssertFalse(offer.purchasable)
+        }
+    }
+
+    func testCurrencyChangeBeforeOrdinaryCheckoutStopsBeforePreflightAndRefreshes() async throws {
+        let api = IAPAPIStub(), store = IAPStoreStub()
+        api.membershipActive = false
+        api.catalogProduct.referenceMonthlyPriceCny = 69
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        XCTAssertTrue(model.canPurchase("monthly"))
+        store.storeProducts[0].currency = "USD"
+        model.buy("monthly")
+        try await idle(model)
+        XCTAssertTrue(api.keys.isEmpty)
+        XCTAssertEqual(store.purchases, 0)
+        XCTAssertFalse(model.canPurchase("monthly"))
+        XCTAssertEqual(model.offers.first?.displayPrice, "¥69")
+        store.storeProducts[0].currency = "CNY"
+        store.storeProducts[0].price = 68
+        model.storefrontChanged()
+        XCTAssertFalse(model.canPurchase("monthly"))
+        try await idle(model)
+        XCTAssertEqual(model.offers.first?.displayPrice, "¥68")
+        XCTAssertTrue(model.canPurchase("monthly"))
     }
     func testFourRealProductsUseServerCreditsAndPresentationOrderWithZeroLevels() throws {
         let ids = ["excellent", "professional", "advance", "standard"].map { "lobsterai.ios.\($0).monthly" }
@@ -2698,13 +2916,13 @@ import Combine
             ])
             return try JSONDecoder().decode(IAPProduct.self, from: data)
         }
-        let store = ids.map { IAPStoreProduct(id: $0, displayName: "Apple name", displayPrice: "$9.99", subscriptionGroupID: "22456585") }
+        let store = ids.map { IAPStoreProduct(id: $0, displayName: "Apple name", subscriptionGroupID: "22456585", price: 9.99, currency: "CNY") }
         let catalog = IAPCatalog(environment: "sandbox", products: products)
         let offers = IAPOffer.intersect(catalog, store)
         XCTAssertEqual(offers.map(\.id), Array(ids.reversed()))
         XCTAssertEqual(offers.count, 4)
         XCTAssertEqual(offers.first?.store.displayName, "Apple name")
-        XCTAssertEqual(offers.first?.store.displayPrice, "$9.99")
+        XCTAssertEqual(offers.first?.store.displayPrice, "¥9.99")
         XCTAssertEqual(offers.first?.mainCredits, "5000.000000")
         XCTAssertEqual(offers.first?.bonusCredits, "500.000000")
         XCTAssertEqual(IAPDisplay.credits("5500.000000", locale: Locale(identifier: "en_US")), "5,500")
@@ -2718,11 +2936,11 @@ import Combine
             fields["presentation"] = IAPFixture.presentation(order: order)
             return try JSONDecoder().decode(IAPProduct.self, from: JSONSerialization.data(withJSONObject: fields))
         }
-        let store = products.map { IAPStoreProduct(id: $0.productId, displayName: "Apple title", displayPrice: "€3.49", subscriptionGroupID: "group") }
+        let store = products.map { IAPStoreProduct(id: $0.productId, displayName: "Apple title", subscriptionGroupID: "group", price: 3.49, currency: "CNY") }
         let offers = IAPOffer.intersect(.init(environment: "sandbox", products: products), store)
         XCTAssertEqual(offers.map(\.id), ["b", "a", "z"])
         XCTAssertEqual(offers.first?.title, "Server localized title")
-        XCTAssertEqual(offers.first?.store.displayPrice, "€3.49")
+        XCTAssertEqual(offers.first?.store.displayPrice, "¥3.49")
         let presentation = try XCTUnwrap(offers.first?.presentation)
         XCTAssertTrue(presentation.recommended)
         XCTAssertEqual(presentation.credits.mainText, "Server credit text")
@@ -2810,7 +3028,7 @@ import Combine
 
     /// Real HTTP decoding + coordinator + StoreKit spy: a stale purchasable catalog cannot bypass prepare.
     func testWebSubscriptionBlocksCatalogAndPurchaseContextWithoutApplePayment() async throws {
-        for catalogAllowed in [false, true] {
+        for (catalogAllowed, currency) in [(false, "CNY"), (true, "CNY"), (false, "USD"), (true, "USD")] {
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [RemoteURLProtocolStub.self]
             let session = URLSession(configuration: config)
@@ -2824,6 +3042,7 @@ import Combine
                 case "/api/iap/apple/products":
                     XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), L10n.language.rawValue)
                     var product = IAPFixture.productJSON
+                    product["referenceMonthlyPriceCny"] = "69.00"
                     product["purchasable"] = catalogAllowed
                     product["unavailableReason"] = catalogAllowed ? NSNull() as Any : "subscription_overlap" as Any
                     product["subscriptionChannelConflict"] = ["reason": "subscription_active", "channel": "web"]
@@ -2831,6 +3050,8 @@ import Combine
                 case "/api/iap/apple/entitlements":
                     body = ["code": 0, "data": ["environment": "sandbox", "membership": [
                         "active": true, "effectivePlanName": "Web plan", "credits": ["remaining": "0"], "sources": []]]]
+                case "/api/iap/apple/refund-review", "/api/iap/apple/refund-review/consent":
+                    body = IAPFixture.refundReviewResponse
                 case "/api/iap/apple/v2/purchase-context":
                     contextCalls += 1
                     XCTAssertEqual(request.httpMethod, "POST")
@@ -2846,18 +3067,24 @@ import Combine
             }
             let api = AppleIAPAPI(auth: RemoteAuthStub(), baseURL: URL(string: "https://example.test")!, session: session)
             let store = IAPStoreStub()
+            store.storeProducts[0].currency = currency
             let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
             model.configure(user: user); try await idle(model)
-            XCTAssertEqual(model.offers.first?.purchasable, catalogAllowed)
+            let canPrepare = catalogAllowed && currency == "CNY"
+            XCTAssertEqual(model.offers.first?.purchasable, canPrepare)
+            XCTAssertEqual(model.offers.first?.displayPrice, currency == "CNY" ? "¥0.99" : "¥69")
             model.buy("monthly"); try await idle(model)
-            XCTAssertEqual(contextCalls, catalogAllowed ? 1 : 0)
+            XCTAssertEqual(contextCalls, canPrepare ? 1 : 0)
             XCTAssertEqual(store.purchases, 0)
             XCTAssertEqual(store.finishes, 0)
-            if catalogAllowed {
+            if canPrepare {
                 XCTAssertEqual(model.message, L10n.text("iap.error.overlap"))
                 XCTAssertEqual(model.feedback?.message, L10n.text("iap.error.overlap"))
+            } else if catalogAllowed {
+                XCTAssertEqual(model.offers.first?.unavailableReason, "cny_price_unavailable")
+            } else {
+                XCTAssertEqual(model.offers.first?.unavailableMessage, L10n.text("iap.error.overlap"))
             }
-            else { XCTAssertEqual(model.offers.first?.unavailableMessage, L10n.text("iap.error.overlap")) }
             model.configure(user: nil)
         }
     }
@@ -2889,6 +3116,8 @@ import Combine
                     case "/api/iap/apple/entitlements":
                         body = ["code": 0, "data": ["environment": "sandbox", "membership": [
                             "active": false, "effectivePlanName": NSNull(), "credits": ["remaining": "0"], "sources": []]]]
+                    case "/api/iap/apple/refund-review", "/api/iap/apple/refund-review/consent":
+                        body = IAPFixture.refundReviewResponse
                     case "/api/iap/apple/v2/purchase-context":
                         contexts += 1
                         body = ["code": 42205, "message": "Original conflict message", "data": ["retryable": false, "subscriptionChannelConflict": detail]]
@@ -3090,7 +3319,7 @@ import Combine
         let product = IAPProduct(productId: "future.monthly", productType: "auto_renewable_subscription", displayName: "Future",
             subscriptionGroupId: "group", period: "P1M", creditsPerPeriod: "100", planId: "2",
             mainCreditsPerPeriod: "90", bonusCreditsPerPeriod: "10", entitlementLevel: 0, purchasable: true, unavailableReason: nil)
-        let store = IAPStoreProduct(id: "future.monthly", displayName: "Future", displayPrice: "$1", subscriptionGroupID: "group")
+        let store = IAPStoreProduct(id: "future.monthly", displayName: "Future", subscriptionGroupID: "group", price: 1, currency: "CNY")
         XCTAssertEqual(IAPOffer.intersect(IAPCatalog(environment: "sandbox", products: [product]), [store]).first?.purchasable, true)
     }
     func testUnpurchasableProductNeverCreatesContextOrStartsApplePurchase() async throws {
@@ -6108,7 +6337,11 @@ private enum IAPFixture {
     }
     static let token = UUID()
     static let product = IAPProduct(productId: "monthly", productType: "auto_renewable_subscription", displayName: "Monthly", subscriptionGroupId: "group", period: "P1M", creditsPerPeriod: "100.000000", planId: "1", mainCreditsPerPeriod: "90", bonusCreditsPerPeriod: "10", entitlementLevel: 1, purchasable: true, unavailableReason: nil)
-    static let storeProduct = IAPStoreProduct(id: "monthly", displayName: "Monthly", displayPrice: "$0.99", subscriptionGroupID: "group")
+    static let storeProduct = IAPStoreProduct(id: "monthly", displayName: "Monthly", subscriptionGroupID: "group", price: 0.99, currency: "CNY")
+    static var refundReviewResponse: [String: Any] {
+        ["code": 0, "data": ["policyVersion": 1, "consentRevision": "1", "allowed": true,
+                             "capPercent": 50, "offsetsEnabled": true, "cases": []]]
+    }
     static var preflight: IAPPurchasePreflight {
         .init(eligibility: .init(allowed: true, reason: nil, nextAction: "PURCHASE", checkedAt: "2026-10-28T10:00:00Z", validForSeconds: 60), purchaseContext: context)
     }
@@ -6185,7 +6418,9 @@ private enum IAPFixture {
         return IAPCatalog(environment: catalogEnvironment, products: [catalogProduct] + additionalProducts)
     }
     var employeeActions: [IAPEmployeeAction] = []
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?) async throws -> IAPPurchasePreflight {
+    var declinedTrial = false
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?, introTrial: Bool?, declineIntroTrial: Bool) async throws -> IAPPurchasePreflight {
+        declinedTrial = declineIntroTrial && introTrial == false
         if let employeeOffer { employeeActions.append(employeeOffer) }
         keys.append(key)
         histories.append(history)
@@ -6277,7 +6512,9 @@ private enum IAPFixture {
     var purchaseContinuation: CheckedContinuation<IAPStorePurchase, Error>?
     var transactionDate = Date()
     func products(ids: [String]) async throws -> [IAPStoreProduct] { productReads += 1; return storeProducts }
-    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion? = nil) async throws -> IAPStorePurchase {
+    var introExclusion: String?
+    func purchase(quote: IAPStoreProduct, token: UUID, historyGeneration: Int, eligibilityDeadline: TimeInterval, promotion: IAPSignedPromotion?, introEligibilityJws: String?) async throws -> IAPStorePurchase {
+        introExclusion = introEligibilityJws
         guard historyGeneration == self.historyGeneration else { throw IAPPreflightIssue.changed }
         if let promotion { signedOfferIDs.append(promotion.id) }
         purchases += 1

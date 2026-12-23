@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 import java.math.BigDecimal
 import java.text.NumberFormat
@@ -42,7 +44,8 @@ private val consentLabel get() = checkoutLabel("我已阅读并同意", "I have 
 private fun agreementText(terms: String, compact: Boolean, trialPage: Boolean = false, includePrefix: Boolean = true,
                           onOpen: (Pair<String, String>) -> Unit): AnnotatedString {
     val ink = when {
-        !compact || trialPage -> drawerPalette().primary
+        trialPage && compact -> drawerPalette().secondary
+        !compact -> drawerPalette().primary
         isLobsterInDarkTheme() -> LobsterColors.DarkDeviceHelpLink
         else -> LobsterColors.DeviceHelpLink
     }
@@ -74,6 +77,7 @@ private fun agreementText(terms: String, compact: Boolean, trialPage: Boolean = 
 
 @Composable
 private fun AgreementRow(text: AnnotatedString, checked: Boolean, enabled: Boolean, modifier: Modifier = Modifier,
+                         trialPage: Boolean = false,
                          onChange: (Boolean) -> Unit) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp).toggleable(checked, enabled = enabled, role = Role.Checkbox,
@@ -81,7 +85,8 @@ private fun AgreementRow(text: AnnotatedString, checked: Boolean, enabled: Boole
             contentAlignment = Alignment.Center) {
             PurchaseAgreementMark(selected = checked)
         }
-        Text(text, color = drawerPalette().secondary, style = LobsterTypography.Caption, modifier = Modifier.weight(1f))
+        Text(text, color = drawerPalette().secondary, modifier = Modifier.weight(1f),
+            style = if (trialPage) LobsterTypography.Caption.copy(fontSize = 11.5.sp) else LobsterTypography.Caption)
     }
 }
 
@@ -99,15 +104,18 @@ internal fun SubscriptionTermsEntry(terms: String?, agreed: Boolean, enabled: Bo
     val text = agreementText(terms.orEmpty(), compact = true, trialPage = trialPage) { if (enabled) document = it }
     // Keep the labels in place, without active links or consent until the quote is verified.
     AgreementRow(if (terms == null) AnnotatedString(text.text) else text, agreed, enabled && terms != null,
-        modifier = if (trialPage) Modifier.offset(x = (-8).dp) else Modifier, onChange = onChange)
+        modifier = if (trialPage) Modifier.offset(x = (-4).dp) else Modifier, trialPage = trialPage, onChange = onChange)
     document?.let { AgreementDocument(it) { document = null } }
 }
 
 @Composable
-internal fun trialActionButtonColors() = ButtonDefaults.buttonColors(
-    containerColor = LobsterColors.PrimaryActionSurface, contentColor = LobsterColors.PrimaryActionText,
-    disabledContainerColor = LobsterColors.PrimaryActionSurface, disabledContentColor = LobsterColors.PrimaryActionText,
-)
+internal fun trialActionButtonColors(): ButtonColors {
+    val black = Color(0xFF16151F)
+    return ButtonDefaults.buttonColors(
+        containerColor = black, contentColor = LobsterColors.PrimaryActionText,
+        disabledContainerColor = black, disabledContentColor = LobsterColors.PrimaryActionText,
+    )
+}
 
 @Composable
 internal fun trialActionBorder() =

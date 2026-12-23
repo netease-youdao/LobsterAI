@@ -20,6 +20,7 @@ enum ProfileEntry: Equatable {
 }
 
 struct ProfileView: View {
+    @Environment(\.mobilePromotion) private var promotion
     @Environment(\.openURL) private var openURL
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
@@ -453,7 +454,7 @@ struct ProfileView: View {
     }
 
     private var showsTrial: Bool {
-        loginClient.currentUser != nil && subscription.trialOffer != nil
+        loginClient.currentUser != nil && (subscription.trialOffer != nil || promotion.canPreviewTrial)
     }
 
     private var planActionTitle: String {
@@ -474,6 +475,10 @@ struct ProfileView: View {
     private var accountPlanCard: some View {
         let displayName = loginClient.currentUser?.maskedDisplayName ?? viewModel.content.identity.displayName
         return profileCard {
+            if showsTrial {
+                TrialEntryButton(placement: .settings)
+            }
+
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
@@ -569,9 +574,6 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
-            if showsTrial {
-                TrialEntryButton(placement: .settings)
-            }
         }
     }
 

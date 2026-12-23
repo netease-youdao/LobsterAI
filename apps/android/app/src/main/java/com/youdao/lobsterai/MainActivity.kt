@@ -1664,11 +1664,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                                     }
                                 }
                                 Screen.PROFILE -> ProfileScreen(availableVersion, promotions)
-                                Screen.PROFILE_TRIAL -> PageScaffold(promotionText("标准版会员", "Standard membership"), onBack = ::back,
-                                    centered = true, compactProfileHeader = true) { modifier ->
-                                    val offer = promotions.trial ?: promotions.openedTrial?.copy(available = false)
-                                    TrialActivityPage(modifier, offer, user, testModeEnabled) { owner ->
-                                        subscriptionBenefitsChanged(owner, promotions)
+                                Screen.PROFILE_TRIAL -> Box(Modifier.fillMaxSize().trialBackground()) {
+                                    PageScaffold(promotionText("新用户专享", "New user offer"), onBack = ::back,
+                                        centered = true, compactProfileHeader = true, containerColor = Color.Transparent,
+                                        navigationGlass = false, scrollBehindNavigation = false) { modifier ->
+                                        val offer = promotions.trial ?: promotions.openedTrial?.copy(available = false)
+                                        TrialActivityPage(modifier, offer, user, testModeEnabled) { owner ->
+                                            subscriptionBenefitsChanged(owner, promotions)
+                                        }
                                     }
                                 }
                                 Screen.PROFILE_PRICING -> ProfilePricingScreen()
@@ -1705,7 +1708,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
                                 Screen.SESSIONS -> if (historyCloud && workspace != null) CloudHistory() else RemoteSessionsScreen()
                                 Screen.CLOUD_DETAIL -> androidx.compose.runtime.key(workspace, workspace?.taskId) {
-                                    CloudDetail(openDrawer, drawerState.isOpen, promotions)
+                                    CloudDetail(openDrawer, drawerState.isOpen)
                                 }
                                 Screen.TASK_SEARCH -> {
                                     val owner = user?.userId
@@ -1724,7 +1727,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         })
                                 }
-                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen, promotions)
+                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen)
                             }
                             }
                             if (screen == Screen.PROFILE_PURCHASE) {
@@ -1739,8 +1742,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (readForeground && !imeVisible && !requiresLogin && !busy &&
             drawerState.isClosedAndSettled && !drawerNavigationPending && !openHistoryDrawer &&
-            screen in setOf(Screen.HOME, Screen.CLOUD_DETAIL, Screen.SESSION_DETAIL) &&
-            (screen != Screen.HOME || availableVersion == null || updateDismissed) &&
+            screen == Screen.HOME && (availableVersion == null || updateDismissed) &&
             !remoteSessionDeleting && !showHomeDevicePicker && !showAttachmentMenu &&
             !showRemoteSessionMenu && !showRemoteDeleteConfirmation && !showRemoteArtifactsSheet &&
             !showDetailModelPicker && !showRemoteDetailAttachmentMenu && previewRemoteAttachment == null &&
@@ -4425,7 +4427,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
+    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean) {
         val ws = workspace ?: return
         val id = ws.taskId ?: return
         val scope = rememberCoroutineScope()
@@ -4693,36 +4695,33 @@ class MainActivity : AdaptiveOrientationActivity() {
             }, onDismiss = { shareRequest = null })
         }
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
-            Column {
-                val showsMenu = cloudOrigin == Screen.HOME
-                ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
-                    title = {
-                        val run = ws.run
-                        val status = run?.field("status")
-                        val owner = run?.field("id")
-                        val tools = ws.snapshot?.optJSONObject("tools")?.cloudRows("items").orEmpty()
-                            .filter { it.field("runId") == owner && it.field("outcome") == null }
-                        val latest = rows.lastOrNull { it.field("role") == "assistant" && it.field("runId") == owner }
-                        val phase = when (status) {
-                            "starting_sandbox", "preparing" -> RemoteAgentActivityPhase.QUEUED
-                            "persisting" -> RemoteAgentActivityPhase.EXECUTING
-                            else -> RemoteAgentActivityPhase.resolve(status, false, !networkAvailable,
-                                latest?.cloudRows("blocks")?.lastOrNull()?.field("type"), tools.mapNotNull { it.field("status") },
-                                latest?.field("status") == "streaming")
-                        }
-                        val label = when {
-                            phase == RemoteAgentActivityPhase.EXECUTING -> tools.lastOrNull { it.isExecutingCloudTool() }?.liveToolLabel()
-                            status == "waiting_user" -> "待回答"
-                            else -> null
-                        }
-                        ConversationAgentTitle((ws.task ?: ws.tasks.firstOrNull { it.field("id") == id })?.field("title").orEmpty().ifBlank { t("未命名会话") },
-                            null, false, id, RemoteAgentActivitySnapshot(owner, phase, label), idleSubtitle = t("云端运行"), cloud = true)
-                    }, moreEnabled = ws.snapshot != null && busyFile == null && !cloudSubmitting,
-                    onMore = { menu = true }) {
-                        if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
-                            onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
-                }
-                MobileTopBanner(promotions) { openPromotion(promotions, it) }
+            val showsMenu = cloudOrigin == Screen.HOME
+            ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
+                title = {
+                    val run = ws.run
+                    val status = run?.field("status")
+                    val owner = run?.field("id")
+                    val tools = ws.snapshot?.optJSONObject("tools")?.cloudRows("items").orEmpty()
+                        .filter { it.field("runId") == owner && it.field("outcome") == null }
+                    val latest = rows.lastOrNull { it.field("role") == "assistant" && it.field("runId") == owner }
+                    val phase = when (status) {
+                        "starting_sandbox", "preparing" -> RemoteAgentActivityPhase.QUEUED
+                        "persisting" -> RemoteAgentActivityPhase.EXECUTING
+                        else -> RemoteAgentActivityPhase.resolve(status, false, !networkAvailable,
+                            latest?.cloudRows("blocks")?.lastOrNull()?.field("type"), tools.mapNotNull { it.field("status") },
+                            latest?.field("status") == "streaming")
+                    }
+                    val label = when {
+                        phase == RemoteAgentActivityPhase.EXECUTING -> tools.lastOrNull { it.isExecutingCloudTool() }?.liveToolLabel()
+                        status == "waiting_user" -> "待回答"
+                        else -> null
+                    }
+                    ConversationAgentTitle((ws.task ?: ws.tasks.firstOrNull { it.field("id") == id })?.field("title").orEmpty().ifBlank { t("未命名会话") },
+                        null, false, id, RemoteAgentActivitySnapshot(owner, phase, label), idleSubtitle = t("云端运行"), cloud = true)
+                }, moreEnabled = ws.snapshot != null && busyFile == null && !cloudSubmitting,
+                onMore = { menu = true }) {
+                    if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
+                        onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
             }
         }, bottomBar = {
             if (ws.active || ws.canContinue) Composer()
@@ -7115,7 +7114,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
+    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean) {
         val session = selectedSession ?: return
         conversationShareRequest?.takeIf { it.session.id == session.id }?.let { request ->
             ConversationShareScreen(request,
@@ -7637,45 +7636,42 @@ class MainActivity : AdaptiveOrientationActivity() {
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottomBarLimit = (maxHeight - 96.dp).coerceAtLeast(maxHeight / 2)
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
-            Column {
-                val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
-                ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
-                    title = {
-                        val agentCatalog = remoteDetailMetadata?.agents
-                        val defaultId = agentCatalog?.defaultAgentId ?: "main"
-                        val headerId = session.agentId ?: defaultId
-                        val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
-                        val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
-                            AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
-                        ConversationAgentTitle(session.displayTitle,
-                            headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
-                            sessionId = session.id, isForked = session.isForked,
-                            activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
-                                pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
-                                interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
-                                    !allowsLiveActivity || remoteMessagesError != null || remoteControlStateStale,
-                                stopping = isStoppingRun, deliveryLabel = deliveryLabel),
-                            idleSubtitle = detailDevice?.displayName ?: session.deviceName.ifBlank { headerAgent?.name ?: session.agentName.orEmpty() })
-                    }, onMore = {
-                        focusManager.clearFocus()
-                        keyboardController?.hide()
-                        if (!isOptimisticCreate) recordRemoteSessionDeletionAccess(remoteSessionDeletionCheck(session, detailDevice))
-                        showRemoteSessionMenu = true
-                    }) {
-                        if (showRemoteSessionMenu) ConversationMenu(!isOptimisticCreate && canDeleteSession, { showRemoteSessionMenu = false },
-                            canShowFiles = !isOptimisticCreate,
-                            onFiles = {
-                                                    recordNavigation("artifacts", "conversation")
-                                                    showRemoteArtifactsSheet = true
-                                                    if (remoteArtifacts.isEmpty() && !remoteArtifactsLoading) {
-                                                        val client = remoteClient
-                                                        val ownerId = user?.userId
-                                                        if (client != null && ownerId != null)
-                                                            refreshRemoteArtifacts(session, client, ownerId)
-                                                    }
-                            }, onDelete = { showRemoteDeleteConfirmation = true })
-                }
-                MobileTopBanner(promotions) { openPromotion(promotions, it) }
+            val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
+            ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
+                title = {
+                    val agentCatalog = remoteDetailMetadata?.agents
+                    val defaultId = agentCatalog?.defaultAgentId ?: "main"
+                    val headerId = session.agentId ?: defaultId
+                    val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
+                    val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
+                        AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
+                    ConversationAgentTitle(session.displayTitle,
+                        headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
+                        sessionId = session.id, isForked = session.isForked,
+                        activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
+                            pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
+                            interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
+                                !allowsLiveActivity || remoteMessagesError != null || remoteControlStateStale,
+                            stopping = isStoppingRun, deliveryLabel = deliveryLabel),
+                        idleSubtitle = detailDevice?.displayName ?: session.deviceName.ifBlank { headerAgent?.name ?: session.agentName.orEmpty() })
+                }, onMore = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    if (!isOptimisticCreate) recordRemoteSessionDeletionAccess(remoteSessionDeletionCheck(session, detailDevice))
+                    showRemoteSessionMenu = true
+                }) {
+                    if (showRemoteSessionMenu) ConversationMenu(!isOptimisticCreate && canDeleteSession, { showRemoteSessionMenu = false },
+                        canShowFiles = !isOptimisticCreate,
+                        onFiles = {
+                                                recordNavigation("artifacts", "conversation")
+                                                showRemoteArtifactsSheet = true
+                                                if (remoteArtifacts.isEmpty() && !remoteArtifactsLoading) {
+                                                    val client = remoteClient
+                                                    val ownerId = user?.userId
+                                                    if (client != null && ownerId != null)
+                                                        refreshRemoteArtifacts(session, client, ownerId)
+                                                }
+                        }, onDelete = { showRemoteDeleteConfirmation = true })
             }
         }, bottomBar = {
             val hasDecision = pendingQuestion != null || activeApproval != null

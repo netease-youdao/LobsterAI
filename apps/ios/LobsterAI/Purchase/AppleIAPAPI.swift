@@ -1,9 +1,10 @@
 import Foundation
+import StoreKit
 import os.log
 
 @MainActor protocol AppleIAPServing {
     func catalog(for user: LoginUser) async throws -> IAPCatalog
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?) async throws -> IAPPurchasePreflight
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction?, grantUpgrade: String?, introTrial: Bool?, declineIntroTrial: Bool) async throws -> IAPPurchasePreflight
     func sync(jws: String, context: String?, user: LoginUser) async throws -> IAPSyncResult
     func result(id: String, user: LoginUser) async throws -> IAPSyncResult
     func entitlements(for user: LoginUser) async throws -> IAPEntitlements
@@ -40,9 +41,18 @@ extension AppleIAPServing {
     }
 
     func catalog(for user: LoginUser) async throws -> IAPCatalog { try await request("products", user: user) }
-    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction? = nil, grantUpgrade: String? = nil) async throws -> IAPPurchasePreflight {
+    func preflight(product: String, key: UUID, history: IAPPurchaseHistory, user: LoginUser, employeeOffer: IAPEmployeeAction? = nil, grantUpgrade: String? = nil, introTrial: Bool? = nil, declineIntroTrial: Bool = false) async throws -> IAPPurchasePreflight {
+        var signedAppTransaction: String?
+        if introTrial == false {
+            guard #available(iOS 16.0, *) else { throw IAPPreflightIssue.unavailable }
+            guard let transaction = try? await AppTransaction.shared else { throw IAPPreflightIssue.historyNotReady }
+            guard case .verified = transaction else { throw IAPPreflightIssue.historyRejected }
+            signedAppTransaction = transaction.jwsRepresentation
+        }
         let body = try IAPPreflightRequest(productId: product, idempotencyKey: key.uuidString, history: history,
-                                           employeeOffer: employeeOffer, grantUpgrade: grantUpgrade).encoded()
+                                           employeeOffer: employeeOffer, grantUpgrade: grantUpgrade,
+                                           introTrial: introTrial, signedAppTransaction: signedAppTransaction,
+                                           declineIntroTrial: declineIntroTrial ? true : nil).encoded()
         do { return try await request("v2/purchase-context", user: user, body: body) }
         catch IAPError.server(_, 42201, _) { throw IAPPreflightIssue.historyRejected }
     }

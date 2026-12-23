@@ -189,6 +189,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
         Column(Modifier.weight(1f).widthIn(max = 720.dp).fillMaxWidth().verticalScroll(rememberScrollState()).navigationContentInset()
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp)) {
             Column(Modifier.fillMaxWidth().profileCard()) {
+                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -222,7 +223,6 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     balance()
                     if (onUsage != null) ProfileDisclosure(colors.tertiary)
                 }
-                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.profileCard()) {
