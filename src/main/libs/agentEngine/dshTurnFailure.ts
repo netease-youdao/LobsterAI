@@ -13,7 +13,7 @@ import {
   type CoworkErrorDetail,
   CoworkErrorModelSource,
 } from '../../../shared/cowork/errorDetail';
-import { gatewayFailureLabel, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
+import { gatewayFailureLabel, getGatewayHttpCode, MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
 import { OpenClawProviderId, ProviderName } from '../../../shared/providers';
 import type { CoworkMessageMetadata } from '../../coworkStore';
 import { t } from '../../i18n';
@@ -43,6 +43,19 @@ export type DshStreamDropFailureCode =
 const DSH_STREAM_DROP_FAILURE_CODES: ReadonlySet<string> = new Set(
   Object.values(DshStreamDropFailureCode),
 );
+
+// Arbitrary provider codes can include request data. Keep diagnostics on a
+// closed vocabulary, independent of what the user can inspect in the UI.
+const DSH_FAILURE_LOG_CODES = new Set<string>([
+  ...DSH_STREAM_DROP_FAILURE_CODES, MODEL_SERVER_ERROR, ContextOverflowFailureCode.ContextWindowExceeded,
+  'PI_AI_ERROR', 'AUTH', 'INVALID_CREDENTIAL', 'INVALID_REQUEST', 'QUOTA', 'ACCOUNT_QUOTA',
+  'RATE_LIMIT', 'EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'CONTENT_REFUSED', 'ABORTED',
+]);
+
+export function getDshFailureLogCode(code: string | null): string {
+  if (!code) return 'none';
+  return DSH_FAILURE_LOG_CODES.has(code) ? code : 'other';
+}
 
 export const DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN =
   /context[_ ]?overflow|context_window_exceeded|lobsterai context preflight|lobster-preflight-context-overflow/i;

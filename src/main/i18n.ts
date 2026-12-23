@@ -328,6 +328,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorOutputLimitReachedWithSettings:
       '模型单次回复达到了输出长度上限，任务没有完成。可以继续发消息让它从中断处接着做；如果反复出现，可以在模型设置中调大「最大输出 Token」，或让它分段完成，比如分批写入文件、用脚本生成大段数据。',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
+    coworkErrorIncompleteResponse: '模型未能生成完整回复，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
     dshPluginLocalApprovalRequired: '此插件操作需要在桌面端使用工作区写入权限并单独确认。',
@@ -989,6 +990,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorOutputLimitReachedWithSettings:
       'The model hit its output length limit before finishing this task. Send another message to let it continue where it stopped. If this keeps happening, raise Max Output Tokens in the model settings, or ask it to work in smaller steps, such as writing files in batches or generating large data with a script.',
     coworkErrorServerError: 'Server error occurred. Please try again later.',
+    coworkErrorIncompleteResponse: 'The model failed to generate a complete response. Please try again.',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
     serverModelMetadataUnavailable:
       'Package model information is temporarily unavailable. Refresh and try again.',

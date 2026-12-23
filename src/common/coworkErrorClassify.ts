@@ -33,6 +33,7 @@ export const CoworkErrorI18nKey = {
   RateLimit: 'coworkErrorRateLimit',
   ModelOverloaded: 'coworkErrorModelOverloaded',
   ModelResponseTimeout: 'coworkErrorModelResponseTimeout',
+  IncompleteResponse: 'coworkErrorIncompleteResponse',
   NetworkError: 'coworkErrorNetworkError',
   NetworkErrorViaSystemProxy: 'coworkErrorNetworkErrorViaSystemProxy',
   ServerError: 'coworkErrorServerError',
@@ -113,6 +114,9 @@ const ERROR_RULES: Array<[RegExp, string | null]> = [
   [/DataInspectionFailed|content.*(review|filter)|审核未通过|未通过.*审核|inappropriate.*content|\b451\b|flagged.*input/i, 'coworkErrorContentFiltered'],
   // Model/provider response timeouts. Must precede generic request/network timeouts.
   [/LLM (?:idle timeout|request timed out)|no response from model|model response (?:timeout|timed out)/i, CoworkErrorI18nKey.ModelResponseTimeout],
+  // Incomplete mid-stream model responses (e.g. HTTP 200 SSE error frames when
+  // retries are exhausted or disabled, or legacy persisted error messages).
+  [/failed to generate a complete response|ended the response before it was complete|stopped before completing the response|reported a failure while generating the response|incomplete response returned/i, CoworkErrorI18nKey.IncompleteResponse],
   // Network errors. Must precede server errors: a proxy-relayed connection failure
   // arrives as HTTP 502 but never reached the server.
   [new RegExp(`${UNAVAILABLE_NETWORK_CODE_PATTERN}|${CHROMIUM_NET_ERROR_PATTERN}|fetch failed|ConnectTimeoutError|network request failed|socket (?:hang up|closed|reset)|connection.*(?:refused|reset|aborted|closed|timeout|timed out)|could not connect|network.*error|request.*timed out|stream ended (?:before|without)\\b|other side closed|premature close|\\bterminated\\b`, 'i'), CoworkErrorI18nKey.NetworkError],

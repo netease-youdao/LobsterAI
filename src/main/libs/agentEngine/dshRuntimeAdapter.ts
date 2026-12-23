@@ -202,6 +202,7 @@ import {
   DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN,
   formatDshTurnFailure,
   type FormattedDshTurnFailure,
+  getDshFailureLogCode,
   logGatewayRetry,
   normalizedGatewayMessage,
   parseDshLlmRetryEvent,
@@ -5126,6 +5127,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         });
         return;
       }
+      if (turn.turnCompleted) this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
       if (!this.controlStreamRunning) {
         await (turn.pendingContextUsageRefresh ?? this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess));
       } else if (turn.pendingContextUsageRefresh) {
@@ -5312,9 +5314,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       reconnectState: turn.modelReconnect,
     });
     console.error(
-      `[DSH] Turn failed for session ${turn.coworkSessionId}: code=${errorCode ?? 'none'} `
-      + `model=${turn.provider && turn.model ? `${turn.provider}/${turn.model}` : (turn.model ?? 'unknown')} `
-      + `message=${rawMessage}`,
+      `[DSH] Turn failed for session ${turn.coworkSessionId}: code=${getDshFailureLogCode(errorCode)} trace=${turn.traceId}`,
     );
     if (formatted.errorText) {
       const errorMessage = this.store.addMessage(turn.coworkSessionId, {
@@ -5413,8 +5413,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const chunk = inner.chunk as Record<string, unknown> | undefined;
         if (!chunk) return false;
         const deltaText = extractStreamChunkDelta(chunk);
+        // Deltas are provisional. A failed assistant/attempt can follow even
+        // visible text. Only a committed reply, tool call or successful turn
+        // settles a reconnect, so subsequent retries update the same row.
         if (chunk.type === 'text-delta' && deltaText) {
-          this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
           if (turn.currentThinkingMessageId) {
             this.finalizeActiveThinkingMessage(turn);
           }
@@ -5431,7 +5433,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           (chunk.type === 'reasoning-delta' || chunk.type === 'thinking-delta')
           && deltaText
         ) {
-          this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
           const msgId = this.ensureThinkingMessage(turn);
           turn.currentThinkingText += deltaText;
           const meta = { isThinking: true, isStreaming: true };
@@ -5743,7 +5744,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
-        this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
+        if (data.interrupted !== true) this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
         this.emitResumedRunningStatus(turn);
         turn.producedTurnProgress = true;
         const messageObj = data.message as Record<string, unknown> | undefined;
