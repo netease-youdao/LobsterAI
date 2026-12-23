@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 import type { OfficeEditorSpec } from '../../../shared/office/core/officeEditor';
+import { restrictWindowsOfficeMcpFiles } from './windowsOfficeMcpPermissions';
 
 /**
  * A dependency-free MCP stdio server run with Electron's Node. It lists one editor's tools and
@@ -143,11 +144,16 @@ export const resolveOfficeMcpStdioLaunch = (
   }
   const serverDir = path.join(baseDir, `${serverName}-mcp`);
   fs.mkdirSync(serverDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') fs.chmodSync(serverDir, 0o700);
   const serverPath = path.join(serverDir, `${serverName}-mcp-server.mjs`);
+  const runtimePath = path.join(serverDir, RUNTIME_CONFIG_FILE_NAME);
+  if (process.platform === 'win32') {
+    restrictWindowsOfficeMcpFiles(serverDir, [serverPath, runtimePath]);
+  } else {
+    fs.chmodSync(serverDir, 0o700);
+  }
   writeFileIfChanged(serverPath, buildOfficeMcpServerSource(spec), 0o600);
   writeFileIfChanged(
-    path.join(serverDir, RUNTIME_CONFIG_FILE_NAME),
+    runtimePath,
     `${JSON.stringify({ version: 1, bridgeUrl: options.bridgeUrl, bridgeSecret: options.bridgeSecret }, null, 2)}\n`,
     0o600,
   );

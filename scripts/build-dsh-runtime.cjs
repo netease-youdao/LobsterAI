@@ -83,6 +83,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
+    ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
+    ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
+    ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],
+  ].map(([file, expect, occurrences]) => ({
+    patch: '26-win32-cold-start.cjs',
+    platform: 'win32',
+    file: 'node_modules/@deepseek-ai/' + file,
+    expect,
+    occurrences,
+  })),
   {
     patch: '25-openai-stream-error.cjs',
     file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
@@ -641,6 +653,7 @@ for (const patchFile of listPatchFiles()) {
   if (typeof transform.apply !== 'function') {
     fail(`Patch ${name} does not export an apply(runtimeRoot) function`);
   }
+  if (transform.platform && transform.platform !== target.platform) continue;
   try {
     const detail = transform.apply(outDir);
     log(`Applied ${name}: ${detail || transform.description || 'ok'}`);

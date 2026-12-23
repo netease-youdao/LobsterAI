@@ -2338,12 +2338,14 @@ export function prepareLobsterRouteHeaders(profile, request, headers) {
   const origin = profile?.planProxyOrigin;
   if (!origin) return false;
   const target = request?.baseURL;
-  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+  const isValidProxyOrigin = /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+    || origin === 'http://lobsterai.ipc/llm';
+  if (!isValidProxyOrigin
     || profile.provider !== request.provider
     || !profile.baseURL?.startsWith(origin + '/')
     || !/^\/v1(?:\/[^/?#]+)?$/.test(profile.baseURL.slice(origin.length))
     || (target !== profile.baseURL && target !== origin)
-    || new URL(target).origin !== origin) {
+    || new URL(target).origin !== new URL(origin).origin) {
     throw new Error('LobsterAI plan proxy route changed before dispatch');
   }
   return true;

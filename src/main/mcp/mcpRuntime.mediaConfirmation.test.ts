@@ -109,7 +109,7 @@ async function createFixture(options?: { anonymous?: boolean; withDesktopWindow?
     mobileOpts,
     invalidateAccount: () => { accountCurrent = false; },
     cleanup: async () => {
-      await (runtime as unknown as { bridgeServer?: { stop: () => Promise<void> } }).bridgeServer?.stop();
+      await runtime.stopAskUserServer();
     },
   };
 }

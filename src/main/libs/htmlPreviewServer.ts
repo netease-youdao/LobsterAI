@@ -3,6 +3,8 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 
+import { listenOnLoopback } from './loopbackListen';
+
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
@@ -347,32 +349,22 @@ export async function startHtmlPreviewServer(): Promise<number> {
     return serverPort;
   }
 
-  return new Promise((resolve, reject) => {
-    const s = http.createServer((req, res) => {
-      try {
-        handleRequest(req, res);
-      } catch {
-        notFound(res);
-      }
-    });
-
-    s.on('error', (err) => {
-      console.error('[HtmlPreviewServer] Server error:', err);
-      reject(err);
-    });
-
-    s.listen(0, '127.0.0.1', () => {
-      const addr = s.address();
-      if (addr && typeof addr === 'object') {
-        serverPort = addr.port;
-        server = s;
-        console.log(`[HtmlPreviewServer] Started on port ${serverPort}`);
-        resolve(serverPort);
-      } else {
-        reject(new Error('Failed to get server address'));
-      }
-    });
+  const s = http.createServer((req, res) => {
+    try {
+      handleRequest(req, res);
+    } catch {
+      notFound(res);
+    }
   });
+
+  const { port } = await listenOnLoopback(s, '127.0.0.1');
+  s.on('error', (err) => {
+    console.error('[HtmlPreviewServer] Server error:', err);
+  });
+  serverPort = port;
+  server = s;
+  console.log(`[HtmlPreviewServer] Started on port ${serverPort}`);
+  return serverPort;
 }
 
 export async function stopHtmlPreviewServer(): Promise<void> {

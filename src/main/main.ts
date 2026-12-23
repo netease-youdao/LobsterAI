@@ -77,7 +77,6 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
-import { BrowserCredentialMcpServer, BrowserCredentialTimeout } from '../shared/browserCredentials/constants';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -90,8 +89,6 @@ import {
   type AgentBrowserHostSetViewRequest,
   type AgentBrowserHostState,
   type AgentBrowserHostZoomRequest,
-  AgentBrowserMcpBindingEnv,
-  AgentBrowserMcpServerName,
   AgentBrowserPartition,
   AgentBrowserZoom,
   BrowserDisplayMode,
@@ -177,6 +174,7 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshHostIpc,
+  DshHostIpcRoutePrefix,
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
@@ -509,11 +507,6 @@ import {
 } from './libs/clientBannerRequest';
 import { resolveAndPersistCloudSyncDefaultPolicy } from './libs/cloudSyncDefaultPolicy';
 import {
-  getCopilotLoopbackPort,
-  startCopilotLoopbackProxy,
-  stopCopilotLoopbackProxy,
-} from './libs/copilotLoopbackProxy';
-import {
   clearCopilotTokenState,
   initCopilotTokenManager,
   refreshCopilotTokenNow,
@@ -538,9 +531,6 @@ import {
   getLegacySqliteBackupDirs,
 } from './libs/coworkTempJanitor';
 import { CoworkTurnUsageService, type NativeTurnRuns } from './libs/coworkTurnUsage';
-import {
-  getElectronNodeRuntimePath,
-} from './libs/coworkUtil';
 import {
   checkCoworkWorkingDirectory,
   type CoworkWorkingDirectoryCheck,
@@ -576,6 +566,7 @@ import {
   runPreBootLegacyOpenClawMigration,
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
+import { createDshBrowserToolProvider } from './libs/dsh/dshBrowserToolProvider';
 import { createDshDarklineToolProvider } from './libs/dsh/dshDarklineTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
 import {
@@ -617,6 +608,11 @@ import { ExternalBrowserHost } from './libs/externalBrowserHost';
 import { refreshFakeIpNetworkState } from './libs/fakeIpNetwork';
 import { fitImageBytesForModel } from './libs/fitImageForModel';
 import { isFixedWatermarkErase, watermarkEraseSource } from './libs/fixedImageWatermark';
+import {
+  getActiveHostIpcEndpoint,
+  getHostIpcServer,
+  stopActiveHostIpcServer,
+} from './libs/hostIpcServer';
 import { renderHtmlFilesOffscreen } from './libs/htmlOffscreenRenderer';
 import {
   createOfficePreviewSession,
@@ -661,9 +657,6 @@ import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { shouldRejectNativeLibraryThumbnail } from './libs/libraryThumbnailValidation';
 import { configureLlmUsageContextResolver, configureUsageTitleReporter, getMediaUsageContext, registerLlmUsageContext, reportUsageSessionTitle } from './libs/llmUsageContext';
-import {
-  resolveLobsterBrowserMcpStdioLaunch,
-} from './libs/lobsterBrowserMcpServer';
 import { createScreenScaleThumbnail, LocalImageThumbnails } from './libs/localImageThumbnails';
 import { exportLogsZip } from './libs/logExport';
 import { getLogExportEntries } from './libs/logExportEntries';
@@ -699,10 +692,10 @@ import { MobileRemoteAccountFence, waitForCoworkAccount } from './libs/mobileRem
 import { buildMobileRemoteBridge } from './libs/mobileRemoteControl';
 import { resumeMobileRemoteOnWake } from './libs/mobileRemoteStartup';
 import {
-  getModelAuthProxyPort,
+  configureModelAuthGateway,
   getModelAuthProxyTraceStats,
   getModelAuthProxyUrl,
-  startModelAuthProxy,
+  handleModelAuthGatewayRequest,
   stopModelAuthProxy,
 } from './libs/modelAuthProxy';
 import { modelContextWindowOwnerKey, registerModelContextWindowIpc, rememberedContextWindow } from './libs/modelContextWindows';
@@ -723,7 +716,6 @@ import {
   resolveCoworkSessionIdByOpenClawSessionKey,
   resolveSubagentRequesterCoworkSessionId,
 } from './libs/openclawLocalSessionResolver';
-import { OPENCLAW_LOOPBACK_STATE_FILE, OpenClawLoopbackService, OpenClawLoopbackState } from './libs/openclawLoopbackState';
 import {
   ensureDefaultIdentity,
   readBootstrapFile,
@@ -2569,6 +2561,14 @@ const getDshBootstrap = (): DshBootstrap => {
           turnSignal: id => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(id),
           execute: (request, sessionId) => getAgentBrowserHost().handleToolRequest(request, sessionId),
         }),
+        createDshBrowserToolProvider({
+          execute: request => {
+            const browser = getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
+              ? getExternalBrowserHost()
+              : getAgentBrowserHost();
+            return browser.handleToolRequest(request);
+          },
+        }),
         createDshOfficeToolProvider(officeEditing),
         neteaseMailDesktop.host,
         createDshMediaGenerationProvider(
@@ -2638,6 +2638,7 @@ const getDshBootstrap = (): DshBootstrap => {
       webSearchHandler: ({ query, maxResults, signal }) => (
         getWebSearchHost().search({ query, maxResults }, signal)
       ),
+      hostIpcServer: getHostIpcServer(),
       userDataDir,
       db: getStore().getDatabase(),
       skillsDir: path.join(userDataDir, 'SKILLs'),
@@ -2972,19 +2973,6 @@ const getDshBootstrap = (): DshBootstrap => {
   return dshBootstrap;
 };
 
-let openClawLoopbackState: OpenClawLoopbackState | null = null;
-const getOpenClawLoopbackState = (): OpenClawLoopbackState => {
-  if (!openClawLoopbackState) {
-    openClawLoopbackState = new OpenClawLoopbackState(
-      path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME, OPENCLAW_LOOPBACK_STATE_FILE),
-      app.getVersion(),
-    );
-  }
-  return openClawLoopbackState;
-};
-
-let browserBridgeGeneration = crypto.randomUUID();
-const currentBrowserBridgeBinding = (): string => `${browserBridgeGeneration}:${getBrowserWebAccessConfig().displayMode}`;
 const getBrowserAccountScope = (): string => payloadHash([normalizePublicationRoute(getServerApiBaseUrl()), getCoworkStore().remoteCreationOwner()]);
 
 const getBrowserCredentialService = (): BrowserCredentialService => {
@@ -3121,8 +3109,8 @@ const getMainLogReporter = (): MainLogReporter => {
 const dshUsageTelemetry = new DshUsageTelemetry({
   getReporter: getMainLogReporter,
   getProxyBaseUrl: () => {
-    const port = getModelAuthProxyPort();
-    return port ? `http://127.0.0.1:${port}/v1` : null;
+    const baseUrl = getModelAuthProxyUrl();
+    return baseUrl ? `${baseUrl}/v1` : null;
   },
 });
 
@@ -3452,9 +3440,8 @@ const syncOpenClawConfig = async (options: {
       }
     }
 
-    const proxyPort = getModelAuthProxyPort();
-    const proxyUrl = proxyPort ? `http://127.0.0.1:${proxyPort}` : null;
-    const proxySecret = getOpenClawLoopbackState().proxyToken;
+    const proxyUrl = getModelAuthProxyUrl();
+    const proxySecret = getActiveHostIpcEndpoint()?.secret ?? '';
 
     // Attach LobsterAI Plan server models under lobsterai-server if signed in.
     const serverModels = getAllServerModelMetadata();
@@ -3520,30 +3507,9 @@ const syncOpenClawConfig = async (options: {
           ...(srv.connectionTimeoutMs ? { connectionTimeoutMs: srv.connectionTimeoutMs } : {}),
         });
       }
-      const generatedDir = path.join(app.getPath("userData"), "dsh-generated-mcp");
-      fs.mkdirSync(generatedDir, { recursive: true });
-      const browserBridgeUrl = getMcpRuntime().getBrowserCallbackUrl();
-      if (browserBridgeUrl) {
-        const browserLaunch = resolveLobsterBrowserMcpStdioLaunch(generatedDir, {
-          electronNodeRuntimePath: getElectronNodeRuntimePath(),
-          bridgeUrl: browserBridgeUrl,
-          bridgeSecret: getMcpRuntime().getBridgeSecret(),
-        });
-        if (browserLaunch) {
-          mcpServers.push({
-            id: AgentBrowserMcpServerName,
-            name: AgentBrowserMcpServerName,
-            enabled: true,
-            transportType: "stdio",
-            requestTimeoutMs: BrowserCredentialTimeout.McpRequest,
-            command: browserLaunch.command,
-            args: [...browserLaunch.args, BrowserCredentialMcpServer.WithoutCredentialsArgument],
-            env: { ...browserLaunch.env, [AgentBrowserMcpBindingEnv]: currentBrowserBridgeBinding() },
-          });
-        }
-      }
-      // Office editors (Word/Excel/PPT) are exposed via native DSH HostToolProvider
-      // (`createDshOfficeToolProvider`) instead of three separate stdio child processes.
+      // Managed browser (`createDshBrowserToolProvider`) and Office editors
+      // (`createDshOfficeToolProvider`) are exposed via native DSH HostToolProvider
+      // over Host IPC instead of separate stdio child processes.
     } catch (mcpErr) {
       console.warn("[DSH] Failed to collect MCP servers during config sync:", mcpErr);
     }
@@ -3669,6 +3635,7 @@ const syncOpenClawConfig = async (options: {
         webFetchEnabled: true,
         browserSearchEnabled: true,
         blockedHostnames,
+        remoteBrowserInApp: getBrowserWebAccessConfig().displayMode !== BrowserDisplayMode.External,
       },
       agents,
       imInstances,
@@ -4215,9 +4182,7 @@ const getMcpRuntime = (): McpRuntime => {
       getMailToken: id => dshBootstrap?.mcpOAuthManager.getToken(id) ?? null,
       getStore,
       syncOpenClawConfig,
-      bridgeSecret: getOpenClawLoopbackState().mcpBridgeSecret,
-      getBridgePreferredPort: () => getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.McpBridge),
-      onBridgePortBound: port => getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.McpBridge, port),
+      hostIpcServer: getHostIpcServer(),
       onAskUserRequested: (sessionId, request) => {
         getDesktopNotificationManager().handlePermissionRequest(sessionId, request);
       },
@@ -4232,22 +4197,11 @@ const getMcpRuntime = (): McpRuntime => {
 const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
-  runtime.setBrowserToolHandler(request => {
-    if (request.desktopBinding !== undefined && request.desktopBinding !== currentBrowserBridgeBinding()) {
-      throw new Error(t('authAccountChanged'));
-    }
-    const browser = getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
-      ? getExternalBrowserHost() : getAgentBrowserHost();
-    return browser.handleToolRequest(request);
-  });
   // Clean up any stale legacy web-search bridge file left behind by older installs.
   try {
     fs.rmSync(path.join(app.getPath('userData'), 'web-search-bridge.json'), { force: true });
   } catch {
     // Best-effort cleanup only.
-  }
-  for (const editor of officeEditing.editors) {
-    runtime.setEditorToolHandler(editor.id, editor.editorName, request => officeEditing.callTool(editor.id, request.tool, request.args));
   }
 };
 
@@ -6829,7 +6783,6 @@ if (!gotTheLock) {
     let resumeScheduler = false;
     const fence = (preserveCompanionLogin = false) => {
       ownershipClaimProbe.reset();
-      browserBridgeGeneration = crypto.randomUUID();
       desktopCompanionManager?.resetForAccountChange(preserveCompanionLogin);
       browserCredentialApprovalService?.clearAllGrants();
       browserCredentialService = null;
@@ -11361,7 +11314,6 @@ if (!gotTheLock) {
 
   registerDecisionModelHandlers({
     getStore: () => getStore(),
-    setDecisionToolHandler: handler => getMcpRuntime().setDecisionToolHandler(handler),
     syncOpenClawConfig,
   });
 
@@ -13338,7 +13290,7 @@ if (!gotTheLock) {
     },
     syncOpenClawConfig,
     generateAgentDraft: (request, options) => generateAgentDraft(request, {
-      getProxyToken: () => getOpenClawLoopbackState().proxyToken,
+      getProxyToken: () => getActiveHostIpcEndpoint()?.secret ?? null,
       getProxyBaseUrl: getModelAuthProxyUrl,
       resolvePreset: (presetId, signal) => modelPresetClient.resolve(crypto.randomUUID(), presetId, false, signal),
       signal: options?.signal,
@@ -17092,17 +17044,18 @@ if (!gotTheLock) {
     const stopFailure = await dshStopped;
     if (stopFailure && options.requireGatewayStopped) throw stopFailure.error;
 
-    currentAppCleanupStep = 'copilot-loopback-proxy';
-    await stopCopilotLoopbackProxy().catch(error => {
-      console.error('Failed to stop Copilot loopback proxy:', error);
-    });
-
     currentAppCleanupStep = 'html-preview-server';
     await stopHtmlPreviewServer().catch(error => {
       console.error('[HtmlPreviewServer] Failed to stop:', error);
     });
 
+    await mcpRuntime?.stopAskUserServer().catch(error => {
+      console.error('[AskUser] Failed to stop:', error);
+    });
     stopModelAuthProxy();
+    await stopActiveHostIpcServer().catch(error => {
+      console.error('[HostIpcServer] Failed to stop:', error);
+    });
 
     // Stop the cron job polling
     currentAppCleanupStep = 'cron-and-store';
@@ -17556,11 +17509,14 @@ if (!gotTheLock) {
         });
     }
 
-    // Start the unified model auth proxy before DSH starts so LobsterAI Plan,
-    // Copilot, Codex OAuth, and xAI OAuth route through loopback `/v1/<provider>`.
+    // Start the unified main-process IPC server (Named Pipe / Unix Domain Socket)
+    // and mount the model auth gateway at `/llm/*` (zero TCP ports).
     profiler.mark('modelAuthProxy');
     try {
-      const tokenProxy = await startModelAuthProxy({
+      const hostIpc = getHostIpcServer();
+      hostIpc.registerRoute(DshHostIpcRoutePrefix.Llm, handleModelAuthGatewayRequest);
+      const ipcEndpoint = await hostIpc.start();
+      configureModelAuthGateway({
         getAuthTokens: () => remoteCredentialsAllowed ? getAuthTokens() : null,
         refreshToken: reason => authSessionManager.refresh(reason),
         getServerBaseUrl: getServerApiBaseUrl,
@@ -17586,13 +17542,11 @@ if (!gotTheLock) {
             source: EnterpriseMembershipRevocationSource.LlmSse,
           });
         },
-        preferredPort: getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.TokenProxy),
-        getInboundAuthToken: () => getOpenClawLoopbackState().proxyToken,
+        getInboundAuthToken: () => ipcEndpoint.secret,
       });
-      getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.TokenProxy, tokenProxy.port);
-      console.log('[Main] Model auth proxy started');
+      console.log('[Main] Model auth gateway mounted on Host IPC');
     } catch (err) {
-      console.warn('[Main] Model auth proxy failed to start (non-fatal):', err);
+      console.warn('[Main] Model auth gateway failed to start (non-fatal):', err);
     }
     profiler.measure('modelAuthProxy');
 
@@ -17716,19 +17670,6 @@ if (!gotTheLock) {
     const proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
       console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
     });
-
-    profiler.mark('copilotLoopbackProxy');
-    // A stable port keeps the Copilot baseUrl rendered into provider sync consistent.
-    await startCopilotLoopbackProxy({
-      authToken: getOpenClawLoopbackState().proxyToken,
-      preferredPort: getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.CopilotProxy),
-    }).then(() => {
-      const copilotProxyPort = getCopilotLoopbackPort();
-      if (copilotProxyPort) getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.CopilotProxy, copilotProxyPort);
-    }).catch(error => {
-      console.error('Failed to start Copilot loopback proxy:', error);
-    });
-    profiler.measure('copilotLoopbackProxy');
 
     const runAgentModelMigration = () => {
       const defaultAgentModelRef = resolveDefaultAgentModelRef();
@@ -17874,7 +17815,7 @@ if (!gotTheLock) {
         languageClient: desktopLanguageClient,
         beforeSpeech: () => messageSpeechController?.stop(),
         quickAnswer: new CompanionQuickAnswerService({ getSessionKey: getAuthSessionKey,
-          getProxyToken: () => getOpenClawLoopbackState().proxyToken,
+          getProxyToken: () => getActiveHostIpcEndpoint()?.secret ?? null,
           getProxyBaseUrl: getModelAuthProxyUrl,
           resolvePreset: (presetId, signal) => modelPresetClient.resolve(crypto.randomUUID(), presetId, false, signal),
           reportAnalytics: event => getMainLogReporter().report(event) }),

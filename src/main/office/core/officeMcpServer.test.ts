@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -9,22 +10,111 @@ import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { OfficeEditorId } from '../../../shared/office/core/officeEditor';
+import type { OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
 import { OFFICE_EDITORS } from '../../../shared/office/editors';
 import { SlidesEditType } from '../../../shared/office/slides/slidesAgent';
-import { McpBridgeServer } from '../../libs/mcpBridgeServer';
 import { resolveOfficeMcpStdioLaunch } from './officeMcpServer';
+
+type EditorToolHandler = (request: { tool: string; args: Record<string, unknown> }) => Promise<OfficeAgentToolResult>;
+
+async function createMockOfficeBridge(secret: string) {
+  const handlers = new Map<OfficeEditorId, { editorName: string; handler: EditorToolHandler }>();
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-mcp-bridge-secret'] !== secret) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const match = /^\/editor\/([^/]+)$/.exec(req.url ?? '');
+    const editorId = match?.[1] as OfficeEditorId | undefined;
+    const entry = editorId ? handlers.get(editorId) : undefined;
+    if (!entry) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { tool?: unknown; args?: Record<string, unknown> };
+      if (typeof parsed.tool !== 'string' || !parsed.tool) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: `Missing ${entry.editorName} tool name` }));
+        return;
+      }
+      void entry.handler({ tool: parsed.tool, args: parsed.args ?? {} }).then(result => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+      });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    onEditorTool: (id: OfficeEditorId, editorName: string, handler: EditorToolHandler) => {
+      handlers.set(id, { editorName, handler });
+    },
+    editorCallbackUrl: (id: OfficeEditorId) => `http://127.0.0.1:${port}/editor/${id}`,
+    stop: () => new Promise<void>(resolve => server.close(() => resolve())),
+  };
+}
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+async function expectPrivateOfficeFiles(directory: string, server: string, runtime: string) {
+  if (process.platform !== 'win32') {
+    expect((await fs.stat(directory)).mode & 0o777).toBe(0o700);
+    for (const file of [server, runtime]) expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    return;
+  }
+
+  // Read the OS security descriptor directly. Node's mode bits do not describe a DACL,
+  // and starting a PowerShell process per editor can outlast the test on a cold machine.
+  const koffi: typeof import('koffi') = require('koffi');
+  const security = koffi.load('advapi32.dll');
+  const getSecurity = security.func(
+    'int __stdcall GetFileSecurityW(const char16_t *, uint32_t, void *, uint32_t, uint32_t *)',
+  );
+  const tokenInfo = security.func('int __stdcall GetTokenInformation(intptr_t, int, void *, uint32_t, uint32_t *)');
+  const equalSid = security.func('int __stdcall EqualSid(void *, void *)');
+  const token = Buffer.alloc(128);
+  const size = Buffer.alloc(4);
+  expect(tokenInfo(-4, 1, token, token.length, size)).toBeTruthy(); // current process token, TokenUser
+  const sidAddress: bigint = koffi.decode(token, 'void *');
+  const userSid = token.subarray(Number(sidAddress - koffi.address(token)));
+
+  for (const item of [directory, server, runtime]) {
+    const descriptor = Buffer.alloc(1024);
+    expect(getSecurity(item, 4, descriptor, descriptor.length, size)).toBeTruthy(); // DACL_SECURITY_INFORMATION
+    // MS-DTYP §2.4.6: in a self-relative descriptor the control flags and DACL
+    // offset are fixed-width fields, independent of the process pointer size.
+    const control = descriptor.readUInt16LE(2);
+    expect(control & 0x8004).toBe(0x8004); // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    if (item === directory) expect(control & 0x1000).toBeTruthy(); // SE_DACL_PROTECTED
+    const offset = descriptor.readUInt32LE(16);
+    expect(offset).toBeGreaterThanOrEqual(20);
+    const acl = descriptor.subarray(offset, size.readUInt32LE());
+    expect(acl.readUInt16LE(4)).toBe(1); // ACL.AceCount
+    const ace = acl.subarray(8); // first ACCESS_ALLOWED_ACE after the ACL header
+    expect(ace[0]).toBe(0); // ACCESS_ALLOWED_ACE_TYPE
+    expect(ace[1] & 0x0f).toBe(item === directory ? 3 : 0); // object and container inheritance
+    expect(ace.readUInt32LE(4)).toBe(0x1f01ff); // FILE_ALL_ACCESS
+    expect(equalSid(ace.subarray(8), userSid)).toBeTruthy();
+  }
+}
+
 describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const))('%s MCP server', (_name, editor) => {
   const { serverName } = editor.agent;
   const toolNames = editor.agent.tools.map(tool => tool.name);
 
   test('lists the editor\'s tools and forwards calls through the authenticated bridge', async () => {
-    const bridge = new McpBridgeServer('secret-for-test');
+    const bridge = await createMockOfficeBridge('secret-for-test');
     const calls: { tool: string; args: Record<string, unknown> }[] = [];
     bridge.onEditorTool(editor.id, editor.editorName, async request => {
       calls.push(request);
@@ -33,7 +123,6 @@ describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const)
     for (const other of OFFICE_EDITORS.filter(other => other.id !== editor.id)) {
       bridge.onEditorTool(other.id, other.editorName, async () => ({ content: [{ type: 'text', text: 'wrong editor' }], isError: true }));
     }
-    await bridge.start();
     cleanups.push(() => bridge.stop());
 
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-office-mcp-'));
@@ -42,12 +131,14 @@ describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const)
     const serverDir = path.join(directory, `${serverName}-mcp`);
     await fs.mkdir(serverDir, { recursive: true });
     await fs.writeFile(path.join(serverDir, `${serverName}-mcp-runtime.json`), '{"bridgeSecret":"old"}');
+    const runtimePath = path.join(serverDir, 'runtime.json');
+    await fs.writeFile(runtimePath, '{"bridgeSecret":"stale"}');
     const launch = resolveOfficeMcpStdioLaunch(directory, editor, {
       electronNodeRuntimePath: process.execPath, bridgeUrl: bridge.editorCallbackUrl(editor.id)!, bridgeSecret: 'secret-for-test',
     });
     expect(launch.env).toEqual({ ELECTRON_RUN_AS_NODE: '1' });
     expect(launch.args).toEqual([path.join(serverDir, `${serverName}-mcp-server.mjs`)]);
-    expect((await fs.stat(path.join(serverDir, 'runtime.json'))).mode & 0o777).toBe(0o600);
+    await expectPrivateOfficeFiles(serverDir, launch.args[0], runtimePath);
     await expect(fs.access(path.join(serverDir, `${serverName}-mcp-runtime.json`))).rejects.toThrow();
 
     const child = spawn(process.execPath, launch.args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -104,8 +195,7 @@ describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const)
   });
 
   test('the bridge refuses calls without the secret and serves only registered editors', async () => {
-    const bridge = new McpBridgeServer('right-secret');
-    await bridge.start();
+    const bridge = await createMockOfficeBridge('right-secret');
     cleanups.push(() => bridge.stop());
     const post = (secret: string, body: unknown) => new Promise<{ status: number; body: string }>((resolve, reject) => {
       const url = new URL(bridge.editorCallbackUrl(editor.id)!);
