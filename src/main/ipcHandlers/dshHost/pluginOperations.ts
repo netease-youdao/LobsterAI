@@ -21,6 +21,7 @@ import {
   ensureDshLauncher,
 } from '../../libs/dsh/dshProfileManager';
 import { DSH_NODE_EXEC_ARGV } from '../../libs/dshRuntime';
+import { withReadOnlyGitKeychain } from '../../libs/macGitKeychain';
 
 export interface DshProfilePluginInfo {
   name: string;
@@ -296,11 +297,11 @@ export function setProfilePluginEnabled(
  * `<dshHomeDir>/dsh-launcher/launch.mjs` bundled-pnpm launcher so plugin
  * install/remove works with no global system `pnpm` on `PATH`.
  */
-export function runDshPluginCommand(
+export async function runDshPluginCommand(
   options: RunDshPluginCommandOptions,
 ): Promise<RunDshPluginCommandResult> {
+  const sourceEnv = await withReadOnlyGitKeychain(options.baseEnv ?? process.env);
   return new Promise((resolve) => {
-    const sourceEnv = options.baseEnv ?? process.env;
     let env: NodeJS.ProcessEnv;
     let launchEntryPath: string;
     try {
