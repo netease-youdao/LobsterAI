@@ -1,0 +1,143 @@
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { runInNewContext } from 'node:vm';
+
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+
+import { dsh } from '../package.json';
+
+const require = createRequire(import.meta.url);
+const patch = require(`../scripts/dsh-patches/${dsh.version}/26-win32-cold-start.cjs`);
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-module-load-'));
+const entry = (name: string) => path.join(root, 'node_modules/@deepseek-ai', name, 'lib/index.js');
+const boot = entry('dsh-app-boot');
+const otel = entry('dsh-otel');
+const plugins = entry('dsh-plugin-manager');
+const reporters = path.join(path.dirname(otel), 'lobsterai-reporters.mjs');
+
+beforeAll(() => {
+  for (const file of [boot, otel, plugins]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
+  fs.writeFileSync(boot, `
+    import { readFile, realpath } from "node:fs/promises";
+    function collectInstallationScopePackages(installAnchor, skippedBundles) {
+      const links = new Map(), versions = new Map(), declarers = new Map();
+      const queue = [{anchor: installAnchor, manifest: rootDeps}];
+      for (let next = queue.shift(); next !== void 0; next = queue.shift())
+      for (const dep of next.manifest) {
+        if (links.has(dep)) continue;
+        const dir = next.anchor + "/" + dep;
+        const manifestPath = dir + "/package.json";
+        let manifest;
+        try {
+          manifest = skippedBundles.has(dep) ? readProfileManifest("dsh", dir) : readPackageManifest(manifestPath);
+        } catch (error) {
+          if (!skippedBundles.has(dep)) throw error;
+          continue;
+        }
+        links.set(dep, dir);
+        declarers.set(dep, next.anchor);
+        versions.set(dep, manifest.version);
+\t\tqueue.push({anchor: manifestPath, manifest});
+      }
+\treturn {
+\t\tpackageNames: new Set(links.keys()), declarers
+      };
+    }
+    async function resolve(installAnchor) {
+      const {packageNames, declarers} = collectInstallationScopePackages(installAnchor, new Set(["missing"]));
+      return {packageNames, declarers};
+    }
+  `);
+  fs.writeFileSync(otel, `
+    import { addAbortListener } from "node:events";
+    class EventLogReporter { constructor(options) { this.id = options; } }
+    //#region lib/types/probe.js
+    export const probe = 42;
+    //#region lib/types/session-log.js
+    class SessionLogReporter extends EventLogReporter {}
+    //#region lib/types/index.js
+    export function event(options) { return new EventLogReporter(options); }
+    export function session(options) { return new SessionLogReporter(options); }
+  `);
+  fs.writeFileSync(plugins, 'import { execa } from "execa";\n' +
+    'export async function launch(args) {\n' + 'if (args) return {child: execa(args)};\n'.repeat(7) + '}');
+  patch.apply(root);
+  patch.apply(root);
+});
+
+afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+function resolveGraph(rootDeps: string[], readFile: (file: string) => Promise<string>) {
+  const source = fs.readFileSync(boot, 'utf8');
+  return runInNewContext(source.slice(source.indexOf('async function collectInstallationScopePackages')) +
+    '\nresolve("root")', {
+    rootDeps, readFile,
+    readProfileManifest() { throw new Error('Skipped bundle'); },
+  });
+}
+
+describe('Windows DSH cold start', () => {
+  test('bounds concurrent reads and keeps the first declarer even when it finishes last', async () => {
+    const deps = Array.from({ length: 12 }, (_, i) => 'package' + i);
+    let active = 0;
+    let peak = 0;
+    const reads: string[] = [];
+    const result = await resolveGraph([...deps, 'missing'], async file => {
+      reads.push(file);
+      peak = Math.max(peak, ++active);
+      if (file === 'root/package0/package.json') await new Promise(resolve => setImmediate(resolve));
+      else await Promise.resolve();
+      --active;
+      return JSON.stringify(file.includes('/shared/') ? [] : ['shared']);
+    });
+    expect(peak).toBe(8);
+    expect(reads).toHaveLength(deps.length + 1);
+    expect([...result.packageNames]).toEqual([...deps, 'shared']);
+    expect(result.declarers.get('shared')).toBe('root/package0/package.json');
+  });
+
+  test('propagates errors from installed manifests', async () => {
+    await expect(resolveGraph(['broken'], async () => '{')).rejects.toThrow();
+    await expect(resolveGraph(['unreadable'], async () => { throw new Error('denied'); })).rejects.toThrow('denied');
+  });
+
+  test('keeps probes independent of the exporter and both factories synchronous', () => {
+    const moved = reporters + '.pending';
+    fs.renameSync(reporters, moved);
+    try {
+      const service = require(otel);
+      expect(service.probe).toBe(42);
+      fs.renameSync(moved, reporters);
+      expect(service.event(1).id).toBe(1);
+      expect(service.session(2).id).toBe(2);
+    } finally {
+      if (fs.existsSync(moved)) fs.renameSync(moved, reporters);
+    }
+  });
+
+  test('loads execa only on demand and keeps the immediate child handle', async () => {
+    const { launch } = require(plugins);
+    const dir = path.join(root, 'node_modules/execa');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module","main":"index.js"}');
+    fs.writeFileSync(path.join(dir, 'index.js'), 'export const execa = pid => Object.assign(Promise.resolve(0), {pid});');
+    const { child } = await launch(42);
+    expect(child.pid).toBe(42);
+    await expect(child).resolves.toBe(0);
+  });
+
+  test('rejects drift before changing the input', () => {
+    expect(patch.platform).toBe('win32');
+    const original = fs.readFileSync(plugins, 'utf8');
+    fs.writeFileSync(plugins, 'export const changed = true;');
+    try {
+      expect(() => patch.apply(root)).toThrow('Unexpected DSH cold-start patch site');
+      expect(fs.readFileSync(plugins, 'utf8')).toBe('export const changed = true;');
+    } finally {
+      fs.writeFileSync(plugins, original);
+    }
+  });
+});
