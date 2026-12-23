@@ -14,6 +14,12 @@ vi.mock('electron', () => ({
   },
 }));
 
+import {
+  DSH_BRIDGE_ASK_USER_PATH,
+  LOBSTER_HOST_IPC_ORIGIN,
+} from '../../shared/dshEngine/hostConstants';
+import { AskUserBridge } from '../libs/askUserBridge';
+import { LobsterHostIpcServer } from '../libs/hostIpcServer';
 import { getComputerUseMcpServerScript, resolvePackageRoot } from './computerUseMcpServer';
 
 type ToolResult = {
@@ -427,5 +433,65 @@ describe('Computer Use MCP bridge shutdown', () => {
 
     await expectCleanExit(child);
     expect(readClientCalls(logPath).filter(call => call.method === 'close')).toHaveLength(1);
+  });
+});
+
+describe('Computer Use MCP bridge over Host IPC', () => {
+  test('routes AskUser prompts over LobsterHostIpcServer and uses LOBSTER_COMPUTER_USE_HOST_PID without HTTP host-info', async () => {
+    const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lai-cu-ipc-'));
+    tempRoots.push(runtimeDir);
+    const ipcServer = new LobsterHostIpcServer({ runtimeDir });
+    const askBridge = new AskUserBridge();
+    const receivedQuestions: string[] = [];
+    askBridge.onAskUser(request => {
+      const q = request.questions[0];
+      receivedQuestions.push(q.question);
+      askBridge.resolveAskUser(request.requestId, {
+        behavior: 'allow',
+        answers: { [q.question]: q.options[0]?.label ?? 'Allow' },
+      });
+    });
+    ipcServer.registerRoute(DSH_BRIDGE_ASK_USER_PATH, (req, res) => askBridge.handleHttpRequest(req, res));
+    const endpoint = await ipcServer.start();
+
+    const fixture = createBridgeFixture({
+      askUserUrl: `${LOBSTER_HOST_IPC_ORIGIN}${DSH_BRIDGE_ASK_USER_PATH}`,
+    });
+    delete fixture.env.LOBSTER_COMPUTER_USE_HOST_INFO_URL;
+    fixture.env.LOBSTERAI_HOST_IPC_SOCKET = endpoint.socketPath;
+    fixture.env.LOBSTER_MCP_BRIDGE_SECRET = endpoint.secret;
+    fixture.env.LOBSTER_COMPUTER_USE_HOST_PID = String(SELF_PID);
+
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [fixture.scriptPath],
+      env: fixture.env,
+      stderr: 'pipe',
+    });
+    const client = new Client({ name: 'computer-use-ipc-test', version: '0.0.0' });
+    await client.connect(transport);
+
+    try {
+      // Accessing Notes triggers AskUser over Host IPC and succeeds once approved.
+      const notesReply = await client.callTool({
+        name: 'get_window_state',
+        arguments: { window: NOTES_WINDOW },
+      }) as ToolResult;
+      expect(notesReply.isError).not.toBe(true);
+      expect(receivedQuestions.length).toBeGreaterThan(0);
+
+      // Self-app PID passed via LOBSTER_COMPUTER_USE_HOST_PID is blocked without needing /host/info.
+      const selfReply = await client.callTool({
+        name: 'click',
+        arguments: { window: { app: 'Electron', id: 12, pid: SELF_PID }, element_index: 0 },
+      }) as ToolResult;
+      expect(selfReply.isError).toBe(true);
+    } finally {
+      await client.close().catch(() => {});
+      askBridge.dispose();
+      await ipcServer.stop();
+    }
   });
 });

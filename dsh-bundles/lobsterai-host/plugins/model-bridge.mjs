@@ -24,6 +24,7 @@ import {
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { classifyStreamRejection, guardEmptyStopStream } from './empty-stop-guard.mjs';
 import { createGatewayRetryPolicy } from './gateway-retry.mjs';
+import { isHostIpcUrl } from './host-ipc-client.mjs';
 import {
   applyLobsterRequestHeaders,
   buildBuiltinCatalogIndex,
@@ -232,9 +233,16 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
     const originalOnResponse = typeof effectiveOptions?.onResponse === 'function'
       ? effectiveOptions.onResponse
       : undefined;
+    const targetBaseUrl = effectiveModel?.baseUrl ?? spec.baseURL;
+    const ipcFetch = state?.hostIpcClient && isHostIpcUrl(targetBaseUrl)
+      ? state.hostIpcClient.fetch
+      : undefined;
+    const baseOptions = ipcFetch
+      ? { ...(effectiveOptions ?? {}), fetch: ipcFetch }
+      : effectiveOptions;
     const observedOptions = requestContext?.streamTelemetry
       ? {
-          ...(effectiveOptions ?? {}),
+          ...(baseOptions ?? {}),
           onLobsterStreamError: (code, type) => {
             requestContext.streamTelemetry.rejection = classifyStreamRejection(code, type);
           },
@@ -246,7 +254,7 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
             return originalOnResponse?.(response, model);
           },
         }
-      : effectiveOptions;
+      : baseOptions;
     return dispatchProviderStream({
       method,
       spec,
@@ -1215,6 +1223,7 @@ export function apply(ctx) {
     state.workbenchModelSource = null;
     state.resolveSessionModelWindow = null;
     state.pluginsReady.modelBridge = false;
+    state.hostIpcClient?.close();
   }, 'lobster-model-bridge cleanup');
 
   state.pluginsReady.modelBridge = true;

@@ -4,7 +4,7 @@ import {
   BrowserCredentialUseMode,
   type BrowserCredentialUseMode as BrowserCredentialUseModeValue,
 } from '../../shared/browserCredentials/constants';
-import type { AskUserOptions, AskUserRequest, AskUserResponse } from '../libs/mcpBridgeServer';
+import type { AskUserOptions, AskUserRequest, AskUserResponse } from '../libs/hostBridgeTypes';
 
 const MAX_TASK_GRANTS = 1_000;
 

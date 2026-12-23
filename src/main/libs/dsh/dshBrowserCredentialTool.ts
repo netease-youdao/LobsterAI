@@ -1,7 +1,7 @@
 import { BrowserCredentialLoginTool, BrowserCredentialTimeout } from '../../../shared/browserCredentials/constants';
 import { AgentBrowserMcpToolPrefix } from '../../../shared/browserWebAccess/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
-import type { BrowserToolRequest, BrowserToolResponse } from '../mcpBridgeServer';
+import type { BrowserToolRequest, BrowserToolResponse } from '../hostBridgeTypes';
 import type { HostToolProvider } from './dshHostBridgeWiring';
 
 const toolName = AgentBrowserMcpToolPrefix + BrowserCredentialLoginTool.Name;

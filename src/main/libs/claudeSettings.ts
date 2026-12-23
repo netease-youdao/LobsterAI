@@ -31,7 +31,7 @@ import {
 } from '../../shared/providers/modelThinking';
 import type { SqliteStore } from '../sqliteStore';
 import { readOpenAICodexAuthFile } from './openaiCodexAuth';
-import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
+import { getOpenClawTokenProxyPort, isModelGatewayConfigured } from './openclawTokenProxy';
 import { hasXaiOAuthCredential } from './xaiAuth';
 
 type AnthropicApiFormat = 'anthropic' | 'openai';
@@ -908,7 +908,7 @@ export function resolveAllProviderApiKeys(): Record<string, string> {
 
   // lobsterai-server token is now managed by the token proxy
   // (openclawTokenProxy.ts) — no longer injected as an env var.
-  const shouldInjectServerToken = !getOpenClawTokenProxyPort();
+  const shouldInjectServerToken = !getOpenClawTokenProxyPort() && !isModelGatewayConfigured();
   if (shouldInjectServerToken) {
     const tokens = authTokensGetter?.();
     const serverBaseUrl = serverBaseUrlGetter?.();

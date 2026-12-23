@@ -8,7 +8,7 @@ import {
   type BrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
 import { BrowserMcpTool, isBlockedAgentBrowserUrl } from './agentBrowserHost';
-import type { BrowserToolRequest, BrowserToolResponse } from './mcpBridgeServer';
+import type { BrowserToolRequest, BrowserToolResponse } from './hostBridgeTypes';
 
 interface ExternalBrowserHostDeps {
   profilePath: string;

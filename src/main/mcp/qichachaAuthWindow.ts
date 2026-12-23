@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 
 import { app, BrowserWindow } from 'electron';
 
 import { getLanguage, t } from '../i18n';
 import { untilAborted } from '../libs/dsh/dshTurnRecovery';
+import { listenOnLoopback } from '../libs/loopbackListen';
 import type { McpOAuthManager } from './mcpOAuthManager';
 import type { McpStore } from './mcpStore';
 import { connectQichachaBundle, QICHACHA_ISSUER } from './qichachaMcpAuth';
@@ -119,11 +119,8 @@ export async function authorizeQichachaBundle(
       const resourcePath = new URL(metadata.resource).pathname;
       console.log('[QichachaMCP] Starting authorization for', resourcePath);
       if (!redirect) {
-        await new Promise<void>((resolve, reject) => {
-          server.once('error', reject);
-          server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
-        });
-        redirect = new URL('http://127.0.0.1:' + (server.address() as AddressInfo).port + '/oauth/callback');
+        const { port } = await listenOnLoopback(server, '127.0.0.1');
+        redirect = new URL(`http://127.0.0.1:${port}/oauth/callback`);
       }
       signal.throwIfAborted();
       // Qichacha tracks loopback delivery by client ID. Each distinct MCP grant

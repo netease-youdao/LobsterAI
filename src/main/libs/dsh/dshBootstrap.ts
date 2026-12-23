@@ -122,6 +122,7 @@ import {
   writeDshCleanShutdownMarker,
 } from '../dshOrphanReaper';
 import { resolveDshBundledGitBinDir } from '../dshRuntime';
+import type { LobsterHostIpcServer } from '../hostIpcServer';
 import {
   detectLoopbackBlock,
   type LoopbackBlockCheck,
@@ -300,6 +301,8 @@ export interface DshBootstrapOptions {
   platform?: NodeJS.Platform;
   /** Optional loopback firewall block detector override (useful in tests). */
   detectLoopbackBlock?: () => Promise<LoopbackBlockCheck>;
+  /** Shared main-process IPC server (Named Pipe / UDS) for `/dsh-bridge/*`. */
+  hostIpcServer?: LobsterHostIpcServer;
   attachmentStageService?: CoworkAttachmentStageService;
 }
 
@@ -729,6 +732,7 @@ export class DshBootstrap {
       skipElectronRunAsNode: options.skipElectronRunAsNode,
       bootTimeoutMs: options.bootTimeoutMs,
       nodeToolchainSource: () => this.resolveNodeToolchain(),
+      hostIpcServer: options.hostIpcServer,
     });
     if (options.webSearchHandler) {
       this.hostManager.setWebSearchHandler(options.webSearchHandler);

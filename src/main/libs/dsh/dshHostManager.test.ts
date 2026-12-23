@@ -13,9 +13,11 @@ import {
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState as State, RECOVERABLE_PLUGINS, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
 import { isDshWebCommand } from '../dshOrphanReaper';
+import { fetchOverHostIpc } from '../hostIpcServer';
 import {
   buildIsolatedDshChildEnv,
   DshHostManager,
+  isSafeDshLaunchUrl,
   resolveBundledDshPaths,
   resolveDefaultDshBootTimeoutMs,
 } from './dshHostManager';
@@ -260,6 +262,14 @@ describe('resolveBundledDshPaths', () => {
     });
     expect(res.runtimeDir).toBe(path.join(resources, 'dsh-runtime'));
   });
+
+  test('isSafeDshLaunchUrl rejects WHATWG/Chromium restricted ports like 5061 and accepts safe ports', () => {
+    expect(isSafeDshLaunchUrl('http://127.0.0.1:5061/?token=abc')).toBe(false);
+    expect(isSafeDshLaunchUrl('http://127.0.0.1:5060/?token=abc')).toBe(false);
+    expect(isSafeDshLaunchUrl('http://127.0.0.1:10080/?token=abc')).toBe(false);
+    expect(isSafeDshLaunchUrl('http://127.0.0.1:51234/?token=abc')).toBe(true);
+    expect(isSafeDshLaunchUrl('not-a-url')).toBe(false);
+  });
 });
 
 describe('DshHostManager', () => {
@@ -278,8 +288,9 @@ describe('DshHostManager', () => {
     unregisterOld();
     manager.setFallbackBridgeToolHandler(fallback);
     await manager['ensureBridgeServer']();
-    const execute = (toolName: unknown, extra: Record<string, unknown> = {}) => fetch(
-      `${manager['bridgeUrl']}/dsh-bridge/tool-execute`,
+    const execute = (toolName: unknown, extra: Record<string, unknown> = {}) => fetchOverHostIpc(
+      manager['hostIpcSocketPath'],
+      '/dsh-bridge/tool-execute',
       {
         method: 'POST',
         headers: { authorization: `Bearer ${manager['bridgeSecret']}` },

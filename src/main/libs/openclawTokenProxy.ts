@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import { net } from 'electron';
+import { EventEmitter } from 'events';
 import http from 'http';
+import { Readable } from 'stream';
 
 import { isLobsterAIQuotaExhaustedError } from '../../common/coworkErrorClassify';
 import {
@@ -18,6 +20,10 @@ import {
   parseLlmTraceparent,
 } from '../../shared/cowork/llmTurnUsage';
 import { DSH_INSTANCE_HEADER } from '../../shared/dshEngine/analytics';
+import {
+  DshHostIpcRoutePrefix,
+  LOBSTER_HOST_IPC_HOSTNAME,
+} from '../../shared/dshEngine/hostConstants';
 import { EnterpriseApiErrorCode } from '../../shared/enterpriseAccount/constants';
 import { OpenClawProviderId, ProviderName } from '../../shared/providers/constants';
 import {
@@ -52,7 +58,7 @@ const LOBSTER_SESSION_HEADER = 'x-lobsterai-session';
 const EXTERNAL_USER_MESSAGE_HEADER = 'x-lobsterai-external-user-message';
 // Header names OpenAI-, Anthropic- and Google-style clients use for the provider key.
 const INBOUND_API_KEY_HEADERS = ['x-api-key', 'x-goog-api-key', 'api-key'] as const;
-const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', LOBSTER_HOST_IPC_HOSTNAME]);
 const UNAUTHORIZED_WARN_INTERVAL_MS = 60_000;
 const RECENT_QUOTA_ERROR_TTL_MS = 30_000;
 const MAX_PROXY_SSE_SCAN_BUFFER_CHARS = 1_048_576;
@@ -72,12 +78,15 @@ const LOBSTER_SCOPED_PROVIDER_IDS: ReadonlySet<string> = new Set([
 ]);
 const OAUTH_SCOPED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ProviderName.Copilot,
+  'lobsterai-copilot',
+  'copilot',
   OpenClawProviderId.OpenAICodex,
   'xai-oauth',
 ]);
 
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
+let gatewayConfigured = false;
 let recentQuotaError: OpenClawTokenProxyQuotaError | null = null;
 const traceStatsById = new Map<string, OpenClawTokenProxyTraceStats>();
 const promptPrefixTracker = new PromptPrefixTracker();
@@ -96,13 +105,19 @@ let enterpriseMembershipRevokedHandler: (
   (event: OpenClawTokenProxyMembershipRevocationEvent) => void
 ) | null = null;
 let inboundAuthTokenGetter: (() => string | null) | null = null;
-let oauthProviderUpstreamResolver: ((providerId: string) => Promise<{
+export interface ResolvedOAuthUpstreamTarget {
   baseUrl: string;
   headers: Record<string, string>;
-} | null> | {
-  baseUrl: string;
-  headers: Record<string, string>;
-} | null) | null = null;
+  /**
+   * Optional single-retry auth refresher (e.g. GitHub Copilot short-lived token
+   * refresh on 401/403) so providers do not need a second loopback hop.
+   */
+  refreshOnAuthFailure?: () => Promise<Omit<ResolvedOAuthUpstreamTarget, 'refreshOnAuthFailure'> | null>;
+}
+
+let oauthProviderUpstreamResolver: ((
+  providerId: string,
+) => Promise<ResolvedOAuthUpstreamTarget | null> | ResolvedOAuthUpstreamTarget | null) | null = null;
 let lastUnauthorizedWarnAt = 0;
 let requestFinishedHandler: OpenClawTokenProxyConfig['onRequestFinished'];
 let serverRequestFinishedHandler: OpenClawTokenProxyConfig['onServerRequestFinished'];
@@ -150,13 +165,9 @@ export type OpenClawTokenProxyConfig = {
   /** Shared secret that OpenClaw and dsh send as the provider API key. */
   getInboundAuthToken?: () => string | null;
   /** Optional upstream resolver for `/v1/<providerId>/*` OAuth providers (Codex, Copilot, xAI). */
-  resolveOAuthProviderUpstream?: (providerId: string) => Promise<{
-    baseUrl: string;
-    headers: Record<string, string>;
-  } | null> | {
-    baseUrl: string;
-    headers: Record<string, string>;
-  } | null;
+  resolveOAuthProviderUpstream?: (
+    providerId: string,
+  ) => Promise<ResolvedOAuthUpstreamTarget | null> | ResolvedOAuthUpstreamTarget | null;
 };
 
 type OpenClawTokenProxyQuotaError = {
@@ -220,7 +231,7 @@ type ProxyRequestOutcomeValue = typeof ProxyRequestOutcome[keyof typeof ProxyReq
 
 let proxyStartPromise: Promise<{ port: number }> | null = null;
 
-export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promise<{ port: number }> {
+function applyGatewayConfig(config: OpenClawTokenProxyConfig): void {
   tokenGetter = config.getAuthTokens;
   tokenRefresher = config.refreshToken;
   serverBaseUrlGetter = config.getServerBaseUrl;
@@ -234,6 +245,24 @@ export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promi
   enterpriseMembershipRevokedHandler = config.onEnterpriseMembershipRevoked ?? null;
   inboundAuthTokenGetter = config.getInboundAuthToken ?? null;
   oauthProviderUpstreamResolver = config.resolveOAuthProviderUpstream ?? null;
+  gatewayConfigured = true;
+}
+
+/**
+ * Configure the model gateway handlers without binding a dedicated TCP port.
+ * Used when mounted on `LobsterHostIpcServer` (`/llm/*`) and for in-process
+ * one-shot dispatch.
+ */
+export function configureModelGateway(config: OpenClawTokenProxyConfig): void {
+  applyGatewayConfig(config);
+}
+
+export function isModelGatewayConfigured(): boolean {
+  return gatewayConfigured;
+}
+
+export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promise<{ port: number }> {
+  applyGatewayConfig(config);
 
   if (proxyServer && proxyPort) return Promise.resolve({ port: proxyPort });
   if (proxyStartPromise) return proxyStartPromise;
@@ -266,6 +295,7 @@ export function stopOpenClawTokenProxy(): void {
   }
   proxyServer = null;
   proxyPort = null;
+  gatewayConfigured = false;
   recentQuotaError = null;
   traceStatsById.clear();
   promptPrefixTracker.clear();
@@ -677,6 +707,247 @@ function normalizeScopedLobsterPlanPath(restPath: string): string {
   return `/v1${restPath}`;
 }
 
+function stripLlmRoutePrefix(rawUrl: string): string {
+  const prefix = DshHostIpcRoutePrefix.Llm;
+  if (rawUrl === prefix) return '/';
+  if (rawUrl.startsWith(`${prefix}/`)) return rawUrl.slice(prefix.length);
+  if (rawUrl.startsWith(`${prefix}?`)) return `/${rawUrl.slice(prefix.length)}`;
+  return rawUrl;
+}
+
+/**
+ * HTTP request entrypoint mounted on `LobsterHostIpcServer` (`/llm/*`).
+ * Normalizes the `/llm` prefix so all existing `/v1/*` and `/v1beta/*` paths
+ * flow through the exact gateway pipeline.
+ */
+export async function handleModelGatewayHttpRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  if (req.url) {
+    req.url = stripLlmRoutePrefix(req.url);
+  }
+  await handleRequest(req, res);
+}
+
+/**
+ * Dispatch a gateway request directly inside the Electron main process without
+ * touching any TCP socket or OS IPC pipe. Used by in-process consumers such as
+ * Desktop Companion QuickAnswer and AgentDraftGenerator.
+ */
+export async function dispatchModelGatewayRequest(
+  rawUrl: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const signal = init.signal ?? undefined;
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+
+  const parsed = new URL(rawUrl, `http://${LOBSTER_HOST_IPC_HOSTNAME}`);
+  const normalizedUrl = stripLlmRoutePrefix(`${parsed.pathname}${parsed.search}`);
+  const headers: http.IncomingHttpHeaders = {
+    host: parsed.host || LOBSTER_HOST_IPC_HOSTNAME,
+  };
+  if (init.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key.toLowerCase()] = value;
+    });
+  }
+
+  let bodyBytes: Buffer = Buffer.alloc(0);
+  if (init.body !== undefined && init.body !== null) {
+    if (typeof init.body === 'string') {
+      bodyBytes = Buffer.from(init.body, 'utf8');
+    } else if (init.body instanceof Uint8Array) {
+      bodyBytes = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength);
+    } else if (init.body instanceof ArrayBuffer) {
+      bodyBytes = Buffer.from(init.body);
+    } else {
+      bodyBytes = Buffer.from(await new Response(init.body).arrayBuffer());
+    }
+  }
+
+  const syntheticReq = Readable.from(bodyBytes.length > 0 ? [bodyBytes] : []) as unknown as http.IncomingMessage;
+  syntheticReq.method = (init.method ?? 'POST').toUpperCase();
+  syntheticReq.url = normalizedUrl;
+  syntheticReq.headers = headers;
+
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    let responseResolved = false;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const pendingChunks: Uint8Array[] = [];
+    let streamEnded = false;
+    let streamErrored: Error | null = null;
+
+    const emitter = new EventEmitter();
+    const resHeaders = new Headers();
+    let statusCode = 200;
+    let headersSent = false;
+    let writableEnded = false;
+    let writableFinished = false;
+    let destroyed = false;
+
+    const enqueueChunk = (chunk: Buffer | Uint8Array | string) => {
+      const bytes = typeof chunk === 'string'
+        ? new TextEncoder().encode(chunk)
+        : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (bytes.byteLength === 0) return;
+      if (streamController) {
+        try {
+          streamController.enqueue(bytes);
+        } catch {
+          // Stream was cancelled by consumer.
+        }
+      } else {
+        pendingChunks.push(bytes);
+      }
+    };
+
+    const closeStream = () => {
+      if (streamEnded) return;
+      streamEnded = true;
+      if (streamController) {
+        try {
+          streamController.close();
+        } catch {
+          // Already closed or cancelled.
+        }
+      }
+    };
+
+    const errorStream = (err: Error) => {
+      if (streamEnded || streamErrored) return;
+      streamErrored = err;
+      if (streamController) {
+        try {
+          streamController.error(err);
+        } catch {
+          // Already errored or cancelled.
+        }
+      }
+    };
+
+    const publishResponse = () => {
+      if (responseResolved) return;
+      responseResolved = true;
+      headersSent = true;
+      const isNullBody = statusCode === 101 || statusCode === 204 || statusCode === 205 || statusCode === 304;
+      const body = isNullBody
+        ? null
+        : new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamController = controller;
+              for (const chunk of pendingChunks.splice(0)) {
+                controller.enqueue(chunk);
+              }
+              if (streamErrored) {
+                controller.error(streamErrored);
+              } else if (streamEnded) {
+                controller.close();
+              }
+            },
+            cancel() {
+              destroyed = true;
+              emitter.emit('close');
+            },
+          });
+      resolveResponse(new Response(body, { status: statusCode, headers: resHeaders }));
+    };
+
+    const onAbort = () => {
+      destroyed = true;
+      emitter.emit('close');
+      const abortErr = signal?.reason instanceof Error
+        ? signal.reason
+        : new DOMException('The operation was aborted.', 'AbortError');
+      if (!responseResolved) {
+        responseResolved = true;
+        rejectResponse(abortErr);
+      } else {
+        errorStream(abortErr);
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const syntheticRes = Object.assign(emitter, {
+      get headersSent() { return headersSent; },
+      get writableEnded() { return writableEnded; },
+      get writableFinished() { return writableFinished; },
+      get destroyed() { return destroyed; },
+      get statusCode() { return statusCode; },
+      set statusCode(code: number) { statusCode = code; },
+      setHeader(name: string, value: string | number | readonly string[]) {
+        if (Array.isArray(value)) {
+          resHeaders.delete(name);
+          for (const item of value) resHeaders.append(name, String(item));
+        } else {
+          resHeaders.set(name, String(value));
+        }
+      },
+      writeHead(code: number, maybeHeaders?: http.OutgoingHttpHeaders | string, maybeHeaders2?: http.OutgoingHttpHeaders) {
+        statusCode = code;
+        const headerMap = typeof maybeHeaders === 'object' && maybeHeaders !== null
+          ? maybeHeaders
+          : (typeof maybeHeaders2 === 'object' && maybeHeaders2 !== null ? maybeHeaders2 : undefined);
+        if (headerMap) {
+          for (const [k, v] of Object.entries(headerMap)) {
+            if (v === undefined) continue;
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, String(item));
+            } else {
+              resHeaders.set(k, String(v));
+            }
+          }
+        }
+        publishResponse();
+        return syntheticRes;
+      },
+      write(chunk: Buffer | Uint8Array | string) {
+        if (!headersSent) publishResponse();
+        enqueueChunk(chunk);
+        return true;
+      },
+      end(chunk?: Buffer | Uint8Array | string) {
+        if (!headersSent) publishResponse();
+        if (chunk !== undefined) enqueueChunk(chunk);
+        writableEnded = true;
+        writableFinished = true;
+        closeStream();
+        signal?.removeEventListener('abort', onAbort);
+        emitter.emit('finish');
+        emitter.emit('close');
+        return syntheticRes;
+      },
+      destroy(err?: Error) {
+        destroyed = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (!responseResolved) {
+          responseResolved = true;
+          rejectResponse(err ?? new Error('Model gateway response destroyed'));
+        } else if (err) {
+          errorStream(err);
+        } else {
+          closeStream();
+        }
+        emitter.emit('close');
+        return syntheticRes;
+      },
+    }) as unknown as http.ServerResponse;
+
+    void handleRequest(syntheticReq, syntheticRes).catch((error) => {
+      signal?.removeEventListener('abort', onAbort);
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (!responseResolved) {
+        responseResolved = true;
+        rejectResponse(err);
+      } else {
+        errorStream(err);
+      }
+    });
+  });
+}
+
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   if (!isLoopbackHostHeader(req.headers.host)) {
     rejectInboundRequest(req, res, 403, 'proxy_host_not_loopback');
@@ -724,24 +995,38 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       if (upstream) {
         try {
           const body = await collectRequestBody(req);
-          const targetUrl = `${upstream.baseUrl.replace(/\/+$/, '')}${restPath}`;
-          const headers: Record<string, string> = {
+          const buildRequestHeaders = (upstreamHeaders: Record<string, string>): Record<string, string> => ({
             'content-type': typeof req.headers['content-type'] === 'string'
               ? req.headers['content-type']
               : 'application/json',
             ...(typeof req.headers.accept === 'string' ? { accept: req.headers.accept } : {}),
             ...(typeof req.headers['openai-beta'] === 'string' ? { 'openai-beta': req.headers['openai-beta'] } : {}),
             ...(typeof req.headers.originator === 'string' ? { originator: req.headers.originator } : {}),
-            ...upstream.headers,
-          };
-          signal.throwIfAborted();
-          const response = await net.fetch(targetUrl, {
-            redirect: 'error',
-            signal,
-            method: req.method || 'POST',
-            headers,
-            body: body.length > 0 ? new Uint8Array(body) : undefined,
+            ...upstreamHeaders,
           });
+          const sendOAuthUpstream = async (target: { baseUrl: string; headers: Record<string, string> }) => {
+            const targetUrl = `${target.baseUrl.replace(/\/+$/, '')}${restPath}`;
+            signal.throwIfAborted();
+            return net.fetch(targetUrl, {
+              redirect: 'error',
+              signal,
+              method: req.method || 'POST',
+              headers: buildRequestHeaders(target.headers),
+              body: body.length > 0 ? new Uint8Array(body) : undefined,
+            });
+          };
+          let response = await sendOAuthUpstream(upstream);
+          if ((response.status === 401 || response.status === 403) && upstream.refreshOnAuthFailure) {
+            try {
+              const refreshed = await upstream.refreshOnAuthFailure();
+              if (refreshed && !signal.aborted) {
+                void response.body?.cancel().catch(() => {});
+                response = await sendOAuthUpstream(refreshed);
+              }
+            } catch (refreshError) {
+              console.warn('[OpenClawTokenProxy] OAuth token refresh retry failed:', refreshError);
+            }
+          }
           const resHeaders: Record<string, string> = {};
           response.headers.forEach((value, key) => {
             const lower = key.toLowerCase();
