@@ -390,6 +390,7 @@ import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEd
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
 import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import { registerDarklineHandlers } from './ipcHandlers/darkline';
 import {
   createRestoreProgressWindowController,
   registerDataMigrationHandlers,
@@ -545,6 +546,8 @@ import {
   type CoworkWorkingDirectoryProblem,
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
+import { DarklineManager } from './libs/darkline/darklineManager';
+import { openDarklineViewer } from './libs/darkline/darklineViewer';
 import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
 import { isDecisionModelActive } from './libs/decisionModelConfig';
@@ -571,6 +574,7 @@ import {
   runPreBootLegacyOpenClawMigration,
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
+import { createDshDarklineToolProvider } from './libs/dsh/dshDarklineTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
 import {
   createDshDeliverFileProvider,
@@ -2420,6 +2424,7 @@ let imCommandModelBridge: {
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
+let darklineManager: DarklineManager | null = null;
 let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
@@ -2546,6 +2551,7 @@ const getDshBootstrap = (): DshBootstrap => {
   if (!dshBootstrap) {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
+    darklineManager ??= new DarklineManager();
     dshBootstrap = new DshBootstrap({
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
@@ -2593,6 +2599,7 @@ const getDshBootstrap = (): DshBootstrap => {
           getConfig: () => readDecisionModelConfig(getStore()),
           fetch: (url, init) => session.defaultSession.fetch(url, init),
         }),
+        createDshDarklineToolProvider(darklineManager),
         createDshHtmlRenderProvider({
           resolveAllowedRoots: ({ coworkSessionId, agentId }) => {
             const roots: string[] = [];
@@ -15992,6 +15999,13 @@ if (!gotTheLock) {
     getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
     capture: captureLibraryFileAccess,
     getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
+  });
+  darklineManager ??= new DarklineManager();
+  registerDarklineHandlers({
+    manager: darklineManager,
+    getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
+    getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
+    openWebViewer: openDarklineViewer,
   });
   const wordPanel = registerWordPanelHandlers({
     getWindow: () => mainWindow, capture: captureLibraryFileAccess, preload: path.join(__dirname, 'wordPanelPreload.js'),

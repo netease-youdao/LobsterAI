@@ -146,6 +146,12 @@ import type {
 } from '../../shared/cowork/sideChat';
 import type { CoworkSteerRequest, CoworkSteerResponse, RecoveredSteer } from '../../shared/cowork/steer';
 import type {
+  DarklineExecuteRequest,
+  DarklineExecuteResponse,
+  DarklineWebViewerRequest,
+  DarklineWebViewerResponse,
+} from '../../shared/darkline/constants';
+import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
   DataMigrationPickArchiveResult,
@@ -2016,6 +2022,10 @@ interface IElectronAPI {
     probeGitWorkspace: (request?: ProbeGitWorkspaceRequest) => Promise<ProbeGitWorkspaceResponse>;
     renameFile: (request: RenameArtifactFileRequest) => Promise<RenameArtifactFileResponse>;
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) => Promise<ListWorkspaceDirectoryResponse>;
+  };
+  darkline: {
+    execute: (request: DarklineExecuteRequest) => Promise<DarklineExecuteResponse>;
+    openWebViewer: (request?: DarklineWebViewerRequest) => Promise<DarklineWebViewerResponse>;
   };
   autoLaunch: {
     get: () => Promise<{ enabled: boolean }>;
