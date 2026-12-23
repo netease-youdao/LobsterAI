@@ -427,6 +427,14 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result });
           }
 
+          case 'resolveCatalogModels': {
+            if (!state.resolveCatalogModels) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.resolveCatalogModels(payload);
+            return jsonResponse({ ok: true, result });
+          }
+
           case 'testProviderConnection': {
             if (!state.testProviderConnection) {
               return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);

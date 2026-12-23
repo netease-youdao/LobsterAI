@@ -31,12 +31,25 @@ type ModelBridgeHelpers = {
     catalogCompat?: unknown,
     route?: { provider: string; model: string },
     preserveCatalogCompat?: boolean,
+    hasExplicitThinkingLevelMap?: boolean,
   ) => Record<string, unknown>;
   extractCatalogModelExtras: (
     catalogModel: unknown,
     route?: { provider: string; model: string },
   ) => { headers?: Record<string, string>; inputLimits?: Record<string, unknown> };
   formatCatalogModelSummary: (rawModel: unknown) => Record<string, unknown> | null;
+  buildBuiltinCatalogIndex: (
+    providerIds: readonly string[],
+    getBuiltinModels: (provider: string) => unknown[],
+  ) => unknown;
+  lookupCatalogModelMetadata: (
+    catalogIndex: unknown,
+    query: { modelId: string; provider?: string; baseUrl?: string },
+  ) => Record<string, unknown> | null;
+  resolveCatalogModelMetadataBatch: (
+    catalogIndex: unknown,
+    payload: { modelIds?: unknown; provider?: unknown; baseUrl?: unknown },
+  ) => { models: Record<string, Record<string, unknown>> };
   isProbeSuccessChunk: (chunk: unknown) => boolean;
   formatProviderProbeError: (error: unknown, apiKey?: string) => { status?: number; message: string };
   resolveCatalogProviderCandidates: (
@@ -50,6 +63,10 @@ type ModelBridgeHelpers = {
     modelId: string,
     modelApi: string | undefined,
   ) => Record<string, unknown> | undefined;
+  hasExplicitModelThinkingLevels: (
+    rawModel: Record<string, unknown>,
+    reasoning: boolean,
+  ) => boolean;
   hasVerifiedModelThinkingLevels: (
     rawModel: Record<string, unknown>,
     reasoning: boolean,
@@ -1659,5 +1676,209 @@ describe('model-bridge-helpers', () => {
     expect(seen).toHaveLength(1);
     expect(seen[0].receiver).toBe(catalogProvider);
     expect(seen[0].sessionId).toBe('sess-42');
+  });
+
+  test('resolves built-in catalog metadata across vendor prefixes, dot/dash versions, date snapshots, and authority order', async () => {
+    const {
+      buildBuiltinCatalogIndex,
+      lookupCatalogModelMetadata,
+      resolveCatalogModelMetadataBatch,
+    } = await loadHelpers();
+
+    const catalogByProvider: Record<string, unknown[]> = {
+      openrouter: [
+        {
+          id: 'anthropic/claude-sonnet-4-6',
+          name: 'OpenRouter Sonnet 4.6',
+          contextWindow: 200_000,
+          maxTokens: 64_000,
+          input: ['text', 'image'],
+          reasoning: true,
+        },
+      ],
+      anthropic: [
+        {
+          id: 'claude-sonnet-4-6',
+          name: 'Claude Sonnet 4.6',
+          contextWindow: 1_000_000,
+          maxTokens: 128_000,
+          input: ['text', 'image'],
+          reasoning: true,
+          thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+        },
+        {
+          id: 'claude-haiku-4-5',
+          name: 'Claude Haiku 4.5',
+          contextWindow: 200_000,
+          maxTokens: 64_000,
+          input: ['text', 'image'],
+          reasoning: true,
+        },
+      ],
+      deepseek: [
+        {
+          id: 'deepseek-v4-pro',
+          name: 'DeepSeek V4 Pro',
+          contextWindow: 1_000_000,
+          maxTokens: 384_000,
+          input: ['text'],
+          reasoning: true,
+          thinkingLevelMap: { minimal: null, low: null, medium: null, high: 'high', max: 'max' },
+        },
+      ],
+    };
+
+    const index = buildBuiltinCatalogIndex(
+      ['openrouter', 'anthropic', 'deepseek'],
+      (provider) => catalogByProvider[provider] ?? [],
+    );
+
+    // First-party Anthropic wins over OpenRouter for bare/prefixed IDs when vendor prefix hints anthropic.
+    expect(lookupCatalogModelMetadata(index, {
+      modelId: 'anthropic/claude-sonnet-4.6',
+      provider: 'custom_0',
+      baseUrl: 'https://relay.example.com/v1',
+    })).toMatchObject({
+      name: 'Claude Sonnet 4.6',
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      inputModalities: ['text', 'image'],
+      reasoning: true,
+      thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+    });
+
+    // Multi-segment relay prefix + uppercase + date snapshot matches DeepSeek V4 Pro.
+    expect(lookupCatalogModelMetadata(index, {
+      modelId: 'Pro/deepseek-ai/DeepSeek-V4-Pro-20260401',
+      provider: 'custom_0',
+    })).toMatchObject({
+      name: 'DeepSeek V4 Pro',
+      contextWindow: 1_000_000,
+      maxTokens: 384_000,
+      reasoning: true,
+    });
+
+    // Reasoning model without explicit thinkingLevelMap receives pi-ai's default off..high map.
+    expect(lookupCatalogModelMetadata(index, {
+      modelId: 'claude-haiku-4-5',
+      provider: 'custom_0',
+    })).toMatchObject({
+      reasoning: true,
+      thinkingLevelMap: {
+        minimal: 'minimal',
+        low: 'low',
+        medium: 'medium',
+        high: 'high',
+        xhigh: null,
+        max: null,
+      },
+    });
+
+    // Batch helper returns only matched models keyed by original requested ID.
+    const batch = resolveCatalogModelMetadataBatch(index, {
+      provider: 'custom_0',
+      modelIds: ['claude-sonnet-4-6:free', 'unknown-private-model'],
+    });
+    expect(Object.keys(batch.models)).toEqual(['claude-sonnet-4-6:free']);
+    expect(batch.models['claude-sonnet-4-6:free'].maxTokens).toBe(128_000);
+  });
+
+  test('enables supportsReasoningEffort for openai-completions models with explicit thinkingLevelMap without overriding catalog/explicit false', async () => {
+    const { hasExplicitModelThinkingLevels, resolveModelCompat } = await loadHelpers();
+
+    // hasExplicitModelThinkingLevels requires reasoning=true and at least one enabled non-off level.
+    expect(hasExplicitModelThinkingLevels({
+      thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null },
+    }, true)).toBe(true);
+    expect(hasExplicitModelThinkingLevels({
+      thinkingLevelMap: { off: 'none', minimal: null, low: null, medium: null, high: 'high', xhigh: null, max: null },
+    }, true)).toBe(true);
+    expect(hasExplicitModelThinkingLevels({
+      thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: null, xhigh: null, max: null },
+    }, true)).toBe(false);
+    expect(hasExplicitModelThinkingLevels({
+      thinkingLevelMap: { low: 'low', high: 'high' },
+    }, false)).toBe(false);
+    expect(hasExplicitModelThinkingLevels({}, true)).toBe(false);
+
+    // Unlisted Moonshot/custom openai-completions model with explicit thinkingLevelMap enables supportsReasoningEffort.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://api.moonshot.cn/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        undefined,
+        { provider: 'custom_0', model: 'kimi-k3.2-flash' },
+        false,
+        true,
+      ),
+    ).toMatchObject({
+      supportsDeveloperRole: false,
+      supportsStore: false,
+      supportsReasoningEffort: true,
+    });
+
+    // Catalog models that explicitly set supportsReasoningEffort: false (e.g. Together / AntLing) are preserved.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://api.together.xyz/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        { thinkingFormat: 'together', supportsReasoningEffort: false },
+        { provider: 'together', model: 'deepseek-ai/DeepSeek-V4.1-Flash' },
+        false,
+        true,
+      ),
+    ).toMatchObject({
+      thinkingFormat: 'together',
+      supportsReasoningEffort: false,
+    });
+
+    // Explicit modelCompat.supportsReasoningEffort: false is also preserved.
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://relay.example.com/v1',
+        undefined,
+        { supportsReasoningEffort: false },
+        'openai-completions',
+        undefined,
+        { provider: 'custom_0', model: 'custom-reasoner' },
+        false,
+        true,
+      ).supportsReasoningEffort,
+    ).toBe(false);
+
+    // Non-openai-completions protocols and models without explicit thinkingLevelMap are untouched.
+    expect(
+      resolveModelCompat(
+        'anthropic-messages',
+        'https://api.anthropic.com',
+        undefined,
+        undefined,
+        'anthropic-messages',
+        undefined,
+        { provider: 'anthropic', model: 'claude-sonnet-4-6' },
+        false,
+        true,
+      ).supportsReasoningEffort,
+    ).toBeUndefined();
+    expect(
+      resolveModelCompat(
+        'openai-completions',
+        'https://api.moonshot.cn/v1',
+        undefined,
+        undefined,
+        'openai-completions',
+        undefined,
+        { provider: 'moonshot', model: 'kimi-k3.2-flash' },
+        false,
+        false,
+      ).supportsReasoningEffort,
+    ).toBeUndefined();
   });
 });

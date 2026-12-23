@@ -215,6 +215,34 @@ describe('model capability overrides', () => {
       expect(() => parseProvidersImport(JSON.stringify(file))).toThrow();
     }
   });
+
+  test('exports and imports verified thinkingLevelMap when supportsThinking is enabled', async () => {
+    const source = providers();
+    source[ProviderName.OpenAI] = {
+      ...source[ProviderName.OpenAI],
+      models: [{
+        id: 'gpt-5.4',
+        name: 'GPT-5.4',
+        supportsImage: true,
+        supportsThinking: true,
+        thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+      }],
+    };
+    const json = await buildProvidersExport(source);
+    expect(JSON.parse(json).providers[ProviderName.OpenAI].models[0].thinkingLevelMap).toEqual({
+      off: null,
+      low: 'low',
+      high: 'high',
+      max: 'max',
+    });
+    const restored = await importProviders(parseProvidersImport(json), {});
+    expect(restored[ProviderName.OpenAI].models?.[0].thinkingLevelMap).toEqual({
+      off: null,
+      low: 'low',
+      high: 'high',
+      max: 'max',
+    });
+  });
 });
 
 describe('v3 admission and authenticated import', () => {

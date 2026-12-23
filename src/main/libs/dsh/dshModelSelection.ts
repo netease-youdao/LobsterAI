@@ -121,18 +121,38 @@ export function resolveEffectiveDshReasoningEffort(
     return thinkingConfig.defaultLevel;
   }
 
+  const nonServerThinkingConfig = modelMetadata?.supportsThinking === true
+    ? modelMetadata.thinkingConfig
+    : undefined;
+
   if (overrideThinkingLevel !== undefined) {
-    return parseModelThinkingLevel(overrideThinkingLevel?.trim());
+    const trimmedOverride = overrideThinkingLevel?.trim() ?? '';
+    if (!trimmedOverride) {
+      return undefined;
+    }
+    if (nonServerThinkingConfig) {
+      return matchConfiguredThinkingLevel(nonServerThinkingConfig, trimmedOverride)
+        ?? nonServerThinkingConfig.defaultLevel;
+    }
+    return parseModelThinkingLevel(trimmedOverride);
   }
 
   const trimmedSession = sessionThinkingLevel?.trim() ?? '';
   if (trimmedSession) {
+    if (nonServerThinkingConfig) {
+      return matchConfiguredThinkingLevel(nonServerThinkingConfig, trimmedSession)
+        ?? nonServerThinkingConfig.defaultLevel;
+    }
     return parseModelThinkingLevel(trimmedSession);
   }
 
   if (inheritAgentThinkingLevel) {
     const trimmedAgent = agentThinkingLevel?.trim() ?? '';
     if (trimmedAgent) {
+      if (nonServerThinkingConfig) {
+        return matchConfiguredThinkingLevel(nonServerThinkingConfig, trimmedAgent)
+          ?? nonServerThinkingConfig.defaultLevel;
+      }
       return parseModelThinkingLevel(trimmedAgent);
     }
   }
