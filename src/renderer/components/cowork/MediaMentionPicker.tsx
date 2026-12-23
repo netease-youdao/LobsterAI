@@ -3,57 +3,90 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 
 import { isStagedAttachmentPath } from '../../../shared/attachments/constants';
+import { i18nService } from '../../services/i18n';
+import { AgentAvatar } from '../agentSidebar/AgentTreeNode';
+import { type CollaboratorMentionAgent, filterCollaboratorAgents } from './agentMentionUtils';
 import {
   filterMediaLabels,
   type MediaLabel,
   MediaMentionType,
 } from './mediaMentionUtils';
 
+const MentionPickerEntryKind = {
+  Media: 'media',
+  Collaborator: 'collaborator',
+} as const;
+
+type MentionPickerEntry =
+  | { kind: typeof MentionPickerEntryKind.Media; item: MediaLabel }
+  | { kind: typeof MentionPickerEntryKind.Collaborator; agent: CollaboratorMentionAgent };
+
 interface MediaMentionPickerProps {
   items: MediaLabel[];
+  collaborators?: CollaboratorMentionAgent[];
   filter: string;
   position: { top: number; left: number };
   onSelect: (item: MediaLabel) => void;
+  onSelectCollaborator?: (agent: CollaboratorMentionAgent) => void;
   onDismiss: () => void;
 }
 
 const MediaMentionPicker: React.FC<MediaMentionPickerProps> = ({
   items,
+  collaborators = [],
   filter,
   position,
   onSelect,
+  onSelectCollaborator,
   onDismiss,
 }) => {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const filtered = useMemo(() => filterMediaLabels(items, filter), [filter, items]);
+  const filteredMedia = useMemo(() => filterMediaLabels(items, filter), [filter, items]);
+  const filteredCollaborators = useMemo(
+    () => (onSelectCollaborator ? filterCollaboratorAgents(collaborators, filter) : []),
+    [collaborators, filter, onSelectCollaborator],
+  );
+  const entries = useMemo<MentionPickerEntry[]>(() => [
+    ...filteredMedia.map((item) => ({ kind: MentionPickerEntryKind.Media, item })),
+    ...filteredCollaborators.map((agent) => ({ kind: MentionPickerEntryKind.Collaborator, agent })),
+  ], [filteredCollaborators, filteredMedia]);
+  const showGroupHeadings = filteredMedia.length > 0 && filteredCollaborators.length > 0;
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [filter]);
 
   useEffect(() => {
-    setSelectedIndex(i => Math.min(i, Math.max(filtered.length - 1, 0)));
-  }, [filtered.length]);
+    setSelectedIndex(i => Math.min(i, Math.max(entries.length - 1, 0)));
+  }, [entries.length]);
+
+  const selectEntry = useCallback((entry: MentionPickerEntry) => {
+    if (entry.kind === MentionPickerEntryKind.Media) {
+      onSelect(entry.item);
+    } else {
+      onSelectCollaborator?.(entry.agent);
+    }
+  }, [onSelect, onSelectCollaborator]);
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIndex(i => Math.min(i + 1, filtered.length - 1));
+      setSelectedIndex(i => Math.min(i + 1, entries.length - 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setSelectedIndex(i => Math.max(i - 1, 0));
     } else if (e.key === 'Enter' || e.key === 'Tab') {
       e.preventDefault();
-      if (filtered[selectedIndex]) {
-        onSelect(filtered[selectedIndex]);
+      if (entries[selectedIndex]) {
+        selectEntry(entries[selectedIndex]);
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
       onDismiss();
     }
-  }, [filtered, selectedIndex, onSelect, onDismiss]);
+  }, [entries, selectedIndex, selectEntry, onDismiss]);
 
   useEffect(() => {
     document.addEventListener('keydown', handleKeyDown, true);
@@ -70,9 +103,9 @@ const MediaMentionPicker: React.FC<MediaMentionPickerProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [onDismiss]);
 
-  if (filtered.length === 0) return null;
+  if (entries.length === 0) return null;
 
-  const pickerWidth = 180;
+  const pickerWidth = filteredCollaborators.length > 0 ? 240 : 180;
   const left = Math.max(8, Math.min(position.left, window.innerWidth - pickerWidth - 8));
   const bottom = window.innerHeight - position.top + 4;
 
@@ -84,31 +117,73 @@ const MediaMentionPicker: React.FC<MediaMentionPickerProps> = ({
       className="overflow-hidden rounded-lg border border-[#E8EBF4] bg-white p-1 shadow-lg dark:border-white/10 dark:bg-neutral-900 dark:shadow-black/40"
       style={{ position: 'fixed', left, bottom, width: pickerWidth, zIndex: 10000 }}
     >
-      <div className="max-h-[200px] overflow-y-auto">
-        {filtered.map((item, idx) => (
-          <button
-            id={`media-mention-${idx}`}
-            key={`${item.mediaType}:${item.index}:${item.attachment.path}`}
-            role="option"
-            aria-selected={idx === selectedIndex}
-            type="button"
-            onMouseEnter={() => setSelectedIndex(idx)}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              onSelect(item);
-            }}
-            className={`flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-sm transition-colors ${
-              idx === selectedIndex
-                ? 'bg-primary/10 text-primary dark:bg-primary/20'
-                : 'text-foreground hover:bg-[#F7F8FC] dark:hover:bg-white/5'
-            }`}
-          >
-            <MiniPreview item={item} />
-            <span className="truncate font-medium">
-              {item.label}
-            </span>
-          </button>
-        ))}
+      <div className="max-h-[240px] overflow-y-auto">
+        {entries.map((entry, idx) => {
+          const isFirstMedia = showGroupHeadings && idx === 0 && entry.kind === MentionPickerEntryKind.Media;
+          const isFirstCollaborator = (
+            entry.kind === MentionPickerEntryKind.Collaborator
+            && (idx === 0 || entries[idx - 1]?.kind !== MentionPickerEntryKind.Collaborator)
+          );
+          return (
+            <React.Fragment
+              key={entry.kind === MentionPickerEntryKind.Media
+                ? `media:${entry.item.mediaType}:${entry.item.index}:${entry.item.attachment.path}`
+                : `agent:${entry.agent.id}`}
+            >
+              {isFirstMedia && (
+                <div className="px-2 pb-1 pt-1 text-[11px] font-medium text-secondary/70">
+                  {i18nService.t('mentionPickerMediaHeading')}
+                </div>
+              )}
+              {isFirstCollaborator && (showGroupHeadings || filteredMedia.length === 0) && (
+                <div className={`px-2 pb-1 text-[11px] font-medium text-secondary/70 ${idx > 0 ? 'mt-1 border-t border-border/60 pt-1.5' : 'pt-1'}`}>
+                  {i18nService.t('mentionPickerCollaboratorHeading')}
+                </div>
+              )}
+              <button
+                id={`media-mention-${idx}`}
+                role="option"
+                aria-selected={idx === selectedIndex}
+                type="button"
+                onMouseEnter={() => setSelectedIndex(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  selectEntry(entry);
+                }}
+                className={`flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors ${
+                  idx === selectedIndex
+                    ? 'bg-primary/10 text-primary dark:bg-primary/20'
+                    : 'text-foreground hover:bg-[#F7F8FC] dark:hover:bg-white/5'
+                }`}
+              >
+                {entry.kind === MentionPickerEntryKind.Media ? (
+                  <>
+                    <MiniPreview item={entry.item} />
+                    <span className="truncate font-medium">
+                      {entry.item.label}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-surface-raised text-foreground/80">
+                      <AgentAvatar agent={entry.agent} className="h-4 w-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium leading-tight">
+                        {entry.agent.name}
+                      </span>
+                      {entry.agent.description?.trim() && (
+                        <span className="block truncate text-[11px] leading-tight text-secondary">
+                          {entry.agent.description}
+                        </span>
+                      )}
+                    </span>
+                  </>
+                )}
+              </button>
+            </React.Fragment>
+          );
+        })}
       </div>
     </div>,
     document.body,

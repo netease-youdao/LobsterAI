@@ -132,12 +132,12 @@ internal fun JSONObject.runFailure() = runDisplayError()?.let {
 private fun cloudFailure(status: Int, envelope: JSONObject?): CloudFailure {
     val data = envelope?.optJSONObject("data")
     return CloudFailure(status, envelope?.optInt("code", -1) ?: -1, data?.field("reason"), data?.runFailure(), data?.field("diagnosticId"), data?.field("requestId"),
-        data?.opt("retryable") as? Boolean, data?.field("retryAfterMs")?.toLongOrNull())
+        data?.opt("retryable") as? Boolean, data?.field("retryAfterMs")?.toLongOrNull(), data?.field("field"))
 }
 
 internal class CloudFailure(val status: Int, val code: Int, val reason: String? = null,
     val failure: CloudRunFailure? = null, val diagnosticId: String? = null, val requestId: String? = null,
-    val retryable: Boolean? = null, val retryAfterMs: Long? = null) : IOException(failure?.message ?: when (status) {
+    val retryable: Boolean? = null, val retryAfterMs: Long? = null, val field: String? = null) : IOException(failure?.message ?: when (status) {
     401, 403 -> "当前账号无法访问这项云端服务"
     404, 410 -> "内容已更新，请刷新后重试"
     409, 412 -> "任务状态已变化，请刷新后重试"
@@ -175,18 +175,20 @@ internal class CloudApi(val scope: EnvironmentScope, val current: () -> Boolean,
     fun checkScope() { scope.requireCurrent(); if (!current()) throw CancellationException("Account changed") }
     private suspend fun <T> exchange(path: String, query: Map<String, String>, body: RequestBody?, method: String,
         hash: String?, range: String? = null, ifRange: String? = null, errorContractV2: Boolean = false,
-        imageGeneration: Boolean = true, attribution: TaskAttribution? = null, read: (Response) -> T): T = withContext(Dispatchers.IO) {
+        imageGeneration: Boolean = true, attribution: TaskAttribution? = null,
+        // Bind before dispatch. An account or workspace switch while enqueued must not retarget a pending write.
+        startedIdentity: String? = identity, startedEnvironment: String? = environment,
+        read: (Response) -> T): T = withContext(Dispatchers.IO) {
         checkScope()
         val url = scope.apiBaseUrl.toString().toHttpUrl().newBuilder()
             .addPathSegments("api/cloud/v1").apply {
                 path.split('/').forEach { addPathSegment(cloudId(it)) }
                 query.forEach { (k, v) -> addQueryParameter(k, v) }
             }.build()
-        val startedEnvironment = environment
         val builder = Request.Builder().url(url).header("Cache-Control", "no-store")
             .header("X-LobsterAI-Client-Capabilities", if (imageGeneration) "cloud-model-presets-v1,cloud-image-generation-v1" else "cloud-model-presets-v1")
             .header("Accept-Language", L10n.languageTag).method(method, body)
-        if (path != "capabilities") builder.header("X-Cloud-Environment-Id", checkNotNull(environment))
+        if (path != "capabilities") builder.header("X-Cloud-Environment-Id", checkNotNull(startedEnvironment))
         if (errorContractV2) builder.header("X-Cloud-Error-Contract", "2")
         range?.let { builder.header("Range", it) }; ifRange?.let { builder.header("If-Range", it) }
         hash?.let { builder.header("X-Content-SHA256", it) }
@@ -195,7 +197,7 @@ internal class CloudApi(val scope: EnvironmentScope, val current: () -> Boolean,
         for (attempt in 0..1) {
             checkScope(); ensureActive()
             val actor = identityOf(access)
-            if (path != "capabilities" && (identity != actor || startedEnvironment != environment)) throw CloudFailure(410, 48017)
+            if (path != "capabilities" && (startedIdentity != actor || identity != actor || startedEnvironment != environment)) throw CloudFailure(410, 48017)
             val request = baseRequest.authenticatedCloudRequest(access, scope, owner, attribution)
             val result = http.newCall(request).execute().use { response ->
                 checkScope(); ensureActive()

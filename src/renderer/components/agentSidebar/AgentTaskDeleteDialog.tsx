@@ -7,13 +7,22 @@ import { sameAccountContext } from '../../store/accountSessionBoundary';
 import Modal from '../common/Modal';
 
 interface AgentTaskDeleteDialogProps {
+  title?: string;
+  message?: string;
   onDelete: () => Promise<void>;
   onClose: () => void;
   onSubmit?: () => void;
   onCancel?: () => void;
 }
 
-const AgentTaskDeleteDialog: React.FC<AgentTaskDeleteDialogProps> = ({ onDelete, onClose, onSubmit, onCancel }) => {
+const AgentTaskDeleteDialog: React.FC<AgentTaskDeleteDialogProps> = ({
+  title,
+  message,
+  onDelete,
+  onClose,
+  onSubmit,
+  onCancel,
+}) => {
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(false);
@@ -62,10 +71,10 @@ const AgentTaskDeleteDialog: React.FC<AgentTaskDeleteDialogProps> = ({ onDelete,
         <div className="p-2 rounded-full bg-red-100 dark:bg-red-900/30">
           <ExclamationTriangleIcon className="h-5 w-5 text-red-600 dark:text-red-500" />
         </div>
-        <h2 className="text-base font-semibold text-foreground">{i18nService.t('deleteTaskConfirmTitle')}</h2>
+        <h2 className="text-base font-semibold text-foreground">{title ?? i18nService.t('deleteTaskConfirmTitle')}</h2>
       </div>
       <div className="px-5 pb-4">
-        <p className="text-sm text-secondary">{i18nService.t('deleteTaskConfirmMessage')}</p>
+        <p className="text-sm text-secondary">{message ?? i18nService.t('deleteTaskConfirmMessage')}</p>
         {error && <p role="alert" className="mt-3 text-sm text-red-500 break-words">{error}</p>}
       </div>
       <div className="flex items-center justify-end gap-3 px-5 py-4 border-t border-border">

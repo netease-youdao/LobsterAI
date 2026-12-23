@@ -1,8 +1,10 @@
+import { SubagentRunStatusValue } from '@shared/cowork/constants';
 import { describe, expect, test } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
 import { CoworkSessionStatusValue, type CoworkSessionSummary } from '../../types/cowork';
 import {
+  buildDelegatedRunFilter,
   buildSidebarTaskFilterQuery,
   computeSidebarTaskStatusCounts,
   DEFAULT_SIDEBAR_TASK_FILTER,
@@ -71,6 +73,26 @@ describe('getSidebarTaskFilterUpdatedSince', () => {
       .toBe(new Date(2026, 10, 4).getTime());
     expect(getSidebarTaskFilterUpdatedSince(SidebarTaskTimeFilter.Last30Days, NOW))
       .toBe(new Date(2026, 9, 12).getTime());
+  });
+});
+
+describe('buildDelegatedRunFilter', () => {
+  test('uses local midnight for date filters and combines the selected run status', () => {
+    const today = filterOf(SidebarTaskStatusFilter.All, SidebarTaskTimeFilter.Today);
+    const updatedSince = new Date(2026, 10, 10).getTime();
+    expect(buildDelegatedRunFilter(today, NOW)).toEqual({ updatedSince });
+    expect(buildDelegatedRunFilter({ ...today, showScheduled: false, status: SidebarTaskStatusFilter.Running }, NOW))
+      .toEqual({ updatedSince, status: SubagentRunStatusValue.Running });
+    expect(buildDelegatedRunFilter(filterOf(SidebarTaskStatusFilter.Error), NOW))
+      .toMatchObject({ status: SubagentRunStatusValue.Error });
+  });
+
+  test('skips hidden delegations, inactive filters and session-only attention states', () => {
+    const today = filterOf(SidebarTaskStatusFilter.All, SidebarTaskTimeFilter.Today);
+    expect(buildDelegatedRunFilter({ ...today, showDelegated: false }, NOW)).toBeNull();
+    expect(buildDelegatedRunFilter(DEFAULT_SIDEBAR_TASK_FILTER, NOW)).toBeNull();
+    expect(buildDelegatedRunFilter({ ...today, status: SidebarTaskStatusFilter.PendingPermission }, NOW)).toBeNull();
+    expect(buildDelegatedRunFilter({ ...today, status: SidebarTaskStatusFilter.CompletedUnread }, NOW)).toBeNull();
   });
 });
 

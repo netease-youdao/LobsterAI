@@ -7,6 +7,7 @@ import { coworkService } from '../../services/cowork';
 import { localStore } from '../../services/store';
 import { RootState } from '../../store';
 import {
+  selectActiveDelegatedRun,
   selectCompletedUnreadSessionIds,
   selectCoworkSessions,
   selectCurrentSessionId,
@@ -38,6 +39,12 @@ import type {
   AgentSidebarPreferenceState,
   AgentSidebarTaskNode,
 } from './types';
+import {
+  buildDelegatedTaskNode,
+  hasRunningDelegatedRuns,
+  mergeAgentSidebarTaskNodes,
+  useAgentDelegatedRuns,
+} from './useAgentDelegatedRuns';
 
 const normalizeAgentId = (agentId?: string) => agentId?.trim() || 'main';
 
@@ -70,7 +77,33 @@ export const logAgentSidebarDebug = (message: string): void => {
   }
 };
 
-const PINNED_REFRESH_DEBOUNCE_MS = 250;
+const SIDEBAR_REFRESH_DEBOUNCE_MS = 250;
+
+export const subscribeToSidebarSessionChanges = (
+  removeTaskPreviews: (sessionIds: string[]) => void,
+  refreshSidebar: () => void,
+) => {
+  let refreshTimer: number | null = null;
+  const unsubscribe = window.electron?.cowork?.onSessionsChanged?.((payload) => {
+    // A paginated session refresh can merge updates but cannot infer deletions.
+    if (payload?.deletedSessionIds?.length) {
+      removeTaskPreviews(payload.deletedSessionIds);
+    }
+    if (refreshTimer !== null) {
+      window.clearTimeout(refreshTimer);
+    }
+    refreshTimer = window.setTimeout(() => {
+      refreshTimer = null;
+      refreshSidebar();
+    }, SIDEBAR_REFRESH_DEBOUNCE_MS);
+  });
+  return () => {
+    if (refreshTimer !== null) {
+      window.clearTimeout(refreshTimer);
+    }
+    unsubscribe?.();
+  };
+};
 
 const hasSessionChanged = (
   previous: CoworkSessionSummary,
@@ -333,13 +366,18 @@ export const removeAgentSidebarAgentTaskPreviews = (
   return next;
 };
 
-export const useAgentSidebarState = (showScheduled = true) => {
+export const useAgentSidebarState = (showScheduled = true, showDelegated = true) => {
   const dispatch = useDispatch();
   const agents = useSelector((state: RootState) => state.agent.agents);
   const revisions = useSelector((state: RootState) => state.agent.expertRevisions);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const sidebarRevealAgentId = useSelector((state: RootState) => state.agent.sidebarRevealAgentId);
   const currentSessionId = useSelector(selectCurrentSessionId);
+  const activeDelegatedRun = useSelector(selectActiveDelegatedRun);
+  const activeDelegatedRunId = activeDelegatedRun?.id ?? null;
+  const activeDelegatedRunAgentId = activeDelegatedRun
+    ? normalizeAgentId(activeDelegatedRun.agentId ?? undefined)
+    : null;
   const currentSessionAgentId = useSelector((state: RootState) => (
     state.cowork.currentSession ? normalizeAgentId(state.cowork.currentSession.agentId) : null
   ));
@@ -368,6 +406,8 @@ export const useAgentSidebarState = (showScheduled = true) => {
   const previousShowScheduledRef = useRef(showScheduled);
   const taskPreviewsByAgentIdRef = useRef(taskPreviewsByAgentId);
   taskPreviewsByAgentIdRef.current = taskPreviewsByAgentId;
+  const hasMoreTasksByAgentIdRef = useRef(hasMoreTasksByAgentId);
+  hasMoreTasksByAgentIdRef.current = hasMoreTasksByAgentId;
   const pinnedRequestIdRef = useRef(0);
   const loggedScheduledMarkerSignatureByAgentIdRef = useRef(new Map<string, string>());
   const initializedDefaultExpansionRef = useRef(false);
@@ -392,25 +432,6 @@ export const useAgentSidebarState = (showScheduled = true) => {
 
   useEffect(() => {
     void loadPinnedSessions();
-  }, [loadPinnedSessions]);
-
-  useEffect(() => {
-    let refreshTimer: number | null = null;
-    const unsubscribe = window.electron?.cowork?.onSessionsChanged?.(() => {
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null;
-        void loadPinnedSessions();
-      }, PINNED_REFRESH_DEBOUNCE_MS);
-    });
-    return () => {
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
-      unsubscribe?.();
-    };
   }, [loadPinnedSessions]);
 
   useEffect(() => {
@@ -443,6 +464,14 @@ export const useAgentSidebarState = (showScheduled = true) => {
   const sortedEnabledAgents = useMemo(() => {
     return sortAgentSidebarAgents(enabledAgents);
   }, [enabledAgents]);
+
+  const {
+    delegatedRunsByAgentId,
+    hasMoreDelegatedByAgentId,
+    loadMoreDelegatedRuns,
+    removeDelegatedRunPreview,
+    removeAgentDelegatedRuns,
+  } = useAgentDelegatedRuns(sortedEnabledAgents, showDelegated);
 
   const completedUnreadSessionIdSet = useMemo(
     () => new Set(completedUnreadSessionIds),
@@ -772,8 +801,10 @@ export const useAgentSidebarState = (showScheduled = true) => {
       [agentId]: nextVisibleLimit,
     }));
 
+    const delegatedPromise = loadMoreDelegatedRuns(agentId, nextVisibleLimit);
+
     if (loadedTasks.length >= nextVisibleLimit || !(hasMoreTasksByAgentId[agentId] ?? false)) {
-      return Promise.resolve();
+      return delegatedPromise;
     }
 
     const offset = loadedTasks.length;
@@ -822,15 +853,19 @@ export const useAgentSidebarState = (showScheduled = true) => {
       }
     };
 
-    return loadNextPage().finally(() => {
-      loadingKeysRef.current.delete(loadingKey);
-      if (activeAgentIdsRef.current.has(agentId) && scopeVersion === previewScopeVersionRef.current) {
-        setAgentLoading(agentId, false);
-      }
-    });
+    return Promise.all([
+      loadNextPage().finally(() => {
+        loadingKeysRef.current.delete(loadingKey);
+        if (activeAgentIdsRef.current.has(agentId) && scopeVersion === previewScopeVersionRef.current) {
+          setAgentLoading(agentId, false);
+        }
+      }),
+      delegatedPromise,
+    ]).then(() => undefined);
   }, [
     expandedTaskListAgentIdSet,
     hasMoreTasksByAgentId,
+    loadMoreDelegatedRuns,
     setAgentFailed,
     setAgentLoading,
     taskPreviewsByAgentId,
@@ -859,6 +894,15 @@ export const useAgentSidebarState = (showScheduled = true) => {
     // Only navigation reveals the group. Streaming updates must respect a manual collapse.
     expandAgent(currentSessionAgentId);
   }, [canRevealSession, currentSessionAgentId, currentSessionId, expandAgent, preferenceLoaded]);
+
+  const canRevealDelegatedAgent = Boolean(
+    activeDelegatedRunAgentId && enabledAgents.some((agent) => agent.id === activeDelegatedRunAgentId),
+  );
+
+  useEffect(() => {
+    if (!preferenceLoaded || !activeDelegatedRunId || !activeDelegatedRunAgentId || !canRevealDelegatedAgent) return;
+    expandAgent(activeDelegatedRunAgentId);
+  }, [activeDelegatedRunAgentId, activeDelegatedRunId, canRevealDelegatedAgent, expandAgent, preferenceLoaded]);
 
   const collapseAgent = useCallback((agentId: string) => {
     setExpandedAgentIds((previous) => {
@@ -1040,6 +1084,31 @@ export const useAgentSidebarState = (showScheduled = true) => {
     }
   }, []);
 
+  useEffect(() => {
+    const affectedAgents = new Set<string>();
+    return subscribeToSidebarSessionChanges((ids) => {
+      // Ignore pinned snapshots requested before the deletion.
+      pinnedRequestIdRef.current += 1;
+      const deleted = new Set(ids);
+      for (const [agentId, tasks] of Object.entries(taskPreviewsByAgentIdRef.current)) {
+        if (hasMoreTasksByAgentIdRef.current[agentId] && tasks.some(task => deleted.has(task.id))) {
+          affectedAgents.add(agentId);
+        }
+      }
+      removeTaskPreviews(ids);
+    }, () => {
+      void loadPinnedSessions();
+      // Refill paginated previews and recheck hasMore once per deletion burst.
+      for (const agentId of affectedAgents) {
+        const tasks = taskPreviewsByAgentIdRef.current[agentId];
+        if (tasks) {
+          void loadAgentTasks(agentId, { limit: Math.max(AgentSidebarPageSize.Preview, tasks.length) });
+        }
+      }
+      affectedAgents.clear();
+    });
+  }, [loadAgentTasks, loadPinnedSessions, removeTaskPreviews]);
+
   const reorderPinnedTasks = useCallback(async (orderedSessionIds: string[]): Promise<boolean> => {
     if (orderedSessionIds.length === 0) return true;
     let previousSnapshot: CoworkSessionSummary[] = [];
@@ -1061,6 +1130,7 @@ export const useAgentSidebarState = (showScheduled = true) => {
 
   const removeAgentTaskPreviews = useCallback((agentId: string) => {
     loadedAgentIdsRef.current.delete(agentId);
+    removeAgentDelegatedRuns(agentId);
     for (const key of Array.from(loadingKeysRef.current)) {
       if (key.startsWith(`${agentId}:`)) {
         loadingKeysRef.current.delete(key);
@@ -1091,7 +1161,7 @@ export const useAgentSidebarState = (showScheduled = true) => {
       delete next[agentId];
       return next;
     });
-  }, []);
+  }, [removeAgentDelegatedRuns]);
 
   const {
     agentNodes,
@@ -1103,37 +1173,43 @@ export const useAgentSidebarState = (showScheduled = true) => {
     taskStatusCounts: SidebarTaskStatusCounts;
   }>(() => {
     const visibleNodes: AgentSidebarAgentNode[] = [];
-    const previewsByEnabledAgent: CoworkSessionSummary[][] = [];
+    const previewsByEnabledAgent: Pick<CoworkSessionSummary, 'id' | 'status'>[][] = [];
     const agentNodeById = new Map<string, AgentSidebarAgentNode>();
 
     sortedEnabledAgents.forEach((agent) => {
       const taskPreviews = taskPreviewsByAgentId[agent.id] ?? [];
       const sortedTaskPreviews = sortAgentSidebarTasks(taskPreviews, showScheduled);
+      const delegatedRuns = showDelegated ? (delegatedRunsByAgentId[agent.id] ?? []) : [];
       previewsByEnabledAgent.push(sortedTaskPreviews);
       const hasRunningTask = hasRunningAgentSidebarTask(
         sortedTaskPreviews,
         completedUnreadSessionIdSet,
         pendingPermissionSessionIdSet,
-      );
+      ) || hasRunningDelegatedRuns(delegatedRuns);
       const isTaskListExpanded = expandedTaskListAgentIdSet.has(agent.id);
       const visibleTaskLimit =
         visibleTaskLimitByAgentId[agent.id]
         ?? (isTaskListExpanded
           ? AgentSidebarPageSize.Preview + AgentSidebarPageSize.ExpandBatch
           : AgentSidebarPageSize.Preview);
-      const hasMoreLoadedTasks = sortedTaskPreviews.length > visibleTaskLimit;
-      const canExpandTasks =
-        (hasMoreTasksByAgentId[agent.id] ?? false) || hasMoreLoadedTasks;
-      const canCollapseTasks = isTaskListExpanded;
-      const visibleTaskPreviews = sortedTaskPreviews.slice(0, visibleTaskLimit);
-      const tasks = visibleTaskPreviews.map((session) => {
-        return toAgentSidebarTaskNode(
+      const sessionNodes = sortedTaskPreviews.map((session) => (
+        toAgentSidebarTaskNode(
           session,
           currentSessionId,
           completedUnreadSessionIdSet,
           pendingPermissionSessionIdSet,
-        );
-      });
+        )
+      ));
+      const delegatedNodes = delegatedRuns.map(run => buildDelegatedTaskNode(run, activeDelegatedRunId, agents));
+      previewsByEnabledAgent.push(delegatedNodes);
+      const mergedNodes = mergeAgentSidebarTaskNodes(sessionNodes, delegatedNodes);
+      const hasMoreLoadedTasks = mergedNodes.length > visibleTaskLimit;
+      const canExpandTasks =
+        (hasMoreTasksByAgentId[agent.id] ?? false)
+        || (showDelegated && (hasMoreDelegatedByAgentId[agent.id] ?? false))
+        || hasMoreLoadedTasks;
+      const canCollapseTasks = isTaskListExpanded && mergedNodes.length > AgentSidebarPageSize.Preview;
+      const tasks = mergedNodes.slice(0, visibleTaskLimit);
       const node: AgentSidebarAgentNode = {
         ...agent,
         isExpanded: expandedAgentIdSet.has(agent.id),
@@ -1182,11 +1258,15 @@ export const useAgentSidebarState = (showScheduled = true) => {
       taskStatusCounts,
     };
   }, [
+    activeDelegatedRunId,
+    agents,
     completedUnreadSessionIdSet,
     currentSessionId,
+    delegatedRunsByAgentId,
     expandedAgentIdSet,
     expandedTaskListAgentIdSet,
     failedAgentIdSet,
+    hasMoreDelegatedByAgentId,
     hasMoreTasksByAgentId,
     loadingAgentIdSet,
     pendingPermissionSessionIdSet,
@@ -1195,6 +1275,7 @@ export const useAgentSidebarState = (showScheduled = true) => {
     sortedEnabledAgents,
     taskPreviewsByAgentId,
     visibleTaskLimitByAgentId,
+    showDelegated,
     showScheduled,
   ]);
 
@@ -1209,6 +1290,7 @@ export const useAgentSidebarState = (showScheduled = true) => {
     patchTaskPreview,
     removeTaskPreview,
     removeTaskPreviews,
+    removeDelegatedRunPreview,
     reorderPinnedTasks,
     removeAgentTaskPreviews,
     retryLoadTasks,

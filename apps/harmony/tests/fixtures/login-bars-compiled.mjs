@@ -39,9 +39,11 @@ function fixture(theme) {
   };
   const router = {
     pushUrl:async route=>routes.push(route), replaceUrl:async route=>routes.push(route), back:()=>routes.pop(),
+    clear:()=>routes.splice(0,Math.max(0,routes.length-1)),
     getParams:()=>routes.at(-1)?.params, getState:()=>({name:'LoginMethod'})
   };
-  const ui = { getHostContext:()=>ctx, getRouter:()=>router };
+  const ui = { getHostContext:()=>ctx, getRouter:()=>router,
+    getPromptAction:()=>({showToast:({message})=>events.push(message)}) };
   const buttons = new Map(), copies = [];
   let buttonId;
   class View {
@@ -64,7 +66,11 @@ function fixture(theme) {
       get:(target,key)=>target[key] ?? (()=>{})
     }),
     ButtonType:{Normal:0}, DialogAlignment:{Center:0}, CustomDialogController:DialogController,
-    ObservedPropertySimplePU:class {},interfaceText:value=>value,playCopyFeedback:async()=>{},
+    ObservedPropertySimplePU:class {
+      constructor(value) { this.value = value; }
+      get() { return this.value; }
+      set(value) { this.value = value; }
+    },setTimeout,clearTimeout,interfaceText:value=>value,playCopyFeedback:async()=>{},
     pasteboard:{createData:(_,text)=>text,getSystemPasteboard:()=>({setData:async value=>{copies.push(value);}})}, ConfigurationConstant:{ColorMode:{}},router,accountService,acceptInstallationPrivacy:async () => { events.push('saving'); await saved; },
     AppStorage:{get:key=>storage.get(key), setOrCreate:(key,value)=>storage.set(key,value)}};
   const bar = moduleExports('model/AppTheme','SystemBarLayer,bindThemeWindow,releaseThemeWindow',appGlobals);
@@ -93,6 +99,40 @@ function fixture(theme) {
   };
   return {login,flow,privacy,policy,code,Step,frame,color,dim,urls,routes,storage,events,releaseSave,accountService,buttons,copies};
 }
+
+test('logout blocks repeated taps on the profile until local cleanup succeeds',async () => {
+  const {policy,accountService,routes,storage}=fixture('base');
+  let finish;
+  let calls=0;
+  accountService.signOut=()=>new Promise(resolve=>{ calls++; finish=resolve; });
+  const pending=policy.logout();
+  await policy.logout();
+  assert.equal(calls,1);
+  assert.equal(routes.length,0);
+  assert.equal(policy.signingOut,true);
+  assert.equal(storage.get('logoutPending'),true);
+  finish();
+  await pending;
+  assert.equal(policy.signingOut,false);
+  assert.equal(storage.get('logoutPending'),false);
+  assert.equal(storage.get('mandatoryLogin'),true);
+  assert.equal(routes.at(-1).url,'pages/LoginMethod');
+});
+
+test('a local logout failure keeps settings open and allows retry',async () => {
+  const {policy,accountService,routes,storage,events}=fixture('base');
+  accountService.signOut=async()=>{throw new Error('storage');};
+  await policy.logout();
+  assert.equal(policy.signingOut,false);
+  assert.ok(!storage.get('mandatoryLogin'));
+  assert.equal(storage.get('logoutPending'),false);
+  assert.equal(routes.length,0);
+  assert.equal(events.at(-1),'退出失败，请重试');
+  accountService.signOut=async()=>{};
+  await policy.logout();
+  assert.equal(storage.get('mandatoryLogin'),true);
+  assert.equal(routes.at(-1).url,'pages/LoginMethod');
+});
 
 for (const theme of ['base','dark']) {
   test(theme + ' personal settings keep the native sign-out confirmation above both bars after resume',async () => {

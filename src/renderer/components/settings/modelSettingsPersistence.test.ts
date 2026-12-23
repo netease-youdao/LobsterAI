@@ -4,6 +4,7 @@ import { describe, expect, test } from 'vitest';
 import { getDefaultProviders, type ProviderConfig, type ProvidersConfig } from './modelProviderUtils';
 import {
   applyImmediateProviderMutation,
+  buildAvailableModelsFromProviders,
   discardProviderConnectionDraft,
   isProviderConnectionDirty,
 } from './modelSettingsPersistence';
@@ -145,5 +146,58 @@ describe('modelSettingsPersistence', () => {
 
     expect(nextSaved).toBeNull();
     expect(nextCurrent.custom_1?.models).toEqual([newModel]);
+  });
+
+  test('buildAvailableModelsFromProviders preserves providerHost, unnamed flag, and model metadata', () => {
+    const base = makeBaseProviders();
+    const providers: ProvidersConfig = {
+      ...base,
+      custom_0: {
+        enabled: true,
+        apiKey: 'sk-custom',
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        apiFormat: 'openai',
+        models: [
+          {
+            id: 'Pro/deepseek-ai/DeepSeek-V4',
+            name: 'DeepSeek-V4',
+            supportsImage: false,
+            supportsThinking: true,
+            contextWindow: 128_000,
+          },
+        ],
+      },
+      custom_1: {
+        enabled: true,
+        apiKey: 'sk-custom-2',
+        displayName: '公司中转',
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        apiFormat: 'openai',
+        models: [
+          {
+            id: 'deepseek-v4',
+            name: 'DeepSeek-V4',
+            supportsImage: true,
+          },
+        ],
+      },
+    };
+
+    const models = buildAvailableModelsFromProviders(providers);
+    const unnamedModel = models.find(m => m.providerKey === 'custom_0');
+    const namedModel = models.find(m => m.providerKey === 'custom_1');
+
+    expect(unnamedModel).toMatchObject({
+      provider: 'Custom0',
+      providerHost: 'api.siliconflow.cn',
+      isUnnamedCustomProvider: true,
+      supportsThinking: true,
+      contextWindow: 128_000,
+    });
+    expect(namedModel).toMatchObject({
+      provider: '公司中转',
+      providerHost: '127.0.0.1:8080',
+    });
+    expect(namedModel?.isUnnamedCustomProvider).toBeUndefined();
   });
 });

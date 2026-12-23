@@ -7,6 +7,7 @@ import { useSelector } from 'react-redux';
 import { RemoteDeviceAdmissionState, RemoteDeviceConnectionState } from '../../../shared/remote/connections';
 import { REMOTE_DEVICE_RETIRED_CODE, RemoteAdmissionStatus, type RemoteConfigureRequest, RemoteConnectionReason, RemoteInitializationFailure, RemoteSyncStatus } from '../../../shared/remote/constants';
 import { RemoteTelemetryUiAction, RemoteTelemetryUiStage, RemoteTelemetryUiSurface } from '../../../shared/remote/telemetryUi';
+import { coworkService } from '../../services/cowork';
 import { getMobileAppEntry, MobileAppEntryKind } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { EnableRemoteCloudSyncOutcome, ownershipBatchService } from '../../services/ownershipBatch';
@@ -34,7 +35,16 @@ interface RemoteDeviceSettingsProps {
 }
 
 const t = (key: string) => i18nService.t(key);
-const DeviceAction = { Reregister: 'reregister', Rename: 'rename', Retry: 'retry', Enable: 'enable', Disable: 'disable', KeepAwake: 'keepAwake', SaveDisable: 'saveDisable' } as const;
+const DeviceAction = {
+  Reregister: 'reregister',
+  ResetIdentity: 'resetIdentity',
+  Rename: 'rename',
+  Retry: 'retry',
+  Enable: 'enable',
+  Disable: 'disable',
+  KeepAwake: 'keepAwake',
+  SaveDisable: 'saveDisable',
+} as const;
 type DeviceAction = typeof DeviceAction[keyof typeof DeviceAction];
 /** Inline text actions under the device card; neutral like the rest of Settings instead of the theme accent. */
 const ACTION_CLASS = 'font-medium text-foreground underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:no-underline disabled:opacity-50';
@@ -56,6 +66,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const entry = getMobileAppEntry();
   const isDownload = entry.kind === MobileAppEntryKind.AppDownload;
   const accountGeneration = useSelector((root: RootState) => root.auth.accountGeneration);
+  const currentSessionId = useSelector((root: RootState) => root.cowork.currentSession?.id);
   const id = useId();
   const renameButton = useRef<HTMLButtonElement>(null);
   const renameDialog = useRef<HTMLDivElement>(null);
@@ -64,6 +75,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const requestGeneration = useRef(0);
   const previousAccountGeneration = useRef(accountGeneration);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [resetIdentityOpen, setResetIdentityOpen] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [nameError, setNameError] = useState('');
   const [activeAction, setActiveAction] = useState<DeviceAction | null>(null);
@@ -120,14 +132,22 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const retryTimer = useRef<ReturnType<typeof setTimeout>>();
   // Queued name/settings uploads resolve on their own once connected; only a local disable that has not reached
   // the cloud yet is worth surfacing, because phones may still see this computer until it syncs.
-  const disablePending = Boolean(state && !state.enabled && !state.localDisableUnsaved
+  // Hide while local credential initialization is broken, since a pending disable cannot sync before recovery.
+  const disablePending = Boolean(state && !initializationFailed && activeAction !== DeviceAction.ResetIdentity
+    && !state.enabled && !state.localDisableUnsaved
     && (state.settingsSyncStatus === RemoteSyncStatus.Pending || state.settingsSyncStatus === RemoteSyncStatus.Error));
+  const canResetIdentity = Boolean(
+    state?.owner && !signInRequired && (
+      state.initializationFailure === RemoteInitializationFailure.IdentityUnreadable
+      || state.initializationFailure === RemoteInitializationFailure.IdentityInvalid
+    ),
+  );
   const displayedError = error || actionError;
   const canRename = Boolean(!initializationFailed && !retired && state?.owner && state.accountEpoch && !busy && !signInRequired && !displayedError);
 
   useLayoutEffect(() => {
     requestGeneration.current++;
-    setRenameOpen(false); setNameDraft(''); setNameError('');
+    setRenameOpen(false); setResetIdentityOpen(false); setNameDraft(''); setNameError('');
     setFeedback(''); setActionError(''); setActiveAction(null);
     setCheckingCloudSync(false); setInlineConfirm(null); setConfirmError('');
     clearTimeout(retryTimer.current); setRetryCooldown(false);
@@ -185,10 +205,11 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const submit = async (changes: RemoteConfigureRequest, action: DeviceAction): Promise<boolean> => {
     const snapshot = remoteSettingsService.getSnapshot();
     const savingDisable = action === DeviceAction.SaveDisable;
+    const resettingIdentity = action === DeviceAction.ResetIdentity;
     if (savingDisable && !snapshot.state?.localDisableUnsaved) return false;
     if ((action === DeviceAction.Retry && retryCooldown) || busy || snapshot.busy || !state?.owner || !state.accountEpoch
       || !snapshot.state?.owner || (signInRequired || needsRemoteSignIn(snapshot.state)) && !savingDisable || state.accountEpoch !== snapshot.state.accountEpoch) return false;
-    if (snapshot.state?.initializationFailure && action !== DeviceAction.Retry && !savingDisable) return false;
+    if (snapshot.state?.initializationFailure && action !== DeviceAction.Retry && !savingDisable && !resettingIdentity) return false;
     if (displayedError && !initializationFailed && !savingDisable) { refresh(); return false; }
     const generation = requestGeneration.current;
     const epoch = state.accountEpoch;
@@ -200,12 +221,22 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
     try {
       const saved = await remoteSettingsService.submit(changes);
       const current = remoteSettingsService.getSnapshot().state;
+      // The session behind Settings may have just become read-only. Recheck its own
+      // access rather than applying the device-wide recovery flag to every task.
+      if (saved && resettingIdentity && currentSessionId && epoch === current?.accountEpoch) {
+        void coworkService.refreshSessionRecoveryTokens(currentSessionId);
+      }
       if (unmounted.current || generation !== requestGeneration.current || epoch !== current?.accountEpoch) return false;
       if (saved && action === DeviceAction.Rename) {
         const pending = current?.nameSyncStatus === RemoteSyncStatus.Pending || current?.nameSyncStatus === RemoteSyncStatus.Error;
         setFeedback(pending ? 'remoteNamePending' : 'remoteNameSaved');
       }
       if (saved && action === DeviceAction.Reregister) setFeedback('remoteReregisterRequested');
+      if (saved && action === DeviceAction.ResetIdentity) {
+        setResetIdentityOpen(false);
+        setFeedback(current?.recoveryNewTasksOnly ? 'remoteResetIdentitySuccess' : 'remoteRecoveredIdentitySuccess');
+        void ownershipBatchService.refreshSummary({ force: true });
+      }
       return saved;
     } catch {
       if (!unmounted.current && generation === requestGeneration.current) setActionError('remoteSaveFailed');
@@ -451,9 +482,16 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
           || state.initializationFailure === RemoteInitializationFailure.IdentityInvalid)
           && <p className="text-secondary">{t('remoteLocalIdentityRecoveryHelp')}</p>}
         {initializationFailed && state?.owner && !signInRequired
-          && <button type="button" disabled={busy} className={ACTION_CLASS} onClick={() => { void submit({ retry: true }, DeviceAction.Retry); }}>
-            {t(busy && activeAction === DeviceAction.Retry ? 'remoteLocalRechecking' : 'remoteLocalRecheck')}
-          </button>}
+          && <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <button type="button" disabled={busy} className={ACTION_CLASS} onClick={() => { void submit({ retry: true }, DeviceAction.Retry); }}>
+              {t(busy && activeAction === DeviceAction.Retry ? 'remoteLocalRechecking' : 'remoteLocalRecheck')}
+            </button>
+            {canResetIdentity && (
+              <button type="button" disabled={busy} className={ACTION_CLASS} onClick={() => { setActionError(''); setResetIdentityOpen(true); }}>
+                {t('remoteResetIdentityAction')}
+              </button>
+            )}
+          </div>}
         {!initializationFailed && state?.owner && remoteControlOn && !signInRequired && !removed && !retired && !settling
           && (online ? Boolean(connectionFailure) || admissionPaused : state.connectionReason !== RemoteConnectionReason.Connecting)
           && <button type="button" disabled={busy || retryCooldown} className={ACTION_CLASS} onClick={() => { void submit({ retry: true }, DeviceAction.Retry); }}>
@@ -495,6 +533,50 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
         <div className="mt-5 flex justify-end gap-2">
           <button type="button" onClick={closeRename} className={SETTINGS_ACTION_BUTTON_CLASS}>{t('cancel')}</button>
           <button type="button" disabled={!canRename} onClick={() => { void saveName(); }} className={SETTINGS_PRIMARY_BUTTON_CLASS}>{t(busy ? 'saving' : 'save')}</button>
+        </div>
+      </div>
+    </Modal>
+    <Modal
+      isOpen={resetIdentityOpen}
+      onClose={() => { if (!busy) setResetIdentityOpen(false); }}
+      onEscape={() => { if (!busy) setResetIdentityOpen(false); }}
+      overlayClassName="fixed inset-0 z-[60] modal-backdrop flex items-center justify-center p-4"
+      className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-modal"
+    >
+      <div role="dialog" aria-modal="true" aria-labelledby={`${id}-reset-identity-title`}>
+        <h3 id={`${id}-reset-identity-title`} className="text-base font-semibold text-foreground">
+          {t('remoteResetIdentityModalTitle')}
+        </h3>
+        <p className="mt-2.5 text-xs leading-5 text-secondary">
+          {t('remoteResetIdentityModalIntro')}
+        </p>
+        <ul className="mt-3 list-disc space-y-1.5 pl-4 text-xs leading-5 text-secondary">
+          <li>{t('remoteResetIdentityModalPointPreserve')}</li>
+          <li>{t('remoteResetIdentityModalPointSync')}</li>
+          <li>{t('remoteResetIdentityModalPointOldDevice')}</li>
+        </ul>
+        {displayedError && (
+          <p role="alert" className="mt-3 text-xs leading-5 text-red-600 dark:text-red-400">
+            {t(displayedError)}
+          </p>
+        )}
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setResetIdentityOpen(false)}
+            className={SETTINGS_ACTION_BUTTON_CLASS}
+          >
+            {t('cancel')}
+          </button>
+          <button
+            type="button"
+            disabled={busy || !canResetIdentity}
+            onClick={() => { void submit({ resetIdentity: true }, DeviceAction.ResetIdentity); }}
+            className={SETTINGS_PRIMARY_BUTTON_CLASS}
+          >
+            {t(busy && activeAction === DeviceAction.ResetIdentity ? 'remoteResettingIdentity' : 'remoteResetIdentityConfirm')}
+          </button>
         </div>
       </div>
     </Modal>

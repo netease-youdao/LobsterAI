@@ -12,9 +12,15 @@
  * bridge with the DSH `AbortSignal` so user cancellation aborts host work.
  */
 
+import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 
 import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
+import {
+  assertScheduleToolAllowedForCaller,
+  SCHEDULE_DELIVERY_TARGET_ENUM,
+  SCHEDULE_TOOL_NAME,
+} from './host-tools-helpers.mjs';
 import {
   callLobsterBridge,
   getHostState,
@@ -168,6 +174,11 @@ const BUILTIN_HOST_TOOL_SPECS = [
         taskId: { type: 'string', description: '任务 ID（update/toggle/delete 必填）。' },
         name: { type: 'string', description: '任务名称（create 必填）。' },
         prompt: { type: 'string', description: '触发时执行的指令（create 必填）。' },
+        deliveryTarget: {
+          type: 'string',
+          enum: [...SCHEDULE_DELIVERY_TARGET_ENUM],
+          description: '结果投递位置（可选）。在 IM 对话中创建任务省略时默认 current_chat（自动推送回当前 IM 对话/群）；若用户要求仅留在客户端不推送 IM，传 desktop。修改任务省略时保留原投递设置。',
+        },
         popoGroup: { type: 'string', description: '泡泡群定时消息的投递目标（create/update）。在该群中填 current，私聊中填用户指定的该机器人已知群号。' },
         popoAtUids: { type: 'array', items: { type: 'string' }, description: '定时消息要在泡泡群内真正 @ 的成员账号或数字 AppID。使用用户明确指定的对象，姓名不明确时请用户在群里 @ 对方。' },
         scheduleKind: {
@@ -207,6 +218,9 @@ function createBridgeTool(ctx, state, spec) {
     ...(spec.deferLoading === true ? { deferLoading: true } : {}),
     ...(spec.isConcurrencySafe === true ? { isConcurrencySafe: () => true } : {}),
     async execute(args, exec) {
+      if (toolName === SCHEDULE_TOOL_NAME) {
+        assertScheduleToolAllowedForCaller(exec.agent, delegationDepthOf);
+      }
       if (exec.host !== undefined && toolName === DELIVER_FILE_TOOL) {
         throw new Error('lobster_deliver_file only operates on files on this desktop machine.');
       }

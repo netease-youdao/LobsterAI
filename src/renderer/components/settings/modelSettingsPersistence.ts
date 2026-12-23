@@ -1,6 +1,10 @@
 import { ProviderName } from '@shared/providers';
 
-import { getProviderDisplayName } from '../../config';
+import {
+  extractProviderHost,
+  getProviderDisplayName,
+  isUnnamedCustomProvider,
+} from '../../config';
 import {
   getEffectiveApiFormat,
   getOpenClawProviderIdForConfig,
@@ -17,8 +21,13 @@ export interface AvailableModelEntry {
   name: string;
   provider?: string;
   providerKey?: string;
+  providerHost?: string;
+  isUnnamedCustomProvider?: boolean;
   openClawProviderId?: string;
   supportsImage?: boolean;
+  supportsThinking?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 export const normalizeProvidersForSettingsSave = (providers: ProvidersConfig): ProvidersConfig => (
@@ -59,14 +68,21 @@ export const buildAvailableModelsFromProviders = (
   Object.entries(normalizedProviders).forEach(([providerName, config]) => {
     if (config.enabled && config.models) {
       const openClawProviderId = getOpenClawProviderIdForConfig(providerName, config);
+      const providerHost = extractProviderHost(config.oauthBaseUrl || config.baseUrl);
+      const unnamedCustomProvider = isUnnamedCustomProvider(providerName, config);
       config.models.forEach((model) => {
         allModels.push({
           id: model.id,
           name: model.name,
           provider: getProviderDisplayName(providerName, config),
           providerKey: providerName,
+          ...(providerHost ? { providerHost } : {}),
+          ...(unnamedCustomProvider ? { isUnnamedCustomProvider: true } : {}),
           openClawProviderId,
           supportsImage: resolveModelSupportsImageForProvider(providerName, model),
+          ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+          ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+          ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
         });
       });
     }

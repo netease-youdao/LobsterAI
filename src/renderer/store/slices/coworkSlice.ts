@@ -44,6 +44,7 @@ import {
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
   type CoworkSessionSummary,
+  type SubagentSessionSummary,
 } from '../../types/cowork';
 import type { MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import { resetAccountSessionData } from '../accountSessionBoundary';
@@ -89,6 +90,8 @@ interface CoworkState {
   hasMoreSessions: boolean;
   currentSessionId: string | null;
   currentSession: CoworkSession | null;
+  /** Currently inspected cross-agent delegated run in full-width read-only/Lazy-Fork mode. */
+  activeDelegatedRun: SubagentSessionSummary | null;
   /** Target session selected during cross-agent navigation, used only to stabilize presentation. */
   sessionNavigationTargetId: string | null;
   draftPrompts: Record<string, string>;
@@ -182,6 +185,7 @@ const initialState: CoworkState = {
   hasMoreSessions: false,
   currentSessionId: null,
   currentSession: null,
+  activeDelegatedRun: null,
   sessionNavigationTargetId: null,
   draftPrompts: {},
   draftAttachments: {},
@@ -616,6 +620,9 @@ const coworkSlice = createSlice({
 
     setCurrentSession(state, action: PayloadAction<CoworkSession | null>) {
       state.sessionNavigationTargetId = null;
+      if (action.payload) {
+        state.activeDelegatedRun = null;
+      }
       const previousSessionId = state.currentSession?.id;
       const nextSessionId = action.payload?.id;
       if (previousSessionId && previousSessionId !== nextSessionId) {
@@ -652,6 +659,33 @@ const coworkSlice = createSlice({
           }
         }
         markSessionRead(state, action.payload.id);
+      }
+    },
+
+    setActiveDelegatedRun(state, action: PayloadAction<SubagentSessionSummary | null>) {
+      state.activeDelegatedRun = action.payload;
+      if (action.payload) {
+        state.sessionNavigationTargetId = null;
+        state.currentSession = null;
+        state.currentSessionId = null;
+      }
+    },
+
+    dismissDeletedDelegatedRun(state, action: PayloadAction<string>) {
+      if (state.activeDelegatedRun?.id === action.payload) {
+        state.activeDelegatedRun = null;
+      }
+    },
+
+    updateActiveDelegatedRun(
+      state,
+      action: PayloadAction<Partial<SubagentSessionSummary> & { id: string }>,
+    ) {
+      if (state.activeDelegatedRun?.id === action.payload.id) {
+        state.activeDelegatedRun = {
+          ...state.activeDelegatedRun,
+          ...action.payload,
+        };
       }
     },
 
@@ -813,6 +847,7 @@ const coworkSlice = createSlice({
     },
 
     addSession(state, action: PayloadAction<CoworkSession>) {
+      state.activeDelegatedRun = null;
       const summary = toSessionSummary(action.payload);
       state.sessions.unshift(summary);
       const previousSessionId = state.currentSession?.id;
@@ -1099,6 +1134,15 @@ const coworkSlice = createSlice({
         state.currentSession.parentSessionTitle = null;
         state.currentSession.parentSessionAgentId = null;
       }
+      if (state.activeDelegatedRun?.parentSessionId === deletedId) {
+        state.activeDelegatedRun = null;
+      }
+      if (state.activeDelegatedRun?.promotedSessionId === deletedId) {
+        state.activeDelegatedRun = {
+          ...state.activeDelegatedRun,
+          promotedSessionId: null,
+        };
+      }
       delete state.btwThreadsBySessionId[deletedId];
       delete state.planConfirmations[deletedId];
       delete state.steerDrafts[deletedId];
@@ -1121,6 +1165,14 @@ const coworkSlice = createSlice({
       if (state.currentSession?.parentSessionId && deletedIdSet.has(state.currentSession.parentSessionId)) {
         state.currentSession.parentSessionTitle = null;
         state.currentSession.parentSessionAgentId = null;
+      }
+      if (state.activeDelegatedRun && deletedIdSet.has(state.activeDelegatedRun.parentSessionId)) {
+        state.activeDelegatedRun = null;
+      } else if (state.activeDelegatedRun?.promotedSessionId && deletedIdSet.has(state.activeDelegatedRun.promotedSessionId)) {
+        state.activeDelegatedRun = {
+          ...state.activeDelegatedRun,
+          promotedSessionId: null,
+        };
       }
       for (const sessionId of action.payload) {
         delete state.btwThreadsBySessionId[sessionId];
@@ -1483,6 +1535,7 @@ const coworkSlice = createSlice({
 
     updateCurrentSessionRecoveryTokens(state, action: PayloadAction<{
       sessionId: string;
+      readOnlyHistory?: boolean;
       legacyContinuationToken?: string;
       historyRecoveryToken?: string;
     }>) {
@@ -1492,6 +1545,7 @@ const coworkSlice = createSlice({
         state.currentSession.legacyContinuationToken || state.currentSession.historyRecoveryToken,
       );
       const hasTokens = Boolean(legacyContinuationToken || historyRecoveryToken);
+      if (action.payload.readOnlyHistory !== undefined) state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
       state.currentSession.legacyContinuationToken = legacyContinuationToken;
       state.currentSession.historyRecoveryToken = historyRecoveryToken;
       // When previously-present recovery tokens clear, drop transient client-only
@@ -1581,6 +1635,7 @@ const coworkSlice = createSlice({
       }
       state.currentSessionId = null;
       state.currentSession = null;
+      state.activeDelegatedRun = null;
       state.sessionNavigationTargetId = action.payload?.sessionNavigationTargetId ?? null;
       state.isStreaming = false;
       state.remoteManaged = false;
@@ -1812,6 +1867,9 @@ export const {
   appendSessions,
   setCurrentSessionId,
   setCurrentSession,
+  setActiveDelegatedRun,
+  dismissDeletedDelegatedRun,
+  updateActiveDelegatedRun,
   finishSessionNavigation,
   setDraftPrompt,
   setHomeDraftDirectory,

@@ -13,6 +13,10 @@ import os.log
     @Published private(set) var offers: [IAPOffer] = []
     @Published private(set) var entitlements: IAPEntitlements?
     @Published private(set) var entitlementError: String?
+    @Published private(set) var refundReview: IAPRefundReview?
+    @Published private(set) var updatingRefund = false
+    @Published private(set) var refundError: String?
+    var refundSession: Int { generation }
     // Only an explicit purchase/restore owns busy. Passive refresh never owns checkout.
     @Published private(set) var busy = false
     @Published private(set) var refreshing = false
@@ -65,8 +69,8 @@ import os.log
             guard let feedback, feedback.id != oldValue?.id else { return }
             let outcome: String
             switch feedback.kind {
-            case .success: outcome = "active"
-            case .scheduledChange: outcome = "scheduled_change"
+            case .success, .employeeTrial: outcome = "active"
+            case .scheduledChange, .employeeRenewal: outcome = "scheduled_change"
             case .failure: outcome = "failed"
             case .subscriptionConflict, .preflightBlocked, .ownershipReviewRequired: outcome = "subscription_conflict"
             case .unconfirmed: outcome = "unconfirmed"
@@ -80,6 +84,11 @@ import os.log
     private var purchasePlanID: String?
     private var purchaseProductID: String?
     private var purchaseOriginalID: String?
+    private var purchaseFreeWeekEnd: Date?
+    private var purchaseEmployeeAction: IAPEmployeeAction?
+    private var purchaseEmployeeOffer: IAPMonthlyPromotion?
+    private var applyingToExistingSubscription = false
+    @Published private var employeeRenewal: IAPEmployeeRenewal?
     struct DeviceSubscription: Equatable {
         let originalID: String
         let productID: String
@@ -217,6 +226,9 @@ import os.log
         guard next != owner else { return }
         polls.values.forEach { $0.cancel() }; polls.removeAll(); receiptlessPolls.removeAll(); pollAttempts.removeAll(); pollingStarted.removeAll(); markers.removeAll()
         generation += 1
+        refundReview = nil
+        updatingRefund = false
+        refundError = nil
         updateRenewalCheck(nil)
         stopCatalogRecheck()
         stopPresentationRefresh()
@@ -245,6 +257,10 @@ import os.log
         restoreSubmissionConsent = []
         purchaseHistorySyncProductID = nil
         self.user = user
+        employeeRenewal = nil
+        purchaseEmployeeAction = nil
+        purchaseEmployeeOffer = nil
+        applyingToExistingSubscription = false
         unfinishedOwnedTransactions.removeAll()
         restoreRequiredTransactions = []
         owner = next
@@ -265,6 +281,7 @@ import os.log
         purchasePlanID = nil
         purchaseProductID = nil
         purchaseOriginalID = nil
+        purchaseFreeWeekEnd = nil
         purchaseDowngradeSource = nil
         purchaseConfirmationStarted = nil
         message = nil
@@ -384,6 +401,29 @@ import os.log
         }
     }
 
+    // Loading the review and handling individual credit adjustments never grant consent.
+    func updateRefund(_ change: IAPRefundChange? = nil, session: Int) async {
+        guard session == generation, let user, let owner, !updatingRefund else { return }
+        updatingRefund = true
+        refundError = nil
+        defer { if session == generation { updatingRefund = false } }
+        do {
+            let result = try await api.refundReview(change, user: user)
+            guard current(session, owner) else { return }
+            guard result.policyVersion == 1, (1...50).contains(result.capPercent),
+                  let revision = Int64(result.consentRevision), revision >= 0,
+                  revision > 0 || !result.allowed else { throw IAPError.invalidResponse }
+            if case let .consent(expected, _, _)? = change, revision == 0 || result.allowed != expected {
+                throw IAPError.invalidResponse
+            }
+            refundReview = result
+        } catch {
+            guard current(session, owner) else { return }
+            refundReview = nil
+            refundError = L10n.text(change == nil ? "iap.refund.load_error" : "iap.refund.save_error")
+        }
+    }
+
     func refresh(userInitiated: Bool = false) {
         if busy { refreshRequested = true; return }
         guard !refreshing, let user = user, let owner = owner, active else { return }
@@ -419,15 +459,133 @@ import os.log
         }
     }
 
+    // Once the membership is active the trial offer disappears, even before the success alert arrives.
+    var trialCheckoutComplete: Bool {
+        feedback?.kind == .success || entitlements?.membership.active == true
+    }
+
+    var trialOffer: IAPOffer? {
+        guard checkoutReady, entitlements?.membership.active == false, entitlementError == nil,
+              !membershipStatusStale, !hasUnresolvedPurchase, !supportBlocksPurchase else { return nil }
+        return offers.first { $0.offersStandardTrial }
+    }
+
+    #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+    // The preview never authorizes a purchase or synthesizes a StoreKit offer.
+    @Published private(set) var sandboxTrial: IAPProduct?
+
+    private func updateTrialPreview(_ catalog: IAPCatalog) {
+        sandboxTrial = catalog.products.first {
+            $0.introTrialEligible == true && $0.introTrialEntry == true && $0.introTrialDays == 7 &&
+            $0.introTrialCredits.flatMap(IAPDisplay.nonNegativeDecimal) == 1000 &&
+            $0.grantUpgrade == nil && $0.subscriptionChannelConflict == nil &&
+            ($0.purchasable || $0.unavailableReason == "product_unavailable")
+        }
+        if catalog.environment == "sandbox", let item = sandboxTrial,
+           let offer = offers.first(where: { $0.id == item.productId }) {
+            trace("trial_check server_purchasable=\(item.purchasable) cny_price=\(offer.store.hasCnyPrice) free_week=\(offer.store.freeWeek)")
+        }
+    }
+
+    func trialPreviewID(for account: LoginUser?) -> String? {
+        guard AppConfiguration.environment == .test, environment == "sandbox",
+              let account, owner == AppleIAPRecoveryStore.owner(account),
+              entitlements?.environment == "sandbox", entitlements?.membership.active == false,
+              entitlementError == nil, !membershipStatusStale, !hasUnresolvedPurchase,
+              !supportBlocksPurchase, !busy, let id = sandboxTrial?.productId,
+              let offer = offers.first(where: { $0.id == id && $0.trialEntry }),
+              !offer.purchasable, !offer.grantUpgrade, offer.subscriptionChannelConflict == nil,
+              offer.unavailableReason == "product_unavailable" || offer.unavailableReason == "cny_price_unavailable"
+        else { return nil }
+        return id
+    }
+    #endif
+
     func isCurrentPlan(_ id: String) -> Bool {
         guard let membership = entitlements?.membership, membership.active,
-              let planID = offers.first(where: { $0.id == id })?.planId else { return false }
+              let offer = offerForEvidence(id), let planID = offer.planId else { return false }
+        if offer.otherGroupOccupied { return false }
+        if offer.employeeRegularProduct != nil,
+           let active = membership.sources.first(where: { $0.active && $0.provider == "apple" })?.currentProductId {
+            return active == id
+        }
+        if let active = membership.sources.first(where: { $0.active && $0.provider == "apple" })?.currentProductId,
+           !membership.hasMultipleActiveApplePlans, offerForEvidence(active)?.grantUpgrade == true {
+            return active == id
+        }
         return membership.effectivePlanId == planID
+    }
+
+    private func employeeEvidence(_ id: String) -> IAPEmployeeRenewal? {
+        guard let renewal = employeeRenewal, renewal.productID == id, renewal.expiration > Date(),
+              let source = currentAppleSource(for: id), source.currentProductId == id,
+              source.autoRenew == true, source.renewalProductId == id,
+              source.originalTransactionId == renewal.originalID else { return nil }
+        return renewal
+    }
+
+    private func readEmployeeRenewal(_ id: String, owner: String, epoch: Int) async -> IAPEmployeeRenewal? {
+        guard let source = currentAppleSource(for: id), source.currentProductId == id,
+              source.autoRenew == true, source.renewalProductId == id,
+              let original = source.originalTransactionId, !original.isEmpty else { return nil }
+        let evidence = try? await store.employeeRenewal(productID: id, originalID: original, nextProductID: id)
+        guard current(epoch, owner), source == currentAppleSource(for: id) else { return nil }
+        return evidence
+    }
+
+    func canApplyEmployeeRenewal(_ id: String) -> Bool {
+        guard isCurrentPlan(id), entitlements?.membership.hasMultipleActiveApplePlans == false,
+              let offer = offers.first(where: { $0.id == id }), let promotion = offer.employeeOffer, offer.purchasable,
+              let source = currentAppleSource(for: id), source.state == "active", source.autoRenew == true,
+              let chain = source.originalTransactionId, !chain.isEmpty, source.planId == offer.planId,
+              source.currentProductId == id, source.renewalProductId == id else { return false }
+        // Re-check with StoreKit at checkout even if the passive read is missing or stale.
+        return employeeEvidence(id)?.canApply(promotion, currency: offer.store.currency) ?? true
+    }
+
+    func employeeRenewalNeedsManagement(_ id: String) -> Bool {
+        guard isCurrentPlan(id), let offer = offers.first(where: { $0.id == id }), offer.employeeOffer != nil,
+              offer.purchasable, currentAppleSource(for: id) != nil, scheduledSource(for: id) == nil else { return false }
+        return !canApplyEmployeeRenewal(id) && !employeeRenews(id)
+    }
+
+    func employeeRenews(_ id: String) -> Bool {
+        guard let plan = offerForEvidence(id), let promotion = plan.employeeOffer else { return false }
+        return employeeEvidence(id)?.confirms(promotion, currency: plan.store.currency) == true
+    }
+
+    func employeePriceEnding(_ id: String) -> Bool {
+        guard let plan = offerForEvidence(id), let promotion = plan.employeeOffer,
+              let evidence = employeeEvidence(id) else { return false }
+        return evidence.currentOfferID == promotion.id && evidence.canApply(promotion, currency: plan.store.currency)
+    }
+
+    func employeeTrialPending(_ id: String) -> Bool {
+        employeeEvidence(id)?.isTrial == true && canApplyEmployeeRenewal(id)
+    }
+
+    func startsTrial(_ offer: IAPOffer) -> Bool {
+        offer.introTrialEligible && offer.store.hasCnyPrice && offer.store.freeWeek && (entitlements?.membership.active != true ||
+            (offer.grantUpgrade && entitlements?.membership.sources.contains { $0.active && $0.provider == "apple" } == false))
+    }
+
+    func confirmEmployeeTrial(_ id: String) {
+        dismissFeedback()
+        guard purchaseEmployeeAction == .trial, purchaseProductID == id,
+              let offer = purchaseEmployeeOffer, offerForEvidence(id)?.employeeOffer == offer,
+              let evidence = employeeEvidence(id), evidence.isTrial, evidence.originalID == purchaseOriginalID,
+              canApplyEmployeeRenewal(id), canPurchase(id) else {
+            feedback = .unverifiedEmployeeRenewal()
+            refresh(userInitiated: true)
+            return
+        }
+        buy(id)
     }
 
     private func selectableForPurchase(_ id: String) -> Bool {
         checkoutStage == .idle && purchaseTransactionID == nil
-            && offers.contains(where: { $0.id == id && $0.purchasable }) && !isCurrentPlan(id) && !needsAppleManagement(for: id) && scheduledSource(for: id) == nil
+            && offers.contains(where: { $0.id == id && $0.purchasable })
+            && (!isCurrentPlan(id) || canApplyEmployeeRenewal(id)) && !needsAppleManagement(for: id) && scheduledSource(for: id) == nil
             && !isDowngradeAwaitingSchedule(id) && renewalCheck?.productID != id
     }
 
@@ -460,36 +618,46 @@ import os.log
 
     func checkoutTitleKey(for id: String) -> String {
         if !restoreInProgress, checkoutStage != .idle { return checkoutStage.titleKey }
+        if employeeRenews(id) { return "iap.employee.confirmed" }
         if scheduledSource(for: id) != nil { return "iap.change.next_renewal" }
-        if isCurrentPlan(id) { return "iap.purchase.subscribed" }
+        if isCurrentPlan(id) && !canApplyEmployeeRenewal(id) { return "iap.purchase.subscribed" }
         if renewalCheck?.productID == id { return "iap.change.check_renewal" }
         if isDowngradeAwaitingSchedule(id) { return "iap.change.check_schedule" }
         if needsCheckoutHistoryCheck(for: id) {
             return checkingStatus || refreshing ? "iap.preflight.checking" : "iap.preflight.check_history"
         }
         if purchaseHistorySyncProductID == id { return "iap.preflight.sync_action" }
+        if canApplyEmployeeRenewal(id) {
+            return employeePriceEnding(id) ? "iap.employee.extend" : "iap.employee.apply"
+        }
         guard currentAppleOffer(for: id) != nil else { return "purchase.action.subscribe" }
         return "iap.change.action"
+    }
+
+    private func offerForEvidence(_ productID: String) -> IAPOffer? {
+        offers.first { $0.id == productID }
     }
 
     private func currentAppleSource(for id: String) -> IAPEntitlements.Source? {
         guard let membership = entitlements?.membership, membership.active else { return nil }
         let sources = membership.sources.filter { $0.active && $0.provider == "apple" }
         guard membership.hasMultipleActiveApplePlans else {
+            // The gift remains the effective membership until Apple charges the first paid period.
+            if sources.count == 1, offerForEvidence(id)?.grantUpgrade == true { return sources.first }
             return sources.first { $0.planId == membership.effectivePlanId }
         }
-        guard let target = offers.first(where: { $0.id == id }) else { return nil }
+        guard let target = offerForEvidence(id) else { return nil }
         let local = deviceSubscriptions.filter { subscription in
-            subscription.expiry > Date() && offers.contains {
-                $0.id == subscription.productID && $0.store.subscriptionGroupID == target.store.subscriptionGroupID
-            }
+            subscription.expiry > Date() && offerForEvidence(subscription.productID)?.store.subscriptionGroupID == target.store.subscriptionGroupID
         }
         guard local.count == 1, let subscription = local.first,
-              let plan = offers.first(where: { $0.id == subscription.productID })?.planId else { return nil }
+              let plan = offerForEvidence(subscription.productID)?.planId else { return nil }
         return sources.first { $0.originalTransactionId == subscription.originalID && $0.planId == plan }
     }
 
     func needsAppleManagement(for id: String) -> Bool {
+        if offerForEvidence(id)?.otherGroupOccupied == true { return true }
+        if employeeRenewalNeedsManagement(id) { return true }
         guard let membership = entitlements?.membership, membership.hasMultipleActiveApplePlans,
               let plan = offers.first(where: { $0.id == id })?.planId else { return false }
         guard currentAppleSource(for: id) != nil else { return true }
@@ -497,11 +665,17 @@ import os.log
     }
 
     func currentAppleOffer(for id: String) -> IAPOffer? {
-        guard let plan = currentAppleSource(for: id)?.planId,
-              let current = offers.first(where: { $0.planId == plan }),
-              let target = offers.first(where: { $0.id == id }),
-              current.store.subscriptionGroupID == target.store.subscriptionGroupID else { return nil }
-        return current
+        guard let source = currentAppleSource(for: id), let plan = source.planId,
+              let target = offerForEvidence(id) else { return nil }
+        let active: IAPOffer?
+        if let productID = source.currentProductId {
+            active = offerForEvidence(productID)
+        } else {
+            active = offers.first { $0.planId == plan }
+        }
+        guard let active, active.planId == plan,
+              active.store.subscriptionGroupID == target.store.subscriptionGroupID else { return nil }
+        return active
     }
 
     func isDowngradeAwaitingSchedule(_ id: String) -> Bool {
@@ -531,42 +705,87 @@ import os.log
 
     func scheduledSource(for id: String, originalID: String? = nil) -> IAPEntitlements.Source? {
         guard let membership = entitlements?.membership, membership.active,
-              let planID = offers.first(where: { $0.id == id })?.planId else { return nil }
+              let planID = offerForEvidence(id)?.planId else { return nil }
         var chain = originalID
         if membership.hasMultipleActiveApplePlans {
             if chain == nil {
                 guard let local = currentAppleSource(for: id)?.originalTransactionId else { return nil }
                 chain = local
             }
-        } else if membership.effectivePlanId == planID { return nil }
+        }
         let matches = membership.sources.filter { $0.schedules(productID: id, planID: planID, originalID: chain) }
         return matches.count == 1 ? matches.first : nil
     }
 
     private func scheduledMessage(_ source: IAPEntitlements.Source, productID: String) -> String {
-        let target = offers.first(where: { $0.id == productID })?.title ?? L10n.text("iap.change.selected")
+        let offer = offerForEvidence(productID)
+        let target = offer?.title ?? L10n.text("iap.change.selected")
         if let raw = source.renewalDate, let date = IAPDisplay.date(raw) {
             return L10n.text("iap.change.scheduled_date", source.planName, target, date)
         }
         return L10n.text("iap.change.scheduled", source.planName, target)
     }
 
+    private func employeeScheduledMessage(_ id: String, price: String) -> String {
+        if let source = currentAppleSource(for: id),
+           let raw = source.renewalDate ?? source.currentPeriodEnd, let date = IAPDisplay.date(raw) {
+            return L10n.text("iap.employee.scheduled_date", date, price)
+        }
+        return L10n.text("iap.employee.scheduled", price)
+    }
+
+    func upgradePreview(for id: String) -> IAPEntitlements.Upgrade.Preview? {
+        guard !membershipStatusStale, entitlements?.environment == environment,
+              let current = currentAppleOffer(for: id), current.id != id,
+              let target = offers.first(where: { $0.id == id && $0.purchasable }),
+              !target.grantUpgrade, !startsTrial(target),
+              let upgrade = currentAppleSource(for: id)?.upgrade, upgrade.productId == current.id,
+              scheduledSource(for: id) == nil, !needsAppleManagement(for: id) else { return nil }
+        if let from = current.store.groupLevel, let to = target.store.groupLevel,
+           from > 0, to > 0, to >= from { return nil }
+        return upgrade.estimate(for: target)
+    }
+
     func checkoutExplanation(for id: String) -> String {
         if renewalCheck?.productID == id { return L10n.text("iap.change.renewal_syncing") }
         if let source = scheduledSource(for: id) { return scheduledMessage(source, productID: id) }
+        if employeeRenews(id), let offer = offerForEvidence(id) {
+            return employeeScheduledMessage(id, price: offer.displayPrice)
+        }
+        if canApplyEmployeeRenewal(id) {
+            if let source = currentAppleSource(for: id),
+               let raw = source.renewalDate ?? source.currentPeriodEnd, let date = IAPDisplay.date(raw) {
+                return L10n.text("iap.employee.switch_date", date)
+            }
+            return L10n.text("iap.employee.switch")
+        }
+        if let target = offerForEvidence(id), target.grantUpgrade, target.purchasable {
+            return L10n.text("iap.grant.replace")
+        }
         // Keep the upcoming change visible when the currently active plan is selected.
         if isCurrentPlan(id), let source = currentAppleSource(for: id),
            let productID = source.renewalProductId, scheduledSource(for: productID) != nil {
             return scheduledMessage(source, productID: productID)
         }
+        if isCurrentPlan(id), let message = currentAppleSource(for: id)?.upgrade?.settledMessage {
+            return message
+        }
         guard let current = currentAppleOffer(for: id), current.id != id,
               let target = offers.first(where: { $0.id == id }) else { return L10n.text("purchase.membership.subtitle") }
-        // Apple ranks determine timing, never display order, price, or server entitlementLevel.
+        // StoreKit levels are unavailable before iOS 16.4. Older systems can use the server's SKU list.
+        let adjustment = currentAppleSource(for: id)?.upgrade
+        let eligible = adjustment?.productId == current.id && adjustment?.targets.contains(id) == true
         if let from = current.store.groupLevel, let to = target.store.groupLevel, from > 0, to > 0 {
-            if to < from { return L10n.text("iap.change.upgrade_hint") }
             if to > from { return L10n.text("iap.change.downgrade_hint", current.title) }
+            if to == from { return L10n.text("iap.change.generic_hint") }
+        } else if !eligible {
+            return L10n.text("iap.change.generic_hint")
         }
-        return L10n.text("iap.change.generic_hint")
+        let timing = L10n.text("iap.change.upgrade_hint")
+        guard let preview = upgradePreview(for: id) else {
+            return adjustment == nil ? timing : timing + "\n" + L10n.text("iap.upgrade.unpriced")
+        }
+        return timing + "\n" + L10n.text(preview.adjustment < 0 ? "iap.upgrade.freeze_rule" : "iap.upgrade.credit_rule")
     }
 
     // A slow server must not produce an endless spinner, but expiration of this UI
@@ -599,6 +818,14 @@ import os.log
         let historical = recovery?.state.historicalChecks.values.filter { $0 == owner }.count ?? 0
         trace("checkout stage=\(checkoutStage.rawValue) busy=\(busy) refreshing=\(refreshing) ready=\(checkoutReady) restoring=\(restoreInProgress) unresolved=\(hasUnresolvedPurchase) agreement=\(agreement) purchasable=\(purchasable) current_plan=\(currentPlan) enabled=\(enabled) pending=\(pending) historical=\(historical)")
     }
+    func storefrontChanged() {
+        catalogRevision += 1
+        invalidateCheckoutPreparation()
+        offers = []
+        if busy || refreshing { refreshRequested = true }
+        else { refresh() }
+    }
+
     private func loadCatalog(_ user: LoginUser, _ owner: String, _ epoch: Int) async {
         guard await admitForegroundRead(owner, epoch, route: "products") else { return }
         stopCatalogRecheck()
@@ -609,10 +836,18 @@ import os.log
             let catalog = try await api.catalog(for: user)
             guard current(epoch, owner), catalogRevision == revision else { return }
             guard ["production", "sandbox"].contains(catalog.environment) else { throw IAPError.invalidResponse }
-            let products = try await store.products(ids: catalog.products.map(\.productId))
+            let products = try await store.products(ids: catalog.storeProductIDs)
             guard current(epoch, owner), catalogRevision == revision else { return }
             environment = catalog.environment
             offers = IAPOffer.intersect(catalog, products)
+            #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+            updateTrialPreview(catalog)
+            #endif
+            if let currentOffer = offers.first(where: { $0.employeeOffer != nil && isCurrentPlan($0.id) }) {
+                let snapshot = await readEmployeeRenewal(currentOffer.id, owner: owner, epoch: epoch)
+                guard current(epoch, owner), catalogRevision == revision else { return }
+                employeeRenewal = snapshot
+            } else { employeeRenewal = nil }
             schedulePresentationRefresh()
             let blocked = offers.filter { !$0.purchasable }
             let unavailable = blocked.filter { $0.unavailableReason == "product_unavailable" }.count
@@ -648,7 +883,7 @@ import os.log
             && purchaseTransactionID == nil && !inFlight.contains { $0.hasPrefix("\(generation)|") }
             && offers.contains {
                 !$0.purchasable && $0.unavailableReason == "product_unavailable"
-                    && !isCurrentPlan($0.id) && scheduledSource(for: $0.id) == nil
+                    && (!isCurrentPlan($0.id) || canApplyEmployeeRenewal($0.id)) && scheduledSource(for: $0.id) == nil
             }
     }
 
@@ -735,24 +970,30 @@ import os.log
     private func applyCatalogAvailability(_ catalog: IAPCatalog) {
         // Reuse already validated StoreKit products. Do not reload prices, reorder
         // cards, reconcile selection, refresh entitlements, or replay transactions.
-        let checked = IAPOffer.intersect(catalog, offers.map(\.store))
+        let checked = IAPOffer.intersect(catalog, offers.flatMap(\.storeProducts))
         var changed = false
         let updated = offers.map { offer -> IAPOffer in
-            let fresh = checked.first { $0.id == offer.id && $0.planId == offer.planId }
+            let fresh = checked.first { $0.matchesProduct(offer) }
             var value = offer
+            value.grantVersion = fresh?.grantVersion
+            value.purchaseCredits = fresh?.purchaseCredits
             value.purchasable = fresh?.purchasable ?? false
             value.unavailableReason = fresh?.unavailableReason ?? (fresh == nil ? "product_unavailable" : nil)
             value.subscriptionChannelConflict = fresh?.subscriptionChannelConflict
             if value.purchasable != offer.purchasable || value.unavailableReason != offer.unavailableReason
-                || value.subscriptionChannelConflict != offer.subscriptionChannelConflict { changed = true }
+                || value.subscriptionChannelConflict != offer.subscriptionChannelConflict
+                || value.grantVersion != offer.grantVersion || value.purchaseCredits != offer.purchaseCredits { changed = true }
             return value
         }
         if changed { offers = updated }
+        #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+        updateTrialPreview(catalog)
+        #endif
         trace("catalog_recheck_completed attempt=\(catalogRecheckAttempts) changed=\(changed)")
     }
 
-    func buy(_ id: String) {
-        buy(id, synchronizeHistory: false)
+    func buy(_ id: String, trial: Bool = false) {
+        buy(id, synchronizeHistory: false, trial: trial)
     }
 
     func invalidateCheckoutPreparation() {
@@ -760,24 +1001,44 @@ import os.log
         if purchaseHistorySyncProductID != nil { purchaseHistorySyncProductID = nil }
     }
 
-    func synchronizeHistoryAndBuy(_ id: String) {
+    func synchronizeHistoryAndBuy(_ id: String, trial: Bool = false) {
         guard purchaseHistorySyncProductID == id else { return }
-        buy(id, synchronizeHistory: true)
+        buy(id, synchronizeHistory: true, trial: trial)
     }
 
-    private func buy(_ id: String, synchronizeHistory: Bool) {
-        guard canPurchase(id), let offer = offers.first(where: { $0.id == id }), offer.purchasable,
+    private func buy(_ id: String, synchronizeHistory: Bool, trial: Bool) {
+        guard canPurchase(id),
+              let offer = offers.first(where: { $0.id == id }), offer.purchasable,
+              !trial || (offer.offersStandardTrial && startsTrial(offer)),
               let environment = environment else { return }
+        // StoreKit otherwise applies an eligible introductory week even on the paid plans page.
+        let introTrial: Bool? = offer.store.freeWeek ? trial : nil
+        let declineIntroTrial = introTrial == false && offer.introTrialEligible && !offer.grantUpgrade
         let inputRevision = checkoutInputRevision
-        run(purchasing: true) { user, owner, epoch in
+        let shownPreview = upgradePreview(for: id)
+        let switching = canApplyEmployeeRenewal(id) ? currentAppleSource(for: id) : nil
+        let action: IAPEmployeeAction? = offer.employeeOffer != nil ? (trial ? .trial : .redeem) : nil
+        // Only submit a displayed first-time selection. A saved choice on any device wins
+        // via the server revision check. A slow or unavailable consent service cannot delay StoreKit.
+        let submitInitialChoice = !updatingRefund && refundReview?.consentRevision == "0"
+        run(purchasing: true) { [self] user, owner, epoch in
             defer { if self.current(epoch, owner) { self.purchaseInProgress = false } }
             guard self.current(epoch, owner), self.checkoutInputRevision == inputRevision else { return }
+            if submitInitialChoice {
+                Task { [weak self] in
+                    guard let self, self.refundReview?.consentRevision == "0" else { return }
+                    await self.updateRefund(.consent(allowed: true, revision: "0"), session: epoch)
+                }
+            }
             self.feedback = nil
             self.entitlementFeedbackID = nil
             var analyticsFields: [RLogField: String] = [.operation: "buy", .productID: id, .storeEnvironment: environment]
             if let planID = offer.planId { analyticsFields[.planID] = planID }
             self.analyticsPurchase = AppAnalytics.begin(.purchase, analyticsFields)
             self.trace("purchase_started")
+            self.purchaseEmployeeAction = action
+            self.purchaseEmployeeOffer = offer.employeeOffer
+            self.applyingToExistingSubscription = switching != nil
             self.purchasePlanID = offer.planId
             self.purchaseProductID = id
             self.purchaseOriginalID = nil
@@ -843,15 +1104,88 @@ import os.log
                     self.trace(history.containsOnlyServerEvidence ? "preflight_server_evidence_requires_apple_sync" : "preflight_empty_history_requires_apple_sync")
                     return
                 }
+                // Usage on another device may have reduced the quote since checkout opened.
+                // Do this before creating an intent or starting the preflight validity window.
+                if let shownPreview {
+                    let catalog = try await self.api.catalog(for: user)
+                    guard preparationIsCurrent() else { return }
+                    guard catalog.environment == environment else {
+                        self.refreshRequested = true
+                        throw IAPPreflightIssue.changed
+                    }
+                    let products = try await self.store.products(ids: catalog.storeProductIDs)
+                    guard preparationIsCurrent() else { return }
+                    let refreshed = IAPOffer.intersect(catalog, products)
+                    guard refreshed.contains(where: { $0.purchasable && $0.matchesCheckout(offer) }) else {
+                        self.refreshRequested = true
+                        self.message = L10n.text("iap.upgrade.updated")
+                        return
+                    }
+                    let loaded = await self.loadEntitlements(user, owner, epoch)
+                    guard preparationIsCurrent() else { return }
+                    guard loaded == .loaded else {
+                        self.message = self.entitlementError ?? L10n.text("iap.error.network")
+                        return
+                    }
+                    guard let latest = self.upgradePreview(for: id),
+                          latest.transactionId == shownPreview.transactionId,
+                          latest.available >= shownPreview.available,
+                          self.offers.contains(where: { $0.matchesCheckout(offer) }) else {
+                        self.message = L10n.text("iap.upgrade.updated")
+                        return
+                    }
+                    guard history.generation == self.store.historyGeneration else { throw IAPPreflightIssue.changed }
+                }
                 guard recovery.state.intents[owner]?.key == previousIntent?.key,
                       recovery.state.intents[owner]?.awaitingApple == previousIntent?.awaitingApple,
                       !self.hasBlockingConfirmation(owner) else { throw IAPPreflightIssue.changed }
 
+                if offer.employeeOffer != nil {
+                    let active = history.diagnosticChains.filter { !$0.revokedOrUpgraded && ($0.expirationDate ?? .distantPast) > Date() }
+                    if let switching {
+                        guard active.count == 1, let chain = active.first,
+                              chain.originalID == switching.originalTransactionId, chain.productID == id else {
+                            throw IAPPreflightIssue.employeeAccount
+                        }
+                    } else if active.contains(where: { $0.productID == id }) || (action == .trial && !active.isEmpty) {
+                        self.refreshRequested = true
+                        throw IAPPreflightIssue.employeeAccount
+                    }
+                    if action == .redeem && history.history.signedTransactions.isEmpty {
+                        throw IAPPreflightIssue.employeeTrialRequired
+                    }
+                }
+                if shownPreview == nil {
+                    let fresh = try await self.store.products(ids: self.offers.flatMap(\.storeProducts).map(\.id))
+                    guard preparationIsCurrent() else { return }
+                    guard offer.storeProducts.allSatisfy(fresh.contains) else {
+                        self.refreshRequested = true
+                        throw IAPPreflightIssue.changed
+                    }
+                }
+                if let switching, let original = switching.originalTransactionId {
+                    do {
+                        let renewal = try await self.store.employeeRenewal(productID: id, originalID: original, nextProductID: id)
+                        guard preparationIsCurrent(), self.store.historyGeneration == history.generation else {
+                            throw IAPPreflightIssue.changed
+                        }
+                        self.employeeRenewal = renewal
+                        guard renewal.productID == id, renewal.originalID == original, renewal.expiration > Date(),
+                              let promotion = offer.employeeOffer, renewal.canApply(promotion, currency: offer.store.currency)
+                        else { throw IAPPreflightIssue.renewalChanged }
+                    } catch {
+                        if preparationIsCurrent() { self.refreshRequested = true }
+                        throw error
+                    }
+                }
                 let intent: AppleIAPRecoveryStore.Intent
-                if let previousIntent, previousIntent.product == id, !previousIntent.awaitingApple {
+                if let previousIntent, previousIntent.product == id, previousIntent.employeeOffer == action,
+                   previousIntent.grantVersion == offer.grantVersion, previousIntent.introTrial == introTrial,
+                   !previousIntent.awaitingApple {
                     intent = previousIntent
                 } else {
-                    intent = .init(product: id, key: UUID(), awaitingApple: false)
+                    intent = .init(product: id, key: UUID(), awaitingApple: false, employeeOffer: action,
+                                   grantVersion: offer.grantVersion, introTrial: introTrial)
                     if previousIntent?.awaitingApple != true {
                         try recovery.change { $0.intents[owner] = intent }
                     }
@@ -859,16 +1193,21 @@ import os.log
                 let expectedIntent = recovery.state.intents[owner]
                 let context: IAPPurchaseContext
                 let eligibilityDeadline: TimeInterval
+                let promotion: IAPSignedPromotion?
                 do {
                     let preflightStarted = ProcessInfo.processInfo.systemUptime
-                    let result = try await self.api.preflight(product: id, key: intent.key, history: history.history, user: user)
+                    let result = try await self.api.preflight(product: id, key: intent.key, history: history.history,
+                                                              user: user, employeeOffer: action, grantUpgrade: offer.grantVersion,
+                                                              introTrial: introTrial, declineIntroTrial: declineIntroTrial)
                     guard self.checkoutInputRevision == inputRevision else { throw CancellationError() }
                     guard self.current(epoch, owner), requestRevision == AppConfiguration.requestRevision,
                           !synchronizeHistory || self.purchaseHistorySyncProductID == id else { return }
                     self.trace("preflight_decision allowed=\(result.eligibility.allowed) reason=\(DiagnosticLog.artifactField(result.eligibility.reason)) next_action=\(DiagnosticLog.artifactField(result.eligibility.nextAction))")
                     guard self.environment == environment,
-                          self.offers.contains(where: { $0.id == id && $0.purchasable && $0.store.subscriptionGroupID == offer.store.subscriptionGroupID }),
-                          !self.isCurrentPlan(id), !self.needsAppleManagement(for: id), self.scheduledSource(for: id) == nil, !self.isDowngradeAwaitingSchedule(id),
+                          self.offers.contains(where: { $0.purchasable && $0.matchesCheckout(offer) }),
+                          (switching != nil) == self.isCurrentPlan(id),
+                          switching == nil || (self.canApplyEmployeeRenewal(id) && switching == self.currentAppleSource(for: id)),
+                          !self.needsAppleManagement(for: id), self.scheduledSource(for: id) == nil, !self.isDowngradeAwaitingSchedule(id),
                           self.renewalCheck?.productID != id,
                           recovery.state.intents[owner]?.key == expectedIntent?.key,
                           recovery.state.intents[owner]?.awaitingApple == expectedIntent?.awaitingApple,
@@ -877,6 +1216,8 @@ import os.log
                     let validated = try result.contextForPurchase(product: id, environment: environment,
                                                                   elapsed: ProcessInfo.processInfo.systemUptime - preflightStarted)
                     context = validated.context
+                    try context.validateIntroTrial(introTrial)
+                    promotion = try context.signedPromotion(action: action, expectedID: offer.employeeOffer?.id)
                     eligibilityDeadline = preflightStarted + validated.validFor
                 } catch {
                     guard self.current(epoch, owner) else { return }
@@ -895,6 +1236,7 @@ import os.log
                         rejected = self.checkoutInputRevision != inputRevision
                     }
                     guard rejected else { throw error }
+                    if offer.isEmployee || offer.store.freeWeek { self.refreshRequested = true }
                     var cleared = false
                     try recovery.change {
                         if $0.intents[owner]?.key == intent.key && $0.intents[owner]?.awaitingApple == false {
@@ -933,8 +1275,9 @@ import os.log
                 submittedToApple = true
                 let result: IAPStorePurchase
                 do {
-                    result = try await self.store.purchase(id: id, token: context.appAccountToken,
-                                                           historyGeneration: history.generation, eligibilityDeadline: eligibilityDeadline)
+                    result = try await self.store.purchase(quote: offer.store, token: context.appAccountToken,
+                                                           historyGeneration: history.generation, eligibilityDeadline: eligibilityDeadline,
+                                                           promotion: promotion, introEligibilityJws: context.introEligibilityJws)
                 } catch let failure as IAPStoreRequestFailure {
                     guard self.current(epoch, owner) else { return }
                     try recovery.change {
@@ -947,7 +1290,8 @@ import os.log
                     self.trace("apple_request_failed purchase_result_received=false")
                     throw failure.underlying
                 } catch let issue as IAPPreflightIssue {
-                    // History changed before Apple's sheet opened; no payment was attempted.
+                    // The quote changed before submission, or Apple explicitly rejected the offer.
+                    if self.current(epoch, owner), offer.isEmployee { self.refreshRequested = true }
                     if recovery.state.intents[owner]?.key == intent.key {
                         try recovery.change { $0.intents.removeValue(forKey: owner) }
                     }
@@ -998,6 +1342,9 @@ import os.log
                     let chainRef = transaction.originalID.map { self.correlation("chain:" + $0) } ?? "unknown"
                     self.trace("apple_success ref=\(self.correlation(transaction.id)) chain_ref=\(chainRef) requested_plan_present=\(offer.planId != nil) returned_product_matches=\(transaction.productID == id)")
                     self.purchaseOriginalID = transaction.originalID
+                    // StoreKit eligibility disappears on refresh. Keep the verified result for this purchase only.
+                    self.purchaseFreeWeekEnd = offer.introTrialEligible && offer.store.freeWeek && !offer.grantUpgrade && transaction.isFreeTrial
+                        && transaction.productID == id && !transaction.revokedOrUpgraded ? transaction.expirationDate : nil
                     self.purchaseTransactionID = transaction.id
                     self.beginConfirmationWait(transaction.id, owner: owner, epoch: epoch)
                     await self.process(transaction, user: user, owner: owner, epoch: epoch, manual: false, context: context.contextId)
@@ -1018,6 +1365,12 @@ import os.log
                     try recovery.change { $0.intents.removeValue(forKey: owner) }
                     if self.current(epoch, owner) {
                         self.message = nil
+                        if switching != nil {
+                            // Cancelling the offer sheet does not cancel Apple's existing auto-renewal.
+                            self.feedback = .init(kind: .unconfirmed, message: L10n.text("iap.employee.cancelled"),
+                                                  canManageApple: true)
+                            self.refreshRequested = true
+                        }
                         self.trace("purchase_cancelled")
                         os_log("IAP purchase cancelled by user", log: AppLog.network, type: .info)
                     }
@@ -1033,8 +1386,14 @@ import os.log
                     // look like a new payment awaiting confirmation.
                     if let issue = error as? IAPPreflightIssue {
                         self.trace("preflight_blocked reason=\(issue) apple_started=false pending_confirmation=\(unresolved)")
-                        self.feedback = IAPPurchaseFeedback(kind: issue == .reviewRequired ? .ownershipReviewRequired : .preflightBlocked,
-                                                            message: issue.localizedDescription)
+                        if issue == .otherGroup {
+                            self.refreshRequested = true
+                            self.feedback = IAPPurchaseFeedback(kind: .subscriptionConflict, message: issue.localizedDescription,
+                                                                canManageApple: true)
+                        } else {
+                            self.feedback = IAPPurchaseFeedback(kind: issue == .reviewRequired ? .ownershipReviewRequired : .preflightBlocked,
+                                                                message: issue.localizedDescription)
+                        }
                     } else if !unresolved, case IAPError.ownership = error {
                         self.feedback = IAPPurchaseFeedback(kind: .preflightBlocked, message: error.localizedDescription)
                     } else if !unresolved, case let IAPError.subscriptionConflict(conflict, _) = error {
@@ -1063,7 +1422,8 @@ import os.log
     /// transaction checkpoint to query, so it needs Apple synchronization first.
     /// Processing confirmations keep their lightweight recheck behavior. Unknown
     /// ownership needs fresh Apple evidence, including after a sandbox history reset.
-    func restoreFromUserAction() {
+    func restoreFromUserAction(onResult: ((IAPPurchaseFeedback) -> Void)? = nil) {
+        guard !busy else { return }
         let failedRequest = owner.flatMap { recovery?.state.intents[$0] }.map {
             $0.awaitingApple && $0.requestFailed == true && $0.approvalPending != true
         } ?? false
@@ -1071,7 +1431,12 @@ import os.log
         let awaitingApple = owner.flatMap { recovery?.state.intents[$0] }?.awaitingApple == true
         let synchronize = !hasUnresolvedPurchase || restoreRequired || needsSupport || awaitingApple || failedRequest
         trace("user_restore apple_sync=\(synchronize) failed_request=\(failedRequest)")
-        restore(synchronizeWithApple: synchronize)
+        restore(synchronizeWithApple: synchronize, onResult: onResult)
+        if !restoreInProgress, let onResult {
+            // run() can decline the request before it starts, e.g. after logout or throttling.
+            let key = user == nil || owner == nil ? "iap.error.login" : "iap.error.rate"
+            finishRestore(IAPPurchaseFeedback(kind: .restoreFailure, message: L10n.text(key)), onResult: onResult)
+        }
     }
 
     var canCheckStatus: Bool {
@@ -1106,9 +1471,20 @@ import os.log
         }
     }
 
-    func restore(synchronizeWithApple: Bool = true) {
+    // Billing presents its own result. Do not leave it queued for the next checkout.
+    private func finishRestore(_ result: IAPPurchaseFeedback?, onResult: ((IAPPurchaseFeedback) -> Void)?) {
+        if let onResult {
+            message = nil
+            onResult(result ?? IAPPurchaseFeedback(kind: .restoreResult, message: L10n.text("iap.restore.pending")))
+        } else {
+            message = result == nil ? L10n.text("iap.restore.pending") : nil
+            feedback = result
+        }
+    }
+
+    func restore(synchronizeWithApple: Bool = true, onResult: ((IAPPurchaseFeedback) -> Void)? = nil) {
         run(purchasing: false) { user, owner, epoch in
-            self.feedback = nil
+            if onResult == nil { self.feedback = nil }
             let analytics = AppAnalytics.begin(.purchase, [.operation: "restore"])
             self.trace("restore_started apple_sync=\(synchronizeWithApple) unresolved=\(self.hasUnresolvedPurchase)")
             defer { if self.current(epoch, owner) { self.restoreInProgress = false } }
@@ -1191,18 +1567,16 @@ import os.log
                     self.accountRefreshRevision += 1
                 }
                 self.updateCheckoutReadiness(loaded, recovered)
-                self.message = (result == "deferred" || result == "unconfirmed") && completion == nil
-                    ? L10n.text("iap.restore.pending") : nil
-                self.feedback = completion
+                self.finishRestore(completion, onResult: onResult)
                 analytics.record(stage: "end", outcome: result)
                 self.trace("restore_completed result=\(result) pending=\(self.recovery?.state.pending.values.filter { $0 == owner }.count ?? 0)")
                 os_log("IAP restore completed; result=%{public}@", log: AppLog.network, type: .info, result)
             } catch {
                 if self.current(epoch, owner), !(error is CancellationError) {
-                    self.present(error)
+                    self.present(error, notify: false)
                     analytics.record(stage: "end", outcome: "failed", fields: [.reasonCode: AppAnalytics.reason(error)])
-                    self.feedback = IAPPurchaseFeedback(kind: .restoreFailure, message: L10n.text("iap.restore.failed"))
-                    self.message = nil
+                    self.finishRestore(IAPPurchaseFeedback(kind: .restoreFailure, message: L10n.text("iap.restore.failed")),
+                                       onResult: onResult)
                 }
             }
         }
@@ -1343,7 +1717,7 @@ import os.log
               !recovery.state.needsSupport.values.contains(owner),
               let entitlements = entitlements, entitlements.environment == environment,
               entitlements.membership.active,
-              let offer = offers.first(where: { $0.id == intent.product }),
+              let offer = offerForEvidence(intent.product),
               let planID = offer.planId else { return }
         let matched = manualRestoreEvidence.contains { transaction in
             guard let originalID = transaction.originalID, !originalID.isEmpty,
@@ -1352,6 +1726,7 @@ import os.log
                 guard source.provider == "apple", source.active,
                       source.originalTransactionId == originalID else { return false }
                 let activePurchase = transaction.productID == intent.product && source.planId == planID
+                    && (source.currentProductId == intent.product || (!offer.isEmployee && source.currentProductId == nil))
                 return activePurchase || source.schedules(productID: intent.product, planID: planID, originalID: originalID)
             }
         }
@@ -1726,8 +2101,8 @@ import os.log
                 }
                 if let transaction = work.transaction, let intent = recovery.state.intents[owner] {
                     trace("restore_intent_match product_matches=\(intent.product == transaction.productID) purchase_after_intent=\(transaction.purchaseDate >= intent.createdAt) approval_pending=\(intent.approvalPending == true)")
-                    let requested = offers.first { $0.id == intent.product }
-                    let returned = offers.first { $0.id == transaction.productID }
+                    let requested = offerForEvidence(intent.product)
+                    let returned = offerForEvidence(transaction.productID)
                     let sources = entitlements?.membership.sources ?? []
                     trace("restore_product_comparison requested_level=\(requested?.store.groupLevel ?? -1) returned_level=\(returned?.store.groupLevel ?? -1) same_group=\(requested != nil && returned != nil && requested?.store.subscriptionGroupID == returned?.store.subscriptionGroupID) purchase_delta_s=\(Int(transaction.purchaseDate.timeIntervalSince(intent.createdAt))) active_requested=\(sources.contains { $0.provider == "apple" && $0.active && $0.planId != nil && $0.planId == requested?.planId }) renewal_requested=\(sources.contains { $0.provider == "apple" && $0.active && $0.renewalProductId == intent.product }) chain_matched=\(sources.contains { $0.provider == "apple" && $0.originalTransactionId != nil && $0.originalTransactionId == transaction.originalID })")
 
@@ -1749,9 +2124,13 @@ import os.log
                 // Batch recovery refreshes once after scanning all transactions.
                 if refreshReadModels || purchaseTransactionID == work.id {
                     let loaded = await loadEntitlements(user, owner, epoch)
+                    // Show the second confirmation only after trial eligibility and the ordinary
+                    // product are refreshed, so a fast tap cannot re-open the trial sheet.
+                    let reloadFirst = purchaseTransactionID == work.id && purchaseEmployeeAction == .trial
+                    if reloadFirst { await loadCatalog(user, owner, epoch) }
                     await completePurchaseFeedback(result, transactionID: work.id,
                                                    user: user, owner: owner, epoch: epoch, loaded: loaded)
-                    await loadCatalog(user, owner, epoch)
+                    if !reloadFirst { await loadCatalog(user, owner, epoch) }
                     // purchase() can also return while the listener is refreshing the
                     // catalog, after its first opportunity to deliver purchase feedback.
                     // Reuse this verified result, without a second sync or finish.
@@ -2021,13 +2400,51 @@ import os.log
         let previous = entitlements?.membership
         let outcome = await loadEntitlements(user, owner, epoch)
         guard outcome == .loaded, current(epoch, owner), let membership = entitlements?.membership,
-              previous?.active != membership.active || previous?.effectivePlanId != membership.effectivePlanId else { return outcome }
+              previous?.active != membership.active || previous?.effectivePlanId != membership.effectivePlanId
+                || previous?.sources.map({ $0.currentProductId }) != membership.sources.map({ $0.currentProductId }) else { return outcome }
         accountRefreshRevision += 1
         // Purchasability can change along with the active plan. Use the catalog read
         // so a checkout opened before expiry can also offer resubscription afterward.
         if !busy && !refreshing { await loadCatalog(user, owner, epoch) }
         return outcome
     }
+    private func readEmployeeRenewalForChange(_ source: IAPEntitlements.Source, productID: String) async -> IAPEmployeeRenewal? {
+        guard let currentID = source.currentProductId, let original = source.originalTransactionId,
+              original == purchaseOriginalID, source.renewalProductId == productID else { return nil }
+        return try? await store.employeeRenewal(productID: currentID, originalID: original, nextProductID: productID)
+    }
+
+    private func employeeFeedback(for productID: String, offer: IAPMonthlyPromotion,
+                                  status: IAPEmployeeRenewal?, details: String) -> IAPPurchaseFeedback {
+        guard let source = currentAppleSource(for: productID),
+              source.originalTransactionId == purchaseOriginalID,
+              let status, status.originalID == source.originalTransactionId,
+              status.productID == productID, status.expiration > Date(),
+              let plan = offerForEvidence(productID), plan.employeeOffer == offer else {
+            return .unverifiedEmployeeRenewal()
+        }
+        if !applyingToExistingSubscription && purchaseEmployeeAction == .redeem {
+            // A lapsed subscriber pays now. A future discount alone cannot prove this payment.
+            guard status.applied(offer, currency: plan.store.currency) else {
+                return .init(kind: .unconfirmed, message: L10n.text("iap.employee.charge_unverified"), canManageApple: true)
+            }
+            let next = status.confirms(offer, currency: plan.store.currency)
+                ? L10n.text("iap.employee.active", offer.displayPrice, plan.store.displayPrice)
+                : L10n.text("iap.employee.unverified")
+            return .init(kind: .success, message: details + "\n" + next)
+        }
+        if status.confirms(offer, currency: plan.store.currency) {
+            return .init(kind: .employeeRenewal, message: employeeScheduledMessage(productID, price: offer.displayPrice))
+        }
+        if purchaseEmployeeAction == .trial, status.isTrial, status.canApply(offer, currency: plan.store.currency) {
+            return .init(kind: .employeeTrial,
+                         message: L10n.text("iap.employee.trial_confirm", offer.displayPrice, plan.store.displayPrice),
+                         trialProductID: productID)
+        }
+        // A successful sheet may return the old transaction while the signed renewal is propagating.
+        return .unverifiedEmployeeRenewal()
+    }
+
     private func completePurchaseFeedback(_ result: IAPSyncResult, transactionID: String,
                                           user: LoginUser, owner: String, epoch: Int,
                                           loaded: ReadOutcome) async {
@@ -2035,19 +2452,57 @@ import os.log
         if ["granted", "already_granted"].contains(result.fulfillment ?? "") {
             let confirmed = await confirmPurchasedPlan(user, owner, epoch, initiallyLoaded: loaded)
             guard current(epoch, owner), purchaseTransactionID == transactionID else { return }
-            if case .active = confirmed, let membership = entitlements?.membership, let planID = purchasePlanID {
-                var details = membership.sources.first(where: { $0.provider == "apple" && $0.active && $0.planId == planID })?.planName
-                    ?? membership.effectivePlanName ?? L10n.text("iap.membership.active")
-                if let raw = membership.sources.first(where: { $0.active && $0.planId == planID })?.entitlementExpiresAt,
-                   let date = IAPDisplay.date(raw) { details += "\n" + L10n.text("iap.membership.valid_until", date) }
-                feedback = IAPPurchaseFeedback(kind: .success, message: details)
-                if let started = purchaseConfirmationStarted {
-                    trace("purchase_success_ready wait_ms=\(IAPDiagnostics.elapsed(since: started))")
+            if case .active(let source) = confirmed, let membership = entitlements?.membership {
+                var details = source?.planName ?? membership.effectivePlanName ?? L10n.text("iap.membership.active")
+                let sandbox = result.environment == "sandbox"
+                var trialID: String?
+                if let raw = source?.entitlementExpiresAt, let date = IAPDisplay.date(raw, includeSeconds: sandbox) {
+                    if let trialEnd = purchaseFreeWeekEnd, trialEnd > Date(), let end = IAPPurchaseContext.date(raw),
+                       abs(end.timeIntervalSince(trialEnd)) < 1, purchaseEmployeeOffer == nil {
+                        trialID = purchaseProductID
+                        details += " · " + L10n.text("trial.hero.credits")
+                        details += "\n" + L10n.text(sandbox ? "trial.success.sandbox_until" : "trial.success.until", date)
+                    } else {
+                        details += "\n" + L10n.text(sandbox ? "iap.membership.sandbox_until" : "iap.membership.valid_until", date)
+                    }
                 }
-                os_log("IAP purchase success confirmed by fresh entitlements", log: AppLog.network, type: .info)
+                if let settled = membership.sources.first(where: {
+                    $0.active && $0.provider == "apple" && $0.upgrade?.transactionId == transactionID
+                })?.upgrade?.settledMessage {
+                    details += "\n" + settled
+                }
+                if let offer = purchaseEmployeeOffer, let productID = purchaseProductID {
+                    let snapshot = await readEmployeeRenewal(productID, owner: owner, epoch: epoch)
+                    guard current(epoch, owner), purchaseTransactionID == transactionID else { return }
+                    employeeRenewal = snapshot
+                    feedback = employeeFeedback(for: productID, offer: offer, status: snapshot, details: details)
+                } else {
+                    feedback = IAPPurchaseFeedback(kind: .success, message: details, trialProductID: trialID)
+                }
+                if feedback?.confirmsPurchase == true {
+                    if let started = purchaseConfirmationStarted {
+                        trace("purchase_success_ready wait_ms=\(IAPDiagnostics.elapsed(since: started))")
+                    }
+                    os_log("IAP purchase success confirmed by fresh entitlements", log: AppLog.network, type: .info)
+                } else {
+                    trace("purchase_change_unconfirmed reason=renewal_offer_not_matched")
+                }
             } else if case .scheduled(let source) = confirmed, let productID = purchaseProductID {
-                feedback = IAPPurchaseFeedback(kind: .scheduledChange, message: scheduledMessage(source, productID: productID))
-                trace("purchase_change_ready outcome=next_renewal wait_ms=\(purchaseConfirmationStarted.map { IAPDiagnostics.elapsed(since: $0) } ?? 0)")
+                if let offer = purchaseEmployeeOffer {
+                    let snapshot = await readEmployeeRenewalForChange(source, productID: productID)
+                    guard current(epoch, owner), purchaseTransactionID == transactionID else { return }
+                    if let plan = offerForEvidence(productID), plan.employeeOffer == offer,
+                       snapshot?.confirms(offer, currency: plan.store.currency) == true {
+                        feedback = .init(kind: .scheduledChange, message: scheduledMessage(source, productID: productID))
+                    } else {
+                        feedback = .unverifiedEmployeeRenewal()
+                    }
+                } else {
+                    feedback = IAPPurchaseFeedback(kind: .scheduledChange, message: scheduledMessage(source, productID: productID))
+                }
+                if feedback?.confirmsPurchase == true {
+                    trace("purchase_change_ready outcome=next_renewal wait_ms=\(purchaseConfirmationStarted.map { IAPDiagnostics.elapsed(since: $0) } ?? 0)")
+                }
             } else {
                 trace("purchase_change_unconfirmed reason=entitlements_not_matched")
                 rememberEntitlementRefresh(transactionID: transactionID, owner: owner, environment: result.environment)
@@ -2056,12 +2511,14 @@ import os.log
                     analyticsPurchase = nil
                 } else {
                     entitlementFeedbackID = transactionID
-                    feedback = IAPPurchaseFeedback(kind: .unconfirmed, message: L10n.text("iap.purchase.unconfirmed"))
+                    feedback = purchaseEmployeeOffer != nil ? .unverifiedEmployeeRenewal() :
+                        IAPPurchaseFeedback(kind: .unconfirmed, message: L10n.text("iap.purchase.unconfirmed"))
                 }
             }
         }
         if current(epoch, owner), purchaseTransactionID == transactionID {
             purchaseTransactionID = nil
+            purchaseFreeWeekEnd = nil
             purchaseConfirmationStarted = nil
             confirmationWait?.cancel()
             confirmationWait = nil
@@ -2071,7 +2528,7 @@ import os.log
     }
 
     private enum PurchaseResolution {
-        case active, scheduled(IAPEntitlements.Source), unconfirmed
+        case active(IAPEntitlements.Source?), scheduled(IAPEntitlements.Source), unconfirmed
         var confirmed: Bool {
             if case .unconfirmed = self { return false }
             return true
@@ -2080,13 +2537,19 @@ import os.log
 
     private func entitlementResolution(planID: String, productID: String, originalID: String?) -> PurchaseResolution {
         guard let membership = entitlements?.membership, membership.active else { return .unconfirmed }
-        if membership.hasMultipleActiveApplePlans && originalID == nil { return .unconfirmed }
-        let activeSource = membership.sources.contains {
-            $0.provider == "apple" && $0.active && $0.planId == planID
-                && (originalID == nil || $0.originalTransactionId == originalID || ($0.originalTransactionId == nil && !membership.hasMultipleActiveApplePlans))
-        }
-        if activeSource || (originalID == nil && membership.effectivePlanId == planID) { return .active }
+        let employee = offerForEvidence(productID)?.isEmployee == true || (purchaseProductID == productID && purchaseEmployeeAction != nil)
+        if (membership.hasMultipleActiveApplePlans || employee) && (originalID ?? "").isEmpty { return .unconfirmed }
         if let source = scheduledSource(for: productID, originalID: originalID) { return .scheduled(source) }
+        let sources = membership.sources.filter { $0.provider == "apple" && $0.active && $0.planId == planID }
+        // Old clients can fall back to the plan when no signed promotion is involved.
+        let legacy = !employee && sources.allSatisfy { $0.currentProductId == nil }
+        let activeSource = sources.first {
+            (legacy || $0.currentProductId == productID)
+                && (originalID == nil || $0.originalTransactionId == originalID || (legacy && $0.originalTransactionId == nil && !membership.hasMultipleActiveApplePlans))
+        }
+        if activeSource != nil || (legacy && originalID == nil && membership.effectivePlanId == planID) {
+            return .active(activeSource)
+        }
         return .unconfirmed
     }
 

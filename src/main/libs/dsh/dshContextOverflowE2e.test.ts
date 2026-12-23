@@ -850,7 +850,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(failed.turnEndReason?.kind).toBe('error');
     expect(failed.compactionEvents.filter(e => e.type === 'compaction/end')).toHaveLength(1);
     const calls = callsByCoworkSession.get(cwId) ?? [];
-    expect(calls.filter(c => c.isCompaction)).toHaveLength(2);
+    expect(calls.filter(c => c.isCompaction).map(c => c.maxTokens)).toEqual([2_048, 2_048]);
 
     truncate = false;
     const next = await runPromptTurn(manager!, sid, 'Continue again', 'req-len-3', 3);
@@ -1396,7 +1396,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
   }, 40_000);
 
   const customSession = 'cw-output-custom';
-  async function syncOutputModels(model: string, maxTokens?: number) {
+  async function syncOutputModels(model: string, maxTokens?: number, contextWindow = 400_000) {
     onTestFinished(async () => { await manager!.syncProviders(buildProvidersPayload()); });
     await manager!.syncProviders(buildDshProvidersPayload({
       modelAuthProxyUrl: origin,
@@ -1410,7 +1410,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
         [OpenClawProviderId.LobsteraiServer]: {
           authType: 'lobster_plan', apiFormat: 'openai',
           models: [{
-            id: model, maxTokens, contextWindow: 400_000, supportsThinking: true,
+            id: model, maxTokens, contextWindow, supportsThinking: true,
             contextWindows: [{ id: '1m', contextWindow: 1_000_000 }],
             requestCapabilities: [LobsterAIRequestCapability.OptionsV1],
             thinkingConfig: {
@@ -1426,6 +1426,39 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       },
     }));
   }
+
+  test.each([
+    [400_000, undefined, 32_768, 65_536],
+    [400_000, 65_536, 65_536, 65_536],
+    [400_000, 196_608, 196_608, 65_536],
+    [400_000, 12_288, 12_288, 12_288],
+    [65_536, 65_536, 32_768, 16_384],
+  ] as const)('plan output and summary retry limits for window %i and server cap %s', async (
+    window, cap, ordinary, summary,
+  ) => {
+    const model = 'kimi-1218-preview';
+    await syncOutputModels(model, cap, window);
+    const coworkSessionId = `cw-cap-${window}-${cap}`;
+    let summaries = 0;
+    const sid = await createBoundSession({
+      coworkSessionId, provider: OpenClawProviderId.LobsteraiServer, model,
+      responder: (call, res) => {
+        const truncated = call.isCompaction && ++summaries === 1;
+        sendSse(res, {
+          model, promptTokens: 2_000, finishReason: truncated ? 'length' : 'stop',
+          text: call.isCompaction ? 'Short checkpoint' : 'Previous answer '.repeat(200),
+        });
+      },
+    });
+    const turn = await runPromptTurn(manager!, sid, 'Summarize this task. '.repeat(200), coworkSessionId);
+    expect(turn.turnEndReason?.kind).toBe('completed');
+    await manager!.getClient().executeCommand({ agentId: sid, line: '/compact' });
+    const calls = callsByCoworkSession.get(coworkSessionId)!;
+    expect(calls.map(call => [call.isCompaction, call.maxTokens])).toEqual([
+      [false, ordinary], [true, summary], [true, summary],
+    ]);
+    expect(calls.every(call => call.maxTokensField === 'max_completion_tokens')).toBe(true);
+  }, 40_000);
 
   test.each([
     ['deepseek-flash', ModelThinkingLevel.High, 'reasoning', undefined],
@@ -1601,6 +1634,36 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     const lastInput = calls.at(-1)!.messages.filter(message => message.role === 'user').at(-1);
     expect(extractMessageText(lastInput?.content)).toContain(nextPrompt);
   }, 40_000);
+
+  test.each([
+    ['invalid_api_key', 'authentication_error', 'AUTH'],
+    ['content_filter', 'invalid_request_error', 'CONTENT_REFUSED'],
+    ['insufficient_quota', 'insufficient_quota', 'QUOTA'],
+    ['incomplete_response', 'server_error', null],
+  ] as const)('keeps HTTP 200 SSE error %s through the real SDK and retry policy', async (code, type, terminalCode) => {
+    let attempts = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: `cw-stream-${code}`, provider: OpenClawProviderId.LobsteraiServer, model: 'deepseek-flash',
+      responder: (call, res) => {
+        if (++attempts > 1) {
+          sendSse(res, { model: call.model, text: 'Recovered.', promptTokens: 500 });
+          return;
+        }
+        // Identical text forces the adapter to distinguish errors by code/type.
+        const error = { code, type, message: 'The model failed to generate a complete response. Please retry.' };
+        const choices = [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }];
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ model: call.model, choices })}\n\n`);
+        res.end(`data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`);
+      },
+    });
+    const result = await runPromptTurn(manager!, sid, 'Check stream failure', `stream-${code}`);
+    expect(attempts).toBe(terminalCode ? 1 : 2);
+    expect(result.turnEndReason).toMatchObject(terminalCode
+      ? { kind: 'error', error: { code: terminalCode } }
+      : { kind: 'completed' });
+    expect(result.assistantTexts).toEqual(terminalCode ? [] : ['Recovered.']);
+  }, 30_000);
 
   test('malformed tool arguments retry at most three times without executing or blocking the next turn', async () => {
     const coworkSessionId = 'cw-invalid-tool-arguments';

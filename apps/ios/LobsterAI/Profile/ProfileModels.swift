@@ -4,6 +4,7 @@ struct ProfileContent {
     let navigationTitle: String
     let identity: ProfileIdentity
     let creditsBalance: String?
+    var team: TeamContext? = nil
 
     static let empty = ProfileContent(
         navigationTitle: "",
@@ -55,5 +56,50 @@ enum ProfileDocument: Equatable {
               let url = URL(string: value), let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else { return nil }
         return url
+    }
+}
+
+struct TeamContext: Decodable {
+    struct Permissions: Decodable { let manageEnterprise: Bool }
+    struct Quota: Decodable {
+        let remaining: Decimal
+        let limit: Decimal
+    }
+
+    let identity: TeamIdentity
+    let permissions: Permissions
+    let memberQuota: Quota
+
+    private enum CodingKeys: CodingKey { case permissions, memberQuota }
+
+    init(from decoder: Decoder) throws {
+        identity = try TeamIdentity(from: decoder)
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        permissions = try values.decode(Permissions.self, forKey: .permissions)
+        memberQuota = try values.decode(Quota.self, forKey: .memberQuota)
+    }
+
+    var canManage: Bool { permissions.manageEnterprise && identity.isAdministrator }
+
+    enum Destination { case console, usage }
+
+    func portalURL(_ destination: Destination) -> URL? {
+        let path: String
+        switch destination {
+        case .console:
+            guard canManage else { return nil }
+            path = "console/\(identity.id)/overview"
+        case .usage:
+            path = "profile/\(identity.id)"
+        }
+        let host = AppConfiguration.environment == .production
+            ? "lobsterai.youdao.com" : Bundle.main.object(forInfoDictionaryKey: "LobsterTestPortalHost") as? String
+        guard let host, !host.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = "/portal"
+        components.fragment = "/enterprise/" + path
+        return components.url
     }
 }

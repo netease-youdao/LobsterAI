@@ -2,6 +2,7 @@
 import { type ActivityStep, editTools, stepSummary, transientStep } from './ActivitySteps.ts';
 import type { Artifact } from './Artifacts';
 import { type DesktopRun, terminalRunStatuses } from './DesktopRunPresentation.ts';
+import { generatedImageNames, isImageDeliveryNotice, replacesImagePlaceholder, withoutImageMediaLines } from './GeneratedImagePresentation.ts';
 import type { ModelChange } from './SessionModelSelection';
 import type { ContentPointer } from './ShareReplyContent';
 
@@ -152,8 +153,35 @@ function footerOwner(group: ToolMessage[]): number {
   return owner;
 }
 
+const decisionStatuses = ['waiting_user', 'waiting_approval'];
+const liveRunStatuses = ['starting', 'queued', 'running'];
+
 function requiresAction(row:TimelinePart):boolean {
-  return ['waiting_user','waiting_approval'].includes(row.call?.state?.status ?? '');
+  return decisionStatuses.includes(row.call?.state?.status ?? '');
+}
+
+function pendingDecision(runId: string | undefined, states: ToolState[]): boolean {
+  return !!runId && states.some(tool => tool.runId === runId && decisionStatuses.includes(tool.status ?? ''));
+}
+
+export function waitingForDesktopReply(runId: string, messages: ToolMessage[], rows: TimelinePart[], states: ToolState[]): boolean {
+  if (!runId || pendingDecision(runId, states)) return false;
+  // A streamed message may exist before its first text block is visible.
+  return !rows.some(row => {
+    if (row.showActivity) return true;
+    const message = messages[row.source];
+    return !row.reference && message?.runId === runId && (message.role === 'assistant' || requiresAction(row));
+  });
+}
+
+export function desktopActivityLabel(row: TimelinePart, language: string): string {
+  if (row.thought !== undefined || row.plainText === '') return '正在思考';
+  if (row.call?.active) {
+    if (toolName(row.call) === 'ask_user_question') return '正在准备提问';
+    return callTitle(row.call, language);
+  }
+  if (row.call || row.notice || row.artifacts || row.attachment || row.unsupported) return '正在处理';
+  return '正在生成回复';
 }
 
 function transientCall(call:ToolCall):boolean {
@@ -170,7 +198,7 @@ export function activityIconName(names:string[]):string {
   return names[0];
 }
 
-const runningToolStatuses = ['pending','queued','starting','running','waiting_user','waiting_approval'];
+const runningToolStatuses = ['pending', ...liveRunStatuses, ...decisionStatuses];
 
 export function failedTool(call:ToolCall):boolean {
   return ['failed','cancelled'].includes(call.state?.status ?? '') ||
@@ -291,17 +319,30 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
   messages.forEach((m,index) => {
     if (m.role === 'user' && (lastUser < 0 || later(order(m,index),order(messages[lastUser],lastUser)))) { lastUser = index; }
   });
-  const seenFiles = new Set<string>();
+  const files = new Map<string, Artifact>();
   let fileRow: TimelinePart | undefined = undefined;
   let replyText = '';
   let start = 0;
   let rowStart = 0;
   const finishFiles = (end: number): void => {
-    if (fileRow?.artifacts) {
+    if (fileRow) {
+      fileRow.artifacts = Array.from(files.values());
       const names = fileRow.artifacts.map(file => file.name || '').filter(name => !!name);
-      for (let i=rowStart;i<rows.length;i++) {
-        if (messages[rows[i].source]?.role==='assistant') rows[i].displayedFileNames = names;
+      const images = generatedImageNames(fileRow.artifacts);
+      // Notices can precede publication by several messages. Clean only the completed group of rows.
+      for (let i = rows.length - 1; i >= rowStart; i--) {
+        const row = rows[i];
+        const role = messages[row.source].role;
+        if (role === 'assistant') row.displayedFileNames = names;
+        if (!images.size || role === 'user' || row.pending) continue;
+        if (row.notice && isImageDeliveryNotice(row.notice, images)) {
+          rows.splice(i, 1);
+        } else if (row.text && role === 'assistant') {
+          row.text = withoutImageMediaLines(row.text, images);
+          if (!row.text.trim() && !row.showActivity) rows.splice(i, 1);
+        }
       }
+      files.clear();
     }
     const group = messages.slice(start,end);
     const matchesRun = !!run?.id && group.some(m => m.role !== 'user' && m.runId === run.id);
@@ -316,9 +357,9 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       call.active = running && (expanded === undefined || active);
     });
     if (expanded) {
-      // Activity rows already show their own live state.
+      // Keep the progress indicator on the last visible step, including gaps between streamed messages.
       const last = rows[rows.length-1];
-      if (active && last?.showActivity && last.text === '' && !last.pending &&
+      if (active && last?.showActivity && last.plainText === '' && !last.pending &&
           rows.slice(rowStart).some(row => row.call || row.thought !== undefined)) rows.pop();
       if (!active) foldProcess(rows,rowStart,group,start,expanded,translate,current && matchesRun && hasTerminalNotice);
       groupActivity(rows,rowStart,active,expanded,translate,language);
@@ -326,8 +367,13 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
     if (fileRow) { fileRow.text = replyText; rows.push(fileRow); }
     const owner = active ? -1 : footerOwner(group);
     if (owner >= 0 && rows.length) { rows[rows.length-1].footerSource = start + owner; }
+    const live = active && end === messages.length && (!run?.status || liveRunStatuses.includes(run.status)) &&
+      !pendingDecision(run?.id ?? currentRun, states) && !rows.slice(rowStart).some(requiresAction);
     for (let i = rowStart; i < rows.length; i++) {
-      if (messages[rows[i].source]?.role !== 'user') rows[i].responseStart = start;
+      const row = rows[i];
+      if (messages[row.source]?.role === 'user') continue;
+      row.responseStart = start;
+      if (expanded) row.showActivity = live && i === rows.length-1 && row.errorText === undefined;
     }
     rowStart = rows.length;
     start = end;
@@ -338,16 +384,19 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
   messages.forEach((message: ToolMessage, source: number) => {
     if (message.type === 'reference') {
       finishFiles(source);
-      seenFiles.clear(); currentRun = undefined;
+      currentRun = undefined;
       rows.push({key:'message:'+message.messageId+':reference:'+message.revision,source,reference:true,showActivity:false});
       start = source+1; rowStart = rows.length;
       return;
     }
     const blocks = message.blocks ?? [];
     if (message.role === 'user' || (currentRun && message.runId && message.runId !== currentRun)) {
-      finishFiles(source); seenFiles.clear(); currentRun = undefined;
+      finishFiles(source); currentRun = undefined;
     }
     if (message.runId) { currentRun = message.runId; }
+    // Older desktop versions sent raw tool output in the preview.
+    const desktopOnly = message.contentState === 'desktop_only';
+    if (message.role === 'tool' && (desktopOnly || blocks.length === 0)) { return; }
     if (message.role === 'assistant') {
       replyText += '\n' + (message.text || blocks.filter((b: ToolBlock) => b.type === 'text' || b.type === 'markdown').map((b: ToolBlock) => b.text ?? '').join('\n'));
     }
@@ -356,7 +405,7 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
     const streaming = message.status === 'streaming' && source >= lastUser && !run?.awaitingInput &&
       (!run?.id || !message.runId || message.runId === run.id) && !terminalRunStatuses.includes(run?.status || '');
     const base = 'message:' + message.messageId;
-    if (message.role !== 'user' && message.contentState === 'desktop_only') {
+    if (message.role !== 'user' && desktopOnly) {
       const body = message.text?.trim() ? message.text : blocks.map(b => b.text ?? '').filter(Boolean).join('\n');
       rows.push({key:base + ':desktop',source,showActivity:streaming,desktopOnly:true,
         plainText:message.preview?.trim() ? message.preview : body.trim() ? body : translate('暂无可显示的内容'),desktopHint:translate('完整内容请在电脑查看')});
@@ -429,22 +478,18 @@ export function timelineParts(messages: ToolMessage[], states: ToolState[], expa
       rows.push({key:base + ':body',source,text:message.text,showActivity:false});
     }
     if (hasFiles) {
-      const fresh: Artifact[] = [];
       blocks.forEach((b: ToolBlock, i: number) => {
         if (b.type !== 'artifact') { return; }
         const id = b.artifactId || b.blockId || base + ':' + i;
-        if (!seenFiles.has(id)) { fresh.push(b); seenFiles.add(id); }
-      });
-      if (fresh.length) {
-        if (fileRow) {
-          fileRow.artifacts = (fileRow.artifacts ?? []).concat(fresh);
-        } else {
-          fileRow = { key: base + ':files', source: source, artifacts: fresh, showActivity: false };
-
+        const previous = files.get(id);
+        // Keep the first position but prefer the published block over a promoted placeholder.
+        if (!previous || replacesImagePlaceholder(previous, b)) {
+          files.set(id, b);
         }
-      }
+      });
+      if (!fileRow) fileRow = { key: base + ':files', source, showActivity: false };
     }
-    if (streaming && message.role === 'assistant' && source === messages.length-1) {
+    if (!expanded && streaming && message.role === 'assistant' && source === messages.length-1) {
       if (rows.length && rows[rows.length - 1].source === source && rows[rows.length - 1].errorText === undefined && !rows[rows.length - 1].unsupported && !rows[rows.length - 1].notice && !rows[rows.length - 1].attachment && !rows[rows.length - 1].call && rows[rows.length - 1].thought === undefined) {
         rows[rows.length - 1].showActivity = true;
       } else {

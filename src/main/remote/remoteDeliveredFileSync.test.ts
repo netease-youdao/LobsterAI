@@ -6,10 +6,11 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { LibraryRelationKind } from '../../shared/library/constants';
 import type { LibraryArtifactCandidate } from '../../shared/library/types';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { RemoteFilePolicy } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { initializeLibraryTables } from '../library/libraryMigrations';
+import { REMOTE_DELIVERY_BASELINE_BUDGET_MS } from './remoteDeliveredFiles';
 import { RemoteDeliveredFileSync } from './remoteDeliveredFileSync';
 import type { RemoteFileSnapshot } from './remoteFileSnapshots';
 import { RemoteStore } from './remoteStore';
@@ -30,7 +31,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function fixture() {
+function fixture(baselineBudgetMs = 10_000) {
   const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'delivered-files-test-'));
   disposables.push(() => fs.rmSync(directory, { recursive: true, force: true }));
   const workspace = path.join(directory, 'workspace');
@@ -77,7 +78,7 @@ function fixture() {
     events.push('record');
     return true;
   });
-  const sync = new RemoteDeliveredFileSync({ store, cacheRoot, access, recordArtifact });
+  const sync = new RemoteDeliveredFileSync({ store, cacheRoot, access, recordArtifact, baselineBudgetMs });
   const accept = vi.fn((_sessionId: string, _messageId: string, _runId: string, _filePath: string, _snapshot: RemoteFileSnapshot) => {
     events.push('accept');
     return true;
@@ -248,6 +249,23 @@ describe('delivered files require live preparation and current successful-run ev
     expect(f.accept.mock.calls.map(call => call[3])).toEqual(turns === 8 ? [deck] : []);
   });
 
+  test.each([RemoteRunStatus.Failed, RemoteRunStatus.Interrupted, RemoteRunStatus.Cancelled])(
+    'does not recover a write whose only failure signal is status=%s', async status => {
+      const f = fixture();
+      await f.prepare();
+      f.write('draft');
+      f.message('call', 'tool_use', '', { toolName: 'write', toolUseId: 'w', toolInput: { file_path: f.source, content: 'draft' } });
+      f.message('result', 'tool_result', '', { toolUseId: 'w', isFinal: true, status });
+      f.store.updateRun('s', RemoteRunStatus.Cancelled);
+      await f.collect();
+      f.store.beginRun('s', 'next');
+      await f.prepare();
+      f.message('reply', 'assistant', '[report](report.md)', { remoteRunId: 'next' });
+      f.store.updateRun('s', RemoteRunStatus.Succeeded);
+      await f.collect();
+      expect(f.accept).not.toHaveBeenCalled();
+    });
+
   test('a damaged previous run cannot interrupt ordinary current-run deliveries', async () => {
     const f = fixture();
     await f.prepare();
@@ -300,7 +318,7 @@ describe('delivered files require live preparation and current successful-run ev
   });
 
   test('optional preparation never waits for a stuck directory scan or publishes unverified output', async () => {
-    const f = fixture();
+    const f = fixture(REMOTE_DELIVERY_BASELINE_BUDGET_MS);
     vi.spyOn(fs.promises,'lstat').mockImplementation(() => new Promise<fs.Stats>(() => {}));
     f.sync.startPreparation('s',[f.workspace,f.desktop],owner,() => true);
     // The engine can immediately finish its run even though optional directory IO never returns.
@@ -309,6 +327,33 @@ describe('delivered files require live preparation and current successful-run ev
     await new Promise(resolve => setTimeout(resolve,100));
     await f.collect(); expect(f.accept).not.toHaveBeenCalled();
   });
+
+  test.each(['index.html', 'report.md', 'wrong target', 'cancelled', 'unchanged', 'changed result'])(
+    'rechecks an edit of an existing nested delivery (%s)', async scenario => {
+      const f = fixture(), folder = path.join(f.workspace, 'output');
+      const name = scenario === 'index.html' ? scenario : 'report.md';
+      const file = path.join(folder, name);
+      fs.mkdirSync(folder);
+      f.write('draft', file);
+      const baseline = Math.ceil(fs.statSync(file).mtimeMs) + 1;
+      await f.prepare(baseline);
+      const target = scenario === 'wrong target' ? 'other.md' : name;
+      f.message('call', 'tool_use', '', { toolName: 'edit', toolUseId: 'e',
+        toolInput: { file_path: path.join('output', target), old_string: 'draft', new_string: 'final' } });
+      if (scenario !== 'unchanged') {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        f.write('final', file);
+      }
+      f.message('result', 'tool_result', '', { toolUseId: 'e', isFinal: true, isCancelled: scenario === 'cancelled' });
+      f.finish({ withoutTools: true, linkedPath: file });
+      if (scenario === 'changed result') f.recordArtifact.mockImplementationOnce(async () => {
+        f.store.transaction(() => { f.db.prepare("UPDATE cowork_messages SET metadata='{}' WHERE id='result'").run(); });
+        return true;
+      });
+      await f.collect({ ...policy, features: { ...policy.features, htmlPreviewBundle: true },
+        types: [...policy.types, { ...policy.types[0], extensions: ['html'] }] });
+      expect(f.accept).toHaveBeenCalledTimes(scenario === name ? 1 : 0);
+    });
 
   test.each([true, false])('continued website requires the exact bytes written by this run (matches=%s)', async matches => {
     const f = fixture(), folder = path.join(f.workspace, 'site'), entry = path.join(folder, 'index.html');

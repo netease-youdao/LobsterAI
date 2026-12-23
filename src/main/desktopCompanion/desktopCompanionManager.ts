@@ -1538,6 +1538,7 @@ export class DesktopCompanionManager {
     });
     handle(DesktopCompanionIpc.ContextMenu, () => this.showContextMenu());
     handle(DesktopCompanionIpc.StageCommand, value => this.stage.handleCommand(value as DesktopCompanionStageCommand));
+    handle(DesktopCompanionIpc.GetSelection, () => this.selection.currentSelection);
     handle(DesktopCompanionIpc.SelectionCommand, value => this.selection.handleCommand(value as DesktopCompanionSelectionCommand));
     handle(DesktopCompanionIpc.QuickAnswerStart, (value, sender) => this.quickAnswer.start(sender, value as CompanionQuickAnswerRequest, this.analyticsSource(sender.id)));
     handle(DesktopCompanionIpc.QuickAnswerAbort, value => { if (typeof value === 'string') this.quickAnswer.abort(value); });

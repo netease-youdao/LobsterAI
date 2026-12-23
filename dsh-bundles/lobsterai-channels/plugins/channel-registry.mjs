@@ -39,6 +39,35 @@ export function instanceKey(platform, instanceId) {
   return `${platform}:${instanceId}`;
 }
 
+// A queued config sync can outlive its Cordis mount. It must neither start
+// new drivers nor report an intentional cancellation as a connection failure.
+function disposedSyncResult() {
+  return {
+    supportedPlatforms: [...RETAINED_IM_PLATFORMS],
+    disposed: true,
+    started: [], stopped: [], errors: [], statuses: [],
+  };
+}
+
+// stop() aborts the driver's HTTP client. Let already accepted sends read
+// their response first, within the host's two-second shutdown budget.
+const SEND_DRAIN_TIMEOUT_MS = 400;
+
+async function stopAfterSends({ driver, pendingSends }) {
+  if (pendingSends?.size) {
+    let timer;
+    try {
+      await Promise.race([
+        Promise.allSettled(pendingSends),
+        new Promise(resolve => { timer = setTimeout(resolve, SEND_DRAIN_TIMEOUT_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  await driver.stop();
+}
+
 /**
  * Resolve a running IM channel instance entry from `instances` map:
  * 1. Exact `${platform}:${instanceId}` match.
@@ -118,8 +147,10 @@ export class ChannelManager {
   constructor(options) {
     this.ctx = options.ctx;
     this.bridgeNotify = options.bridgeNotify;
-    /** @type {Map<string, { driver: import('./drivers/base-driver.mjs').BaseChannelDriver, configHash: string, agentId: string, cwd?: string }>} */
+    /** @type {Map<string, { driver: import('./drivers/base-driver.mjs').BaseChannelDriver, configHash: string, agentId: string, cwd?: string, pendingSends?: Set<Promise<unknown>> }>} */
     this.instances = new Map();
+    this.stopping = new Set();
+    this.disposal = null;
     /** @type {Map<string, string>} mapping `${platform}:${instanceId}:${chatId}` -> dshSessionId */
     this.chatSessions = new Map();
   }
@@ -131,6 +162,17 @@ export class ChannelManager {
     }));
   }
 
+  isConnected(platform, instanceId = 'default') {
+    return this.instances.get(instanceKey(platform, instanceId))?.driver.getStatus().state === 'connected';
+  }
+
+  stopDriver(driver) {
+    const stopped = driver.stop().catch(() => {});
+    this.stopping.add(stopped);
+    void stopped.then(() => this.stopping.delete(stopped));
+    return stopped;
+  }
+
   /**
    * Reconcile running IM channel instances against the desired list from
    * LobsterAI's SQLite `im_config`.
@@ -138,6 +180,7 @@ export class ChannelManager {
    * @param {Array<{ platform: string, instanceId: string, enabled?: boolean, agentId?: string, cwd?: string, config: Record<string, unknown> }>} desiredList
    */
   async syncInstances(desiredList) {
+    if (this.disposal) return disposedSyncResult();
     const desiredKeys = new Set();
     const started = [];
     const errors = [];
@@ -167,8 +210,9 @@ export class ChannelManager {
         continue;
       }
       if (existing) {
-        await existing.driver.stop().catch(() => {});
         this.instances.delete(key);
+        await this.stopDriver(existing.driver);
+        if (this.disposal) return disposedSyncResult();
       }
 
       const agentId = String(item.agentId || 'main');
@@ -176,6 +220,10 @@ export class ChannelManager {
         instanceId,
         config: item.config || {},
         logStartup: (message) => this.ctx.logger?.info?.(message),
+        log: {
+          info: (message) => this.ctx.logger?.info?.(message),
+          warn: (message) => (this.ctx.logger?.warn ? this.ctx.logger.warn(message) : console.warn(message)),
+        },
         requestPairing: (senderId) => this.bridgeNotify?.({ type: 'popoPairing', instanceId, senderId }),
         onInbound: (msg) => this.handleInbound(msg, agentId, item.cwd),
         onStatus: (status) => {
@@ -204,7 +252,7 @@ export class ChannelManager {
       if (desiredKeys.has(key)) continue;
       this.instances.delete(key);
       stopped.push(key);
-      stopTasks.push(entry.driver.stop().catch(() => {}));
+      stopTasks.push(this.stopDriver(entry.driver));
     }
 
     const startResults = await Promise.allSettled([
@@ -226,6 +274,7 @@ export class ChannelManager {
       }),
     ]);
 
+    if (this.disposal) return disposedSyncResult();
     for (const settled of startResults) {
       if (settled.status !== 'fulfilled' || !settled.value) continue;
       if (settled.value.ok) {
@@ -254,11 +303,18 @@ export class ChannelManager {
       throw new Error('Invalid file or unsupported file delivery channel');
     }
     const target = { chatId: String(chatId), replyContext };
-    const receipt = file
-      ? await entry.driver.sendFile({ ...target, file })
-      : await entry.driver.sendMessage({ ...target, text: String(text || '') });
-    entry.driver.markOutbound();
-    return receipt;
+    const sending = file
+      ? entry.driver.sendFile({ ...target, file })
+      : entry.driver.sendMessage({ ...target, text: String(text || '') });
+    entry.pendingSends ??= new Set();
+    entry.pendingSends.add(sending);
+    try {
+      const receipt = await sending;
+      entry.driver.markOutbound();
+      return receipt;
+    } finally {
+      entry.pendingSends.delete(sending);
+    }
   }
 
   async replyFeedback(request) {
@@ -369,10 +425,16 @@ export class ChannelManager {
     }
   }
 
-  async dispose() {
-    for (const entry of this.instances.values()) {
-      await entry.driver.stop().catch(() => {});
-    }
+  dispose() {
+    if (this.disposal) return this.disposal;
+    const active = [...this.instances.values()];
     this.instances.clear();
+    // Abort handshakes immediately and share one receipt window across bots.
+    // Also join stops already in flight when a settings sync was interrupted.
+    this.disposal = Promise.allSettled([
+      ...this.stopping,
+      ...active.map(stopAfterSends),
+    ]).then(() => {});
+    return this.disposal;
   }
 }

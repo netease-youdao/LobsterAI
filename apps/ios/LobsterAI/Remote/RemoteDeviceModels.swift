@@ -552,10 +552,18 @@ enum RemoteDesktopPresentationState: Equatable {
 struct RemoteDeviceListItem: Identifiable {
     let device: RemoteDesktopDevice
     let state: RemoteDesktopPresentationState
+    let isActive: Bool
+
+    init(device: RemoteDesktopDevice, state: RemoteDesktopPresentationState, activeDeviceID: String? = nil) {
+        self.device = device
+        self.state = state
+        self.isActive = device.hasReadAccess && device.deviceId == activeDeviceID
+    }
 
     var id: String { device.id }
 
     private var sortRank: Int {
+        if isActive { return -1 }
         switch state {
         case .available, .syncing, .stale, .syncError:
             return device.isAvailableForHomeTask ? 0 : 1

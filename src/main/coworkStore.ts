@@ -124,6 +124,7 @@ import { RemoteStore } from './remote/remoteStore';
 import { remoteDiagnosticLog } from './remote/remoteSyncLog';
 import { captureRemoteTelemetry } from './remote/remoteTelemetry';
 import { foldScheduledSessions, UNFOLDED_SCHEDULED_SESSION_SQL } from './scheduledTask/foldScheduledSessions';
+import { deleteSubagentHistoryForSessions } from './subagentHistoryCleanup';
 
 const VISIBLE_COWORK_SESSION_SQL = `${VISIBLE_SUBAGENT_SESSION_SQL} AND ${UNFOLDED_SCHEDULED_SESSION_SQL}`;
 
@@ -2073,12 +2074,7 @@ export class CoworkStore {
       this.db.prepare(`DELETE FROM ${table} WHERE session_id IN (${placeholders})`).run(...ids);
     }
     this.db.prepare(`DELETE FROM cowork_messages WHERE session_id IN (${placeholders})`).run(...ids);
-    const hasSubagentBindingsTable = Boolean(
-      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dsh_subagent_agent_bindings'").get(),
-    );
-    if (hasSubagentBindingsTable) {
-      this.db.prepare(`DELETE FROM dsh_subagent_agent_bindings WHERE root_cowork_session_id IN (${placeholders})`).run(...ids);
-    }
+    deleteSubagentHistoryForSessions(this.db, ids);
     const hasScheduledArchivesTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_scheduled_session_archives'").get(),
     );
@@ -3035,6 +3031,7 @@ export class CoworkStore {
           sequence,
         );
 
+      this.remote.hintLiveSession(sessionId);
       this.remote.afterCommit(() => telemetry?.emit(message.metadata?.isFinal === true ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, {
         messageId: id, writeKind: 'insert', persistOutcome: 'committed', phase: 'local_commit',
       }));
@@ -3376,6 +3373,7 @@ export class CoworkStore {
     `,
       )
       .run(...values);
+    if (result.changes > 0) this.remote.hintLiveSession(sessionId);
     if (result.changes > 0 && telemetry) this.remote.afterCommit(() => telemetry?.emit(updates.metadata?.isFinal === true
       ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, { writeKind: 'update', persistOutcome: 'committed', phase: 'local_commit' }));
     }); } catch (error) {

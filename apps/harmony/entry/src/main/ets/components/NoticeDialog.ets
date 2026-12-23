@@ -33,7 +33,7 @@ export struct NoticeDialog {
         .backgroundColor($r('app.color.primary_action_surface')).onClick(() => this.controller?.close())
     }.id(this.controlId+'-card').width('calc(100% - 48vp)').constraintSize({ maxWidth: 400, maxHeight: 'calc(100% - 32vp)' })
       .padding(24).backgroundColor($r('app.color.surface')).borderRadius(24)
-      .border({ width: 0.5, color: $r('app.color.border'), radius: 24 })
+      .border({ width: 0.5, color: $r('app.color.session_modal_border'), radius: 24 })
       .shadow({ radius: 22, offsetY: 10, color: '#2E000000' })
   }
 }

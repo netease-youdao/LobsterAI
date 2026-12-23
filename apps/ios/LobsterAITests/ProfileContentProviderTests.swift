@@ -61,6 +61,34 @@ final class ProfileContentProviderTests: XCTestCase {
         )
     }
 
+    func testTeamBalanceUsesMemberQuotaAndServerPermissions() {
+        let completed = expectation(description: "team profile")
+        RemoteURLProtocolStub.install { request in
+            XCTAssertEqual(request.url?.path, "/api/user/profile")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer access-token")
+            return .init(statusCode: 200, data: Data("""
+            {"code":0,"data":{"nickname":"A","totalCreditsRemaining":999,"enterpriseContext":{
+              "enterpriseId":42,"enterpriseName":"Studio","role":"super_admin",
+              "permissions":{"manageEnterprise":false},"memberQuota":{"limit":8000,"remaining":125}
+            }}}
+            """.utf8))
+        }
+        let provider = APIProfileContentProvider(
+            api: RemoteAPIClient(baseURL: URL(string: "https://profile.test")!, session: RemoteURLProtocolStub.session()),
+            auth: RemoteAuthStub())
+        var user = RemoteTestFixture.user
+        user.enterpriseID = 42
+        provider.fetchProfileContent(for: user) { result in
+            let content = try? result.get()
+            XCTAssertEqual(content?.creditsBalance, "125")
+            XCTAssertEqual(content?.team?.identity.name, "Studio")
+            XCTAssertEqual(content?.team?.canManage, false)
+            XCTAssertNil(content?.team?.portalURL(.console))
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 2)
+    }
+
     func testFetchesProfileSummaryAndBuildsIdentityPresentation() throws {
         let completed = expectation(description: "profile summary loaded")
         RemoteURLProtocolStub.install { request in

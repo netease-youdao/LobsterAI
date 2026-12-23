@@ -887,6 +887,20 @@ describe('coworkService rail navigation loading', () => {
     expect(store.getState().cowork.currentSession?.messagesOffset).toBe(74);
   });
 
+  test('does not query or cache an optimistic rail, then loads the persisted session normally', async () => {
+    const getSessionMessageRailIndex = vi.fn().mockResolvedValue({ success: true, items: [] });
+    vi.stubGlobal('window', { electron: { cowork: { getSessionMessageRailIndex } } });
+    const pendingId = `${COWORK_TEMP_SESSION_ID_PREFIX}123`;
+    const pending = coworkService.loadSessionMessageRailIndex(pendingId);
+    expect(store.getState().cowork.messageRailIndexLoadingBySessionId[pendingId]).toBeUndefined();
+    await expect(pending).resolves.toEqual([]);
+    expect(store.getState().cowork.messageRailIndexBySessionId[pendingId]).toBeUndefined();
+    expect(getSessionMessageRailIndex).not.toHaveBeenCalled();
+
+    await coworkService.loadSessionMessageRailIndex('persisted-session');
+    expect(getSessionMessageRailIndex).toHaveBeenCalledExactlyOnceWith('persisted-session');
+  });
+
   test('keeps an in-flight rail index load alive across pagination window jumps and deduplicates concurrent callers', async () => {
     const allMessages = makeMessages(120);
     store.dispatch(setCurrentSession(makeSession(allMessages.slice(90), 90, 120)));

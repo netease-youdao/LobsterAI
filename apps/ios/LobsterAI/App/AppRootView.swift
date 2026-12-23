@@ -16,12 +16,16 @@ extension EnvironmentValues {
 }
 
 struct AppRootView: View {
-    @Environment(\.scenePhase) private var activityScenePhase
-
     private var monitorsCloudList: Bool {
-        activityScenePhase == .active && cloud.capabilities?.features.activityNotifications == true &&
+        appIsActive && cloud.capabilities?.features.activityNotifications == true &&
             ((drawerContentActive && resolvedDrawerTaskFilter.includesCloud) || (navigation.showsHistory && historyUsesCloud) ||
-             navigation.destination == .search)
+             navigation.destination == .search || navigation.destination == .schedules)
+    }
+    @StateObject private var schedules = CloudScheduleStore()
+    @State private var scheduleAgent: ScheduleAgentDraft?
+    @State private var scheduleEntry: (identity: UUID, text: String)?
+    private var scheduleSeed: String? {
+        scheduleEntry?.identity == cloud.identityGeneration ? scheduleEntry?.text : nil
     }
     @StateObject private var cloud = CloudWorkspace()
     @ObservedObject private var appearance = AppAppearanceStore.shared
@@ -45,6 +49,11 @@ struct AppRootView: View {
     @State private var isShowingProfile = false
     @State private var profileEntry: ProfileEntry = .settings
     @State private var isShowingPurchase = false
+    @State private var trialProductID: String?
+    @State private var previewingTrial = false
+    @StateObject private var promotions = MobilePromotions()
+    @ObservedObject private var purchases = AppleIAPCoordinator.shared
+    @Environment(\.openURL) private var openPromotionURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appIsActive = UIApplication.shared.applicationState == .active
     @State private var navigation = AppNavigationState()
@@ -88,7 +97,7 @@ struct AppRootView: View {
         _homeViewModel = StateObject(wrappedValue: homeViewModel)
         _profileViewModel = StateObject(wrappedValue: profileViewModel)
         self.loginClient = loginClient
-        _dailyCheckInStore = State(initialValue: loginClient.currentUser.map { DailyCheckInStore(user: $0) })
+        _dailyCheckInStore = State(initialValue: DailyCheckInStore.makeIfEligible(for: loginClient.currentUser))
         _dailyCheckInOwner = State(initialValue: loginClient.currentUser.map { RemoteAuthService.ownerKey(for: $0) })
         _launchAdCoordinator = StateObject(wrappedValue: ColdLaunchAdCoordinator(
             provider: coldLaunchAdProvider,
@@ -180,10 +189,15 @@ struct AppRootView: View {
         }
     }
 
+    private var showsTrialPage: Bool {
+        guard let trialProductID else { return false }
+        return !purchases.isCurrentPlan(trialProductID)
+    }
+
     private var purchaseNavigation: some View {
         VStack(spacing: 0) {
             ZStack {
-                Text(L10n.text("purchase.title"))
+                Text(L10n.text(showsTrialPage ? "trial.page.title" : "purchase.title"))
                     .lobsterFont(.navigationTitle)
                     .foregroundColor(LobsterTheme.Colors.titleText)
                 HStack {
@@ -198,14 +212,20 @@ struct AppRootView: View {
 
     private var purchasePage: some View {
         VStack(spacing: 0) {
-            PurchaseView(model: AppleIAPCoordinator.shared) {
+            PurchaseView(model: purchases, trialProductID: trialProductID, previewOnly: trialProductID != nil && previewingTrial) {
                 profileViewModel.refreshAfterEntitlementChange()
                 closePurchase()
             }
         }
         .lobsterTopBar { purchaseNavigation }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(LobsterTheme.Colors.purchaseCanvas.edgesIgnoringSafeArea(.all))
+        .background {
+            if showsTrialPage {
+                TrialCampaignBackground().ignoresSafeArea()
+            } else {
+                LobsterTheme.Colors.purchaseCanvas.ignoresSafeArea()
+            }
+        }
         .lobsterDuoPageInset()
         .lobsterEdgeSwipeBack(action: closePurchase)
         .onReceive(AppleIAPCoordinator.shared.$accountRefreshRevision.dropFirst()) { _ in
@@ -215,10 +235,9 @@ struct AppRootView: View {
 
     private var rootContentStack: some View {
         ZStack {
-            if loginClient.requiresMandatoryLogin {
+            if loginClient.requiresMandatoryLogin && !(isShowingProfile && loginClient.isLoggingOut) {
                 MandatoryLoginRootHostView(loginClient: loginClient)
                     .id(languageStore.locale.identifier)
-                    .ignoresSafeArea()
             } else {
                 AppDrawerShell(isPresented: $isDrawerPresented,
                                allowsOpening: !isShowingProfile && navigation.allowsDrawerOpening && !conversationBlocksDrawerOpening,
@@ -230,6 +249,7 @@ struct AppRootView: View {
                 } drawer: {
                 AppDrawer(
                     content: homeViewModel.content,
+                    openSchedules: showsScheduleEntry ? { openSchedules() } : nil,
                     device: drawerAgentDevice,
                     openDevices: { openDevices() },
                     currentUser: loginClient.currentUser,
@@ -322,6 +342,16 @@ struct AppRootView: View {
                 }
             }
 
+            if let ad = visiblePromotion {
+                MobilePromotionSheet(ad: ad, mark: { promotions.mark(ad) }) { target in
+                    promotions.dismiss(ad)
+                    if let target, !target.isEmpty { openMobilePromotion(target) }
+                }
+                .id(ad.key)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                .zIndex(2.8)
+            }
+
             if let ad = launchAdCoordinator.activeAd {
                 ColdLaunchAdSlotView(
                     ad: ad,
@@ -365,13 +395,14 @@ struct AppRootView: View {
             manualDisconnectAlertPresenter
             sessionListActionLayer.zIndex(9)
             if isSessionDeletionLoading {
-                RemoteSessionDeletionLoadingView()
+                LobsterLoadingOverlay(message: L10n.source("任务正在删除"))
+                    .accessibilityIdentifier("session-deletion-loading")
                     .zIndex(10)
             }
         }
     }
 
-    var body: some View {
+    private var presentedContent: some View {
         rootContentStack
             .modifier(AppUpdatePresenter(state: $appUpdate, isPresented: showsAppUpdate))
             .task(id: canPresentAppUpdate) {
@@ -415,6 +446,13 @@ struct AppRootView: View {
             UIAccessibility.post(notification: .announcement, argument: message)
         }
         .environment(\.openPurchasePage, openPurchasePageFromOffer)
+        .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, canPreviewTrial: canPreviewTrial,
+                                                               open: openMobilePromotion,
+                                                               close: promotions.dismiss))
+        .task(id: promotionIdentity) {
+            await promotions.monitor(user: loginClient.currentUser, active: appIsActive,
+                                     trialEligible: campaignProductID != nil)
+        }
         .task(id: recoveryIdentity) {
             guard let identity = recoveryIdentity else { return }
             var delay: UInt64 = 2
@@ -444,7 +482,12 @@ struct AppRootView: View {
         .environment(\.locale, languageStore.locale)
         .environment(\.appSystemSizeCategory, systemSize)
         .environment(\.sizeCategory, appearance.contentSize(system: systemSize))
+    }
+
+    private var accountScopedContent: some View {
+        presentedContent
         .onAppear {
+            appIsActive = UIApplication.shared.applicationState == .active
             AppAnalytics.start(user: loginClient.currentUser)
             AppDiagnostics.recordLaunch()
             os_log("SwiftUI home root appeared", log: AppLog.renderer, type: .info)
@@ -466,11 +509,14 @@ struct AppRootView: View {
             previous.map { RemoteAuthService.ownerKey(for: $0) }
                 == next.map { RemoteAuthService.ownerKey(for: $0) }
         }) { user in
+            schedules.reset(deleted: loginClient.isClosingAccount)
+            scheduleEntry = nil
+            scheduleAgent = nil
             cloud.configure(user)
             let owner = user.map { RemoteAuthService.ownerKey(for: $0) }
             if dailyCheckInOwner != owner {
                 dailyCheckInStore?.invalidate()
-                dailyCheckInStore = user.map { DailyCheckInStore(user: $0) }
+                dailyCheckInStore = DailyCheckInStore.makeIfEligible(for: user)
                 dailyCheckInOwner = owner
             }
             resetBusinessNavigation(preservingLoginRequest: navigationOwner == nil && owner != nil)
@@ -496,15 +542,16 @@ struct AppRootView: View {
                 isDeviceSwitcherPresented = false
                 remoteDevicesViewModel.reset()
                 remoteSessionsViewModel.reset()
-                if isShowingProfile && !loginClient.isAccountClosurePresented {
+                if isShowingProfile && !loginClient.isAccountClosurePresented && !loginClient.isLoggingOut {
                     os_log("Profile dismissed after login state cleared", log: AppLog.renderer, type: .info)
-                    withAnimation(.easeIn(duration: 0.22)) {
-                        isShowingProfile = false
-                    }
+                    isShowingProfile = false
                 }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AppConfiguration.environmentWillChange)) { _ in
+            schedules.reset()
+            scheduleEntry = nil
+            scheduleAgent = nil
             cloud.configure(nil)
             remoteRealtime.stop()
             remoteCoordinator.stopAndClearAuthentication()
@@ -530,6 +577,10 @@ struct AppRootView: View {
             profileViewModel.loadIfNeeded(for: user)
             AppleIAPCoordinator.shared.configure(user: user)
         }
+    }
+
+    private var remoteContent: some View {
+        accountScopedContent
         .onReceive(remoteCoordinator.$state) { state in
             guard let user = loginClient.currentUser else { return }
             if case .ready(let capabilities, let localDevice) = state {
@@ -578,6 +629,10 @@ struct AppRootView: View {
             isShowingManualDisconnectAlert = true
             os_log("Remote mobile connection manual disconnect presented", log: AppLog.renderer, type: .info)
         }
+    }
+
+    private var sessionContent: some View {
+        remoteContent
         .onChange(of: remoteSessionsViewModel.navigationSessionId) { sessionID in
             let retained = AppConversationAttachmentScope.retainingCurrent(conversationAttachments, sessionID: sessionID)
             if retained.count != conversationAttachments.count {
@@ -600,6 +655,7 @@ struct AppRootView: View {
         .onChange(of: navigation.destination) { destination in
             sessionListMenu = nil
             listDeleteConfirmation = nil
+            if !navigation.showsSchedules { scheduleEntry = nil }
             cloud.browsingTaskHistory = navigation.showsHistory && historyUsesCloud
             remoteSessionsViewModel.setHistoryCatalogVisible(destination == .history && !historyUsesCloud)
             if !navigation.showsAgentSpace && resolvedDrawerTaskFilter.scopedAgent == nil {
@@ -613,6 +669,22 @@ struct AppRootView: View {
             DiagnosticLog.record("renderer navigation_changed route=\(route)")
             os_log("Business navigation changed; route=%{public}@", log: AppLog.renderer, type: .info, route)
         }
+        .onChange(of: cloud.capabilities?.features.scheduledTasks) { enabled in
+            if enabled != true {
+                scheduleEntry = nil
+                navigation.pendingScheduleDetail = nil
+                schedules.suspend(privacy: true)
+            }
+        }
+        .onChange(of: cloud.identityGeneration) { identity in
+            if scheduleEntry?.identity != identity { scheduleEntry = nil }
+            if scheduleAgent?.identity != identity { scheduleAgent = nil }
+            if navigation.pendingScheduleDetail?.identity != identity { navigation.pendingScheduleDetail = nil }
+        }
+    }
+
+    var body: some View {
+        sessionContent
         .onChange(of: cloud.capabilities?.environmentId) { environmentId in
             if environmentId != nil && loginClient.isLoggedIn && !cloud.hasLoadedTasks {
                 cloud.loadTasks()
@@ -677,6 +749,8 @@ struct AppRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             DiagnosticLog.record("app_background")
+            // The schedule page may be off screen while its foreground snapshot is retained.
+            schedules.suspend(privacy: true)
             AppleIAPCoordinator.shared.setActive(false)
         }
         .onReceive(AppleIAPCoordinator.shared.$entitlementRevision.dropFirst()) { _ in
@@ -749,20 +823,72 @@ struct AppRootView: View {
         isDeviceSwitcherPresented || (isShowingProfile && !navigation.showsHistory) || blocksBusinessPages
     }
 
+    private var campaignProductID: String? {
+        #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+        return purchases.trialOffer?.id ?? purchases.trialPreviewID(for: loginClient.currentUser)
+        #else
+        return purchases.trialOffer?.id
+        #endif
+    }
+
+    private var canPreviewTrial: Bool {
+        #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+        return purchases.trialOffer == nil && campaignProductID != nil &&
+            promotions.hasTrialCampaign(for: loginClient.currentUser)
+        #else
+        return false
+        #endif
+    }
+
+    private var promotionIdentity: String {
+        [MobilePromotions.identity(loginClient.currentUser), AppConfiguration.requestRevision,
+         String(appIsActive), campaignProductID ?? ""].joined(separator: "|")
+    }
+
+    private var visiblePromotion: MobileAd? {
+        guard appIsActive, !isShowingProfile, !isShowingPurchase, !launchAdCoordinator.isPresenting,
+              !isDeviceSwitcherPresented, !isDrawerPresented, !homeInteractionActive,
+              !isSessionDeletionLoading, !hasSessionListAction, !loginClient.requiresMandatoryLogin,
+              !loginClient.isSessionExpired, !loginClient.isLoginInProgress, !loginClient.isAccountClosurePresented,
+              appUpdate.version == nil || appUpdate.dismissed, cloud.sharingRequest == nil,
+              protocolBlockAlert == nil, !isShowingManualDisconnectAlert,
+              navigation.destination == .home || navigation.showsConversation else { return nil }
+        return promotions.sheet
+    }
+
+    private func openMobilePromotion(_ link: String) {
+        switch link {
+        case MobileAd.trial:
+            guard !isShowingPurchase, let id = campaignProductID, purchases.trialOffer != nil || canPreviewTrial else { return }
+            // Freeze the route at tap time. A later catalog refresh must not activate checkout.
+            previewingTrial = canPreviewTrial
+            trialProductID = id
+            showPromotionCheckout()
+        case MobileAd.purchase: openPurchasePageFromOffer()
+        case MobileAd.settings: openProfile(entry: "mobile_ad")
+        case MobileAd.usage: openCreditsDetail(entry: "mobile_ad")
+        default:
+            guard let url = MobileAd.webURL(link) else { return }
+            openPromotionURL(url) { accepted in
+                if !accepted { Toast(text: L10n.text("help.open_failed"), duration: 2).show() }
+            }
+        }
+    }
+
     private var blocksBusinessPages: Bool {
-        isShowingPurchase || launchAdCoordinator.isPresenting
+        isShowingPurchase || launchAdCoordinator.isPresenting || visiblePromotion != nil
     }
 
     @ViewBuilder private var businessPages: some View {
-        let profileCoversRoot = (loginClient.isLoggedIn || loginClient.isAccountClosurePresented)
-            && isShowingProfile && !navigation.showsHistory && !navigation.showsSearch
+        let showsProfile = isShowingProfile && (loginClient.isLoggedIn || loginClient.isAccountClosurePresented || loginClient.isLoggingOut)
+        let profileCoversRoot = showsProfile && !navigation.showsHistory && !navigation.showsSearch
         GeometryReader { geometry in
             ZStack {
                 HomeView(viewModel: homeViewModel, remoteSessionsViewModel: remoteSessionsViewModel,
                          newTaskGeneration: newTaskGeneration, openDrawer: openDrawer, openDevices: openDeviceSwitcher,
                          openConnectComputer: { openDevices(entry: "home_status_banner") },
                          isMascotActive: navigation.destination == .home && !drawerContentActive && !overlaysCoverReadContent,
-                         dailyCheckInBanner: HomeDailyCheckInBanner(
+                         dailyCheckInBanner: loginClient.currentUser?.supportsDailyCheckIn == false ? nil : HomeDailyCheckInBanner(
                             user: loginClient.currentUser,
                             sharedStore: dailyCheckInStore,
                             isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
@@ -776,7 +902,8 @@ struct AppRootView: View {
                          creditsBalance: profileViewModel.content.creditsBalance,
                          openCredits: openCreditsFromHome,
                          openLogin: { loginClient.login { _ in } },
-                         drawerBadgeState: homeDrawerBadgeState)
+                         drawerBadgeState: homeDrawerBadgeState, scheduleAgent: $scheduleAgent)
+                    .environment(\.scheduleCreation, { text in openSchedules(seed: text) })
                     .homeDailyCheckInFeedback(
                         isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
                         ownerID: dailyCheckInOwner)
@@ -785,6 +912,19 @@ struct AppRootView: View {
                     .allowsHitTesting(!profileCoversRoot && navigation.destination == .home)
                     .accessibilityHidden(isShowingProfile || navigation.destination != .home)
                     .onPreferenceChange(HomeInteractionActiveKey.self) { homeInteractionActive = $0 }
+
+                if loginClient.isLoggedIn && (navigation.showsSchedules || navigation.isSearchBackdrop(.schedules)) {
+                    CloudScheduleView(store: schedules, cloud: cloud,
+                                      active: navigation.destination == .schedules && appIsActive && !overlaysCoverReadContent && !isDrawerPresented,
+                                      seed: scheduleSeed, drawer: openDrawer,
+                                      home: { scheduleEntry = nil; navigation.select(.home) },
+                                      open: openScheduledResult, composeSchedule: composeSchedule,
+                                      requestedDetail: $navigation.pendingScheduleDetail)
+                        .id(cloud.identityGeneration)
+                        .disabled(profileCoversRoot || navigation.destination != .schedules)
+                        .allowsHitTesting(!profileCoversRoot && navigation.destination == .schedules)
+                        .accessibilityHidden(isShowingProfile || navigation.destination != .schedules)
+                }
 
                 if loginClient.isLoggedIn && !cloud.isCloud, let agentID = navigation.activeAgentSpaceID {
                     AgentSpaceView(
@@ -806,7 +946,7 @@ struct AppRootView: View {
                     .zIndex(0.5)
                 }
 
-                if (loginClient.isLoggedIn || loginClient.isAccountClosurePresented) && isShowingProfile {
+                if showsProfile {
                     ProfileView(
                         viewModel: profileViewModel,
                         loginClient: loginClient,
@@ -872,7 +1012,13 @@ struct AppRootView: View {
                 // Only changing/closing the session replaces it, never opening a menu.
                 if loginClient.isLoggedIn, cloud.showsTaskDetail, let task = cloud.openedTask {
                     CloudTaskDetailView(cloud: cloud, isActive: navigation.showsConversation && !isPresentingOverlay, usesDrawer: navigation.conversationUsesDrawer,
-                                     leadingAction: navigation.conversationUsesDrawer ? openDrawer : closeCloudDetail)
+                                     leadingAction: navigation.conversationUsesDrawer ? openDrawer : closeCloudDetail,
+                                     scheduleTarget: navigation.scheduleReturn?.runID,
+                                     scheduleVisible: appIsActive && !isDrawerPresented && !overlaysCoverReadContent &&
+                                         cloud.capabilities?.features.scheduledTasks == true,
+                                     showSchedule: { [identity = cloud.identityGeneration] id in
+                                         showSchedule(id, taskID: task.id, identity: identity)
+                                     })
                         .id(task.id)
                         .opacity(navigation.showsConversation || navigation.isSearchBackdrop(.conversation(.drawer)) ? 1 : 0)
                         .disabled(profileCoversRoot || !navigation.showsConversation)
@@ -1168,7 +1314,9 @@ struct AppRootView: View {
     }
 
     private func openCreditsFromHome() {
+        trialProductID = nil
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
+        if user.enterpriseID != nil { openProfile(); return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "home_credits"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
@@ -1381,7 +1529,13 @@ struct AppRootView: View {
     }
 
     private func openPurchasePageFromOffer() {
+        trialProductID = nil
+        showPromotionCheckout()
+    }
+
+    private func showPromotionCheckout() {
         guard let user = loginClient.currentUser, !isShowingPurchase else { return }
+        if user.enterpriseID != nil { openProfile(); return }
         AppAnalytics.record(.navigation, [.page: "purchase", .entry: "account_offer"])
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
@@ -1476,7 +1630,7 @@ struct AppRootView: View {
         closeDrawer()
         AppAnalytics.record(.navigation, [.page: "usage", .entry: entry])
         profileViewModel.loadIfNeeded(for: user)
-        profileEntry = .credits
+        profileEntry = user.enterpriseID == nil ? .credits : .settings
         isShowingProfile = true
     }
 
@@ -1561,6 +1715,86 @@ struct AppRootView: View {
         }
     }
 
+    private var showsScheduleEntry: Bool {
+        if let features = cloud.capabilities?.features { return features.scheduledTasks == true }
+        return cloud.discovery != .unsupported
+    }
+
+    private func composeSchedule(_ text: String) {
+        guard navigation.destination == .schedules, appIsActive, !overlaysCoverReadContent,
+              !isDrawerPresented, loginClient.isLoggedIn, cloud.capabilities?.supportsScheduleAgent == true else { return }
+        guard cloud.canSwitchLocation, !cloud.sending, !cloud.hasPendingTurn, cloud.pendingControl == nil else {
+            schedules.notice = L10n.text("cloud.schedule.agentTag.busy")
+            return
+        }
+        if !cloud.isCloud { cloud.selectCloud(true) }
+        cloud.selectCreationMode("standard")
+        guard cloud.isCloud, cloud.creationMode == "standard" else {
+            schedules.notice = L10n.text("cloud.schedule.unavailable")
+            return
+        }
+        navigationRequest = UUID()
+        homeViewModel.voiceInput.cancel()
+        scheduleAgent = ScheduleAgentDraft(identity: cloud.identityGeneration, text: text)
+        navigation.select(.home)
+    }
+
+    private func showSchedule(_ id: String, taskID: String, identity: UUID) {
+        guard navigation.showsConversation, appIsActive, !overlaysCoverReadContent, !isDrawerPresented,
+              cloud.showsTaskDetail, cloud.openedTask?.id == taskID, cloud.identityGeneration == identity,
+              loginClient.isLoggedIn, cloud.capabilities?.features.scheduledTasks == true,
+              CloudWorkspace.validID(id) else { return }
+        navigationRequest = UUID()
+        scheduleEntry = nil
+        schedules.filter = nil
+        schedules.results = false
+        if schedules.detailID != nil { schedules.closeDetail() }
+        navigation.showScheduleDetail(id, identity: identity)
+    }
+
+    private func openSchedules(seed: String? = nil) {
+        closeDrawer()
+        let request = UUID()
+        navigationRequest = request
+        let revision = AppConfiguration.requestRevision
+        let identity = cloud.identityGeneration
+        loginClient.checkAndLogin { result in
+            guard navigationRequest == request, revision == AppConfiguration.requestRevision,
+                  seed == nil || identity == cloud.identityGeneration,
+                  case .success = result, loginClient.isLoggedIn, showsScheduleEntry else { return }
+            if navigation.destination != .schedules {
+                schedules.filter = nil
+                schedules.results = false
+                if schedules.detailID != nil { schedules.closeDetail() }
+            }
+            scheduleEntry = seed.map { (identity, $0) }
+            navigation.select(.schedules)
+        }
+    }
+
+    private func openScheduledResult(_ item: ScheduleOccurrence) {
+        guard item.canOpen, let id = item.taskId, let run = item.runId else { return }
+        let request = UUID()
+        let identity = cloud.identityGeneration
+        let revision = AppConfiguration.requestRevision
+        let origin = AppNavigationState.ScheduleReturn(occurrenceID: item.id, runID: run,
+                                                       detailID: schedules.detailID, results: schedules.results)
+        navigationRequest = request
+        func receive(_ result: Result<CloudTaskSummary, RemoteAPIError>) {
+            guard navigationRequest == request, navigation.destination == .schedules, !isDrawerPresented,
+                  cloud.identityGeneration == identity, revision == AppConfiguration.requestRevision,
+                  schedules.detailID == origin.detailID, schedules.results == origin.results else { return }
+            guard case .success(let task) = result, task.id == id else {
+                schedules.notice = L10n.text("cloud.schedule.unavailable")
+                schedules.refresh(force: true)
+                return
+            }
+            openCloudTask(task, origin: .schedule(origin))
+        }
+        if let summary = item.task { receive(.success(summary)) }
+        else { cloud.read("tasks/" + id, completion: receive) }
+    }
+
     private func openCloudTask(_ task: CloudTaskSummary, origin: AppNavigationState.ConversationOrigin) {
         guard CloudWorkspace.validID(task.id) else { return }
         if navigation.destination != .conversation(origin) || cloud.openedTask?.id != task.id {
@@ -1570,6 +1804,7 @@ struct AppRootView: View {
             case .history: entry = "history"
             case .search: entry = "search"
             case .agentSpace: entry = "agent_space"
+            case .schedule: entry = "schedules"
             }
             AppAnalytics.record(.navigation, [.page: "cloud_conversation", .entry: entry])
         }
@@ -1577,7 +1812,10 @@ struct AppRootView: View {
         if origin != .search {
             remoteSessionsViewModel.closeDetail()
         }
-        cloud.open(task)
+        if case .schedule = origin {
+            navigation.select(.conversation(origin))
+            cloud.open(task, requireFreshSnapshot: true)
+        } else { cloud.open(task) }
         withAnimation(reduceMotion || origin == .drawer ? nil : .easeInOut(duration: 0.25)) {
             navigation.select(.conversation(origin))
             cloud.showsTaskDetail = true
@@ -1776,6 +2014,7 @@ struct AppRootView: View {
         if navigation.destination != .conversation(origin) || previousSessionID != session.sessionId {
             let entry: String = {
                 switch origin {
+                case .schedule: return "schedules"
                 case .drawer: return "drawer"
                 case .agentSpace: return "agent_space"
                 case .search: return "search"
@@ -2266,9 +2505,17 @@ private struct MandatoryLoginRootHostView: View {
     @ObservedObject var loginClient: LoginClient
 
     var body: some View {
-        MandatoryLoginControllerContainer(loginClient: loginClient)
-            .background(LobsterTheme.Colors.surface.ignoresSafeArea())
-            .accessibilityIdentifier("app.mandatoryLoginRoot")
+        Group {
+            if let stage = loginClient.teamStage {
+                TeamLoginOverlay(stage: stage, choose: loginClient.selectTeam,
+                                 retry: loginClient.retryTeamLogin, signOut: loginClient.leaveFailedTeamLogin)
+            } else {
+                MandatoryLoginControllerContainer(loginClient: loginClient)
+                    .ignoresSafeArea()
+            }
+        }
+        .background(LobsterTheme.Colors.surface.ignoresSafeArea())
+        .accessibilityIdentifier("app.mandatoryLoginRoot")
     }
 }
 

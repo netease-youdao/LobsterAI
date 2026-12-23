@@ -1,0 +1,316 @@
+diff --git a/node_modules/xlsx/xlsx.js b/node_modules/xlsx/xlsx.js
+--- a/node_modules/xlsx/xlsx.js
++++ b/node_modules/xlsx/xlsx.js
+@@ -6131,7 +6131,7 @@
+ }
+ 
+ /* 2.5.293 XLUnicodeRichExtendedString */
+-function parse_XLUnicodeRichExtendedString(blob) {
++function parse_XLUnicodeRichExtendedString(blob, opts) {
+ 	var cp = current_codepage;
+ 	current_codepage = 1200;
+ 	var cch = blob.read_shift(2), flags = blob.read_shift(1);
+@@ -6143,7 +6143,10 @@
+ 	if(fExtSt) cbExtRst = blob.read_shift(4);
+ 	var encoding = width == 2 ? 'dbcs-cont' : 'sbcs-cont';
+ 	var msg = cch === 0 ? "" : blob.read_shift(cch, encoding);
+-	if(fRichSt) blob.l += 4 * cRun; //TODO: parse this
++	if(fRichSt && opts && opts.cellDisplay && blob.l + 4 * cRun <= blob.length) {
++		z.runs = [];
++		for(var i = 0; i < cRun; ++i) z.runs.push(parse_StrRun(blob));
++	} else if(fRichSt) blob.l += 4 * cRun;
+ 	if(fExtSt) blob.l += cbExtRst; //TODO: parse this
+ 	z.t = msg;
+ 	if(!fRichSt) { z.raw = "<t>" + z.t + "</t>"; z.r = z.t; }
+@@ -6590,13 +6593,13 @@
+ }
+ 
+ /* [MS-XLS] 2.4.265 TODO */
+-function parse_SST(blob, length) {
++function parse_SST(blob, length, opts) {
+ 	var end = blob.l + length;
+ 	var cnt = blob.read_shift(4);
+ 	var ucnt = blob.read_shift(4);
+ 	var strs = ([]);
+ 	for(var i = 0; i != ucnt && blob.l < end; ++i) {
+-		strs.push(parse_XLUnicodeRichExtendedString(blob));
++		strs.push(parse_XLUnicodeRichExtendedString(blob, opts));
+ 	}
+ 	strs.Count = cnt; strs.Unique = ucnt;
+ 	return strs;
+@@ -6722,7 +6725,10 @@
+ 	switch((opts && opts.biff) || 8) {
+ 		case 2: break;
+ 		case 3: case 4: blob.l += 2; break;
+-		default: blob.l += 10; break;
++		default:
++			o.icv = blob.read_shift(2);
++			o.bold = blob.read_shift(2) >= 700;
++			blob.l += 6; break;
+ 	}
+ 	o.name = parse_ShortXLUnicodeString(blob, 0, opts);
+ 	return o;
+@@ -14457,6 +14463,8 @@
+ function safe_format(p, fmtid, fillid, opts, themes, styles) {
+ 	try {
+ 		if(opts.cellNF) p.z = table_fmt[fmtid];
++		if(opts.cellDisplay && table_fmt[fmtid] && table_fmt[fmtid].indexOf("[") !== -1)
++			p.formatSection = choose_fmt(table_fmt[fmtid], p.v)[1];
+ 	} catch(e) { if(opts.WTF) throw e; }
+ 	if(p.t === 'z' && !opts.cellStyles) return;
+ 	if(p.t === 'd' && typeof p.v === 'string') p.v = parseDate(p.v);
+@@ -14839,7 +14847,7 @@
+ 					if(opts.sheetRows && opts.sheetRows < tagr) continue;
+ 					rowobj = {}; rowrite = false;
+ 					if(tag.ht) { rowrite = true; rowobj.hpt = parseFloat(tag.ht); rowobj.hpx = pt2px(rowobj.hpt); }
+-					if(tag.hidden == "1") { rowrite = true; rowobj.hidden = true; }
++					if(parsexmlbool(tag.hidden)) { rowrite = true; rowobj.hidden = true; }
+ 					if(tag.outlineLevel != null) { rowrite = true; rowobj.level = +tag.outlineLevel; }
+ 					if(rowrite) rows[tagr-1] = rowobj;
+ 				}
+@@ -14856,7 +14864,7 @@
+ 		if(opts && opts.cellStyles) {
+ 			rowobj = {}; rowrite = false;
+ 			if(tag.ht) { rowrite = true; rowobj.hpt = parseFloat(tag.ht); rowobj.hpx = pt2px(rowobj.hpt); }
+-			if(tag.hidden == "1") { rowrite = true; rowobj.hidden = true; }
++			if(parsexmlbool(tag.hidden)) { rowrite = true; rowobj.hidden = true; }
+ 			if(tag.outlineLevel != null) { rowrite = true; rowobj.level = +tag.outlineLevel; }
+ 			if(rowrite) rows[tagr-1] = rowobj;
+ 		}
+@@ -14949,7 +14957,8 @@
+ 				case 'inlineStr':
+ 					cref = d.match(isregex);
+ 					p.t = 's';
+-					if(cref != null && (sstr = parse_si(cref[1]))) {
++					if(cref != null && (sstr = parse_si(cref[1], opts.cellDisplay ? opts : undefined))) {
++						if(opts.cellDisplay) p.r = sstr.r;
+ 						p.v = sstr.t;
+ 						if(opts.cellHTML) p.h = sstr.h;
+ 					} else p.v = "";
+@@ -14976,6 +14985,7 @@
+ 					}
+ 				}
+ 			}
++			if(opts.cellDisplay && styles.Fonts) p.font = styles.Fonts[cf && cf.fontId || 0];
+ 			safe_format(p, fmtid, fillid, opts, themes, styles);
+ 			if(opts.cellDates && do_format && p.t == 'n' && fmt_is_date(table_fmt[fmtid])) { p.t = 'd'; p.v = numdate(p.v); }
+ 			if(tag.cm && opts.xlmeta) {
+@@ -18422,6 +18432,8 @@
+ 	try {
+ 		fmtid = p.z || p.XF.numFmtId || 0;
+ 		if(opts.cellNF) p.z = table_fmt[fmtid];
++		if(opts.cellDisplay && table_fmt[fmtid] && table_fmt[fmtid].indexOf("[") !== -1)
++			p.formatSection = choose_fmt(table_fmt[fmtid], p.v)[1];
+ 	} catch(e) { if(opts.WTF) throw e; }
+ 	if(!opts || opts.cellText !== false) try {
+ 		if(p.t === 'e') { p.w = p.w || BErr[p.v]; }
+@@ -18460,7 +18472,7 @@
+ 	var arrayf = [];
+ 	var temp_val;
+ 	var country;
+-	var XFs = []; /* XF records */
++	var XFs = [], fonts = []; /* XF and Font records */
+ 	var palette = [];
+ 	var Workbook = ({ Sheets:[], WBProps:{date1904:false}, Views:[{}] }), wsprops = {};
+ 	var get_rgb = function getrgb(icv) {
+@@ -18481,6 +18493,11 @@
+ 		if(file_depth > 1) return;
+ 		if(options.sheetRows && cell.r >= options.sheetRows) return;
+ 		if(options.cellStyles && line.XF && line.XF.data) process_cell_style(cell, line, options);
++		if(options.cellDisplay && line.XF) {
++			var font = fonts[line.XF.ifnt];
++			if(font && font.icv < 64 && !font.color) font.color = {rgb:rgb2Hex(get_rgb(font.icv))};
++			if(font) line.font = font;
++		}
+ 		delete line.ixfe; delete line.XF;
+ 		lastcell = cell;
+ 		last_cell = encode_cell(cell);
+@@ -18518,6 +18535,7 @@
+ 		codepage: 0, // CP from CodePage record
+ 		winlocked: 0, // fLockWn from WinProtect
+ 		cellStyles: !!options && !!options.cellStyles,
++		cellDisplay: !!options && !!options.cellDisplay,
+ 		WTF: !!options && !!options.wtf
+ 	});
+ 	if(options.password) opts.password = options.password;
+@@ -18606,6 +18624,12 @@
+ 					if(!val.fBelow) (out["!outline"] || (out["!outline"] = {})).above = true;
+ 					if(!val.fRight) (out["!outline"] || (out["!outline"] = {})).left = true;
+ 					break; // TODO
++				case 0x0031 /* Font */:
++					if(options.cellDisplay) {
++						if(fonts.length === 4) fonts.push(null); /* BIFF reserves font index 4 */
++						fonts.push(val);
++					}
++					break;
+ 				case 0x00e0 /* XF */:
+ 					XFs.push(val); break;
+ 				case 0x01ae /* SupBook */:
+@@ -18791,6 +18815,9 @@
+ 				case 0x00fd /* LabelSst */:
+ 					temp_val=make_cell(sst[val.isst].t, val.ixfe, 's');
+ 					if(sst[val.isst].h) temp_val.h = sst[val.isst].h;
++					if(options.cellDisplay && sst[val.isst].runs) temp_val.fontRuns = sst[val.isst].runs.map(function(run) {
++						return { start:run.ich, font:fonts[run.ifnt] && fonts[run.ifnt].name };
++					});
+ 					temp_val.XF = XFs[temp_val.ixfe];
+ 					if(BIFF2Fmt > 0) temp_val.z = BIFF2FmtTable[(temp_val.ixfe>>8) & 0x3F];
+ 					safe_format_xf(temp_val, options, wb.opts.Date1904);
+diff --git a/node_modules/xlsx/xlsx.mjs b/node_modules/xlsx/xlsx.mjs
+--- a/node_modules/xlsx/xlsx.mjs
++++ b/node_modules/xlsx/xlsx.mjs
+@@ -6219,7 +6219,7 @@
+ }
+ 
+ /* 2.5.293 XLUnicodeRichExtendedString */
+-function parse_XLUnicodeRichExtendedString(blob) {
++function parse_XLUnicodeRichExtendedString(blob, opts) {
+ 	var cp = current_codepage;
+ 	current_codepage = 1200;
+ 	var cch = blob.read_shift(2), flags = blob.read_shift(1);
+@@ -6231,7 +6231,10 @@
+ 	if(fExtSt) cbExtRst = blob.read_shift(4);
+ 	var encoding = width == 2 ? 'dbcs-cont' : 'sbcs-cont';
+ 	var msg = cch === 0 ? "" : blob.read_shift(cch, encoding);
+-	if(fRichSt) blob.l += 4 * cRun; //TODO: parse this
++	if(fRichSt && opts && opts.cellDisplay && blob.l + 4 * cRun <= blob.length) {
++		z.runs = [];
++		for(var i = 0; i < cRun; ++i) z.runs.push(parse_StrRun(blob));
++	} else if(fRichSt) blob.l += 4 * cRun;
+ 	if(fExtSt) blob.l += cbExtRst; //TODO: parse this
+ 	z.t = msg;
+ 	if(!fRichSt) { z.raw = "<t>" + z.t + "</t>"; z.r = z.t; }
+@@ -6678,13 +6681,13 @@
+ }
+ 
+ /* [MS-XLS] 2.4.265 TODO */
+-function parse_SST(blob, length)/*:SST*/ {
++function parse_SST(blob, length, opts)/*:SST*/ {
+ 	var end = blob.l + length;
+ 	var cnt = blob.read_shift(4);
+ 	var ucnt = blob.read_shift(4);
+ 	var strs/*:SST*/ = ([]/*:any*/);
+ 	for(var i = 0; i != ucnt && blob.l < end; ++i) {
+-		strs.push(parse_XLUnicodeRichExtendedString(blob));
++		strs.push(parse_XLUnicodeRichExtendedString(blob, opts));
+ 	}
+ 	strs.Count = cnt; strs.Unique = ucnt;
+ 	return strs;
+@@ -6810,7 +6813,10 @@
+ 	switch((opts && opts.biff) || 8) {
+ 		case 2: break;
+ 		case 3: case 4: blob.l += 2; break;
+-		default: blob.l += 10; break;
++		default:
++			o.icv = blob.read_shift(2);
++			o.bold = blob.read_shift(2) >= 700;
++			blob.l += 6; break;
+ 	}
+ 	o.name = parse_ShortXLUnicodeString(blob, 0, opts);
+ 	return o;
+@@ -14550,6 +14556,8 @@
+ function safe_format(p/*:Cell*/, fmtid/*:number*/, fillid/*:?number*/, opts, themes, styles) {
+ 	try {
+ 		if(opts.cellNF) p.z = table_fmt[fmtid];
++		if(opts.cellDisplay && table_fmt[fmtid] && table_fmt[fmtid].indexOf("[") !== -1)
++			p.formatSection = choose_fmt(table_fmt[fmtid], p.v)[1];
+ 	} catch(e) { if(opts.WTF) throw e; }
+ 	if(p.t === 'z' && !opts.cellStyles) return;
+ 	if(p.t === 'd' && typeof p.v === 'string') p.v = parseDate(p.v);
+@@ -14932,7 +14940,7 @@
+ 					if(opts.sheetRows && opts.sheetRows < tagr) continue;
+ 					rowobj = {}; rowrite = false;
+ 					if(tag.ht) { rowrite = true; rowobj.hpt = parseFloat(tag.ht); rowobj.hpx = pt2px(rowobj.hpt); }
+-					if(tag.hidden == "1") { rowrite = true; rowobj.hidden = true; }
++					if(parsexmlbool(tag.hidden)) { rowrite = true; rowobj.hidden = true; }
+ 					if(tag.outlineLevel != null) { rowrite = true; rowobj.level = +tag.outlineLevel; }
+ 					if(rowrite) rows[tagr-1] = rowobj;
+ 				}
+@@ -14949,7 +14957,7 @@
+ 		if(opts && opts.cellStyles) {
+ 			rowobj = {}; rowrite = false;
+ 			if(tag.ht) { rowrite = true; rowobj.hpt = parseFloat(tag.ht); rowobj.hpx = pt2px(rowobj.hpt); }
+-			if(tag.hidden == "1") { rowrite = true; rowobj.hidden = true; }
++			if(parsexmlbool(tag.hidden)) { rowrite = true; rowobj.hidden = true; }
+ 			if(tag.outlineLevel != null) { rowrite = true; rowobj.level = +tag.outlineLevel; }
+ 			if(rowrite) rows[tagr-1] = rowobj;
+ 		}
+@@ -15042,7 +15050,8 @@
+ 				case 'inlineStr':
+ 					cref = d.match(isregex);
+ 					p.t = 's';
+-					if(cref != null && (sstr = parse_si(cref[1]))) {
++					if(cref != null && (sstr = parse_si(cref[1], opts.cellDisplay ? opts : undefined))) {
++						if(opts.cellDisplay) p.r = sstr.r;
+ 						p.v = sstr.t;
+ 						if(opts.cellHTML) p.h = sstr.h;
+ 					} else p.v = "";
+@@ -15069,6 +15078,7 @@
+ 					}
+ 				}
+ 			}
++			if(opts.cellDisplay && styles.Fonts) p.font = styles.Fonts[cf && cf.fontId || 0];
+ 			safe_format(p, fmtid, fillid, opts, themes, styles);
+ 			if(opts.cellDates && do_format && p.t == 'n' && fmt_is_date(table_fmt[fmtid])) { p.t = 'd'; p.v = numdate(p.v); }
+ 			if(tag.cm && opts.xlmeta) {
+@@ -18527,6 +18537,8 @@
+ 	try {
+ 		fmtid = p.z || p.XF.numFmtId || 0;
+ 		if(opts.cellNF) p.z = table_fmt[fmtid];
++		if(opts.cellDisplay && table_fmt[fmtid] && table_fmt[fmtid].indexOf("[") !== -1)
++			p.formatSection = choose_fmt(table_fmt[fmtid], p.v)[1];
+ 	} catch(e) { if(opts.WTF) throw e; }
+ 	if(!opts || opts.cellText !== false) try {
+ 		if(p.t === 'e') { p.w = p.w || BErr[p.v]; }
+@@ -18565,7 +18577,7 @@
+ 	var arrayf/*:Array<[Range, string]>*/ = [];
+ 	var temp_val/*:Cell*/;
+ 	var country;
+-	var XFs = []; /* XF records */
++	var XFs = [], fonts = []; /* XF and Font records */
+ 	var palette/*:Array<[number, number, number]>*/ = [];
+ 	var Workbook/*:WBWBProps*/ = ({ Sheets:[], WBProps:{date1904:false}, Views:[{}] }/*:any*/), wsprops = {};
+ 	var get_rgb = function getrgb(icv/*:number*/)/*:[number, number, number]*/ {
+@@ -18586,6 +18598,11 @@
+ 		if(file_depth > 1) return;
+ 		if(options.sheetRows && cell.r >= options.sheetRows) return;
+ 		if(options.cellStyles && line.XF && line.XF.data) process_cell_style(cell, line, options);
++		if(options.cellDisplay && line.XF) {
++			var font = fonts[line.XF.ifnt];
++			if(font && font.icv < 64 && !font.color) font.color = {rgb:rgb2Hex(get_rgb(font.icv))};
++			if(font) line.font = font;
++		}
+ 		delete line.ixfe; delete line.XF;
+ 		lastcell = cell;
+ 		last_cell = encode_cell(cell);
+@@ -18623,6 +18640,7 @@
+ 		codepage: 0, // CP from CodePage record
+ 		winlocked: 0, // fLockWn from WinProtect
+ 		cellStyles: !!options && !!options.cellStyles,
++		cellDisplay: !!options && !!options.cellDisplay,
+ 		WTF: !!options && !!options.wtf
+ 	}/*:any*/);
+ 	if(options.password) opts.password = options.password;
+@@ -18713,6 +18731,12 @@
+ 					if(!val.fBelow) (out["!outline"] || (out["!outline"] = {})).above = true;
+ 					if(!val.fRight) (out["!outline"] || (out["!outline"] = {})).left = true;
+ 					break; // TODO
++				case 0x0031 /* Font */:
++					if(options.cellDisplay) {
++						if(fonts.length === 4) fonts.push(null); /* BIFF reserves font index 4 */
++						fonts.push(val);
++					}
++					break;
+ 				case 0x00e0 /* XF */:
+ 					XFs.push(val); break;
+ 				case 0x01ae /* SupBook */:
+@@ -18898,6 +18922,9 @@
+ 				case 0x00fd /* LabelSst */:
+ 					temp_val=make_cell(sst[val.isst].t, val.ixfe, 's');
+ 					if(sst[val.isst].h) temp_val.h = sst[val.isst].h;
++					if(options.cellDisplay && sst[val.isst].runs) temp_val.fontRuns = sst[val.isst].runs.map(function(run) {
++						return { start:run.ich, font:fonts[run.ifnt] && fonts[run.ifnt].name };
++					});
+ 					temp_val.XF = XFs[temp_val.ixfe];
+ 					if(BIFF2Fmt > 0) temp_val.z = BIFF2FmtTable[(temp_val.ixfe>>8) & 0x3F];
+ 					safe_format_xf(temp_val, options, wb.opts.Date1904);

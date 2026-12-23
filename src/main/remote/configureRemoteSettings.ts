@@ -9,7 +9,7 @@ interface ConfigureDependencies {
   configureRemote(changes: {
     enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
     name?: string; workspace?: { name: string; path: string };
-    removeWorkspaceId?: string; retry?: boolean; retryFiles?: boolean; reregister?: boolean; retrySessionId?: string;
+    removeWorkspaceId?: string; retry?: boolean; retryFiles?: boolean; reregister?: boolean; resetIdentity?: boolean; retrySessionId?: string;
   }): Promise<unknown>;
 }
 
@@ -33,6 +33,15 @@ export async function configureRemoteSettings(
   if (input.retrySessionId !== undefined && (!input.expectedAccountEpoch || typeof input.retrySessionId !== 'string'
     || !/^[A-Za-z0-9_-]{1,128}$/.test(input.retrySessionId))) throw new Error('Invalid task retry setting');
   if (input.reregister !== undefined && (typeof input.reregister !== 'boolean' || !input.expectedAccountEpoch)) throw new Error('Invalid registration recovery request');
+  if (input.resetIdentity !== undefined && (typeof input.resetIdentity !== 'boolean' || !input.expectedAccountEpoch)) {
+    throw new Error('Invalid identity reset request');
+  }
+  if (input.resetIdentity && (input.enabled !== undefined || input.cloudSyncEnabled !== undefined
+    || input.remoteControlEnabled !== undefined || input.keepAwakeEnabled !== undefined || input.name !== undefined
+    || input.addWorkspace || input.removeWorkspaceId !== undefined || input.retry || input.retryFiles
+    || input.reregister || input.retrySessionId !== undefined)) {
+    throw new Error('Invalid identity reset request');
+  }
   const actor = deps.getOwner();
   if (!actor) throw new Error('Sign in before configuring remote access');
   const owner = { ...actor };
@@ -57,7 +66,7 @@ export async function configureRemoteSettings(
     if (input.keepAwakeEnabled !== undefined && input.enabled === undefined
       && input.cloudSyncEnabled === undefined && input.remoteControlEnabled === undefined
       && input.name === undefined
-      && !input.retry && !input.retryFiles && !input.reregister && !input.retrySessionId && !input.addWorkspace && !input.removeWorkspaceId) return controller.state();
+      && !input.retry && !input.retryFiles && !input.reregister && !input.resetIdentity && !input.retrySessionId && !input.addWorkspace && !input.removeWorkspaceId) return controller.state();
     await deps.configureRemote({
       enabled: input.enabled,
       ...(input.cloudSyncEnabled !== undefined ? { cloudSyncEnabled: input.cloudSyncEnabled } : {}),
@@ -66,6 +75,7 @@ export async function configureRemoteSettings(
       removeWorkspaceId: input.removeWorkspaceId, retry: input.retry,
       ...(input.retryFiles ? { retryFiles: true } : {}),
       ...(input.reregister ? { reregister: true } : {}),
+      ...(input.resetIdentity ? { resetIdentity: true } : {}),
       ...(input.retrySessionId !== undefined ? { retrySessionId: input.retrySessionId } : {}),
     });
     assertCurrent();

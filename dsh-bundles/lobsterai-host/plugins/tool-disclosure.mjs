@@ -22,6 +22,7 @@
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
+import { SEND_MESSAGE_TOOL_NAME } from './agent-delegation-helpers.mjs';
 import { isUserMcpToolDenied } from './mcp-tool-filter-helpers.mjs';
 import { pluginToolDisclosure } from './plugin-tool-disclosure.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
@@ -53,7 +54,16 @@ const ENABLE_TOOLS_NAME = 'lobster_enable_tools';
 const TODO_WRITE = 'todo_write';
 const ASK_USER_QUESTION = 'ask_user_question';
 const EXIT_PLAN_MODE = 'exit_plan_mode';
+const SUBAGENT_CATALOG_EVENT = 'subagent/catalog';
 const GOAL_TOOL_NAME_SET = new Set(GOAL_TOOL_NAMES);
+
+// Cordis inlines FiberState.UNLOADING. Match both checks in Fiber.effect():
+// agents.list() can still include a retiring agent during tools/change.
+const CORDIS_FIBER_UNLOADING = 5;
+function isStopping(context) {
+  const fiber = context?.fiber;
+  return fiber?.uid === null || fiber?.state === CORDIS_FIBER_UNLOADING;
+}
 
 const CAPABILITY_SUMMARY = PROGRESSIVE_TOOL_GROUPS
   .map((g) => `${g.id}（${g.label}）`)
@@ -118,6 +128,7 @@ export function apply(ctx) {
   }
 
   function ensureRecord(agent) {
+    if (isStopping(ctx) || isStopping(agent?.ctx)) return null;
     const sid = agent?.id || agent?.session?.id;
     if (!sid || !agent?.ctx?.tools) return null;
     let record = tracked.get(sid);
@@ -181,6 +192,15 @@ export function apply(ctx) {
       denyList.push(WEB_SEARCH_TOOL_NAME);
     }
     if (bound?.skipTodoUpdates && restrictableNames.has(TODO_WRITE)) denyList.push(TODO_WRITE);
+    // A fresh root can start a specialist but has no tree member to message.
+    // Keep descendants' route to their parent and existing/unknown trees intact.
+    const session = agent.session;
+    if (session?.header && !session.header.origin && !bound?.sideChat && restrictableNames.has(SEND_MESSAGE_TOOL_NAME)) {
+      const catalog = ctx.get('sessionProjections')?.getProjections(session, ['subagentCatalog']);
+      if (!catalog?.error && catalog?.values.subagentCatalog?.length === 0 && !denyList.includes(SEND_MESSAGE_TOOL_NAME)) {
+        denyList.push(SEND_MESSAGE_TOOL_NAME);
+      }
+    }
     if (bound?.userQuestionsDisabled) {
       if (restrictableNames.has(ASK_USER_QUESTION) && !denyList.includes(ASK_USER_QUESTION)) {
         denyList.push(ASK_USER_QUESTION);
@@ -216,7 +236,7 @@ export function apply(ctx) {
   }
 
   function reconcileAllAgents() {
-    if (reconciling) return;
+    if (reconciling || isStopping(ctx)) return;
     const agents = ctx.get('agents');
     if (agents && typeof agents.list === 'function') {
       for (const agent of agents.list()) {
@@ -399,7 +419,7 @@ export function apply(ctx) {
 
   // Auto-unlock matching capability group when the user invokes `/skill-name`.
   ctx.on('session/event', (session, event) => {
-    if (event?.type === 'agent-preset/selected') {
+    if (event?.type === 'agent-preset/selected' || event?.type === SUBAGENT_CATALOG_EVENT) {
       const agent = ctx.agents.get(session.id);
       if (agent?.session === session) reconcileAgent(agent);
       return;

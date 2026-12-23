@@ -16,6 +16,7 @@ export interface WindowStatePersistDeps {
 export function createWindowStatePersistManager(deps: WindowStatePersistDeps) {
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressUntil = 0;
+  let stopped = false;
 
   const DEBOUNCE_MS = 300;
   const TRANSITION_GUARD_MS = 500;
@@ -55,6 +56,7 @@ export function createWindowStatePersistManager(deps: WindowStatePersistDeps) {
   }
 
   function persist(): void {
+    if (stopped) return;
     const state = getCurrentState();
     if (!state) return;
     // Reject obviously invalid bounds that can arise from getNormalBounds()
@@ -65,6 +67,7 @@ export function createWindowStatePersistManager(deps: WindowStatePersistDeps) {
   }
 
   function schedulePersist(): void {
+    if (stopped) return;
     if (saveTimer) {
       clearTimeout(saveTimer);
     }
@@ -79,6 +82,7 @@ export function createWindowStatePersistManager(deps: WindowStatePersistDeps) {
   }
 
   function forwardAndPersist(): void {
+    if (stopped) return;
     emitState();
     // Suppress resize-driven persists during the transition animation,
     // then persist the final settled state after the guard period.
@@ -141,6 +145,20 @@ export function createWindowStatePersistManager(deps: WindowStatePersistDeps) {
     }
   }
 
+  // app.quit() closes the window after the store has been closed. Ordinary
+  // close-to-tray events only cancel the debounce and must allow future saves.
+  function flushAndStop(): void {
+    if (stopped) return;
+    cleanup();
+    try {
+      persist();
+    } catch {
+      console.warn('[WindowState] Failed to persist final window bounds');
+    } finally {
+      stopped = true;
+    }
+  }
+
   return {
     emitState,
     getDisplayWorkAreas,
@@ -150,5 +168,6 @@ export function createWindowStatePersistManager(deps: WindowStatePersistDeps) {
     fixDpiBounds,
     bindWindowEvents,
     cleanup,
+    flushAndStop,
   };
 }

@@ -1,3 +1,15 @@
+import type { SubagentRunStatusValue } from './constants';
+
+export interface DelegatedRunFilter {
+  status?: SubagentRunStatusValue;
+  updatedSince?: number;
+}
+
+export interface DelegatedRunSearchRequest extends DelegatedRunFilter {
+  query?: string;
+  limit?: number;
+}
+
 export interface CoworkSessionListOptions {
   limit?: number;
   offset?: number;

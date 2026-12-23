@@ -45,13 +45,14 @@ import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
+import { workspaceTeamId } from '../model/Workspace';
 import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
 import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
 import { artifactDetailPath, resolveRemoteArtifact, remoteArtifactFile } from '../model/Artifacts';
 import { uploadInputs } from '../model/RemoteInputUpload';
-import { effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
+import { cachedModelRequiringConfirmation, effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
 import { InputCaps,InputServerCaps,detailModelNotice,supportsInputAttachments,ModelSelectionUnavailable,PendingText,HomeSelection,ModelChoice,restoreHomeModel,AttachmentSubmission,confirmedDraftIds,canCreate,canContinue,commandErrorMessage,parseSend,prepareText } from '../model/RemoteContinue';
 import { recoverDesktopSend, UnsentCommand } from '../model/DesktopSendRecovery';
 import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
@@ -211,11 +212,16 @@ struct Index {
     return downloadInputFile(this.getUIContext().getHostContext()!,connection,session,message,block);
   }
 
+  private artifactSessionReady(session:string):boolean {
+    return this.liveControl?.session === session && !this.liveStale && !this.messageReadFailed &&
+      this.currentId === session && this.pageVisible;
+  }
+
   private async resolveArtifact(file:Artifact,session:string):Promise<Artifact> {
     if (!this.remoteIds.has(session) && localPreview) return file;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
     const generation = cacheGeneration();
-    const current = ():boolean => this.liveControl?.session === session && !this.liveStale && !this.messageReadFailed && this.currentId === session && this.pageVisible && generation === cacheGeneration() &&
+    const current = ():boolean => this.artifactSessionReady(session) && generation === cacheGeneration() &&
       this.remoteIds.has(session) && conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
       !!conn && this.historyScope === JSON.stringify([conn.origin,conn.owner]);
     if (!conn || !current()) throw new Error('会话已切换，请重试');
@@ -382,6 +388,14 @@ struct Index {
     const explicit = this.detailChoice.ref ? this.detailIdentity(this.detailChoice) : undefined;
     const model = explicit || this.detailIdentity({ref:'',version:'',thinking:''});
     return model ? [model.name,explicit ? this.detailChoice.thinking : this.liveControl?.modelThinking].filter(s => !!s).join(' · ') : this.tr('选择模型');
+  }
+  private cachedModelForSwitch(value:ModelChoice):string {
+    if (!this.detailChoice.ref && !this.sessionDefault()) return '';
+    const previous = this.detailIdentity(this.detailChoice);
+    const next = this.detailIdentity(value);
+    if (!previous || !next) return '';
+    return cachedModelRequiringConfirmation(this.detailChanges,previous,next,
+      this.current()?.messages || [],!!this.beforeMessage)?.name || '';
   }
   private chooseDetail(value:ModelChoice):void {
     if (!this.liveControl || this.liveControl.session !== this.currentId || this.sendingText && !this.pendingText) { return; }
@@ -2316,7 +2330,7 @@ struct Index {
             Text(this.tr(capabilities[this.category].subtitle)).fontSize(13).fontWeight(500)
               .fontColor($r('app.color.secondary')).layoutWeight(1)
             if (!largeCaseText(this.caseFontScale)) {
-              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.profile_menu_arrow'))
+              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.secondary'))
             }
           }.width('100%').padding({left:4,right:4})
           ForEach(capabilities[this.category].cases, (item: HomeCase) => {
@@ -3746,8 +3760,7 @@ struct Index {
       this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
       this.giftLogin = false; this.awardCredits = ''; this.awardFailed = false; this.giftOwner = conn; this.giftKey = ''; this.giftScope = '';
     }
-    if (!conn || this.giftBusy || !this.pageVisible) { return; }
-    this.giftLoadFailed = false;
+    if (!conn || workspaceTeamId(conn.owner) || this.giftBusy || !this.pageVisible) { return; }
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
     this.giftBusy = true;
@@ -3757,6 +3770,7 @@ struct Index {
         const scope = next ? JSON.stringify([next.code,next.revision,next.day]) : '';
         if (this.giftScope !== scope || next?.claimed) { this.giftKey = ''; }
         this.giftScope = scope; this.gift = next; this.giftLogin = !!next && !next.authenticated;
+        this.giftLoadFailed = false;
       }
     } catch (e) {
       if (current()) {
@@ -3769,6 +3783,7 @@ struct Index {
   }
   private async receiveGift(entry:string = 'drawer'):Promise<void> {
     const conn = businessFormsConnection();
+    if (workspaceTeamId(this.businessAccount?.owner)) return;
     if (!this.giftOwner || !currentGiftLogin(this.giftOwner)) { await this.refreshGift(); return; }
     if (this.giftLoadFailed) { this.showAward('',0); await this.refreshGift(); return; }
     if (!conn || !this.gift?.authenticated) { this.loginForGift(entry); return; }
@@ -3926,7 +3941,9 @@ struct Index {
           }})
       }
     }.width(this.historyDetail || this.searchDetail ? 'calc(100% + 8vp)' : '100%').height(navigationHeight)
-      .bindSheet(this.filesOpen, this.fileSheet(), {height:Math.min(680,Math.max(120,(this.visibleHeight-54)*0.68)),
+      .bindSheet(this.filesOpen, this.fileSheet(), {
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:Math.min(680,Math.max(120,(this.visibleHeight-54)*0.68)),
         width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM, showClose:false, dragBar:false, backgroundColor:$r('app.color.drawer_canvas'), maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.filesBars.sheet(this.host(),$r('app.color.drawer_canvas')),
         shouldDismiss:(sheet:SheetDismiss) => { this.closeFiles(); sheet.dismiss(); },
         onWillDisappear:() => this.filesBars.hide(),onDisappear:() => { if (!this.filesOpen) this.fileSheets = []; }})
@@ -3951,7 +3968,8 @@ struct Index {
               Text(this.tr('正在同步会话…')).margin({top:this.currentId ? navigationHeight : 0}).id('session-partial-status').fontSize(14).fontColor($r('app.color.secondary'))
             }
             ForEach([this.currentId], (session: string) => {
-              ConversationTimeline({ navigationInset:this.currentId && !this.showPartialStatus() ? navigationHeight : 0,
+              ConversationTimeline({ optimisticCreate:!session || this.awaitingCreatedSnapshot === session,
+                navigationInset:this.currentId && !this.showPartialStatus() ? navigationHeight : 0,
                 onScrollTouch:active => { this.replyScrolling = active; }, manifests:this.manifestRows,resolveFile:(file:Artifact) => this.resolveArtifact(file,session),readReference:(message:ConversationMessage) => this.expandReference(session,message),onOverlay:(open:boolean) => {
                 if (open) this.overlaySession = session;
                 else if (this.overlaySession === session) this.overlaySession = '';
@@ -3959,6 +3977,7 @@ struct Index {
                 readSerial:this.visibleRead(session),
                 onDisplayed:(serial:number,messages:ConversationMessage[],loaded:LoadedBlock) => this.acknowledgeRead(session,serial,messages,loaded),
                 readOffline:!this.pickerOnline && this.remoteIds.has(session),
+                thumbnailsEnabled:this.remoteIds.has(session) ? this.artifactSessionReady(session) && this.pickerOnline : localPreview,
                 readPlaceholder:this.detailPlaceholder(),recheck:()=>this.recheckDetail(session),
                 controlNotice:this.detailControlState(),refreshingDevice:this.catalogBusy,
                 refreshDevice:()=>{ if (this.currentId===session && !this.catalogBusy) this.refreshCatalog(); },
@@ -4009,7 +4028,7 @@ struct Index {
                   GridCol() { this.card(item, index) }
                 }, (item: HomeCapability) => item.title)
               }.width('100%')
-              if (showsHomeGift(this.gift,this.giftBusy,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
+              if (!workspaceTeamId(this.businessAccount?.owner) && showsHomeGift(this.gift,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
                 HomeGiftBanner({
                   title:this.tr('每日积分礼'),action:this.tr(this.giftClaiming ? '领取中…' : '立即领取'),closeLabel:this.tr('关闭'),
                   large:largeCaseText(this.caseFontScale),loading:this.giftClaiming || (this.giftBusy && !this.gift),
@@ -4054,7 +4073,9 @@ struct Index {
           allowSend:!!this.cloudOptions?.mode?.models?.length && cloudPermitted(this.locationAccess?.admission) &&
             (!this.cloudOptions?.mode?.availability || cloudPermitted(this.cloudOptions.mode.availability)) &&
             !this.locationLoading && !this.locationError && !this.cloudCreating,onSend:(dictated:boolean) => this.sendCloudHome(dictated)})
-          .bindSheet($$this.createModelOpen,this.creationModelSheet(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.createModelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.createModelBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false})
+          .bindSheet($$this.createModelOpen,this.creationModelSheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.createModelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.createModelBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false})
       } else {
       if (this.offlineDetail()) {
         DesktopOfflineStatus({name:this.current()?.deviceName || this.findDesktop(this.current()?.deviceId || '')?.name || '',
@@ -4086,13 +4107,18 @@ struct Index {
         inheritedRef:this.currentId ? this.sessionDefault()?.modelRef || '' : this.activeAgent()?.defaultInput?.modelRef || '',
         inheritedVersion:this.currentId ? this.sessionDefault()?.version || '' : this.activeAgent()?.defaultInput?.modelVersion || '',
         inheritedThinking:this.currentId ? this.liveControl?.modelThinking || '' : this.activeAgent()?.defaultInput?.thinkingLevel || '',
+        cachedModelForSwitch:(value:ModelChoice) => this.cachedModelForSwitch(value),
         onModel:(v:ModelChoice) => { if (this.currentId) { this.chooseDetail(v); } else { this.storeHomeModel(v); } },openAgent:() => this.showAgentPicker(),generation:this.editorGeneration, deviceLabel:this.current()?.deviceName || this.selectedDesktopName() || '', openDevices:() => this.openLocation(), generating:this.remoteIds.has(this.currentId) ? this.showRemoteStop() : this.streaming(),stopEnabled:!this.remoteIds.has(this.currentId) || this.stopAllowed(), onStop: () => { this.stopReply(); }, allowSend:this.remoteIds.has(this.currentId) ? this.remoteTextEnabled() : !this.currentId && this.selectedDesktop && this.historyScope ? this.homeRemoteEnabled() : localPreview && !this.desktopLock() && !this.streaming() && !this.sessionReadOnly() && (!!this.currentId || !this.agentCatalog || this.agentCatalog.syncStatus !== 'ready' || !!this.activeAgent() && usableAgent(this.activeAgent()!)), onSend: (dictated:boolean) => { if (this.remoteIds.has(this.currentId) || !this.currentId && this.selectedDesktop && this.historyScope) { this.submitText(false,false,dictated); } else { this.sendLocal(); } }, visibleHeight: this.visibleHeight, draft: $draft, editing: $editing, attachments: $attachments, openLogin: () => { this.openLogin(); } })
         .visibility(this.hideDesktopComposer() ? Visibility.None : Visibility.Visible)
         .onAreaChange((_,area) => { if (Number(area.height)>0) this.composerHeight = Number(area.height); })
-        .bindSheet($$this.agentSheet,this.agentPicker(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
+        .bindSheet($$this.agentSheet,this.agentPicker(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
       // ArkUI replaces an earlier bindSheet on the same node. Keep the agent picker independent.
       Blank().width(0).height(0).hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.permissionOpen,this.permissionSheet(),{preferType:SheetType.BOTTOM,backgroundColor:$r('app.color.session_modal_surface'),
+        .bindSheet($$this.permissionOpen,this.permissionSheet(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          preferType:SheetType.BOTTOM,backgroundColor:$r('app.color.session_modal_surface'),
           maskColor:$r('app.color.home_model_sheet_scrim'),onWillAppear:() => this.permissionBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.home_model_sheet_scrim')),
           onWillDisappear:() => this.permissionBars.hide(),onDisappear:() => { this.permissionTarget = undefined; },
           showClose:false,height:SheetSize.FIT_CONTENT,dragBar:false,width:Math.min(this.overlayWindowWidth,640)})
@@ -4100,9 +4126,14 @@ struct Index {
         conversationDisclaimer(this.language,12)
       }
       }
-    }.id('home-reading-column').padding({ left: 16, right: 16, bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12 })
+    }.id('home-reading-column').padding({
+      left: ConversationMessageSpacing.desktopSideInset, right: ConversationMessageSpacing.desktopSideInset,
+      bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12
+    })
       .width('100%').constraintSize({maxWidth:conversationPageMaxWidth}).height('100%')
-      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
+      .bindSheet($$this.locationOpen,this.locationSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
   }
 
   build() {
@@ -4114,7 +4145,7 @@ struct Index {
             const main = this.agentCatalog?.items.find(a => a.agentId===this.agentCatalog?.defaultAgentId);
             if (main) this.selectAgent(main);
             this.selectSession('');
-          },homeDevice:this.selectedDesktop,devices:this.catalog.items,desktopBusy:this.syncingHistory,desktopFailed:this.historySyncFailed,desktopMore:this.catalogMore,desktopCount:this.catalogCount,loadMoreDesktop:() => this.loadMoreHistory(),retryDesktop:() => this.syncHistory(true),onCloudOpen:(task:CloudTaskParams) => this.openHomeCloud(task), unreadDone:this.unreadDone,unreadFailed:this.unreadFailed,giftAvailable:this.giftLogin || this.gift?.claimable === true,giftBusy:this.giftBusy,giftClaiming:this.giftClaiming,onGift:() => this.receiveGift(),devicesSelected:this.devicesOpen, deleteReason:(item:LocalConversation) => this.deletionReason(item),onDelete:(item:LocalConversation) => this.confirmDelete(item),selectedCloudId:this.devicesOpen || this.searchOpen ? '' : this.homeCloud[0]?.id || '',selectedId:this.devicesOpen || this.searchOpen || this.homeCloud.length ? '' : this.currentId, active:this.drawerOpen, onDevices:() => this.openDevices(),
+          },homeDevice:this.selectedDesktop,devices:this.catalog.items,desktopBusy:this.syncingHistory,desktopFailed:this.historySyncFailed,desktopMore:this.catalogMore,desktopCount:this.catalogCount,loadMoreDesktop:() => this.loadMoreHistory(),retryDesktop:() => this.syncHistory(true),onCloudOpen:(task:CloudTaskParams) => this.openHomeCloud(task), unreadDone:this.unreadDone,unreadFailed:this.unreadFailed,giftAvailable:!workspaceTeamId(this.businessAccount?.owner) && (this.giftLogin || this.gift?.claimable === true),giftBusy:this.giftBusy,giftClaiming:this.giftClaiming,onGift:() => this.receiveGift(),devicesSelected:this.devicesOpen, deleteReason:(item:LocalConversation) => this.deletionReason(item),onDelete:(item:LocalConversation) => this.confirmDelete(item),selectedCloudId:this.devicesOpen || this.searchOpen ? '' : this.homeCloud[0]?.id || '',selectedId:this.devicesOpen || this.searchOpen || this.homeCloud.length ? '' : this.currentId, active:this.drawerOpen, onDevices:() => this.openDevices(),
           onSearch:() => { analytics.page('search','drawer'); this.searchEntry++; this.searchFromDevices = this.devicesOpen; this.devicesOpen = false; this.searchOrigin = this.currentId; this.settle(false); this.searchOpen = true; this.searchDetail = false; }, accountLabel: this.accountLabel,
           sessions: this.sessions, onSelect: (id: string) => { this.selectSession(id); },
           onNewTask: () => { this.selectSession('',true); },
@@ -4249,7 +4280,9 @@ struct Index {
       .onActionCancel(() => { if (this.dragging) { this.settle(this.drawerOpen); } }))
     // The inset sheet paints its own bottom. Its exposed sides need the same
     // underlying canvas as the rest of the native mask.
-    .bindSheet($$this.showCases, this.caseSheet(), { maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
+    .bindSheet($$this.showCases, this.caseSheet(), {
+      borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+      maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
       width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},
       height:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? SheetSize.LARGE : '70%',
       detents:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? [SheetSize.LARGE] : ['70%',SheetSize.LARGE],

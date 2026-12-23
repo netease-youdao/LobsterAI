@@ -288,20 +288,6 @@ struct Billing {
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
-  @Builder
-  link(label:string, address:string) {
-    Text(this.tr(label)).fontSize(14).fontColor($r('app.color.history_neutral')).decoration({type:TextDecorationType.Underline}).constraintSize({minHeight:48})
-      .onClick(() => {
-        const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-        ctx.startAbility({action:address.startsWith('tel:') ? 'ohos.want.action.dial' : 'ohos.want.action.viewData',uri:address})
-          .catch(() => this.getUIContext().getPromptAction().showToast({message:this.tr('无法打开链接。')}));
-      })
-  }
-  @Builder
-  appleLinks() {
-    this.link('查看 Apple 购买记录','https://reportaproblem.apple.com/')
-    this.link('联系 Apple 支持','https://support.apple.com/zh-cn/contact')
-  }
   private statusInk(status?:string):Resource {
     if (status === 'issued') return $r('app.color.history_success');
     if (status === 'pending' || status === 'issuing') return $r('app.color.history_warning');
@@ -458,14 +444,8 @@ struct Billing {
           Text(this.tr('开票说明')).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.history_neutral'))
         }
         Column() {
-          Text(this.tr('有道支付的订单可在本页开票。App Store 订阅的发票问题，请联系 Apple 支持。'))
+          Text(this.tr('有道支付的订单可在本页开票。'))
             .fontSize(14).lineHeight('20fp').fontColor($r('app.color.history_neutral'))
-          if (this.largeText()) {
-            this.appleLinks()
-          } else {
-            Row({space:20}) { this.appleLinks() }
-          }
-          this.link(this.tr('Apple 客服 %s').replace('%s','400-666-8800'),'tel:4006668800')
         }.padding({left:26}).alignItems(HorizontalAlign.Start)
       }.alignItems(HorizontalAlign.Start).width('100%')
     }
@@ -623,7 +603,7 @@ struct Billing {
       if (this.submitted && !this.panel) {
         Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
         Row({space:12}) {
-          Image($r('app.media.feedback_check_circle')).width(23.1).height(23.1).colorFilter(iconTint($r('app.color.history_success')))
+          Image($r('app.media.feedback_check_circle')).width(23.1).height(23.1)
           Column({space:4}) {
             Text(this.tr('开票申请已提交')).fontSize(14).fontWeight(FontWeight.Medium)
             Text(this.tr('发票开具后将发送至你填写的邮箱。')).fontSize(12.5).fontColor($r('app.color.secondary'))
@@ -642,7 +622,9 @@ struct Billing {
       }
     }.width('100%').height('100%').padding({bottom:!this.panel && (this.selecting || this.submitted) ? 0 : 1}).backgroundColor($r('app.color.profile_canvas'))
       .onAreaChange((_,area) => { this.viewportHeight = Number(area.height); })
-      .bindSheet($$this.sheetOpen,this.invoiceSheet(),{height:'94%',width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,
+      .bindSheet($$this.sheetOpen,this.invoiceSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:'94%',width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,
         dragBar:false,showClose:false,maskColor:$r('app.color.profile_sheet_scrim'),
         onWillAppear:() => this.sheetBars.sheet(this.getUIContext().getHostContext() as common.UIAbilityContext,$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.sheetBars.hide(),
         backgroundColor:$r('app.color.session_modal_surface'),

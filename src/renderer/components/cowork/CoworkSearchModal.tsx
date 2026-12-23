@@ -1,4 +1,5 @@
 import {
+  ArrowTurnDownRightIcon,
   ChatBubbleBottomCenterTextIcon,
   ChatBubbleLeftIcon,
   MagnifyingGlassIcon,
@@ -15,8 +16,11 @@ import {
   type CoworkSessionContentSearchItem,
   CoworkSessionStatusValue,
   type CoworkSessionSummary,
+  SubagentSessionStatus,
+  type SubagentSessionSummary,
 } from '../../types/cowork';
 import { getAgentDisplayNameById } from '../../utils/agentDisplay';
+import { getSubagentDisplayName } from '../../utils/subagentDisplay';
 import { formatAgentTaskRelativeTime } from '../agentSidebar/time';
 import Modal from '../common/Modal';
 import SkinPresentationScope from '../skin/SkinPresentationScope';
@@ -113,6 +117,7 @@ const renderHighlightedSnippet = (
 
 type SearchResultRow =
   | { kind: 'title'; session: CoworkSessionSummary }
+  | { kind: 'delegated'; run: SubagentSessionSummary }
   | { kind: 'content'; session: CoworkSessionSummary; match: CoworkSessionContentSearchItem['match'] };
 
 const Kbd: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -127,6 +132,7 @@ interface CoworkSearchModalProps {
   sessions: CoworkSessionSummary[];
   currentSessionId: string | null;
   onSelectSession: (session: CoworkSessionSummary) => void | Promise<void>;
+  onSelectDelegatedRun?: (run: SubagentSessionSummary) => void | Promise<void>;
 }
 
 const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
@@ -135,6 +141,7 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
   sessions,
   currentSessionId,
   onSelectSession,
+  onSelectDelegatedRun,
 }) => {
   const agents = useSelector((state: RootState) => state.agent.agents);
   const [searchQuery, setSearchQuery] = useState('');
@@ -142,11 +149,14 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
   const [searchResultQuery, setSearchResultQuery] = useState('');
   const [searchSessions, setSearchSessions] = useState<CoworkSessionSummary[]>(sessions);
   const [recentSessions, setRecentSessions] = useState<CoworkSessionSummary[]>(sessions);
+  const [delegatedRuns, setDelegatedRuns] = useState<SubagentSessionSummary[]>([]);
+  const [delegatedResultQuery, setDelegatedResultQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [contentResults, setContentResults] = useState<CoworkSessionContentSearchItem[]>([]);
   const [contentResultQuery, setContentResultQuery] = useState('');
   const [isContentLoading, setIsContentLoading] = useState(false);
   const contentRequestIdRef = useRef(0);
+  const delegatedRequestIdRef = useRef(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
@@ -178,26 +188,33 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
     return contentResults.filter(item => !titleSessionIds.has(item.session.id));
   }, [contentResultQuery, contentResults, displayedSessions, searchQuery]);
 
+  const displayedDelegatedRuns = useMemo(() => (
+    onSelectDelegatedRun && searchQuery.trim() && delegatedResultQuery === searchQuery.trim() ? delegatedRuns : []
+  ), [delegatedResultQuery, delegatedRuns, onSelectDelegatedRun, searchQuery]);
+
   const resultRows = useMemo<SearchResultRow[]>(() => [
     ...displayedSessions.map(session => ({ kind: 'title' as const, session })),
+    ...displayedDelegatedRuns.map(run => ({ kind: 'delegated' as const, run })),
     ...displayedContentResults.map(item => ({
       kind: 'content' as const,
       session: item.session,
       match: item.match,
     })),
-  ], [displayedContentResults, displayedSessions]);
+  ], [displayedContentResults, displayedDelegatedRuns, displayedSessions]);
 
   const agentNameBySessionId = useMemo(() => {
     const names = new Map<string, string>();
-    resultRows.forEach(({ session }) => {
-      const agentId = getSessionAgentId(session);
-      names.set(session.id, getAgentDisplayNameById(agentId, agents) ?? agentId);
+    resultRows.forEach((row) => {
+      if (row.kind === 'delegated') return;
+      const agentId = getSessionAgentId(row.session);
+      names.set(row.session.id, getAgentDisplayNameById(agentId, agents) ?? agentId);
     });
     return names;
   }, [agents, resultRows]);
 
   const hasQuery = searchQuery.trim().length > 0;
-  const isSearching = isLoading || isContentLoading;
+  const isSearching = isLoading || isContentLoading
+    || Boolean(onSelectDelegatedRun && hasQuery && delegatedResultQuery !== searchQuery.trim());
 
   useEffect(() => {
     if (isOpen) {
@@ -268,6 +285,21 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
   }, [debouncedSearchQuery, isOpen]);
 
   useEffect(() => {
+    const requestId = ++delegatedRequestIdRef.current;
+    const query = debouncedSearchQuery.trim();
+    if (!isOpen || !onSelectDelegatedRun || !query) {
+      setDelegatedRuns([]);
+      setDelegatedResultQuery('');
+      return;
+    }
+    void coworkService.searchDelegatedRuns(query, SEARCH_SESSION_LIMIT).then((result) => {
+      if (requestId !== delegatedRequestIdRef.current) return;
+      setDelegatedRuns(result.success ? result.runs ?? [] : []);
+      setDelegatedResultQuery(query);
+    });
+  }, [debouncedSearchQuery, isOpen, onSelectDelegatedRun]);
+
+  useEffect(() => {
     if (!isOpen) return;
     const requestId = contentRequestIdRef.current + 1;
     contentRequestIdRef.current = requestId;
@@ -301,6 +333,20 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
   }, [resultRows]);
 
   const handleSelectRow = useCallback(async (row: SearchResultRow) => {
+    if (row.kind === 'delegated') {
+      const targetId = row.run.agentId?.trim() || AgentId.Main;
+      reportTaskSearchAction('select_result', {
+        agentType: targetId === AgentId.Main ? 'main' : 'custom',
+        hasQuery: searchQuery.trim().length > 0,
+        isCurrentSession: false,
+        resultCount: resultRows.length,
+        sessionStatus: row.run.status,
+      });
+      await onSelectDelegatedRun?.(row.run);
+      onClose();
+      return;
+    }
+
     const { session } = row;
     reportTaskSearchAction(row.kind === 'content' ? 'select_content_result' : 'select_result', {
       agentType: getSessionAgentType(session),
@@ -315,7 +361,7 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
     }
     await onSelectSession(session);
     onClose();
-  }, [currentSessionId, onClose, onSelectSession, resultRows.length, searchQuery]);
+  }, [currentSessionId, onClose, onSelectDelegatedRun, onSelectSession, resultRows.length, searchQuery]);
 
   const handleClose = useCallback(() => {
     reportTaskSearchAction('close', {
@@ -423,14 +469,89 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
               </div>
             ) : (
               resultRows.map((row, index) => {
+                const isActive = index === activeIndex;
+                const startsSection = hasQuery && resultRows[index - 1]?.kind !== row.kind;
+                if (row.kind === 'delegated') {
+                  const { run } = row;
+                  const targetAgentId = run.agentId?.trim() || AgentId.Main;
+                  const callerAgentId = run.callerAgentId?.trim() || run.parentAgentId?.trim() || AgentId.Main;
+                  const targetAgentName = getAgentDisplayNameById(targetAgentId, agents) ?? targetAgentId;
+                  const callerAgentName = getAgentDisplayNameById(callerAgentId, agents) ?? callerAgentId;
+                  const runTitle = getSubagentDisplayName(run, agents);
+                  const isRunning = run.status === SubagentSessionStatus.Running;
+                  const relativeTime = formatAgentTaskRelativeTime(run.updatedAt ?? run.endedAt ?? run.createdAt);
+                  return (
+                    <React.Fragment key={`delegated:${run.id}`}>
+                      {startsSection && (
+                        <div className={`${SECTION_LABEL_CLASS_NAME} ${index > 0 ? 'mt-2.5' : ''}`}>
+                          {i18nService.t('searchDelegatedResults')}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        ref={(node) => {
+                          if (node && isActive && navigationSourceRef.current === 'keyboard') {
+                            node.scrollIntoView({ block: 'nearest' });
+                          }
+                        }}
+                        onClick={() => void handleSelectRow(row)}
+                        onMouseMove={() => {
+                          navigationSourceRef.current = 'pointer';
+                          if (activeIndex !== index) setActiveIndex(index);
+                        }}
+                        data-skin-search-result-active={isActive ? 'true' : undefined}
+                        className={`flex w-full items-start gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors ${
+                          isActive ? 'bg-black/[0.045] dark:bg-white/[0.07]' : ''
+                        }`}
+                      >
+                        <span
+                          className={`flex h-[18px] w-4 shrink-0 items-center justify-center transition-colors ${
+                            isActive ? 'text-secondary' : 'text-secondary/50'
+                          }`}
+                        >
+                          {isRunning ? (
+                            <svg className="h-3.5 w-3.5 animate-spin text-primary" viewBox="0 0 24 24" fill="none">
+                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+                            </svg>
+                          ) : (
+                            <ArrowTurnDownRightIcon className="h-4 w-4" aria-hidden="true" />
+                          )}
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="flex w-full items-center gap-2.5 text-[13px] leading-[18px]">
+                            <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                              {renderHighlightedTitle(runTitle, searchQuery)}
+                            </span>
+                            <span className="shrink-0 rounded-[5px] bg-surface-raised px-1.5 text-[11px] leading-[18px] text-secondary">
+                              {i18nService.t('myAgentSidebarDelegatedFrom').replace('{agent}', callerAgentName)}
+                            </span>
+                            <span className="max-w-[136px] shrink-0 truncate text-[12px] text-secondary/70">
+                              {targetAgentName}
+                            </span>
+                            <span
+                              className="min-w-[36px] shrink-0 text-right text-[12px] tabular-nums text-secondary/50"
+                              title={relativeTime.full}
+                            >
+                              {relativeTime.compact}
+                            </span>
+                          </span>
+                          {run.parentTitle && (
+                            <span className="truncate text-[12px] leading-[18px] text-secondary/75">
+                              {run.parentTitle}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    </React.Fragment>
+                  );
+                }
                 const { session } = row;
                 const agentName = agentNameBySessionId.get(session.id) ?? getSessionAgentId(session);
                 const isCurrent = session.id === currentSessionId;
-                const isActive = index === activeIndex;
                 const isRunning = session.status === CoworkSessionStatusValue.Running;
                 const relativeTime = formatAgentTaskRelativeTime(session.updatedAt || session.createdAt);
                 const isContentRow = row.kind === 'content';
-                const startsSection = hasQuery && resultRows[index - 1]?.kind !== row.kind;
                 const RowIcon = isContentRow ? ChatBubbleBottomCenterTextIcon : ChatBubbleLeftIcon;
                 return (
                   <React.Fragment key={`${row.kind}:${session.id}`}>

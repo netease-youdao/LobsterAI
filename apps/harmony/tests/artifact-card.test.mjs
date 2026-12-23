@@ -21,6 +21,11 @@ function fixture(file=origin) {
   const analytics=recordingAnalytics();
   state.tracked=analytics.events;
   const card=runInNewContext(cardJS,{playTapFeedback(){},analytics,
+    fileUri:{getUriFromPath:path=>'file://'+path},
+    decodeArtifactImage:async (path,current,maxEdge)=>{
+      assert.equal(maxEdge,720);
+      return current() ? {path,getImageInfoSync:()=>({size:{width:480,height:640}})} : undefined;
+    },
     ...artifacts,businessFormsConnection:noop,feedbackDiagnostics:{record:noop},interfaceText:text=>text,
     downloadFailureMessage:(_,fallback)=>fallback,shareArtifact:async exported=>state.shares.push(exported),
     verifiedVideoName:async(path,name)=>state.verify?state.verify(path,name):'',videoMime:()=> 'video/mp4'
@@ -94,7 +99,73 @@ test('slow image placeholder is tappable, a late thumbnail cannot overwrite the 
   card.aboutToAppear();assert.equal(card.loadingThumbnail,true);
   await card.request('preview');finish('/thumbnail');await setImmediate();
   assert.equal(card.open,true);assert.equal(card.path,'/preview');assert.equal(card.loadingThumbnail,false);
-  assert.equal(card.thumbnailPath,'');assert.equal(card.detail(),'图片 · 512 字节');
+  assert.equal(card.thumbnail.path,'/thumbnail');assert.equal(card.detail(),'图片 · 512 字节');
+});
+
+test('cached ready images wait for the session, then load once and retain preview and share actions',async()=>{
+  const {card,state}=fixture({...origin,name:'generated-image-1.jpg',sizeBytes:'957000'});
+  card.thumbnailsEnabled=false;
+  card.aboutToAppear();
+  assert.equal(state.loads,0);
+  card.thumbnailsEnabled=true;
+  await card.loadThumbnail();
+  await card.loadThumbnail();
+  assert.equal(state.loads,1);
+  assert.equal(card.thumbnailRatio,0.75);
+  assert.equal(card.thumbnail.path,'/sample');
+  assert.equal(card.open,false);
+  assert.deepEqual(state.transfers,[]);
+  await card.request('preview');
+  assert.equal(card.open,true);
+  card.open=false;
+  await card.request('share');
+  assert.equal(state.shares[0].name,card.file.name);
+});
+
+test('cloud images and animated formats keep the file source, list rows skip automatic download',async()=>{
+  for(const [name,cloud] of [['photo.jpg',true],['moving.GIF',false],['moving.webp',false]]) {
+    const {card,state}=fixture({...origin,name});
+    card.cloud=cloud;
+    card.listRow=true;
+    await card.loadThumbnail();
+    assert.equal(state.loads,0);
+    card.listRow=false;
+    await card.loadThumbnail();
+    assert.equal(card.thumbnail,'file:///sample');
+  }
+});
+
+test('automatic image failures leave preview and share usable after a retry',async()=>{
+  const {card,state}=fixture({...origin,name:'photo.jpg'});
+  card.loader=async()=>{throw Error('offline')};
+  await card.loadThumbnail();
+  assert.equal(card.loadingThumbnail,false);
+  assert.equal(card.thumbnail,undefined);
+  assert.deepEqual(state.toasts,[]);
+  await card.request('preview');
+  assert.equal(card.retry,'preview');
+  card.loader=async()=>'/preview';
+  await card.request(card.retry);
+  assert.equal(card.open,true);
+  assert.equal(card.retry,'');
+  card.open=false;
+  await card.request('share');
+  assert.equal(state.shares[0].name,'photo.jpg');
+});
+
+test('a stale image or oversized resolved version cannot replace a file card',async()=>{
+  const {card,state}=fixture({...origin,name:'cat.png'});
+  card.resolveFile=async file=>({...file,sizeBytes:10485761});
+  await card.loadThumbnail();
+  assert.equal(state.loads,0);
+  card.resolveFile=undefined;
+  const pending=Promise.withResolvers();
+  card.loader=()=>pending.promise;
+  const loading=card.loadThumbnail();
+  card.aboutToDisappear();
+  pending.resolve('/old');
+  await loading;
+  assert.equal(card.thumbnail,undefined);
 });
 
 test('several file changes during a read queue one new snapshot and a manual refresh failure remains recoverable',async()=>{

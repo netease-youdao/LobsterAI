@@ -14,7 +14,9 @@ private enum BillingSheet: Identifiable {
 
 struct BillingView: View {
     let service: BillingServing
+    @ObservedObject var purchases: AppleIAPCoordinator
     let signIn: () async throws -> Void
+    @State private var restoreFeedback: IAPPurchaseFeedback?
     @State private var orders: [BillingOrder]?
     @State private var failure: String?
     @State private var needsLogin = false
@@ -32,6 +34,9 @@ struct BillingView: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 14) {
+                if let orders, !orders.isEmpty { summary(orders) }
+                // Apple subscriptions can exist even when there are no invoiceable orders.
+                if !selecting { restorePurchasesRow }
                 if let failure {
                     Text(failure).lobsterFont(.secondaryBody)
                     Button(L10n.text(needsLogin ? "usage.login" : "common.retry")) { Task { await reload(signInFirst: needsLogin) } }
@@ -58,7 +63,6 @@ struct BillingView: View {
                                 .allowsHitTesting(false)
                         )
                     } else {
-                        summary(orders)
                         sectionHeader
                         ForEach(orders) { order in orderRow(order) }
                     }
@@ -97,6 +101,9 @@ struct BillingView: View {
         }
         .task { await reload() }
         .refreshable { await reload() }
+        .lobsterAlert(item: $restoreFeedback, abovePresentedSheet: true) { result in
+            .restorePurchases(result, retry: restorePurchases)
+        }
         .sheet(item: $sheet, onDismiss: {
             guard refreshOnDismiss else { return }
             refreshOnDismiss = false
@@ -117,6 +124,42 @@ struct BillingView: View {
             }
             .environment(\.sizeCategory, sizeCategory)
         }
+    }
+
+    private var restorePurchasesRow: some View {
+        let restoring = purchases.restoreInProgress
+        return Button(action: restorePurchases) {
+            HStack(spacing: 12) {
+                Group {
+                    if restoring {
+                        LobsterActivityIndicator(color: .label)
+                    } else {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 18, weight: .medium))
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
+                Text(L10n.text(restoring ? "iap.restore.loading" : "iap.restore"))
+                    .lobsterFont(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(LobsterTheme.Colors.primaryText)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(LobsterTheme.Colors.elevatedSurface, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(LobsterScalePressStyle())
+        .disabled(purchases.busy || needsLogin)
+        .accessibilityIdentifier("billing.restorePurchases")
+    }
+
+    private func restorePurchases() {
+        guard !purchases.busy, !needsLogin else { return }
+        IAPDiagnostics.record("renderer restore_tapped source=billing unresolved=\(purchases.hasUnresolvedPurchase)")
+        purchases.restoreFromUserAction { restoreFeedback = $0 }
     }
 
     private var appleBillingHelp: some View {
@@ -416,6 +459,19 @@ struct BillingView: View {
             needsLogin = signInFirst || UsageService.requiresLogin(error)
             failure = error.localizedDescription
         }
+    }
+}
+
+extension LobsterAlert {
+    static func restorePurchases(_ result: IAPPurchaseFeedback, retry: @escaping () -> Void) -> LobsterAlert {
+        let title = Text(L10n.text(result.kind == .restoreResult ? "iap.restore" : "iap.restore.failed_title"))
+        if result.kind == .restoreFailure {
+            return LobsterAlert(title: title, message: Text(result.message),
+                primaryButton: .default(Text(L10n.text("common.retry")), action: retry),
+                secondaryButton: .cancel())
+        }
+        return LobsterAlert(title: title, message: Text(result.message),
+                            dismissButton: .default(Text(L10n.text("common.done"))))
     }
 }
 

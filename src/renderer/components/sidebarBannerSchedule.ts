@@ -62,10 +62,17 @@ const normalizeBanner = (value: unknown): ClientBanner | null => {
     return null;
   }
   const normalizedLinkUrl = typeof value.linkUrl === 'string' ? value.linkUrl.trim() : '';
-  return {
+  const normalizedBanner: ClientBanner = {
     ...(value as unknown as ClientBanner),
     linkUrl: normalizedLinkUrl,
   };
+  if (typeof value.prefillPrompt === 'string') {
+    const trimmedPrompt = value.prefillPrompt.trim();
+    normalizedBanner.prefillPrompt = trimmedPrompt || null;
+  } else if (value.prefillPrompt !== undefined && value.prefillPrompt !== null) {
+    delete normalizedBanner.prefillPrompt;
+  }
+  return normalizedBanner;
 };
 
 const isBannerCompatible = (

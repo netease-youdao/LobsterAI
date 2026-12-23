@@ -1,8 +1,8 @@
 import type { AgentSource } from '@shared/agent/constants';
 
 import type { Platform } from '../../../shared/platform';
-import type { CoworkSessionStatus } from '../../types/cowork';
-import type { AgentSidebarIndicator, PinnedTaskSortMode } from './constants';
+import type { CoworkSessionStatus, SubagentSessionSummary } from '../../types/cowork';
+import type { AgentSidebarIndicator, AgentSidebarItemKind, PinnedTaskSortMode } from './constants';
 
 export interface AgentSidebarAgentSummary {
   id: string;
@@ -34,6 +34,13 @@ export interface AgentSidebarTaskNode {
   forkGitBranch?: string | null;
   imPlatform?: Platform | null;
   isExternalDshSession?: boolean;
+  itemKind?: AgentSidebarItemKind;
+  delegatedRun?: SubagentSessionSummary;
+  callerAgentId?: string | null;
+  callerAgentName?: string | null;
+  rootAgentId?: string | null;
+  rootAgentName?: string | null;
+  promotedSessionId?: string | null;
   updatedAt: number;
   createdAt: number;
   indicator: AgentSidebarIndicator;

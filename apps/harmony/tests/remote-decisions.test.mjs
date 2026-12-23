@@ -52,6 +52,26 @@ test('v4 legacy snapshot can expose approvals with pagination and uses the serve
   const v=await readDecisions(async p=>JSON.stringify(p.includes('snapshot')?{session:page.session,snapshotSeq:'100',serverTime:page.serverTime,pendingApprovals:[],approvalsNextCursor:'next'}:{items:[approval]}),legacy,'s','d');
   assert.ok(decisionAllowed(v.rows[0],v,legacy,device,now));assert.equal(v.serverTime,now);
 });
+test('workspace temp write previews allow only desktop-authorized decisions',()=>{
+  const target='C:\\Users\\demo\\project\\.dsh-temp\\pomodoro-qa\\cdp-smoke.cjs';
+  const preview='// timer smoke test\n'.repeat(180)+'…（共 12000 字符，完整内容请在电脑查看）';
+  const summary='仅本次允许放宽沙箱限制，创建或覆盖以下文件。\n'+target+'\n\n'+preview;
+  const write={...approval,title:'确认写入文件',summary,summaryTruncated:false};
+  const card=approvalDetails(write.title,write.summary);
+  assert.equal(card.sandboxNote,true);
+  assert.equal(card.target,target);
+  assert.equal(card.preview,preview);
+  const waiting={...view,status:'waiting_approval',rows:[write]};
+  assert.ok(decisionAllowed(write,waiting,caps,device,now));
+  for (const decision of ['approve','deny']) {
+    const command=JSON.parse(decisionBody('c',write,waiting,decision,{},now));
+    assert.equal(command.payload.decision,decision);
+    assert.equal(command.payload.operationDigest,write.operationDigest);
+  }
+  for (const change of [{summaryTruncated:true},{remoteAllowed:false},{requiresLocalAction:true}]) {
+    assert.equal(decisionAllowed({...write,...change},waiting,caps,device,now),false);
+  }
+});
 test('native approval details retain paths and preview, including collapsed and expanded changes',async()=>{
   const patch=Array.from({length:9},(_,i)=>'+'+i).join('\n');
   const d=approvalDetails('审批','仅本次允许修改以下文件。\r\n项目说明.md\r\n\r\n'+patch);

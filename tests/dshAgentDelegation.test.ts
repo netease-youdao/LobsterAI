@@ -187,11 +187,11 @@ describe('dsh agent-delegation helpers', () => {
     })).toEqual(collaborators[3]);
   });
 
-  test('buildUnifiedSubagentSectionPrompt and rewriteSubagentIdentityContext align prompts with unified subagent', async () => {
+  test('buildUnifiedSubagentSectionPrompt and formatRootSubagentIdentity align prompts with unified subagent', async () => {
     const {
       buildUnifiedSubagentSectionPrompt,
       DELEGATE_MAX_DEPTH,
-      rewriteSubagentIdentityContext,
+      formatRootSubagentIdentity,
     } = await import(helpersUrl);
 
     expect(DELEGATE_MAX_DEPTH).toBe(4);
@@ -203,11 +203,21 @@ describe('dsh agent-delegation helpers', () => {
     const withoutSpecialists = buildUnifiedSubagentSectionPrompt({ hasCollaborators: false });
     expect(withoutSpecialists).not.toContain('Specialist-first collaboration');
 
-    const rawIdentity = 'You are the root agent. Your name is "lead".\n\nUse list_agents({}) to find your collaborator agents and their names.';
-    const rewritten = rewriteSubagentIdentityContext(rawIdentity, true);
-    expect(rewritten).toContain('does NOT list configured specialist agents');
-    expect(rewritten).toContain('Available Specialist Agents');
-    expect(rewritten).not.toContain('to find your collaborator agents');
+    const root = { canDelegate: true, canMessage: false, hasCollaborators: true };
+    const first = formatRootSubagentIdentity('lead', root);
+    expect(first).toContain('Your name is "lead"');
+    expect(first).toContain('Available Specialist Agents');
+    expect(first).toContain('subagent({ agent_id, description, prompt })');
+    expect(first).not.toContain('send_message');
+    const generic = formatRootSubagentIdentity('lead', { ...root, hasCollaborators: false });
+    expect(generic).toContain('subagent({ description, prompt })');
+    expect(generic).not.toContain('agent_id');
+    const followUp = formatRootSubagentIdentity('lead', { ...root, canMessage: true });
+    expect(followUp).toContain('send_message');
+    expect(followUp).toContain('tree name');
+    expect(followUp).toContain('does NOT list configured specialist agents');
+    expect(followUp).not.toContain('to find your collaborator agents');
+    expect(formatRootSubagentIdentity('lead', { ...root, canDelegate: false })).not.toContain('subagent(');
   });
 
   test('formatCollaboratorRosterPrompt renders skills, cwd, and caps inline rows cleanly', async () => {

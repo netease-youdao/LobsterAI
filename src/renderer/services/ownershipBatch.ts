@@ -14,7 +14,11 @@ import type {
 import { RemoteSettingsError } from '@shared/remote/constants';
 
 import { remoteConnectionFailure } from '../components/settings/remoteControlState';
-import type { ToastEventDetail } from '../components/Toast';
+import {
+  APP_SHOW_TOAST_EVENT,
+  type ToastEventDetail,
+  ToastTone,
+} from '../components/Toast';
 import { store } from '../store';
 import { i18nService } from './i18n';
 import { remoteSettingsService } from './remoteSettings';
@@ -251,8 +255,9 @@ function hasUndecidedLegacyHistory(summary: LegacyOwnershipSummary | null): bool
   );
 }
 
-function showToast(message: string): void {
-  window.dispatchEvent(new CustomEvent<ToastEventDetail>('app:showToast', { detail: { message } }));
+function showToast(message: string, tone?: ToastTone): void {
+  const detail: ToastEventDetail = tone ? { message, tone } : { message };
+  window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, { detail }));
 }
 
 export const ownershipBatchService = {
@@ -545,7 +550,10 @@ export const ownershipBatchService = {
       panel = null;
       notifyPanel();
       void this.refreshSummary({ force: true });
-      showToast(i18nService.t(current.alsoEnableRemoteControl ? 'remoteEnabledBothToast' : 'cloudSyncEnabledToast'));
+      showToast(
+        i18nService.t(current.alsoEnableRemoteControl ? 'remoteEnabledBothToast' : 'cloudSyncEnabledToast'),
+        ToastTone.Success,
+      );
       return true;
     } catch (error) {
       if (reqSeq !== sequence || gen !== currentGeneration()) return false;
@@ -944,18 +952,11 @@ export const ownershipBatchService = {
       clearPreviewCache();
       panel = null;
       notifyPanel();
-      const toastKey = recovered
-        ? 'cloudSyncRecoveryNewTasksOnly'
-        : current.mode === LegacyBatchModalMode.EnableCloudSync && current.alsoEnableRemoteControl
-          ? (syncedAgents
-            ? 'remoteEnabledBothLegacyDismissedWithAgentsToast'
-            : 'remoteEnabledBothLegacyDismissedToast')
-          : hadSkippedOrDeferredAgents && !syncedAgents
-            ? 'cloudSyncLegacyDismissedAgentsPartialToast'
-            : syncedAgents
-              ? 'cloudSyncLegacyDismissedWithAgentsToast'
-              : 'cloudSyncLegacyDismissedToast';
-      showToast(i18nService.t(toastKey));
+      if (recovered) {
+        showToast(i18nService.t('cloudSyncRecoveryNewTasksOnly'), ToastTone.Info);
+      } else if (hadSkippedOrDeferredAgents && !syncedAgents) {
+        showToast(i18nService.t('cloudSyncLegacyDismissedAgentsPartialToast'), ToastTone.Warning);
+      }
       void this.refreshSummary({ force: true });
     } catch (error) {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
@@ -1048,7 +1049,7 @@ export const ownershipBatchService = {
               .replace('{agents}', String(committedAgents))
             : i18nService.t('cloudSyncBatchCompletedToast')
               .replace('{count}', String(committedSessions));
-        showToast(toastMessage);
+        showToast(toastMessage, ToastTone.Success);
       } else {
         panel = {
           ...current,
@@ -1084,7 +1085,6 @@ export const ownershipBatchService = {
         clearPreviewCache();
         panel = null;
         notifyPanel();
-        showToast(i18nService.t('cloudSyncLegacyDismissedToast'));
         void this.refreshSummary({ force: true });
       } catch (error) {
         if (reqSeq !== sequence || gen !== currentGeneration()) return;

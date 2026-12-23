@@ -14,6 +14,7 @@ import {
   type WorkspaceDirectoryEntry,
   WorkspaceDirectoryEntryKind,
 } from '@shared/artifactPreview/blankDocument';
+import { COWORK_TEMP_SESSION_ID_PREFIX } from '@shared/cowork/constants';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { normalizeFilePathForDedup } from '@/services/artifactParser';
@@ -139,6 +140,7 @@ const WorkspaceFileBrowser: React.FC<WorkspaceFileBrowserProps> = ({
   onRevealWorkspace,
 }) => {
   const isDrawerVariant = variant === WorkspaceFileBrowserVariant.Drawer;
+  const waitingForSession = sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX);
   const normalizedWorkingDirectory = useMemo(
     () => normalizeDirectoryKey(workingDirectory),
     [workingDirectory],
@@ -246,7 +248,6 @@ const WorkspaceFileBrowser: React.FC<WorkspaceFileBrowserProps> = ({
   }) => {
     const effectiveIncludeHidden = options?.includeHidden ?? includeHiddenRef.current;
     const generation = ++loadGenerationRef.current;
-    setIsRefreshing(true);
 
     if (options?.resetExpanded) {
       const restoredExpanded = new Set(persistedExpandedDirsByScope.get(scopeKey) ?? []);
@@ -256,6 +257,9 @@ const WorkspaceFileBrowser: React.FC<WorkspaceFileBrowserProps> = ({
       setResolvedRootPath(normalizedWorkingDirectory);
     }
 
+    // Clear the previous scope first. The stored session ID will trigger the first load.
+    if (waitingForSession) return;
+    setIsRefreshing(true);
     try {
       const rootKey = await loadDirectory(undefined, {
         includeHidden: effectiveIncludeHidden,
@@ -285,7 +289,7 @@ const WorkspaceFileBrowser: React.FC<WorkspaceFileBrowserProps> = ({
         setIsRefreshing(false);
       }
     }
-  }, [loadDirectory, normalizedWorkingDirectory, scopeKey]);
+  }, [loadDirectory, normalizedWorkingDirectory, scopeKey, waitingForSession]);
 
   // Reload whenever workspace directory or session changes.
   useEffect(() => {
@@ -485,6 +489,14 @@ const WorkspaceFileBrowser: React.FC<WorkspaceFileBrowserProps> = ({
       }
     }
   }, [rows, toggleDirectory]);
+
+  if (waitingForSession) {
+    return (
+      <div role="status" className="flex flex-1 items-center justify-center p-3 text-center text-xs text-muted">
+        {t('workspaceFilesAwaitingSession')}
+      </div>
+    );
+  }
 
   if (isDrawerVariant) {
     const isExpandedSection = isDrawerSectionExpanded || Boolean(effectiveFilterQuery.trim());

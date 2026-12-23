@@ -46,11 +46,11 @@ export const PartialDeliveryProof = { Written: 'written', Produced: 'produced', 
 type PartialDeliveryProof = typeof PartialDeliveryProof[keyof typeof PartialDeliveryProof];
 
 /** Only complete, stable directory scans may establish that an output did not exist. */
-export async function captureDeliveryBaseline(roots: string[], current: () => boolean, observedBefore?: number, diagnostic?: DeliveryRejectionDiagnostic): Promise<DeliveryBaseline> {
+export async function captureDeliveryBaseline(roots: string[], current: () => boolean, observedBefore?: number, diagnostic?: DeliveryRejectionDiagnostic, budgetMs = REMOTE_DELIVERY_BASELINE_BUDGET_MS): Promise<DeliveryBaseline> {
   const scannedAt = observedBefore ?? Date.now();
   const directories: Array<DeliveryDirectory | undefined> = [];
   const identities: Array<DeliveryRoot | undefined> = [];
-  const deadline = performance.now() + REMOTE_DELIVERY_BASELINE_BUDGET_MS;
+  const deadline = performance.now() + budgetMs;
   let accepting = true;
   const withinBudget = (): boolean => accepting && performance.now() < deadline;
   const active = (): boolean => withinBudget() && permitted(current);
@@ -106,7 +106,7 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
   };
   try {
     const selected = [...new Set(roots.slice(0, MAX_ROOTS).filter(value => path.isAbsolute(value)).map(value => path.resolve(value)))];
-    await Promise.race([Promise.all(selected.map(scan)), new Promise<void>(resolve => { timer = setTimeout(resolve, REMOTE_DELIVERY_BASELINE_BUDGET_MS); })]);
+    await Promise.race([Promise.all(selected.map(scan)), new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); })]);
   } finally {
     accepting = false;
     if (timer) clearTimeout(timer);
@@ -126,7 +126,7 @@ export function newWebsiteDirectory(baseline: DeliveryBaseline, dir: string): bo
 /** A nested output needs evidence for the named file because the baseline does not scan subdirectories. */
 export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath: string, finishedAt: number,
   current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic, nested?: 'created' | 'written',
-  proof?: PartialDeliveryProof): Promise<{
+  proof?: PartialDeliveryProof | { identity: string }): Promise<{
     filePath: string; identity: string; sizeBytes: string; directories: Array<{ path: string; identity: string }>;
   } | null> {
   const active = (): boolean => permitted(baseline.current) && permitted(current);
@@ -171,7 +171,12 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
       || stat.size < 1 || stat.size > limit || stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt)
       return reportDeliveryRejection(diagnostic, !active() ? 'RECEIPT_CONTEXT_EXPIRED' : stat.size < 1 || stat.size > limit ? 'FILE_SIZE_INVALID'
         : stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt ? 'FILE_CHANGED_AFTER_FINISH' : 'FILE_NOT_PLAIN_REGULAR');
-    if (!inventory || parts.length && !allowUnchanged) {
+    const identity = fileIdentity(stat);
+    // An exact version can predate an incomplete scan on a follow-up. The
+    // collector also checks its digest after sealing the bytes.
+    if (typeof proof === 'object') {
+      if (identity !== proof.identity) return reportDeliveryRejection(diagnostic, 'FILE_RECHECK_FAILED');
+    } else if (!inventory || parts.length && !allowUnchanged) {
       const start = directory.scannedAt ?? Infinity;
       const newDirectory = inventory?.existingNames && !inventory.existingNames.has(parts[0].normalize('NFC').toLowerCase());
       // An existing directory has no per-file baseline. Reject ambiguous creation times in the dispatch millisecond.
@@ -179,7 +184,6 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
       const written = (nested === 'written' || proof === PartialDeliveryProof.Written) && Math.floor(stat.mtimeMs) > start;
       if (!(created || written)) return reportDeliveryRejection(diagnostic, 'LINK_FILE_UNCHANGED');
     }
-    const identity = fileIdentity(stat);
     if (inventory?.path === root && Object.prototype.hasOwnProperty.call(inventory.files, name)
       && (inventory.files[name] === null || !allowUnchanged && inventory.files[name] === identity))
       return reportDeliveryRejection(diagnostic, inventory.files[name] === null ? 'BASELINE_FILE_NOT_REGULAR' : 'LINK_FILE_UNCHANGED');

@@ -176,4 +176,78 @@ describe('LibraryIndexService', () => {
     );
     expect(status.watcherDegraded).toBe(true);
   });
+
+  test('excludes app log directories and skips watching .log files without blocking sibling artifacts', async () => {
+    const userDataDir = path.join(tempDir, 'user-data');
+    const userDataLogsDir = path.join(userDataDir, 'logs');
+    const macLogsDir = path.join(tempDir, 'library-logs');
+    const projectDir = path.join(tempDir, 'project');
+    fs.mkdirSync(userDataLogsDir, { recursive: true });
+    fs.mkdirSync(macLogsDir, { recursive: true });
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const remoteLog = path.join(userDataLogsDir, 'remote.log');
+    const macRemoteLog = path.join(macLogsDir, 'remote.log');
+    const workspaceLog = path.join(projectDir, 'server.log');
+    const siblingHtml = path.join(projectDir, 'report.html');
+    fs.writeFileSync(remoteLog, 'initial');
+    fs.writeFileSync(macRemoteLog, 'initial');
+    fs.writeFileSync(workspaceLog, 'initial');
+    fs.writeFileSync(siblingHtml, '<html></html>');
+
+    // Simulate a legacy already-indexed remote.log row in SQLite before upgrade.
+    const existingLogItem = store.upsertFile({
+      pathKey: remoteLog,
+      filePath: remoteLog,
+      fileName: 'remote.log',
+      extension: '.log',
+      artifactType: LibraryArtifactType.Text,
+      category: LibraryCategory.Document,
+      sizeBytes: 7,
+      fileMtimeMs: 100,
+      availability: LibraryAvailability.Available,
+      origin: LibraryOrigin.Conversation,
+      verifiedAt: 100,
+    });
+    const existingWorkspaceLog = store.upsertFile({
+      pathKey: workspaceLog,
+      filePath: workspaceLog,
+      fileName: 'server.log',
+      extension: '.log',
+      artifactType: LibraryArtifactType.Text,
+      category: LibraryCategory.Document,
+      sizeBytes: 7,
+      fileMtimeMs: 100,
+      availability: LibraryAvailability.Available,
+      origin: LibraryOrigin.Conversation,
+      verifiedAt: 100,
+    });
+    trackFile(siblingHtml);
+
+    const watch = vi.spyOn(fs, 'watch');
+    service = new LibraryIndexService({
+      store,
+      userDataPath: userDataDir,
+      excludedDirs: [macLogsDir],
+      onChanged: vi.fn(),
+      getMetadata: () => undefined,
+      setMetadata: () => undefined,
+    });
+    service.start();
+
+    // Never watch userData/logs, but still watch projectDir for siblingHtml (ignoring workspaceLog).
+    expect(watch.mock.calls.map(([directory]) => directory)).toEqual([projectDir]);
+    expect(service.getStatus()).toMatchObject({ watchedDirectoryCount: 1, watcherDegraded: false });
+
+    // Adding files from excluded log dirs is ignored.
+    const added = await service.addLocalFiles([remoteLog, macRemoteLog]);
+    expect(added.items).toHaveLength(0);
+    expect(added.ignoredPaths).toEqual([remoteLog, macRemoteLog]);
+
+    // Appending to already-indexed remote.log does not refresh size_bytes during repair/reconcile.
+    fs.appendFileSync(remoteLog, '-more-log-bytes');
+    await service.repair();
+    expect(store.getItem(existingLogItem.itemId)?.sizeBytes).toBe(7);
+    expect(existingWorkspaceLog.itemId).toBeTruthy();
+  });
 });

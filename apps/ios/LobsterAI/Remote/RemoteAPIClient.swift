@@ -809,6 +809,7 @@ final class RemoteAPIClient {
         }
         guard let seconds = seconds, seconds < Double(Int.max / 1_000) else { return details }
         return RemoteErrorDetails(
+            field: details?.field, currentVersion: details?.currentVersion,
             error: details?.error, diagnosticId: details?.diagnosticId, reason: details?.reason, retryable: details?.retryable,
             retryAfterMs: max(details?.retryAfterMs ?? 0, Int(ceil(seconds * 1_000))),
             reasonDetail: details?.reasonDetail, requestId: details?.requestId,
@@ -833,6 +834,7 @@ final class RemoteAPIClient {
         let identifierCollections: Set<String> = [
             "devices", "access-requests", "grants", "sessions", "commands",
             "messages", "tools", "approvals", "runs", "input-assets", "order",
+            "schedules", "schedule-occurrences", "schedule-requests",
             "tasks", "questions", "uploads", "input-preparations", "artifacts", "artifact-uploads", "agents", "agent-settings-operations"
         ]
         let staticDeviceRoutes: Set<String> = ["register"]

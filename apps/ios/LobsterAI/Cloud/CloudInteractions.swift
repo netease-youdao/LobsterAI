@@ -135,7 +135,8 @@ extension CloudWorkspace {
             }
             let request = CloudTurnRequest(requestId: requestID.uuidString.lowercased(), catalogVersion: nil, expert: nil,
                 model: model.map { .init(modelRef: $0.modelRef, version: $0.version) }, expectedVersion: task.version,
-                input: .init(text: text, assets: assets, preferredSkills: skills.isEmpty ? nil : skills.sorted { $0.id < $1.id }))
+                input: .init(text: text, assets: assets, preferredSkills: skills.isEmpty ? nil : skills.sorted { $0.id < $1.id },
+                             scheduleTimeZone: capabilities?.scheduleTimeZone()))
             let imageAvailable = capabilities?.features.imageGeneration == true && optionsTaskID == task.id &&
                 optionsVersion == task.version && nextImageAvailable
             if submit(CloudPendingTurn(supportsImageGeneration: imageAvailable, taskID: task.id, request: request), analytics: analytics) { completion(.success(())) }

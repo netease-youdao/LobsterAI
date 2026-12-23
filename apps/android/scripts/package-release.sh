@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Add new distribution channels here. Names also become the analytics channel.
-SUPPORTED_CHANNELS=(official xiaomi huawei oppo vivo honor yingyongbao)
+SUPPORTED_CHANNELS=(official xiaomi huawei oppo vivo honor yingyongbao lenovo)
 
 usage() {
   echo "Usage: $0 --channel=<name> [--clean]"

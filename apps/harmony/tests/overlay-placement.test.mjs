@@ -9,13 +9,18 @@ import test from 'node:test';
 
 const root = fileURLToPath(new URL('../entry/src/main/ets/', import.meta.url));
 
-test('sheets explicitly select their presentation on wide windows', () => {
+test('bottom sheets specify their presentation and draw the themed edge on the sheet itself', () => {
   const failures = [];
   for (const file of readdirSync(root, { recursive: true })) {
     if (!file.endsWith('.ets')) continue;
     const source = readFileSync(join(root, file), 'utf8');
-    for (const match of source.matchAll(/\.bindSheet\(\$\$this\.(\w+),\s*this\.\w+\(\),\s*\{([^}]*)/gs)) {
-      if (!/\bpreferType\s*:/.test(match[2])) failures.push(file + ' / ' + match[1]);
+    for (const match of source.matchAll(/\.bindSheet\([^,{]+,\s*this\.(\w+)\(\),\s*\{([^}]*)/g)) {
+      const sheet = file + ' / ' + match[1];
+      const options = match[2];
+      if (!/\bpreferType\s*:/.test(options)) failures.push(sheet + ' presentation');
+      if (!/borderWidth:\s*0\.75\b/.test(options) || !options.includes("$r('app.color.sheet_border')")) {
+        failures.push(sheet + ' border');
+      }
     }
   }
   assert.deepEqual(failures, []);

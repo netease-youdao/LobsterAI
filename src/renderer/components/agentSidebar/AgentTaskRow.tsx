@@ -1,9 +1,14 @@
 import { ShareIcon } from '@heroicons/react/20/solid';
-import { PuzzlePieceIcon } from '@heroicons/react/24/outline';
+import {
+  ArrowTopRightOnSquareIcon,
+  ArrowTurnDownRightIcon,
+  PuzzlePieceIcon,
+} from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
+import { CoworkSessionStatusValue } from '../../types/cowork';
 import { isForkedSession, splitForkTitleSuffix } from '../cowork/forkDisplay';
 import {
   getIMSessionDisplayTitle,
@@ -26,7 +31,7 @@ import AgentTaskHoverCard, {
   notifyTaskHoverCardOpened,
   subscribeOtherTaskHoverCardOpen,
 } from './AgentTaskHoverCard';
-import { AgentSidebarIndicator, AgentTaskRowVariant } from './constants';
+import { AgentSidebarIndicator, AgentSidebarItemKind, AgentTaskRowVariant } from './constants';
 import {
   getScheduledTaskDisplayTitle,
   hasLegacyScheduledTaskTitle,
@@ -53,6 +58,7 @@ interface AgentTaskRowProps {
   onRename: (title: string) => Promise<void>;
   onToggleSelection: () => void;
   onEnterBatchMode: () => void;
+  onOpenDelegatedSource?: () => void;
   onSidebarAction?: (actionType: string, params?: {
     agentType?: 'main' | 'custom';
     hasActiveSubagent?: boolean;
@@ -94,23 +100,49 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   onRename,
   onToggleSelection,
   onEnterBatchMode,
+  onOpenDelegatedSource,
   onSidebarAction,
   analyticsParams,
 }) => {
+  const isDelegatedRun = task.itemKind === AgentSidebarItemKind.DelegatedRun;
+  const isRunning = task.status === CoworkSessionStatusValue.Running;
+  const effectiveSelectionDisabled = isSelectionDisabled || (isBatchMode && isDelegatedRun);
   const baseDisplayTitle = task.isScheduledTask
     ? getScheduledTaskDisplayTitle(task.title)
     : task.title;
   const imDisplayTitle = getIMSessionDisplayTitle(baseDisplayTitle, task.imPlatform).title;
   const displayTitle = task.isScheduledTask ? baseDisplayTitle : imDisplayTitle;
-  const imPlatformLogo = task.isScheduledTask ? null : getIMSessionPlatformLogo(task.imPlatform);
-  const imPlatformLabel = task.isScheduledTask ? null : getIMSessionPlatformLabel(task.imPlatform);
-  const imPlatformIconClassName = task.isScheduledTask ? null : getIMSessionPlatformIconClassName(task.imPlatform);
-  const isForkedTask = Boolean(task.isForkedTask ?? isForkedSession(task.parentSessionId));
+  const imPlatformLogo = task.isScheduledTask || isDelegatedRun ? null : getIMSessionPlatformLogo(task.imPlatform);
+  const imPlatformLabel = task.isScheduledTask || isDelegatedRun ? null : getIMSessionPlatformLabel(task.imPlatform);
+  const imPlatformIconClassName = task.isScheduledTask || isDelegatedRun ? null : getIMSessionPlatformIconClassName(task.imPlatform);
+  const isForkedTask = isDelegatedRun ? false : Boolean(task.isForkedTask ?? isForkedSession(task.parentSessionId));
   const forkTitleParts = splitForkTitleSuffix(displayTitle, isForkedTask);
-  const showExternalDshIcon = Boolean(task.isExternalDshSession)
+  const showExternalDshIcon = !isDelegatedRun
+    && Boolean(task.isExternalDshSession)
     && !task.isScheduledTask
     && !imPlatformLogo;
   const externalDshTaskLabel = showExternalDshIcon ? i18nService.t('myAgentSidebarExternalDshTask') : null;
+  const callerAgentId = task.callerAgentId?.trim() || task.rootAgentId?.trim() || null;
+  const rootAgentId = task.rootAgentId?.trim() || null;
+  const callerAgentName = task.callerAgentName?.trim() || callerAgentId;
+  const rootAgentName = task.rootAgentName?.trim() || rootAgentId;
+  const delegatedSourceLabel = isDelegatedRun && callerAgentName
+    ? i18nService.t('myAgentSidebarDelegatedFrom').replace('{agent}', callerAgentName)
+    : null;
+  const delegatedParentLabel = isDelegatedRun && task.parentSessionTitle
+    ? (rootAgentName && callerAgentId && rootAgentId && callerAgentId !== rootAgentId
+      ? i18nService.t('delegatedRunHoverChainParent')
+        .replace('{rootAgent}', rootAgentName)
+        .replace('{parentTitle}', task.parentSessionTitle)
+      : task.parentSessionTitle)
+    : null;
+  const delegatedStatusLabel = isDelegatedRun
+    ? (isRunning
+      ? i18nService.t('subagentPanelRunning')
+      : task.status === CoworkSessionStatusValue.Error
+        ? i18nService.t('subagentError')
+        : i18nService.t('subagentCompleted'))
+    : null;
   // Keep a legacy prefix visible while editing so users can deliberately retain
   // or remove the heuristic marker. Persisted markers do not depend on the title.
   const editableTitle = task.isScheduledTask && hasLegacyScheduledTaskTitle(task.title)
@@ -136,7 +168,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const canShowHoverCard = Boolean(hoverMeta)
     && !isBatchMode
     && !isRenaming
-    && !isSelectionDisabled
+    && !effectiveSelectionDisabled
     && !isMenuOpen
     && !showConfirmDelete;
 
@@ -314,7 +346,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   }, [isRenaming]);
 
   const handleRowClick = () => {
-    if (isRenaming || isSelectionDisabled) return;
+    if (isRenaming || effectiveSelectionDisabled) return;
     hideHoverCard();
     if (isBatchMode) {
       onToggleSelection();
@@ -343,7 +375,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       return;
     }
     const menuItems = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
     );
     if (menuItems.length === 0) return;
     event.preventDefault();
@@ -367,7 +399,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const handleTitleDoubleClick = (event: React.MouseEvent<HTMLSpanElement>) => {
     // Batch mode uses clicks to toggle selection, so a double click there must
     // not open the editor on top of two selection toggles.
-    if (isBatchMode || isSelectionDisabled) return;
+    if (isBatchMode || effectiveSelectionDisabled || isDelegatedRun) return;
     event.stopPropagation();
     window.getSelection()?.removeAllRanges();
     startRename('task_rename_double_click');
@@ -401,7 +433,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const relativeTime = formatAgentTaskRelativeTime(taskTimestamp);
   const showRelativeTime = !isActivityRow && task.indicator === AgentSidebarIndicator.None;
   const showStatusOrTime = task.indicator !== AgentSidebarIndicator.None || showRelativeTime;
-  const showRowActions = !isBatchMode && !isRenaming && !isSelectionDisabled;
+  const showRowActions = !isBatchMode && !isRenaming && !effectiveSelectionDisabled;
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
   const scheduledTaskLabel = i18nService.t('myAgentSidebarScheduledTask');
   // Nested and pinned tasks keep full 14px legibility; hierarchy comes from indentation,
@@ -423,74 +455,110 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       role="menu"
       onKeyDown={handleMenuKeyDown}
     >
-      {showBatchOption && (
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            closeMenu();
-            onEnterBatchMode();
-          }}
-          className={menuItemClassName}
-          role="menuitem"
-        >
-          <ListChecksIcon className={menuIconClassName} />
-          {i18nService.t('batchOperations')}
-        </button>
+      {isDelegatedRun ? (
+        <>
+          {onOpenDelegatedSource && (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                onOpenDelegatedSource();
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <ArrowTopRightOnSquareIcon className={menuIconClassName} />
+              {i18nService.t('delegatedRunOpenSource')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeMenu();
+              onSidebarAction?.('task_delete_confirm_open', analyticsParams);
+              setShowConfirmDelete(true);
+            }}
+            className={dangerMenuItemClassName}
+            role="menuitem"
+          >
+            <TrashIcon className={menuIconClassName} />
+            {i18nService.t('delegatedRunDeleteAction')}
+          </button>
+        </>
+      ) : (
+        <>
+          {showBatchOption && (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                onEnterBatchMode();
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <ListChecksIcon className={menuIconClassName} />
+              {i18nService.t('batchOperations')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeMenu();
+              startRename('task_rename_start');
+            }}
+            className={menuItemClassName}
+            role="menuitem"
+          >
+            <EditIcon className={menuIconClassName} />
+            {i18nService.t('renameConversation')}
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeMenu();
+              void onTogglePin(!task.pinned);
+            }}
+            className={menuItemClassName}
+            role="menuitem"
+          >
+            <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
+            {pinLabel}
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeMenu();
+              void onShare();
+            }}
+            className={menuItemClassName}
+            role="menuitem"
+          >
+            <ShareIcon className={menuIconClassName} />
+            {i18nService.t('coworkShareSession')}
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeMenu();
+              onSidebarAction?.('task_delete_confirm_open', analyticsParams);
+              setShowConfirmDelete(true);
+            }}
+            className={dangerMenuItemClassName}
+            role="menuitem"
+          >
+            <TrashIcon className={menuIconClassName} />
+            {i18nService.t('deleteSession')}
+          </button>
+        </>
       )}
-      <button
-        type="button"
-        onClick={(event) => {
-          event.stopPropagation();
-          closeMenu();
-          startRename('task_rename_start');
-        }}
-        className={menuItemClassName}
-        role="menuitem"
-      >
-        <EditIcon className={menuIconClassName} />
-        {i18nService.t('renameConversation')}
-      </button>
-      <button
-        type="button"
-        onClick={(event) => {
-          event.stopPropagation();
-          closeMenu();
-          void onTogglePin(!task.pinned);
-        }}
-        className={menuItemClassName}
-        role="menuitem"
-      >
-        <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
-        {pinLabel}
-      </button>
-      <button
-        type="button"
-        onClick={(event) => {
-          event.stopPropagation();
-          closeMenu();
-          void onShare();
-        }}
-        className={menuItemClassName}
-        role="menuitem"
-      >
-        <ShareIcon className={menuIconClassName} />
-        {i18nService.t('coworkShareSession')}
-      </button>
-      <button
-        type="button"
-        onClick={(event) => {
-          event.stopPropagation();
-          closeMenu();
-          onSidebarAction?.('task_delete_confirm_open', analyticsParams);
-          setShowConfirmDelete(true);
-        }}
-        className={dangerMenuItemClassName}
-        role="menuitem"
-      >
-        <TrashIcon className={menuIconClassName} />
-        {i18nService.t('deleteSession')}
-      </button>
     </div>
   ) : null;
 
@@ -500,7 +568,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       className={`group relative flex w-full items-center gap-2 rounded-[9px] ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'min-h-[32px] py-1'
       } ${leftPaddingClassName} pr-2 ${textSizeClassName} transition-all duration-150 ${
-        isSelectionDisabled
+        effectiveSelectionDisabled
           ? 'cursor-default font-normal text-foreground/30'
           : task.isSelected && !hasActiveSubagent
             ? 'cursor-pointer bg-[var(--lobster-sidebar-item-hover)] font-medium text-foreground'
@@ -517,12 +585,12 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       }}
       onPointerDown={hideHoverCard}
       role="treeitem"
-      tabIndex={isSelectionDisabled ? -1 : 0}
+      tabIndex={effectiveSelectionDisabled ? -1 : 0}
       aria-level={isActivityRow || isPinnedRow ? 1 : 2}
       aria-selected={task.isSelected}
-      aria-disabled={isSelectionDisabled || undefined}
+      aria-disabled={effectiveSelectionDisabled || undefined}
     >
-      {isBatchMode && (
+      {isBatchMode && !isDelegatedRun && (
         <input
           type="checkbox"
           checked={isSelected}
@@ -554,6 +622,18 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         />
       ) : (
         <>
+          {isDelegatedRun && (
+            <span
+              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${
+                effectiveSelectionDisabled ? 'text-foreground/30' : 'text-secondary'
+              }`}
+              role="img"
+              title={delegatedSourceLabel ?? i18nService.t('myAgentSidebarDelegatedTask')}
+              aria-label={delegatedSourceLabel ?? i18nService.t('myAgentSidebarDelegatedTask')}
+            >
+              <ArrowTurnDownRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
+          )}
           {task.isScheduledTask && (
             <span
               className={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${
@@ -682,25 +762,27 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
                     scheduleHoverCard();
                   }}
                 >
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      hideHoverCard();
-                      event.currentTarget.blur();
-                      void onTogglePin(!task.pinned);
-                    }}
-                    className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--lobster-sidebar-item-hover)] focus:outline-none focus-visible:opacity-100 ${
-                      task.pinned
-                        ? 'text-foreground/85 hover:text-foreground'
-                        : 'text-secondary hover:text-foreground'
-                    }`}
-                    aria-label={pinLabel}
-                    aria-pressed={task.pinned}
-                    title={pinLabel}
-                  >
-                    <PushPinIcon filled={task.pinned} className="h-3.5 w-3.5" />
-                  </button>
+                  {!isDelegatedRun && (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        hideHoverCard();
+                        event.currentTarget.blur();
+                        void onTogglePin(!task.pinned);
+                      }}
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--lobster-sidebar-item-hover)] focus:outline-none focus-visible:opacity-100 ${
+                        task.pinned
+                          ? 'text-foreground/85 hover:text-foreground'
+                          : 'text-secondary hover:text-foreground'
+                      }`}
+                      aria-label={pinLabel}
+                      aria-pressed={task.pinned}
+                      title={pinLabel}
+                    >
+                      <PushPinIcon filled={task.pinned} className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                   <button
                     ref={actionButtonRef}
                     type="button"
@@ -734,6 +816,9 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           isScheduledTask={task.isScheduledTask}
           isExternalDshSession={Boolean(task.isExternalDshSession)}
           imPlatformLabel={imPlatformLabel}
+          delegatedSourceLabel={delegatedSourceLabel}
+          delegatedParentLabel={delegatedParentLabel}
+          delegatedStatusLabel={delegatedStatusLabel}
           meta={hoverMeta}
         />
       )}
@@ -741,6 +826,11 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       {showConfirmDelete && (
         <AgentTaskDeleteDialog
           key={task.id}
+          title={isDelegatedRun ? i18nService.t('delegatedRunDeleteConfirmTitle') : undefined}
+          message={isDelegatedRun
+            ? i18nService.t('delegatedRunDeleteConfirmMessage')
+              .replace('{parentTitle}', task.parentSessionTitle || i18nService.t('delegatedRunSourceFallback'))
+            : undefined}
           onDelete={onDelete}
           onClose={() => setShowConfirmDelete(false)}
           onSubmit={() => onSidebarAction?.('task_delete_submit', analyticsParams)}

@@ -151,11 +151,48 @@ describe('RemoteSettingsService', () => {
     expect(await f.service.submit({ cloudSyncEnabled: true })).toBe(true);
   });
 
-  test('a saved preference cannot confirm enable while credentials are unreadable', async () => {
+  test('a saved preference cannot confirm enable while credentials are unreadable and preserves failure state without generic save error', async () => {
     const f = fixture(state({ enabled: true, initializationFailure: RemoteInitializationFailure.IdentityUnreadable }));
     await f.service.refresh();
     f.api.configure.mockRejectedValue(new Error('unreadable'));
     expect(await f.service.submit({ cloudSyncEnabled: true })).toBe(false);
+    expect(f.service.getSnapshot().error).toBeNull();
+  });
+
+  test.each([RemoteSettingsError.ActiveWorkloads, RemoteSettingsError.IdentityProbeIncomplete])('preserves %s during reset instead of a generic save failure', async reason => {
+    const f = fixture(state({
+      enabled: false,
+      cloudSyncEnabled: false,
+      initializationFailure: RemoteInitializationFailure.IdentityUnreadable,
+    }));
+    await f.service.refresh();
+    f.api.configure.mockRejectedValueOnce(new Error(`Error invoking remote method: ${reason}`));
+    expect(await f.service.submit({ resetIdentity: true })).toBe(false);
+    expect(f.api.configure).toHaveBeenCalledWith({ resetIdentity: true, expectedAccountEpoch: 'a-1' });
+    expect(f.service.getSnapshot().error).toBe(reason);
+  });
+
+  test('reconciles a lost resetIdentity reply once initializationFailure clears and cloud sync is enabled', async () => {
+    const f = fixture(state({
+      enabled: false,
+      cloudSyncEnabled: false,
+      initializationFailure: RemoteInitializationFailure.IdentityUnreadable,
+    }));
+    await f.service.refresh();
+    f.api.configure.mockRejectedValueOnce(new Error('Reply lost'));
+    f.api.state.mockResolvedValueOnce(state({
+      enabled: true,
+      cloudSyncEnabled: true,
+      remoteControlEnabled: false,
+      initializationFailure: undefined,
+      recoveryNewTasksOnly: true,
+      stateRevision: 2,
+    }));
+    expect(await f.service.submit({ resetIdentity: true })).toBe(true);
+    expect(f.service.getSnapshot()).toMatchObject({
+      error: null,
+      state: { cloudSyncEnabled: true, initializationFailure: undefined, recoveryNewTasksOnly: true },
+    });
   });
 
   test('reconciles a lost successful reply without issuing another configure call', async () => {

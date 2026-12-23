@@ -14,6 +14,7 @@ import {
   beginStopRequest,
   markStopUnconfirmed,
   removePendingSteer,
+  removeRejectedSteer,
   setDraftKitIds,
   setDraftSkillIds,
   setSteerDelivery,
@@ -109,6 +110,17 @@ export class CoworkQueuedFollowUpCoordinator {
 
   handleSessionError(sessionId: string): void {
     this.handleSessionIdle(sessionId);
+  }
+
+  // A lost or late admission response can leave the old click in the FIFO.
+  // The durable draft now owns it. Do not touch unrelated queued messages.
+  handleRecoveredSteers(sessionId: string, ids: string[]): void {
+    const active = this.inFlightBySessionId.get(sessionId);
+    if (active?.steering && ids.includes(active.steerId)) active.cancelled = true;
+    for (const steerId of ids) {
+      this.dependencies.dispatch(removePendingSteer({ sessionId, steerId }));
+      this.dependencies.dispatch(removeRejectedSteer({ sessionId, steerId }));
+    }
   }
 
   handleSessionIdle(sessionId: string): void {

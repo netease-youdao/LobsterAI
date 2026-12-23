@@ -727,4 +727,70 @@ describe('registerScheduledTaskHandlers', () => {
       db.close();
     }
   });
+
+  test('preserves QQ group prefix when normalizing announce delivery targets', async () => {
+    const { cronJobService, deps } = makeDeps({
+      mappings: [
+        {
+          imConversationId: 'group:QQ_MixedCase_Group',
+          platform: 'qq',
+          coworkSessionId: 'cw-qq-group',
+          agentId: 'main',
+          lastActiveAt: '10',
+        },
+      ],
+    });
+    registerScheduledTaskHandlers(deps);
+    const createHandler = registeredHandlers.get(ScheduledTaskIpc.Create)!;
+
+    await createHandler(null, {
+      name: 'QQ Group Reminder',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'hello' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'qqbot',
+        accountId: 'qq-bot-full-id',
+        to: 'group:qq_mixedcase_group',
+      },
+    });
+
+    expect(cronJobService.addJob).toHaveBeenCalledWith(expect.objectContaining({
+      delivery: expect.objectContaining({
+        mode: DeliveryMode.Announce,
+        channel: 'qqbot',
+        accountId: 'qq-bot-full-id',
+        to: 'group:QQ_MixedCase_Group',
+      }),
+    }));
+  });
+
+  test('checks full accountId ownership when listing channel conversations with a short filterAccountId', async () => {
+    const canUseImInstance = vi.fn(() => true);
+    const { deps } = makeDeps({
+      mappings: [
+        {
+          imConversationId: '12345678:direct:ou_alice',
+          platform: 'feishu',
+          coworkSessionId: 'cw-1',
+          agentId: 'main',
+          lastActiveAt: '10',
+        },
+      ],
+    });
+    deps.canUseImInstance = canUseImInstance;
+    registerScheduledTaskHandlers(deps);
+
+    const listConversations = registeredHandlers.get(ScheduledTaskIpc.ListChannelConversations)!;
+    const res = await listConversations(null, 'feishu', '12345678-full', '12345678') as {
+      success: boolean;
+      conversations: unknown[];
+    };
+    expect(res.success).toBe(true);
+    expect(canUseImInstance).toHaveBeenCalledWith('feishu', '12345678-full');
+  });
 });

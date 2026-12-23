@@ -1,3 +1,4 @@
+import type { CoworkSessionsChangedPayload } from '@shared/cowork/constants';
 import { afterEach, expect, test, vi } from 'vitest';
 
 import {
@@ -20,10 +21,12 @@ import {
   sortAgentSidebarAgents,
   sortAgentSidebarTasks,
   sortPinnedSidebarTasks,
+  subscribeToSidebarSessionChanges,
   toAgentSidebarTaskNode,
 } from './useAgentSidebarState';
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -330,6 +333,36 @@ test('toAgentSidebarTaskNode carries IM platform, cwd, fork lineage, and forkGit
 
 test('collapseAgentSidebarTaskList resets one agent history list to preview mode', () => {
   expect(collapseAgentSidebarTaskList(['agent-1', 'agent-2'], 'agent-1')).toEqual(['agent-2']);
+});
+
+test('scheduled task deletion immediately removes only confirmed sessions across consecutive notifications', () => {
+  vi.useFakeTimers();
+  const refresh = vi.fn();
+  const unsubscribe = vi.fn();
+  const onSessionsChanged = vi.fn((_listener: (data?: CoworkSessionsChangedPayload) => void) => unsubscribe);
+  vi.stubGlobal('window', { electron: { cowork: { onSessionsChanged } }, setTimeout, clearTimeout });
+  const scheduled = { ...makeSession('history', 100), scheduledTaskId: 'task' };
+  const pinned = { ...scheduled, id: 'pinned', pinned: true };
+  let previews: Record<string, CoworkSessionSummary[]> = {
+    main: [scheduled, pinned, { ...scheduled, id: 'older' }],
+  };
+  const cleanup = subscribeToSidebarSessionChanges((ids) => {
+    previews = removeAgentSidebarTaskPreviews(previews, ids);
+  }, refresh);
+  const notify = onSessionsChanged.mock.calls[0][0];
+  notify({ sessionIds: ['history', 'pinned'], deletedSessionIds: ['history'] });
+  expect(previews.main.map(session => session.id)).toEqual(['pinned', 'older']);
+  notify({ sessionIds: ['older'], deletedSessionIds: ['older'] });
+  notify({ sessionIds: ['pinned'] });
+  expect(previews.main).toEqual([pinned]);
+  expect(refresh).not.toHaveBeenCalled();
+  vi.runAllTimers();
+  expect(refresh).toHaveBeenCalledOnce();
+  notify();
+  cleanup();
+  vi.runAllTimers();
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(unsubscribe).toHaveBeenCalledOnce();
 });
 
 test('removeAgentSidebarTaskPreviews removes selected tasks across loaded agents and clears deleted parent titles', () => {

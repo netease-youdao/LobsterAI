@@ -6,6 +6,7 @@ import {
   APP_SHOW_TOAST_EVENT,
   type ToastEventDetail,
   ToastPlacement,
+  ToastTone,
 } from '../Toast';
 
 export const CONTEXT_CLEANUP_UNDO_TOAST_DURATION_MS = 8_000;
@@ -39,6 +40,7 @@ export function showContextCleanupUndoToast(
     message: i18nService.t('contextCleanupToastSuccess')
       .replace('{count}', String(undoState.closedCount))
       .replace('{tokens}', formatTokenCount(undoState.savedTokens)),
+    tone: ToastTone.Success,
     actionLabel: i18nService.t('contextCleanupToastUndo'),
     placement: ToastPlacement.Top,
     durationMs: CONTEXT_CLEANUP_UNDO_TOAST_DURATION_MS,
@@ -53,17 +55,20 @@ export function showContextCleanupUndoToast(
             dispatchToast({
               message: i18nService.t('contextCleanupToastUndone')
                 .replace('{count}', String(res.restoredCount)),
+              tone: ToastTone.Success,
               placement: ToastPlacement.Top,
             });
           } else {
             dispatchToast({
               message: i18nService.t('contextCleanupToastUndoFailed'),
+              tone: ToastTone.Error,
               placement: ToastPlacement.Top,
             });
           }
         } catch {
           dispatchToast({
             message: i18nService.t('contextCleanupToastUndoFailed'),
+            tone: ToastTone.Error,
             placement: ToastPlacement.Top,
           });
         } finally {

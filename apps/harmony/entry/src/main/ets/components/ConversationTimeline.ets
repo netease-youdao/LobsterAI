@@ -1,4 +1,5 @@
-import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
+import { refreshIndicator } from './ActivityIndicator';
+import { ActiveProcessIndicator } from './ActiveProcessIndicator';
 import { analytics } from '../model/AppAnalytics';
 import { messageCopyMenu } from './MessageCopyMenu';
 import { DetailPlaceholder } from '../model/DesktopDetailState';
@@ -16,6 +17,7 @@ import { interfaceText } from '../model/InterfaceText';
 import { playTapFeedback, playCopyFeedback } from './CopyFeedback';
 import { iconTint } from './IconTint';
 import { downloadFailureMessage } from '../model/ArtifactDownload';
+import { ConversationLoadingCurtain } from './ConversationLoadingCurtain';
 import { ConversationTail, showReturnButton } from '../model/ConversationScroll';
 import { ConversationBottomButton } from './ConversationBottomButton';
 import { ReadStateContent } from './ReadStateContent';
@@ -40,14 +42,36 @@ import { InputConnection } from '../model/RemoteInputFile';
 import { cacheGeneration } from '../model/ConversationCache';
 import { historyRequest } from '../model/RemoteHistoryRequest';
 import { readReplyBlock } from '../model/ReadReplyBlock';
-import { ReplyBlockRequest, blockContentKey, displayMessageBlocks, replyTime, replyCopyText, timelineParts, TimelinePart, ToolBlock, ToolCall, ToolState } from '../model/ToolCalls';
+import { ReplyBlockRequest, blockContentKey, desktopActivityLabel, displayMessageBlocks, replyTime, replyCopyText, timelineParts, TimelinePart, ToolBlock, ToolCall, ToolState, waitingForDesktopReply } from '../model/ToolCalls';
 import { CloudMessageReference } from './CloudMessageReference';
 import { ReplyMarkdown } from './ReplyMarkdown';
 import { ConversationMessage, visibleText } from '../model/Conversation';
-import { HomeAttachment, attachmentIcon, attachmentColor } from '../model/HomeAttachment';
+import { HomeAttachment } from '../model/HomeAttachment';
+
+@Component
+struct ModelChangeInfoButton {
+  @Prop hint: string;
+  @State open: boolean = false;
+
+  build() {
+    Button({ type: ButtonType.Circle, stateEffect: false }) {
+      Image($r('app.media.notice_info_circle')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
+    }
+    .width(14).height(14).padding(0).backgroundColor(Color.Transparent)
+    .responseRegion({ x: -15, y: -15, width: 44, height: 44 })
+    .accessibilityText(this.hint)
+    .onClick(() => { this.open = true; })
+    .bindPopup(this.open, {
+      message: this.hint, placement: Placement.Top, autoCancel: true,
+      onStateChange: event => { this.open = event.isVisible; }
+    })
+  }
+}
 
 @Component
 export struct ConversationTimeline {
+  @Prop optimisticCreate:boolean = false;
+  private cached:boolean = false;
   @Prop navigationInset:number = 0;
   onScrollTouch?: (active:boolean) => void;
   @StorageProp('appLanguage') @Watch('project') appLanguage:string = 'zh-Hans';
@@ -88,7 +112,7 @@ export struct ConversationTimeline {
   private readFrame:SessionReadFrame = new SessionReadFrame();
   private scheduleRead():void {
     const serial = this.readSerial;
-    if (!serial) { this.readFrame.cancel(); return; }
+    if (!serial || this.settling) { this.readFrame.cancel(); return; }
     this.readFrame.schedule(this.getUIContext(),() => {
       if (serial !== this.readSerial) return;
       this.onDisplayed(serial,this.messages,(message:string,block:ToolBlock) =>
@@ -251,17 +275,21 @@ export struct ConversationTimeline {
   }
 
   resolveFile?:ArtifactResolver;
+  @Prop thumbnailsEnabled:boolean = false;
   loader: ArtifactLoader = async () => { throw new Error('offline'); };
   @Prop @Watch('project') manifests:ArtifactHistory[] = [];
   private fileMessages:ConversationMessage[] = [];
   @Prop @Watch('dataChanged') messages: ConversationMessage[] = [];
   @Prop @Watch('dataChanged') waitingRun:string = '';
   private waitingForReply():boolean {
-    return !!this.waitingRun && !this.messages.some(m => m.role === 'assistant' && m.type !== 'reference' && m.runId === this.waitingRun);
+    return !this.desktopRun?.awaitingInput && waitingForDesktopReply(this.waitingRun,this.messages,this.rows,this.tools);
   }
   @Prop @Watch('resetFollow') sessionId: string = '';
   private resetFollow(): void {
     this.tail.reset();
+    this.tail.reveal.cancel();
+    this.tail = new ConversationTail();
+    this.cached = this.messages.length > 0;
     this.userScrolling = false;
     this.historyAnchor = '';
     this.preservingExpansion = false;
@@ -321,7 +349,10 @@ export struct ConversationTimeline {
     this.values.set(request.key,value);
     this.project();
   }
-  aboutToAppear(): void { this.project(); }
+  aboutToAppear(): void {
+    this.cached = this.messages.length > 0;
+    this.project();
+  }
   @State private replyCredits:Map<string,string> = new Map();
   @State private stoppedFooter?:StoppedTurnFooter = undefined;
   private project():void {
@@ -333,8 +364,17 @@ export struct ConversationTimeline {
     this.rows = insertModelChanges(timelineParts(displayed,this.tools,this.expandedProcesses,
       (source:string) => interfaceText(source,this.appLanguage),this.desktopRun,this.appLanguage,!!this.runState.notice),this.messages,this.modelChanges);
     this.stoppedFooter = stoppedTurnFooter(displayed,this.rows,this.stoppedRun,this.finishedAt,this.replyCredits);
+    if (this.rows.length) {
+      this.tail.reveal.start(!this.optimisticCreate,() => this.viewportHeight > 0 && this.contentHeight > 0 &&
+        (this.contentHeight <= this.viewportHeight || this.scroller.isAtEnd()),() => {
+        this.settling = false;
+        this.scheduleRead();
+      });
+    }
+    this.settling = this.tail.reveal.waiting;
     this.scheduleRead();
   }
+  @State private settling:boolean = false;
   private tail:ConversationTail = new ConversationTail();
   private userScrolling:boolean = false;
   private preservingExpansion:boolean = false;
@@ -349,7 +389,7 @@ export struct ConversationTimeline {
     return this.followTail && !this.userScrolling && !this.pullingHistory && !this.historyAnchor &&
       !this.preservingExpansion && !(this.readPlaceholder && !this.rows.length);
   }
-  private followLayout():void {
+  private followLayout(immediate:boolean = false):void {
     if (!this.canFollow()) return;
     this.tail.schedule((animate:boolean):boolean => {
       if (!this.canFollow() || this.scroller.isAtEnd()) return false;
@@ -362,12 +402,13 @@ export struct ConversationTimeline {
       if (animate && this.tail.canAnimate(remaining)) this.scroller.scrollEdge(Edge.Bottom,{velocity:1600});
       else this.scroller.scrollTo({xOffset:0,yOffset:bottom,animation:false});
       return true;
-    });
+    },immediate);
   }
   private viewportChanged(height:number):void {
     this.viewportHeight = height;
     this.updateBottom();
     if (height > 0 && this.contentHeight > height) this.followLayout();
+    else this.tail.reveal.layoutChanged();
   }
   private trackScroll(dy:number,source:ScrollSource):void {
     if (!dy || source === ScrollSource.SCROLLER || source === ScrollSource.SCROLLER_ANIMATION) return;
@@ -467,7 +508,11 @@ export struct ConversationTimeline {
           }
         }
       }
-    } else if (this.followTail && height !== previous) this.followLayout();
+    } else if (this.followTail && height !== previous) {
+      // A late table can grow by a screenful after a cached snapshot was shown.
+      // Don't leave its middle visible for the streaming throttle interval.
+      this.followLayout(!this.tail.canAnimate(height - previous));
+    }
     this.updateBottom();
   }
 
@@ -485,7 +530,19 @@ export struct ConversationTimeline {
   private copyEpoch: number = 0;
   private copiedTimer: number = -1;
 
-  aboutToDisappear(): void { this.tail.reset(); this.readFrame.cancel(); clearTimeout(this.syncTimer); this.progressKey = ''; this.clearReplyBlocks(); clearTimeout(this.tipTimer); this.onOverlay(false); this.inputEpoch++; this.copyEpoch++; clearTimeout(this.copiedTimer); }
+  aboutToDisappear(): void {
+    this.tail.reveal.cancel();
+    this.tail.reset();
+    this.readFrame.cancel();
+    clearTimeout(this.syncTimer);
+    this.progressKey = '';
+    this.clearReplyBlocks();
+    clearTimeout(this.tipTimer);
+    this.onOverlay(false);
+    this.inputEpoch++;
+    this.copyEpoch++;
+    clearTimeout(this.copiedTimer);
+  }
   private async copy(message: ConversationMessage, value: string): Promise<void> {
     const epoch = ++this.copyEpoch;
     try {
@@ -574,10 +631,7 @@ export struct ConversationTimeline {
           .borderRadius(10).id('chat-photo-' + file.id).accessibilityText(file.label)
           .onClick(() => { playTapFeedback('primary'); this.beginFilePresentation(); this.photoUri = file.uri; this.photoOpen = true; })
       } else {
-        Row({ space: 8 }) {
-          Image(attachmentIcon(file.label)).width(22).height(22).colorFilter(iconTint(attachmentColor(file.label)))
-          Text(file.label).fontSize(14).maxLines(2)
-        }
+        MessageAttachmentLabel({file:{type:'attachment',name:file.label}})
       }
     }, (file: HomeAttachment) => file.id)
     ForEach((message.blocks ?? []).filter((b: ToolBlock) => b.type === 'attachment' || b.type === 'artifact'),
@@ -590,8 +644,8 @@ export struct ConversationTimeline {
       if (this.tipId === change.id) {
         Column() {
           Row({space:10}) {
-            Stack() { Image($r('app.media.notice_info_circle')).width(17).height(17).colorFilter(iconTint('#4F46E5')) }
-              .width(28).height(28).borderRadius(14).backgroundColor('#144F46E5').margin({top:8})
+            Stack() { Image($r('app.media.notice_info_circle')).width(17).height(17).colorFilter(iconTint($r('app.color.history_active'))) }
+              .width(28).height(28).borderRadius(14).backgroundColor($r('app.color.history_active_fill')).margin({top:8})
             Text(interfaceText('在对话中途切换模型可能影响回答效果，并增加积分消耗。',this.appLanguage))
               .fontSize(14).lineHeight('20fp').layoutWeight(1).padding({top:10,bottom:10})
             Button({type:ButtonType.Circle,stateEffect:false}) { Image($r('app.media.close')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary'))) }
@@ -609,8 +663,9 @@ export struct ConversationTimeline {
         Divider().width(28).color($r('app.color.border'))
         Text(interfaceText('模型已从 %1$s 更改为 %2$s',this.appLanguage).replace(/%[12]\$s/g,(key:string) => key === '%1$s' ? change.previous.name : change.next.name))
           .fontSize(12).lineHeight('16fp').flexShrink(1).textAlign(TextAlign.Center).fontColor($r('app.color.secondary'))
-        Image($r('app.media.notice_info_circle')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-          .accessibilityText(interfaceText('切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。',this.appLanguage))
+        ModelChangeInfoButton({
+          hint: interfaceText('切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。', this.appLanguage)
+        })
         Divider().width(28).color($r('app.color.border'))
       }.width('100%').constraintSize({minHeight:28}).justifyContent(FlexAlign.Center)
     }.width('100%')
@@ -644,6 +699,7 @@ export struct ConversationTimeline {
         })
     } else if (part.artifacts) {
       ArtifactGroup({ resolveFile:this.resolveFile,files: this.rows[index].artifacts!, reply: this.rows[index].text ?? '', loader: this.loader,
+        thumbnailsEnabled:this.thumbnailsEnabled,
         beginPresentation:() => this.beginFilePresentation() })
     } else if (part.thought !== undefined) {
       ThinkingCard({ body: thinkingBody(this.rows[index].thought ?? ''), active: !this.runState.paused && !!this.rows[index].thinkingLive,
@@ -691,14 +747,8 @@ export struct ConversationTimeline {
             }.alignItems(VerticalAlign.Top)
           }
         } else if (this.rows[index].text !== '') {
-          ReplyMarkdown({onScrollTouch:this.onScrollTouch, fileNames:this.rows[index].displayedFileNames || [], openFile:(path:string) => this.openLinkedFile(this.messages[this.rows[index].source].messageId,path),
+          ReplyMarkdown({reveal:this.tail.reveal,onScrollTouch:this.onScrollTouch, fileNames:this.rows[index].displayedFileNames || [], openFile:(path:string) => this.openLinkedFile(this.messages[this.rows[index].source].messageId,path),
             source: this.rows[index].text ?? visibleText(this.messages[this.rows[index].source]) })
-        }
-        if (!this.runState.paused && this.rows[index].showActivity) {
-          Row({ space: 8 }) {
-            ActivityIndicator({diameter:14})
-            Text(interfaceText('正在生成回复',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
-          }
         }
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
@@ -762,6 +812,7 @@ export struct ConversationTimeline {
     if (this.readPlaceholder && !this.rows.length) {
       DesktopDetailPlaceholder({state:this.readPlaceholder,busy:this.refreshingDevice || this.readBusy,retry:()=>this.recheck()}).padding({top:this.navigationInset})
     } else {
+    // Extend the scroll viewport through the reading column's side insets so the scrollbar clears the messages.
     Refresh({refreshing:$$this.pullingHistory,builder:refreshIndicator}) {
     Scroll(this.scroller) {
       Column() {
@@ -769,6 +820,10 @@ export struct ConversationTimeline {
         ForEach(this.rows, (part: TimelinePart, index: number) => {
           Column() {
             this.transcriptPart(part,index)
+            if (this.rows[index].showActivity && !this.runState.paused && !this.readOffline && !this.stopPhase) {
+              ActiveProcessIndicator({label:desktopActivityLabel(this.rows[index],this.appLanguage)})
+                .margin({top:ConversationMessageSpacing.responseSectionGap})
+            }
             if (this.stoppedFooter && !this.stoppedFooter.extra && this.rows[index].footerSource === this.stoppedFooter.source) {
               this.footer(this.messages[this.stoppedFooter.source],this.stoppedFooter.timestamp || '',this.stoppedFooter.model,
                 this.creditsEnabled ? this.stoppedFooter.credits : '',this.partInsets(index).beforeFooter,0)
@@ -798,25 +853,29 @@ export struct ConversationTimeline {
           DesktopRunNotice({title:interfaceText('当前会话暂不可控制',this.appLanguage),
             detail:interfaceText('草稿已保留，请稍后重试。',this.appLanguage)})
         } else if (!this.runState.paused && !this.readOffline && this.waitingForReply()) {
-          Row({space:8}) {
-            ActivityIndicator({diameter:14})
-            Text(interfaceText('正在思考',this.appLanguage)).fontSize(13).fontColor($r('app.color.secondary'))
-          }.width('100%').padding({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
+          ActiveProcessIndicator({waiting:true})
+            .margin({top:ConversationMessageSpacing.loadingTop,bottom:ConversationMessageSpacing.loadingBottom})
         }
         if (!this.runState.banner && (this.readOffline ? !this.rows.length : !!this.readError)) { this.readRetryNotice() }
-      }.id('desktop-timeline-content').bindContentCover($$this.inputOpen,this.inputViewer()).width('100%').constraintSize({ maxWidth: 720 }).padding({ top: this.navigationInset + 12, bottom: 8 })
+      }.id('desktop-timeline-content').bindContentCover($$this.inputOpen,this.inputViewer())
+        .width(`calc(100% - ${2 * ConversationMessageSpacing.desktopSideInset}vp)`).constraintSize({ maxWidth: 720 })
+        .padding({ top: this.navigationInset + 12, bottom: 8 })
       .onAreaChange((_old: Area, area: Area) => this.contentChanged(Number(area.height)))
     }.width('100%').height('100%').align(Alignment.Top)
       .bindContentCover($$this.photoOpen,this.photoViewer())
+      .scrollBar(this.settling ? BarState.Off : BarState.Auto)
       .onAreaChange((_,area) => this.viewportChanged(Number(area.height)))
-      .onDidScroll(() => this.updateBottom())
+      .onDidScroll(() => { this.tail.reveal.layoutChanged(); this.updateBottom(); })
       .onWillScroll((_x: number, y: number, _state: ScrollState, source: ScrollSource) => this.trackScroll(y,source))
       .onScrollStop(() => this.scrollSettled())
       .onReachEnd(() => { if (!this.userScrolling && !this.historyAnchor) { this.followTail = true; this.showBottom = false; } })
-    }.width('100%').height('100%')
+    }.width(`calc(100% + ${2 * ConversationMessageSpacing.desktopSideInset}vp)`).height('100%')
+      .accessibilityLevel(this.settling ? 'no-hide-descendants' : 'auto')
       .pullToRefresh(this.pullingHistory || (this.earlier && this.historyEnabled && !this.readOffline && !this.readBusy))
       .onRefreshing(() => this.pullHistory())
-    if (this.showBottom) {
+    if (this.settling) {
+      ConversationLoadingCurtain({cached:this.cached})
+    } else if (this.showBottom) {
       ConversationBottomButton({onReturn:() => {
         this.historyAnchor = '';
         this.preservingExpansion = false;

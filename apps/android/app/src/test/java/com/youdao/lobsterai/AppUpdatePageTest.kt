@@ -33,6 +33,7 @@ class AppUpdatePageTest {
             "honor" to UpdatePage("honormarket://details?id=$appId", "com.hihonor.appmarket"),
             "vivo" to UpdatePage("market://details?id=$appId", "com.bbk.appstore"),
             "yingyongbao" to UpdatePage("tmast://appdetails?pname=$appId", "com.tencent.android.qqdownloader"),
+            "lenovo" to UpdatePage("market://details?id=$appId", "com.lenovo.leos.appstore"),
         )) {
             assertEquals(listOf(page, website), appUpdatePages(appId, null, channel))
         }

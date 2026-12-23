@@ -384,6 +384,7 @@ import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/histo
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
 import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
+import { registerRecoveredSteers } from './ipcHandlers/cowork/recoveredSteers';
 import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
@@ -557,6 +558,7 @@ import {
   DevelopmentProtocolSwitch,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
+import { createDshAccountConfigSync } from './libs/dsh/dshAccountConfigSync';
 import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
 import {
   buildDshHostAgentSpecs,
@@ -582,6 +584,7 @@ import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
 import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
 import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
 import { resolveEffectiveDshReasoningEffort } from './libs/dsh/dshModelSelection';
+import { createDshOfficeToolProvider } from './libs/dsh/dshOfficeToolProvider';
 import {
   findDshPluginModel,
   parseRawProviderModelRef,
@@ -840,11 +843,11 @@ import {
 } from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
 import { captureDesktopInput, desktopInputCaptureEnabled, resolveStagedDesktopImages } from './remote/desktopInputMetadata';
-import { RemoteIdentityError } from './remote/installationIdentity';
+import { RemoteIdentityErrorReason } from './remote/installationIdentity';
 import { RemoteAccountTransition } from './remote/remoteAccountTransition';
 import { RemoteBridge } from './remote/remoteBridge';
 import { disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remote/remoteDisableIntent';
-import { recoverRemoteIdentity } from './remote/remoteIdentityRecovery';
+import { RemoteIdentityRecoveryCoordinator } from './remote/remoteIdentityRecoveryCoordinator';
 import { RemoteInitializationError, RemoteInitializationRecovery } from './remote/remoteInitialization';
 import { RemoteLocalGc } from './remote/remoteLocalGc';
 import { remoteNetworkBinaryDownload } from './remote/remoteNetworkProtocol';
@@ -2551,6 +2554,7 @@ const getDshBootstrap = (): DshBootstrap => {
     darklineManager ??= new DarklineManager();
     dshBootstrap = new DshBootstrap({
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
+      resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
       toolProviders: [
         createFeishuHistoryToolProvider(
           sessionId => imInboundHandler?.getFeishuHistory(sessionId),
@@ -2562,6 +2566,7 @@ const getDshBootstrap = (): DshBootstrap => {
           turnSignal: id => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(id),
           execute: (request, sessionId) => getAgentBrowserHost().handleToolRequest(request, sessionId),
         }),
+        createDshOfficeToolProvider(officeEditing),
         neteaseMailDesktop.host,
         createDshMediaGenerationProvider(
           request => getMcpRuntime().executeMediaGeneration(request),
@@ -3357,8 +3362,9 @@ const syncOpenClawConfig = async (options: {
   error?: string;
 }> => {
   try {
-    const bootstrap = getDshBootstrap();
     if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    const currentAccount = remoteAccountTransition.capture();
+    const bootstrap = getDshBootstrap();
     const providers: Record<string, LobsterProviderConfig> = {};
 
     for (const provider of resolveAllEnabledProviderConfigs()) {
@@ -3431,7 +3437,7 @@ const syncOpenClawConfig = async (options: {
           supportsThinking: m.supportsThinking,
           reasoning: Boolean(m.supportsThinking),
           contextWindow: m.contextWindow,
-          maxTokens: m.maxTokens,
+          maxTokens: m.requestMaxTokens ?? m.maxTokens,
           runtimeProfile: m.runtimeProfile,
           thinkingConfig: m.thinkingConfig,
           requestCapabilities: m.requestCapabilities,
@@ -3501,22 +3507,8 @@ const syncOpenClawConfig = async (options: {
           });
         }
       }
-      const officeServers = officeEditing.mcpServers(generatedDir, {
-        electronNodeRuntimePath: getElectronNodeRuntimePath(),
-        bridgeSecret: getMcpRuntime().getBridgeSecret(),
-        callbackUrl: id => getMcpRuntime().getEditorCallbackUrl(id),
-      });
-      for (const [officeName, srv] of Object.entries(officeServers)) {
-        mcpServers.push({
-          id: officeName,
-          name: officeName,
-          enabled: true,
-          transportType: "stdio",
-          command: srv.command,
-          args: srv.args,
-          env: srv.env,
-        });
-      }
+      // Office editors (Word/Excel/PPT) are exposed via native DSH HostToolProvider
+      // (`createDshOfficeToolProvider`) instead of three separate stdio child processes.
     } catch (mcpErr) {
       console.warn("[DSH] Failed to collect MCP servers during config sync:", mcpErr);
     }
@@ -3620,7 +3612,9 @@ const syncOpenClawConfig = async (options: {
       ...normalizeBrowserHostnamePolicyList(normalizedBrowserWebAccess.blockedHostnames),
     ]));
 
-    if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
+    if (!currentAccount() || !remoteCredentialsAllowed) {
+      return { success: false, changed: false, error: t('authAccountChanged') };
+    }
     const result = await bootstrap.syncAllConfig({
       providers,
       modelAuthProxyUrl: proxyUrl,
@@ -3655,7 +3649,7 @@ const syncOpenClawConfig = async (options: {
       );
     }
 
-    if (options.restartGatewayIfRunning && bootstrap.hostManager.isReady()) {
+    if (options.restartGatewayIfRunning && currentAccount() && bootstrap.hostManager.isReady()) {
       await bootstrap.restart();
     }
 
@@ -3673,6 +3667,9 @@ const syncOpenClawConfig = async (options: {
     return { success: false, changed: false, error: message };
   }
 };
+
+const syncAccountConfig = createDshAccountConfigSync(remoteAccountTransition, reason =>
+  syncOpenClawConfig({ reason, restartGatewayIfRunning: false }));
 
 const coworkPermissionSessions = new Map<string, string>();
 const coworkRuntimePermissionIds = new Set<string>();
@@ -4465,7 +4462,9 @@ const getIMGatewayManager = () => {
         const event = parseDshImInboundEvent(payload);
         if (event) {
           bindCoworkRuntimeForwarder();
-          void dshImInboundHandler.enqueue(event);
+          void dshImInboundHandler.enqueue(event).catch((error) => {
+            console.error(`[DshImInbound] Failed to handle inbound event platform=${event.platform}:`, error);
+          });
           return { ok: true, handled: true };
         }
       }
@@ -5674,12 +5673,9 @@ if (!gotTheLock) {
         console.log('[DSH] Deferred app_config sync to the system proxy watcher.');
         return;
       }
-      const syncResult = await syncOpenClawConfig({
-        reason: 'app-config-change',
+      await syncAccountConfig('app-config-change').catch(error => {
+        console.error('[DSH] Failed to sync config after app_config update:', error);
       });
-      if (!syncResult.success) {
-        console.error('[DSH] Failed to sync config after app_config update:', syncResult.error);
-      }
     }
   });
 
@@ -5975,7 +5971,10 @@ if (!gotTheLock) {
     getStore().set('auth_tokens', { accessToken, refreshToken });
   };
 
+  // Pending profile responses can recheck the session and cached user after teardown.
+  const isAuthStoreClosed = () => isQuitting && !store?.getDatabase().open;
   const getAuthTokens = (): { accessToken: string; refreshToken: string } | null => {
+    if (isAuthStoreClosed()) return null;
     return getStore().get<{ accessToken: string; refreshToken: string }>('auth_tokens') || null;
   };
 
@@ -6006,6 +6005,7 @@ if (!gotTheLock) {
   );
 
   const getAuthUser = (): Record<string, unknown> | null => {
+    if (isAuthStoreClosed()) return null;
     try {
       return getStore().get<Record<string, unknown>>(LogReporterStoreKey.AuthUser) || null;
     } catch (error) {
@@ -6311,10 +6311,7 @@ if (!gotTheLock) {
       });
     },
     onRefreshSuccess: result => {
-      syncOpenClawConfig({
-        reason: `token-refresh:${result.reason}`,
-        restartGatewayIfRunning: false,
-      }).catch((error) => {
+      syncAccountConfig(`token-refresh:${result.reason}`).catch((error) => {
         console.warn('[Auth] post-refresh OpenClaw config sync failed:', error);
       });
     },
@@ -6398,7 +6395,10 @@ if (!gotTheLock) {
         }
       } finally {
         for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId], deletedSessionIds: [sessionId] });
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            window.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId], deletedSessionIds: [sessionId] });
+            window.webContents.send(CoworkIpcChannel.SubagentsChanged, { parentSessionId: sessionId, agentIds: [] });
+          }
         }
       }
       if (cleanupFailed) throw new Error('Session runtime cleanup is pending');
@@ -6477,9 +6477,12 @@ if (!gotTheLock) {
     } catch { /* An unreadable preference does not authorize automatic startup. */ }
     return remoteInitializationIntent.enabled || remoteInitializationIntent.revoke;
   };
+  let remoteIdentityRecoveryCoordinator: RemoteIdentityRecoveryCoordinator | null = null;
   const initializeRemoteBridgeOnce = (): RemoteBridge => {
     if (unsavedRemoteDisableKey === remoteIntentKey()) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
-    if (getCoworkStore().remote.get(RemoteHistoryRestore.PendingDetach)) throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable);
+    if (getCoworkStore().remote.get(RemoteHistoryRestore.PendingDetach)) {
+      throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable, RemoteIdentityErrorReason.PendingDetachPresent);
+    }
     if (hasUnrestoredRemoteSidecars(app.getPath('userData'))) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
     refreshRemoteIntent();
     if (!accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
@@ -6512,6 +6515,10 @@ if (!gotTheLock) {
       || (remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke)),
     changed: () => remoteSettingsController?.notify(),
     report: (failure, attempt, diagnostic) => {
+      const localStateDiagnostic = (failure === RemoteInitializationFailure.IdentityUnreadable
+        || failure === RemoteInitializationFailure.IdentityInvalid)
+        ? remoteIdentityRecoveryCoordinator?.diagnosticFields()
+        : undefined;
       const fields = {
         event: 'desktop.remote_initialization',
         result: failure ? 'failed' : 'success',
@@ -6520,6 +6527,8 @@ if (!gotTheLock) {
         ...(diagnostic?.stage ? { stage: diagnostic.stage } : {}),
         ...(diagnostic?.errorType ? { errorType: diagnostic.errorType } : {}),
         ...(diagnostic?.errorCode ? { errorCode: diagnostic.errorCode } : {}),
+        ...(diagnostic?.reason ? { reason: diagnostic.reason } : {}),
+        ...(localStateDiagnostic ?? {}),
       };
       remoteLogMessage(failure ? 'warn' : 'info', '[RemoteInitialization]', fields);
       if (failure) console.warn('[RemoteInitialization] Local initialization failed', fields);
@@ -6534,7 +6543,8 @@ if (!gotTheLock) {
   };
   const startRemoteForCurrentAccount = (): void => {
     if (isQuitting || !remoteStartupReady || !accountRuntimeReady || !refreshRemoteIntent()) return;
-    try { initializeRemoteBridge(); } catch { /* The settings snapshot exposes the recovery reason. */ }
+    try { initializeRemoteBridge(); }
+    catch { remoteIdentityRecoveryCoordinator?.maybeScheduleAutoLosslessRecovery(); }
   };
   const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
   const releaseTerminals = registerTerminalHandlers({
@@ -6575,34 +6585,38 @@ if (!gotTheLock) {
       ...(failure ? { deviceConnectionManagementSupported: false, error: t(failureMessages[failure]) } : {}) };
   };
   let remoteRecoveryGeneration = 0;
-  let recoveringRemoteIdentity = false;
+  remoteIdentityRecoveryCoordinator = new RemoteIdentityRecoveryCoordinator({
+    appData: () => app.getPath('appData'),
+    userData: () => app.getPath('userData'),
+    store: () => getCoworkStore().remote,
+    cipher: safeStorage,
+    probe: probeRemoteProfile,
+    getEpoch: getRemoteAccountEpoch,
+    getRouteEpoch: getRemoteRouteEpoch,
+    getRecoveryGeneration: () => remoteRecoveryGeneration,
+    canRun: () => Boolean(
+      remoteCredentialsAllowed && gotTheLock && !isQuitting && remoteStartupReady && accountRuntimeReady
+      && getCurrentRemoteOwner() && !remoteBridge,
+    ),
+    hasActiveWorkloads: () => hasActiveGatewayWorkloads(),
+    currentFailure: () => remoteInitialization.failure,
+    retryRecovered: () => {
+      remoteInitialization.retryRecovered();
+      return remoteBridge!;
+    },
+    notifyChanged: () => {
+      refreshRemoteIntent();
+      remoteSettingsController?.notify();
+    },
+    log: (level, fields) => {
+      remoteLogMessage(level, '[RemoteInitialization]', fields);
+    },
+  });
   registerRemoteHandlers({ sender: () => mainWindow?.webContents, owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch,
     state: readRemoteState, sampleDisplay: () => remoteBridge?.requestDisplaySnapshot(),
-    recoverForEnable: async () => {
-      const epoch = getRemoteAccountEpoch();
-      const route = getRemoteRouteEpoch();
-      const recoveryGeneration = remoteRecoveryGeneration;
-      const assertCurrent = () => {
-        if (recoveryGeneration !== remoteRecoveryGeneration || !remoteCredentialsAllowed || !gotTheLock || isQuitting || !remoteStartupReady || !accountRuntimeReady || !getCurrentRemoteOwner() || remoteBridge
-          || epoch !== getRemoteAccountEpoch() || route !== getRemoteRouteEpoch() || hasActiveGatewayWorkloads()) {
-          throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
-        }
-      };
-      if (recoveringRemoteIdentity) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
-      recoveringRemoteIdentity = true;
-      try {
-        await recoverRemoteIdentity({ appData: app.getPath('appData'), userData: app.getPath('userData'),
-          store: getCoworkStore().remote, cipher: safeStorage, assertCurrent, probe: probeRemoteProfile });
-        assertCurrent();
-        remoteInitialization.retryRecovered();
-        return remoteBridge!;
-      } catch (error) {
-        const failure = error instanceof RemoteIdentityError || error instanceof RemoteInitializationError
-          ? error.failure : RemoteInitializationFailure.LocalStorageUnavailable;
-        remoteLogMessage('warn', '[RemoteInitialization]', { event: 'desktop.identity_recovery', failure });
-        throw new RemoteInitializationError(failure);
-      } finally { recoveringRemoteIdentity = false; }
-    },
+    recoverForEnable: () => remoteIdentityRecoveryCoordinator!.recoverForEnable(),
+    recoverLossless: () => remoteIdentityRecoveryCoordinator!.recoverLossless(),
+    resetIdentity: () => remoteIdentityRecoveryCoordinator!.resetIdentity(),
     disable: async () => {
       remoteRecoveryGeneration++;
       if (remoteBridge && accountRuntimeReady) {
@@ -7164,13 +7178,14 @@ if (!gotTheLock) {
       );
       const syncPromise = syncServerModelConfigIfNeeded({
         ...configSyncOptions,
-        sync: () => syncOpenClawConfig({
-          reason: options.reason,
-          restartGatewayIfRunning: false,
-        }),
+        sync: () => syncAccountConfig(options.reason),
       });
       if (options.awaitConfigSync) {
         await syncPromise;
+        if (authAccountGeneration !== requestAccountGeneration
+          || !isMediaAccountScopeSnapshotCurrent(requestAccountScope, getCurrentMediaAccountScope())) {
+          throw new Error(t('authAccountChanged'));
+        }
       } else {
         syncPromise.catch((error) => {
           console.warn('[Auth:getModels] failed to sync OpenClaw config after loading server models:', error);
@@ -9115,7 +9130,7 @@ if (!gotTheLock) {
       // The auth quota gate is enforced in the main process. Let config sync
       // decide whether its rendered changes require a restart instead of
       // forcing one before the post-login server-model metadata sync.
-      syncOpenClawConfig({ reason: MEDIA_ENTITLEMENT_SYNC_REASON, restartGatewayIfRunning: false }).catch((error) => {
+      syncAccountConfig(MEDIA_ENTITLEMENT_SYNC_REASON).catch((error) => {
         console.warn('[Auth] failed to sync OpenClaw config after quota gate changed:', error);
       });
       return true;
@@ -9167,10 +9182,7 @@ if (!gotTheLock) {
           : options.reason === AuthSessionChangeReason.RefreshRejected
             ? 'auth-session-expired-server-models-cleared'
             : 'auth-logout-server-models-cleared';
-        syncOpenClawConfig({
-          reason: syncReason,
-          restartGatewayIfRunning: false,
-        }).catch(error => {
+        syncAccountConfig(syncReason).catch(error => {
           console.warn('[Auth] failed to sync OpenClaw config after auth cleanup:', error);
         });
       }
@@ -9457,10 +9469,7 @@ if (!gotTheLock) {
         updateServerModelMetadata(startingServerModels);
         cachedSubscriptionStatus = startingQuotaGateState.subscriptionStatus;
         cachedMediaGenerationEntitled = startingQuotaGateState.mediaGenerationEntitled;
-        syncOpenClawConfig({
-          reason: 'auth-exchange-rollback',
-          restartGatewayIfRunning: false,
-        }).catch(syncError => {
+        syncAccountConfig('auth-exchange-rollback').catch(syncError => {
           console.warn('[Auth] failed to sync OpenClaw config after exchange rollback:', syncError);
         });
         console.warn('[Auth] rolled back local credentials after an incomplete exchange');
@@ -9538,7 +9547,7 @@ if (!gotTheLock) {
         fetchWithAuth(`${serverBaseUrl}/api/user/profile`),
         fetchWithAuth(`${serverBaseUrl}/api/user/quota`).catch((): Response | null => null),
       ]);
-      if (authAccountGeneration !== requestAccountGeneration) {
+      if (isQuitting || authAccountGeneration !== requestAccountGeneration) {
         return createUnavailableResponse();
       }
       if (!profileResp.ok) {
@@ -9614,6 +9623,7 @@ if (!gotTheLock) {
         + `enterpriseContext=${enterpriseContext ? 'present' : 'absent'}`,
       );
       const purchaseOffer = await activateLowCreditPurchaseOffer();
+      if (isQuitting) return createUnavailableResponse();
       if (getStore().get<boolean>(remoteScopePendingKey)
         && (enterpriseContext || readAccountMode(profileBody.data) !== EnterpriseAccountMode.Enterprise)) getStore().delete(remoteScopePendingKey);
       return {
@@ -9625,6 +9635,7 @@ if (!gotTheLock) {
         enterpriseContext,
       };
     } catch (error) {
+      if (isQuitting) return createUnavailableResponse();
       const status = resolveAuthSessionStatusFromError(error);
       if (status === AuthSessionStatus.TemporarilyUnavailable) {
         console.warn('[Auth] getUser temporarily unavailable:', error);
@@ -9774,6 +9785,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AuthIpcChannel.GetClientBannerSnapshot, async (_event, placementArg?: unknown) => {
+    if (isQuitting) return { success: false };
     const serverBaseUrl = getServerApiBaseUrl();
     const placement = encodeURIComponent(normalizeClientBannerPlacement(placementArg));
     const bannerFetchDeps = {
@@ -9817,6 +9829,9 @@ if (!gotTheLock) {
       // Fall through to the legacy list endpoint during mixed-version rollout.
     }
 
+    // Shutdown can cancel the snapshot request. Do not reopen the request
+    // path and read attribution or account data after store teardown.
+    if (isQuitting) return { success: false };
     try {
       const legacyUrl = appendKeyfromQuery(
         appendClientBannerContentTypes(appendClientBannerVersion(
@@ -12943,8 +12958,10 @@ if (!gotTheLock) {
 
   registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
     () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
+  registerRecoveredSteers(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch, () => mainWindow?.webContents,
+    { ...buildMessageEditAttachmentDeps(), discard: ids => getAttachmentStageService().discardMany(ids) });
 
-  ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string, options?: { awaitRecovery?: boolean }) => {
     try {
       try {
         await dshBootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId);
@@ -12954,7 +12971,13 @@ if (!gotTheLock) {
       const store = getCoworkStore();
       const readOnly = store.remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       // Opening history must not wait for remote transport or even a degraded local Gateway.
-      if (!readOnly && !isQuitting && !isDataMigrationRestoreInProgress) void remoteSessionCommands?.reconcileSession(sessionId).catch((): void => undefined);
+      if (!readOnly && !isQuitting && !isDataMigrationRestoreInProgress) {
+        const recovery = remoteSessionCommands?.reconcileSession(sessionId).catch(() => false);
+        if (options?.awaitRecovery === true) {
+          await recovery;
+          store.remote.assertActor(sessionId, getCurrentRemoteOwner());
+        }
+      }
       const session = store.getSession(sessionId);
       if (session) {
         console.log(
@@ -12969,8 +12992,9 @@ if (!gotTheLock) {
         success: true,
         session: session && {
           ...session,
+          readOnlyHistory: readOnly,
           legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, owner, epoch),
-          historyRecoveryToken: historyRecoveryToken(store, session, owner, epoch, coworkEngineRouter?.isSessionActive(sessionId)),
+          historyRecoveryToken: readOnly ? undefined : historyRecoveryToken(store, session, owner, epoch, coworkEngineRouter?.isSessionActive(sessionId)),
         },
       };
     } catch (error) {
@@ -13428,7 +13452,11 @@ if (!gotTheLock) {
     owner: getCurrentRemoteOwner,
     canRead: canViewCoworkSession,
     canViewAgent: id => getCoworkStore().agentOwnership.canView(id, getCurrentRemoteOwner()),
+    listVisibleAgents: () => getCoworkStore().listAgents().filter(agent => agent.enabled),
     getSubagentSessions: () => getDshBootstrap().subagentSessions,
+    promoteSubagentRun: (parentSessionId, runId, checkAccess) => (
+      getDshBootstrap().delegatedRunPromoter.promoteRun(parentSessionId, runId, checkAccess)
+    ),
   });
 
   // ── Side Chat IPC ──────────────────────────────────────────────────────
@@ -17049,6 +17077,7 @@ if (!gotTheLock) {
     // A restored core must never share an open projection or history sidecar from the displaced profile.
     await gcStopped;
     await coworkStore?.remote.closeSynchronization();
+    windowStatePersist.flushAndStop();
     // Close the SQLite database to flush the WAL and release the file lock.
     try {
       if (reason === 'quit' && coworkStore) {
@@ -17079,6 +17108,7 @@ if (!gotTheLock) {
   // invisible zombie (tray destroyed, no window) that only Task Manager could
   // kill — and that zombie is what the installer later has to hunt down.
   const APP_CLEANUP_WATCHDOG_MS = 10_000;
+  const APP_GRACEFUL_QUIT_FALLBACK_MS = 3_000;
 
   // While the quit confirmation is open on macOS, the parentless alert runs a
   // nested native loop: app.exit() only stops that modal session and the main
@@ -17093,6 +17123,21 @@ if (!gotTheLock) {
       return;
     }
     app.exit(code);
+  };
+
+  // Prefer app.quit() after normal cleanup so Chromium flushes Local State / Preferences
+  // cleanly on Windows; keep a short fallback timer so a stuck native loop cannot linger.
+  const finishGracefulAppQuit = (trigger: string) => {
+    if (isMac && appQuitConfirmationGate.isPromptOpen()) {
+      exitAppProcess(0);
+      return;
+    }
+    const fallback = setTimeout(() => {
+      console.warn(`[Main] Graceful app.quit() did not exit within ${APP_GRACEFUL_QUIT_FALLBACK_MS}ms (trigger=${trigger}), forcing exit`);
+      exitAppProcess(0);
+    }, APP_GRACEFUL_QUIT_FALLBACK_MS);
+    fallback.unref?.();
+    app.quit();
   };
 
   const runAppCleanupAndExit = (trigger: string) => {
@@ -17115,7 +17160,7 @@ if (!gotTheLock) {
         clearTimeout(watchdog);
         isCleanupFinished = true;
         isCleanupInProgress = false;
-        exitAppProcess(0);
+        finishGracefulAppQuit(trigger);
       });
   };
 
@@ -17286,9 +17331,13 @@ if (!gotTheLock) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);
       }
     };
+    const excludedLibraryDirs: string[] = [];
+    try { excludedLibraryDirs.push(app.getPath('logs')); } catch { /* Optional logs directory. */ }
+    try { excludedLibraryDirs.push(path.dirname(getLogFilePath())); } catch { /* Optional logger path. */ }
     libraryIndexService = new LibraryIndexService({
       store: libraryLocalStore,
       userDataPath: app.getPath('userData'),
+      excludedDirs: excludedLibraryDirs,
       onChanged: emitLibraryChanged,
       getMetadata: key => store?.get(key),
       setMetadata: (key, value) => store?.set(key, value),
@@ -18117,7 +18166,7 @@ if (!gotTheLock) {
 
   // 当所有窗口关闭时退出应用
   app.on('window-all-closed', () => {
-    if (isDataMigrationRestoreInProgress) {
+    if (isDataMigrationRestoreInProgress || isCleanupFinished || isCleanupInProgress) {
       return;
     }
     if (process.platform !== 'darwin') {

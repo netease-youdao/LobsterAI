@@ -958,6 +958,15 @@ export class IMGatewayManager extends EventEmitter {
     if (config.weixin?.enabled && config.weixin?.botToken?.trim()) {
       openClawPlatformsToStart.push('weixin');
     }
+    const popoInstances = config.popo?.instances || [];
+    if (
+      popoInstances.some(
+        i => i.enabled && i.appKey && i.appSecret && i.aesKey
+          && ((i.connectionMode ?? 'websocket') !== 'webhook' || Boolean(i.token)),
+      )
+    ) {
+      openClawPlatformsToStart.push('popo');
+    }
 
     if (openClawPlatformsToStart.length > 0) {
       console.log(`[IMGatewayManager] Starting IM platforms in batch: ${openClawPlatformsToStart.join(', ')}`);

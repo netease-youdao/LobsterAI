@@ -1,4 +1,5 @@
 export class ConversationMessageSpacing {
+  static readonly desktopSideInset = 16;
   static readonly userTop = 18;
   static readonly userBottom = 14;
   static readonly assistantTop = 10;

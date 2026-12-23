@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -66,7 +67,10 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
             style = LobsterTypography.Caption, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.secondary)
         if (showsFilter) Box {
             val description = L10n.source("筛选任务")
-            Box(Modifier.size(32.dp, 28.dp).semantics { contentDescription = description }.homeClickable {
+            Box(Modifier.size(32.dp, 28.dp).semantics {
+                contentDescription = description
+                if (directory != null && filtered) stateDescription = label
+            }.homeClickable {
                 LobsterHaptics.play(view, LobsterHaptics.Event.SelectionChanged)
                 menu = true
             }, contentAlignment = Alignment.CenterEnd) {
@@ -87,8 +91,8 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                     devices.forEach { add(DrawerSourceFilter(TaskSource.DESKTOP, it.id) to if (devices.size == 1) L10n.source("电脑") else it.displayName.compactDrawerDeviceName()) }
                 }
                 choices.forEach { (choice, title) ->
-                    val selected = choice == filter || (!hasCloud && filter.source == TaskSource.ALL &&
-                        choice == DrawerSourceFilter(TaskSource.DESKTOP))
+                    val resetsFilter = !hasCloud && choice.source == TaskSource.DESKTOP && choice.deviceId == null
+                    val selected = choice == filter || (resetsFilter && filter.source == TaskSource.ALL)
                     if (devices.size > 1 && choice.deviceId == devices.first().id) {
                         HorizontalDivider(Modifier.padding(horizontal = 8.dp, vertical = 3.dp), thickness = .5.dp, color = colors.separator)
                     }
@@ -98,7 +102,7 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                         .background(if (selected) colors.selectedSurface else Color.Transparent, shape)
                         .clickable {
                             if (!selected) LobsterHaptics.play(view, LobsterHaptics.Event.SelectionChanged)
-                            change(choice)
+                            change(if (resetsFilter) DrawerSourceFilter() else choice)
                             menu = false
                         }.heightIn(min = if (LocalDensity.current.fontScale >= 1.5f) 44.dp else 38.dp)
                         .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
@@ -117,11 +121,6 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                 }
             }
         }
-    }
-    if (filtered && directory != null) Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), style = LobsterTypography.Caption)
-        Text(L10n.source("清除"), Modifier.homeClickable { change(DrawerSourceFilter()) }.padding(horizontal = 6.dp, vertical = 5.dp),
-            style = LobsterTypography.Caption, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.secondary)
     }
 }
 
@@ -237,7 +236,8 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
                 CloudDrawerTaskActions(ws, record, busy, deleteCloud) {
                     DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, session.id == selectedCloud,
                         loading = session.runStatus in cloudDrawerLoadingStates, needsAttention = session.needsDrawerAttention,
-                        session = session, active = active, source = TaskSource.CLOUD.takeIf { showSource }) { openCloud(session.id) }
+                        session = session, active = active, source = TaskSource.CLOUD.takeIf { showSource },
+                        scheduled = record.isScheduledTask()) { openCloud(session.id) }
                 }
             } else {
                 val loadingTask = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||

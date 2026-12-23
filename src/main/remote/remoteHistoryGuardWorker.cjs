@@ -5,6 +5,28 @@ const { Worker, isMainThread, workerData } = require('worker_threads');
 // SQLite/encoding work. A separate thread observes the parent's OS-owned pipe instead.
 const stop = () => process.kill(process.pid, 'SIGKILL');
 if (isMainThread) {
+  if (process.platform === 'win32' && process.env.ELECTRON_RUN_AS_NODE === '1' && process.versions.electron) {
+    try {
+      const koffi = require('koffi');
+      const user32 = koffi.load('user32.dll');
+      const kernel32 = koffi.load('kernel32.dll');
+      const getCurrentThreadId = kernel32.func('uint32 __stdcall GetCurrentThreadId()');
+      const peekMessageW = user32.func(
+        'bool __stdcall PeekMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax, uint32 wRemoveMsg)',
+      );
+      const postThreadMessageW = user32.func(
+        'bool __stdcall PostThreadMessageW(uint32 idThread, uint32 Msg, uintptr_t wParam, intptr_t lParam)',
+      );
+      const getMessageW = user32.func(
+        'int __stdcall GetMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax)',
+      );
+      const msgBuf = Buffer.alloc(64);
+      peekMessageW(msgBuf, null, 0, 0, 0);
+      if (postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0)) getMessageW(msgBuf, null, 0, 0);
+    } catch {
+      // Fail silently; never block worker startup.
+    }
+  }
   const ready = new Int32Array(new SharedArrayBuffer(4));
   const guard = new Worker(__filename, { execArgv: [], workerData: { ready: ready.buffer } });
   guard.on('error', stop);

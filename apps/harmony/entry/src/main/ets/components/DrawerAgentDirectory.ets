@@ -314,7 +314,9 @@ export struct DrawerAgentDirectory {
             },(a:DrawerAgent) => JSON.stringify([a,this.selected,this.pins.includes(a.id)]))
           }.padding({left:6,right:6})
         }.id('drawer-agent-strip').width('100%').align(Alignment.Start).margin({top:8,bottom:14}).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-          .bindSheet($$this.open,this.sheet(),{maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.directoryBars.sheet(this.getUIContext().getHostContext() as common.UIAbilityContext,$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.directoryBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'50%',detents:['50%',SheetSize.LARGE],dragBar:true,radius:{topLeft:36,topRight:36},showClose:false,backgroundColor:$r('app.color.profile_canvas')})
+          .bindSheet($$this.open,this.sheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.directoryBars.sheet(this.getUIContext().getHostContext() as common.UIAbilityContext,$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.directoryBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'50%',detents:['50%',SheetSize.LARGE],dragBar:true,radius:{topLeft:36,topRight:36},showClose:false,backgroundColor:$r('app.color.profile_canvas')})
       } else { this.header(undefined) }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }

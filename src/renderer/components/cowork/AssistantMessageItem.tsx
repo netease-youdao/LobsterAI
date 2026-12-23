@@ -336,6 +336,7 @@ export const getGoalCompletionLabel = (completedGoal?: CoworkGoal | null): strin
 
 const AssistantMessageItemImpl: React.FC<{
   message: CoworkMessage;
+  isGalleryImage?: (src: string) => boolean;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   mapDisplayText?: (value: string) => string;
   showCopyButton?: boolean;
@@ -353,6 +354,7 @@ const AssistantMessageItemImpl: React.FC<{
   isStreaming?: boolean;
 }> = ({
   message,
+  isGalleryImage,
   resolveLocalFilePath,
   mapDisplayText,
   showCopyButton = false,
@@ -427,6 +429,7 @@ const AssistantMessageItemImpl: React.FC<{
           <div>
             <MarkdownContent
               content={displayContent}
+              hideImage={isGalleryImage}
               messageId={message.id}
               className="prose dark:prose-invert max-w-none"
               resolveLocalFilePath={resolveLocalFilePath}

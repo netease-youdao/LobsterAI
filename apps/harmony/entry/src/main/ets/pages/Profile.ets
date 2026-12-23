@@ -1,3 +1,5 @@
+import json from '@ohos.util.json';
+import { AccountProgress } from '../components/AccountProgress';
 import { navigationPadding } from '../components/GlassSurface';
 import { playTapFeedback } from '../components/CopyFeedback';
 import { analytics } from '../model/AppAnalytics';
@@ -13,7 +15,8 @@ import { iconTint } from '../components/IconTint';
 import { TestModeGesture } from '../model/ServiceEnvironment';
 import { switchEnvironment } from '../model/ServiceEnvironmentStore';
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan } from '../model/ProfileSummary';
+import { workspaceTeamId } from '../model/Workspace';
+import { TeamProfile, AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan } from '../model/ProfileSummary';
 import { historyRequest } from '../model/RemoteHistoryRequest';
 import { InputConnection } from '../model/RemoteInputFile';
 import { interfaceText } from '../model/InterfaceText';
@@ -105,6 +108,7 @@ struct Profile {
   @State account: string = '';
   @State nickname:string = '';
   @State balance:string = '—';
+  @State team?:TeamProfile = undefined;
   @State plan?:AccountPlan = undefined;
   @State loadingSummary:boolean = false;
   @State summaryFailed:boolean = false;
@@ -113,6 +117,8 @@ struct Profile {
   private balanceRevision:number = 0;
   private summaryRefreshRequested:boolean = false;
   private accountChanged():void {
+    if (this.signingOut) return;
+    this.team = undefined;
     this.generation++;
     this.summaryRefreshRequested = false;
     this.nickname = ''; this.account = this.connection ? '—' : '未登录'; this.balance = '—'; this.plan = undefined;
@@ -136,8 +142,18 @@ struct Profile {
       if (!current() || accountService.accountDisplay && !native) return;
       if (native?.name) this.account = native.name;
       const request = historyRequest(conn);
-      const summary = JSON.parse(await request('/api/user/profile-summary')) as AccountSummary;
+      const summary = json.parse(await request('/api/user/profile-summary'),undefined,
+        {bigIntMode:json.BigIntMode.PARSE_AS_BIGINT}) as AccountSummary;
       if (!current()) return;
+      const teamId = workspaceTeamId(conn.owner);
+      if (teamId) {
+        const team = summary.enterpriseContext;
+        if (!team || String(team.enterpriseId) !== teamId || !team.memberQuota || !team.permissions)
+          throw new Error('Invalid team profile');
+        this.team = team;
+        this.balance = summaryBalance(team.memberQuota.remaining)+' / '+summaryBalance(team.memberQuota.limit);
+        return;
+      }
       const value = summaryBalance(summary.totalCreditsRemaining);
       const nickname = summary.nickname || '';
       const display = await accountService.accountDisplay?.(conn.owner,conn.origin,nickname).catch(() => undefined);
@@ -178,17 +194,20 @@ struct Profile {
     if (this.signingOut || !accountService.signOut) return;
     this.signingOut = true;
     const operation = analytics.begin('auth_action',{operation:'logout'});
+    AppStorage.setOrCreate('logoutPending',true);
     try {
       await accountService.signOut();
       operation.success();
       AppStorage.setOrCreate('mandatoryLogin',true);
-      router.clear();
       await router.replaceUrl({url:'pages/LoginMethod'});
+      router.clear();
     } catch (e) {
       operation.failure(e as Error);
       this.getUIContext().getPromptAction().showToast({message:this.tr('退出失败，请重试')});
+    } finally {
+      AppStorage.setOrCreate('logoutPending',false);
+      this.signingOut = false;
     }
-    finally { this.signingOut = false; }
   }
   private openVersion():void {
     openUpdatePage(this.ctx(),() => {
@@ -233,7 +252,7 @@ struct Profile {
     else if (this.page !== '我的') { this.page = '我的'; }
     else { router.back(); }
   }
-  onBackPress(): boolean { this.back(); return true; }
+  onBackPress(): boolean { if (!this.signingOut) this.back(); return true; }
 
   private openPolicy(item:PolicyDocument):void {
     this.resetGesture();
@@ -332,50 +351,87 @@ struct Profile {
         .scale({x:title === '主题' ? 1.05 : 1,y:title === '主题' ? 1.05 : 1}).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
     }.width('100%').constraintSize({minHeight:this.compactMenu ? 48 : 54}).padding({left:18,right:18,top:12,bottom:12})
   }
+  private openTeam(manage:boolean):void {
+    const conn = this.connection;
+    const id = workspaceTeamId(conn?.owner);
+    if (!id || !conn || !this.team || String(this.team.enterpriseId) !== id || !accountService.portalBase) return;
+    if (manage && (this.team.role !== 'super_admin' || !this.team.permissions.manageEnterprise)) return;
+    const uri = accountService.portalBase(conn.origin) + '#/enterprise/' +
+      (manage ? 'console/'+id+'/overview' : 'profile/'+id);
+    this.ctx().startAbility({action:'ohos.want.action.viewData',entities:['entity.system.browsable'],uri})
+      .catch(() => this.getUIContext().getPromptAction().showToast({message:this.tr('无法打开链接')}));
+  }
+
+  @Builder
+  teamCard() {
+    Column({space:14}) {
+      Text(this.account).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+      if (this.team) {
+        Text(this.tr('所属团队')+'   '+(this.team.enterpriseName || this.team.enterpriseCode || String(this.team.enterpriseId))+
+          ' · '+this.tr(this.team.role === 'super_admin' ? '超级管理员' : '成员')).fontSize(15).fontColor($r('app.color.ink'))
+        Text(this.tr('我的额度')+'   '+this.balance+' '+this.tr('积分')).fontSize(15).fontColor($r('app.color.ink'))
+        Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
+        if (this.team.role === 'super_admin' && this.team.permissions.manageEnterprise) {
+          Text(this.tr('团队管理后台')).width('100%').constraintSize({minHeight:44}).fontColor($r('app.color.ink'))
+            .onClick(() => this.openTeam(true))
+        }
+        Text(this.tr('用量概览')).width('100%').constraintSize({minHeight:44}).fontColor($r('app.color.ink'))
+          .onClick(() => this.openTeam(false))
+      } else if (this.summaryFailed) {
+        ProfileRetryAction({controlId:'profile-team-retry',label:this.tr('重试'),appearance:'balance',
+          action:() => this.loadSummary()})
+      } else { ActivityIndicator() }
+    }.padding(18).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+  }
+
   @Builder
   overview() {
     Scroll() {
       Column({space:16}) {
-        Column() {
-          Row({space:12}) {
-            Column({space:5}) {
-              Row({space:8}) {
-                Text(this.nickname || profileName(this.tr(this.account))).fontColor($r('app.color.ink')).fontSize(15.5).lineHeight('22fp').fontWeight(600)
-                  .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-                Text(planLabel(this.plan,this.language)).fontSize(11.5).fontWeight(FontWeight.Medium).maxLines(1)
-                   .lineHeight('17fp').padding({left:7,right:7,top:3,bottom:3}).borderRadius(16)
-                  .fontColor(freePlan(this.plan) ? $r('app.color.secondary') : $r('app.color.plan_badge_ink'))
-                  .backgroundColor(freePlan(this.plan) ? $r('app.color.profile_canvas') : $r('app.color.plan_badge_fill'))
+        if (workspaceTeamId(this.connection?.owner) || this.signingOut && this.team) {
+          this.teamCard()
+        } else {
+          Column() {
+            Row({space:12}) {
+              Column({space:5}) {
+                Row({space:8}) {
+                  Text(this.nickname || profileName(this.tr(this.account))).fontColor($r('app.color.ink')).fontSize(15.5).lineHeight('22fp').fontWeight(600)
+                    .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+                  Text(planLabel(this.plan,this.language)).fontSize(11.5).fontWeight(FontWeight.Medium).maxLines(1)
+                     .lineHeight('17fp').padding({left:7,right:7,top:3,bottom:3}).borderRadius(16)
+                    .fontColor(freePlan(this.plan) ? $r('app.color.secondary') : $r('app.color.plan_badge_ink'))
+                    .backgroundColor(freePlan(this.plan) ? $r('app.color.profile_canvas') : $r('app.color.plan_badge_fill'))
+                }
+                if (freePlan(this.plan)) {
+                  Text(this.tr('升级解锁更多积分与权益')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary'))
+                }
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              if (this.account && this.account !== '未登录') {
+                Button({type:ButtonType.Normal,stateEffect:false}) {
+                  Text(this.tr(freePlan(this.plan) ? '升级' : '查看套餐')).fontSize(14).lineHeight('20fp')
+                    .fontWeight(FontWeight.Medium).padding({left:14,right:14,top:8,bottom:8}).borderRadius(50)
+                    .backgroundColor(freePlan(this.plan) ? $r('app.color.ink') : $r('app.color.account_surface'))
+                    .fontColor(freePlan(this.plan) ? $r('app.color.surface') : $r('app.color.ink'))
+                }.id('profile-purchase').constraintSize({minHeight:44}).padding(0)
+                  .backgroundColor(Color.Transparent).onClick(() => { playTapFeedback('primary'); this.openPlans(); })
               }
-              if (freePlan(this.plan)) {
-                Text(this.tr('升级解锁更多积分与权益')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary'))
+            }.width('100%').padding({left:18,right:18,top:12,bottom:12})
+            Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:18,right:18})
+            Row({space:14}) {
+              Stack() { Image($r('app.media.profile_sparkles')).width(19).height(19).colorFilter(iconTint($r('app.color.ink'))).opacity(.86) }.width(20).height(20)
+              Text(this.tr('可用积分')).layoutWeight(1).fontSize(15).lineHeight('24fp').fontColor($r('app.color.ink'))
+              if (this.loadingSummary) { ActivityIndicator() }
+              else if (this.summaryFailed) {
+                ProfileRetryAction({controlId:'profile-retry',label:this.tr('重试'),appearance:'balance',
+                  action:() => this.loadSummary()})
+              } else {
+                Text(this.balance).id('profile-balance').fontSize(14).lineHeight('20fp').maxLines(1).flexShrink(1)
+                  .textOverflow({overflow:TextOverflow.Ellipsis}).fontColor($r('app.color.secondary'))
               }
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            if (this.account && this.account !== '未登录') {
-              Button({type:ButtonType.Normal,stateEffect:false}) {
-                Text(this.tr(freePlan(this.plan) ? '升级' : '查看套餐')).fontSize(14).lineHeight('20fp')
-                  .fontWeight(FontWeight.Medium).padding({left:14,right:14,top:8,bottom:8}).borderRadius(50)
-                  .backgroundColor(freePlan(this.plan) ? $r('app.color.ink') : $r('app.color.account_surface'))
-                  .fontColor(freePlan(this.plan) ? $r('app.color.surface') : $r('app.color.ink'))
-              }.id('profile-purchase').constraintSize({minHeight:44}).padding(0)
-                .backgroundColor(Color.Transparent).onClick(() => { playTapFeedback('primary'); this.openPlans(); })
-            }
-          }.width('100%').padding({left:18,right:18,top:12,bottom:12})
-          Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:18,right:18})
-          Row({space:14}) {
-            Stack() { Image($r('app.media.profile_sparkles')).width(19).height(19).colorFilter(iconTint($r('app.color.ink'))).opacity(.86) }.width(20).height(20)
-            Text(this.tr('可用积分')).layoutWeight(1).fontSize(15).lineHeight('24fp').fontColor($r('app.color.ink'))
-            if (this.loadingSummary) { ActivityIndicator() }
-            else if (this.summaryFailed) {
-              ProfileRetryAction({controlId:'profile-retry',label:this.tr('重试'),appearance:'balance',
-                action:() => this.loadSummary()})
-            } else {
-              Text(this.balance).id('profile-balance').fontSize(14).lineHeight('20fp').maxLines(1).flexShrink(1)
-                .textOverflow({overflow:TextOverflow.Ellipsis}).fontColor($r('app.color.secondary'))
-            }
-            Image($r('app.media.profile_disclosure')).width(12).height(12).colorFilter(iconTint($r('app.color.profile_tertiary')))
-          }.constraintSize({minHeight:54}).padding({left:18,right:18,top:12,bottom:12}).id('profile-usage').onClick(() => { playTapFeedback('primary'); this.page = '积分与用量'; })
-        }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
+              Image($r('app.media.profile_disclosure')).width(12).height(12).colorFilter(iconTint($r('app.color.profile_tertiary')))
+            }.constraintSize({minHeight:54}).padding({left:18,right:18,top:12,bottom:12}).id('profile-usage').onClick(() => { playTapFeedback('primary'); this.page = '积分与用量'; })
+          }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
+        }
         Column() {
           Column() {
             this.row('语言',$r('app.media.profile_language_globe'),$r('app.media.profile_disclosure'))
@@ -396,10 +452,12 @@ struct Profile {
           ProfileCacheRow({compact:this.compactMenu,onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; }})
         }.backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
         Column() {
-          Column() {
-            this.row('账单与发票',$r('app.media.profile_bill_document'),$r('app.media.profile_disclosure'))
-          }.id('profile-billing').onClick(() => router.pushUrl({url:'pages/Billing'}))
-          Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:52,right:18})
+          if (!workspaceTeamId(this.connection?.owner) && !this.team) {
+            Column() {
+              this.row('账单与发票',$r('app.media.profile_bill_document'),$r('app.media.profile_disclosure'))
+            }.id('profile-billing').onClick(() => router.pushUrl({url:'pages/Billing'}))
+            Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:52,right:18})
+          }
           Column() {
             this.row('隐私与权限',$r('app.media.profile_privacy_lock'),$r('app.media.profile_disclosure'))
           }.id('profile-privacy').onClick(() => { this.page = '隐私与权限'; })
@@ -509,7 +567,7 @@ struct Profile {
       Image(icon).width(16).height(16)
       Text(label).fontSize(14).lineHeight('20fp').fontWeight(500).fontColor($r('app.color.ink'))
     }.width(this.fontScale >= 1.4 ? '100%' : 'calc(50% - 5vp)').constraintSize({minHeight:48})
-      .justifyContent(FlexAlign.Center).backgroundColor($r('app.color.profile_canvas')).borderRadius(12)
+      .justifyContent(FlexAlign.Center).backgroundColor($r('app.color.profile_open_source_button')).borderRadius(12)
       .id('about-'+label.toLowerCase()).accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
       .onClick(() => this.openAboutLink(uri))
   }
@@ -582,47 +640,51 @@ struct Profile {
       .onClick(() => this.openAboutLink('https://beian.miit.gov.cn/'))
   }
   build() {
-    Column() {
-      Stack({alignContent:Alignment.Start}) {
-        Text(this.tr(this.page)).id('profile-title').width('100%').padding({left:56,right:56})
-          .textAlign(TextAlign.Center).fontSize(17).lineHeight('24fp').fontWeight(600)
-          .fontColor($r('app.color.ink')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-        if (this.policy === MANUAL_CLOSURE_URL) {
-          ProfileNavigationButton({icon:$r('app.media.close'),label:this.tr('关闭'), action:() => this.back()})
-        } else {
-          ProfileNavigationButton({label:this.tr('返回'), action:() => this.back()})
-        }
-        if (this.page === '积分与用量') {
-          Row() {
-            Blank()
-            ProfileNavigationButton({icon:$r('app.media.profile_usage_chart'), iconSize:17,
-              label:this.tr('Token 活动'), controlId:'profile-token-activity',
-              action:() => router.pushUrl({url:'pages/TokenActivity',params:{account:this.account}})})
-          }.width('100%').hitTestBehavior(HitTestMode.Transparent)
-        }
-      }.width('100%').height(this.policy ? 64 : 56).padding(navigationPadding())
-      if (this.policy) {
-        Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
-        Stack({alignContent:Alignment.Top}) {
-          Web({src:this.policy,controller:this.controller}).width('100%').height('100%').backgroundColor($r('app.color.profile_canvas')).darkMode(WebDarkMode.Auto).forceDarkAccess(true)
-            .javaScriptAccess(this.policy === MANUAL_CLOSURE_URL)
-            .fileAccess(false).mixedMode(MixedMode.None).overviewModeAccess(true)
-            .onLoadIntercept(e => this.policy === MANUAL_CLOSURE_URL ? e.data.getRequestUrl().split('#')[0] !== MANUAL_CLOSURE_URL : !this.allowed(e.data.getRequestUrl())).onProgressChange(e => { this.progress = Math.max(0,Math.min(100,e.newProgress)); })
-          if (this.progress < 100) { Progress({value:this.progress,total:100}).width('100%').height(4) }
-        }.width('100%').layoutWeight(1).padding({bottom:1}).backgroundColor($r('app.color.profile_canvas'))
-      } else if (this.page === '关于LobsterAI') { this.about() }
-      else if (this.page === '积分与用量') { ProfileUsage({initialBalance:this.balance,pageVisible:this.pageVisible,
-        onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; },
-        canUpgrade:freePlan(this.plan),
-        onUpgrade:() => this.openPlans(),onBalanceChanged:(value:string)=>{
-        this.balanceRevision++; this.balance=value; this.summaryFailed=false;
-      }}).layoutWeight(1) }
-      else if (this.page === '帮助与反馈') { ProfileHelp({pageVisible:this.pageVisible,
-        onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; }}).layoutWeight(1) }
-      else if (this.page === '隐私与权限') { ProfilePrivacy().layoutWeight(1) }
-      else if (this.page === '语言') { this.languagePage() }
-      else if (this.page === '字体大小') { this.fontSizePage() }
-      else { this.overview() }
-    }.width('100%').height('100%').padding({bottom:this.policy ? 0 : 1}).backgroundColor($r('app.color.profile_canvas'))
+    Stack() {
+      Column() {
+        Stack({alignContent:Alignment.Start}) {
+          Text(this.tr(this.page)).id('profile-title').width('100%').padding({left:56,right:56})
+            .textAlign(TextAlign.Center).fontSize(17).lineHeight('24fp').fontWeight(600)
+            .fontColor($r('app.color.ink')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+          if (this.policy === MANUAL_CLOSURE_URL) {
+            ProfileNavigationButton({icon:$r('app.media.close'),label:this.tr('关闭'), action:() => this.back()})
+          } else {
+            ProfileNavigationButton({label:this.tr('返回'), action:() => this.back()})
+          }
+          if (this.page === '积分与用量') {
+            Row() {
+              Blank()
+              ProfileNavigationButton({icon:$r('app.media.profile_usage_chart'), iconSize:17,
+                label:this.tr('Token 活动'), controlId:'profile-token-activity',
+                action:() => router.pushUrl({url:'pages/TokenActivity',params:{account:this.account}})})
+            }.width('100%').hitTestBehavior(HitTestMode.Transparent)
+          }
+        }.width('100%').height(this.policy ? 64 : 56).padding(navigationPadding())
+        if (this.policy) {
+          Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
+          Stack({alignContent:Alignment.Top}) {
+            Web({src:this.policy,controller:this.controller}).width('100%').height('100%').backgroundColor($r('app.color.profile_canvas')).darkMode(WebDarkMode.Auto).forceDarkAccess(true)
+              .javaScriptAccess(this.policy === MANUAL_CLOSURE_URL)
+              .fileAccess(false).mixedMode(MixedMode.None).overviewModeAccess(true)
+              .onLoadIntercept(e => this.policy === MANUAL_CLOSURE_URL ? e.data.getRequestUrl().split('#')[0] !== MANUAL_CLOSURE_URL : !this.allowed(e.data.getRequestUrl())).onProgressChange(e => { this.progress = Math.max(0,Math.min(100,e.newProgress)); })
+            if (this.progress < 100) { Progress({value:this.progress,total:100}).width('100%').height(4) }
+          }.width('100%').layoutWeight(1).padding({bottom:1}).backgroundColor($r('app.color.profile_canvas'))
+        } else if (this.page === '关于LobsterAI') { this.about() }
+        else if (this.page === '积分与用量') { ProfileUsage({initialBalance:this.balance,pageVisible:this.pageVisible,
+          onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; },
+          canUpgrade:freePlan(this.plan),
+          onUpgrade:() => this.openPlans(),onBalanceChanged:(value:string)=>{
+          this.balanceRevision++; this.balance=value; this.summaryFailed=false;
+        }}).layoutWeight(1) }
+        else if (this.page === '帮助与反馈') { ProfileHelp({pageVisible:this.pageVisible,
+          onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; }}).layoutWeight(1) }
+        else if (this.page === '隐私与权限') { ProfilePrivacy().layoutWeight(1) }
+        else if (this.page === '语言') { this.languagePage() }
+        else if (this.page === '字体大小') { this.fontSizePage() }
+        else { this.overview() }
+      }.width('100%').height('100%').padding({bottom:this.policy ? 0 : 1}).backgroundColor($r('app.color.profile_canvas'))
+        .enabled(!this.signingOut).accessibilityLevel(this.signingOut ? 'no-hide-descendants' : 'auto')
+      if (this.signingOut) { AccountProgress({label:this.tr('正在退出...')}).id('profile.logout.progress') }
+    }.width('100%').height('100%')
   }
 }

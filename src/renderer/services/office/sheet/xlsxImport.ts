@@ -1,5 +1,6 @@
 import type { ICellData, IRange, IStyleData, IWorkbookData, IWorksheetData } from '@univerjs/core';
 
+import { type ExcelText, hasExtensionB, readExcelText } from './excelText';
 import { type CellRange, cellReference, EXCEL_MAX_COLUMNS, EXCEL_MAX_ROWS, parseCellReference, parseRangeReference } from './sheetAddress';
 import { SHEET_CHART_COMPONENT } from './sheetChartHost';
 import { expandThisRowReferences } from './sheetStructure';
@@ -14,7 +15,7 @@ import { type ImportedNote, importNotes, NOTES_RESOURCE, notesResource } from '.
 import { RelationshipType, XlsxPackage } from './xlsxPackage';
 import { AxisGeometry, RelationshipTypes } from './xlsxStructureExport';
 import { type NumberFormatLocale, XlsxStyles } from './xlsxStyles';
-import { decodeExcelString, decodeXml, firstXmlElement, plainText, xmlAttribute, xmlElements } from './xlsxXml';
+import { decodeExcelString, decodeXml, firstXmlElement, xmlAttribute, xmlElements } from './xlsxXml';
 
 /** Univer CellValueType values. */
 export const CellType = { String: 1, Number: 2, Boolean: 3, ForceString: 4 } as const;
@@ -90,6 +91,7 @@ export interface ImportedTable {
 }
 
 export interface ImportedWorkbook {
+  needsExtensionB: boolean;
   data: IWorkbookData;
   baseline: WorkbookBaseline;
   activeSheetId?: string;
@@ -155,9 +157,20 @@ export function formulaForUniver(text: string): string {
   return `=${expandThisRowReferences(text.replace(FUTURE_FUNCTION_PREFIX, ''))}`;
 }
 
-function sharedStrings(xml: string | undefined): string[] {
+const xmlTrue = (value?: string) => value === '1' || value === 'true';
+
+function setExcelText(cell: ICellData, value: ExcelText) {
+  cell.t = CellType.String;
+  if (typeof value === 'string') cell.v = value;
+  else {
+    cell.v = value.text;
+    cell.custom = { excelFontRuns: value };
+  }
+}
+
+function sharedStrings(xml: string | undefined): ExcelText[] {
   if (!xml) return [];
-  return [...xmlElements(xml, 'si')].map(element => plainText(element.inner ?? ''));
+  return [...xmlElements(xml, 'si')].map(element => readExcelText(element.inner ?? ''));
 }
 
 const R = /\sr\s*=\s*"([^"]*)"/;
@@ -168,7 +181,7 @@ const quick = (pattern: RegExp, open: string): string | undefined => pattern.exe
 const attribute = (pattern: RegExp, open: string, name: string): string | undefined =>
   quick(pattern, open) ?? (open.includes('\'') ? xmlAttribute(open, name) : undefined);
 
-function cellValue(open: string, inner: string, strings: string[], date1904: boolean): ICellData {
+function cellValue(open: string, inner: string, strings: ExcelText[], date1904: boolean): ICellData {
   const type = attribute(T, open, 't') ?? 'n';
   const cell: ICellData = {};
   const formula = firstXmlElement(inner, 'f');
@@ -191,15 +204,13 @@ function cellValue(open: string, inner: string, strings: string[], date1904: boo
     case 's': {
       const index = Number(text);
       if (text !== undefined && Number.isInteger(index)) {
-        cell.v = strings[index] ?? '';
-        cell.t = CellType.String;
+        setExcelText(cell, strings[index] ?? '');
       }
       break;
     }
     case 'inlineStr': {
       const inline = firstXmlElement(inner, 'is');
-      cell.v = inline?.inner ? plainText(inline.inner) : '';
-      cell.t = CellType.String;
+      setExcelText(cell, inline?.inner ? readExcelText(inline.inner) : '');
       break;
     }
     case 'str':
@@ -236,7 +247,7 @@ function cellValue(open: string, inner: string, strings: string[], date1904: boo
 }
 
 interface SheetContext {
-  strings: string[];
+  strings: ExcelText[];
   styles: XlsxStyles;
   styleMap: Record<string, IStyleData>;
   mdw: number;
@@ -245,7 +256,7 @@ interface SheetContext {
   remainingCells: number;
 }
 
-function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWorksheetData>; cells: number; autoFitRows: number[] } {
+function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWorksheetData>; cells: number; autoFitRows: number[]; needsExtensionB: boolean } {
   const data: Partial<IWorksheetData> = {};
   const cellData: IWorksheetData['cellData'] = {};
   const rowData: IWorksheetData['rowData'] = {};
@@ -253,6 +264,7 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
   let maxRow = -1;
   let maxColumn = -1;
   let cells = 0;
+  let needsExtensionB = false;
   const autoFitRows: number[] = [];
 
   const tabColor = firstXmlElement(firstXmlElement(xml, 'sheetPr')?.inner ?? '', 'tabColor');
@@ -261,8 +273,8 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
 
   const view = firstXmlElement(xml, 'sheetView');
   if (view) {
-    if (xmlAttribute(view.open, 'showGridLines') === '0') data.showGridlines = 0;
-    if (xmlAttribute(view.open, 'rightToLeft') === '1') data.rightToLeft = 1;
+    if (['0', 'false'].includes(xmlAttribute(view.open, 'showGridLines') ?? '')) data.showGridlines = 0;
+    if (xmlTrue(xmlAttribute(view.open, 'rightToLeft'))) data.rightToLeft = 1;
     const zoom = Number(xmlAttribute(view.open, 'zoomScale'));
     if (Number.isFinite(zoom) && zoom >= 10 && zoom <= 400) data.zoomRatio = zoom / 100;
     const pane = firstXmlElement(view.inner ?? '', 'pane');
@@ -292,7 +304,7 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
     const max = Math.min(Number(xmlAttribute(col.open, 'max')), EXCEL_MAX_COLUMNS);
     if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) continue;
     const width = Number(xmlAttribute(col.open, 'width'));
-    const hidden = xmlAttribute(col.open, 'hidden') === '1';
+    const hidden = xmlTrue(xmlAttribute(col.open, 'hidden'));
     if (!(width > 0) && !hidden) continue;
     for (let column = min - 1; column < max; column++) {
       const entry: { w?: number; hd?: 0 | 1 } = {};
@@ -312,8 +324,8 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
     if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= EXCEL_MAX_ROWS) throw new XlsxImportError('invalid', 'Invalid row index');
     previousRow = rowIndex;
     const height = Number(xmlAttribute(row.open, 'ht'));
-    const hidden = xmlAttribute(row.open, 'hidden') === '1';
-    const fixed = ['1', 'true'].includes(xmlAttribute(row.open, 'customHeight') ?? '');
+    const hidden = xmlTrue(xmlAttribute(row.open, 'hidden'));
+    const fixed = xmlTrue(xmlAttribute(row.open, 'customHeight'));
     if (height > 0 || hidden || fixed) {
       const entry: { h?: number; hd?: 0 | 1; ia?: 0 | 1 } = {};
       if (height > 0) entry.h = pointsToPixels(height);
@@ -332,6 +344,7 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
       if (!address || address.row !== rowIndex) throw new XlsxImportError('invalid', `Invalid cell reference ${reference ?? ''}`);
       previousColumn = address.column;
       const data = cellValue(cell.open, cell.inner ?? '', context.strings, context.date1904);
+      if (!needsExtensionB && typeof data.v === 'string') needsExtensionB = hasExtensionB(data.v);
       const styleIndex = Number(attribute(S, cell.open, 's') ?? 0);
       if (styleIndex > 0 && styleIndex < context.styles.xfCount) {
         const id = `${STYLE_ID_PREFIX}${styleIndex}`;
@@ -367,7 +380,7 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
   data.mergeData = mergeData;
   data.rowCount = Math.min(EXCEL_MAX_ROWS, Math.max(MIN_ROW_COUNT, maxRow + 1 + ROW_PADDING));
   data.columnCount = Math.min(EXCEL_MAX_COLUMNS, Math.max(MIN_COLUMN_COUNT, maxColumn + 1 + COLUMN_PADDING));
-  return { data, cells, autoFitRows };
+  return { data, cells, autoFitRows, needsExtensionB };
 }
 
 function sheetTables(pkg: XlsxPackage, part: string, sheetId: string): ImportedTable[] {
@@ -414,7 +427,7 @@ function definedNames(workbookXml: string, sheets: ImportedSheet[], sheetIdsByIn
     names[id] = {
       id, name, localSheetId,
       formulaOrRefString: text.replace(FUTURE_FUNCTION_PREFIX, ''),
-      ...(xmlAttribute(element.open, 'hidden') === '1' ? { hidden: true } : {}),
+      ...(xmlTrue(xmlAttribute(element.open, 'hidden')) ? { hidden: true } : {}),
     };
   }
   return index && sheets.length ? [{ name: DEFINED_NAMES_RESOURCE, data: JSON.stringify(names) }] : [];
@@ -465,7 +478,7 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
   const stringsPart = partOf(RelationshipType.SharedStrings);
   const strings = sharedStrings(stringsPart && pkg.text(stringsPart));
   const properties = firstXmlElement(workbookXml, 'workbookPr');
-  const date1904 = ['1', 'true'].includes(properties ? xmlAttribute(properties.open, 'date1904') ?? '' : '');
+  const date1904 = xmlTrue(properties && xmlAttribute(properties.open, 'date1904'));
   const defaultStyle = styles.defaultStyle();
   const mdw = options.digitWidth ?? maxDigitWidth(defaultStyle.ff ?? undefined, defaultStyle.fs);
 
@@ -476,6 +489,7 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
   let activeSheetId: string | undefined;
   const activeTab = Number(xmlAttribute(firstXmlElement(workbookXml, 'workbookView')?.open ?? '<x>', 'activeTab') ?? 0);
   let cellCount = 0;
+  let needsExtensionB = false;
   const tables: ImportedTable[] = [];
   const autoFitRows: Record<string, number[]> = {};
   const conditionalFormats = new Map<string, ImportedConditionalFormat[]>();
@@ -494,9 +508,10 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
     const xml = pkg.text(relation.target);
     if (!xml) throw new XlsxImportError('invalid', `Missing worksheet ${relation.target}`);
     const id = `sheet-${index}`;
-    const { data, cells, autoFitRows: fitRows } = parseWorksheet(xml, {
+    const { data, cells, autoFitRows: fitRows, needsExtensionB: sheetNeedsExtensionB } = parseWorksheet(xml, {
       strings, styles, styleMap, mdw, date1904, sheetIndex: index, remainingCells: options.maxCells - cellCount,
     });
+    needsExtensionB ||= sheetNeedsExtensionB;
     cellCount += cells;
     if (fitRows.length) autoFitRows[id] = fitRows;
     const state = xmlAttribute(element.open, 'state');
@@ -609,6 +624,7 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
     baseline: { pkg, styles, workbookPart, sheets, snapshot: structuredClone(data), maxDigitWidth: mdw, date1904, conditionalFormats, drawings, dataValidations, filters, notes },
     activeSheetId: activeSheetId ?? sheets.find(sheet => !sheetData[sheet.id].hidden)?.id,
     cellCount,
+    needsExtensionB,
     tables,
     autoFitRows,
     hiddenDrawings,

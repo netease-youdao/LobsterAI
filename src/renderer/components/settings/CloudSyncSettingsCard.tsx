@@ -39,6 +39,7 @@ import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_ITEM_TITLE_TEXT } from './settingsT
 interface CloudSyncSettingsCardProps {
   onLogin: () => void;
   loginAllowed: boolean;
+  onOpenDeviceManagement?: () => void;
 }
 
 export const SyncNoticeTone = {
@@ -51,6 +52,7 @@ export type SyncNoticeTone = typeof SyncNoticeTone[keyof typeof SyncNoticeTone];
 export const SyncNoticeAction = {
   Refresh: 'refresh',
   Reconnect: 'reconnect',
+  ManageDevices: 'manage_devices',
 } as const;
 export type SyncNoticeAction = typeof SyncNoticeAction[keyof typeof SyncNoticeAction];
 
@@ -179,7 +181,7 @@ function resolveChannelBadge(
 export function resolveCloudSyncCardStatus(
   state: RemoteSettingsState | null,
   error: string | null,
-  options?: { settling?: boolean },
+  options?: { settling?: boolean; canOpenDeviceManagement?: boolean },
 ): CloudSyncCardStatus {
   const signInRequired = needsRemoteSignIn(state);
   const cloudSyncOn = isCloudSyncEnabled(state);
@@ -203,6 +205,17 @@ export function resolveCloudSyncCardStatus(
   }
 
   if (!cloudSyncOn) {
+    if (state?.initializationFailure && isBlockingCloudSyncFailure(failureKey)) {
+      return {
+        badgeTone: SettingsStatusTone.Warning,
+        badgeLabel: t('cloudSyncBadgeOff'),
+        syncNotice: {
+          tone: SyncNoticeTone.Danger,
+          message: t(failureKey!),
+          action: options?.canOpenDeviceManagement ? SyncNoticeAction.ManageDevices : SyncNoticeAction.Reconnect,
+        },
+      };
+    }
     return {
       badgeTone: SettingsStatusTone.Neutral,
       badgeLabel: t('cloudSyncBadgeOff'),
@@ -376,6 +389,7 @@ export function hasCloudSyncAttention(
 const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   onLogin,
   loginAllowed,
+  onOpenDeviceManagement,
 }) => {
   const { state, busy, error } = useSyncExternalStore(
     remoteSettingsService.subscribe,
@@ -448,6 +462,10 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
 
   const handleNoticeAction = (action: SyncNoticeAction) => {
     if (busy) return;
+    if (action === SyncNoticeAction.ManageDevices && onOpenDeviceManagement) {
+      onOpenDeviceManagement();
+      return;
+    }
     if (action === SyncNoticeAction.Refresh) {
       void remoteSettingsService.refresh();
       return;
@@ -498,7 +516,10 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     });
   };
 
-  const resolvedStatus = resolveCloudSyncCardStatus(state, error, { settling: settlingUnavailable });
+  const resolvedStatus = resolveCloudSyncCardStatus(state, error, {
+    settling: settlingUnavailable,
+    canOpenDeviceManagement: Boolean(onOpenDeviceManagement),
+  });
   const stabilizedStatus = stabilizeTransientSyncStatus(lastStableStatusRef.current, resolvedStatus, state, error);
   lastStableStatusRef.current = stabilizedStatus;
   const status = stabilizedStatus?.status ?? resolvedStatus;
@@ -539,7 +560,7 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
             onClick={() => handleNoticeAction(notice.action!)}
             className="shrink-0 font-medium text-primary transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {t('retry')}
+            {t(notice.action === SyncNoticeAction.ManageDevices ? 'cloudSyncGoToDeviceManagement' : 'retry')}
           </button>
         )}
       </div>

@@ -52,6 +52,7 @@ import {
 import { quickActionService } from '../../services/quickAction';
 import { RootState, store } from '../../store';
 import {
+  selectActiveDelegatedRun,
   selectCurrentSession,
   selectIsStreaming,
   selectSessionNavigationTargetId,
@@ -113,6 +114,7 @@ import {
   resolveCoworkStartBlock,
   shouldShowCoworkEngineNotice,
 } from './coworkStartRequest';
+import DelegatedRunDetailView from './DelegatedRunDetailView';
 import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
 import HomeArtifactPanelHeader from './HomeArtifactPanelHeader';
 import {
@@ -247,6 +249,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
 
   const currentSession = useSelector(selectCurrentSession);
+  const activeDelegatedRun = useSelector(selectActiveDelegatedRun);
   const isHomeView = !currentSession;
   const sessionNavigationTargetId = useSelector(selectSessionNavigationTargetId);
   const isStreaming = useSelector(selectIsStreaming);
@@ -297,7 +300,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [pptHomeDraft, setPptHomeDraft] = useState<PptHomeDraft | null>(null);
   const [pptAdvancedTrigger, setPptAdvancedTrigger] = useState(0);
   const startupCreditEntry = useStartupCreditCampaignEntry();
-  const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
+  const shouldPresentConversation = Boolean(currentSession || activeDelegatedRun || sessionNavigationTargetId);
   const homeDraftCollaborationMode = useSelector((state: RootState) => (
     state.cowork.draftCollaborationModes.__home__ || CoworkCollaborationMode.Default
   ));
@@ -1209,6 +1212,19 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             minimizedPermission={minimizedPermission}
             onRestorePermission={onRestorePermission}
             onRespondToPermission={onRespondToPermission}
+          />
+        </div>
+      ) : activeDelegatedRun ? (
+        <div className="relative z-10 flex-1 flex flex-col h-full">
+          {engineStatusBanner}
+          <DelegatedRunDetailView
+            run={activeDelegatedRun}
+            isSidebarCollapsed={isSidebarCollapsed}
+            onToggleSidebar={onToggleSidebar}
+            onNewChat={onNewChat}
+            onManageSkills={() => onShowSkills?.()}
+            onManageKits={() => onShowKits?.()}
+            updateBadge={updateBadge}
           />
         </div>
       ) : (

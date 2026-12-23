@@ -5,6 +5,7 @@ import { activateLegacyTestTarget } from '../../../tests/helpers/remoteLegacyReg
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputCapability, RemoteInputReason, RemoteInputRecovery, RemoteInputStatus } from '../../shared/remote/input';
+import { REMOTE_REPLY_SYNC_DELAY_MS } from '../../shared/remote/reply';
 import { RemoteAttachmentError } from './inputPreparationService';
 import { RemoteBridge } from './remoteBridge';
 import { RemoteInputError } from './remoteModelCatalog';
@@ -75,6 +76,58 @@ afterEach(() => {
 });
 
 describe('remote background polling', () => {
+  it('coalesces repeated streaming wakes and handles an urgent command before the delayed wake', async () => {
+    const { bridge, sync, count } = await fixture();
+    sync.mockClear();
+    sync.mockImplementation(async () => {
+      if (sync.mock.calls.length <= 20) {
+        for (let i = 0; i < 50; i++) bridge.schedule(REMOTE_REPLY_SYNC_DELAY_MS);
+      }
+    });
+    bridge.schedule(0);
+    await vi.advanceTimersByTimeAsync(10 * REMOTE_REPLY_SYNC_DELAY_MS);
+    expect(sync).toHaveBeenCalledTimes(11);
+    Socket.latest.frame({ type: 'commands.available' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(count('/commands/claim')).toBe(2);
+    expect(sync).toHaveBeenCalledTimes(12);
+    await vi.advanceTimersByTimeAsync(10 * REMOTE_REPLY_SYNC_DELAY_MS);
+    expect(sync).toHaveBeenCalledTimes(21);
+    expect(count('/commands/claim')).toBe(2);
+  });
+
+  it('coalesces delayed writes during a sync instead of immediately redispatching history', async () => {
+    const { bridge, sync } = await fixture();
+    sync.mockClear();
+    sync.mockImplementationOnce(async () => {
+      bridge.schedule(1000);
+      bridge.schedule(REMOTE_REPLY_SYNC_DELAY_MS);
+      bridge.schedule(500);
+    });
+    bridge.schedule(0);
+    await vi.advanceTimersByTimeAsync(REMOTE_REPLY_SYNC_DELAY_MS - 1);
+    expect(sync).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sync).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sync).toHaveBeenCalledTimes(2);
+  });
+
+  it('runs one overdue wake when the current tick finishes', async () => {
+    const { bridge, sync } = await fixture();
+    sync.mockClear();
+    let finish!: () => void;
+    bridge.writeSettings.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    bridge.schedule(0);
+    await vi.advanceTimersByTimeAsync(0);
+    bridge.schedule(REMOTE_REPLY_SYNC_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sync).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(2);
+    expect(sync).toHaveBeenCalledTimes(2);
+  });
+
   it('reconciles commands without notifications every thirty seconds but empty input only every minute', async () => {
     const { count, request, sync } = await fixture();
     expect(count('/input-preparations/claim')).toBe(1);

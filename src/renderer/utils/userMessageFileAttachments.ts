@@ -168,12 +168,22 @@ export function getUserMessageDisplayParts(content: string, metadata?: CoworkMes
   const isRemote = Boolean(metadata?.remoteCommandId) || metadata?.isForkedRemoteUserMessage === true;
   const remote = isRemote ? extractRemoteMessageFileAttachments(content) : { text: content, attachments: [] };
   const { text, blocks } = extractPastedTextBlocks(remote.text);
-  const displayText = parseUserMessageForDisplay(text, {
-    localMediaAttachments: Array.isArray(metadata?.localMediaAttachments) ? metadata.localMediaAttachments : [],
-  });
+  const localMediaAttachments = Array.isArray(metadata?.localMediaAttachments)
+    ? metadata.localMediaAttachments
+    : [];
   // A remote file's caption is user-authored, even if its last line quotes a desktop file label.
-  const files = remote.attachments.length
-    ? { text: displayText, attachments: remote.attachments }
-    : extractUserMessageFileAttachments(displayText);
-  return { ...files, pastedTexts: blocks };
+  if (remote.attachments.length) {
+    return {
+      text: parseUserMessageForDisplay(text, { localMediaAttachments }),
+      attachments: remote.attachments,
+      pastedTexts: blocks,
+    };
+  }
+  // Extract trailing file lines before appending local image markdown so
+  // messages carrying both images and files render both cleanly.
+  const normalizedText = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd();
+  const extracted = extractUserMessageFileAttachments(normalizedText);
+  const body = extracted.attachments.length ? extracted.text : text;
+  const displayText = parseUserMessageForDisplay(body, { localMediaAttachments });
+  return { text: displayText, attachments: extracted.attachments, pastedTexts: blocks };
 }

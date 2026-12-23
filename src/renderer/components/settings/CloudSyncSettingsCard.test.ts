@@ -165,10 +165,10 @@ const text = (value: React.ReactNode): string => React.Children.toArray(value)
       : ''))
   .join('');
 
-const renderCard = (onLogin = vi.fn(), loginAllowed = true) => {
+const renderCard = (onLogin = vi.fn(), loginAllowed = true, onOpenDeviceManagement?: () => void) => {
   harness.buttons.length = 0;
   harness.stateIndex = 0;
-  return renderToStaticMarkup(React.createElement(CloudSyncSettingsCard, { onLogin, loginAllowed }));
+  return renderToStaticMarkup(React.createElement(CloudSyncSettingsCard, { onLogin, loginAllowed, onOpenDeviceManagement }));
 };
 
 const findButton = (label: string) => harness.buttons.find(item => text(item.children) === label);
@@ -897,5 +897,34 @@ describe('hasCloudSyncAttention', () => {
     expect(paused.syncNotice?.tone).toBe(SyncNoticeTone.Amber);
     expect(paused.syncNotice?.message).toBe(i18nService.t('remoteHistoryAdmissionDeferred'));
     expect(paused.syncNotice?.action).toBe(SyncNoticeAction.Reconnect);
+  });
+
+  test('surfaces initialization failure instead of generic save error when cloud sync is off and routes to Device Management', () => {
+    const broken = connectedState({
+      enabled: false,
+      cloudSyncEnabled: false,
+      connected: false,
+      initializationFailure: RemoteInitializationFailure.IdentityUnreadable,
+    });
+    const statusWithNav = resolveCloudSyncCardStatus(broken, 'remoteSaveFailed', { canOpenDeviceManagement: true });
+    expect(statusWithNav.syncNotice).toEqual({
+      tone: SyncNoticeTone.Danger,
+      message: i18nService.t('remoteLocalIdentityUnreadable'),
+      action: SyncNoticeAction.ManageDevices,
+    });
+    const statusWithoutNav = resolveCloudSyncCardStatus(broken, null, { canOpenDeviceManagement: false });
+    expect(statusWithoutNav.syncNotice?.action).toBe(SyncNoticeAction.Reconnect);
+
+    harness.remoteSnapshot.state = broken;
+    harness.remoteSnapshot.error = 'remoteSaveFailed';
+    const onOpenDeviceManagement = vi.fn();
+    const html = renderCard(vi.fn(), true, onOpenDeviceManagement);
+    expect(html).toContain(i18nService.t('remoteLocalIdentityUnreadable'));
+    expect(html).not.toContain(i18nService.t('remoteSaveFailed'));
+    const manageBtn = findButton(i18nService.t('cloudSyncGoToDeviceManagement'));
+    expect(manageBtn).toBeDefined();
+    manageBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(onOpenDeviceManagement).toHaveBeenCalledOnce();
+    expect(harness.refresh).not.toHaveBeenCalled();
   });
 });

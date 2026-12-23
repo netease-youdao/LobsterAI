@@ -24,6 +24,9 @@ export function isTransientProjectionFailure(reason: string): boolean {
 }
 
 const yieldMain = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+// Windows history sweeps can be about a minute apart. Reuse the same encoder
+// across that gap, with some margin for a delayed sweep.
+const PROJECTION_IDLE_MS = process.platform === 'win32' ? 75_000 : 30_000;
 interface Materialization { revision: number; sourceSeq: number; targetSourceSeq: number; digest: string }
 const tables = ['remote_projection', 'remote_reply_contents', 'remote_reply_chunks', 'remote_outbox'] as const;
 
@@ -54,7 +57,7 @@ export class RemoteProjectionCoordinator {
   private work(input: ProjectionWork, current: () => boolean): Promise<Materialization> {
     return this.encoder.run<Materialization>(this.workerPath, input, {
       timeoutMs: 125_000, memoryMb: 256, prefix: 'REMOTE_PROJECTION',
-      keepAliveMs: 30_000, maxJobs: 32,
+      keepAliveMs: PROJECTION_IDLE_MS, maxJobs: 128,
       current: () => !this.closed && current(),
     });
   }

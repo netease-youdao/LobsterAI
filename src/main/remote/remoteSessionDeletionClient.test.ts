@@ -65,6 +65,24 @@ function fixture(localEnvironment = environment, serviceScope = localEnvironment
 }
 
 describe('bidirectional session deletion control lane', () => {
+  it('wakes publication for the matching task only after a confirmed cancellation without a permit', async () => {
+    const f = fixture(), onCancelled = vi.fn();
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0].endsWith('/permit')) throw new Error('connection lost');
+      return normal(...args);
+    });
+    await new RemoteSessionDeletionClient({ ...f.deps, onCancelled }).poll(true, true);
+    expect(onCancelled).not.toHaveBeenCalled();
+    expect(f.store.get(RemoteDeletion.Fence + 'local')).toBeTruthy();
+    f.request.mockResolvedValueOnce({ ...f.claim.operation, state: RemoteDeletion.Cancelled });
+    await new RemoteSessionDeletionClient({ ...f.deps, onCancelled }).poll(true, false);
+    expect(f.store.get(RemoteDeletion.Fence + 'local')).toBeFalsy();
+    expect(onCancelled).toHaveBeenCalledWith('local', 'session');
+    expect(f.exists()).toBe(true);
+    expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+  });
+
   it.each([RemoteDeletion.Prepared, RemoteDeletion.Execute])('does not resume old deletion authorization after A → B → A during %s journal commit', async phase => {
     const f = fixture(); f.active();
     const client = new RemoteSessionDeletionClient({ ...f.deps, security: {

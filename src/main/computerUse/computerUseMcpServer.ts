@@ -8,6 +8,7 @@ import {
 } from '../../shared/computerUse/constants';
 import { getLanguage } from '../i18n';
 import { findSystemNodePath } from '../libs/resolveStdioCommand';
+import { resolveKoffiModulePath } from '../libs/win32AppStartingGuard';
 import type { ResolvedMcpServer } from '../mcp/types';
 import {
   ensureComputerUseLogDir,
@@ -29,6 +30,7 @@ export const ComputerUseMcpEnv = {
   ExePath: 'LOBSTER_COMPUTER_USE_EXE',
   HelperStateHome: 'LOBSTER_COMPUTER_USE_HOME',
   HostInfoUrl: 'LOBSTER_COMPUTER_USE_HOST_INFO_URL',
+  KoffiPath: 'LOBSTER_COMPUTER_USE_KOFFI_PATH',
   Locale: 'LOBSTER_COMPUTER_USE_LOCALE',
   LogDir: 'LOBSTER_COMPUTER_USE_LOG_DIR',
   LogLevel: 'LOBSTER_COMPUTER_USE_LOG_LEVEL',
@@ -160,6 +162,12 @@ export function resolveComputerUseMcpServer(
   }
   if (!systemNodePath) {
     env.ELECTRON_RUN_AS_NODE = '1';
+    if (process.platform === 'win32') {
+      const koffiPath = resolveKoffiModulePath();
+      if (koffiPath) {
+        env[ComputerUseMcpEnv.KoffiPath] = koffiPath;
+      }
+    }
   }
 
   return {
@@ -179,11 +187,35 @@ export function resolveComputerUseMcpServer(
 // template literals (this file embeds it in a String.raw template).
 const COMPUTER_USE_MCP_SERVER_SCRIPT = String.raw`import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 const env = process.env;
+if (process.platform === 'win32' && env.ELECTRON_RUN_AS_NODE === '1' && process.versions.electron) {
+  const localRequire = createRequire(import.meta.url);
+  const koffiCandidates = env.LOBSTER_COMPUTER_USE_KOFFI_PATH
+    ? [env.LOBSTER_COMPUTER_USE_KOFFI_PATH, 'koffi']
+    : ['koffi'];
+  for (const candidate of koffiCandidates) {
+    try {
+      const koffi = localRequire(candidate);
+      const user32 = koffi.load('user32.dll');
+      const kernel32 = koffi.load('kernel32.dll');
+      const getCurrentThreadId = kernel32.func('uint32 __stdcall GetCurrentThreadId()');
+      const peekMessageW = user32.func('bool __stdcall PeekMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax, uint32 wRemoveMsg)');
+      const postThreadMessageW = user32.func('bool __stdcall PostThreadMessageW(uint32 idThread, uint32 Msg, uintptr_t wParam, intptr_t lParam)');
+      const getMessageW = user32.func('int __stdcall GetMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax)');
+      const msgBuf = Buffer.alloc(64);
+      peekMessageW(msgBuf, null, 0, 0, 0);
+      if (postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0)) getMessageW(msgBuf, null, 0, 0);
+      break;
+    } catch {
+      // Fail silently; never block Computer Use MCP startup.
+    }
+  }
+}
 // LOBSTER_COMPUTER_USE_PLATFORM lets tests exercise the macOS bridge behavior elsewhere.
 const IS_MAC = (env.LOBSTER_COMPUTER_USE_PLATFORM || process.platform) === 'darwin';
 

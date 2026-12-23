@@ -31,6 +31,7 @@ import { OfficeExportRefusal } from '../core/officeDocument';
 import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
 import { OfficeEditorSession, type OfficeSessionContext } from '../core/officeEditorSession';
 import { prepareOfficeFonts } from '../core/officeFonts';
+import { excelDisplayText, type ExcelText, hasExtensionB } from './excelText';
 import { type CellRange, parseRangeReference, rangeReference } from './sheetAddress';
 import { installPlainTypedCells } from './sheetCellInput';
 import { chartHost, readChartData, registerChartHost, SHEET_CHART_COMPONENT } from './sheetChartHost';
@@ -41,7 +42,7 @@ import { installAddToChat } from './sheetChatAction';
 import type { SheetSelectionReference } from './sheetChatReference';
 import type { EditorImport } from './sheetEditorImport';
 import { createSheetFileClient, type SheetFileClient } from './sheetFileClient';
-import { measureDigitWidth } from './sheetFonts';
+import { EXTENSION_B_FONT, measureDigitWidth, prepareExtensionBFont } from './sheetFonts';
 import { installExcelShortcuts } from './sheetShortcuts';
 import {
   expandThisRowReferences, type FormulaScope, formulaSheetName, IDENTITY_COLUMNS, IDENTITY_ROWS, laterEditsScope, shortenThisRowReferences, transformFormula,
@@ -345,6 +346,7 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
       // Column widths count digits of the default font; convert them with the width it really paints at.
       const digitWidth = measureDigitWidth(fonts.name, fonts.size);
       imported = await file.import(digitWidth ? { ...options, digitWidth } : options);
+      if (imported.needsExtensionB) await prepareExtensionBFont();
     } catch (error) {
       file.dispose();
       if (error instanceof XlsxImportError) throw new Error(`Workbook cannot be edited: ${error.message}`);
@@ -376,7 +378,7 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
     this.structure = new StructureTracker(univer, imported, index => i18nService.t('sheetTableColumnName').replace('{n}', String(index)));
     this.instanceDisposers.push(...this.structure.install(api.getFormula()));
     this.instanceDisposers.push(this.installPasteExpansion(univer, this.structure), this.installFillExpansion(univer, this.structure));
-    this.instanceDisposers.push(this.installThisRowDisplay(univer));
+    this.instanceDisposers.push(this.installThisRowDisplay(univer), this.installSymbolDisplay(univer));
     registerWorkbookTables(univer, imported.data.id, imported.tables);
     const tableStyles = this.installTableStyles(univer, imported);
     if (tableStyles) this.instanceDisposers.push(tableStyles);
@@ -448,6 +450,26 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
     const names = new Map(sheets.map(sheet => [sheet.getSheetId(), sheet.getSheetName()]));
     const plan = new StructurePlan(imported, sheets.map(sheet => sheet.getSheetId()), names, ops);
     return plan.referencesMoved ? transformFormula(reference, plan.scope()) : reference;
+  }
+
+  /** Render legacy glyphs in the style pipeline so the editor and exporter keep the original value. */
+  private installSymbolDisplay(univer: Univer): IDisposable {
+    return univer.__getInjector().get(SheetInterceptorService).intercept(INTERCEPTOR_POINT.CELL_CONTENT, {
+      effect: InterceptorEffectEnum.Style,
+      handler: (cell, location, next) => {
+        if (!cell || typeof cell.v !== 'string' || cell.p || cell.f) return next(cell);
+        const rich = cell.custom?.excelFontRuns as ExcelText | undefined;
+        // A cell may retain custom metadata after being overwritten or pasted into.
+        const runs = typeof rich === 'object' && rich?.text === cell.v ? rich.runs : undefined;
+        const style = location.workbook.getStyles().getStyleByCell(cell);
+        const text = excelDisplayText(cell.v, style?.ff ?? undefined, runs);
+        const extended = hasExtensionB(text);
+        if (text === cell.v && !extended) return next(cell);
+        const family = style?.ff && (text === cell.v || runs) ? style.ff : 'Arial';
+        const ff = extended ? [family, EXTENSION_B_FONT].join(', ') : family;
+        return next({ ...cell, v: text, s: { ...style, ff } });
+      },
+    });
   }
 
   /**

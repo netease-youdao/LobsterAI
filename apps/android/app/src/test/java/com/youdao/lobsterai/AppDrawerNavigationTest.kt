@@ -5,7 +5,7 @@ import org.junit.Test
 
 class AppDrawerNavigationTest {
     @Test fun allDrawerDestinationsCanReopenDrawer() {
-        listOf("HOME", "DEVICES", "SESSION_DETAIL").forEach {
+        listOf("HOME", "SCHEDULES", "DEVICES", "SESSION_DETAIL").forEach {
             assertTrue(it, AppDrawerNavigation.showsMenu(it))
         }
     }

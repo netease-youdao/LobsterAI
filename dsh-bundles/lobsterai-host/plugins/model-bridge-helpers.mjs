@@ -100,6 +100,9 @@ const ZHIYUN_GATEWAY_HOSTS = new Set([
   'openapi-idc.youdao.com',
 ]);
 const DEEPSEEK_DISABLED_REASONING_EFFORTS = new Set(['off', 'none']);
+// DeepSeek limits each side to 4096 px at 15+ images. Like its native DSH
+// adapter, keep one projection per image as the conversation grows.
+const PLAN_DEEPSEEK_FLASH_MAX_IMAGE_SIDE = 4096;
 const PLAN_DEEPSEEK_FLASH_MODELS = new Set([
   'deepseek-flash',
   'deepseek-flash-youdaoinner',
@@ -357,25 +360,40 @@ export function resolveModelCompat(
 /**
  * Extract optional `pi-ai` per-model transport metadata (`headers` such as
  * NVIDIA's `NVCF-POLL-SECONDS`, and `inputLimits` such as image resize caps)
- * from a matched built-in catalog model entry.
+ * and apply route limits even when there is no built-in catalog match.
  *
  * @param {unknown} catalogModel
+ * @param {{ provider: string; model: string }} [route]
  * @returns {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }}
  */
-export function extractCatalogModelExtras(catalogModel) {
-  if (!isRecord(catalogModel)) return {};
+export function extractCatalogModelExtras(catalogModel, route) {
+  const catalog = isRecord(catalogModel) ? catalogModel : {};
   /** @type {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }} */
   const extras = {};
-  if (isRecord(catalogModel.headers)) {
-    const entries = Object.entries(catalogModel.headers).filter(
+  if (isRecord(catalog.headers)) {
+    const entries = Object.entries(catalog.headers).filter(
       ([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string',
     );
     if (entries.length > 0) {
       extras.headers = Object.fromEntries(entries);
     }
   }
-  if (isRecord(catalogModel.inputLimits)) {
-    extras.inputLimits = catalogModel.inputLimits;
+  const limits = isRecord(catalog.inputLimits) ? catalog.inputLimits : undefined;
+  if (isPlanDeepSeekFlash(route?.provider, route?.model)) {
+    const images = isRecord(limits?.images) ? limits.images : {};
+    const resize = isRecord(images.resize) ? images.resize : {};
+    const capSide = (side) => Number.isInteger(side) && side > 0
+      ? Math.min(side, PLAN_DEEPSEEK_FLASH_MAX_IMAGE_SIDE)
+      : PLAN_DEEPSEEK_FLASH_MAX_IMAGE_SIDE;
+    extras.inputLimits = {
+      ...limits,
+      images: {
+        ...images,
+        resize: { ...resize, maxWidth: capSide(resize.maxWidth), maxHeight: capSide(resize.maxHeight) },
+      },
+    };
+  } else if (limits) {
+    extras.inputLimits = limits;
   }
   return extras;
 }

@@ -33,6 +33,7 @@ export struct CloudReplyDetails {
       if (this.model && this.credits) { Divider().strokeWidth(0.5) }
       if (this.credits) { this.detail($r('app.media.cloud_credits_consumed'),'积分',interfaceText(this.credits,this.language)) }
     }.width(this.panelWidth()).padding({left:14,right:14,top:12,bottom:12})
+      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:16})
   }
   build() {
     Button({type:ButtonType.Normal,stateEffect:false}) {

@@ -12,7 +12,7 @@ from analytics_regression_support import prepare_core
 prepare_core(repo, root)
 (root/'Harness.swift').write_text(r'''import Foundation
 import Combine
-struct LoginUser {}
+struct LoginUser { let supportsDailyCheckIn = true }
 enum AccountSessionRefreshError: Error { case expired, unavailable, cancelled }
 enum AppConfiguration { static var requestRevision = 1 }
 enum L10n { static func text(_ key: String, _ args: CVarArg...) -> String { key } }
@@ -69,18 +69,29 @@ final class RemoteAPIClient {
         precondition(try! reward(start: "2026-11-01T00:00:00Z", end: "2026-11-01T00:00:00Z").validityDays == nil)
         let api = RemoteAPIClient()
         let store = DailyCheckInStore(user: LoginUser(), api: api)
+        store.reload()
+        precondition(store.loading && !store.showsHomeBanner)
+        api.reply(slot)
+        precondition(store.loading && !store.showsHomeBanner)
+        api.reply(context(claimed: true))
+        precondition(!store.loading && !store.showsHomeBanner)
+        store.reload()
+        precondition(!store.showsHomeBanner)
+        api.fail(.transport)
+        precondition(!store.showsHomeBanner)
+        store.invalidate()
         func load() {
             store.reload()
             precondition(store.showsLoadingIndicator)
             api.reply(slot); api.reply(context())
-            precondition(!store.showsLoadingIndicator)
+            precondition(store.showsHomeBanner && !store.showsLoadingIndicator)
         }
         load()
         precondition(api.queries[0].contains(URLQueryItem(name: "platform", value: "darwin")))
         precondition(api.queries[0].contains(URLQueryItem(name: "clientVersion", value: "2026.10.23")))
         precondition(store.context?.claimable == true && store.context?.serverDay == "2026-11-04")
         store.reload()
-        precondition(store.loading && !store.showsLoadingIndicator)
+        precondition(store.loading && store.showsHomeBanner && !store.showsLoadingIndicator)
         api.reply(slot); api.reply(context())
         precondition(!store.showsLoadingIndicator)
         var changed = 0
@@ -99,6 +110,7 @@ final class RemoteAPIClient {
         """)
         precondition(delivered?.credits != nil && delivered == store.feedback)
         precondition(changed == 1 && store.context?.claimable == false && !store.claiming)
+        precondition(!store.showsHomeBanner)
         store.claim { changed += 1 }; precondition(api.callbacks.isEmpty)
         print("PASS: desktop campaign compatibility, duplicate tap guard, idempotent retry, success and balance refresh")
         store.reload(); let stale = api.callbacks.removeFirst()
@@ -114,7 +126,11 @@ final class RemoteAPIClient {
         precondition(!completed.visible && !completed.claimable)
         store.invalidate(); store.reload(); api.fail(.transport)
         precondition(store.loadError == "load-error" && !store.loading)
-        store.reload(); api.reply(#"{"slotState":"empty"}"#)
+        precondition(store.showsHomeBanner)
+        store.reload()
+        precondition(store.showsHomeBanner)
+        api.reply(#"{"slotState":"empty"}"#)
+        precondition(!store.showsHomeBanner)
         precondition(store.context == nil && store.loadError == nil && !store.loading)
         print("PASS: stale account/environment callbacks, already claimed across devices, completed activity hidden, empty slot distinguished from request failure")
         load()

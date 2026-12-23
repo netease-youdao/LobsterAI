@@ -492,7 +492,7 @@ export struct DeviceSetup {
         }.padding({left:10,right:10,top:5,bottom:5}).backgroundColor($r('app.color.surface'))
           .borderRadius(16).border({width:0.5,color:$r('app.color.border'),radius:16})
       }.width('100%').padding({left:2,right:2})
-      ForEach(orderedDevices(this.devices,this.displayConnection),(d: Desktop) => {
+      ForEach(orderedDevices(this.devices,this.displayConnection,this.selected),(d: Desktop) => {
         Column({space:12}) {
           Row({space:12}) {
             Stack({alignContent:Alignment.TopEnd}) {

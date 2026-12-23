@@ -14,13 +14,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import {
   isAgentLoopRequest,
+  isContextWindowExceededError,
+  isQuotaExceededError,
   LlmError,
   offloadedImageText,
   resolveImageAttachmentAccess,
   resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
-import { guardEmptyStopStream } from './empty-stop-guard.mjs';
+import { classifyStreamRejection, guardEmptyStopStream } from './empty-stop-guard.mjs';
 import { createGatewayRetryPolicy } from './gateway-retry.mjs';
 import {
   applyLobsterRequestHeaders,
@@ -81,6 +83,8 @@ const DEFAULT_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024;
  * }> | null}
  */
 let piAiRuntimePromise = null;
+/** @type {((message: { stopReason: string; errorMessage?: string }) => boolean) | undefined} */
+let piAiRetryClassifier;
 
 /**
  * Load pi-ai's lazy protocol factories and built-in provider/model catalog
@@ -96,13 +100,18 @@ async function loadPiAiRuntime() {
         { anthropicMessagesApi },
         { googleGenerativeAIApi },
         catalogModule,
+        retryModule,
       ] = await Promise.all([
         import('@earendil-works/pi-ai/api/openai-completions.lazy'),
         import('@earendil-works/pi-ai/api/openai-responses.lazy'),
         import('@earendil-works/pi-ai/api/anthropic-messages.lazy'),
         import('@earendil-works/pi-ai/api/google-generative-ai.lazy'),
         import('@earendil-works/pi-ai/providers/all').catch(() => null),
+        import('@earendil-works/pi-ai/utils/retry').catch(() => null),
       ]);
+      piAiRetryClassifier = typeof retryModule?.isRetryableAssistantError === 'function'
+        ? retryModule.isRetryableAssistantError
+        : undefined;
       const getBuiltinModels = typeof catalogModule?.getBuiltinModels === 'function'
         ? catalogModule.getBuiltinModels
         : undefined;
@@ -211,6 +220,24 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
       options,
       requestContext,
     );
+    const originalOnResponse = typeof effectiveOptions?.onResponse === 'function'
+      ? effectiveOptions.onResponse
+      : undefined;
+    const observedOptions = requestContext?.streamTelemetry
+      ? {
+          ...(effectiveOptions ?? {}),
+          onLobsterStreamError: (code, type) => {
+            requestContext.streamTelemetry.rejection = classifyStreamRejection(code, type);
+          },
+          onResponse: (response, model) => {
+            requestContext.streamTelemetry.rejection = undefined;
+            if (typeof response?.status === 'number' && Number.isFinite(response.status)) {
+              requestContext.streamTelemetry.lastResponseStatus = response.status;
+            }
+            return originalOnResponse?.(response, model);
+          },
+        }
+      : effectiveOptions;
     return dispatchProviderStream({
       method,
       spec,
@@ -219,7 +246,7 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
       catalogProvider: spec.catalogProvider,
       model: effectiveModel,
       context,
-      options: effectiveOptions,
+      options: observedOptions,
       modelRuntimeMeta,
       requestContext,
     });
@@ -392,7 +419,11 @@ function buildResolvedProfile(
     const authorizedCeiling = resolveAuthorizedContextCeiling(contextWindow, validWindows);
     modelDefaultContextWindows.set(modelId, contextWindow);
     modelAuthorizedCeilings.set(modelId, authorizedCeiling);
-    modelMaxTokens.set(modelId, maxTokens);
+    // A plan fallback sizes ordinary turns only. Keep that separate from a
+    // declared ceiling, which must also bound explicit compaction requests.
+    if (!rawModel.maxTokensIsDefault && (explicitMaxTokens !== undefined || catalogMaxTokens !== undefined)) {
+      modelMaxTokens.set(modelId, maxTokens);
+    }
 
     const catalogInput = Array.isArray(catalogModel?.input) && catalogModel.input.length > 0
       ? catalogModel.input.filter((m) => m === 'text' || m === 'image')
@@ -411,6 +442,7 @@ function buildResolvedProfile(
     const preserveCatalogCompat = Boolean(
       reusingCatalogProvider && catalogModel && !rawBaseURL && !hasExplicitModelBaseUrl,
     );
+    const route = { provider, model: modelId };
     const compat = resolveModelCompat(
       modelApi,
       modelBaseUrl,
@@ -418,10 +450,10 @@ function buildResolvedProfile(
       rawModel.compat,
       api,
       catalogCompat,
-      { provider, model: modelId },
+      route,
       preserveCatalogCompat,
     );
-    const catalogExtras = extractCatalogModelExtras(catalogModel);
+    const catalogExtras = extractCatalogModelExtras(catalogModel, route);
     const thinkingLevelMap = resolveModelThinkingLevelMap(rawModel, reasoning, catalogModel);
     if (hasVerifiedModelThinkingLevels(rawModel, reasoning, catalogModel)) {
       verifiedThinkingModels.add(modelId);
@@ -657,6 +689,7 @@ export function apply(ctx) {
   // `lobsterai_options.thinking.level` reflects explicit `'off'` choices accurately.
   const rawAdapterStream = adapter.stream.bind(adapter);
   adapter.stream = (options) => {
+    const parentCtx = getRequestContext();
     const reqCtx = {
       provider: options?.provider,
       model: options?.model,
@@ -664,6 +697,7 @@ export function apply(ctx) {
       purpose: options?.purpose,
       sessionId: options?.sessionId,
       bound: captureBinding(options?.sessionId),
+      ...(parentCtx?.streamTelemetry ? { streamTelemetry: parentCtx.streamTelemetry } : {}),
     };
     const fitted = fitAdapterOptions(options);
     return runIterableInRequestContext(requestContextStorage, reqCtx, () => rawAdapterStream(fitted));
@@ -771,6 +805,7 @@ export function apply(ctx) {
       ...prepared,
       model: applySessionModelInfo(sanitizeExposedModelInfo(prepared.model, verified), provider, model),
       stream: (options) => {
+        const parentCtx = getRequestContext();
         const reqCtx = {
           provider: options?.provider ?? provider,
           model: options?.model ?? model,
@@ -778,6 +813,7 @@ export function apply(ctx) {
           purpose: options?.purpose,
           sessionId: options?.sessionId,
           bound: captureBinding(options?.sessionId),
+          ...(parentCtx?.streamTelemetry ? { streamTelemetry: parentCtx.streamTelemetry } : {}),
         };
         const fitted = fitAdapterOptions(options);
         return runIterableInRequestContext(requestContextStorage, reqCtx, () => prepared.stream(fitted));
@@ -850,6 +886,15 @@ export function apply(ctx) {
       });
     }
 
+    const streamTelemetry = { lastResponseStatus: undefined, rejection: undefined };
+    const guardContext = {
+      getLastResponseStatus: () => streamTelemetry.lastResponseStatus,
+      getStreamRejection: () => streamTelemetry.rejection,
+      isQuotaExceededError,
+      isContextWindowExceededError,
+      isRetryableAssistantError: piAiRetryClassifier,
+    };
+
     const sid = options?.sessionId ?? getCurrentInitiatorSessionId(ctx);
     const win = resolveSessionModelWindow(options.provider, options.model, sid);
     if (win) {
@@ -868,11 +913,13 @@ export function apply(ctx) {
       const outputBudget = nativeLimit && options.purpose !== 'compaction'
         ? fitRequestMaxTokens(preflight, win.defaultMaxTokens, options.maxTokens)
         : undefined;
-      const source = outputBudget !== undefined && outputBudget !== options.maxTokens
-        ? runIterableInRequestContext(requestContextStorage, {
-            provider: options.provider, model: options.model, sessionId: options.sessionId, outputBudget,
-          }, next)
-        : next();
+      const streamReqCtx = {
+        ...(outputBudget !== undefined && outputBudget !== options.maxTokens
+          ? { provider: options.provider, model: options.model, sessionId: options.sessionId, outputBudget }
+          : {}),
+        streamTelemetry,
+      };
+      const source = runIterableInRequestContext(requestContextStorage, streamReqCtx, next);
       const reconciled = reconcileSessionWindowOverflowStream(
         source,
         {
@@ -883,10 +930,11 @@ export function apply(ctx) {
         },
         ctx.logger,
       );
-      return guardEmptyStopStream(reconciled, options, ctx.logger);
+      return guardEmptyStopStream(reconciled, options, ctx.logger, guardContext);
     }
 
-    return guardEmptyStopStream(next(), options, ctx.logger);
+    const source = runIterableInRequestContext(requestContextStorage, { streamTelemetry }, next);
+    return guardEmptyStopStream(source, options, ctx.logger, guardContext);
   });
 
   // Wrap the original loop request before virtual model aliases are resolved.

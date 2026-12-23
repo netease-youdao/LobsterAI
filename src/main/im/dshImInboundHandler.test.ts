@@ -5,9 +5,10 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
 import { CoworkSystemMessageKind } from '../../common/coworkSystemMessages';
+import { DeliveryMode } from '../../scheduledTask/constants';
 import { DSH_APPROVAL_REQUEST_ID_PREFIX, DshPermissionPreset, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { ImReplyFeedbackPhase } from '../../shared/im/replyFeedback';
-import { ImPeerKind } from '../../shared/platform';
+import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
@@ -20,6 +21,8 @@ import {
   parseDshImInboundEvent,
 } from './dshImInboundHandler';
 import { ImModelEntryKind, ImModelSourceKind } from './imModelCatalog';
+import { ImReplyMessageType } from './imReplyGuard';
+import { readPopoScheduleDelivery } from './popoScheduledDelivery';
 import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
@@ -207,6 +210,98 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
+  test.each([
+    [RetainedImPlatform.Popo, 'deepseek/deepseek-chat'],
+    [RetainedImPlatform.Popo, 'lobsterai-server/kimi-k2-inhouse'],
+    [RetainedImPlatform.Feishu, 'deepseek/deepseek-v4.1-flash-inhouse'],
+  ] as const)('%s keeps streaming and multi-part replies for %s', async (platform, ref) => {
+    const replyFeedback = vi.fn().mockResolvedValue({ messageId: 'card' });
+    const { handler, runtime, pushMessage } = createFixture({
+      replyFeedback,
+      commandDeps: { resolveEffectiveModel: () => ({ ref, label: ref, source: ImModelSourceKind.Default }) },
+    });
+    const { Assistant, ToolUse } = ImReplyMessageType;
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      const first = { id: 'first', type: Assistant, content: '第一段<think>hidden</think>' };
+      pushMessage(id, first);
+      vi.useFakeTimers();
+      try {
+        runtime.emit('message', id, first);
+        await vi.advanceTimersByTimeAsync(2000);
+      } finally {
+        vi.useRealTimers();
+      }
+      pushMessage(id, { id: 'call', type: ToolUse, content: 'lookup' });
+      pushMessage(id, { id: 'second', type: Assistant, content: '第二段' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, chatId: 'room', text: '查询', replyContext: {} });
+    expect(replyFeedback.mock.calls.slice(1).map(([r]) => [r.phase, r.text])).toEqual([
+      [ImReplyFeedbackPhase.Update, '第一段'],
+      [ImReplyFeedbackPhase.Finish, '第一段\n\n第二段'],
+    ]);
+    handler.dispose();
+  });
+
+  test.each([
+    [undefined, t('taskThinkingOnly')],
+    ['<think>MEDIA:./private.txt</think>MEDIA:./report.txt', 'MEDIA:./report.txt'],
+  ])('POPO static delivery filters plans before delivering %s', async (answer, expected) => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture({
+      commandDeps: {
+        resolveEffectiveModel: () => ({ ref: 'ds-inhouse', label: 'DS', source: ImModelSourceKind.Default }),
+      },
+    });
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { id: 'plan', type: ImReplyMessageType.Assistant, content: 'internal plan' });
+      pushMessage(id, { id: 'call', type: ImReplyMessageType.ToolUse, content: 'lookup' });
+      if (answer) pushMessage(id, { id: 'answer', type: ImReplyMessageType.Assistant, content: answer });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform: RetainedImPlatform.Popo, chatId: 'room', text: '查询' });
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: expected, ...(answer ? { workspaceRoot: '/tmp/workspace' } : {}),
+    }));
+    handler.dispose();
+  });
+
+  test.each([true, false])('POPO only sends the answer after tools with in-house models (card=%s)', async card => {
+    const replyFeedback = vi.fn().mockResolvedValue(card ? { messageId: 'card' } : {});
+    const { handler, runtime, sendReply, pushMessage } = createFixture({
+      replyFeedback,
+      commandDeps: {
+        resolveEffectiveModel: () => ({
+          ref: 'deepseek/deepseek-v4.1-flash-inhouse', label: 'DS', source: ImModelSourceKind.Agent,
+        }),
+      },
+    });
+    const { Assistant, ToolUse, ToolResult } = ImReplyMessageType;
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      const plan = { id: 'plan', type: Assistant, content: 'internal plan', metadata: { isFinal: true } };
+      pushMessage(id, plan);
+      vi.useFakeTimers();
+      try {
+        runtime.emit('message', id, plan);
+        await vi.advanceTimersByTimeAsync(800);
+      } finally {
+        vi.useRealTimers();
+      }
+      pushMessage(id, { id: 'call', type: ToolUse, content: 'lookup' });
+      pushMessage(id, { id: 'output', type: ToolResult, content: 'raw data' });
+      pushMessage(id, { id: 'thought', type: Assistant, content: 'private', metadata: { isThinking: true } });
+      pushMessage(id, { id: 'first', type: Assistant, content: '<think>private</think>结论' });
+      pushMessage(id, { id: 'second', type: Assistant, content: '详情<THINKING>unfinished' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform: RetainedImPlatform.Popo, chatId: 'room', text: '查询', replyContext: {} });
+    expect(replyFeedback.mock.calls.map(([r]) => r.phase)).toEqual(card
+      ? [ImReplyFeedbackPhase.Start, ImReplyFeedbackPhase.Finish] : [ImReplyFeedbackPhase.Start]);
+    const delivery = card ? replyFeedback : sendReply;
+    expect(delivery).toHaveBeenLastCalledWith(expect.objectContaining({ text: '结论\n\n详情' }));
+    if (card) expect(sendReply).not.toHaveBeenCalled();
+    handler.dispose();
+  });
+
   test.each(Object.values(RetainedImPlatform))('%s prepares media for new and reset conversations', async platform => {
     const media = { bindMediaTurn: vi.fn() };
     const prepareMediaTurn = vi.fn(async () => media);
@@ -494,6 +589,62 @@ describe('DshImInboundHandler', () => {
     expect(sessions.size).toBe(6);
   });
 
+  test.each([
+    [RetainedImPlatform.Popo, 'Alice@example.com', 'Alice@example.com'],
+    [RetainedImPlatform.Popo, '12345', 'direct:12345'],
+    [RetainedImPlatform.Feishu, 'oc_PrivateChat', 'oc_PrivateChat'],
+    [RetainedImPlatform.DingTalk, 'cidPrivate', 'cidPrivate'],
+    [RetainedImPlatform.Weixin, 'Mixed@im.wechat', 'Mixed@im.wechat'],
+  ] as const)('%s schedules replies to the active private chat %s', async (platform, chatId, to) => {
+    const { handler, runtime, sessions } = createFixture();
+    const instanceId = 'bot-12345678-full';
+    const pending = handler.enqueue({
+      platform, instanceId, chatId, chatType: ImPeerKind.Direct, senderId: 'sender', text: 'daily weather',
+    });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const [session] = sessions.values();
+    expect(runtime.startSession).toHaveBeenCalledWith(session.id, 'daily weather', expect.objectContaining({
+      imDeliveryInstruction: expect.stringContaining('automatically delivered back to this chat'),
+    }));
+    expect(handler.resolveActiveImScheduleDelivery('other-session')).toBeUndefined();
+    expect(handler.resolveActiveImScheduleDelivery(session.id)?.delivery).toEqual({
+      mode: DeliveryMode.Announce, channel: PlatformRegistry.channelOf(platform), accountId: instanceId, to,
+    });
+    runtime.emit('complete', session.id);
+    await pending;
+    expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
+  });
+
+  test('isolates simultaneous private schedules and limits explicit POPO groups to the requesting bot', async () => {
+    const { handler, runtime, imStore } = createFixture();
+    const event = {
+      platform: RetainedImPlatform.Popo, chatType: ImPeerKind.Direct, chatId: 'alice@example.com', text: 'remind me',
+    };
+    imStore.createSessionMapping('group:123', 'popo:bot-A' as Platform, 'group-session');
+    const first = handler.enqueue({ ...event, instanceId: 'bot-A' });
+    const second = handler.enqueue({ ...event, instanceId: 'bot-B' });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledTimes(2));
+    const sessionA = imStore.getSessionMapping('direct:alice@example.com', 'popo:bot-A' as Platform)!.coworkSessionId;
+    const sessionB = imStore.getSessionMapping('direct:alice@example.com', 'popo:bot-B' as Platform)!.coworkSessionId;
+    const resolveActiveA = () => handler.resolveActiveImScheduleDelivery(sessionA)?.delivery;
+    const resolveActiveB = () => handler.resolveActiveImScheduleDelivery(sessionB)?.delivery;
+    const resolveGroupA = handler.resolvePopoScheduleGroup.bind(handler, sessionA);
+    const resolveGroupB = handler.resolvePopoScheduleGroup.bind(handler, sessionB);
+    expect(resolveActiveA()).toMatchObject({ accountId: 'bot-A', to: event.chatId });
+    expect(resolveActiveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
+    const groupArgs = { popoGroup: '123', popoAtUids: ['bob@example.com'] };
+    expect(readPopoScheduleDelivery(groupArgs, resolveGroupA)).toMatchObject({
+      accountId: 'bot-A', to: '123', popoAtUids: groupArgs.popoAtUids,
+    });
+    expect(() => readPopoScheduleDelivery(groupArgs, resolveGroupB)).toThrow();
+    runtime.emit('complete', sessionA);
+    await first;
+    expect(resolveActiveA()).toBeUndefined();
+    expect(resolveActiveB()).toMatchObject({ accountId: 'bot-B', to: event.chatId });
+    runtime.emit('complete', sessionB);
+    await second;
+  });
+
   test('queues different group members in one task and routes other groups and DMs separately', async () => {
     const { handler, runtime, coworkStore, sessions } = createFixture();
     const group = { platform: 'popo', instanceId: 'bot', chatType: 'group' as const, chatId: '8054099', text: 'first' };
@@ -504,6 +655,7 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
+    expect(handler.resolveActiveImScheduleDelivery(session.id)?.delivery).toMatchObject({ accountId: 'bot', to: '8054099' });
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
     expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
@@ -512,6 +664,7 @@ describe('DshImInboundHandler', () => {
     await Promise.all([first, second, third]);
     const options = { imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
+    expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
@@ -977,6 +1130,52 @@ describe('DshImInboundHandler', () => {
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(sendReply).toHaveBeenCalledTimes(2);
     expect(String((sendReply.mock.calls[1]?.[0] as { text?: string })?.text)).toMatch(/^⚠️ /);
+  });
+
+  test('transcribes POPO voice attachments and dispatches transcript to runtime', async () => {
+    const transcribeVoice = vi.fn(async () => '帮我整理今天的待办事项');
+    const { handler, runtime, sendReply, pushMessage } = createFixture({ transcribeVoice });
+
+    runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
+      pushMessage(sessionId, { id: 'a1', type: 'assistant', content: '好的，已为你整理待办事项。' });
+      runtime.emit('complete', sessionId);
+    });
+
+    const parsed = parseDshImInboundEvent({
+      platform: 'popo',
+      instanceId: 'popo-1',
+      chatId: 'alice@corp.netease.com',
+      senderId: 'alice@corp.netease.com',
+      text: '',
+      attachments: [
+        {
+          kind: DshImAttachmentKind.Voice,
+          dataBase64: Buffer.from('#!AMR\n\x04\x00\x00\x00', 'binary').toString('base64'),
+        },
+      ],
+      messageId: 'popo-voice-1',
+      replyContext: { replyToMessageId: 'popo-voice-1', senderId: 'alice@corp.netease.com', isGroup: false },
+    });
+    expect(parsed).not.toBeNull();
+
+    await handler.enqueue(parsed!);
+
+    expect(transcribeVoice).toHaveBeenCalledWith({
+      dataBase64: Buffer.from('#!AMR\n\x04\x00\x00\x00', 'binary').toString('base64'),
+      encodeType: undefined,
+      sampleRate: undefined,
+    });
+    expect(runtime.startSession).toHaveBeenCalledWith(
+      'cowork-session-1',
+      '帮我整理今天的待办事项',
+      expect.objectContaining({ imPlatform: 'popo' }),
+    );
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({
+      platform: 'popo',
+      instanceId: 'popo-1',
+      chatId: 'alice@corp.netease.com',
+      text: '好的，已为你整理待办事项。',
+    }));
   });
 
   test('a Weixin ID-only quote includes the original local file in the prompt and desktop message', async () => {
@@ -1619,6 +1818,81 @@ describe('DshImInboundHandler', () => {
     expect(stopDesktopSession).toHaveBeenCalledTimes(2);
     expect(stopDesktopSession).toHaveBeenLastCalledWith('cowork-session-1');
     expect(runtime.stopSession).not.toHaveBeenCalled();
+
+    handler.dispose();
+  });
+
+  test('resolves active IM origin schedule delivery during a live turn and injects generic schedule guidance', async () => {
+    const { handler, runtime, sessions } = createFixture();
+
+    // 1. Feishu topic group resolves exact topic route and injects schedule guidance.
+    let releaseFeishu!: () => void;
+    const feishuStarted = new Promise<void>(resolve => { releaseFeishu = resolve; });
+    runtime.startSession.mockImplementationOnce(async () => { releaseFeishu(); });
+
+    const feishuTurn = handler.enqueue({
+      platform: RetainedImPlatform.Feishu,
+      instanceId: 'feishu-bot-uuid',
+      chatId: 'oc_TopicGroup',
+      chatType: 'group',
+      senderId: 'ou_alice',
+      text: '每天早上 9 点提醒我',
+      messageId: 'om_msg_1',
+      replyContext: { threadId: 'omt_thread_1', rootMessageId: 'om_root_1' },
+    });
+    await feishuStarted;
+    const [feishuSession] = sessions.values();
+    expect(handler.resolveActiveImScheduleDelivery(feishuSession.id)).toEqual({
+      platform: RetainedImPlatform.Feishu,
+      chatType: 'group',
+      isTopic: true,
+      delivery: {
+        mode: 'announce',
+        channel: 'feishu',
+        accountId: 'feishu-bot-uuid',
+        to: 'oc_TopicGroup#__feishu_reply_to=om_root_1&__feishu_thread_id=omt_thread_1',
+      },
+    });
+    expect(runtime.startSession).toHaveBeenLastCalledWith(
+      feishuSession.id,
+      expect.any(String),
+      expect.objectContaining({
+        imPlatform: RetainedImPlatform.Feishu,
+        imDeliveryInstruction: expect.stringContaining('lobster_schedule'),
+      }),
+    );
+    runtime.emit('complete', feishuSession.id);
+    await feishuTurn;
+    expect(handler.resolveActiveImScheduleDelivery(feishuSession.id)).toBeUndefined();
+
+    // 2. QQ group preserves the `group:` prefix while active.
+    let releaseQQ!: () => void;
+    const qqStarted = new Promise<void>(resolve => { releaseQQ = resolve; });
+    runtime.startSession.mockImplementationOnce(async () => { releaseQQ(); });
+    const qqTurn = handler.enqueue({
+      platform: RetainedImPlatform.QQ,
+      instanceId: 'qq-bot-1',
+      chatId: 'QQ_GROUP_OPENID',
+      chatType: 'group',
+      senderId: 'qq_user_1',
+      text: '每小时巡检',
+      messageId: 'qq-msg-1',
+    });
+    await qqStarted;
+    const qqSession = [...sessions.values()][1];
+    expect(handler.resolveActiveImScheduleDelivery(qqSession.id)).toEqual({
+      platform: RetainedImPlatform.QQ,
+      chatType: 'group',
+      delivery: {
+        mode: 'announce',
+        channel: 'qqbot',
+        accountId: 'qq-bot-1',
+        to: 'group:QQ_GROUP_OPENID',
+      },
+    });
+    runtime.emit('complete', qqSession.id);
+    await qqTurn;
+    expect(handler.resolveActiveImScheduleDelivery(qqSession.id)).toBeUndefined();
 
     handler.dispose();
   });

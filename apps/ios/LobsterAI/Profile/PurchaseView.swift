@@ -8,10 +8,12 @@ import os.log
     @EnvironmentObject private var languageStore: AppLanguageStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.sizeCategory) private var sizeCategory
+    @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .subheadline) private var planMinimumWidth: CGFloat = 132
+    @ScaledMetric(relativeTo: .subheadline) private var staffPlanMinimumWidth: CGFloat = 226
     @ScaledMetric(relativeTo: .subheadline) private var planSelectorHeight: CGFloat = 122
 
     @ScaledMetric(relativeTo: .body) private var benefitTitleSize = LobsterTypography.cardTitle.pointSize
@@ -20,11 +22,18 @@ import os.log
     @ScaledMetric(relativeTo: .body) private var priceFontSize: CGFloat = 23
     @ScaledMetric(relativeTo: .body) private var billingPeriodFontSize: CGFloat = 11.5
 
+    var trialProductID: String? = nil
+    var previewOnly = false
     var onPurchaseCompleted: () -> Void = {}
 
     @State private var copiedSupportReference: String?
     @State private var selectedPlanID = ""
     @State private var hasAcceptedAgreement = false
+    @State private var previewRefundSelection: Bool?
+    @State private var showingTrialUnavailable = false
+    @State private var showingTrialConsent = false
+    @State private var showTrialConsentHint = false
+    @State private var trialConsentHeight: CGFloat = 0
     @State private var toastMessage: String?
     @State private var toastID = UUID()
     @State private var lastToastMessage: String?
@@ -35,6 +44,8 @@ import os.log
     private var appleManagementNotice: String? {
         guard let selected = selectedOffer, model.checkoutStage == .idle,
               model.needsAppleManagement(for: selected.id), model.scheduledSource(for: selected.id) == nil else { return nil }
+        if selected.otherGroupOccupied { return selected.unavailableMessage }
+        if model.employeeRenewalNeedsManagement(selected.id) { return L10n.text("iap.employee.manage") }
         if let local = model.currentAppleOffer(for: selected.id) {
             return L10n.text("iap.change.separate_apple_plan", currentPlanName, local.title)
         }
@@ -58,42 +69,158 @@ import os.log
     private let muted = LobsterTheme.Colors.secondaryText
     private let card = LobsterTheme.Colors.purchaseBenefitsSurface
     private let primaryAction = LobsterTheme.Colors.purchasePrimary
+    private let trialAction = Color(dynamicLight: 0x16151F, dark: 0x16151F)
     private let accentText = LobsterTheme.Colors.purchasePrimaryText
     private let selectedBorder = LobsterTheme.Colors.purchasePrimaryBorder
     private let badgeSurface = LobsterTheme.Colors.purchaseBadgeSurface
 
     var body: some View {
+        Group {
+            #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+            if previewOnly {
+                trialPreview
+            } else {
+                checkout
+            }
+            #else
+            checkout
+            #endif
+        }
+        // Both routes read the same review. Opening the consent dialog must not reload it.
+        .task(id: model.refundSession) { [session = model.refundSession] in
+            await model.updateRefund(session: session)
+        }
+        .onChange(of: model.refundSession) { _ in
+            hasAcceptedAgreement = false
+            previewRefundSelection = nil
+            showingTrialConsent = false
+            showingTrialUnavailable = false
+        }
+    }
+
+    #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
+    // Preview selections stay on this page. A refreshed offer requires a new checkout visit.
+    private var trialPreview: some View {
         GeometryReader { geometry in
-            let bottomOverlap = max(0, min(14, geometry.safeAreaInsets.bottom - 20))
-            let inlineCheckout = sizeCategory.isAccessibilityCategory || geometry.size.height < 500
+            let compact = geometry.size.height < 740 || geometry.size.width < 370
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    TrialCampaignBanner(compact: compact)
+                        .padding(.horizontal, 20)
+                        .padding(.top, compact ? 12 : 16)
+                    Spacer(minLength: 20)
+                    VStack(spacing: 0) {
+                        Button {
+                            if missingTrialConsent != nil {
+                                showTrialConsentHint = false
+                                showingTrialConsent = true
+                            } else {
+                                showingTrialUnavailable = true
+                            }
+                        } label: {
+                            Text(L10n.text("trial.entry"))
+                                .lobsterFont(size: 18, weight: .semibold).foregroundColor(.white)
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                                .background(trialAction)
+                                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        }
+                        .buttonStyle(SubscriptionCheckoutButtonStyle())
+                        .accessibilityIdentifier("trial.preview.check")
+                        agreementRow(trialPage: true).padding(.top, 2)
+                        AppleRefundReviewView(model: model, trialPage: true, previewSelection: $previewRefundSelection)
+                            .id(model.refundSession)
+                            .padding(.leading, 12)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 2)
+                }
+                .frame(maxWidth: LobsterTheme.Metrics.contentWidth, minHeight: geometry.size.height)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .allowsHitTesting(!showingTrialConsent)
+        .accessibilityHidden(showingTrialConsent)
+        .overlay {
+            if showingTrialConsent { trialConsentDialog }
+        }
+        .lobsterAlert(isPresented: $showingTrialUnavailable) {
+            LobsterAlert(title: Text(L10n.text("trial.entry")), message: Text(trialPreviewMessage),
+                         dismissButton: .default(Text(L10n.text("common.confirm"))))
+        }
+    }
+
+    private var trialPreviewMessage: String {
+        guard let id = trialProductID, let item = model.sandboxTrial, item.productId == id,
+              let offer = model.offers.first(where: { $0.id == id }) else { return L10n.text("trial.unavailable") }
+        if model.trialOffer?.id == id { return L10n.text("trial.reopen") }
+        var reasons: [String] = []
+        if !item.purchasable { reasons.append(L10n.text("trial.sandbox.server_unavailable")) }
+        if !offer.store.hasCnyPrice { reasons.append(L10n.text("trial.sandbox.price_unavailable")) }
+        return reasons.isEmpty ? L10n.text("trial.unavailable") : reasons.joined(separator: "\n")
+    }
+    #endif
+
+    private var checkout: some View {
+        GeometryReader { geometry in
+            let trialPage = trialProductID != nil && !(selectedOffer.map { $0.isEmployee && model.isCurrentPlan($0.id) } ?? false)
+            let trialComplete = trialPage && model.trialCheckoutComplete
+            let showCheckout = !trialPage || (!trialComplete && selectedOffer != nil)
+            let inlineCheckout = sizeCategory.isAccessibilityCategory || geometry.size.height < (trialPage ? 600 : 500)
+            let compact = geometry.size.height < 740 || geometry.size.width < 370
+            let pageInset: CGFloat = trialPage ? 20 : 16
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
                     if model.membershipStatusStale { staleStatusBanner }
-                    if showsSupportNotice || model.canCheckStatus { purchaseStatus }
-                    membershipContent
-                    if inlineCheckout {
-                        checkoutBar.padding(.horizontal, -16)
+                    if showsSupportNotice || (trialProductID == nil && model.canCheckStatus) { purchaseStatus }
+                    if trialComplete {
+                        if model.feedback?.kind != .success {
+                            Text(L10n.text("iap.membership.active")).foregroundColor(ink)
+                        }
+                    } else if trialPage {
+                        if showsTrialCampaign {
+                            TrialCampaignBanner(compact: compact)
+                        } else if let offer = selectedOffer {
+                            trialDetails(offer)
+                        } else if model.refreshing || model.checkoutStage.showsProgress {
+                            loadingSkeleton
+                        } else {
+                            Text(L10n.text("trial.unavailable")).foregroundColor(ink)
+                            catalogRetryButton
+                        }
+                    } else {
+                        membershipContent
+                    }
+                    if showCheckout && inlineCheckout {
+                        checkoutBar(trialPage: trialPage).padding(.horizontal, -pageInset)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
+                .padding(.horizontal, pageInset)
+                .padding(.top, trialPage && !compact ? 16 : 12)
+                .padding(.bottom, trialPage ? 8 : 24)
                 .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
                 .frame(maxWidth: .infinity)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !inlineCheckout {
-                    checkoutBar.padding(.bottom, -bottomOverlap)
+                if showCheckout && !inlineCheckout {
+                    checkoutBar(trialPage: trialPage)
                 }
             }
             .onAppear {
-                os_log("Purchase footer layout; safe_bottom=%{public}.1f overlap=%{public}.1f",
+                os_log("Purchase footer layout; safe_bottom=%{public}.1f inline=%{public}@",
                        log: AppLog.renderer, type: .debug,
-                       Double(geometry.safeAreaInsets.bottom), Double(bottomOverlap))
+                       Double(geometry.safeAreaInsets.bottom), inlineCheckout ? "true" : "false")
             }
         }
-        .background(canvasBackground.edgesIgnoringSafeArea(.all))
+        .background((trialProductID == nil ? canvasBackground : Color.clear).edgesIgnoringSafeArea(.all))
         .lobsterFont(.body)
+        .allowsHitTesting(!showingTrialConsent)
+        .accessibilityHidden(showingTrialConsent)
+        .overlay {
+            if showingTrialConsent { trialConsentDialog }
+        }
+        .onChange(of: canReviewTrialConsent) { available in
+            if !available { showingTrialConsent = false }
+        }
         .onAppear {
             reconcileSelection()
             model.refresh()
@@ -102,6 +229,12 @@ import os.log
             IAPDiagnostics.record("renderer appeared")
             os_log("Purchase screen appeared; subscription_only=true offers=%{public}ld",
                    log: AppLog.renderer, type: .info, model.offers.count)
+        }
+        .task {
+            for await _ in Storefront.updates {
+                guard !Task.isCancelled else { return }
+                model.storefrontChanged()
+            }
         }
         .task(id: model.entitlementRevision) {
             let revision = model.entitlementRevision
@@ -130,11 +263,27 @@ import os.log
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
+                Task { [session = model.refundSession] in await model.updateRefund(session: session) }
                 os_log("Purchase scene became active; refreshing catalog", log: AppLog.renderer, type: .info)
                 model.refresh()
             }
         }
-        .onChange(of: model.offers.map(\.id)) { _ in reconcileSelection() }
+        .onChange(of: plans.flatMap(\.storeProducts)) { _ in
+            hasAcceptedAgreement = false
+            showingTrialConsent = false
+            model.invalidateCheckoutPreparation()
+            reconcileSelection()
+        }
+        .onChange(of: plans.map { [$0.employeeOffer?.id, $0.grantVersion] }) { _ in
+            hasAcceptedAgreement = false
+            showingTrialConsent = false
+            model.invalidateCheckoutPreparation()
+        }
+        .onChange(of: model.entitlements?.membership.sources) { _ in
+            hasAcceptedAgreement = false
+            showingTrialConsent = false
+            model.invalidateCheckoutPreparation()
+        }
         .onChange(of: checkoutDiagnosticState) { _ in
             model.recordCheckoutState(agreement: hasAcceptedAgreement, purchasable: selectedOffer?.purchasable == true, currentPlan: model.isCurrentPlan(selectedPlanID), enabled: canSubscribe)
         }
@@ -186,9 +335,20 @@ import os.log
             os_log("IAP feedback alert constructed; kind=%{public}@", log: AppLog.renderer,
                    type: .info, String(describing: feedback.kind))
             switch feedback.kind {
-            case .success, .scheduledChange:
+            case .employeeTrial:
+                return LobsterAlert(title: Text(L10n.text("iap.employee.trial_started")), message: Text(feedback.message),
+                    primaryButton: .default(Text(L10n.text("iap.employee.apply"))) {
+                        if let id = feedback.trialProductID { model.confirmEmployeeTrial(id) }
+                    }, secondaryButton: .cancel(Text(L10n.text("iap.employee.later"))) { model.dismissFeedback() })
+            case .success, .scheduledChange, .employeeRenewal:
                 IAPDiagnostics.record("renderer success_alert_constructed")
-                return LobsterAlert(title: Text(L10n.text(feedback.kind == .scheduledChange ? "iap.change.success" : "iap.purchase.success")), message: Text(feedback.message),
+                let title: String
+                switch feedback.kind {
+                case .employeeRenewal: title = "iap.employee.confirmed"
+                case .scheduledChange: title = "iap.change.success"
+                default: title = feedback.trialProductID == nil ? "iap.purchase.success" : "trial.success.title"
+                }
+                return LobsterAlert(title: Text(L10n.text(title)), message: Text(feedback.message),
                     dismissButton: .default(Text(L10n.text("common.done"))) {
                         os_log("IAP success acknowledged; returning_to_profile=true", log: AppLog.renderer, type: .info)
                         model.dismissFeedback()
@@ -199,7 +359,7 @@ import os.log
                     primaryButton: .default(Text(L10n.text("common.retry"))) {
                         os_log("IAP failed purchase retry tapped", log: AppLog.renderer, type: .info)
                         model.dismissFeedback()
-                        if canSubscribe, let offer = selectedOffer { model.buy(offer.id) }
+                        if canSubscribe, let offer = selectedOffer { model.buy(offer.id, trial: showsTrialCampaign) }
                     }, secondaryButton: .cancel(Text(L10n.text("common.cancel"))))
             case .preflightBlocked:
                 return LobsterAlert(title: Text(L10n.text("iap.preflight.title")), message: Text(feedback.message),
@@ -220,6 +380,16 @@ import os.log
                         model.refresh()
                     }, secondaryButton: .cancel(Text(L10n.text("common.done"))))
             case .ownershipReviewRequired, .unconfirmed:
+                if feedback.canManageApple {
+                    return LobsterAlert(title: Text(L10n.text("iap.employee.pending")), message: Text(feedback.message),
+                        primaryButton: .default(Text(L10n.text("iap.conflict.manage_apple"))) {
+                            model.dismissFeedback()
+                            managingAppleSubscription = true
+                        }, secondaryButton: .cancel(Text(L10n.text("iap.conflict.recheck"))) {
+                            model.dismissFeedback()
+                            model.refresh(userInitiated: true)
+                        })
+                }
                 let needsOwnershipCheck = feedback.kind == .ownershipReviewRequired
                 let title = needsOwnershipCheck ? "iap.preflight.title" : "iap.purchase.checking"
                 return LobsterAlert(title: Text(L10n.text(title)), message: Text(feedback.message),
@@ -228,19 +398,10 @@ import os.log
                         if needsOwnershipCheck { model.restore(synchronizeWithApple: true) }
                         else { model.restoreFromUserAction() }
                     }, secondaryButton: .cancel(Text(L10n.text("common.done"))))
-            case .restoreResult:
-                return LobsterAlert(title: Text(L10n.text("iap.restore")), message: Text(feedback.message),
-                    dismissButton: .default(Text(L10n.text("common.done"))) { model.dismissFeedback() })
-            case .restoreAccountConflict:
-                return LobsterAlert(title: Text(L10n.text("iap.restore.failed_title")), message: Text(feedback.message),
-                    dismissButton: .default(Text(L10n.text("common.done"))) { model.dismissFeedback() })
-            case .restoreFailure:
-                return LobsterAlert(title: Text(L10n.text("iap.restore.failed_title")), message: Text(feedback.message),
-                    primaryButton: .default(Text(L10n.text("common.retry"))) {
-                        os_log("IAP restore retry tapped", log: AppLog.renderer, type: .info)
-                        model.dismissFeedback()
-                        model.restoreFromUserAction()
-                    }, secondaryButton: .cancel(Text(L10n.text("common.cancel"))))
+            case .restoreResult, .restoreAccountConflict, .restoreFailure:
+                return .restorePurchases(feedback) {
+                    model.restoreFromUserAction()
+                }
             }
         }
         .onDisappear {
@@ -253,7 +414,7 @@ import os.log
     }
 
     private var selectedOffer: IAPOffer? {
-        model.offers.first(where: { $0.id == selectedPlanID })
+        plans.first(where: { $0.id == selectedPlanID })
     }
 
     private var currentPlanName: String {
@@ -381,7 +542,7 @@ import os.log
             let spacing: CGFloat = 10
             let count = max(items.count, 1)
             let availableWidth = max(0, geometry.size.width - 32)
-            let itemWidth = max(planMinimumWidth,
+            let itemWidth = max(items.contains(where: \.isEmployee) ? staffPlanMinimumWidth : planMinimumWidth,
                 (availableWidth - spacing * CGFloat(count - 1)) / CGFloat(count))
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -425,6 +586,9 @@ import os.log
     private func planCard(_ plan: IAPOffer, width: CGFloat) -> some View {
         let selected = plan.id == selectedPlanID
         let isCurrent = model.isCurrentPlan(plan.id)
+        let period = plan.isEmployee ? billingPeriodText.replacingOccurrences(of: " ", with: "") : billingPeriodText
+        let priceSuffix = plan.store.hasCnyPrice ? period :
+            (plan.referenceMonthlyPriceCny == nil ? "" : L10n.text("iap.price.reference_monthly"))
         let recommendedBadge: String? = {
             guard plan.presentation?.recommended == true,
                   let text = plan.presentation?.recommendationText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -436,6 +600,7 @@ import os.log
             if selectedPlanID != plan.id {
                 LobsterHaptics.play(.selectionChanged)
                 model.invalidateCheckoutPreparation()
+                hasAcceptedAgreement = false
                 selectedPlanID = plan.id
                 AppAnalytics.record(.purchase, [.operation: "select_plan", .productID: plan.store.id])
             }
@@ -477,16 +642,32 @@ import os.log
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                (Text(plan.store.displayPrice)
-                    .font(.system(size: priceFontSize, weight: .bold))
-                 + Text(billingPeriodText)
-                    .font(.system(size: billingPeriodFontSize, weight: .regular))
-                    .foregroundColor(muted))
-                    .foregroundColor(selected ? titleInk : titleInk.opacity(0.84))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-                    .padding(.top, 3)
+                HStack(spacing: 5) {
+                    (Text(plan.displayPrice)
+                        .font(.system(size: priceFontSize, weight: .bold))
+                     + Text(priceSuffix)
+                        .font(.system(size: billingPeriodFontSize, weight: .regular))
+                        .foregroundColor(muted))
+                        .foregroundColor(selected ? titleInk : titleInk.opacity(0.84))
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.72)
+                    if plan.isEmployee {
+                        Text(L10n.text("iap.employee.label"))
+                            .lobsterFont(size: 10, weight: .semibold)
+                            .foregroundColor(accentText)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(badgeSurface))
+                            .layoutPriority(1)
+                        Text(plan.regularPrice + period)
+                            .strikethrough()
+                            .lobsterFont(size: 11.5, weight: .regular)
+                            .foregroundColor(muted)
+                            .minimumScaleFactor(0.72)
+                    }
+                }
+                .lineLimit(1)
+                .padding(.top, 3)
 
                 if let summary = planCreditSummary(plan) {
                     Text(summary)
@@ -515,7 +696,10 @@ import os.log
             .contentShape(shape)
         }
         .buttonStyle(LobsterScalePressStyle(scale: 0.98))
-        .accessibility(label: Text("\(plan.title), \(plan.store.displayPrice), \(plan.presentation?.credits.mainText ?? "")"))
+        .accessibility(label: Text([plan.title, plan.displayPrice + priceSuffix,
+            plan.isEmployee ? L10n.text("iap.employee.label") : nil,
+            plan.isEmployee ? L10n.text("iap.employee.original", plan.regularPrice) : nil,
+            plan.presentation?.credits.mainText].compactMap { $0 }.joined(separator: ", ")))
         .accessibility(addTraits: selected ? [.isSelected] : [])
     }
 
@@ -547,6 +731,92 @@ import os.log
         }
         .buttonStyle(SubscriptionCheckoutButtonStyle())
         .disabled(model.busy || model.refreshing)
+    }
+
+    private var showsTrialCampaign: Bool {
+        guard let trialProductID, let offer = selectedOffer else { return false }
+        return offer.id == trialProductID && offer.offersStandardTrial && model.startsTrial(offer)
+    }
+
+    private func trialRenewalNotice(_ offer: IAPOffer) -> String {
+        if offer.employeeRegularProduct != nil {
+            return L10n.text("trial.footer.staff", offer.displayPrice)
+        }
+        if offer.employeeOffer != nil {
+            return L10n.text("trial.campaign.employee_renewal", offer.displayPrice, offer.store.displayPrice,
+                             IAPDisplay.credits(offer.credits))
+        }
+        return L10n.text("trial.footer.renewal", offer.store.displayPrice)
+    }
+
+    private func trialCampaignTerms(_ offer: IAPOffer) -> some View {
+        let credits = IAPDisplay.credits(offer.credits)
+        let renewal = offer.employeeRegularProduct != nil
+            ? L10n.text("iap.employee.trial_recurring", offer.displayPrice, credits)
+            : offer.employeeOffer != nil
+            ? L10n.text("trial.campaign.employee_renewal", offer.displayPrice, offer.store.displayPrice, credits)
+            : L10n.text("trial.campaign.renewal", offer.store.displayPrice, credits)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.text("trial.campaign.title"))
+                .lobsterFont(.cardTitle)
+                .foregroundColor(titleInk)
+                .accessibilityAddTraits(.isHeader)
+            Text(L10n.text("trial.campaign.eligibility"))
+            Text(renewal)
+        }
+        .lobsterFont(.secondaryBody)
+        .lineSpacing(4)
+        .foregroundColor(muted)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func trialDetails(_ offer: IAPOffer) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(spacing: 12) {
+                Text(L10n.text("trial.entry")).lobsterFont(size: 20, weight: .semibold)
+                if !offer.grantUpgrade {
+                    Text(L10n.text("trial.credits")).lobsterFont(size: 34, weight: .bold)
+                        .foregroundColor(Color(red: 0.92, green: 1, blue: 0.41))
+                }
+                Text(offer.title).lobsterFont(.body)
+            }
+            .foregroundColor(.white)
+            .multilineTextAlignment(.center)
+            .padding(.vertical, 34)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
+            .background(LinearGradient(colors: [Color(red: 0.44, green: 0.27, blue: 0.94),
+                                                Color(red: 0.57, green: 0.35, blue: 0.96)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            VStack(alignment: .leading, spacing: 12) {
+                if offer.offersStandardTrial && model.startsTrial(offer) {
+                    trialCampaignTerms(offer)
+                } else {
+                    let credits = IAPDisplay.credits(offer.credits)
+                    if offer.grantUpgrade {
+                        Text(L10n.text("iap.grant.trial_terms")).lobsterFont(.secondaryBody).foregroundColor(muted)
+                    } else {
+                        Text(L10n.text("trial.conditions"))
+                            .lobsterFont(.secondaryBody).foregroundColor(muted)
+                        Text(L10n.text("trial.eligibility")).lobsterFont(.secondaryBody).foregroundColor(muted)
+                    }
+                    Text(offer.employeeRegularProduct != nil
+                         ? L10n.text("iap.employee.trial_recurring", offer.displayPrice, credits)
+                         : offer.employeeOffer != nil
+                         ? L10n.text("iap.employee.trial_note", offer.displayPrice, offer.store.displayPrice, credits)
+                         : L10n.text("trial.renewal", offer.store.displayPrice, credits))
+                        .lobsterFont(size: 15, weight: .semibold).foregroundColor(titleInk)
+                    Text(L10n.text("trial.cancel")).lobsterFont(.secondaryBody).foregroundColor(muted)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(card)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
     }
 
     private func benefitsCard(_ plan: IAPOffer) -> some View {
@@ -697,14 +967,22 @@ import os.log
     }
 
     private var canSubscribe: Bool {
-        hasAcceptedAgreement && model.canPurchase(selectedPlanID)
+        hasAcceptedAgreement && selectedOffer != nil && model.canPurchase(selectedPlanID)
+    }
+
+    private var canReviewTrialConsent: Bool {
+        showsTrialCampaign && model.canPurchase(selectedPlanID)
     }
 
     private var awaitsDowngradeSchedule: Bool { model.isDowngradeAwaitingSchedule(selectedPlanID) }
     private var checkoutChecksMembership: Bool { awaitsDowngradeSchedule || model.renewalCheck?.productID == selectedPlanID }
 
     private var checkoutUnavailableMessage: String? {
-        guard !checkoutChecksMembership, !model.isCurrentPlan(selectedPlanID),
+        if let reason = selectedOffer?.unavailableReason,
+           ["employee_offer_unavailable", "employee_product_unavailable", "apple_group_pending"].contains(reason) {
+            return selectedOffer?.unavailableMessage
+        }
+        guard !checkoutChecksMembership, !model.isCurrentPlan(selectedPlanID) || model.canApplyEmployeeRenewal(selectedPlanID),
               model.scheduledSource(for: selectedPlanID) == nil else { return nil }
         return selectedOffer?.unavailableMessage
     }
@@ -736,17 +1014,80 @@ import os.log
         guard appleManagementNotice == nil,
               !checkoutChecksMembership,
               !model.needsCheckoutHistoryCheck(for: selectedPlanID),
-              !model.isCurrentPlan(selectedPlanID),
+              !model.isCurrentPlan(selectedPlanID) || model.canApplyEmployeeRenewal(selectedPlanID),
               model.checkoutStage == .idle,
               let offer = selectedOffer,
               offer.purchasable else {
             return checkoutTitle
         }
-        return "\(checkoutTitle) · \(offer.store.displayPrice)\(billingPeriodText)"
+        if model.purchaseHistorySyncProductID == offer.id { return checkoutTitle }
+        if showsTrialCampaign {
+            return L10n.text("trial.entry")
+        }
+        let action = "\(checkoutTitle) · \(offer.displayPrice)\(billingPeriodText)"
+        return !model.updatingRefund && model.refundReview?.consentRevision == "0" ? L10n.text("iap.refund.agree_action", action) : action
     }
 
-    private var checkoutBar: some View {
-        VStack(spacing: 0) {
+    private var employeeTerms: String? {
+        guard let plan = selectedOffer, plan.isEmployee, plan.purchasable, appleManagementNotice == nil,
+              !checkoutChecksMembership, model.scheduledSource(for: plan.id) == nil else { return nil }
+        if plan.employeeRegularProduct != nil {
+            guard !model.isCurrentPlan(plan.id), !showsTrialCampaign else { return nil }
+            return L10n.text("iap.employee.recurring", plan.displayPrice)
+        }
+        if model.employeeRenews(plan.id) {
+            return L10n.text("iap.employee.active", plan.displayPrice, plan.store.displayPrice)
+        }
+        if model.employeePriceEnding(plan.id) {
+            return L10n.text("iap.employee.ending", plan.displayPrice, plan.store.displayPrice)
+        }
+        if model.employeeTrialPending(plan.id) {
+            return L10n.text("iap.employee.trial_confirm", plan.displayPrice, plan.store.displayPrice)
+        }
+        if model.canApplyEmployeeRenewal(plan.id) {
+            return L10n.text("iap.employee.renewal", plan.displayPrice, plan.store.displayPrice)
+        }
+        guard !model.isCurrentPlan(plan.id), !showsTrialCampaign else { return nil }
+        return L10n.text("iap.employee.terms", plan.displayPrice, plan.store.displayPrice)
+    }
+
+    private func performCheckout() {
+        guard canUseCheckoutAction else { return }
+        LobsterHaptics.play(.primaryAction)
+        if appleManagementNotice != nil {
+            AppAnalytics.record(.purchase, [.operation: "manage_subscription"])
+            managingAppleSubscription = true
+            return
+        }
+        if model.needsCheckoutHistoryCheck(for: selectedPlanID) {
+            model.recheckCheckoutHistory(for: selectedPlanID)
+            return
+        }
+        if checkoutChecksMembership {
+            model.recheckMembershipStatus()
+            return
+        }
+        guard let offer = selectedOffer else { return }
+        IAPDiagnostics.record("renderer subscribe_tapped")
+        os_log("IAP subscribe tapped", log: AppLog.renderer, type: .info)
+        if model.purchaseHistorySyncProductID == offer.id {
+            model.synchronizeHistoryAndBuy(offer.id, trial: showsTrialCampaign)
+        } else {
+            model.buy(offer.id, trial: showsTrialCampaign)
+        }
+    }
+
+    private func checkoutBar(trialPage: Bool) -> some View {
+        let buttonEnabled = canUseCheckoutAction || canReviewTrialConsent
+        return VStack(spacing: 0) {
+            if let terms = employeeTerms {
+                Text(terms)
+                    .lobsterFont(.caption)
+                    .foregroundColor(ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 10)
+            }
             if let noticeKey = checkoutNoticeKey {
                 Text(L10n.text(noticeKey))
                     .lobsterFont(.caption)
@@ -765,35 +1106,37 @@ import os.log
             } else if let reason = checkoutUnavailableMessage {
                 unavailableNotice(reason)
                     .padding(.bottom, 10)
+            } else if !checkoutChecksMembership, let preview = model.upgradePreview(for: selectedPlanID) {
+                Text(preview.summary)
+                    .lobsterFont(size: 14, weight: .semibold)
+                    .foregroundColor(titleInk)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 10)
+                    .accessibilityIdentifier("purchase.upgrade.preview")
+            }
+            if showsTrialCampaign, let offer = selectedOffer {
+                Text(trialRenewalNotice(offer))
+                    .lobsterFont(size: 11.5)
+                    .foregroundColor(muted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 11)
             }
             Button {
-                guard canUseCheckoutAction else { return }
-                LobsterHaptics.play(.primaryAction)
-                if appleManagementNotice != nil {
-                    AppAnalytics.record(.purchase, [.operation: "manage_subscription"])
-                    managingAppleSubscription = true
-                    return
-                }
-                if model.needsCheckoutHistoryCheck(for: selectedPlanID) {
-                    model.recheckCheckoutHistory(for: selectedPlanID)
-                    return
-                }
-                if checkoutChecksMembership {
-                    model.recheckMembershipStatus()
-                    return
-                }
-                guard let offer = selectedOffer else { return }
-                IAPDiagnostics.record("renderer subscribe_tapped")
-                os_log("IAP subscribe tapped", log: AppLog.renderer, type: .info)
-                if model.purchaseHistorySyncProductID == offer.id {
-                    model.synchronizeHistoryAndBuy(offer.id)
+                if canReviewTrialConsent && !canSubscribe {
+                    toastMessage = nil
+                    showTrialConsentHint = false
+                    showingTrialConsent = true
                 } else {
-                    model.buy(offer.id)
+                    performCheckout()
                 }
             } label: {
                 HStack(spacing: 8) {
                     if !model.restoreInProgress && model.checkoutStage.showsProgress {
-                        LobsterActivityIndicator(color: .label).accessibilityHidden(true)
+                        LobsterActivityIndicator(color: trialPage ? .white : .label).accessibilityHidden(true)
                     }
                     Text(checkoutButtonLabel)
                         .multilineTextAlignment(.center)
@@ -801,44 +1144,63 @@ import os.log
                         .minimumScaleFactor(0.85)
                 }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(Text(checkoutTitle))
-                    .lobsterFont(size: 16, weight: .semibold)
-                    .foregroundColor(canUseCheckoutAction
+                    .accessibilityLabel(Text(checkoutButtonLabel))
+                    .lobsterFont(size: trialPage ? 18 : 16, weight: .semibold)
+                    .foregroundColor(trialPage ? .white : buttonEnabled
                         ? LobsterTheme.Colors.purchaseButtonForeground
                         : (model.checkoutStage != .idle || model.busy
                            ? ink : LobsterTheme.Colors.purchaseButtonDisabledText))
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: 50)
-                    .background(canUseCheckoutAction
+                    .frame(minHeight: trialPage ? 54 : 50)
+                    .background(trialPage ? trialAction : buttonEnabled
                         ? primaryAction
                         : LobsterTheme.Colors.purchaseButtonDisabledSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .overlay {
+                        if trialPage && colorScheme == .dark {
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                        }
+                    }
                     .shadow(
-                        color: canUseCheckoutAction && colorScheme == .light ? Color.black.opacity(0.10) : .clear,
+                        color: !trialPage && buttonEnabled && colorScheme == .light ? Color.black.opacity(0.10) : .clear,
                         radius: 8, x: 0, y: 3
                     )
             }
             .buttonStyle(SubscriptionCheckoutButtonStyle())
-            .disabled(!canUseCheckoutAction)
+            .disabled(!buttonEnabled)
 
             if appleManagementNotice == nil {
-                agreementRow
-                    .padding(.top, 6)
+                agreementRow(trialPage: trialPage)
+                    .padding(.top, trialPage ? 2 : 6)
             }
-            footerActions
+            AppleRefundReviewView(model: model, trialPage: trialPage)
+                .id(model.refundSession)
+                .padding(.leading, trialPage ? 12 : 0)
+            if model.restoreInProgress {
+                HStack(spacing: 6) {
+                    LobsterActivityIndicator(color: .label).accessibilityHidden(true)
+                    Text(L10n.text("iap.restore.loading")).lobsterFont(.caption).foregroundColor(muted)
+                }
+                .frame(minHeight: 44)
+            } else if showsFooterManagement {
+                manageSubscriptionButton
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, trialPage ? 18 : 16)
         .padding(.top, 12)
-        .padding(.bottom, 2)
+        .padding(.bottom, trialPage ? 2 : 8)
         .frame(maxWidth: LobsterTheme.Metrics.contentWidth)
         .frame(maxWidth: .infinity)
-        .background(canvasBackground)
+        .background(trialPage ? TrialCampaignBackground.canvas : canvasBackground)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(LobsterTheme.Colors.separator)
-                .frame(height: 0.5)
-                .allowsHitTesting(false)
-                .accessibility(hidden: true)
+            if !trialPage {
+                Rectangle()
+                    .fill(LobsterTheme.Colors.separator)
+                    .frame(height: 0.5)
+                    .allowsHitTesting(false)
+                    .accessibility(hidden: true)
+            }
         }
     }
 
@@ -914,70 +1276,116 @@ import os.log
         .disabled(model.busy || model.refreshing)
     }
 
-    @ViewBuilder private var footerActions: some View {
-        if !showsFooterManagement {
-            restoreButton
-        } else if sizeCategory.isAccessibilityCategory {
-            VStack(spacing: 4) {
-                restoreButton
-                manageSubscriptionButton
-            }
-        } else {
-            HStack(spacing: 8) {
-                restoreButton
-                Rectangle()
-                    .fill(LobsterTheme.Colors.separator)
-                    .frame(width: 1, height: 11)
-                    .accessibilityHidden(true)
-                manageSubscriptionButton
-            }
-        }
-    }
-
     private var manageSubscriptionButton: some View {
-        footerButton(L10n.text("iap.conflict.manage_apple")) {
+        Button {
             if canManageConflictingSubscription {
                 AppAnalytics.record(.purchase, [.operation: "manage_subscription"])
             }
             openURL(IAPSubscriptionConflict.appleManagementURL)
-        }
-    }
-
-    private var restoreButton: some View {
-        footerButton(L10n.text(model.restoreInProgress ? "iap.restore.loading" : "iap.restore"),
-                     showsProgress: model.restoreInProgress, disabled: model.busy) {
-            guard !model.busy else { return }
-            IAPDiagnostics.record("renderer restore_tapped unresolved=\(model.hasUnresolvedPurchase)")
-            os_log("IAP restore tapped; source=checkout_footer", log: AppLog.renderer, type: .info)
-            model.restoreFromUserAction()
-        }
-    }
-
-    private func footerButton(_ title: String, showsProgress: Bool = false, disabled: Bool = false,
-                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if showsProgress {
-                    LobsterActivityIndicator(color: .label).accessibilityHidden(true)
-                }
-                Text(title)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(title))
+        } label: {
+            Text(L10n.text("iap.conflict.manage_apple"))
                 .lobsterFont(.caption)
-                .foregroundColor(disabled && !showsProgress ? LobsterTheme.Colors.tertiaryText : muted)
-                .padding(.horizontal, 8)
-                .frame(minWidth: 44, maxWidth: showsFooterManagement && !sizeCategory.isAccessibilityCategory ? nil : .infinity, minHeight: 44)
+                .foregroundColor(muted)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SubscriptionCheckoutButtonStyle())
-        .disabled(disabled)
     }
 
-    private var agreementRow: some View {
-        HStack(alignment: .center, spacing: 2) {
+    private var missingTrialConsent: String? {
+        hasAcceptedAgreement ? nil : L10n.text("trial.campaign.agreement_hint")
+    }
+
+    private var trialConsentDialog: some View {
+        GeometryReader { geometry in
+            let region = LobsterDuoLayout.focusedRegion(in: geometry, enabled: duo)
+            ZStack {
+                Color.black.opacity(0.6).ignoresSafeArea()
+                    .onTapGesture { showingTrialConsent = false }
+                    .accessibilityHidden(true)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Text(L10n.text("trial.campaign.consent_title"))
+                            .lobsterFont(.navigationTitle)
+                            .foregroundColor(titleInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 36)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .accessibilityAddTraits(.isHeader)
+                            .overlay(alignment: .trailing) {
+                                Button { showingTrialConsent = false } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundColor(muted)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(Text(L10n.text("common.close")))
+                                .padding(.trailing, -10)
+                            }
+                        agreementRow(trialPage: true, inDialog: true)
+                        AppleRefundReviewView(model: model, trialPage: true,
+                                              previewSelection: previewOnly ? $previewRefundSelection : nil)
+                            .id(model.refundSession)
+                        if showTrialConsentHint, let hint = missingTrialConsent {
+                            Text(hint).lobsterFont(.caption).foregroundColor(ink)
+                                .multilineTextAlignment(.center)
+                        }
+                        Button {
+                            if let hint = missingTrialConsent {
+                                showTrialConsentHint = true
+                                UIAccessibility.post(notification: .announcement, argument: hint)
+                                return
+                            }
+                            if previewOnly {
+                                showingTrialConsent = false
+                                showingTrialUnavailable = true
+                                return
+                            }
+                            guard showingTrialConsent, canReviewTrialConsent, canSubscribe else { return }
+                            showingTrialConsent = false
+                            performCheckout()
+                        } label: {
+                            Text(L10n.text("trial.campaign.continue"))
+                                .lobsterFont(.buttonLabel)
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(trialAction)
+                                .clipShape(Capsule())
+                                .overlay {
+                                    if colorScheme == .dark {
+                                        Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                                    }
+                                }
+                        }
+                        .buttonStyle(SubscriptionCheckoutButtonStyle())
+                        .disabled(!previewOnly && !canReviewTrialConsent)
+                        .padding(.top, 14)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
+                    .background(GeometryReader { content in
+                        Color.clear.onAppear { trialConsentHeight = content.size.height }
+                            .onChange(of: content.size.height) { trialConsentHeight = $0 }
+                    })
+                }
+                .frame(width: max(0, min(340, region.width - 40)),
+                       height: min(trialConsentHeight > 0 ? trialConsentHeight : 220, max(0, region.height - 40)))
+                .lobsterModalSurface(cornerRadius: 20)
+                .position(x: region.midX, y: region.midY)
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape) { showingTrialConsent = false }
+                .accessibilityIdentifier("trial.consent.dialog")
+            }
+        }
+    }
+
+    private func agreementRow(trialPage: Bool, inDialog: Bool = false) -> some View {
+        HStack(alignment: .center, spacing: trialPage ? 0 : 2) {
             Button {
                 LobsterHaptics.play(.selectionChanged)
                 hasAcceptedAgreement.toggle()
@@ -986,19 +1394,19 @@ import os.log
             } label: {
                 Image(systemName: hasAcceptedAgreement ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(hasAcceptedAgreement ? selectedBorder : LobsterTheme.Colors.tertiaryText)
-                    .frame(width: 40, height: 40)
+                    .foregroundColor(hasAcceptedAgreement ? (trialPage ? muted : selectedBorder) : LobsterTheme.Colors.tertiaryText)
+                    .frame(width: trialPage ? 44 : 40, height: trialPage ? 44 : 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
-            .padding(.leading, -6)
+            .padding(.leading, trialPage ? (inDialog ? -8 : 4) : -6)
             .accessibility(label: Text(L10n.text("purchase.agreement.accept")))
             .accessibility(value: Text(hasAcceptedAgreement
                 ? L10n.text("purchase.agreement.accepted")
                 : L10n.text("purchase.agreement.not_accepted")))
 
-            Text(subscriptionAgreementText)
-                .lobsterFont(.caption)
+            Text(subscriptionAgreementText(trialPage: trialPage, inDialog: inDialog))
+                .lobsterFont(size: trialPage && !inDialog ? 11.5 : LobsterTypography.caption.pointSize)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1012,8 +1420,8 @@ import os.log
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var subscriptionAgreementText: AttributedString {
-        var text = AttributedString(L10n.text("purchase.agreement.prefix") + " ")
+    private func subscriptionAgreementText(trialPage: Bool, inDialog: Bool) -> AttributedString {
+        var text = AttributedString(inDialog ? "" : L10n.text("purchase.agreement.prefix") + " ")
         text.foregroundColor = muted
         for (key, url) in [("purchase.agreement.title", agreementURL),
                            ("purchase.agreement.renewal_note", renewalURL)] {
@@ -1024,24 +1432,32 @@ import os.log
             }
             var link = AttributedString(L10n.text(key))
             link.link = url
-            link.foregroundColor = ink
-            link.font = LobsterTypography.badge.font(at: agreementFontSize)
+            link.foregroundColor = trialPage && !inDialog ? muted : ink
+            if !inDialog { link.font = LobsterTypography.badge.font(at: agreementFontSize) }
             link.underlineStyle = .single
             text += link
         }
         return text
     }
 
-    private var plans: [IAPOffer] { model.offers }
+    private var plans: [IAPOffer] {
+        guard let trialProductID else { return model.offers }
+        return model.offers.filter {
+            $0.id == trialProductID && (($0.offersStandardTrial && model.entitlements?.membership.active == false)
+                || ($0.isEmployee && model.isCurrentPlan($0.id)))
+        }
+    }
 
     private var selectedDisplayPrice: String {
-        selectedOffer?.store.displayPrice ?? "—"
+        selectedOffer?.displayPrice ?? "—"
     }
 
     private func reconcileSelection() {
         if !plans.contains(where: { $0.id == selectedPlanID }) {
             if !selectedPlanID.isEmpty { model.invalidateCheckoutPreparation() }
-            selectedPlanID = plans.first?.id ?? ""
+            let employeePlan = plans.first { $0.isEmployee && $0.purchasable && model.isCurrentPlan($0.id) }
+            let paidPlan = plans.first { $0.grantUpgrade && $0.purchasable }
+            selectedPlanID = employeePlan?.id ?? paidPlan?.id ?? plans.first?.id ?? ""
             hasAcceptedAgreement = false
             os_log("Purchase selection reconciled; offers=%{public}ld agreement_reset=true",
                    log: AppLog.renderer, type: .debug, model.offers.count)

@@ -19,7 +19,7 @@ function fixture(accepted = false) {
   const accountService = { sms: {}, browser: { cancel() {}, start() {} } };
   const state = new Map();
   let now = 100000;
-  const { LoginFlow, LoginMethod, Step } = runInNewContext(script + '\n;({ LoginFlow, LoginMethod, Step })', {analytics,
+  const { LoginFlow, LoginMethod, Step, WorkspaceStage } = runInNewContext(script + '\n;({ LoginFlow, LoginMethod, Step, WorkspaceStage })', {analytics,
     ViewPU: class {}, registerNamedRoute() {}, AppStorage: { get: key => state.get(key), setOrCreate:(key,value) => state.set(key,value) },
     installationAccepted:() => accepted, accessibility:{ isOpenTouchGuideSync:() => false, on() {}, off() {} },
     accountService, interfaceText, loginNumber, LoginCodeCooldowns,
@@ -34,11 +34,11 @@ function fixture(accepted = false) {
     }
     return instance;
   }
-  const fields = { step: Step.Phone, phone: '10000000000', code:'', error:'', agreed:true,
-    seconds:0, active:true, busy:false, sendingCode:false, challenge:undefined, previewFlow:false, methodsOpen:false, touchGuide:false, readMotionPreference() {},
+  const fields = { workspace:WorkspaceStage.Idle, teams:[], step: Step.Phone, phone: '10000000000', code:'', error:'', agreed:true,
+    seconds:0, active:true, busy:false, logoutPending:false, sendingCode:false, challenge:undefined, previewFlow:false, methodsOpen:false, touchGuide:false, readMotionPreference() {},
     employeeTarget:false, employeeConfirmation:'', loginLanguage:'zh-Hans', employeeWaiting:false, employeeFailed:false,
     challengeError:'', challengeNumber:'', cooldowns:new LoginCodeCooldowns(), prefix:'86', regionMenuOpen:false, timer:-1, getUIContext: () => ({ getHostContext: () => ({}) }) };
-  return { events:analytics.events, flow:component(LoginFlow, fields), page:component(LoginMethod, fields), accountService, Step, state, advance: ms => { now += ms; } };
+  return { events:analytics.events, flow:component(LoginFlow, fields), page:component(LoginMethod, fields), accountService, Step, WorkspaceStage, state, advance: ms => { now += ms; } };
 }
 
 test('new login starts unchecked regardless of installation consent and clears consent when leaving', () => {
@@ -130,6 +130,15 @@ test('upstream challenge keeps its origin on cancel or system Back and has indep
     assert.equal(page.step, origin);
     assert.equal(page.challenge, undefined);
   }
+});
+
+test('Back stays on the login page while local logout is pending', () => {
+  const {page, Step} = fixture();
+  page.step = Step.Method;
+  page.logoutPending = true;
+  assert.equal(page.onBackPress(),true);
+  page.logoutPending = false;
+  assert.equal(page.onBackPress(),false);
 });
 
 test('Back closes overlays before leaving pages and clears errors between forms', () => {
@@ -290,4 +299,42 @@ test('phone field replacement validates the whole selection, including formatted
   view.end = 8;
   assert.equal(view.insertion('138 0013 8000',0),'13800138000');
   assert.equal(view.insertion('138 0013 8000 1',0),undefined);
+});
+
+test('SMS login auto-selects a personal-only account before navigating', async () => {
+  const {flow,accountService} = fixture();
+  const steps = [];
+  accountService.sms.verifyCode = async () => {};
+  accountService.workspaces = {
+    discover: async () => [],
+    select: async id => steps.push(id)
+  };
+  flow.onSuccess = () => steps.push('home');
+  await flow.verify('000000');
+  assert.deepEqual(steps,[undefined,'home']);
+});
+
+test('workspace selection blocks duplicate taps and retries discovery after an expired code', async () => {
+  const {flow,accountService,WorkspaceStage} = fixture();
+  let lookups = 0;
+  const entered = [];
+  accountService.sms.verifyCode = async () => {};
+  accountService.workspaces = {
+    discover: async () => { lookups++; return [{id:'42',name:'QA',administrator:false}]; },
+    select: async id => {
+      entered.push(id);
+      if (lookups === 1) throw new Error('expired');
+    }
+  };
+  flow.onSuccess = () => entered.push('home');
+  await flow.verify('000000');
+  assert.equal(flow.workspace,WorkspaceStage.Choosing);
+  assert.equal(flow.busy,true);
+  assert.deepEqual(entered,[]);
+  await Promise.all([flow.enterWorkspace('42'),flow.enterWorkspace('42')]);
+  assert.equal(flow.workspace,WorkspaceStage.Failed);
+  await flow.discoverWorkspaces();
+  await flow.enterWorkspace();
+  assert.equal(lookups,2);
+  assert.deepEqual(entered,['42',undefined,'home']);
 });

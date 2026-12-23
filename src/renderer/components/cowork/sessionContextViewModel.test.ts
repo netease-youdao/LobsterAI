@@ -123,8 +123,12 @@ describe('DSH-style footer telemetry bar and centered footer row', () => {
     expect(detailedHtml).toContain('data-session-telemetry-bar="true"');
     expect(detailedHtml).toContain('data-telemetry-density="detailed"');
     expect(detailedHtml).toContain('data-telemetry-live="true"');
-    expect(detailedHtml).toContain('2 轮 3 步 · 103 tok/s');
-    expect(detailedHtml).toContain('92k tok · 缓存命中 98%');
+    expect(detailedHtml).toContain('data-telemetry-separator="true"');
+    expect(detailedHtml).toContain('<span>2 轮 3 步</span>');
+    expect(detailedHtml).toContain('<span>103 tok/s</span>');
+    expect(detailedHtml).toContain('<span>92k tok</span>');
+    expect(detailedHtml).toContain('<span>缓存命中 98%</span>');
+    expect(detailedHtml).toContain('text-secondary hover:bg-surface-raised hover:text-foreground');
     expect(detailedHtml).toContain('aria-haspopup="dialog"');
     expect(detailedHtml).toContain('animate-pulse');
     expect(detailedHtml).not.toContain('data-telemetry-metric="context"');
@@ -212,9 +216,12 @@ describe('DSH-style footer telemetry bar and centered footer row', () => {
     );
     expect(withTelemetry).toContain('data-session-footer-row="true"');
     expect(withTelemetry).toContain('data-session-footer-divider="true"');
-    expect(withTelemetry).toContain(disclaimer);
-    expect(withTelemetry).toContain('2 轮 3 步 · 103 tok/s');
-    expect(withTelemetry).toContain('92k tok · 缓存命中 98%');
+    expect(withTelemetry).toContain('bg-foreground/15');
+    expect(withTelemetry).toContain(`text-secondary/85">${disclaimer}</span>`);
+    expect(withTelemetry).toContain('<span>2 轮 3 步</span>');
+    expect(withTelemetry).toContain('<span>103 tok/s</span>');
+    expect(withTelemetry).toContain('<span>92k tok</span>');
+    expect(withTelemetry).toContain('<span>缓存命中 98%</span>');
     expect(withTelemetry).not.toContain('animate-pulse');
 
     const withoutTelemetry = renderToStaticMarkup(

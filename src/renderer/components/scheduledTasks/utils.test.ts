@@ -140,6 +140,11 @@ describe('conversationOptionMatchesValue', () => {
     ).toBe(true);
   });
 
+  test('matches QQ group targets with preserved group: prefix', () => {
+    expect(conversationOptionMatchesValue('qqbot', 'group:QQ_GROUP_OPENID', 'group:QQ_GROUP_OPENID')).toBe(true);
+    expect(conversationOptionMatchesValue('qqbot', 'qq-1:group:qq_group_openid', 'group:QQ_GROUP_OPENID')).toBe(true);
+  });
+
   test('rejects different peers and empty values', () => {
     expect(
       conversationOptionMatchesValue('openclaw-weixin', conversationId, 'someone-else@im.wechat'),
@@ -171,6 +176,14 @@ describe('channelOptionMatchesSelection', () => {
     expect(channelOptionMatchesSelection(option, option.value, '12345678')).toBe(true);
     expect(channelOptionMatchesSelection(option, option.value, '12345678-other')).toBe(false);
     expect(channelOptionMatchesSelection({ ...option, filterAccountId: option.accountId }, option.value, '12345678')).toBe(false);
+  });
+
+  test('matches non-POPO multi-instance channels by full instanceId or unambiguous filterAccountId', () => {
+    const option = { value: 'feishu', label: 'Bot A', accountId: '5ba0851a-full-uuid', filterAccountId: '5ba0851a' };
+    expect(channelOptionMatchesSelection(option, 'feishu', '5ba0851a-full-uuid')).toBe(true);
+    expect(channelOptionMatchesSelection(option, 'feishu', '5ba0851a')).toBe(true);
+    expect(channelOptionMatchesSelection(option, 'feishu', '5ba0851a-other')).toBe(false);
+    expect(channelOptionMatchesSelection({ ...option, filterAccountId: option.accountId }, 'feishu', '5ba0851a')).toBe(false);
   });
 });
 

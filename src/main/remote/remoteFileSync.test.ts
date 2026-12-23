@@ -11,6 +11,7 @@ import * as XLSX from 'xlsx';
 import {
   RemoteCapability,
   type RemoteOwner,
+  RemoteRunStatus,
   RemoteSyncFileIssueKind,
   RemoteSyncFileIssueReason,
   RemoteSyncFileIssueStatus,
@@ -1247,10 +1248,251 @@ describe('artifact delivery across transport reconnections', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5);
     try { f.store.updateRun('s', 'succeeded'); } finally { clock.mockRestore(); }
   }
-  function card(f: ReturnType<typeof fixture>) {
-    const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
+  function card(f: ReturnType<typeof fixture>, messageId = 'm1') {
+    const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === messageId);
     return message?.payload.message.blocks.find((block: { type: string }) => block.type === 'artifact');
   }
+
+  it.each([
+    { summary: true, reconnect: false, earlierLink: false },
+    { summary: false, reconnect: true, earlierLink: false },
+    { summary: true, reconnect: true, earlierLink: true },
+  ])('publishes a completed write at manual stop (summary=$summary, reconnect=$reconnect, earlierLink=$earlierLink)', async ({ summary, reconnect, earlierLink }) => {
+    const f = fixture(false, true, 'report.md', 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec("UPDATE library_artifact_sessions SET relation_kind='referenced'");
+    await f.tick();
+    await f.prepareDelivery();
+    const content = 'finished before approval';
+    fs.writeFileSync(f.source, content);
+    const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,'',?,1,?)");
+    const meta = { remoteRunId: 'run1', toolUseId: 'w' };
+    f.store.transaction(() => {
+      insert.run('call', DesktopDeliveryTool.Call, JSON.stringify({ ...meta, toolName: 'write', toolInput: { file_path: 'report.md', content } }), 2);
+      insert.run('result', DesktopDeliveryTool.Result, JSON.stringify({ ...meta, isFinal: true }), 3);
+      if (earlierLink) f.db.exec("UPDATE cowork_messages SET content='[plan](plan.md)',sequence=1 WHERE id='m1'");
+      else if (summary) f.db.exec("UPDATE cowork_messages SET content='[report](report.md)',sequence=4 WHERE id='m1'");
+      else f.db.exec("DELETE FROM cowork_messages WHERE id='m1'");
+      f.store.updateRun('s', RemoteRunStatus.WaitingLocal);
+      f.store.updateRun('s', RemoteRunStatus.Cancelling);
+      insert.run('dismissed', DesktopDeliveryTool.Result, JSON.stringify({ remoteRunId: 'run1', toolUseId: 'approval', isFinal: true, isCancelled: true }), 5);
+    });
+    f.store.updateRun('s', RemoteRunStatus.Cancelled);
+    if (reconnect) f.reconnect();
+    await f.tick();
+    await f.tick();
+    expect(f.store.run('s')?.status).toBe(RemoteRunStatus.Cancelled);
+    expect(f.bytes.get('asset1')?.toString()).toBe(content);
+    expect(f.uploads.size).toBe(1);
+    const messageId = summary ? 'm1' : 'result';
+    const expected = { availability: 'ready', referenceMode: 'latest', assetId: 'asset1' };
+    expect(card(f, messageId)).toMatchObject(expected);
+    const revision = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id=?")
+      .pluck().get(messageId);
+    const live = projectLiveMessage(f.db, {
+      database: '', localId: 's', sessionId: f.store.sync('s')!.session_id, deviceId: 'pc', owner,
+      objectId: messageId, revision: String(revision), environment: 'https://example.invalid',
+    });
+    expect(live?.payload.blocks.filter((block: { type: string }) => block.type === 'artifact'))
+      .toEqual([
+        expect.objectContaining(expected),
+        ...(earlierLink ? [expect.objectContaining({ name: 'plan.md', availability: 'desktop_only' })] : []),
+      ]);
+  });
+
+  it.each([
+    { cancelled: true, bytes: 'complete' },
+    { cancelled: false, bytes: 'partial' },
+    { cancelled: true, bytes: 'partial' },
+  ])('rejects a cancelled write or mismatched bytes on manual stop ($cancelled, $bytes)', async ({ cancelled, bytes }) => {
+    const f = fixture(false, true);
+    f.db.exec("UPDATE library_artifact_sessions SET relation_kind='referenced'");
+    await f.tick();
+    await f.prepareDelivery();
+    fs.writeFileSync(f.source, bytes);
+    const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,'',?,1,?)");
+    const meta = { remoteRunId: 'run1', toolUseId: 'w' };
+    f.store.transaction(() => {
+      // A separate command may finish successfully while the selected file is still being written.
+      insert.run('other-call', DesktopDeliveryTool.Call, JSON.stringify({
+        remoteRunId: 'run1', toolUseId: 'other', toolName: DesktopDeliveryTool.Exec, toolInput: { command: 'pwd' },
+      }), 0);
+      insert.run('other-result', DesktopDeliveryTool.Result, JSON.stringify({
+        remoteRunId: 'run1', toolUseId: 'other', isFinal: true, toolResultDetails: { exitCode: 0 },
+      }), 1);
+      insert.run('call', DesktopDeliveryTool.Call, JSON.stringify({ ...meta, toolName: 'write', toolInput: { file_path: f.source, content: 'complete' } }), 2);
+      insert.run('result', DesktopDeliveryTool.Result, JSON.stringify({ ...meta, isFinal: true, isCancelled: cancelled }), 3);
+      f.db.exec("UPDATE cowork_messages SET content='[report](report.md)',sequence=4 WHERE id='m1'");
+      f.store.updateRun('s', RemoteRunStatus.Cancelling);
+    });
+    f.store.updateRun('s', RemoteRunStatus.Cancelled);
+    await f.tick();
+    await f.tick();
+    expect(f.uploads.size).toBe(0);
+  });
+
+  it('keeps a partial file local when the library already indexed it before manual stop', async () => {
+    const f = fixture(false, true);
+    await f.tick();
+    await f.prepareDelivery();
+    fs.writeFileSync(f.source, 'partial');
+    f.store.transaction(() => {
+      f.db.exec("UPDATE library_artifact_sessions SET relation_kind='modified'");
+      f.db.exec("UPDATE cowork_messages SET content='[report](report.md)',sequence=4 WHERE id='m1'");
+      f.store.updateRun('s', RemoteRunStatus.Cancelling);
+    });
+    f.store.updateRun('s', RemoteRunStatus.Cancelled);
+    await f.tick();
+    await f.tick();
+    expect(f.uploads.size).toBe(0);
+    expect(f.jobs().flatMap(job => job.queue)).toEqual([]);
+  });
+
+  it.each(['index.html', 'report.md'])('syncs only the completed nested %s after a manual stop and edit', async name => {
+    const f = fixture(false, true, name, 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT');
+    await f.tick();
+    await f.prepareDelivery();
+    const folder = path.join(path.dirname(f.source), 'output');
+    fs.mkdirSync(folder);
+    const file = path.join(folder, name);
+    fs.writeFileSync(file, 'partial');
+    f.store.transaction(() => {
+      f.db.prepare('UPDATE library_local_artifacts SET file_path=?,path_key=?').run(file, file);
+      f.db.exec("UPDATE library_artifact_sessions SET relation_kind='modified'");
+      f.store.updateRun('s', RemoteRunStatus.Cancelling);
+    });
+    f.store.updateRun('s', RemoteRunStatus.Cancelled);
+    await f.tick();
+    expect(f.uploads.size).toBe(0);
+
+    f.store.beginRun('s', 'run2');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await f.prepareDelivery();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    fs.writeFileSync(file, 'complete');
+    const meta = { remoteRunId: 'run2', toolUseId: 'finish' };
+    const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,?,?,1,?)");
+    f.store.transaction(() => {
+      insert.run('call', 'tool_use', '', JSON.stringify({ ...meta, toolName: 'edit',
+        toolInput: { file_path: file, old_string: 'partial', new_string: 'complete' } }), 2);
+      insert.run('result', 'tool_result', '', JSON.stringify({ ...meta, isFinal: true }), 3);
+      insert.run('m2', 'assistant', '[open](output/' + name + ')', JSON.stringify({ remoteRunId: 'run2' }), 4);
+    });
+    f.store.updateRun('s', RemoteRunStatus.Succeeded);
+    await f.tick();
+    await f.tick();
+    expect(card(f, 'm2')).toMatchObject({ name, availability: 'ready', artifactVersion: '1' });
+    expect(f.uploads.size).toBe(1);
+    expect(f.bytes.get('asset1')?.toString()).toBe('complete');
+  });
+
+  it('reuses an already synced file linked while waiting for approval at manual stop', async () => {
+    const f = await prepared('report.md');
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT');
+    complete(f);
+    await f.tick();
+    await f.tick();
+    expect(card(f)).toMatchObject({ availability: 'ready', assetId: 'asset1' });
+    f.store.beginRun('s', 'run2');
+    await f.prepareDelivery();
+    f.store.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_messages VALUES('m2','s','assistant','[report](report.md)',?,1,4)")
+        .run(JSON.stringify({ remoteRunId: 'run2' }));
+      f.store.updateRun('s', RemoteRunStatus.WaitingLocal);
+      f.store.put('desktopStop:s', { runId: 'run2' });
+      f.store.updateRun('s', RemoteRunStatus.Cancelled);
+      f.store.remove('desktopStop:s');
+    });
+    await f.tick();
+    await f.tick();
+    expect(f.uploads.size).toBe(1);
+    expect(card(f, 'm2')).toMatchObject({ availability: 'ready', assetId: 'asset1' });
+  });
+
+  it.each(['valid', 'replaced', 'wrong digest', 'confirmation'] as const)(
+    'rechecks an interrupted write in a large directory on continuation (%s)', async scenario => {
+      const f = fixture(false, true, 'report.pdf', 4194304, undefined, { phone: true, mobileSession: true });
+      f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+      for (let i = 0; i < 257; i++) fs.writeFileSync(path.join(path.dirname(f.source), String(i)), '');
+      await f.tick();
+      await f.prepareDelivery();
+      fs.writeFileSync(f.source, 'updated');
+      const stat = fs.statSync(f.source);
+      const ledger = new RemoteDeliveryLedger(f.db);
+      const confirm = scenario === 'confirmation';
+      ledger.record({
+        receiptId: 'receipt', sessionId: 's', runId: 'run1', callId: 'edit', ownerHash: payloadHash(owner),
+        origin: LocalDispatchOrigin.Mobile, filePath: f.source, sizeBytes: stat.size,
+        fileIdentity: [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':'),
+        sha256: createHash('sha256').update(scenario === 'wrong digest' ? 'draft' : 'updated').digest('hex'),
+        sourceKind: confirm ? DeliveryReceiptSource.DeliverTool : DeliveryReceiptSource.HookEdit,
+        syncEligibility: confirm ? DeliverySyncEligibility.NeedsConfirmation : DeliverySyncEligibility.Eligible,
+      });
+      f.store.updateRun('s', RemoteRunStatus.Interrupted);
+      await f.tick();
+      expect(ledger.listForRun('s', 'run1', payloadHash(owner))).toEqual([]);
+      if (scenario === 'replaced') {
+        fs.renameSync(f.source, f.source + '.bak');
+        fs.writeFileSync(f.source, 'updated');
+      }
+      for (const turn of [2, 3]) {
+        const runId = 'run' + turn;
+        f.store.beginRun('s', runId);
+        f.store.prepareLocalDispatch('s', { prompt: 'continue' });
+        f.store.markRunDispatched('s');
+        await f.prepareDelivery();
+        f.store.transaction(() => {
+          f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s','assistant','[open](report.pdf)',?,1,?)")
+            .run('m' + turn, JSON.stringify({ remoteRunId: runId }), turn);
+        });
+        f.store.updateRun('s', RemoteRunStatus.Succeeded);
+        await f.tick();
+        await f.tick();
+        expect(f.uploads.size).toBe(scenario === 'valid' ? 1 : 0);
+        if (scenario === 'valid') expect(card(f, 'm' + turn)).toMatchObject({ availability: 'ready', assetId: 'asset1' });
+      }
+    });
+
+  it.each(['xinjiang-travel.html', 'report.md'])('delivers %s after a stop, a follow-up link and an edit', async name => {
+    const f = fixture(false, true, name, 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+    fs.unlinkSync(f.source);
+    await f.tick();
+    await f.prepareDelivery();
+    const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,?,?,1,?)");
+    const change = (runId: string, toolName: string, content: string, seq: number) => {
+      const meta = { remoteRunId: runId, toolUseId: runId };
+      insert.run('call-' + runId, 'tool_use', '', JSON.stringify({ ...meta, toolName, toolInput: { file_path: name, content } }), seq);
+      fs.writeFileSync(f.source, content);
+      insert.run('result-' + runId, 'tool_result', '', JSON.stringify({ ...meta, isFinal: true }), seq + 1);
+    };
+    f.store.transaction(() => change('run1', 'write', 'original', 2));
+    f.store.updateRun('s', RemoteRunStatus.Cancelled);
+    await f.tick();
+    expect(f.uploads.size).toBe(0);
+
+    for (const turn of [2, 3, 4]) {
+      const runId = 'run' + turn;
+      f.store.beginRun('s', runId);
+      await f.prepareDelivery();
+      f.store.transaction(() => {
+        if (turn === 4) change(runId, 'edit', 'revised', turn * 3);
+        insert.run('m' + turn, 'assistant', '[open](' + name + ')', JSON.stringify({ remoteRunId: runId }), turn * 3 + 2);
+      });
+      f.store.updateRun('s', RemoteRunStatus.Succeeded);
+      // Each previous latest reference is pinned in its own cycle before publishing the edit.
+      for (let cycle = 0; cycle < 5; cycle++) {
+        await f.tick();
+        if (card(f, 'm' + turn)?.availability === 'ready') break;
+      }
+      const version = turn === 4 ? '2' : '1';
+      expect(card(f, 'm' + turn)).toMatchObject({ name, availability: 'ready', artifactVersion: version });
+      expect(f.uploads.size).toBe(Number(version));
+    }
+    expect(f.bytes.get('asset1')?.toString()).toBe('original');
+    expect(f.bytes.get('asset2')?.toString()).toBe('revised');
+    expect(card(f, 'm2')).toMatchObject({ referenceMode: 'pinned', artifactVersion: '1' });
+  });
 
   it.each(['汇报.pptx', '海报.png'])('publishes the nested generated file %s and replaces its desktop-only card', async name => {
     const f = await prepared(name);
@@ -1954,7 +2196,7 @@ describe('desktop file delivery stays scoped to the current turn', () => {
     wrongOriginOwner?: boolean; cloudOff?: boolean; script?: boolean;
     alreadyExists?: boolean; fakeDigest?: boolean; late?: boolean; omitLive?: boolean; count?: number;
     reconnect?: boolean; followUp?: boolean; afterWrite?: 'mutate' | 'link' | 'revoke' | 'edit-call' | 'other-task' | 'long';
-    partBytes?: number; failed?: boolean; unselected?: boolean } = {}) {
+    partBytes?: number; failed?: boolean; unselected?: boolean; manualStop?: boolean } = {}) {
     const f = fixture(false, true, 'final.pptx', options.partBytes ?? 4194304, undefined,
       { phone: !!options.phone, mobileSession: !!options.mobileSession, origin: options.origin });
     const { db, store, source } = f;
@@ -2004,7 +2246,10 @@ describe('desktop file delivery stays scoped to the current turn', () => {
       db.prepare("UPDATE cowork_messages SET content=?,sequence=200 WHERE id='m1'").run(options.unselected ? 'done' : '[slides](./final.pptx)');
     });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10);
-    try { store.updateRun('s', 'succeeded'); } finally { clock.mockRestore(); }
+    try {
+      if (options.manualStop) store.updateRun('s', RemoteRunStatus.Cancelling);
+      store.updateRun('s', options.manualStop ? RemoteRunStatus.Cancelled : RemoteRunStatus.Succeeded);
+    } finally { clock.mockRestore(); }
     if (options.followUp) { store.beginRun('s', 'run2', 'phone-cmd'); store.markRunDispatched('s'); }
     if (options.reconnect) f.reconnect();
     await f.tick(); await f.tick();
@@ -2013,7 +2258,8 @@ describe('desktop file delivery stays scoped to the current turn', () => {
     return { f, bytes };
   }
 
-  it.each([{ late: true }, { mobileSession: true }, { count: 256 }, { script: true }, { count: 10000 },
+  it.each([{ manualStop: true, count: 10 }, { manualStop: true, phone: true, reconnect: true, followUp: true },
+    { late: true }, { mobileSession: true }, { count: 256 }, { script: true }, { count: 10000 },
     { reconnect: true }, { followUp: true }, { afterWrite: 'long' as const }, { phone: true },
     { phone: true, mobileSession: true }, { phone: true, mobileSession: true, late: true }, { phone: true, script: true },
     { phone: true, count: 256 }, { phone: true, count: 10000 }, { phone: true, reconnect: true }, { phone: true, followUp: true }])(
@@ -2024,7 +2270,8 @@ describe('desktop file delivery stays scoped to the current turn', () => {
       expect(f.jobs()[0].completedPublications).toHaveLength(1);
       expect(f.jobs()[0].references.m1.runId).toBe('run1');
     });
-  it.each([{ phone: true, origin: null }, { phone: true, origin: LocalDispatchOrigin.Im },
+  it.each([{ manualStop: true, count: 10, afterWrite: 'mutate' as const }, { manualStop: true, count: 10, failed: true },
+    { phone: true, origin: null }, { phone: true, origin: LocalDispatchOrigin.Im },
     { phone: true, origin: LocalDispatchOrigin.Cron }, { phone: true, origin: LocalDispatchOrigin.Unknown },
     { phone: true, wrongOriginOwner: true }, { alreadyExists: true }, { cloudOff: true },
     { omitLive: true }, { fakeDigest: true }, { afterWrite: 'mutate' as const }, { afterWrite: 'link' as const },
@@ -2277,6 +2524,12 @@ describe('desktop file delivery stays scoped to the current turn', () => {
         syncEligibility: DeliverySyncEligibility.Eligible,
       });
       f.store.transaction(() => {
+        // The edit receipt seals the final version, superseding the initial write.
+        const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,'',?,1,?)");
+        const meta = { remoteRunId: 'run1', toolUseId: 'draft' };
+        insert.run('draft-call', 'tool_use', JSON.stringify({ ...meta, toolName: 'write',
+          toolInput: { file_path: f.source, content: 'draft' } }), 2);
+        insert.run('draft-result', 'tool_result', JSON.stringify({ ...meta, isFinal: true }), 3);
         f.db.prepare("UPDATE cowork_messages SET content='[deck](./existing.pptx)',sequence=10 WHERE id='m1'").run();
       });
       await new Promise(resolve => setTimeout(resolve, 20));

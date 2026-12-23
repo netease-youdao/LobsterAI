@@ -16,6 +16,8 @@ export interface ClientBanner {
   displayFrequency?: string;
   /** Desktop launch-modal width in CSS px, configured per banner in Admin; absent means the default width. */
   modalWidth?: number | null;
+  /** Optional prompt prefilled into the New Task composer when linkUrl targets lobsterai://view/cowork. */
+  prefillPrompt?: string | null;
   minClientVersion?: string | null;
   onlineAt?: string;
   offlineAt?: string;

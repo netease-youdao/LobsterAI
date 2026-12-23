@@ -987,9 +987,9 @@ final class RemoteDevicesViewModel: ObservableObject {
             || confirmedDisconnections[device.deviceId] != nil
     }
 
-    var deviceListItems: [RemoteDeviceListItem] {
+    func deviceListItems(activeDeviceID: String?) -> [RemoteDeviceListItem] {
         RemoteDeviceListItem.ordered(devices.map { device in
-            RemoteDeviceListItem(device: device, state: presentationState(for: device))
+            RemoteDeviceListItem(device: device, state: presentationState(for: device), activeDeviceID: activeDeviceID)
         })
     }
 
@@ -1406,14 +1406,14 @@ struct RemoteDevicesView: View {
             }
             .padding(.horizontal, 2)
 
-            ForEach(viewModel.deviceListItems) { item in
+            ForEach(viewModel.deviceListItems(activeDeviceID: activeDeviceID)) { item in
                 let device = item.device
                 RemoteDeviceRow(
                     device: device,
                     state: item.state,
                     connection: viewModel.connection(for: device),
                     isConnectionRemoved: viewModel.isConnectionRemoved(for: device),
-                    isSelected: isActiveDevice(device),
+                    isSelected: item.isActive,
                     isBusy: viewModel.busyDeviceIds.contains(device.deviceId),
                     isRefreshing: viewModel.isLoading,
                     isRefreshDisabled: !connectivity.isAvailable || viewModel.isLoading || viewModel.isRefreshThrottled,
@@ -1445,12 +1445,9 @@ struct RemoteDevicesView: View {
         }
     }
 
-    private func isActiveDevice(_ device: RemoteDesktopDevice) -> Bool {
-        guard device.hasReadAccess else { return false }
-        if onUseDevice != nil {
-            return !isCloudMode && device.deviceId == activeComputerDeviceID
-        }
-        return device.deviceId == viewModel.selectedDeviceId
+    private var activeDeviceID: String? {
+        guard onUseDevice != nil else { return viewModel.selectedDeviceId }
+        return isCloudMode ? nil : activeComputerDeviceID
     }
 
     private var onlineSlotCount: Int {

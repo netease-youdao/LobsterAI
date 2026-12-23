@@ -46,10 +46,10 @@ internal object RemoteUnreadNotifications {
             }
             else {
                 channels(context)
-                val channel = if (Build.VERSION.SDK_INT >= 26) systemManager.getNotificationChannel(UNREAD_CHANNEL) else null
+                val channel = manager.getNotificationChannelCompat(UNREAD_CHANNEL)
                 val enabled = manager.areNotificationsEnabled()
                 record(BadgeDiagnostic.Event.NOTIFICATION_PERMISSION, enabled, channel?.importance, channel?.canShowBadge())
-                if (!enabled || channel?.importance == NotificationManager.IMPORTANCE_NONE) {
+                if (!enabled || channel?.importance == NotificationManagerCompat.IMPORTANCE_NONE) {
                     manager.cancel(UNREAD_ID)
                     record(BadgeDiagnostic.Event.NOTIFICATION_BLOCKED)
                     Log.i("LobsterRenderer", "icon_badge count=$count result=notifications_disabled")

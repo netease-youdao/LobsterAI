@@ -1,10 +1,16 @@
-import type { CoworkStagedAttachmentInput } from '../attachments/types';
+import type { CoworkStagedAttachmentInput, DshImageAttachmentRef } from '../attachments/types';
 import type { KitReference, ResolvedKitCapabilities } from '../kit/constants';
 import type { MediaSelection } from '../media/defaultPolicy';
 import type { CoworkBrowserAnnotationMessageBatch } from './browserAnnotations';
 import type { CoworkImageAttachmentPayload } from './imageAttachments';
 import type { CoworkCollaborationMode } from './planMode';
 import type { CoworkSelectedTextSnippet } from './selectedText';
+
+export interface RecoveredSteer {
+  id: string;
+  text: string;
+  attachments: { name: string; image?: DshImageAttachmentRef }[];
+}
 
 export const CoworkSteerStatus = {
   Pending: 'pending',

@@ -181,6 +181,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
@@ -216,7 +217,7 @@ private val LocalCompactActivityRows = androidx.compose.runtime.staticCompositio
 class MainActivity : AdaptiveOrientationActivity() {
     private val accountClosureModel: AccountClosureModel by viewModels()
     private val accountClosure get() = accountClosureModel.state
-    private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL }
+    private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_TRIAL, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL, SCHEDULES }
     private data class LegalDocument(val title: String, val url: String, val returnScreen: Screen)
     private data class HomeAttachment(val id: String, val label: String, val isImage: Boolean,
         val uri: Uri? = null, val previewBitmap: Bitmap? = null, val temporary: Boolean = false,
@@ -295,7 +296,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             set(destination) {
                 val value = if (requiresLogin && destination !in setOf(Screen.LOGIN_METHOD, Screen.LOGIN_PHONE,
                         Screen.LOGIN_CODE, Screen.LEGAL_DOCUMENT, Screen.ACCOUNT_CLOSURE)) Screen.LOGIN_METHOD
-                    else if (destination == Screen.PROFILE_PURCHASE && !BuildConfig.SUBSCRIPTIONS_ENABLED) Screen.PROFILE
+                    else if ((destination == Screen.PROFILE_PURCHASE || destination == Screen.PROFILE_TRIAL) && !BuildConfig.SUBSCRIPTIONS_ENABLED) Screen.PROFILE
                     else destination
                 if (state.value != value) {
                     mediaPermissionNotice = null
@@ -359,11 +360,28 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var historyCloud by mutableStateOf(false)
     private var cloudOrigin by mutableStateOf(Screen.HOME)
     private var draft by mutableStateOf("")
+    private var scheduleAfterLogin = false
     private var cloudDraft by mutableStateOf("")
+    private var cloudReply by mutableStateOf("")
+    private val scheduleTagged get() = screen == Screen.HOME && workspace?.cloud == true && workspace?.scheduleDraft != null
     private var composerDraft: String
-        get() = if (inCloud) cloudDraft else draft
-        set(value) { if (inCloud) cloudDraft = value else draft = value }
-    private val cloudFiles = mutableStateListOf<HomeAttachment>()
+        get() = when {
+            !inCloud -> draft
+            screen == Screen.CLOUD_DETAIL -> cloudReply
+            scheduleTagged -> workspace?.scheduleDraft.orEmpty()
+            else -> cloudDraft
+        }
+        set(value) {
+            when {
+                !inCloud -> draft = value
+                screen == Screen.CLOUD_DETAIL -> cloudReply = value
+                scheduleTagged -> workspace?.scheduleDraft = value
+                else -> cloudDraft = value
+            }
+        }
+    private val cloudHomeFiles = mutableStateListOf<HomeAttachment>()
+    private val cloudReplyFiles = mutableStateListOf<HomeAttachment>()
+    private val cloudFiles get() = if (screen == Screen.CLOUD_DETAIL) cloudReplyFiles else cloudHomeFiles
     private var cloudFileGeneration by mutableIntStateOf(0)
     private var cloudFileChecks by mutableIntStateOf(0)
     private val fileCheckLock = kotlinx.coroutines.sync.Mutex()
@@ -384,14 +402,20 @@ class MainActivity : AdaptiveOrientationActivity() {
         val ids = ws.discardUploads()
         if (ids.isNotEmpty()) lifecycleScope.launch { ws.abort(ids) }
     }
-    private fun resetCloudInput() {
+    private fun resetCloudInput(clearHome: Boolean = true) {
         discardCloudUploads()
         workspace?.rejection = null
         cloudFileGeneration++
-        cloudDraft = ""
+        cloudReply = ""
         workspace?.followSkills = emptySet()
-        cloudFiles.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
-        cloudFiles.clear()
+        cloudReplyFiles.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
+        cloudReplyFiles.clear()
+        if (clearHome) {
+            workspace?.scheduleDraft = null
+            cloudDraft = ""
+            cloudHomeFiles.filter { it.temporary }.forEach { it.uri?.let(::deleteTemporaryAttachment) }
+            cloudHomeFiles.clear()
+        }
         if (inCloud) cancelVoiceInput()
     }
     private fun cloudHistoryAction(operation: String, page: String) =
@@ -400,7 +424,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @JvmOverloads
     private fun openCloudTask(id: String, origin: Screen, entry: String? = null) {
         val ws = workspace ?: return
-        if (id != ws.taskId || screen != Screen.CLOUD_DETAIL) resetCloudInput()
+        if (id != ws.taskId || screen != Screen.CLOUD_DETAIL) resetCloudInput(clearHome = false)
         if (entry != null && (id != ws.taskId || screen != Screen.CLOUD_DETAIL || origin != cloudOrigin))
             recordNavigation("cloud_conversation", entry)
         ws.open(id)
@@ -421,6 +445,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var pendingCameraDestination: String? = null
     private var selectedRecommendation by mutableStateOf<HomeCapability?>(null)
     private var timer: CountDownTimer? = null
+    private var workspaceStage by mutableStateOf<WorkspaceStage?>(null)
+    private var workspaceOffer by mutableStateOf<WorkspaceOffer?>(null)
+    private var workspaceChoice: ((Long?) -> Unit)? = null
+    private var signingOut by mutableStateOf(false)
     private var showLogoutConfirmation by mutableStateOf(false)
     private var showLeaveConfirmation by mutableStateOf(false)
     // Login enables same-account synchronization, matching the iOS bootstrap.
@@ -864,7 +892,10 @@ class MainActivity : AdaptiveOrientationActivity() {
             else runCatching {
                 val session = LoginGateway.currentSession(this)
                 // Refresh nickname/phone on every restore; the encrypted store may predate these fields.
-                accounts.save(session.identity)
+                val identity = session.identity
+                val owner = com.youdao.lobsterai.auth.accountOwnerId(identity.accountId, identity.ydUserId, identity.browserOrigin)
+                require(it.accountOwner == owner)
+                accounts.save(identity, it.enterpriseId)
             }.getOrNull()
         }
         if (user == null) {
@@ -902,9 +933,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                 else -> Screen.HOME
             }
             screen = runCatching { Screen.valueOf(state.getString("screen") ?: "HOME") }.getOrDefault(Screen.HOME)
-            if (screen in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK, Screen.PROFILE_ABOUT) && user == null) screen = Screen.HOME
+            if (screen in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK, Screen.PROFILE_ABOUT) && user == null) screen = Screen.HOME
             if (screen == Screen.ACCOUNT_CLOSURE && accountClosure.owner == null) screen = if (user == null) Screen.HOME else Screen.PROFILE
-            if (screen in setOf(Screen.DEVICES, Screen.SESSIONS, Screen.SESSION_DETAIL, Screen.CLOUD_DETAIL)) screen = Screen.HOME
+            if (screen in setOf(Screen.DEVICES, Screen.SESSIONS, Screen.SESSION_DETAIL, Screen.CLOUD_DETAIL) ||
+                screen == Screen.SCHEDULES && user == null) screen = Screen.HOME
             phone = state.getString("phone").orEmpty()
             phoneRegion = LoginPhoneRegion.fromPrefix(state.getString("phoneRegion"))
             val numbers = state.getStringArray("codeDestinations").orEmpty()
@@ -933,7 +965,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }.getOrDefault(Screen.HOME)
                 val safeReturnScreen = returnScreen.takeUnless { it == Screen.LEGAL_DOCUMENT ||
                     (it == Screen.ACCOUNT_CLOSURE && accountClosure.owner == null) }
-                    ?.takeUnless { user == null && it in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK,
+                    ?.takeUnless { user == null && it in setOf(Screen.PROFILE, Screen.PROFILE_USAGE, Screen.PROFILE_USAGE_ACTIVITY, Screen.PROFILE_BILLING, Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE, Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_FEEDBACK,
                         Screen.PROFILE_ABOUT) }
                     ?: Screen.HOME
                 legalDocument = if (title.isNotBlank() && LegalDocumentUrl.isAllowed(url)) {
@@ -1105,6 +1137,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (voicePhase != VoiceInputPhase.IDLE) cancelVoiceInput()
         if (completedUnreadSessionIDs.isNotEmpty()) Log.d("LobsterRenderer", "session_read foreground=false")
         readForeground = false
+        workspace?.schedules?.leave(privacy = true)
         // Start while still visible; Android 12+ disallows arbitrary background FGS starts.
         if (consentedStartup && remoteSyncEnabled && !isFinishing && !isChangingConfigurations) {
             remoteClient?.let {
@@ -1284,6 +1317,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @Composable
     private fun AppContent() {
+        val promotions = rememberMobilePromotions(user, testModeEnabled, profileHttp)
         val drawerState = remember { RevealDrawerState() }
         LaunchedEffect(openHistoryDrawer, screen) {
             if (openHistoryDrawer && screen == Screen.HOME) {
@@ -1294,6 +1328,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         val cloudListVisible = activityWorkspace != null && (
             drawerState.isOpenAndSettled && activityWorkspace.canSelectCloud ||
             screen == Screen.SESSIONS && historyCloud ||
+            screen == Screen.SCHEDULES && activityWorkspace.caps.offersSchedules ||
             screen == Screen.TASK_SEARCH && activityWorkspace.canSelectCloud && taskSearchState.scope != TaskSource.DESKTOP)
         LaunchedEffect(activityWorkspace, activityWorkspace?.activityScope, cloudListVisible, networkAvailable) {
             if (cloudListVisible && networkAvailable && activityWorkspace?.activityNotifications == true) {
@@ -1412,6 +1447,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         DisposableEffect(cloudWorkspace) {
             workspace = cloudWorkspace
             onDispose {
+                cloudWorkspace?.resetSchedules()
                 cloudWorkspace?.close()
                 resetCloudInput()
                 cloudSubmitting = false
@@ -1422,10 +1458,16 @@ class MainActivity : AdaptiveOrientationActivity() {
             if (networkAvailable && cloudWorkspace != null) {
                 cloudWorkspace.discover(account?.let { loadPreferredRemoteDevice(it.userId) } != null)
                 if (cloudWorkspace.cloud) runCatching { cloudWorkspace.recover() }
+                snapshotFlow { cloudWorkspace.schedules.needsDiscovery && !cloudWorkspace.discovering }.collect { retry ->
+                    if (retry) {
+                        cloudWorkspace.schedules.needsDiscovery = false
+                        cloudWorkspace.discover(account?.let { loadPreferredRemoteDevice(it.userId) } != null)
+                    }
+                }
             }
         }
         val checkInState = remember(account?.ownerId, environment, sessionGeneration) {
-            account?.let { owner ->
+            account?.takeIf { it.enterpriseId == null }?.let { owner ->
                 val current = { LoginGateway.sessionGeneration() == sessionGeneration &&
                     user?.ownerId == owner.ownerId && AppConfiguration.capture() === environment }
                 DailyCheckInState(DailyCheckInService(token = { force, rejected ->
@@ -1568,7 +1610,9 @@ class MainActivity : AdaptiveOrientationActivity() {
         CompositionLocalProvider(LocalSessionListDeletionActions provides deletionActions) {
         AppRevealDrawer(
             state = drawerState,
-            gesturesEnabled = hasDrawer && (screen != Screen.SESSION_DETAIL ||
+            gesturesEnabled = hasDrawer && (screen != Screen.SCHEDULES ||
+                (cloudWorkspace?.scheduleNavigation?.editing != true && cloudWorkspace?.schedules?.detailId == null)) &&
+                (screen != Screen.SESSION_DETAIL ||
                 (!showRemoteArtifactsSheet && previewRemoteAttachment == null && !showRemoteDeleteConfirmation)),
             onDragStarted = { focusManager.clearFocus(); keyboardController?.hide(); cancelVoiceInput() },
             drawerContent = {
@@ -1647,9 +1691,23 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         }
                                     } else LaunchedEffect(Unit) { agentSettingsRequest = null; screen = Screen.HOME }
                                 }
-                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen, checkInState, scope,
+                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen, checkInState, scope, promotions,
                                     availableVersion?.takeIf { !updateDismissed && drawerState.isClosedAndSettled &&
                                         !openHistoryDrawer && !drawerNavigationPending }) { updateDismissed = true }
+                                Screen.SCHEDULES -> if (cloudWorkspace != null) {
+                                    CloudScheduleScreen(cloudWorkspace, readForeground, drawerState.isOpen, networkAvailable,
+                                        openDrawer, onHome = { screen = Screen.HOME },
+                                        rediscover = { cloudWorkspace.discover(selectedRemoteDeviceId != null) },
+                                        compose = { beginScheduleChat(cloudWorkspace, it) },
+                                        open = { occurrence ->
+                                            if (workspace === cloudWorkspace && screen == Screen.SCHEDULES && readForeground &&
+                                                !drawerState.isOpen && occurrence.canOpen) {
+                                                cloudWorkspace.close()
+                                                cloudWorkspace.scheduleNavigation.runTarget = occurrence.runId
+                                                openCloudTask(checkNotNull(occurrence.taskId), Screen.SCHEDULES, "schedules")
+                                            }
+                                        })
+                                } else LaunchedEffect(Unit) { screen = Screen.HOME }
                                 Screen.ACCOUNT_CLOSURE -> {
                                     LaunchedEffect(accountClosure.phase) {
                                         if (accountClosure.phase == ClosurePhase.SUCCESS && user?.ownerId == accountClosure.owner)
@@ -1662,19 +1720,33 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             onFailed = { if (screen == Screen.ACCOUNT_CLOSURE) screen = if (user == null) Screen.HOME else Screen.PROFILE })
                                     }
                                 }
-                                Screen.PROFILE -> ProfileScreen(availableVersion)
+                                Screen.PROFILE -> ProfileScreen(availableVersion, promotions)
+                                Screen.PROFILE_TRIAL -> Box(Modifier.fillMaxSize().trialBackground()) {
+                                    PageScaffold(promotionText("新用户专享", "New user offer"), onBack = ::back,
+                                        centered = true, compactProfileHeader = true, containerColor = Color.Transparent,
+                                        navigationGlass = false, scrollBehindNavigation = false) { modifier ->
+                                        val offer = promotions.trial ?: promotions.openedTrial?.copy(available = false)
+                                        TrialActivityPage(modifier, offer, user, testModeEnabled) { owner ->
+                                            subscriptionBenefitsChanged(owner, promotions)
+                                        }
+                                    }
+                                }
                                 Screen.PROFILE_PRICING -> ProfilePricingScreen()
                                 Screen.PROFILE_BILLING -> ProfileBillingScreen()
-                                Screen.PROFILE_USAGE -> ProfileUsageScreen()
-                                Screen.PROFILE_USAGE_ACTIVITY -> ProfileUsageScreen(activityOnly = true)
+                                Screen.PROFILE_USAGE -> ProfileUsageScreen(promotions)
+                                Screen.PROFILE_USAGE_ACTIVITY -> ProfileUsageScreen(promotions, activityOnly = true)
                                 Screen.PROFILE_PURCHASE -> PageScaffold(t("升级套餐"), onBack = ::back, centered = true, compactProfileHeader = true) { modifier ->
                                     androidx.compose.foundation.layout.Box(modifier) {
                                         LaunchedEffect(user?.userId) { user?.let(::reloadProfile) }
-                                        val checkout = rememberSubscriptionCheckout(user, testModeEnabled) { owner ->
-                                            user?.takeIf { it.ownerId == owner }?.let(::reloadProfile)
+                                        var prices by remember(user?.ownerId, testModeEnabled, LoginGateway.sessionGeneration()) {
+                                            mutableStateOf<Map<String, SubscriptionPrice>?>(null)
+                                        }
+                                        val checkout = rememberSubscriptionCheckout(user, testModeEnabled, onPrices = { prices = it }) { owner ->
+                                            subscriptionBenefitsChanged(owner, promotions)
                                         }
                                         PurchaseContent(profileContent?.creditsBalance, profilePlanName(),
-                                            currentPlanId = profileContent?.subscription?.planId, wechatCheckout = checkout) { title, url ->
+                                            currentPlanId = profileContent?.subscription?.planId, wechatCheckout = checkout,
+                                            checkoutPrices = if (checkout == null) emptyMap() else prices) { title, url ->
                                             openPolicy(title, url)
                                         }
                                     }
@@ -1687,13 +1759,17 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.PROFILE_FEEDBACK -> ProfileFeedbackScreen()
                                 Screen.PROFILE_ABOUT -> ProfileAboutScreen()
                                 Screen.LEGAL_DOCUMENT -> LegalDocumentScreen()
-                                Screen.LOGIN_METHOD -> LoginMethodScreen()
+                                Screen.LOGIN_METHOD -> workspaceStage?.let { stage ->
+                                    WorkspacePicker(stage, workspaceOffer?.teams.orEmpty(), languageStore.language,
+                                        choose = { workspaceChoice?.invoke(it) }, retry = ::discoverWorkspaces,
+                                        leave = { clearSignedInState(); screen = Screen.LOGIN_METHOD })
+                                } ?: LogoutCleanupGate { LoginMethodScreen() }
                                 Screen.LOGIN_PHONE -> LoginPhoneScreen()
                                 Screen.LOGIN_CODE -> LoginCodeScreen()
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
                                 Screen.SESSIONS -> if (historyCloud && workspace != null) CloudHistory() else RemoteSessionsScreen()
                                 Screen.CLOUD_DETAIL -> androidx.compose.runtime.key(workspace, workspace?.taskId) {
-                                    CloudDetail(openDrawer, drawerState.isOpen)
+                                    CloudDetail(openDrawer, drawerState.isOpen, promotions)
                                 }
                                 Screen.TASK_SEARCH -> {
                                     val owner = user?.userId
@@ -1712,7 +1788,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         })
                                 }
-                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen)
+                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen, promotions)
                             }
                             }
                             if (screen == Screen.PROFILE_PURCHASE) {
@@ -1725,8 +1801,20 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         }
         }
+        if (readForeground && !imeVisible && !requiresLogin && !busy &&
+            drawerState.isClosedAndSettled && !drawerNavigationPending && !openHistoryDrawer &&
+            screen in setOf(Screen.HOME, Screen.CLOUD_DETAIL, Screen.SESSION_DETAIL) &&
+            (screen != Screen.HOME || availableVersion == null || updateDismissed) &&
+            !remoteSessionDeleting && !showHomeDevicePicker && !showAttachmentMenu &&
+            !showRemoteSessionMenu && !showRemoteDeleteConfirmation && !showRemoteArtifactsSheet &&
+            !showDetailModelPicker && !showRemoteDetailAttachmentMenu && previewRemoteAttachment == null &&
+            selectedRecommendation == null && !showHomeModelPicker && !showLogoutConfirmation && !showLeaveConfirmation &&
+            remoteConversationAlert == null && homeAlertMessage == null && voiceErrorMessage == null &&
+            mediaPermissionNotice == null && voicePhase == VoiceInputPhase.IDLE) {
+            MobilePromotionSheet(promotions) { openPromotion(promotions, it) }
+        }
         if (remoteSessionDeleting) {
-            RemoteSessionDeletionLoadingDialog(t("任务正在删除"))
+            ModalLoadingDialog(t("任务正在删除"))
         }
         if (screen == Screen.LOGIN_PHONE || screen == Screen.LOGIN_CODE) upstreamSms?.let { challenge ->
             LoginSmsDialog(challenge, busy, upstreamSmsError,
@@ -1740,9 +1828,19 @@ class MainActivity : AdaptiveOrientationActivity() {
                 onCancel = { showLogoutConfirmation = false },
                 onConfirm = {
                     showLogoutConfirmation = false
-                    AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") { clearSignedInState() }
-                    screen = Screen.HOME
+                    signingOut = true
                 })
+        }
+        if (signingOut) {
+            AccountProgress(L10n.text("profile.logout.progress"))
+            LaunchedEffect(Unit) {
+                androidx.compose.runtime.withFrameNanos { }
+                AppAnalytics.measure(RLogAction.AUTH, "operation" to "logout") {
+                    clearSignedInState(manualLogout = true)
+                }
+                screen = Screen.HOME
+                signingOut = false
+            }
         }
         remoteDeviceConfirmation?.let { device ->
             RemoteDeviceConfirmationDialog(
@@ -1900,6 +1998,18 @@ class MainActivity : AdaptiveOrientationActivity() {
                             startNewTaskFromDrawer()
                         } },
                     )
+                    if (workspace?.let { it.caps.offersSchedules ||
+                            it.caps == null && it.catalogProblem != CloudWorkspace.CatalogProblem.UNSUPPORTED } != false) {
+                        DrawerMenuRow(label = scheduleTitle, icon = LobsterIconName.ActivitySchedule,
+                            selected = screen == Screen.SCHEDULES,
+                            onClick = { navigateFromDrawer {
+                                if (screen != Screen.SCHEDULES) {
+                                    scheduleAfterLogin = user == null
+                                    workspace?.openScheduleList()
+                                    requireLogin(Screen.SCHEDULES)
+                                }
+                            } })
+                    }
                     DrawerMenuRow(
                         label = t("连接电脑"),
                         online = remoteSnapshot?.items?.any { it.isOnline },
@@ -1939,7 +2049,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         ?: user?.maskedDisplayName ?: t("登录"),
                     subtitle = if (user == null) t("登录后同步任务") else drawerPlanName(),
                     avatarUrl = profileContent?.takeIf { profileOwnerId == account?.userId }?.avatarUrl ?: account?.avatarUrl,
-                    state = checkInState, isActive = isActive, language = languageStore.language,
+                    state = checkInState, signedIn = account != null, isActive = isActive, language = languageStore.language,
                     ownsState = false, claimScope = claimScope,
                     onLogin = { navigateFromDrawer {
                         checkInLoginEnvironment = AppConfiguration.capture()
@@ -2165,7 +2275,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun HomeScreen(openDrawer: () -> Unit, isActive: Boolean, checkInState: DailyCheckInState?,
-        claimScope: kotlinx.coroutines.CoroutineScope, pendingUpdate: String?, dismissUpdate: () -> Unit) {
+        claimScope: kotlinx.coroutines.CoroutineScope, promotions: MobilePromotions, pendingUpdate: String?, dismissUpdate: () -> Unit) {
         var editing by remember { mutableStateOf(false) }
         val homeDensity = LocalDensity.current
         val homeImeInsets = WindowInsets.ime
@@ -2210,6 +2320,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         DrawerMenuIcon(t("打开菜单"), badge = badge)
                     }
                 }
+                    if (!keyboardVisible) MobileTopBanner(promotions) { openPromotion(promotions, it) }
                     if (!awaitingCloudInitialTarget && availability?.placeholder != null) {
                         val cloud = workspace?.canSelectCloud == true
                         val other = remoteSnapshot?.items.orEmpty().any { it.id != device?.id && it.availableForHomeTask }
@@ -2230,7 +2341,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             bottomBar = { Composer(requestAgentPicker, onEditingChanged = { editing = it }) },
         ) { padding ->
             HomeWorkspaceLayout(modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible,
+                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible && !scheduleTagged,
                 headline = t("我能为你做什么？"), isActive = isActive,
                 customAgent = customAgent,
                 restrictionMessage = agentGroups.firstOrNull { it.id == desktopAgent.id }?.restriction?.message,
@@ -2288,7 +2399,11 @@ class MainActivity : AdaptiveOrientationActivity() {
         val cloudDetail = screen == Screen.CLOUD_DETAIL
         val ws = workspace.takeIf { inCloud }
         val fileLimit = ws?.fileLimit(cloudDetail) ?: Int.MAX_VALUE
-        val canAddFiles = composerFiles.size < fileLimit
+        val tagged = scheduleTagged
+        val offerSchedule = !cloudDetail && !tagged && ws?.caps.offersSchedules
+        val canAddFiles = !tagged && composerFiles.size < fileLimit
+        val canOpenMenu = canAddFiles || offerSchedule
+        var confirmTextOnly by remember(ws, ws?.scheduleNavigation) { mutableStateOf(false) }
         val chosenModel = if (cloudDetail) ws?.selectedFollowModel ?: ws?.takeUnless { it.followModelNeedsReview }?.run?.optJSONObject("selection")?.optJSONObject("model") else ws?.model
         val selectedDevice = homeExecutionDevice
         var initialPermission by remember(user?.userId, selectedDevice?.id, inCloud, screen, homeTaskGeneration) { mutableStateOf<String?>(null) }
@@ -2538,6 +2653,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 // A 48dp Android hit row plus 4dp above/below matches the iOS
                 // 44pt visual row with 6pt above/below (56 total).
                 Spacer(Modifier.height(if (cloudDetail) 8.dp else 4.dp))
+                if (tagged) ScheduleSuggestions(composerDraft.isEmpty()) {
+                    if (scheduleTagged && composerDraft.isEmpty() && !composerSubmitting) composerDraft = it
+                }
                 TaskComposerField(
                         compactHomeLayout = !cloudDetail,
                         permissionControl = if (!canChoosePermission) null else {{
@@ -2548,7 +2666,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             }
                         }},
                         onEditingChanged = onEditingChanged,
-                        attachmentEnabled = fileLimit > 0 && !importingDocument,
+                        attachmentEnabled = !tagged && !importingDocument && (fileLimit > 0 || offerSchedule),
                         inputLocked = homeLocked != null && composerDraft.isEmpty() && composerFiles.isEmpty(),
                         onLockedTap = { LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged); statusHighlightToken++ },
                         stopControl = if (cloudDetail && ws?.active == true) TaskComposerStopControl(!ws.writing && ws.run?.field("status") != "cancelling", ws.run?.field("status") == "cancelling") { cloudCommand("cancel") } else null,
@@ -2559,7 +2677,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                             composerDraft = it
                             if (ws == null) user?.let { owner -> scheduleDraftSave(owner.userId, "__new__", it, reportError = false) }
                         },
-                        contextHeader = if (cloudDetail) null else {{
+                        contextHeader = if (cloudDetail) null else if (tagged) {{
+                            ScheduleComposerHeader(!composerSubmitting) {
+                                cancelVoiceInput()
+                                if (cloudDraft.isEmpty() && cloudHomeFiles.isEmpty()) cloudDraft = ws?.scheduleDraft.orEmpty()
+                                ws?.scheduleDraft = null
+                                cloudFileGeneration++
+                            }
+                        }} else {{
                             HomeComposerContext(selectedHomeDevice, ws != null, desktopAvailability.takeIf { user != null && ws == null && !awaitingCloudInitialTarget && selectedHomeDevice != null }, canChooseAgent, desktopAgent.name,
                                 desktopAgent.icon, desktopAgent.isMain, languageStore.language, openTarget, openAgent = {
                                     focusManager.clearFocus()
@@ -2579,14 +2704,15 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 isCustom = ws == null && iconModel?.source == RemoteModelSource.CUSTOM,
                                 enabled = !cloudDetail || canChooseFollowModel, onClick = openModel)
                         }},
-                        placeholder = homeLocked ?: if (cloudDetail) "分配一个任务或提问任何问题" else customAgent
+                        placeholder = if (tagged) scheduleText("想让云端何时做什么？", "What should run, and when?")
+                            else homeLocked ?: if (cloudDetail) "分配一个任务或提问任何问题" else customAgent
                             ?.let { t("向 %@ 发送任务…").replace("%@", it.name) }
                             ?: "分配一个任务或提问任何问题",
-                        hasAttachments = composerFiles.isNotEmpty(),
+                        hasAttachments = !tagged && composerFiles.isNotEmpty(),
                         canSend = if (ws == null) !importingDocument && targetReady && options != null && !remoteHomeSubmitting && !customUnavailable else cloudFileChecks == 0 && !cloudSubmitting && !ws.writing && (if (cloudDetail) ws.canContinue && !ws.followModelNeedsReview else ws.canChooseCreationModel),
                         canStartVoiceInput = targetReady && !composerSubmitting && !customUnavailable,
                         onAttachment = {
-                            if (canAddFiles) {
+                            if (canOpenMenu) {
                                 focusManager.clearFocus(); keyboardController?.hide(); showAttachmentMenu = true
                             } else toast(t("附件数量或大小超过限制"))
                         },
@@ -2606,7 +2732,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             focusManager.clearFocus(); keyboardController?.hide()
                             submitHomeTask(initialPermission) { initialPermission = null }
                         },
-                        attachmentPreview = if (composerFiles.isEmpty()) null else {{
+                        attachmentPreview = if (tagged || composerFiles.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 2.dp, start = 8.dp, end = 2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 composerFiles.forEach { attachment -> AttachmentPreview(attachment) {
@@ -2632,12 +2758,22 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (cloudDetail) ComposerGenerationNotice() else Spacer(Modifier.height(12.dp))
             }
         }
-        LaunchedEffect(inputDestination, canAddFiles) {
-            if (!canAddFiles) showAttachmentMenu = false
+        LaunchedEffect(inputDestination, canOpenMenu) {
+            if (!canOpenMenu) showAttachmentMenu = false
         }
-        if (showAttachmentMenu && canAddFiles) {
+        if (confirmTextOnly && offerSchedule && ws != null) {
+            LobsterConfirmationDialog(scheduleTitle,
+                scheduleText("定时任务只会使用文字，附件不会带入。", "Scheduled tasks use text only. Attachments will stay in your draft."),
+                scheduleText("取消", "Cancel"), scheduleText("仅使用文字", "Use text only"),
+                { confirmTextOnly = false }, { confirmTextOnly = false; beginScheduleChat(ws, cloudDraft) })
+        }
+        if (showAttachmentMenu && canOpenMenu) {
             AttachmentMenuSheet(
                 showFiles = canAddFiles,
+                onSchedule = if (offerSchedule && ws != null) ({
+                    showAttachmentMenu = false
+                    if (cloudHomeFiles.isEmpty()) beginScheduleChat(ws, cloudDraft) else confirmTextOnly = true
+                }) else null,
                 onDismiss = { showAttachmentMenu = false },
                 onCamera = {
                     showAttachmentMenu = false
@@ -3008,6 +3144,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         onCommit: (String, String?) -> Unit,
         agentSettings: Boolean = false,
         allowsInheritedOverride: Boolean = false,
+        cachedModelForSwitch: ((RemoteModelCatalogItem) -> String?)? = null,
     ) {
         val pricing = rememberPickerPricing(pricingState)
         val initialModel = (if (initialModelKey == aliasKey) resolvedAliasModel
@@ -3036,24 +3173,40 @@ class MainActivity : AdaptiveOrientationActivity() {
         LaunchedEffect(models) {
             if (models.none { it.key == parameterKey && it.available }) parameterKey = null
         }
-        val largeModelText = LocalConfiguration.current.fontScale >= 1.5f
+        val configuration = LocalConfiguration.current
+        val largeModelText = configuration.fontScale >= 1.5f
         val visibleModels = models.filter { it.isVisibleInPicker }
+        val showsSearch = visibleModels.size >= 4 || search.isNotEmpty()
         val hasCustomModels = visibleModels.any { it.source == RemoteModelSource.CUSTOM }
         val tokens = search.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
         val sourceModels = visibleModels.filter { it.source == (if (hasCustomModels) selectedSource else RemoteModelSource.SUBSCRIPTION) }
-        val activeKey = if (draftModelKey == aliasKey && aliasSelectsResolvedModel) resolvedAliasModel?.key else draftModelKey
+        var pendingSwitch by remember(initialModelKey) { mutableStateOf<PendingModelSwitch?>(null) }
+        val activeKey = if (pendingSwitch != null) initialModel?.key
+            else if (draftModelKey == aliasKey && aliasSelectsResolvedModel) resolvedAliasModel?.key else draftModelKey
         val displayedModels = sourceModels.filter { model -> tokens.all { token ->
             listOfNotNull(model.displayName, model.providerLabel, model.modelId).any { it.contains(token, ignoreCase = true) }
         } }.sortedByDescending { tokens.isEmpty() && it.key == activeKey && it.available }
         val canCommit = (aliasKey != null && draftModelKey == aliasKey && aliasAvailable) ||
             models.any { it.key == draftModelKey && it.available }
-        fun commit(key: String, level: String?) {
+        fun applySelection(key: String, level: String?) {
             val selected = models.firstOrNull { it.key == key }
             AppAnalytics.record(RLogAction.MODEL,
                 "page" to if (aliasKey == "__keep_session__") "conversation" else "new_task",
                 "model_source" to (selected?.source?.name?.lowercase(java.util.Locale.ROOT) ?: "unknown"),
                 "selection_mode" to if (key == "__keep_session__") "keep" else if (key == aliasKey) "inherit" else "selected")
             onCommit(key, level)
+        }
+        fun commit(key: String, level: String?) {
+            val target = models.firstOrNull { it.key == key && it.available }
+            if (target != null && initialModel != null && cachedModelForSwitch != null &&
+                !getSharedPreferences("remote_device_preferences_v1", MODE_PRIVATE).getBoolean(SKIP_MODEL_SWITCH_CONFIRM, false)) {
+                val cached = cachedModelForSwitch(target)
+                if (cached != null) {
+                    pendingSwitch = PendingModelSwitch(cached, target, level)
+                    return
+                }
+            }
+            applySelection(key, level)
         }
         val tabTrack = if (isLobsterInDarkTheme()) Color(0xFF151821) else Color(0xFFF1F2F7)
 
@@ -3063,7 +3216,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                     Spacer(Modifier.size(40.dp, 4.dp).background(modalBorderColor(), CircleShape))
                 }
             }) {
-            Column(Modifier.fillMaxWidth().fillMaxHeight(.94f)) {
+            // Read the sheet window's IME insets. Material already subtracts them from its height.
+            val compactSearch = showsSearch && !largeModelText && configuration.screenWidthDp >= 600 &&
+                configuration.screenWidthDp > configuration.screenHeightDp &&
+                WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            Column(Modifier.fillMaxWidth().fillMaxHeight(if (compactSearch) 1f else .94f)) {
                 if (agentSettings) {
                     val changed = draftModelKey != initialModelKey ||
                         draftThinkingLevels[draftModelKey] != initialThinking || (allowsInheritedOverride && confirmedModel)
@@ -3071,19 +3228,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                         changed && canCommit, onDismiss, iconCancel = true) {
                         if (canCommit) onCommit(draftModelKey, draftThinkingLevels[draftModelKey])
                     }
-                } else {
+                } else if (!compactSearch) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(48.dp),
                         contentAlignment = Alignment.Center) {
                         Text(t("模型"), style = LobsterTypography.NavigationTitle)
                         LobsterSheetCloseButton(t("关闭"), onDismiss, Modifier.align(Alignment.CenterStart))
                     }
                 }
-                if (!largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
-                if (hasCustomModels) {
+                val sourceTabs: @Composable (Modifier) -> Unit = { modifier ->
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-                            .background(tabTrack, CircleShape)
-                            .padding(horizontal = 3.dp),
+                        modifier.background(tabTrack, CircleShape).padding(horizontal = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ModelSourceTab("套餐模型", RemoteModelSource.SUBSCRIPTION, selectedSource,
@@ -3092,12 +3246,25 @@ class MainActivity : AdaptiveOrientationActivity() {
                             Modifier.weight(1f)) { selectedSource = it }
                     }
                 }
+                if (showsSearch && !largeModelText) {
+                    // Keep the text field in the same composition slot as the keyboard opens.
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (compactSearch && !agentSettings) {
+                            LobsterSheetCloseButton(t("关闭"), onDismiss, Modifier.padding(start = 8.dp))
+                        }
+                        Box(Modifier.weight(1f)) { ModelSearchField(search, { search = it }) }
+                        if (compactSearch && hasCustomModels) sourceTabs(Modifier.weight(1f).padding(end = 16.dp))
+                    }
+                }
+                if (!compactSearch && hasCustomModels) {
+                    sourceTabs(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp))
+                }
                 Column(
                     Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
                         .padding(top = if (hasCustomModels) 4.dp else 16.dp,
                             bottom = 24.dp),
                 ) {
-                    if (largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
+                    if (largeModelText && showsSearch) ModelSearchField(search, { search = it })
                     if (tokens.isNotEmpty() && displayedModels.isEmpty()) ModelSearchEmpty { search = "" }
                     else if (tokens.isNotEmpty()) Text(t("搜索结果"), Modifier.padding(horizontal = 20.dp).semantics { heading() },
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
@@ -3154,6 +3321,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         models.firstOrNull { it.key == parameterKey && it.available }?.let { model ->
             var level by remember(model.key, model.thinkingOptions) { mutableStateOf(model.effectiveThinkingLevel(draftThinkingLevels[model.key])) }
             var lastEnabled by remember(model.key) { mutableStateOf(level?.takeUnless { it == "off" } ?: model.preferredEnabledThinkingLevel) }
+            var effortOpen by remember(model.key, model.thinkingOptions) { mutableStateOf(false) }
             LobsterBottomSheet(
                 onDismissRequest = { parameterKey = null },
                 shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
@@ -3188,9 +3356,17 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (model.enabledThinkingOptions.isNotEmpty() &&
                         (model.enabledThinkingOptions.size > 1 || !model.supportsThinkingToggle)) {
                         if (model.supportsThinkingToggle) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                        ThinkingLevelControl(model, model.effectiveThinkingLevel(level)) {
-                            level = it
-                            lastEnabled = it
+                        Box {
+                            val current = model.effectiveThinkingLevel(level)
+                            var openingLevel by remember { mutableStateOf(current) }
+                            ThinkingLevelControl(current) {
+                                openingLevel = current
+                                effortOpen = true
+                            }
+                            ThinkingLevelMenu(model, openingLevel, effortOpen, { effortOpen = false }) {
+                                level = it
+                                lastEnabled = it
+                            }
                         }
                     }
                     if (agentSettings && model.key == activeKey) {
@@ -3201,6 +3377,19 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }, contentAlignment = Alignment.CenterStart) { Text(t("恢复默认")) }
                     }
                 }
+            }
+        }
+        pendingSwitch?.let { change ->
+            RemoteModelSwitchDialog(change, onCancel = onDismiss) { skip ->
+                pendingSwitch = null
+                val target = change.target
+                if (models.none { it.available && it.key == target.key && it.source == target.source }) {
+                    onDismiss()
+                    return@RemoteModelSwitchDialog
+                }
+                if (skip) getSharedPreferences("remote_device_preferences_v1", MODE_PRIVATE)
+                    .edit().putBoolean(SKIP_MODEL_SWITCH_CONFIRM, true).apply()
+                applySelection(target.key, change.thinking)
             }
         }
         models.firstOrNull { it.key == restrictedModelKey && it.isSubscriptionLocked }?.let { model ->
@@ -3345,34 +3534,51 @@ class MainActivity : AdaptiveOrientationActivity() {
     )
 
     @Composable
-    private fun ThinkingLevelControl(model: RemoteModelCatalogItem, current: String?, onSelect: (String) -> Unit) {
-        var expanded by remember(model.key) { mutableStateOf(false) }
+    private fun ThinkingLevelControl(current: String?, onOpen: () -> Unit) {
         val title = L10n.text("modelPicker.params.effort", languageStore.language)
         val value = t(remoteThinkingLevelLabel(current ?: "off"))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) { expanded = true }
-                .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(title, Modifier.weight(1f), style = LobsterTypography.Body)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(value, style = LobsterTypography.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
-                }
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onOpen)
+            .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, Modifier.weight(1f), style = LobsterTypography.Body)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(value, style = LobsterTypography.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LobsterIcon(LobsterIconName.ChevronsUpDown, 11.5.dp, tint = supportingIconColor())
             }
-            LobsterActionMenu(expanded, { expanded = false }) {
-                model.enabledThinkingOptions.forEach { option ->
-                    val name = t(remoteThinkingLevelLabel(option))
-                    val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
-                    DropdownMenuItem(text = {
-                        Column {
-                            Text(label, style = LobsterTypography.Body)
-                            thinkingOptionDescriptions[option]?.let { Text(t(it), style = LobsterTypography.Caption,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                    }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
-                        modifier = Modifier.semantics { selected = current == option },
-                        onClick = { onSelect(option); expanded = false })
-                }
+        }
+    }
+
+    @Composable
+    private fun ThinkingLevelMenu(
+        model: RemoteModelCatalogItem,
+        current: String?,
+        expanded: Boolean,
+        onDismiss: () -> Unit,
+        onSelect: (String) -> Unit,
+    ) {
+        val width = if (LocalConfiguration.current.smallestScreenWidthDp >= 600) 250.dp else 240.dp
+        val options = model.enabledThinkingOptions
+        val heights = remember(options) { mutableStateMapOf<String, Int>() }
+        val selectedIndex = options.indexOf(current).coerceAtLeast(0)
+        val center = with(LocalDensity.current) {
+            fun height(index: Int) = heights[options[index]] ?: 48.dp.roundToPx()
+            8.dp.roundToPx() + (0 until selectedIndex).sumOf { height(it) } + height(selectedIndex) / 2
+        }
+        LobsterActionMenu(expanded, onDismiss, Modifier.width(width),
+            positionProvider = deviceMenuPosition(selectionCenter = center)) {
+            options.forEach { option ->
+                val name = t(remoteThinkingLevelLabel(option))
+                val label = if (option == model.defaultThinking) t("%@（默认）").replace("%@", name) else name
+                DropdownMenuItem(text = {
+                    Column {
+                        Text(label, style = LobsterTypography.Body)
+                        thinkingOptionDescriptions[option]?.let { Text(t(it), style = LobsterTypography.Caption,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }, trailingIcon = { if (current == option) LobsterIcon(LobsterIconName.Check, 16.dp) },
+                    modifier = Modifier.onSizeChanged { heights[option] = it.height }
+                        .semantics { selected = current == option },
+                    onClick = { onSelect(option); onDismiss() })
             }
         }
     }
@@ -3446,6 +3652,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         onAlbum: () -> Unit,
         onFile: () -> Unit,
         showFiles: Boolean = true,
+        onSchedule: (() -> Unit)? = null,
         initialSkills: Boolean = false,
         skillOptions: List<CloudSkill> = emptyList(),
         selectedSkills: Set<CloudSkill> = emptySet(),
@@ -3498,6 +3705,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                     AttachmentActionRow(t("照片与视频"), LobsterIconName.AttachmentPhoto) { AppAnalytics.record(RLogAction.FILE, "operation" to "pick", "page" to RLogContract.page(screen.name), "resource_source" to "photo"); onAlbum() }
                                     AttachmentActionRow(t("文件"), LobsterIconName.Paperclip) { AppAnalytics.record(RLogAction.FILE, "operation" to "pick", "page" to RLogContract.page(screen.name), "resource_source" to "file"); onFile() }
                                 }
+                                if (onSchedule != null) AttachmentActionRow(scheduleTitle, LobsterIconName.ActivitySchedule, onClick = onSchedule)
                                 if (skillOptions.isNotEmpty()) AttachmentActionRow(t("技能"), LobsterIconName.AttachmentSkill, skillsEditable, true, selectedSkills.size) { showSkills = true }
                             }
                         }
@@ -4006,12 +4214,36 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     private fun AnalyticsOperation.blocked(reason: String) = record("local_result", "blocked", "reason_code" to reason)
 
+    private fun beginScheduleChat(ws: CloudWorkspace, text: String) {
+        if (workspace !== ws || !readForeground || screen !in setOf(Screen.HOME, Screen.SCHEDULES)) return
+        if (cloudSubmitting || remoteHomeSubmitting || cloudFileChecks != 0 || !ws.skillSelectionEditable) {
+            toast(scheduleText("请等待当前任务发送完成", "Wait for the current message to finish sending"))
+            return
+        }
+        cancelVoiceInput()
+        if (ws.supportsScheduleAgent) {
+            if (!ws.beginScheduleChat(text)) {
+                toast(scheduleText("暂时无法新建云端任务", "Cloud task creation is unavailable"))
+                return
+            }
+            cloudFileGeneration++
+            screen = Screen.HOME
+        } else if (ws.caps.offersSchedules) {
+            ws.openScheduleList(seed = text)
+            screen = Screen.SCHEDULES
+        }
+    }
+
     private fun sendCloudInput() {
         val ws = workspace ?: return
         val origin = screen
         val id = if (origin == Screen.CLOUD_DETAIL) ws.taskId ?: return else null
+        val tagged = scheduleTagged
+        val draftText = composerDraft
+        val files = if (tagged) emptyList() else cloudFiles.toList()
         val analytics = beginSubmit(if (id == null) "cloud_new" else "cloud_followup",
-            if (id == null) "new" else "continue", cloudDraft, cloudFiles.size)
+            if (id == null) "new" else "continue", draftText, files.size)
+        if (tagged && (!ws.supportsScheduleAgent || ws.creationMode != "standard")) return analytics.blocked("unavailable")
         if (cloudFileChecks > 0 || cloudSubmitting || ws.writing) return analytics.blocked("busy")
         if (id == null && !ws.canCreate) {
             analytics.blocked("model_unavailable")
@@ -4022,9 +4254,8 @@ class MainActivity : AdaptiveOrientationActivity() {
             return
         }
         if (id != null && !ws.canContinue) return analytics.blocked("unavailable")
-        val text = cloudDraft
-        val files = cloudFiles.toList()
-        if (text.isBlank() && files.isEmpty()) return analytics.blocked("empty_input")
+        if (draftText.isBlank() && files.isEmpty()) return analytics.blocked("empty_input")
+        val text = if (tagged) scheduleTaggedPrompt(draftText) else draftText
         val attribution = AndroidAttribution.taskAttribution(this, user?.ownerId)
         analytics.record("dispatch", "started")
         ws.rejection = null
@@ -4032,16 +4263,22 @@ class MainActivity : AdaptiveOrientationActivity() {
         cloudSubmitting = true
         lifecycleScope.launch {
             try {
-                if (generation != cloudFileGeneration || workspace !== ws || screen != origin) return@launch analytics.blocked("target_changed")
+                if (generation != cloudFileGeneration || workspace !== ws || screen != origin ||
+                    tagged && (ws.scheduleDraft != draftText || !ws.supportsScheduleAgent)) return@launch analytics.blocked("target_changed")
                 val byteLimit = ws.fileByteLimit(id != null)
                 val target = ws.send(text, files.size, id, analytics, attribution) { index ->
                     withContext(Dispatchers.IO) { stageCloudAttachment(files[index], byteLimit) }
                 }
                 if (workspace === ws && screen == origin && cloudFileGeneration == generation) {
-                    if (cloudDraft == text) cloudDraft = ""
+                    if (tagged) {
+                        if (ws.scheduleDraft == draftText) ws.scheduleDraft = null
+                    } else if (composerDraft == draftText) composerDraft = ""
                     for (file in files) if (cloudFiles.remove(file) && file.temporary) file.uri?.let(::deleteTemporaryAttachment)
                     if (id == null) openCloudTask(target, Screen.HOME)
-                    else ws.refresh(target)
+                    else {
+                        ws.scheduleNavigation.runTarget = null
+                        ws.refresh(target)
+                    }
                 }
                 ws.list()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -4424,7 +4661,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean) {
+    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
         val ws = workspace ?: return
         val id = ws.taskId ?: return
         val scope = rememberCoroutineScope()
@@ -4533,7 +4770,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }
         }
-        var pinned by remember(id) { mutableStateOf(true) }
+        val scheduledRun = ws.scheduleNavigation.runTarget?.takeIf { cloudOrigin == Screen.SCHEDULES }
+        val readingEarlier = scheduledRun != null && activeRunId != scheduledRun
+        var pinned by remember(id) { mutableStateOf(!readingEarlier) }
+        LaunchedEffect(readingEarlier) { if (!readingEarlier) pinned = true }
         var hasScrolled by remember(id) { mutableStateOf(false) }
         var pageBusy by remember(id) { mutableStateOf(false) }
         var userScrolling by remember(id) { mutableStateOf(false) }
@@ -4561,7 +4801,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         val showCloudBottom = showConversationReturnButton(id, list, hasScrolled, pinned)
         var positionedAtBottom by remember(id) { mutableStateOf(false) }
-        LaunchedEffect(id, list) {
+        fun goToLatest() {
+            ws.scheduleNavigation.runTarget = null
+            scope.launch {
+                list.stopScroll()
+                list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+                pinned = true
+            }
+        }
+        LaunchedEffect(id, list, readingEarlier) {
+            if (readingEarlier) return@LaunchedEffect
             snapshotFlow {
                 val layout = list.layoutInfo
                 val last = layout.visibleItemsInfo.lastOrNull()
@@ -4692,37 +4941,46 @@ class MainActivity : AdaptiveOrientationActivity() {
             }, onDismiss = { shareRequest = null })
         }
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
-            val showsMenu = cloudOrigin == Screen.HOME
-            ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
-                title = {
-                    val run = ws.run
-                    val status = run?.field("status")
-                    val owner = run?.field("id")
-                    val tools = ws.snapshot?.optJSONObject("tools")?.cloudRows("items").orEmpty()
-                        .filter { it.field("runId") == owner && it.field("outcome") == null }
-                    val latest = rows.lastOrNull { it.field("role") == "assistant" && it.field("runId") == owner }
-                    val phase = when (status) {
-                        "starting_sandbox", "preparing" -> RemoteAgentActivityPhase.QUEUED
-                        "persisting" -> RemoteAgentActivityPhase.EXECUTING
-                        else -> RemoteAgentActivityPhase.resolve(status, false, !networkAvailable,
-                            latest?.cloudRows("blocks")?.lastOrNull()?.field("type"), tools.mapNotNull { it.field("status") },
-                            latest?.field("status") == "streaming")
-                    }
-                    val label = when {
-                        phase == RemoteAgentActivityPhase.EXECUTING -> tools.lastOrNull { it.isExecutingCloudTool() }?.liveToolLabel()
-                        status == "waiting_user" -> "待回答"
-                        else -> null
-                    }
-                    ConversationAgentTitle((ws.task ?: ws.tasks.firstOrNull { it.field("id") == id })?.field("title").orEmpty().ifBlank { t("未命名会话") },
-                        null, false, id, RemoteAgentActivitySnapshot(owner, phase, label), idleSubtitle = t("云端运行"), cloud = true)
-                }, moreEnabled = ws.snapshot != null && busyFile == null && !cloudSubmitting,
-                onMore = { menu = true }) {
-                    if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
-                        onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
+            Column {
+                val showsMenu = cloudOrigin == Screen.HOME
+                ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
+                    title = {
+                        val run = ws.run
+                        val status = run?.field("status")
+                        val owner = run?.field("id")
+                        val tools = ws.snapshot?.optJSONObject("tools")?.cloudRows("items").orEmpty()
+                            .filter { it.field("runId") == owner && it.field("outcome") == null }
+                        val latest = rows.lastOrNull { it.field("role") == "assistant" && it.field("runId") == owner }
+                        val phase = when (status) {
+                            "starting_sandbox", "preparing" -> RemoteAgentActivityPhase.QUEUED
+                            "persisting" -> RemoteAgentActivityPhase.EXECUTING
+                            else -> RemoteAgentActivityPhase.resolve(status, false, !networkAvailable,
+                                latest?.cloudRows("blocks")?.lastOrNull()?.field("type"), tools.mapNotNull { it.field("status") },
+                                latest?.field("status") == "streaming")
+                        }
+                        val label = when {
+                            phase == RemoteAgentActivityPhase.EXECUTING -> tools.lastOrNull { it.isExecutingCloudTool() }?.liveToolLabel()
+                            status == "waiting_user" -> "待回答"
+                            else -> null
+                        }
+                        ConversationAgentTitle((ws.task ?: ws.tasks.firstOrNull { it.field("id") == id })?.field("title").orEmpty().ifBlank { t("未命名会话") },
+                            null, false, id, RemoteAgentActivitySnapshot(owner, phase, label), idleSubtitle = t("云端运行"), cloud = true)
+                    }, moreEnabled = ws.snapshot != null && busyFile == null && !cloudSubmitting,
+                    onMore = { menu = true }) {
+                        if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
+                            onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
+                }
+                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
-            if (ws.active || ws.canContinue) Composer()
-            else if (ws.snapshot == null && error == null) {
+            Column {
+                if (readingEarlier && ws.snapshot != null) {
+                    ScheduleRunNavigation(ws, scheduledRun, list, timeline, readForeground && !drawerOpen && !pageBusy,
+                        onLocated = { pinned = false; hasScrolled = true }, onLatest = ::goToLatest)
+                }
+                if (ws.active || ws.canContinue) Composer()
+            }
+            if (!ws.active && !ws.canContinue && ws.snapshot == null && error == null) {
                 val summary = ws.tasks.firstOrNull { it.field("id") == id }
                 if (summary != null && (summary.optJSONObject("run")?.cloudActive() == true ||
                     summary.optBoolean("canContinue") && summary.field("recoveryState") in setOf(null, "ready"))) {
@@ -4739,7 +4997,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }
         }) { padding ->
-            if (pendingQuestion != null && !drawerOpen && !deferred && !menu && !files && confirmVersion == null &&
+            if (!readingEarlier && pendingQuestion != null && !drawerOpen && !deferred && !menu && !files && confirmVersion == null &&
                 shareRequest == null && !showAttachmentMenu && !showHomeModelPicker) {
                 val choices = pendingQuestion.cloudRows("options")
                 val policy = pendingQuestion.optJSONObject("inputPolicy")
@@ -4794,6 +5052,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                     val render: @Composable (CloudTimelineRow) -> Unit = { entry ->
                         val row = entry.item
                         when (entry.section) {
+                        SCHEDULE_CARD_SECTION -> entry.scheduleCard?.let { card ->
+                            CloudScheduleAgentCard(ws, card, visible = !drawerOpen && !menu && !files && !cloudSubmitting &&
+                                !pageBusy && readForeground && screen == Screen.CLOUD_DETAIL && ws.caps.offersSchedules &&
+                                !readingEarlier && !showAttachmentMenu && !showHomeModelPicker && confirmVersion == null && shareRequest == null) { scheduleId ->
+                                if (workspace === ws && ws.taskId == id && screen == Screen.CLOUD_DETAIL) {
+                                    ws.openScheduleList(detail = scheduleId)
+                                    screen = Screen.SCHEDULES
+                                }
+                            }
+                        }
                         "messages" -> {
                         val mid = row.getString("messageId")
                         val run = ws.run?.takeIf { it.field("id") == row.field("runId") } ?: ws.runs[row.field("runId")]
@@ -4944,13 +5212,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
                 if (historySection != null) PullToRefreshDefaults.Indicator(state = pull, isRefreshing = pageBusy, modifier = Modifier.align(Alignment.TopCenter).padding(top = padding.calculateTopPadding()))
                 if (showCloudBottom) {
-                    ConversationBottomButton(Modifier.align(Alignment.BottomCenter)) {
-                        scope.launch {
-                            list.stopScroll()
-                            list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
-                            pinned = true
-                        }
-                    }
+                    ConversationBottomButton(Modifier.align(Alignment.BottomCenter)) { goToLatest() }
                 }
             }
         }
@@ -5629,8 +5891,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (!openAppUpdatePage(this)) toast("无法打开链接")
     }
 
+    private fun subscriptionBenefitsChanged(owner: String, promotions: MobilePromotions) {
+        val account = user?.takeIf { it.ownerId == owner } ?: return
+        promotions.invalidateTrial()
+        reloadProfile(account)
+    }
+
+    private fun trialEntry(promotions: MobilePromotions): (() -> Unit)? {
+        if (promotions.trial?.visibleInAccount(profileContent?.subscription) != true) return null
+        return { openPromotion(promotions, MobileRoute.TRIAL) }
+    }
+
     @Composable
-    private fun ProfileScreen(availableVersion: String?) {
+    private fun ProfileScreen(availableVersion: String?, promotions: MobilePromotions) {
         val account = user
         LaunchedEffect(account?.userId) {
             if (account == null) resetProfile() else reloadProfile(account)
@@ -5638,7 +5911,14 @@ class MainActivity : AdaptiveOrientationActivity() {
         PageScaffold(t("我的"), onBack = ::back, centered = true,
             compactProfileHeader = true) { modifier ->
             ProfileOverview(modifier = modifier,
-                name = account?.maskedDisplayName ?: profileContent?.displayName ?: t("未登录"),
+                name = account?.takeIf { it.enterpriseId != null }?.phone?.let { maskPhoneNumber(it, it) }
+                    ?: account?.maskedDisplayName ?: profileContent?.displayName ?: t("未登录"),
+                isTeam = account?.enterpriseId != null,
+                team = profileContent?.team?.takeIf { it.team.id == account?.enterpriseId },
+                openTeam = { path ->
+                    LoginGateway.browserLogin?.portalBase(AppConfiguration.apiBaseUrl.toExternalForm())
+                        ?.let { openAboutLink("$it#/enterprise/$path") }
+                },
                 language = languagePreferenceTitle(languageStore.preference),
                 balanceLabel = t("可用积分"), planName = profilePlanName(),
                 isFreeUser = profileContent?.subscription?.isTrial == true,
@@ -5648,7 +5928,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                     purchaseReturnScreen = Screen.PROFILE
                     requireLogin(Screen.PROFILE_PURCHASE)
                 }) else null,
-                onBilling = { requireLogin(Screen.PROFILE_BILLING) },
+                onTrial = if (account?.enterpriseId == null) trialEntry(promotions) else null,
+                onBilling = if (account?.enterpriseId == null) ({ requireLogin(Screen.PROFILE_BILLING) }) else null,
                 onUsage = { usageReturnScreen = Screen.PROFILE; requireLogin(Screen.PROFILE_USAGE) },
                 onLanguage = { recordNavigation(RLogContract.page(Screen.PROFILE_LANGUAGE.name), "profile"); screen = Screen.PROFILE_LANGUAGE },
                 appearance = appearanceStore, languageCode = languageStore.language,
@@ -5815,7 +6096,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     @Composable
-    private fun ProfileUsageScreen(activityOnly: Boolean = false) {
+    private fun ProfileUsageScreen(promotions: MobilePromotions, activityOnly: Boolean = false) {
         val account = user ?: return
         val owner = account.ownerId to AppConfiguration.capture()
         val page = remember(owner, activityOnly) {
@@ -5842,6 +6123,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (profileOwnerId == account.userId) profileContent = profileContent?.copy(creditsBalance = value)
                 },
                 initialBalance = profileContent?.creditsBalance,
+                onTrial = if (activityOnly) null else trialEntry(promotions),
                 onUpgrade = if (BuildConfig.SUBSCRIPTIONS_ENABLED && profileContent?.subscription?.isTrial == true) ({
                     purchaseReturnScreen = Screen.PROFILE_USAGE
                     requireLogin(Screen.PROFILE_PURCHASE)
@@ -5955,6 +6237,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         catch (error: Exception) { toast(error.message ?: "保存服务环境失败"); return }
         browserLogin.cancel()
         LoginGateway.environmentChanged()
+        if (user?.enterpriseId != null && user?.browserOrigin == null) {
+            clearSignedInState()
+            screen = Screen.LOGIN_METHOD
+        }
         user?.browserOrigin?.let { previousOrigin ->
             BusinessSessionStore(this, previousOrigin).clear()
             clearSignedInState(logoutProvider = false)
@@ -6145,6 +6431,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         agreed = false
         loginConsentPrompt.value = false
         profileLoginReturn = null
+        scheduleAfterLogin = false
         checkInLoginEnvironment = null
         screen = Screen.HOME
     }
@@ -6424,13 +6711,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         }
                                     }
-                                    RemoteDeviceRows(devices, ::remoteDevicePresentation) { device, presentation ->
+                                    RemoteDeviceRows(
+                                        devices = devices,
+                                        currentDeviceId = if (workspace?.cloud == true) null else selectedRemoteDeviceId,
+                                        presentationFor = ::remoteDevicePresentation,
+                                    ) { (device, presentation, isCurrentSelected) ->
                                         val connection = remoteConnectionSnapshot?.connections?.firstOrNull {
                                             it.deviceId == device.id
                                         }
                                         val presentationColor = remoteDeviceStatusColor(presentation)
                                         val isOnlineConnected = presentation.isOnlineConnected
-                                        val isCurrentSelected = workspace?.cloud != true && device.id == selectedRemoteDeviceId && device.hasReadAccess
                                         val managementPosition = deviceMenuPosition()
                                         var managementExpanded by remember(device.id) { mutableStateOf(false) }
                                         val removed = presentation == RemoteDesktopVisualState.REMOVED
@@ -7128,7 +7418,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean) {
+    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
         val session = selectedSession ?: return
         conversationShareRequest?.takeIf { it.session.id == session.id }?.let { request ->
             ConversationShareScreen(request,
@@ -7650,42 +7940,45 @@ class MainActivity : AdaptiveOrientationActivity() {
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottomBarLimit = (maxHeight - 96.dp).coerceAtLeast(maxHeight / 2)
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
-            val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
-            ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
-                title = {
-                    val agentCatalog = remoteDetailMetadata?.agents
-                    val defaultId = agentCatalog?.defaultAgentId ?: "main"
-                    val headerId = session.agentId ?: defaultId
-                    val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
-                    val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
-                        AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
-                    ConversationAgentTitle(session.displayTitle,
-                        headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
-                        sessionId = session.id, isForked = session.isForked,
-                        activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
-                            pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
-                            interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
-                                !allowsLiveActivity || remoteMessagesError != null || remoteControlStateStale,
-                            stopping = isStoppingRun, deliveryLabel = deliveryLabel),
-                        idleSubtitle = detailDevice?.displayName ?: session.deviceName.ifBlank { headerAgent?.name ?: session.agentName.orEmpty() })
-                }, onMore = {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                    if (!isOptimisticCreate) recordRemoteSessionDeletionAccess(remoteSessionDeletionCheck(session, detailDevice))
-                    showRemoteSessionMenu = true
-                }) {
-                    if (showRemoteSessionMenu) ConversationMenu(!isOptimisticCreate && canDeleteSession, { showRemoteSessionMenu = false },
-                        canShowFiles = !isOptimisticCreate,
-                        onFiles = {
-                                                recordNavigation("artifacts", "conversation")
-                                                showRemoteArtifactsSheet = true
-                                                if (remoteArtifacts.isEmpty() && !remoteArtifactsLoading) {
-                                                    val client = remoteClient
-                                                    val ownerId = user?.userId
-                                                    if (client != null && ownerId != null)
-                                                        refreshRemoteArtifacts(session, client, ownerId)
-                                                }
-                        }, onDelete = { showRemoteDeleteConfirmation = true })
+            Column {
+                val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
+                ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
+                    title = {
+                        val agentCatalog = remoteDetailMetadata?.agents
+                        val defaultId = agentCatalog?.defaultAgentId ?: "main"
+                        val headerId = session.agentId ?: defaultId
+                        val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
+                        val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
+                            AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
+                        ConversationAgentTitle(session.displayTitle,
+                            headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
+                            sessionId = session.id, isForked = session.isForked,
+                            activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
+                                pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
+                                interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
+                                    !allowsLiveActivity || remoteMessagesError != null || remoteControlStateStale,
+                                stopping = isStoppingRun, deliveryLabel = deliveryLabel),
+                            idleSubtitle = detailDevice?.displayName ?: session.deviceName.ifBlank { headerAgent?.name ?: session.agentName.orEmpty() })
+                    }, onMore = {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        if (!isOptimisticCreate) recordRemoteSessionDeletionAccess(remoteSessionDeletionCheck(session, detailDevice))
+                        showRemoteSessionMenu = true
+                    }) {
+                        if (showRemoteSessionMenu) ConversationMenu(!isOptimisticCreate && canDeleteSession, { showRemoteSessionMenu = false },
+                            canShowFiles = !isOptimisticCreate,
+                            onFiles = {
+                                                    recordNavigation("artifacts", "conversation")
+                                                    showRemoteArtifactsSheet = true
+                                                    if (remoteArtifacts.isEmpty() && !remoteArtifactsLoading) {
+                                                        val client = remoteClient
+                                                        val ownerId = user?.userId
+                                                        if (client != null && ownerId != null)
+                                                            refreshRemoteArtifacts(session, client, ownerId)
+                                                    }
+                            }, onDelete = { showRemoteDeleteConfirmation = true })
+                }
+                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             val hasDecision = pendingQuestion != null || activeApproval != null
@@ -8225,6 +8518,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (showDetailModelPicker) {
             val currentSessionModel = RemoteInputModelSelection.effectiveSessionModel(session.inputModel, availableModels)
+            fun selection(key: String): RemoteLocalModelChanges.Selection? {
+                if (key == "__keep_session__") return session.inputModel?.let {
+                    RemoteLocalModelChanges.Selection(it.ref,
+                        it.source ?: currentSessionModel?.source?.name?.lowercase().orEmpty(), it.displayName)
+                }
+                return availableModels.firstOrNull { it.key == key }?.let {
+                    RemoteLocalModelChanges.Selection(it.ref, it.source.name.lowercase(), it.displayName)
+                }
+            }
+            val previous = selection(selectedDetailModelKey)
             ModelPickerSheet(
                 models = remoteDetailMetadata?.models.orEmpty().filter { it.isVisibleInPicker },
                 initialModelKey = selectedDetailModelKey,
@@ -8238,19 +8541,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                 resolvedAliasModel = currentSessionModel,
                 aliasSelectsResolvedModel = true,
                 onDismiss = { showDetailModelPicker = false },
+                cachedModelForSwitch = { model ->
+                    val next = selection(model.key)
+                    if (previous == null || next == null) null else localModelChanges.cachedModelRequiringConfirmation(
+                        previous, next, RemoteActivityPresentation.latestUserMessage(remoteMessages)?.id,
+                        !remoteMessagesCursor.isNullOrBlank(),
+                    )?.name
+                },
                 onCommit = commit@{ modelKey, thinking ->
                     if (modelKey != "__keep_session__" &&
                         remoteDetailMetadata?.models.orEmpty().none { it.key == modelKey && it.available }) return@commit
-                    fun selection(key: String): RemoteLocalModelChanges.Selection? {
-                        if (key == "__keep_session__") return session.inputModel?.let {
-                            RemoteLocalModelChanges.Selection(it.ref,
-                                it.source ?: currentSessionModel?.source?.name?.lowercase().orEmpty(), it.displayName)
-                        }
-                        return availableModels.firstOrNull { it.key == key }?.let {
-                            RemoteLocalModelChanges.Selection(it.ref, it.source.name.lowercase(), it.displayName)
-                        }
-                    }
-                    val previous = selection(selectedDetailModelKey)
                     val next = selection(modelKey)
                     val ordinal = remoteMessages.map { it.displayOrdinal ?: it.ordinal }
                         .maxWithOrNull { a, b -> RemoteLocalModelChanges.compareOrdinal(a, b) }
@@ -8305,10 +8605,12 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @Composable
     private fun ConversationUserBubble(
-        text: String, messageId: String,
+        rawText: String, messageId: String,
         modifier: Modifier = Modifier, textBlocks: List<RemoteContentBlock> = emptyList(), content: @Composable () -> Unit,
     ) {
         var menu by remember(messageId) { mutableStateOf(false) }
+        val taggedText = if (LocalCloudMessageSnapshot.current) untagSchedulePrompt(rawText) else null
+        val text = taggedText ?: rawText
         val bubble = if (isLobsterInDarkTheme()) Color(0xFF222635) else Color(0xFFF2F3F8)
         val copy = { copyConversationMessage(messageId, text, userMessage = true) }
         val actions = if (text.isEmpty()) Modifier else Modifier
@@ -8321,6 +8623,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             Box {
                 Column(actions.background(bubble, RoundedCornerShape(20.dp)).padding(horizontal = 15.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (taggedText != null) ScheduleBubbleLabel()
                     if (textBlocks.any { it.isDesktopQuote }) {
                         textBlocks.forEach { block ->
                             block.text?.takeIf(String::isNotBlank)?.let { body ->
@@ -8500,7 +8803,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         ConversationGeneratedFiles {
             val session = selectedSession?.takeIf { it.id == sessionId }
             val client = remoteClient
-            val files = artifacts.map { resolveArtifactBlock(sessionId, it, messageIds) }
+            val files = RemoteArtifactPolicy.resolveForReply(artifacts, sessionId, remoteArtifacts, messageIds)
             DeliverableRows(files, reply, { it.name.orEmpty() },
                 { session != null && canReadRemoteArtifactBlock(session, it, allowWhileBusy = true) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
                 { block -> InlineArtifactImage(listOf(user?.userId, sessionId, block), block.name.orEmpty(),
@@ -9032,23 +9335,28 @@ class MainActivity : AdaptiveOrientationActivity() {
             )
             return
         }
+        val shape = RoundedCornerShape(12.dp)
+        val card = Modifier.clip(shape)
+            .background(if (isLobsterInDarkTheme()) Color(0xFF383C49) else Color.White)
+            .border(.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+            .heightIn(min = 44.dp)
         if (attachment.availability == "desktop_only") {
             RemoteDesktopAttachmentLabel(
                 name = attachment.name ?: t(fallbackLabel),
                 mimeType = attachment.mimeType,
                 desktopHint = t("电脑查看"),
-                modifier = Modifier.padding(vertical = 2.dp),
+                modifier = card.padding(10.dp),
             )
             return
         }
         Row(
-            modifier = Modifier.clickable(
+            modifier = card.clickable(
                 enabled = if (imageAttachment) key != null && key in remoteAttachmentImageErrors
                     else attachment.availability == "ready" && attachment.assetId != null && attachment.version != null,
             ) {
                 if (imageAttachment && key != null) loadRemoteAttachmentImage(attachment, sessionId, messageId, key, retry = true)
                 else downloadRemoteInputAttachment(attachment, sessionId, messageId)
-            }.padding(vertical = 2.dp),
+            }.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -12728,7 +13036,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
-    private fun clearRemoteDevices() {
+    private fun clearRemoteDevices(projectionDetached: Boolean = false) {
         completedUnreadSessionIDs = emptySet()
         partialReadReply = null
         displayedReadSeq = null
@@ -12749,7 +13057,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         remoteRefreshDevicesPending = false
         remoteRefreshSessionsPending = false
         remoteRefreshDetailPending = false
-        remoteClient?.clearCachedProjection()
+        if (!projectionDetached) remoteClient?.clearCachedProjection()
         remoteClient?.clearSession()
         remoteClient = null
         remoteSnapshot = null
@@ -13064,17 +13372,63 @@ class MainActivity : AdaptiveOrientationActivity() {
             LoginGateway.exchangePhoneLogin(this) { result ->
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    result.onSuccess { session ->
-                        runCatching { accounts.save(session.identity) }
-                            .onSuccess { completeLogin(it, analytics) }
-                            .onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "账号票据不完整") }
+                    result.onSuccess {
+                        code = ""
+                        upstreamSms = null
+                        screen = Screen.LOGIN_METHOD
+                        discoverWorkspaces(analytics)
                     }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
                 }
             }
         }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
     }
 
+    private fun discoverWorkspaces() {
+        if (workspaceStage == WorkspaceStage.FAILED) discoverWorkspaces(AppAnalytics.begin(RLogAction.AUTH, "operation" to "login"))
+    }
+
+    private fun discoverWorkspaces(analytics: AnalyticsOperation) {
+        val generation = LoginGateway.sessionGeneration()
+        val environment = AppConfiguration.capture()
+        fun current() = generation == LoginGateway.sessionGeneration() && environment === AppConfiguration.capture()
+        fun failed(error: Exception) {
+            if (!current()) return
+            analytics.failure(error)
+            workspaceStage = WorkspaceStage.FAILED
+            workspaceOffer = null
+            workspaceChoice = null
+        }
+        workspaceStage = WorkspaceStage.LOADING
+        lifecycleScope.launch {
+            try {
+                val session = LoginGateway.currentSession(this@MainActivity)
+                val offer = withContext(Dispatchers.IO) { LoginGateway.discover(applicationContext, session) }
+                if (!current()) return@launch
+                workspaceOffer = offer
+                workspaceChoice = choose@{ team ->
+                    if (!current() || workspaceOffer !== offer || workspaceChoice == null) return@choose
+                    workspaceChoice = null
+                    if (offer.teams.isNotEmpty()) workspaceStage = WorkspaceStage.ENTERING
+                    lifecycleScope.launch select@{
+                        try {
+                            val tokens = withContext(Dispatchers.IO) { LoginGateway.select(applicationContext, offer, team) }
+                            if (!current() || workspaceOffer !== offer) return@select
+                            val identity = LoginGateway.currentSession(this@MainActivity).identity
+                            require(identity.accountId == session.identity.accountId && identity.ydUserId == session.identity.ydUserId)
+                            completeLogin(LoginGateway.installWorkspace(applicationContext, identity, team, tokens), analytics)
+                        } catch (error: Exception) { failed(error) }
+                    }
+                }
+                if (offer.teams.isEmpty()) workspaceChoice?.invoke(null)
+                else workspaceStage = WorkspaceStage.CHOOSING
+            } catch (error: Exception) { failed(error) }
+        }
+    }
+
     private fun completeLogin(account: LoginUser, analytics: AnalyticsOperation) {
+        workspaceStage = null
+        workspaceChoice = null
+        workspaceOffer = null
         code = ""
         agreed = false
         user = account
@@ -13083,13 +13437,21 @@ class MainActivity : AdaptiveOrientationActivity() {
         analytics.loginSucceeded()
         feedbackState.configure(account.ownerId)
         FeedbackDiagnostics.configure(applicationContext, account.ownerId)
-        screen = profileLoginReturn?.takeIf { target -> target.first == account.ownerId }?.second ?: Screen.HOME
+        screen = if (scheduleAfterLogin) Screen.SCHEDULES
+            else profileLoginReturn?.takeIf { target -> target.first == account.ownerId }?.second ?: Screen.HOME
+        scheduleAfterLogin = false
         profileLoginReturn = null
         if (checkInLoginEnvironment === AppConfiguration.capture()) checkInLoginReturnRevision++
         checkInLoginEnvironment = null
     }
 
-    private fun clearSignedInState(logoutProvider: Boolean = true) {
+    private fun clearSignedInState(logoutProvider: Boolean = true, manualLogout: Boolean = false) {
+        workspaceStage = null
+        workspaceChoice = null
+        workspaceOffer = null
+        busy = false
+        workspace?.resetSchedules(deleted = !logoutProvider)
+        scheduleAfterLogin = false
         code = ""
         agreed = false
         searchReturnSession = null
@@ -13101,23 +13463,32 @@ class MainActivity : AdaptiveOrientationActivity() {
         AppAnalytics.record(RLogAction.AUTH, "operation" to "clear_session")
         cancelVoiceInput()
         cancelPendingDraftSave()
-        user?.let {
-            runCatching { remoteCommandStore.clearOwner(it.userId) }
-            runCatching { remoteClient?.clearInputRecovery(it.userId) }
-            runCatching { remoteClient?.clearProtectedDownloads(it.userId) }
-        }
+        val owner = user?.userId
+        val client = remoteClient
+        val commands = remoteCommandStore
+        user = null
         if (logoutProvider) runCatching { LoginGateway.logout(this@MainActivity) }
         accounts.clear()
+        val deleteProjection = if (manualLogout && owner != null) client?.detachCachedProjection() else null
         clearHomeAttachments()
-        user = null
         feedbackState.configure(null)
         FeedbackDiagnostics.configure(applicationContext, null)
         resetProfile()
-        clearRemoteDevices()
+        clearRemoteDevices(projectionDetached = deleteProjection != null)
+        if (owner != null) {
+            val cleanup: () -> Unit = {
+                runCatching { commands.clearOwner(owner) }
+                runCatching { client?.clearInputRecovery(owner) }
+                runCatching { client?.clearProtectedDownloads(owner) }
+                deleteProjection?.invoke()
+            }
+            if (manualLogout) LogoutCleanup.start(cleanup) else cleanup()
+        }
     }
 
     private fun drawerPlanName(): String? {
         if (profileOwnerId != user?.userId) return null
+        if (user?.enterpriseId != null) return profileContent?.team?.team?.name
         val subscription = profileContent?.subscription ?: return null
         return if (subscription.isTrial) t("免费版")
         else subscription.displayName(languageStore.language) ?: t("查看套餐")
@@ -13286,6 +13657,22 @@ class MainActivity : AdaptiveOrientationActivity() {
         Log.i("LobsterRenderer", "History opened; computer_filter=all agent_filter=all")
     }
 
+    private fun openPromotion(promotions: MobilePromotions, link: String) {
+        when (link) {
+            MobileRoute.TRIAL -> {
+                if (!promotions.openTrial()) return
+                purchaseReturnScreen = screen
+                requireLogin(Screen.PROFILE_TRIAL)
+            }
+            MobileRoute.PURCHASE -> { purchaseReturnScreen = screen; requireLogin(Screen.PROFILE_PURCHASE) }
+            MobileRoute.PROFILE -> { profileReturnScreen = screen; requireLogin(Screen.PROFILE) }
+            MobileRoute.USAGE -> { usageReturnScreen = screen; requireLogin(Screen.PROFILE_USAGE) }
+            else -> if (MobileRoute.web(link)) runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link).normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE))
+            }.onFailure { toast(promotionText("无法打开链接", "Unable to open link")) }
+        }
+    }
+
     private fun requireLogin(target: Screen) {
         if (user == null) screen = Screen.LOGIN_METHOD
         else {
@@ -13335,7 +13722,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun backPreviewScreen(): Screen? = when (screen) {
         Screen.PROFILE -> profileReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
         Screen.AGENT_SETTINGS -> agentSettingsReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
-        Screen.PROFILE_PURCHASE -> purchaseReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
+        Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL -> purchaseReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
         Screen.PROFILE_USAGE -> usageReturnScreen.takeUnless { it == Screen.SESSION_DETAIL && selectedSession == null } ?: Screen.HOME
         Screen.PROFILE_PRICING, Screen.PROFILE_BILLING, Screen.PROFILE_LANGUAGE, Screen.PROFILE_FONT_SIZE,
         Screen.PROFILE_STORAGE, Screen.PROFILE_PRIVACY, Screen.PROFILE_HELP, Screen.PROFILE_ABOUT -> Screen.PROFILE
@@ -13377,9 +13764,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                     it == Screen.TASK_SEARCH || it == Screen.SESSION_DETAIL || it == Screen.CLOUD_DETAIL
                 } ?: Screen.HOME
             }
-            Screen.CLOUD_DETAIL -> { resetCloudInput(); screen = cloudOrigin }
+            Screen.CLOUD_DETAIL -> {
+                resetCloudInput(clearHome = false)
+                workspace?.scheduleNavigation?.runTarget = null
+                screen = cloudOrigin
+            }
+            Screen.SCHEDULES -> screen = Screen.HOME
             Screen.SESSION_DETAIL -> leaveRemoteSessionDetail()
-            Screen.PROFILE_PURCHASE -> screen = purchaseReturnScreen.takeUnless {
+            Screen.PROFILE_PURCHASE, Screen.PROFILE_TRIAL -> screen = purchaseReturnScreen.takeUnless {
                 it == Screen.SESSION_DETAIL && selectedSession == null
             } ?: Screen.HOME
             Screen.PROFILE_USAGE -> screen = backPreviewScreen() ?: Screen.PROFILE

@@ -980,7 +980,7 @@ describe('DshRuntimeAdapter', () => {
     expect(JSON.stringify(messages)).not.toContain('internal gateway body');
   });
 
-  test('tracks transport llm/retry progress and persists stream-interrupted error when retries exhaust', async () => {
+  test.each([undefined, 'text-delta', 'reasoning-delta', 'thinking-delta'])('keeps continuation after failed %s retries', async (deltaType) => {
     const { store, messages } = createInMemoryStore({
       id: 'cw-reconnect-fail',
       cwd: '/tmp/work',
@@ -993,56 +993,26 @@ describe('DshRuntimeAdapter', () => {
       promptSession: vi.fn(async () => ({ accepted: true })),
       onWaterfall: vi.fn(() => () => undefined),
       followSession: vi.fn(async function* () {
-        yield {
-          type: 'event',
-          event: {
-            type: 'llm/retry',
-            seq: 20,
-            data: {
-              retry: 1,
-              maxRetries: 3,
-              delayMs: 500,
-              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-            },
-          },
-        };
-        yield {
-          type: 'event',
-          event: {
-            type: 'llm/retry',
-            seq: 21,
-            data: {
-              retry: 2,
-              maxRetries: 3,
-              delayMs: 1000,
-              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-            },
-          },
-        };
-        yield {
-          type: 'event',
-          event: {
-            type: 'llm/retry',
-            seq: 22,
-            data: {
-              retry: 3,
-              maxRetries: 3,
-              delayMs: 2000,
-              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-            },
-          },
-        };
+        const failure = { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET) QA-LOG-CANARY' };
+        let seq = 20;
+        for (let retry = 1; retry <= 3; retry++) {
+          const data = { retry, maxRetries: 3, delayMs: 500 * 2 ** (retry - 1), failure };
+          yield { type: 'event', event: { type: 'llm/retry', seq: seq++, data } };
+          if (deltaType) {
+            yield { type: 'assistant-stream', frame: { type: 'start' } };
+            const chunk = { type: deltaType, index: 0, text: 'provisional content' };
+            yield { type: 'assistant-stream', frame: { type: 'chunk', chunk } };
+            const outcome = { kind: 'committed', eventType: 'assistant/attempt', seq };
+            yield { type: 'assistant-stream', frame: { type: 'end', outcome } };
+            yield { type: 'event', event: { type: 'assistant/attempt', seq: seq++, data: {} } };
+          }
+        }
         yield {
           type: 'event',
           event: {
             type: 'turn/end',
-            seq: 23,
-            data: {
-              reason: {
-                kind: 'error',
-                error: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-              },
-            },
+            seq,
+            data: { reason: { kind: 'error', error: failure } },
           },
         };
       }),
@@ -1064,7 +1034,15 @@ describe('DshRuntimeAdapter', () => {
     adapter.on('error', (_sid, err) => errors.push(err));
     adapter.on('messageUpdate', (_sid, messageId, _content, metadata) => updates.push({ messageId, metadata }));
 
-    await adapter.continueSession('cw-reconnect-fail', '科普一下');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await adapter.continueSession('cw-reconnect-fail', '科普一下');
+      expect(JSON.stringify(log.mock.calls)).not.toContain('QA-LOG-CANARY');
+    } finally {
+      log.mockRestore();
+    }
+    expect(messages.some((m) => m.type === 'assistant')).toBe(false);
+    expect(updates.some((u) => u.metadata?.status === ModelReconnectStatus.Recovered)).toBe(false);
 
     const reconnectMessages = messages.filter(
       (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
@@ -1095,7 +1073,7 @@ describe('DshRuntimeAdapter', () => {
       .toContain('reconnectAttempts=3/3');
   });
 
-  test('settles transport reconnect row to recovered when a later attempt streams output', async () => {
+  test('settles a single reconnect only after a later attempt commits', async () => {
     const { store, messages } = createInMemoryStore({
       id: 'cw-reconnect-ok',
       cwd: '/tmp/work',
@@ -1121,17 +1099,22 @@ describe('DshRuntimeAdapter', () => {
           },
         };
         yield { type: 'assistant-stream', frame: { type: 'start' } };
+        yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'partial' } } };
+        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'abandoned' } } };
+        const failure = { code: 'TRANSPORT', message: 'terminated' };
+        yield { type: 'event', event: { type: 'llm/retry', seq: 31, data: { retry: 2, maxRetries: 3, failure } } };
+        yield { type: 'assistant-stream', frame: { type: 'start' } };
         yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: '恢复成功' } } };
-        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 31 } } };
+        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 32 } } };
         yield {
           type: 'event',
           event: {
             type: 'assistant/message',
-            seq: 31,
+            seq: 32,
             data: { message: { role: 'assistant', content: [{ type: 'text', text: '恢复成功' }] } },
           },
         };
-        yield { type: 'event', event: { type: 'turn/end', seq: 32, data: { reason: { kind: 'completed' } } } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 33, data: { reason: { kind: 'completed' } } } };
       }),
     } as unknown as DshTypertClient;
 
@@ -1148,13 +1131,14 @@ describe('DshRuntimeAdapter', () => {
 
     await adapter.continueSession('cw-reconnect-ok', 'hello');
 
-    const reconnectMsg = messages.find(
+    const reconnectMessages = messages.filter(
       (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
     );
-    expect(reconnectMsg?.metadata).toMatchObject({
+    expect(reconnectMessages).toHaveLength(1);
+    expect(reconnectMessages[0].metadata).toMatchObject({
       kind: CoworkSystemMessageKind.ModelReconnect,
-      status: 'recovered',
-      attempt: 1,
+      status: ModelReconnectStatus.Recovered,
+      attempt: 2,
       maxAttempts: 3,
     });
     expect(messages.some((m) => m.type === 'assistant' && m.content === '恢复成功')).toBe(true);
@@ -1391,7 +1375,7 @@ describe('DshRuntimeAdapter', () => {
     expect(emitted[2].metadata?.imageEdits).toEqual(messages[2].metadata?.imageEdits);
   });
 
-  test('forwards the transport error from the DSH stream with the confirmed failed request ID', async () => {
+  test.each([false, true, undefined])('only forwards a stream error with a confirmed inactive request (hasActiveRun=%s)', async hasActiveRun => {
     const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
     const message = 'terminated: other side closed (UND_ERR_SOCKET)';
     const client = {
@@ -1409,16 +1393,24 @@ describe('DshRuntimeAdapter', () => {
         bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
     });
     const evidence = vi.spyOn(DshRemoteTurnEvidence.prototype, 'query').mockResolvedValueOnce({
-      status: 'failed', runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+      status: DshRemoteTurnStatus.Failed, runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION, hasActiveRun,
     });
     const terminal = vi.fn();
+    const reconcile = vi.fn();
+    adapter.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, reconcile);
     adapter.on('error', vi.fn());
     adapter.on('runTermination', terminal);
     try {
       await adapter.continueSession('local', 'hello', { requestId: 'request',
         localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
-      expect(evidence).toHaveBeenCalledWith('local', 'request');
-      expect(terminal).toHaveBeenCalledWith('local', 'request', 'failed', message);
+      expect(evidence).toHaveBeenCalledWith('local', 'request', undefined, false, expect.any(Function));
+      if (hasActiveRun === false) {
+        expect(terminal).toHaveBeenCalledWith('local', 'request', DshRemoteTurnStatus.Failed, message);
+        expect(reconcile).not.toHaveBeenCalled();
+      } else {
+        expect(terminal).not.toHaveBeenCalled();
+        expect(reconcile).toHaveBeenCalledWith('local', 'request');
+      }
     } finally {
       evidence.mockRestore();
     }

@@ -37,6 +37,9 @@ export const ASK_USER_QUESTION_TIMEOUT_MS = 15 * 60_000;
  */
 export const COWORK_TEMP_SESSION_ID_PREFIX = 'temp-';
 
+export const getPersistedCoworkSessionId = (sessionId: string | null | undefined): string | null =>
+  sessionId && !sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX) ? sessionId : null;
+
 export const desktopRequestId = (submissionId: string): string => `desktop-${submissionId}`;
 
 /** New desktop follow-ups keep the same UUID in the composer and in SQLite. */
@@ -169,6 +172,10 @@ export const CoworkIpcChannel = {
   MediaStatusPollUpdate: 'cowork:media:statusPollUpdate',
   ForkSession: 'cowork:session:fork',
   ContinueLegacySession: 'cowork:session:continueLegacy',
+  ListRecoveredSteers: 'cowork:recoveredSteers:list',
+  PrepareRecoveredSteer: 'cowork:recoveredSteers:prepare',
+  DeleteRecoveredSteer: 'cowork:recoveredSteers:delete',
+  RecoveredSteersChanged: 'cowork:recoveredSteers:changed',
   CreateFromHistory: 'cowork:session:createFromHistory',
   DeleteSession: 'cowork:session:delete',
   DeleteSessions: 'cowork:session:deleteBatch',
@@ -176,7 +183,10 @@ export const CoworkIpcChannel = {
   SubTaskHistory: 'cowork:subTask:history',
   SubagentList: 'cowork:subagent:list',
   SubagentListByAgent: 'cowork:subagent:listByAgent',
+  SubagentSearch: 'cowork:subagent:search',
+  SubagentPromote: 'cowork:subagent:promote',
   SubagentDelete: 'cowork:subagent:delete',
+  SubagentsChanged: 'cowork:subagents:changed',
   MarkSessionViewed: 'cowork:session:markViewed',
   SetActiveSession: 'cowork:session:setActive',
   SeedNewUserWelcomeTask: 'cowork:session:seedNewUserWelcomeTask',
@@ -220,6 +230,27 @@ export type CoworkIpcChannel = typeof CoworkIpcChannel[keyof typeof CoworkIpcCha
 export interface CoworkSessionsChangedPayload {
   sessionIds: string[];
   deletedSessionIds?: string[];
+}
+
+export const SubagentRunStatusValue = {
+  Running: 'running',
+  Done: 'done',
+  Error: 'error',
+} as const;
+export type SubagentRunStatusValue =
+  typeof SubagentRunStatusValue[keyof typeof SubagentRunStatusValue];
+
+export interface CoworkSubagentsChangedPayload {
+  parentSessionId: string;
+  agentIds: string[];
+  runId?: string;
+  status?: SubagentRunStatusValue;
+}
+
+export interface PromoteSubagentRunRequest {
+  parentSessionId: string;
+  runId: string;
+  initialPrompt?: string;
 }
 
 export const CoworkOnboardingMessageKind = {
