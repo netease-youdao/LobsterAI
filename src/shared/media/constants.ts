@@ -23,6 +23,7 @@ export const MediaTaskPhase = {
 } as const;
 
 export const MediaProtocol = { Legacy: 1, Durable: 2 } as const;
+export const MediaErrorCode = { InsufficientCredits: 40204 } as const;
 export const ImageProcessingOperation = {
   Erase: 'erase',
   EraseWatermark: 'erase_watermark',
