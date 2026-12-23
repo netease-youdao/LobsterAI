@@ -108,7 +108,9 @@ function attestedContext(message, ids, originalInputs) {
     case 'skill-catalog': return source.form === 'catalog' && Array.isArray(source.entries);
     case 'working-directory': return true;
     case 'model-selection':
-    case 'repeat-tool-reminder': return source.form === 'notice' && typeof source.summary === 'string';
+    case 'repeat-tool-reminder':
+    // Older DSH sessions used this name for the same progress reminder.
+    case 'latest-reminder': return source.form === 'notice' && typeof source.summary === 'string';
     case 'lobsterai-output-continuation': return message.role === 'user' && typeof source.withoutText === 'boolean';
     default: return false;
   }
@@ -660,7 +662,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       || matchesPolicyNotice(item, policyNotices.get(item.id)?.text)
       || matchesJobNotice(item, jobNotices.get(item.id))
       || isVerifiedContinuation(item, continuationNotices)
-      || ['working-directory', 'skill-catalog', 'model-selection', 'tool-jobs', 'lobsterai-output-continuation'].includes(item.source?.kind)
+      || ['working-directory', 'skill-catalog', 'model-selection', 'repeat-tool-reminder', 'latest-reminder', 'tool-jobs', 'lobsterai-output-continuation'].includes(item.source?.kind)
         && attestedContext(item, passiveIds, originalInputs));
   const unused = item => !duplicateSteers.has(item.rpcId) && !deliveredSteers.has(item.rpcId) && !claimedMessages.has(item.id);
   const isRecoverableSteer = item => {
