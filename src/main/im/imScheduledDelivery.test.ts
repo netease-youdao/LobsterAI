@@ -352,6 +352,7 @@ describe('instructions, summaries, and subagent guard', () => {
     });
     expect(feishuInstr).toContain('lobster_schedule');
     expect(feishuInstr).toContain('deliveryTarget="desktop"');
+    expect(feishuInstr).toContain('Do not write or run a script');
     expect(feishuInstr).not.toContain('popoGroup');
 
     const popoInstr = imScheduleInstruction({
@@ -374,6 +375,7 @@ describe('instructions, summaries, and subagent guard', () => {
       to: 'oc_1',
     });
     expect(feishuExec).toContain('feishu');
+    expect(feishuExec).toContain('Do not use a script');
     expect(feishuExec).toContain('MEDIA:./relative/path');
 
     const popoGroupExec = scheduledImDeliveryInstruction({

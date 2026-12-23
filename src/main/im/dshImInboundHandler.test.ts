@@ -590,20 +590,23 @@ describe('DshImInboundHandler', () => {
   });
 
   test.each([
-    [RetainedImPlatform.Popo, 'Alice@example.com', 'Alice@example.com'],
-    [RetainedImPlatform.Popo, '12345', 'direct:12345'],
-    [RetainedImPlatform.Feishu, 'oc_PrivateChat', 'oc_PrivateChat'],
-    [RetainedImPlatform.DingTalk, 'cidPrivate', 'cidPrivate'],
-    [RetainedImPlatform.Weixin, 'Mixed@im.wechat', 'Mixed@im.wechat'],
-  ] as const)('%s schedules replies to the active private chat %s', async (platform, chatId, to) => {
+    [RetainedImPlatform.Popo, ImPeerKind.Direct, 'Alice@example.com', 'Alice@example.com'],
+    [RetainedImPlatform.Popo, ImPeerKind.Direct, '12345', 'direct:12345'],
+    [RetainedImPlatform.Feishu, ImPeerKind.Direct, 'oc_PrivateChat', 'oc_PrivateChat'],
+    [RetainedImPlatform.DingTalk, ImPeerKind.Direct, 'cidPrivate', 'cidPrivate'],
+    [RetainedImPlatform.Weixin, ImPeerKind.Direct, 'Mixed@im.wechat', 'Mixed@im.wechat'],
+    [RetainedImPlatform.Feishu, ImPeerKind.Group, 'oc_Group', 'oc_Group'],
+    [RetainedImPlatform.DingTalk, ImPeerKind.Group, 'cid+Group==', 'cid+Group=='],
+  ] as const)('%s schedules replies to the active %s chat %s', async (platform, chatType, chatId, to) => {
     const { handler, runtime, sessions } = createFixture();
     const instanceId = 'bot-12345678-full';
     const pending = handler.enqueue({
-      platform, instanceId, chatId, chatType: ImPeerKind.Direct, senderId: 'sender', text: 'daily weather',
+      platform, instanceId, chatId, chatType, senderId: 'sender', text: 'daily weather',
     });
     await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
     const [session] = sessions.values();
-    expect(runtime.startSession).toHaveBeenCalledWith(session.id, 'daily weather', expect.objectContaining({
+    const expectedText = chatType === ImPeerKind.Group ? '[sender] daily weather' : 'daily weather';
+    expect(runtime.startSession).toHaveBeenCalledWith(session.id, expectedText, expect.objectContaining({
       imDeliveryInstruction: expect.stringContaining('automatically delivered back to this chat'),
     }));
     expect(handler.resolveActiveImScheduleDelivery('other-session')).toBeUndefined();
