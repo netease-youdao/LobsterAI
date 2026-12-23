@@ -123,15 +123,26 @@ internal object RemoteQuestionPolicy {
         return values.values.sortedBy { it.id }
     }
 
-    fun statusLabel(question: RemoteQuestion, submitting: Boolean, now: Instant,
-                    capabilities: RemoteControlCapabilities?, desktop: RemoteDesktop?,
-                    decisionsReady: Boolean): String = when {
-        submitting -> "正在核对处理结果"
-        question.requiresLocalAction || !question.remoteAllowed -> "请在电脑处理"
-        runCatching { !Instant.parse(question.expiresAt).isAfter(now) }.getOrDefault(true) -> "问题已过期"
-        capabilities == null || capabilities.projectionVersion < 5 || "question_response_v1" !in capabilities.capabilities -> "请在电脑处理"
-        desktop == null || !desktop.isOnline || !desktop.hasControlAccess || !desktop.remoteEnabled -> "电脑离线"
-        !decisionsReady -> "问题状态正在同步，可在电脑上回答"
-        else -> "正在核对处理结果"
+    fun expiredForStop(question: RemoteQuestion, runId: String?, now: Instant): Boolean =
+        question.pendingForDisplay && question.runId == runId && question.resolution.phase == "idle" &&
+            runCatching { !Instant.parse(question.expiresAt).isAfter(now) }.getOrDefault(false)
+
+    fun statusLabel(
+        question: RemoteQuestion, submitting: Boolean, now: Instant,
+        capabilities: RemoteControlCapabilities?, desktop: RemoteDesktop?,
+        decisionsReady: Boolean, networkAvailable: Boolean, canStop: Boolean = false,
+    ): String {
+        val deadline = runCatching { Instant.parse(question.expiresAt) }.getOrNull()
+        return when {
+            submitting || question.resolution.phase in setOf("submitting", "unknown") -> "正在核对回答，请勿重复提交"
+            deadline == null -> "暂不支持手机回答，请在电脑处理"
+            !deadline.isAfter(now) && canStop -> "已超时，可在电脑回答或停止本轮"
+            !deadline.isAfter(now) -> "已超时，请在电脑回答"
+            question.requiresLocalAction || !question.remoteAllowed -> "仅限在电脑上回答"
+            !networkAvailable -> "手机已离线，请检查网络"
+            desktop != null && !desktop.isOnline -> "电脑已离线，请检查连接"
+            !decisionsReady || capabilities == null || desktop == null -> "正在同步问题…"
+            else -> "暂不支持手机回答，请在电脑处理"
+        }
     }
 }

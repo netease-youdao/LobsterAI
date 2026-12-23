@@ -7770,10 +7770,11 @@ class MainActivity : AdaptiveOrientationActivity() {
         val hasStopRequest = currentRun?.let {
             remoteStopRequests[session.id to it.id]?.blocksRetry(it.status)
         } == true
-        val canStopRun = !hasStopRequest && networkAvailable && RemoteCancellationPolicy.canRequestStop(currentRun?.status) &&
+        val stopReady = !hasStopRequest && networkAvailable &&
             detailDevice?.hasControlAccess == true && "run.cancel" in detailDevice.capabilities &&
             remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
             !remoteCommandBusy
+        val canStopRun = stopReady && RemoteCancellationPolicy.canRequestStop(currentRun?.status)
         val sendUnavailable = if (!networkAvailable) "网络不可用，草稿已保留" else if (detailDevice?.isOnline == false) "电脑离线，草稿会保留" else
             if (projectionWaitingMessage != null) projectionWaitingMessage else
             if ((remoteDetailStaleSessionId == session.id || !hasCurrentRemoteReadBaseline()) || remoteControlStateStale)
@@ -8005,6 +8006,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                             if (visibleQuestion != null) {
                                 RemoteQuestionCard(session, visibleQuestion, selectedAnswers, otherAnswers,
                                     now, questionIndex, { questionIndex = it }, { questionReplyFocused = it },
+                                    stopReady = stopReady && currentRun?.id == visibleQuestion.runId &&
+                                        RemoteCancellationPolicy.canRequestStop(currentRun.status, hasExpiredQuestion = true),
+                                    stopping = isStoppingRun,
                                     later = { focusManager.clearFocus(); questionDeferred = true })
                             } else if (visibleApproval != null) {
                                 RemoteApprovalPrompt(session, visibleApproval, now, pendingApprovals,
@@ -9751,10 +9755,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private fun questionControlReady(session: RemoteSessionSummary): Boolean =
+        decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale
+
     private fun canRespondToQuestion(session: RemoteSessionSummary, question: RemoteQuestion, now: java.time.Instant): Boolean {
         val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId }
         val capabilities = remoteClient?.controlCapabilities
-        return networkAvailable && decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
+        return networkAvailable && questionControlReady(session) &&
             desktop != null && capabilities?.sessionControl == true && RemoteQuestionPolicy.canRespond(question, capabilities.capabilities,
                 capabilities.projectionVersion, desktop, session.runId, session.runStatus, remoteQuestionBusyId != null, now)
     }
@@ -9762,15 +9769,21 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun RemoteQuestionCard(session: RemoteSessionSummary, question: RemoteQuestion,
         selected: MutableMap<String, Set<String>>, other: MutableMap<String, String>, now: java.time.Instant,
-        page: Int, stepTo: (Int) -> Unit, onReplyFocus: (Boolean) -> Unit, later: () -> Unit) {
-        val canRespond = canRespondToQuestion(session, question, now)
-        val status = if (canRespond) null else RemoteQuestionPolicy.statusLabel(
+        page: Int, stepTo: (Int) -> Unit, onReplyFocus: (Boolean) -> Unit,
+        stopReady: Boolean, stopping: Boolean, later: () -> Unit) {
+        val canRespond = !stopping && canRespondToQuestion(session, question, now)
+        val stop: (() -> Unit)? = if (stopReady && !stopping && remoteQuestionBusyId == null &&
+            questionControlReady(session) && RemoteQuestionPolicy.expiredForStop(question, session.runId, now)) {
+            { cancelRemoteCurrentRun(question) }
+        } else null
+        val status = if (stopping) "正在停止，草稿会保留" else if (canRespond) null else RemoteQuestionPolicy.statusLabel(
             question, remoteQuestionBusyId == question.id, now, remoteClient?.controlCapabilities,
-            remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId }, decisionReadySessionId == session.id,
+            remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId },
+            questionControlReady(session) && remoteQuestionBusyId == null && session.runId == question.runId, networkAvailable, canStop = stop != null,
         )
         val media = remember(question) { MediaConfirmation.from(question.items) }
         if (media != null) {
-            MediaConfirmationCard(media, question, status?.let(::t), later,
+            MediaConfirmationCard(media, question, status?.let(::t), later, stop,
                 answer = { label -> submitRemoteQuestion(session, question, "answer", mapOf(question.items.single().id to listOf(label))) },
                 cancel = { submitRemoteQuestion(session, question, "cancel", emptyMap()) })
             return
@@ -9788,11 +9801,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         val missing = question.items.indexOfFirst { !it.accepts(answers.getValue(it.id)) }
         val currentValid = item != null && item.accepts(answers.getValue(item.id))
         val jump = next == null && currentValid && missing >= 0
-        DisposableEffect(question.id, item?.id) { onDispose { onReplyFocus(false) } }
+        DisposableEffect(question.id, item?.id, canRespond) { onDispose { onReplyFocus(false) } }
         val header = item?.header.orEmpty().trim()
         val showMetadata = item != null && (question.items.size > 1 || item.multiSelect ||
             header.isNotEmpty() && header != question.title && header != item.question)
         ConversationPrompt(questionTitle(question), LobsterIconName.QuestionBubble, later = later, collapseLabel = t("收起问题"), stacked = next != null,
+            notice = status?.let(::t),
             stepper = if (showMetadata && item != null) ({
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (question.items.size > 1) DecisionStepper(index, question.items.size, t("上一题"), t("下一题"), ::step)
@@ -9802,7 +9816,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (item.multiSelect) Text(t("可多选"), style = LobsterTypography.Badge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }) else null,
-            reply = if (item?.isOther == true) ({
+            reply = if (canRespond && item?.isOther == true) ({
                 BasicTextField(value = other[item.id].orEmpty(), onValueChange = { value ->
                     other[item.id] = value
                     if (!item.multiSelect && value.isNotBlank()) selected.remove(item.id)
@@ -9821,6 +9835,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     })
             }) else null, actions = {
+            if (stop != null) PromptAction(t("停止本轮"), false, onClick = stop)
             if (canRespond && item != null) {
                 if (item.allowSkip) PromptAction(t("跳过"), false) {
                     selected.remove(item.id)
@@ -9852,9 +9867,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                         else -> submitRemoteQuestion(session, question, "answer", currentAnswers())
                     }
                 }
-            }
-            if (status != null) {
-                Text(t(status), style = LobsterTypography.Caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }) {
             if (item != null) {
@@ -11484,15 +11496,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         RemoteRunControlResolver.currentRun(session, remotePendingSend,
             remoteOptimisticCreate?.takeIf { it.sessionId == session.id }?.runId)
 
-    private fun cancelRemoteCurrentRun() {
+    private fun cancelRemoteCurrentRun() = cancelRemoteCurrentRun(null)
+
+    private fun cancelRemoteCurrentRun(question: RemoteQuestion?) {
         val session = selectedSession ?: return
         if ((remoteDetailStaleSessionId == session.id || !hasCurrentRemoteReadBaseline()) || remoteControlStateStale) return
         val client = remoteClient ?: return
         val ownerId = user?.userId ?: return
         val device = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return
         val run = currentRemoteRun(session) ?: return
+        if (question != null && (question !in remoteQuestions || remoteQuestionBusyId != null ||
+            !questionControlReady(session) || !RemoteQuestionPolicy.expiredForStop(question, run.id, decisionNow()))) return
         if (remoteStopRequests[session.id to run.id]?.blocksRetry(run.status) == true ||
-            !networkAvailable || remoteCommandBusy || !RemoteCancellationPolicy.canRequestStop(run.status) ||
+            !networkAvailable || remoteCommandBusy || !RemoteCancellationPolicy.canRequestStop(run.status, question != null) ||
             !device.hasControlAccess || "run.cancel" !in device.capabilities) return
         val commandId = UUID.randomUUID().toString().lowercase()
         val request = runCatching { JSONObject().apply {

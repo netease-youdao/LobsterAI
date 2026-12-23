@@ -445,10 +445,13 @@ struct Index {
     return row.runId;
   }
   private stopAllowed():boolean {
+    return this.canStopTarget();
+  }
+  private canStopTarget(expiredQuestionRun?:string):boolean {
     const target = this.liveControl;
     return this.pickerOnline && !!target && target.session === this.currentId && !this.liveStale && !this.readingMessages && !this.messageReadFailed &&
       !this.catalogError && !this.catalogBusy && !this.stopRecords.has(this.stopKey(target)) &&
-      canStop(target,this.findDesktop(target.device));
+      canStop(target,this.findDesktop(target.device),expiredQuestionRun);
   }
   private pollStoppedRun(target:StopTarget):void {
     clearTimeout(this.stopPoll);
@@ -492,10 +495,11 @@ struct Index {
     } catch (_) { /* Keep the original command while its outcome is unknown. */ }
     if (current() && id && this.stopIds.get(key) === id) { this.pollStoppedRun(target); }
   }
-  private async stopRemote():Promise<void> {
+  private async stopRemote(expiredQuestionRun?:string):Promise<void> {
     const target = this.liveControl;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
-    if (!conn || !target || !this.stopAllowed()) { return; }
+    if (!conn || !target || !this.canStopTarget(expiredQuestionRun)) { return; }
+    if (expiredQuestionRun && target.run !== expiredQuestionRun) { return; }
     const key = this.stopKey(target);
     const id = util.generateRandomUUID();
     const stop = analytics.begin('remote_command',{'operation':'stop','command_id':id,'command_type':'cancel_run'});
@@ -4045,7 +4049,10 @@ struct Index {
       }
       if (this.liveControl && this.remoteIds.has(this.currentId) && this.pageVisible) {
         ForEach([this.historyScope+'|'+this.currentId],(key:string) => {
-          ConversationDecisions({session:this.currentId,contextVersion:this.liveSequence,conversation:() => this.current(),deviceId:this.liveControl!.device,device:this.findDesktop(this.liveControl!.device),
+          ConversationDecisions({session:this.currentId,networkAvailable:this.pickerOnline,contextVersion:this.liveSequence,conversation:() => this.current(),deviceId:this.liveControl!.device,device:this.findDesktop(this.liveControl!.device),
+            canStopExpired:this.canStopTarget(this.liveControl!.run),
+            stopping:this.liveControl!.status === 'cancelling' || this.stopRecords.has(this.stopKey(this.liveControl!)),
+            stopExpired:(run:string) => { if (key === this.historyScope+'|'+this.currentId) this.stopRemote(run); },
             run:this.liveControl!.run,status:this.liveControl!.status,baseline:!this.snapshotUnverified && !this.liveStale && !this.messageReadFailed && !this.catalogBusy && !this.catalogError,
             maxPanelHeight:Math.max(96,Math.min(360,this.visibleHeight*0.4)),
             approvalHeight:Math.max(96,this.visibleHeight-(this.questionReplyFocused ? 0 : this.composerHeight)-112),
