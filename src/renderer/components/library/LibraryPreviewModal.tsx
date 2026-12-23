@@ -285,12 +285,14 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
         ? () => setActivePopover(undefined)
         : onClose;
 
+  // The native Word view requires all four host corners to pass hit testing.
+  // Clipping the bottom corners keeps the view hidden behind its loading state.
   return (
     <Modal
       onClose={onClose}
       onEscape={handleEscape}
       overlayClassName="fixed inset-0 z-40 flex h-[100dvh] items-center justify-center bg-black/45 px-4 py-12 backdrop-blur-[2px] lg:px-8"
-      className="non-draggable flex h-full max-h-[820px] min-h-0 w-full max-w-[1320px] min-w-0 overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+      className="non-draggable flex h-full max-h-[820px] min-h-0 w-full max-w-[1320px] min-w-0 overflow-hidden rounded-2xl has-[[data-word-panel-host]]:rounded-b-none border border-border bg-background shadow-2xl"
     >
       <section
         role="dialog"
