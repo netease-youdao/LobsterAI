@@ -2725,8 +2725,10 @@
 "iap.refund.consent_short" = "向 Apple 提供退款审核信息（可选）";
 "iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议（可选）";
 "iap.refund.details" = "了解详情";
-"iap.refund.agree_action" = "同意并%@";
-"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，关闭不影响购买和已购权益。你可随时在「设置」的「隐私与权限」或订阅页更改。积分抵扣需另行确认。";
+"iap.refund.selected" = "已勾选";
+"iap.refund.unselected" = "未勾选";
+"iap.refund.agree_action" = "同意提供退款信息并%@";
+"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，关闭不影响购买和已购权益。如需更改，请前往「我的」→「隐私与权限」→「Apple 退款审核信息授权」。积分抵扣需另行确认。";
 "iap.refund.load_error" = "暂时无法读取退款审核授权，请重试。";
 "iap.refund.save_error" = "暂时无法确认修改结果，请刷新核对。";
 "iap.refund.checkout" = "已确认退款积分抵扣。后续符合条件的付费周期最多抵扣 %@，可在「了解详情」中暂停。";

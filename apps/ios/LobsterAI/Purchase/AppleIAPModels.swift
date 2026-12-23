@@ -30,8 +30,9 @@ struct IAPRefundReview: Decodable {
     let offsetsEnabled: Bool
     let cases: [Item]
 
-    // Checkout and Settings share the same initial selection. Reads never grant consent.
-    var checkoutConsentSelected: Bool { allowed || consentRevision == "0" }
+    // Older servers cannot distinguish checkout declines from Settings opt-outs.
+    var checkoutDefaultSelected: Bool?
+    var checkoutConsentSelected: Bool { allowed || consentRevision == "0" || checkoutDefaultSelected == true }
 
     struct Item: Decodable, Identifiable {
         let id, version, appleOrderId, purchaseAt, refundedAt: String
