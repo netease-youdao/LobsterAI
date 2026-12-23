@@ -677,6 +677,7 @@ import {
 import { installMainWindowZoom, MAC_TRAFFIC_LIGHT_POSITION, scaleRendererCoordinates } from './libs/mainWindowZoom';
 import { formatPersistedImageLink, inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
 import { mediaConfirmationQuote } from './libs/mediaConfirmationRequests';
+import { mediaCreditErrorMessage } from './libs/mediaCreditError';
 import { MediaDownloadCoordinator } from './libs/mediaDownloadCoordinator';
 import { formatMediaLayerLines } from './libs/mediaLayers';
 import { compactMediaDetails, compactMessageMetadataMedia, mediaSourceKey } from './libs/mediaMetadataCompaction';
@@ -8341,12 +8342,13 @@ if (!gotTheLock) {
           details: { status: 'failed', warnings: ['MEDIA_SUBSCRIPTION_REQUIRED'] },
         };
       }
-      if (body.code === 40204) {
-        console.warn('[MediaGeneration] server rejected generate request because quota was exhausted.');
+      const creditError = mediaCreditErrorMessage(body);
+      if (creditError) {
+        console.warn('[MediaGeneration] Server rejected generation due to insufficient credits.');
         return {
-          content: [{ type: 'text', text: 'Media generation quota exhausted for this period. Please wait for quota reset or upgrade your plan.' }],
+          content: [{ type: 'text', text: creditError }],
           isError: true,
-          details: { status: 'failed', warnings: ['MEDIA_QUOTA_EXHAUSTED'] },
+          details: { status: MediaTaskStatus.Failed, warnings: ['MEDIA_QUOTA_EXHAUSTED'] },
         };
       }
       if (body.code !== 0) {
@@ -8965,7 +8967,7 @@ if (!gotTheLock) {
           getMediaTaskStore().saveIntent({ ...intent, rejected: true });
           mediaUsage.reject(intent.toolCallId, body.code,
             mediaServerFailureFields(body.code, Boolean(resolveEnterpriseQuotaError(body.code, body.message))));
-          emitMediaTaskMessage(intent.sessionId, body.message || t('mediaGenerationRecoveryFailed'));
+          emitMediaTaskMessage(intent.sessionId, mediaCreditErrorMessage(body) || body.message || t('mediaGenerationRecoveryFailed'));
         }
       } catch (error) { console.debug('[MediaGeneration] Intent recovery deferred:', error); }
     }

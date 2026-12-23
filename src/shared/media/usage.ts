@@ -1,5 +1,6 @@
 import { UsageFailureCode, UsageStage } from '../analytics/usage';
 import { MediaConfirmationReason } from './confirmation';
+import { MediaErrorCode } from './constants';
 
 export const MediaGenerationGateReason = {
   MediaNotEnabled: 'MEDIA_NOT_ENABLED',
@@ -45,7 +46,7 @@ export function mediaServerFailureFields(
   return {
     failureStage: UsageStage.Submit,
     failureCode:
-      enterpriseQuota || code === 40204
+      enterpriseQuota || code === MediaErrorCode.InsufficientCredits
         ? UsageFailureCode.Quota
         : code === 40203
           ? UsageFailureCode.Subscription
