@@ -2780,6 +2780,10 @@ const getDshBootstrap = (): DshBootstrap => {
         if (!selection) return null;
 
         let effectivePresetId: ModelPresetId | undefined = clearStoredModel ? undefined : session?.modelPresetId ?? undefined;
+        let presetServerMeta: ReturnType<typeof getServerModelMetadata> | undefined;
+        if (selection.provider === OpenClawProviderId.LobsteraiServer && effectivePresetId) {
+          presetServerMeta = getServerModelMetadata(modelPresetModelId(effectivePresetId)) ?? undefined;
+        }
 
         // Resolve virtual LobsterAI Plan presets (yd-fast / yd-ultra) to their
         // concrete backing model via `/api/models/<id>/resolve`, matching
@@ -2789,6 +2793,7 @@ const getDshBootstrap = (): DshBootstrap => {
           const presetId = parseModelPresetModelId(selection.model);
           if (presetId) {
             effectivePresetId = presetId;
+            presetServerMeta = getServerModelMetadata(selection.model) ?? undefined;
             if (resolveVirtualModelPresetForSession) {
               try {
                 const resolvedModelId = await resolveVirtualModelPresetForSession(
@@ -2809,6 +2814,7 @@ const getDshBootstrap = (): DshBootstrap => {
         const serverMeta = selection.provider === OpenClawProviderId.LobsteraiServer
           ? getServerModelMetadata(selection.model)
           : undefined;
+        const contextWindowMeta = serverMeta ?? presetServerMeta;
         const reasoningEffort = resolveEffectiveDshReasoningEffort({
           providerId: selection.provider,
           modelMetadata: serverMeta,
@@ -2823,8 +2829,8 @@ const getDshBootstrap = (): DshBootstrap => {
             (typeof session?.contextWindowOverride === 'number' && session.contextWindowOverride > 0
               ? session.contextWindowOverride
               : undefined)
-            ?? (effectivePresetId && typeof serverMeta?.presetContextWindows?.[effectivePresetId] === 'number'
-              ? serverMeta.presetContextWindows[effectivePresetId]!
+            ?? (effectivePresetId && typeof contextWindowMeta?.presetContextWindows?.[effectivePresetId] === 'number'
+              ? contextWindowMeta.presetContextWindows[effectivePresetId]!
               : undefined)
           )
           : undefined;
