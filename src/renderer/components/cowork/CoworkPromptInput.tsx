@@ -2215,6 +2215,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         if (pending?.phase !== FollowUpPhase.Preparing) return false;
         dispatch(setFollowUpPhase({ ...submission, phase: FollowUpPhase.Sending }));
       }
+      // A fast submit can unmount the home composer before its debounced draft save.
+      if (showFolderSelector && !sessionId && submitValue) {
+        dispatch(setDraftPrompt({ sessionId: draftKey, draft: submitValue }));
+      }
       const result = await onSubmit(
         promptPayload.finalPrompt,
         skillPrompt,

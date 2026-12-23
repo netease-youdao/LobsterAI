@@ -24,6 +24,7 @@ import {
   getPermissionPresetOption,
   PERMISSION_PRESET_OPTIONS,
   requiresPermissionPresetConfirmation,
+  resolvePermissionScope,
 } from './permissionPresetOptions';
 
 interface PermissionModeSelectorProps {
@@ -51,9 +52,7 @@ const PermissionModeSelector: React.FC<PermissionModeSelectorProps> = ({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const normalizedSessionId = typeof sessionId === 'string' && sessionId.trim()
-    ? sessionId.trim()
-    : undefined;
+  const { sessionId: normalizedSessionId, readOnly } = resolvePermissionScope(sessionId);
 
   useEffect(() => {
     setConfirmFullAccessOpen(false);
@@ -139,7 +138,7 @@ const PermissionModeSelector: React.FC<PermissionModeSelectorProps> = ({
   const CurrentIcon = PRESET_ICONS[currentOption.value];
 
   const applyPreset = async (nextPreset: DshPermissionPreset) => {
-    if (nextPreset === preset || updating) return;
+    if (readOnly || nextPreset === preset || updating) return;
     setUpdating(true);
     try {
       // Scope changes to the active session when inside a conversation; only
@@ -173,7 +172,7 @@ const PermissionModeSelector: React.FC<PermissionModeSelectorProps> = ({
       <button
         ref={triggerRef}
         type="button"
-        disabled={disabled || updating}
+        disabled={disabled || readOnly || updating}
         onClick={() => setOpen((prev) => !prev)}
         className={`flex items-center gap-1 rounded-lg transition-colors ${
           compact

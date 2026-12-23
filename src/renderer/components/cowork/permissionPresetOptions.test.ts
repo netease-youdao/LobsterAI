@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
   DshPermissionPreset,
@@ -11,9 +12,17 @@ import {
   getPermissionPresetOption,
   PERMISSION_PRESET_OPTIONS,
   requiresPermissionPresetConfirmation,
+  resolvePermissionScope,
 } from './permissionPresetOptions';
 
 describe('permissionPresetOptions', () => {
+  test('pending sessions read the home preset without allowing a global change', () => {
+    expect(resolvePermissionScope()).toEqual({ sessionId: undefined, readOnly: false });
+    expect(resolvePermissionScope(` ${COWORK_TEMP_SESSION_ID_PREFIX}1 `))
+      .toEqual({ sessionId: undefined, readOnly: true });
+    expect(resolvePermissionScope(' session-a ')).toEqual({ sessionId: 'session-a', readOnly: false });
+  });
+
   test('exposes all three DSH permission presets with localized full, short, and description labels', () => {
     expect(PERMISSION_PRESET_OPTIONS.map((option) => option.value)).toEqual([
       DshPermissionPreset.ReadOnly,

@@ -1,7 +1,15 @@
+import { getPersistedCoworkSessionId } from '../../../shared/cowork/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
   DshPermissionPreset,
 } from '../../../shared/dshEngine/hostConstants';
+
+export function resolvePermissionScope(sessionId?: string | null) {
+  const id = sessionId?.trim();
+  const persistedId = getPersistedCoworkSessionId(id);
+  // Pending sessions inherit the default, but only the home composer may edit it.
+  return { sessionId: persistedId ?? undefined, readOnly: Boolean(id && !persistedId) };
+}
 
 export interface PermissionPresetOptionDescriptor {
   value: DshPermissionPreset;

@@ -8,7 +8,7 @@ import { buildSessionTitleFromInput, buildSessionTitleInput } from '../../../com
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import { StagedAttachmentKind } from '../../../shared/attachments/constants';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
-import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
+import { COWORK_TEMP_SESSION_ID_PREFIX, CoworkSessionErrorCode } from '../../../shared/cowork/constants';
 import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPreview,
@@ -57,7 +57,7 @@ import {
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionPlanState, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, clearCurrentSession, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionPlanState, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import { clearSelection, selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -567,6 +567,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       const capabilities = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
       const { kitReferences, resolvedKitCapabilities } = capabilities;
+      const inheritedSkillIds = store.getState().cowork.draftInheritedSkillIds.__home__;
       const startPlan = buildCoworkStartPlan({
         prompt: effectivePrompt,
         title: fallbackTitle,
@@ -574,7 +575,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         configSystemPrompt: config.systemPrompt,
         kitIds: sessionKitIds,
         capabilities,
-        inheritedSkillIds: store.getState().cowork.draftInheritedSkillIds.__home__,
+        inheritedSkillIds,
         collaborationMode,
         cwd: currentAgentWorkingDirectory,
         agentId: currentAgentId,
@@ -704,12 +705,27 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       logCoworkViewModel(
         `creating session with model ${currentAgentSelectedModelRef || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server quota model is ${homeModelUsesServerQuota}`,
       );
-      const { success, session: startedSession, error: startError } = await coworkService.startSession({
+      const { success, session: startedSession, error: startError, code } = await coworkService.startSession({
         ...startPlan.options,
         exampleConnectorId,
         ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
       });
 
+      // Only the home composer can change the folder. The service already showed the error.
+      if (!startedSession && code === CoworkSessionErrorCode.WorkingDirectoryUnavailable
+        && isHomeView && store.getState().cowork.currentSession?.id === tempSessionId) {
+        dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: sessionKitIds }));
+        dispatch(setDraftSkillIds({
+          draftKey: '__home__', skillIds: sessionSkillIds, inheritedSkillIds, exampleConnectorId: draftExampleConnectorId,
+        }));
+        dispatch(selectAction(selectedActionId));
+        setPptHomeDraft(activePptDraft);
+        setDraftDshAgentPresetOverride(draftDshAgentPresetOverride);
+        // Roll back the temporary view without cancelling a history load started by the user.
+        dispatch(clearCurrentSession());
+        currentSessionIdRef.current = null;
+        return false;
+      }
       if (!startedSession && startError) {
         // Show the error as a system message in the temp session
         dispatch(addMessage({
