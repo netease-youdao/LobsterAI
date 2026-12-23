@@ -6,17 +6,30 @@ import {
   SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import {
+  buildThinkingConfigFromLevelMap,
+  buildThinkingLevelMapFromLevels,
+  DEFAULT_MANUAL_THINKING_LEVELS,
   findKimiK3ReservedCustomParamKeys,
+  GEMINI_MODEL_THINKING_LEVELS,
+  getCustomThinkingWireValueCount,
+  getSupportedThinkingLevelsFromMap,
+  ModelDiscoveryModality,
   ModelRuntimeProfile,
   ModelRuntimeProfileSource,
+  ModelThinkingLevel,
+  type ModelThinkingLevelMap,
   OpenClawApi,
+  ORDERED_MODEL_THINKING_LEVELS,
   resolveModelRuntimeProfile,
+  setThinkingLevelWireValue,
 } from '../../../shared/providers';
 import { isCustomProvider } from '../../config';
 import { i18nService } from '../../services/i18n';
+import { lookupModelMetadataForProvider } from '../../services/providerModelDiscovery';
+import { getModelThinkingLevelLabel } from '../modelSelector/ModelThinkingMenu';
 import {
   CONTEXT_WINDOW_PRESETS,
   getEffectiveApiFormat,
@@ -44,6 +57,9 @@ export interface ModelEditorDialogProps {
   setNewModelMaxTokens: (v: string) => void;
   newModelCustomParams: string;
   setNewModelCustomParams: (v: string) => void;
+  newModelThinkingLevelMap?: ModelThinkingLevelMap;
+  setNewModelThinkingLevelMap?: (v: ModelThinkingLevelMap | undefined) => void;
+  onTouchCapability?: (capability: 'image' | 'thinking') => void;
   activeProviderConfig: ProviderConfig;
   modelFormError: string | null;
   setModelFormError: (v: string | null) => void;
@@ -90,6 +106,9 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
   setNewModelMaxTokens,
   newModelCustomParams,
   setNewModelCustomParams,
+  newModelThinkingLevelMap,
+  setNewModelThinkingLevelMap,
+  onTouchCapability,
   activeProviderConfig,
   modelFormError,
   setModelFormError,
@@ -100,6 +119,81 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
   const isOpen = isAddingModel || isEditingModel;
   const hasCustomParams = newModelCustomParams.trim().length > 0;
   const [advancedOpen, setAdvancedOpen] = useState(hasCustomParams);
+  const [wireMappingOpen, setWireMappingOpen] = useState(false);
+  const [editingWire, setEditingWire] = useState<{ level: ModelThinkingLevel; value: string } | null>(null);
+  const [autoFilledNotice, setAutoFilledNotice] = useState(false);
+  const touchedRef = useRef({
+    image: false,
+    thinking: false,
+    thinkingLevels: false,
+    contextWindow: false,
+    maxTokens: false,
+  });
+  const wireReferenceMapRef = useRef<ModelThinkingLevelMap | undefined>(newModelThinkingLevelMap);
+  const lookupSeqRef = useRef(0);
+
+  // When adding a new model manually, look up known catalog/registry metadata
+  // for the typed Model ID and auto-fill any fields the user has not touched.
+  useEffect(() => {
+    if (!isAddingModel) {
+      setAutoFilledNotice(false);
+      return;
+    }
+    const trimmed = newModelId.trim();
+    if (!trimmed) {
+      setAutoFilledNotice(false);
+      return;
+    }
+    const seq = ++lookupSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void lookupModelMetadataForProvider({
+        provider: activeProvider,
+        config: activeProviderConfig,
+        modelId: trimmed,
+      }).then((metadata) => {
+        if (seq !== lookupSeqRef.current) return;
+        if (!metadata) {
+          setAutoFilledNotice(false);
+          return;
+        }
+        let filledAny = false;
+        if (!touchedRef.current.image && metadata.inputModalities !== undefined) {
+          setNewModelSupportsImage(metadata.inputModalities.includes(ModelDiscoveryModality.Image));
+          filledAny = true;
+        }
+        if (!touchedRef.current.thinking && metadata.reasoning !== undefined) {
+          setNewModelSupportsThinking(metadata.reasoning === true);
+          filledAny = true;
+        }
+        if (!touchedRef.current.contextWindow && metadata.contextWindow !== undefined) {
+          setNewModelContextWindow(String(metadata.contextWindow));
+          filledAny = true;
+        }
+        if (!touchedRef.current.maxTokens && metadata.maxTokens !== undefined) {
+          setNewModelMaxTokens(String(metadata.maxTokens));
+          filledAny = true;
+        }
+        if (!touchedRef.current.thinkingLevels && setNewModelThinkingLevelMap) {
+          wireReferenceMapRef.current = metadata.thinkingLevelMap;
+          setNewModelThinkingLevelMap(metadata.thinkingLevelMap);
+        }
+        setAutoFilledNotice(filledAny);
+      });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    activeProvider,
+    activeProviderConfig,
+    isAddingModel,
+    newModelId,
+    setNewModelContextWindow,
+    setNewModelMaxTokens,
+    setNewModelSupportsImage,
+    setNewModelSupportsThinking,
+    setNewModelThinkingLevelMap,
+  ]);
 
   if (!isOpen) {
     return null;
@@ -114,12 +208,86 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
     modelId: newModelId,
     api: effectiveApiFormat === 'openai'
       ? OpenClawApi.OpenAICompletions
-      : OpenClawApi.AnthropicMessages,
+      : effectiveApiFormat === 'gemini'
+        ? OpenClawApi.GoogleGenerativeAI
+        : OpenClawApi.AnthropicMessages,
   }) === ModelRuntimeProfile.MoonshotKimiK3;
   const kimiK3ManagedCustomParamKeys = usesKimiK3RuntimeProfile
     ? getManagedKimiK3CustomParamKeys(newModelCustomParams)
     : [];
   const parsedContextWindow = parseContextWindowInput(newModelContextWindow);
+  const allowedThinkingLevels = effectiveApiFormat === 'gemini'
+    ? GEMINI_MODEL_THINKING_LEVELS
+    : ORDERED_MODEL_THINKING_LEVELS;
+  const selectedThinkingLevels = getSupportedThinkingLevelsFromMap(newModelThinkingLevelMap)
+    .filter((level) => allowedThinkingLevels.includes(level));
+  const selectedThinkingSet = new Set(selectedThinkingLevels);
+  const effectiveThinkingLevelMap = buildThinkingLevelMapFromLevels(
+    selectedThinkingLevels,
+    newModelThinkingLevelMap,
+  );
+  const hasSelectableThinkingConfig = Boolean(
+    buildThinkingConfigFromLevelMap(effectiveThinkingLevelMap),
+  );
+  const canCustomizeThinkingWireValues = effectiveApiFormat !== 'gemini';
+  const customThinkingWireCount = canCustomizeThinkingWireValues
+    ? getCustomThinkingWireValueCount(effectiveThinkingLevelMap, selectedThinkingLevels)
+    : 0;
+
+  const toggleThinkingLevel = (level: ModelThinkingLevel) => {
+    if (!setNewModelThinkingLevelMap) return;
+    touchedRef.current.thinkingLevels = true;
+    const isRemoving = selectedThinkingSet.has(level);
+    if (isRemoving && editingWire?.level === level) {
+      setEditingWire(null);
+    }
+    const nextLevels = isRemoving
+      ? selectedThinkingLevels.filter((item) => item !== level)
+      : allowedThinkingLevels.filter((item) => item === level || selectedThinkingSet.has(item));
+    setNewModelThinkingLevelMap(
+      buildThinkingLevelMapFromLevels(nextLevels, wireReferenceMapRef.current ?? newModelThinkingLevelMap),
+    );
+  };
+
+  const applyStandardThinkingLevels = () => {
+    if (!setNewModelThinkingLevelMap) return;
+    touchedRef.current.thinkingLevels = true;
+    const preset = DEFAULT_MANUAL_THINKING_LEVELS.filter((level) => allowedThinkingLevels.includes(level));
+    setNewModelThinkingLevelMap(
+      buildThinkingLevelMapFromLevels(preset, wireReferenceMapRef.current ?? newModelThinkingLevelMap),
+    );
+  };
+
+  const clearThinkingLevels = () => {
+    if (!setNewModelThinkingLevelMap) return;
+    touchedRef.current.thinkingLevels = true;
+    wireReferenceMapRef.current = undefined;
+    setEditingWire(null);
+    setWireMappingOpen(false);
+    setNewModelThinkingLevelMap(undefined);
+  };
+
+  const handleThinkingWireValueChange = (level: ModelThinkingLevel, rawValue: string) => {
+    if (!setNewModelThinkingLevelMap) return;
+    touchedRef.current.thinkingLevels = true;
+    setEditingWire({ level, value: rawValue });
+    const nextMap = setThinkingLevelWireValue(effectiveThinkingLevelMap, level, rawValue);
+    wireReferenceMapRef.current = setThinkingLevelWireValue(
+      wireReferenceMapRef.current ?? nextMap,
+      level,
+      rawValue,
+    );
+    setNewModelThinkingLevelMap(nextMap);
+  };
+
+  const resetThinkingWireValues = () => {
+    if (!setNewModelThinkingLevelMap) return;
+    touchedRef.current.thinkingLevels = true;
+    setEditingWire(null);
+    const resetMap = buildThinkingLevelMapFromLevels(selectedThinkingLevels);
+    wireReferenceMapRef.current = resetMap;
+    setNewModelThinkingLevelMap(resetMap);
+  };
 
   const clearError = () => {
     if (modelFormError) {
@@ -182,6 +350,11 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
               <p className={`mt-1 ${SETTINGS_META_TEXT} text-muted`}>
                 {i18nService.t('modelIdHint')}
               </p>
+              {autoFilledNotice && (
+                <p className={`mt-1 ${SETTINGS_META_TEXT} text-primary`}>
+                  {i18nService.t('modelMetadataAutoFilled')}
+                </p>
+              )}
             </div>
 
             {/* Display Name (optional for all providers) */}
@@ -215,7 +388,11 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
                   type="button"
                   role="checkbox"
                   aria-checked={newModelSupportsImage}
-                  onClick={() => setNewModelSupportsImage(!newModelSupportsImage)}
+                  onClick={() => {
+                    touchedRef.current.image = true;
+                    onTouchCapability?.('image');
+                    setNewModelSupportsImage(!newModelSupportsImage);
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
                     newModelSupportsImage
                       ? 'border-primary/40 bg-primary-muted text-primary'
@@ -230,7 +407,11 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
                   type="button"
                   role="checkbox"
                   aria-checked={newModelSupportsThinking}
-                  onClick={() => setNewModelSupportsThinking(!newModelSupportsThinking)}
+                  onClick={() => {
+                    touchedRef.current.thinking = true;
+                    onTouchCapability?.('thinking');
+                    setNewModelSupportsThinking(!newModelSupportsThinking);
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
                     newModelSupportsThinking
                       ? 'border-primary/40 bg-primary-muted text-primary'
@@ -247,6 +428,150 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
               </p>
             </div>
 
+            {/* Selectable Thinking Depth Levels (shown when Reasoning is enabled) */}
+            {newModelSupportsThinking && !usesKimiK3RuntimeProfile && setNewModelThinkingLevelMap && (
+              <div className="rounded-xl border border-border-subtle bg-surface/60 px-3 py-2.5">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {i18nService.t('modelThinkingLevelsLabel')}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {selectedThinkingLevels.length === 0 ? (
+                      <button
+                        type="button"
+                        onClick={applyStandardThinkingLevels}
+                        className={`${SETTINGS_META_TEXT} font-medium text-primary hover:underline`}
+                      >
+                        {i18nService.t('modelThinkingLevelsPresetStandard')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={clearThinkingLevels}
+                        className={`${SETTINGS_META_TEXT} text-secondary hover:text-foreground transition-colors`}
+                      >
+                        {i18nService.t('clear')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {allowedThinkingLevels.map((level) => {
+                    const active = selectedThinkingSet.has(level);
+                    return (
+                      <button
+                        key={level}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={active}
+                        onClick={() => toggleThinkingLevel(level)}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 ${SETTINGS_META_TEXT} transition-colors ${
+                          active
+                            ? 'border-primary/40 bg-primary-muted font-medium text-primary'
+                            : 'border-border bg-surface text-secondary hover:bg-surface-raised hover:text-foreground'
+                        }`}
+                      >
+                        {getModelThinkingLevelLabel(level)}
+                        {active && <CheckIcon className="h-3 w-3" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p
+                  className={`mt-1.5 ${SETTINGS_META_TEXT} ${
+                    selectedThinkingLevels.length > 0 && !hasSelectableThinkingConfig
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-muted'
+                  }`}
+                >
+                  {selectedThinkingLevels.length === 0
+                    ? i18nService.t('modelThinkingLevelsEmptyHint')
+                    : hasSelectableThinkingConfig
+                      ? i18nService.t('modelThinkingLevelsActiveHint')
+                      : i18nService.t('modelThinkingLevelsNeedMoreHint')}
+                </p>
+
+                {selectedThinkingLevels.length > 0 && canCustomizeThinkingWireValues && (
+                  <div className="mt-2 border-t border-border-subtle pt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        aria-expanded={wireMappingOpen}
+                        onClick={() => setWireMappingOpen((prev) => !prev)}
+                        className={`inline-flex items-center gap-1 ${SETTINGS_META_TEXT} font-medium text-secondary hover:text-foreground transition-colors`}
+                      >
+                        {wireMappingOpen
+                          ? <ChevronDownIcon className="h-3 w-3" />
+                          : <ChevronRightIcon className="h-3 w-3" />}
+                        {i18nService.t('modelThinkingWireMappingToggle')}
+                        {customThinkingWireCount > 0 && (
+                          <span className="ml-1 rounded-md bg-primary-muted px-1.5 py-0.5 text-[10px] tabular-nums text-primary">
+                            {customThinkingWireCount}
+                          </span>
+                        )}
+                      </button>
+                      {wireMappingOpen && customThinkingWireCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={resetThinkingWireValues}
+                          className={`${SETTINGS_META_TEXT} text-secondary hover:text-foreground transition-colors`}
+                        >
+                          {i18nService.t('modelThinkingWireMappingReset')}
+                        </button>
+                      )}
+                    </div>
+                    {wireMappingOpen && (
+                      <div className="mt-2 space-y-1.5">
+                        <div className={`flex items-center gap-2 ${SETTINGS_META_TEXT} text-muted`}>
+                          <span className="w-20 shrink-0">
+                            {i18nService.t('modelThinkingWireMappingLevelCol')}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            {i18nService.t('modelThinkingWireMappingValueCol')}
+                          </span>
+                        </div>
+                        {selectedThinkingLevels.map((level) => {
+                          const isOff = level === ModelThinkingLevel.Off;
+                          const storedWire = isOff
+                            ? (typeof effectiveThinkingLevelMap?.off === 'string' ? effectiveThinkingLevelMap.off : '')
+                            : (typeof effectiveThinkingLevelMap?.[level] === 'string' ? effectiveThinkingLevelMap[level]! : level);
+                          const isCustomized = isOff ? storedWire.length > 0 : storedWire !== level;
+                          const inputValue = editingWire?.level === level ? editingWire.value : storedWire;
+                          return (
+                            <div key={level} className="flex items-center gap-2">
+                              <label
+                                htmlFor={`${activeProvider}-thinkingWire-${level}`}
+                                className="w-20 shrink-0 truncate text-xs text-secondary"
+                              >
+                                {getModelThinkingLevelLabel(level)}
+                              </label>
+                              <input
+                                id={`${activeProvider}-thinkingWire-${level}`}
+                                type="text"
+                                value={inputValue}
+                                placeholder={isOff ? i18nService.t('modelThinkingWireOffPlaceholder') : level}
+                                onFocus={() => setEditingWire({ level, value: storedWire })}
+                                onChange={(e) => handleThinkingWireValueChange(level, e.target.value)}
+                                onBlur={() => setEditingWire(null)}
+                                className={`min-w-0 flex-1 rounded-lg border border-border bg-surface-inset px-2 py-1 font-mono text-xs placeholder:text-muted focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary/30 ${
+                                  isCustomized || editingWire?.level === level
+                                    ? 'text-foreground'
+                                    : 'text-secondary'
+                                }`}
+                              />
+                            </div>
+                          );
+                        })}
+                        <p className={`pt-0.5 ${SETTINGS_META_TEXT} text-muted`}>
+                          {i18nService.t('modelThinkingWireMappingHint')}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Context Window & Max Output Tokens side-by-side */}
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -258,6 +583,7 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
                   type="text"
                   value={newModelContextWindow}
                   onChange={(e) => {
+                    touchedRef.current.contextWindow = true;
                     setNewModelContextWindow(e.target.value);
                     clearError();
                   }}
@@ -272,6 +598,7 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
                         key={preset.label}
                         type="button"
                         onClick={() => {
+                          touchedRef.current.contextWindow = true;
                           setNewModelContextWindow(active ? '' : preset.label);
                           clearError();
                         }}
@@ -298,6 +625,7 @@ const ModelEditorDialog: React.FC<ModelEditorDialogProps> = ({
                   inputMode="numeric"
                   value={newModelMaxTokens}
                   onChange={(e) => {
+                    touchedRef.current.maxTokens = true;
                     setNewModelMaxTokens(e.target.value);
                     clearError();
                   }}

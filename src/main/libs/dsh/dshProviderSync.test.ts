@@ -1294,3 +1294,53 @@ describe('buildDshMcpServerSpecs', () => {
     expect(result.servers[2].startupTimeoutMs).toBeUndefined();
   });
 });
+
+describe('buildDshProvidersPayload catalog inheritance & thinkingLevelMap gating', () => {
+  test('omits unset input and reasoning on catalog-backed providers while preserving explicit overrides and custom thinkingLevelMap', () => {
+    const payload = buildDshProvidersPayload({
+      providers: {
+        anthropic: {
+          enabled: true,
+          apiKey: 'sk-ant',
+          baseUrl: 'https://api.anthropic.com',
+          apiFormat: 'anthropic',
+          models: [{ id: 'claude-sonnet-4-6' }],
+        },
+        custom_0: {
+          enabled: true,
+          apiKey: 'sk-custom',
+          baseUrl: 'https://relay.example.com/v1',
+          apiFormat: 'openai',
+          models: [
+            {
+              id: 'anthropic/claude-sonnet-4-6',
+              supportsImage: true,
+              supportsThinking: true,
+              thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+            },
+            {
+              id: 'disabled-thinking-model',
+              supportsImage: false,
+              supportsThinking: false,
+              thinkingLevelMap: { low: 'low', high: 'high' },
+            },
+          ],
+        },
+      },
+    });
+
+    const antModel = payload.providers.find(p => p.id === 'anthropic')!.models[0];
+    expect(antModel.input).toBeUndefined();
+    expect(antModel.reasoning).toBeUndefined();
+
+    const customModels = payload.providers.find(p => p.id === 'custom_0')!.models;
+    expect(customModels[0]).toMatchObject({
+      id: 'anthropic/claude-sonnet-4-6',
+      input: ['text', 'image'],
+      reasoning: true,
+      thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+    });
+    expect(customModels[1].reasoning).toBe(false);
+    expect(customModels[1].thinkingLevelMap).toBeUndefined();
+  });
+});

@@ -28,7 +28,14 @@ import {
 import type { LibrarySessionRef } from '../shared/library/types';
 import { isCliConnectorId } from '../shared/mcp/cliConnector';
 import { NetworkStatus } from '../shared/network/constants';
-import { ProviderName, ProviderRegistry } from '../shared/providers';
+import {
+  buildThinkingConfigFromLevelMap,
+  type ModelThinkingConfig,
+  type ModelThinkingLevelMap,
+  ProviderName,
+  ProviderRegistry,
+  sanitizeModelThinkingLevelMap,
+} from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
 import {
   DEFAULT_SIDEBAR_TASK_FILTER,
@@ -1511,6 +1518,8 @@ const App: React.FC = () => {
         openClawProviderId?: string;
         supportsImage?: boolean;
         supportsThinking?: boolean;
+        thinkingLevelMap?: ModelThinkingLevelMap;
+        thinkingConfig?: ModelThinkingConfig;
         contextWindow?: number;
         maxTokens?: number;
       }[] = [];
@@ -1520,6 +1529,12 @@ const App: React.FC = () => {
           const providerHost = extractProviderHost(providerConfig.oauthBaseUrl || providerConfig.baseUrl);
           const unnamedCustomProvider = isUnnamedCustomProvider(providerName, providerConfig);
           providerConfig.models.forEach((model) => {
+            const thinkingLevelMap = model.supportsThinking
+              ? sanitizeModelThinkingLevelMap(model.thinkingLevelMap)
+              : undefined;
+            const thinkingConfig = thinkingLevelMap
+              ? buildThinkingConfigFromLevelMap(thinkingLevelMap)
+              : undefined;
             allModels.push({
               id: model.id,
               name: model.name,
@@ -1530,6 +1545,8 @@ const App: React.FC = () => {
               openClawProviderId,
               supportsImage: model.supportsImage ?? false,
               ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+              ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+              ...(thinkingConfig ? { thinkingConfig } : {}),
               ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
               ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
             });

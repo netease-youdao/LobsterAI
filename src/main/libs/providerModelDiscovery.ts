@@ -19,6 +19,8 @@ import {
   type ProviderModelDiscoveryRequest,
   type ProviderModelDiscoveryResult,
   ProviderName,
+  ProviderRegistry,
+  sanitizeModelThinkingLevelMap,
 } from '../../shared/providers';
 import { stripOpenAIEndpointSuffix } from './providerSelection';
 
@@ -72,10 +74,12 @@ interface ListingLimit {
 interface ListingTopProvider {
   context_length?: unknown;
   max_completion_tokens?: unknown;
+  max_output_tokens?: unknown;
 }
 
 interface ListingArchitecture {
   input_modalities?: unknown;
+  modality?: unknown;
 }
 
 interface ListingCapabilitiesLimits {
@@ -94,6 +98,8 @@ interface ListingCapabilities {
   supports?: ListingCapabilitiesSupports | null;
   reasoning?: unknown;
   thinking?: unknown;
+  vision?: unknown;
+  image_input?: unknown;
 }
 
 interface ListingModalities {
@@ -109,6 +115,7 @@ interface ListingEntry {
   contextWindow?: unknown;
   context_window?: unknown;
   context_length?: unknown;
+  max_model_len?: unknown;
   max_input_tokens?: unknown;
   maxOutputTokens?: unknown;
   max_output_tokens?: unknown;
@@ -121,9 +128,14 @@ interface ListingEntry {
   modalities?: ListingModalities | null;
   inputModalities?: unknown;
   input_modalities?: unknown;
+  vision?: unknown;
+  supports_vision?: unknown;
+  support_vision?: unknown;
+  supportsImage?: unknown;
   reasoning?: unknown;
   thinking?: unknown;
   supports_reasoning?: unknown;
+  supports_thinking?: unknown;
   supportsThinking?: unknown;
   supported_parameters?: unknown;
 }
@@ -133,6 +145,7 @@ interface GeminiListingEntry {
   displayName?: unknown;
   inputTokenLimit?: unknown;
   outputTokenLimit?: unknown;
+  thinking?: unknown;
   supportedGenerationMethods?: unknown;
 }
 
@@ -160,8 +173,25 @@ function readPositiveInt(...candidates: readonly unknown[]): number | undefined 
     if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
       return candidate;
     }
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          return parsed;
+        }
+      }
+    }
   }
   return undefined;
+}
+
+function isCapabilitySupported(value: unknown): boolean {
+  if (value === true) return true;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return (value as { supported?: unknown }).supported === true;
+  }
+  return false;
 }
 
 function readLabel(...candidates: readonly unknown[]): string | undefined {
@@ -206,8 +236,23 @@ function readInputModalities(entry: ListingEntry | null): ModelDiscoveryModality
     }
   }
 
-  if (entry.capabilities?.supports?.vision === true) {
+  if (
+    entry.capabilities?.supports?.vision === true
+    || isCapabilitySupported(entry.capabilities?.vision)
+    || isCapabilitySupported(entry.capabilities?.image_input)
+    || entry.vision === true
+    || entry.supports_vision === true
+    || entry.support_vision === true
+    || entry.supportsImage === true
+  ) {
     return [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image];
+  }
+
+  if (typeof entry.architecture?.modality === 'string') {
+    const inputSide = entry.architecture.modality.split('->')[0]?.toLowerCase() ?? '';
+    if (inputSide.includes('image') || inputSide.includes('vision')) {
+      return [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image];
+    }
   }
 
   return undefined;
@@ -219,9 +264,10 @@ function readReasoningSupport(entry: ListingEntry | null): boolean | undefined {
     entry.reasoning === true
     || entry.thinking === true
     || entry.supports_reasoning === true
+    || entry.supports_thinking === true
     || entry.supportsThinking === true
-    || entry.capabilities?.reasoning === true
-    || entry.capabilities?.thinking === true
+    || isCapabilitySupported(entry.capabilities?.reasoning)
+    || isCapabilitySupported(entry.capabilities?.thinking)
     || entry.capabilities?.supports?.reasoning === true
     || entry.capabilities?.supports?.thinking === true
   ) {
@@ -540,6 +586,7 @@ export function parseOpenAIOrAnthropicListing(
       entry?.contextWindow,
       entry?.context_window,
       entry?.context_length,
+      entry?.max_model_len,
       entry?.max_input_tokens,
       entry?.limit?.context,
       entry?.top_provider?.context_length,
@@ -552,6 +599,7 @@ export function parseOpenAIOrAnthropicListing(
       entry?.max_tokens,
       entry?.limit?.output,
       entry?.top_provider?.max_completion_tokens,
+      entry?.top_provider?.max_output_tokens,
       entry?.capabilities?.limits?.max_output_tokens,
     );
     const inputModalities = readInputModalities(entry);
@@ -596,11 +644,13 @@ export function parseGeminiListing(body: unknown): DiscoveredModel[] {
     if (!id) continue;
     const contextWindow = readPositiveInt(entry?.inputTokenLimit);
     const maxTokens = readPositiveInt(entry?.outputTokenLimit);
+    const reasoning = entry?.thinking === true ? true : undefined;
     models.push({
       id,
       name: readLabel(entry?.displayName) ?? id,
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(maxTokens === undefined ? {} : { maxTokens }),
+      ...(reasoning === undefined ? {} : { reasoning }),
     });
   }
 
@@ -613,16 +663,109 @@ function deduplicateModels(models: readonly DiscoveredModel[]): DiscoveredModel[
   for (const model of models) {
     if (!model.id || seen.has(model.id)) continue;
     seen.add(model.id);
+    const thinkingLevelMap = sanitizeModelThinkingLevelMap(model.thinkingLevelMap);
     result.push({
       id: model.id,
       ...(model.name === undefined ? {} : { name: model.name }),
+      ...(model.api === undefined ? {} : { api: model.api }),
       ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
       ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
       ...(model.inputModalities === undefined ? {} : { inputModalities: [...model.inputModalities] }),
       ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+      ...(thinkingLevelMap === undefined ? {} : { thinkingLevelMap }),
     });
   }
   return result;
+}
+
+/**
+ * Enrich a single discovered model with missing metadata from the bundled
+ * `pi-ai` catalog and LobsterAI's `ProviderRegistry`.
+ *
+ * Priority per field:
+ * 1. Explicit remote endpoint field (never overwritten)
+ * 2. Matched `pi-ai` catalog entry
+ * 3. `ProviderRegistry` preset / known-model fallback
+ */
+export function mergeDiscoveredModelWithCatalog(
+  candidate: DiscoveredModel,
+  catalogMatch: DiscoveredModel | undefined,
+  provider?: string,
+): DiscoveredModel {
+  const modelId = candidate.id.trim();
+  const providerKey = provider?.trim() ?? '';
+
+  const candidateHasCustomName = Boolean(
+    candidate.name && candidate.name.trim().length > 0 && candidate.name.trim() !== modelId,
+  );
+  const catalogName = catalogMatch?.name && catalogMatch.name.trim().length > 0
+    && catalogMatch.name.trim() !== catalogMatch.id
+    ? catalogMatch.name.trim()
+    : undefined;
+  const name = candidateHasCustomName
+    ? candidate.name!.trim()
+    : (catalogName ?? candidate.name?.trim());
+
+  const contextWindow = candidate.contextWindow
+    ?? catalogMatch?.contextWindow
+    ?? ProviderRegistry.resolveModelContextWindow(providerKey, modelId);
+
+  const maxTokens = candidate.maxTokens
+    ?? catalogMatch?.maxTokens
+    ?? ProviderRegistry.resolveModelMaxTokens(providerKey, modelId);
+
+  let inputModalities: ModelDiscoveryModality[] | undefined;
+  if (candidate.inputModalities && candidate.inputModalities.length > 0) {
+    inputModalities = [...candidate.inputModalities];
+  } else if (catalogMatch?.inputModalities && catalogMatch.inputModalities.length > 0) {
+    inputModalities = [...catalogMatch.inputModalities];
+  } else {
+    const registryImage = ProviderRegistry.getProviderModelSupportsImage(providerKey, modelId)
+      ?? ProviderRegistry.getKnownModelSupportsImage(modelId);
+    if (registryImage === true) {
+      inputModalities = [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image];
+    }
+  }
+
+  let reasoning: boolean | undefined;
+  if (candidate.reasoning !== undefined) {
+    reasoning = candidate.reasoning;
+  } else if (catalogMatch?.reasoning !== undefined) {
+    reasoning = catalogMatch.reasoning;
+  } else {
+    const registryThinking = ProviderRegistry.getProviderModelSupportsThinking(providerKey, modelId)
+      ?? ProviderRegistry.getKnownModelSupportsThinking(modelId);
+    if (registryThinking === true) {
+      reasoning = true;
+    }
+  }
+
+  const candidateLevelMap = sanitizeModelThinkingLevelMap(candidate.thinkingLevelMap);
+  const catalogLevelMap = sanitizeModelThinkingLevelMap(catalogMatch?.thinkingLevelMap);
+  const thinkingLevelMap = reasoning === false
+    ? undefined
+    : (candidateLevelMap ?? catalogLevelMap);
+
+  return {
+    id: modelId,
+    ...(name !== undefined ? { name } : {}),
+    ...(candidate.api !== undefined ? { api: candidate.api } : catalogMatch?.api !== undefined ? { api: catalogMatch.api } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(inputModalities !== undefined ? { inputModalities } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
+  };
+}
+
+export function enrichDiscoveredModelsWithCatalog(
+  models: readonly DiscoveredModel[],
+  catalogByModelId: Readonly<Record<string, DiscoveredModel>>,
+  provider?: string,
+): DiscoveredModel[] {
+  return models.map((candidate) =>
+    mergeDiscoveredModelWithCatalog(candidate, catalogByModelId[candidate.id], provider),
+  );
 }
 
 function createRequestSignal(

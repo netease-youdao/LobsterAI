@@ -256,12 +256,14 @@ import {
 import { OwnershipIpc } from '../shared/ownership/constants';
 import type { PptCoverRequest } from '../shared/pptCreation/cover';
 import {
+  buildThinkingConfigFromLevelMap,
   canonicalizeDshProviderId,
   ModelDiscoveryErrorCode,
   ModelRuntimeProfile,
   OpenClawProviderId,
   parseModelThinkingLevel,
   ProviderName,
+  ProviderRegistry,
 } from '../shared/providers';
 import {
   isManualContextWindowSession,
@@ -2822,9 +2824,27 @@ const getDshBootstrap = (): DshBootstrap => {
           ? getServerModelMetadata(selection.model)
           : undefined;
         const contextWindowMeta = serverMeta ?? presetServerMeta;
+        const configuredProviderModel = serverMeta
+          ? undefined
+          : (() => {
+            for (const providerCfg of resolveAllEnabledProviderConfigs()) {
+              if (canonicalizeDshProviderId(providerCfg.providerName) !== selection.provider) continue;
+              const matched = providerCfg.models.find(m => m.id === selection.model);
+              if (matched) return matched;
+            }
+            return undefined;
+          })();
+        const customThinkingConfig = configuredProviderModel?.supportsThinking
+          ? buildThinkingConfigFromLevelMap(configuredProviderModel.thinkingLevelMap)
+          : undefined;
         const reasoningEffort = resolveEffectiveDshReasoningEffort({
           providerId: selection.provider,
-          modelMetadata: serverMeta,
+          modelMetadata: serverMeta ?? (configuredProviderModel
+            ? {
+                supportsThinking: configuredProviderModel.supportsThinking,
+                ...(customThinkingConfig ? { thinkingConfig: customThinkingConfig } : {}),
+              }
+            : undefined),
           overrideThinkingLevel: thinkingLevelOverride,
           sessionThinkingLevel: session?.thinkingLevel,
           agentThinkingLevel: effectiveAgentThinkingLevel,
@@ -2844,14 +2864,9 @@ const getDshBootstrap = (): DshBootstrap => {
 
         const configuredSupportsImage = typeof serverMeta?.supportsImage === 'boolean'
           ? serverMeta.supportsImage
-          : (() => {
-            for (const providerCfg of resolveAllEnabledProviderConfigs()) {
-              if (canonicalizeDshProviderId(providerCfg.providerName) !== selection.provider) continue;
-              const matched = providerCfg.models.find(m => m.id === selection.model);
-              if (typeof matched?.supportsImage === 'boolean') return matched.supportsImage;
-            }
-            return undefined;
-          })();
+          : typeof configuredProviderModel?.supportsImage === 'boolean'
+            ? configuredProviderModel.supportsImage
+            : undefined;
 
         return {
           provider: selection.provider,
@@ -3407,12 +3422,25 @@ const syncOpenClawConfig = async (options: {
         }
         const modelList = providers[providerId].models!;
         if (!modelList.some(existing => existing.id === selection.sessionModelId)) {
+          const isExplicitImage = model.capabilityOverrides?.image !== undefined
+            || model.supportsImage === true
+            || ProviderRegistry.getProviderModelSupportsImage(provider.providerName, model.id) !== undefined;
+          const isExplicitThinking = model.capabilityOverrides?.thinking !== undefined
+            || model.supportsThinking === true
+            || ProviderRegistry.getProviderModelSupportsThinking(provider.providerName, model.id) !== undefined;
           modelList.push({
             id: selection.sessionModelId,
             name: model.name || selection.sessionModelId,
-            supportsImage: model.supportsImage,
-            supportsThinking: model.supportsThinking,
-            reasoning: Boolean(model.supportsThinking),
+            ...(isExplicitImage ? { supportsImage: model.supportsImage } : {}),
+            ...(isExplicitThinking
+              ? {
+                  supportsThinking: model.supportsThinking,
+                  reasoning: Boolean(model.supportsThinking),
+                }
+              : {}),
+            ...(model.supportsThinking && model.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0
+              ? { thinkingLevelMap: model.thinkingLevelMap }
+              : {}),
             contextWindow: model.contextWindow,
             maxTokens: model.maxTokens,
             ...(model.customParams && Object.keys(model.customParams).length > 0
@@ -11359,6 +11387,13 @@ if (!gotTheLock) {
           message: error instanceof Error ? error.message : String(error),
         };
       }
+    },
+    resolveCatalogModels: async (params) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return {};
+      }
+      return manager.resolveCatalogModels(params);
     },
     testCatalogConnection: async (request) => {
       const manager = getDshBootstrap().hostManager;

@@ -5,6 +5,7 @@
 
 export const ProviderModelDiscoveryIpcChannel = {
   Discover: 'provider:discoverModels',
+  LookupModelMetadata: 'provider:lookupModelMetadata',
   TestConnection: 'provider:testConnection',
 } as const;
 export type ProviderModelDiscoveryIpcChannel =
@@ -49,7 +50,20 @@ export interface DiscoveredModel {
   maxTokens?: number;
   inputModalities?: ModelDiscoveryModality[];
   reasoning?: boolean;
+  thinkingLevelMap?: Record<string, string | null>;
 }
+
+export interface ProviderModelMetadataLookupRequest {
+  provider?: string;
+  baseUrl?: string;
+  apiProtocol?: ProviderDiscoveryProtocol;
+  modelId: string;
+}
+
+export type ProviderModelMetadataLookupResult = {
+  ok: true;
+  metadata: DiscoveredModel | null;
+};
 
 export interface ProviderModelDiscoveryRequest {
   provider?: string;

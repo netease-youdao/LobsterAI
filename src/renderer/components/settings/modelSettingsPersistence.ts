@@ -1,4 +1,10 @@
-import { ProviderName } from '@shared/providers';
+import {
+  buildThinkingConfigFromLevelMap,
+  type ModelThinkingConfig,
+  type ModelThinkingLevelMap,
+  ProviderName,
+  sanitizeModelThinkingLevelMap,
+} from '@shared/providers';
 
 import {
   extractProviderHost,
@@ -26,6 +32,8 @@ export interface AvailableModelEntry {
   openClawProviderId?: string;
   supportsImage?: boolean;
   supportsThinking?: boolean;
+  thinkingLevelMap?: ModelThinkingLevelMap;
+  thinkingConfig?: ModelThinkingConfig;
   contextWindow?: number;
   maxTokens?: number;
 }
@@ -71,6 +79,12 @@ export const buildAvailableModelsFromProviders = (
       const providerHost = extractProviderHost(config.oauthBaseUrl || config.baseUrl);
       const unnamedCustomProvider = isUnnamedCustomProvider(providerName, config);
       config.models.forEach((model) => {
+        const thinkingLevelMap = model.supportsThinking
+          ? sanitizeModelThinkingLevelMap(model.thinkingLevelMap)
+          : undefined;
+        const thinkingConfig = thinkingLevelMap
+          ? buildThinkingConfigFromLevelMap(thinkingLevelMap)
+          : undefined;
         allModels.push({
           id: model.id,
           name: model.name,
@@ -81,6 +95,8 @@ export const buildAvailableModelsFromProviders = (
           openClawProviderId,
           supportsImage: resolveModelSupportsImageForProvider(providerName, model),
           ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+          ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+          ...(thinkingConfig ? { thinkingConfig } : {}),
           ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
           ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
         });

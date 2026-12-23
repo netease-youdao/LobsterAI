@@ -247,6 +247,7 @@ import {
   type ProviderConnectionTestRequest,
   ProviderModelDiscoveryIpcChannel,
   type ProviderModelDiscoveryRequest,
+  type ProviderModelMetadataLookupRequest,
 } from '../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
@@ -675,6 +676,8 @@ contextBridge.exposeInMainWorld('electron', {
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.Discover, request),
+    lookupModelMetadata: (request: ProviderModelMetadataLookupRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.LookupModelMetadata, request),
     testConnection: (request: ProviderConnectionTestRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.TestConnection, request),
   },

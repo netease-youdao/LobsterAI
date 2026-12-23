@@ -820,21 +820,44 @@ const getKnownProviderModels = (def: ProviderDef) => [
 const isValidContextWindow = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
+/**
+ * Normalize a model ID for fallback registry lookups across proxies and relays
+ * that prepend vendor paths (e.g. `anthropic/claude-sonnet-4-6`), vary casing,
+ * or swap dots and dashes in minor versions (e.g. `claude-sonnet-4.6`).
+ */
+const normalizeRegistryModelLookupKey = (modelId: string): string => {
+  const trimmed = modelId.trim().toLowerCase();
+  const bare = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+  return bare.replace(/(\d)\.(\d)/g, '$1-$2');
+};
+
 class ProviderRegistryImpl {
   private readonly defs: readonly ProviderDef[];
   private readonly idIndex: ReadonlyMap<string, ProviderDef>;
   private readonly modelCapabilityIndex: ReadonlyMap<string, boolean>;
+  private readonly modelCapabilityNormalizedIndex: ReadonlyMap<string, boolean>;
+  private readonly modelThinkingCapabilityIndex: ReadonlyMap<string, boolean>;
+  private readonly modelThinkingCapabilityNormalizedIndex: ReadonlyMap<string, boolean>;
   private readonly modelVideoCapabilityIndex: ReadonlyMap<string, boolean>;
+  private readonly modelVideoCapabilityNormalizedIndex: ReadonlyMap<string, boolean>;
   private readonly modelContextWindowIndex: ReadonlyMap<string, number>;
+  private readonly modelContextWindowNormalizedIndex: ReadonlyMap<string, number>;
   private readonly modelMaxTokensIndex: ReadonlyMap<string, number>;
+  private readonly modelMaxTokensNormalizedIndex: ReadonlyMap<string, number>;
 
   constructor(definitions: readonly ProviderDef[]) {
     this.defs = definitions;
     const idx = new Map<string, ProviderDef>();
     const modelIdx = new Map<string, boolean>();
+    const modelNormIdx = new Map<string, boolean>();
+    const modelThinkingIdx = new Map<string, boolean>();
+    const modelThinkingNormIdx = new Map<string, boolean>();
     const modelVideoIdx = new Map<string, boolean>();
+    const modelVideoNormIdx = new Map<string, boolean>();
     const contextWindowIdx = new Map<string, number>();
+    const contextWindowNormIdx = new Map<string, number>();
     const maxTokensIdx = new Map<string, number>();
+    const maxTokensNormIdx = new Map<string, number>();
     for (const def of definitions) {
       idx.set(def.id, def);
       // Skip multi-provider catalog-routed gateways so their unprefixed model IDs
@@ -843,14 +866,33 @@ class ProviderRegistryImpl {
         continue;
       }
       for (const model of getKnownProviderModels(def)) {
+        const normKey = normalizeRegistryModelLookupKey(model.id);
+
         const existing = modelIdx.get(model.id);
         modelIdx.set(model.id, existing === true || model.supportsImage);
+        const existingNorm = modelNormIdx.get(normKey);
+        modelNormIdx.set(normKey, existingNorm === true || model.supportsImage);
+
+        if (typeof model.supportsThinking === 'boolean') {
+          const existingThinking = modelThinkingIdx.get(model.id);
+          modelThinkingIdx.set(model.id, existingThinking === true || model.supportsThinking);
+          const existingThinkingNorm = modelThinkingNormIdx.get(normKey);
+          modelThinkingNormIdx.set(normKey, existingThinkingNorm === true || model.supportsThinking);
+        }
+
         const existingVideo = modelVideoIdx.get(model.id);
         modelVideoIdx.set(model.id, existingVideo === true || model.supportsVideo === true);
+        const existingVideoNorm = modelVideoNormIdx.get(normKey);
+        modelVideoNormIdx.set(normKey, existingVideoNorm === true || model.supportsVideo === true);
+
         if (isValidContextWindow(model.contextWindow)) {
           const existingContextWindow = contextWindowIdx.get(model.id);
           if (existingContextWindow === undefined || model.contextWindow > existingContextWindow) {
             contextWindowIdx.set(model.id, model.contextWindow);
+          }
+          const existingContextWindowNorm = contextWindowNormIdx.get(normKey);
+          if (existingContextWindowNorm === undefined || model.contextWindow > existingContextWindowNorm) {
+            contextWindowNormIdx.set(normKey, model.contextWindow);
           }
         }
         if (isValidContextWindow(model.maxTokens)) {
@@ -858,14 +900,24 @@ class ProviderRegistryImpl {
           if (existingMaxTokens === undefined || model.maxTokens > existingMaxTokens) {
             maxTokensIdx.set(model.id, model.maxTokens);
           }
+          const existingMaxTokensNorm = maxTokensNormIdx.get(normKey);
+          if (existingMaxTokensNorm === undefined || model.maxTokens > existingMaxTokensNorm) {
+            maxTokensNormIdx.set(normKey, model.maxTokens);
+          }
         }
       }
     }
     this.idIndex = idx;
     this.modelCapabilityIndex = modelIdx;
+    this.modelCapabilityNormalizedIndex = modelNormIdx;
+    this.modelThinkingCapabilityIndex = modelThinkingIdx;
+    this.modelThinkingCapabilityNormalizedIndex = modelThinkingNormIdx;
     this.modelVideoCapabilityIndex = modelVideoIdx;
+    this.modelVideoCapabilityNormalizedIndex = modelVideoNormIdx;
     this.modelContextWindowIndex = contextWindowIdx;
+    this.modelContextWindowNormalizedIndex = contextWindowNormIdx;
     this.modelMaxTokensIndex = maxTokensIdx;
+    this.modelMaxTokensNormalizedIndex = maxTokensNormIdx;
   }
 
   /** All provider IDs in definition order. */
@@ -930,7 +982,8 @@ class ProviderRegistryImpl {
   }
 
   getKnownModelSupportsImage(modelId: string): boolean | undefined {
-    return this.modelCapabilityIndex.get(modelId);
+    return this.modelCapabilityIndex.get(modelId)
+      ?? this.modelCapabilityNormalizedIndex.get(normalizeRegistryModelLookupKey(modelId));
   }
 
   getProviderModelSupportsVideo(providerName: string, modelId: string): boolean | undefined {
@@ -941,7 +994,8 @@ class ProviderRegistryImpl {
   }
 
   getKnownModelSupportsVideo(modelId: string): boolean | undefined {
-    return this.modelVideoCapabilityIndex.get(modelId);
+    return this.modelVideoCapabilityIndex.get(modelId)
+      ?? this.modelVideoCapabilityNormalizedIndex.get(normalizeRegistryModelLookupKey(modelId));
   }
 
   getProviderModelSupportsThinking(providerName: string, modelId: string): boolean | undefined {
@@ -949,6 +1003,11 @@ class ProviderRegistryImpl {
     if (!def) return undefined;
     const model = getKnownProviderModels(def).find(candidate => candidate.id === modelId);
     return model?.supportsThinking;
+  }
+
+  getKnownModelSupportsThinking(modelId: string): boolean | undefined {
+    return this.modelThinkingCapabilityIndex.get(modelId)
+      ?? this.modelThinkingCapabilityNormalizedIndex.get(normalizeRegistryModelLookupKey(modelId));
   }
 
   getProviderModelContextWindow(providerName: string, modelId: string): number | undefined {
@@ -959,7 +1018,8 @@ class ProviderRegistryImpl {
   }
 
   getKnownModelContextWindow(modelId: string): number | undefined {
-    return this.modelContextWindowIndex.get(modelId);
+    return this.modelContextWindowIndex.get(modelId)
+      ?? this.modelContextWindowNormalizedIndex.get(normalizeRegistryModelLookupKey(modelId));
   }
 
   getProviderModelMaxTokens(providerName: string, modelId: string): number | undefined {
@@ -970,7 +1030,8 @@ class ProviderRegistryImpl {
   }
 
   getKnownModelMaxTokens(modelId: string): number | undefined {
-    return this.modelMaxTokensIndex.get(modelId);
+    return this.modelMaxTokensIndex.get(modelId)
+      ?? this.modelMaxTokensNormalizedIndex.get(normalizeRegistryModelLookupKey(modelId));
   }
 
   /**
@@ -1014,6 +1075,10 @@ class ProviderRegistryImpl {
       return providerModelSupportsThinking;
     }
     if (configuredSupportsThinking === true) {
+      return true;
+    }
+    const knownModelSupportsThinking = this.getKnownModelSupportsThinking(modelId);
+    if (knownModelSupportsThinking === true) {
       return true;
     }
     return configuredSupportsThinking ?? false;

@@ -10,6 +10,7 @@ import {
   ProviderName,
   ProviderRegistry,
   resolveModelRuntimeProfile,
+  sanitizeModelThinkingLevelMap,
   usesCustomGeminiApiFormat,
 } from '@shared/providers';
 
@@ -116,6 +117,7 @@ const normalizeProviderModels = (
   const {
     compatibilityMode: _legacyCompatibilityMode,
     customParams: rawCustomParams,
+    thinkingLevelMap: rawThinkingLevelMap,
     ...modelWithoutCompatibilityMode
   } = model as typeof model & { compatibilityMode?: unknown };
   const canonicalModelId = getCanonicalProviderModelId(providerKey, model.id);
@@ -174,6 +176,9 @@ const normalizeProviderModels = (
     supportsImage: model.capabilityOverrides?.image,
     supportsThinking: model.capabilityOverrides?.thinking,
   });
+  const thinkingLevelMap = runtimeMetadata.supportsThinking
+    ? sanitizeModelThinkingLevelMap(rawThinkingLevelMap)
+    : undefined;
   return {
     ...modelWithoutCompatibilityMode,
     supportsImage: runtimeMetadata.supportsImage ?? false,
@@ -182,6 +187,9 @@ const normalizeProviderModels = (
       : {}),
     ...(runtimeMetadata.supportsThinking
       ? { supportsThinking: runtimeMetadata.supportsThinking }
+      : {}),
+    ...(thinkingLevelMap
+      ? { thinkingLevelMap }
       : {}),
     ...(runtimeMetadata.contextWindow !== undefined
       ? { contextWindow: runtimeMetadata.contextWindow }

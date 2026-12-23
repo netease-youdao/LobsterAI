@@ -255,6 +255,8 @@ import type {
   ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
+  ProviderModelMetadataLookupRequest,
+  ProviderModelMetadataLookupResult,
 } from '../../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
 import type {
@@ -1082,6 +1084,9 @@ interface IElectronAPI {
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
+    lookupModelMetadata: (
+      request: ProviderModelMetadataLookupRequest,
+    ) => Promise<ProviderModelMetadataLookupResult>;
     testConnection: (request: ProviderConnectionTestRequest) => Promise<ProviderConnectionTestResult>;
   };
   openclaw: {

@@ -1112,6 +1112,19 @@ export class DshHostManager extends EventEmitter {
     return { models: Array.isArray(result?.models) ? result.models : [] };
   }
 
+  async resolveCatalogModels(params: {
+    modelIds: string[];
+    provider?: string;
+    baseUrl?: string;
+  }): Promise<Record<string, DiscoveredModel>> {
+    if (params.modelIds.length === 0) return {};
+    const result = await this.getClient().callOps<{ models?: Record<string, DiscoveredModel> }>(
+      DshOpsAction.ResolveCatalogModels,
+      params,
+    );
+    return result?.models && typeof result.models === 'object' ? result.models : {};
+  }
+
   async testProviderConnection(
     request: ProviderConnectionTestRequest & { catalogProvider?: string },
   ): Promise<ProviderConnectionTestResult> {

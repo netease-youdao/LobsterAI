@@ -75,11 +75,22 @@ export function rememberModelThinkingLevel(
 export function resolveThinkingLevelForModel(
   model: Pick<
     Model,
-    'id' | 'providerKey' | 'isServerModel' | 'requestCapabilities' | 'thinkingConfig'
+    'id' | 'providerKey' | 'isServerModel' | 'isDshPluginModel' | 'requestCapabilities' | 'thinkingConfig' | 'thinkingLevelMap'
   > | null | undefined,
 ): ModelThinkingLevel | '' {
   const config = model?.thinkingConfig;
-  if (!config || !supportsLobsterAIRequestOptionsV1(model.requestCapabilities)) return '';
+  const supportsThinkingLevels = Boolean(
+    config
+    && (
+      model?.isDshPluginModel === true
+      || supportsLobsterAIRequestOptionsV1(model?.requestCapabilities)
+      || (
+        model?.isServerModel !== true
+        && Boolean(model?.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0)
+      )
+    ),
+  );
+  if (!config || !supportsThinkingLevels) return '';
 
   const remembered = readRememberedModelThinkingLevel(getModelIdentityKey(model));
   return remembered && getModelThinkingLevels(config).includes(remembered)

@@ -133,6 +133,7 @@ export const DshOpsAction = {
   Health: 'health',
   SyncProviders: 'syncProviders',
   ListCatalogModels: 'listCatalogModels',
+  ResolveCatalogModels: 'resolveCatalogModels',
   TestProviderConnection: 'testProviderConnection',
   SyncMcpServers: 'syncMcpServers',
   SyncSkillsPolicy: 'syncSkillsPolicy',

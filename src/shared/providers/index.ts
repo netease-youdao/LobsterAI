@@ -32,6 +32,8 @@ export type {
   ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
+  ProviderModelMetadataLookupRequest,
+  ProviderModelMetadataLookupResult,
 } from './modelDiscovery';
 export {
   ModelDiscoveryErrorCode,
@@ -69,17 +71,27 @@ export {
 } from './modelRuntimeProfiles';
 export type {
   ModelThinkingConfig,
+  ModelThinkingLevelMap,
   ModelThinkingOption,
 } from './modelThinking';
 export {
+  buildThinkingConfigFromLevelMap,
+  buildThinkingLevelMapFromLevels,
+  DEFAULT_MANUAL_THINKING_LEVELS,
+  GEMINI_MODEL_THINKING_LEVELS,
+  getCustomThinkingWireValueCount,
   getModelThinkingLevels,
+  getSupportedThinkingLevelsFromMap,
   ModelThinkingLevel,
   OpenClawThinkingLevel,
+  ORDERED_MODEL_THINKING_LEVELS,
   parseModelThinkingConfig,
   parseModelThinkingLevel,
   parseOpenClawThinkingLevel,
   resolveOpenClawThinkingLevel,
   resolveProductThinkingLevel,
+  sanitizeModelThinkingLevelMap,
+  setThinkingLevelWireValue,
 } from './modelThinking';
 export {
   getDefaultOpenAIApiMode,
