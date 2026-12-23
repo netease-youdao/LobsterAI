@@ -26,6 +26,7 @@ import type {
 } from '../../../shared/library/types';
 import { loadDetectedFileArtifact } from '../../services/artifactDetection';
 import { executeDarkline, openDarklineWebViewer as openDarklineWebViewerWindow } from '../../services/darkline';
+import { createDarklineResult } from '../../services/darklineResult';
 import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
 import {
@@ -38,6 +39,7 @@ import {
 } from '../artifacts/ArtifactFileShareController';
 import { isArtifactFileShareable } from '../artifacts/artifactFileSharePolicy';
 import ArtifactRenderer from '../artifacts/ArtifactRenderer';
+import DarklineActionDialog, { type DarklineDialogOperation } from '../artifacts/DarklineActionDialog';
 import {
   CARD_OVERFLOW_MENU_ITEM_CLASSNAME,
   CARD_OVERFLOW_MENU_SUBITEM_CLASSNAME,
@@ -206,6 +208,8 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   const [activePopover, setActivePopover] = useState<HeaderPopover>();
   const [isSessionsExpanded, setIsSessionsExpanded] = useState(false);
   const [isDarklineBusy, setIsDarklineBusy] = useState(false);
+  const [pdfDialog, setPdfDialog] = useState<DarklineDialogOperation>();
+  const [pdfResult, setPdfResult] = useState<Artifact>();
   const localItem = item.itemKind === LibraryItemKind.LocalArtifact ? item : undefined;
   const localItemRef = useRef(localItem);
   localItemRef.current = localItem;
@@ -214,6 +218,11 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   const shownPreview = previewKey && preview?.key === previewKey ? preview : undefined;
   const artifact = shownPreview?.artifact ?? null;
   const loading = Boolean(previewKey) && !shownPreview;
+
+  useEffect(() => {
+    setPdfDialog(undefined);
+    setPdfResult(undefined);
+  }, [previewKey]);
 
   // Only another file opens the preview anew. A new version of the same file is read behind the
   // preview shown, so an editor in it stays mounted and keeps its place, as in the artifact panel.
@@ -289,14 +298,20 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
         ...request,
         ...(outputPath ? { outputPath, format: DarklineExportFormat.Markdown } : {}),
       });
+      if (result.canceled) return;
       if (!result.success) throw new Error(result.error || i18nService.t('darklineOperationFailed'));
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: operation === DarklineOperation.Export
-          ? i18nService.t('darklineExportedMarkdown')
-          : operation === DarklineOperation.Ocr
-            ? i18nService.t('darklineOcrCompleted')
-            : i18nService.t('darklineOperationCompleted'),
-      }));
+      if (localItemRef.current?.filePath !== localItem.filePath) return;
+      if (operation === DarklineOperation.Text || operation === DarklineOperation.Ocr ||
+          operation === DarklineOperation.Search || operation === DarklineOperation.Diff) {
+        if (!artifact) throw new Error(i18nService.t('darklineOperationFailed'));
+        setPdfResult(createDarklineResult(artifact, operation, result.data, key => i18nService.t(key)));
+        return;
+      }
+      const info = result.data as { page_count?: number } | undefined;
+      const detail = operation === DarklineOperation.Info
+        ? i18nService.t('darklineInfoResult').replace('{count}', String(info?.page_count ?? '?'))
+        : i18nService.t(operation === DarklineOperation.Export ? 'darklineExportedMarkdown' : 'darklineOperationCompleted');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
     } catch (error) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
@@ -306,59 +321,29 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
     }
   };
 
-  const runDarklineSearch = (): void => {
-    const query = window.prompt(i18nService.t('darklineSearchPrompt'))?.trim();
-    if (query) void runDarkline(DarklineOperation.Search, { query });
+  const requestPdfInput = (operation: DarklineDialogOperation) => {
+    setActivePopover(undefined);
+    setPdfDialog(operation);
   };
 
-  const runDarklineDiff = async (): Promise<void> => {
+  const runDarklineMerge = (): void => {
     if (!localItem) return;
-    try {
-      const picked = await window.electron.dialog.selectFile({
-        title: i18nService.t('darklineSelectDiffPdf'),
-        filters: [{ name: 'PDF', extensions: ['pdf'] }],
-      });
-      if (!picked.success || !picked.path) return;
-      void runDarkline(DarklineOperation.Diff, { secondFilePath: picked.path });
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
-      }));
-    }
+    void runDarkline(DarklineOperation.Merge, {
+      pickAdditionalPdfs: true,
+      outputPath: darklineSiblingPath(localItem.filePath, 'merged'),
+    });
   };
 
-  const runDarklineMerge = async (): Promise<void> => {
+  const runDarklineSplit = (every: number): void => {
     if (!localItem) return;
-    try {
-      const picked = await window.electron.dialog.selectFiles({
-        title: i18nService.t('darklineSelectMergePdf'),
-        filters: [{ name: 'PDF', extensions: ['pdf'] }],
-      });
-      const filePaths = Array.from(new Set([localItem.filePath, ...(picked.paths || [])]));
-      if (!picked.success || filePaths.length < 2) return;
-      void runDarkline(DarklineOperation.Merge, {
-        filePaths,
-        outputPath: darklineSiblingPath(localItem.filePath, 'merged'),
-      });
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
-      }));
-    }
-  };
-
-  const runDarklineSplit = (): void => {
-    const every = Number(window.prompt(i18nService.t('darklineSplitPrompt'), '1'));
-    if (!Number.isInteger(every) || every < 1 || !localItem) return;
     void runDarkline(DarklineOperation.Split, {
       outputPath: darklineSiblingPath(localItem.filePath, 'split-{n}'),
       every,
     });
   };
 
-  const runDarklineRotate = (): void => {
-    const degrees = Number(window.prompt(i18nService.t('darklineRotatePrompt'), '90'));
-    if (![90, 180, 270, -90, -180, -270].includes(degrees) || !localItem) return;
+  const runDarklineRotate = (degrees: number): void => {
+    if (!localItem) return;
     void runDarkline(DarklineOperation.Rotate, {
       outputPath: darklineSiblingPath(localItem.filePath, 'rotated'),
       degrees,
@@ -368,17 +353,17 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   const openDarklineWebViewer = async (): Promise<void> => {
     if (!localItem) return;
     setActivePopover(undefined);
+    setIsDarklineBusy(true);
     try {
-      const result = await openDarklineWebViewerWindow({ filePath: localItem.filePath });
-      if (!result.success) {
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: result.error || i18nService.t('darklineOperationFailed'),
-        }));
-      }
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : i18nService.t('darklineOperationFailed'),
-      }));
+      const result = await openDarklineWebViewerWindow({
+        sessionId: localItem.latestSession.sessionId,
+        filePath: localItem.filePath,
+      });
+      if (!result.success) throw new Error(result.error);
+    } catch {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('darklineViewerFailed') }));
+    } finally {
+      setIsDarklineBusy(false);
     }
   };
 
@@ -408,7 +393,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   return (
     <Modal
       onClose={onClose}
-      onEscape={handleEscape}
+      onEscape={pdfDialog ? undefined : handleEscape}
       overlayClassName="fixed inset-0 z-40 flex h-[100dvh] items-center justify-center bg-black/45 px-4 py-12 backdrop-blur-[2px] lg:px-8"
       className="non-draggable flex h-full max-h-[820px] min-h-0 w-full max-w-[1320px] min-w-0 overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
     >
@@ -418,6 +403,19 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
         aria-labelledby="library-preview-title"
         className="flex min-h-0 min-w-0 w-full flex-1 flex-col"
       >
+        {pdfDialog && localItem && (
+          <DarklineActionDialog
+            operation={pdfDialog}
+            fileName={item.title}
+            actions={{
+              onSearch: query => runDarkline(DarklineOperation.Search, { query }),
+              onSplit: runDarklineSplit,
+              onRotate: runDarklineRotate,
+              isBusy: isDarklineBusy,
+            }}
+            onDismiss={() => setPdfDialog(undefined)}
+          />
+        )}
         <header className="relative z-20 flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
           <HeaderIcon item={item} />
           <div className="min-w-0 flex-1">
@@ -483,7 +481,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
               className={`absolute right-3 top-full z-30 mt-1 max-w-[calc(100%-24px)] ${CARD_OVERFLOW_MENU_SURFACE_CLASSNAME}`}
             >
               {activePopover === 'actions' && (
-                <div role="menu" aria-label={i18nService.t('moreActions')}>
+                <div role="menu" aria-label={i18nService.t('moreActions')} className={canUseDarkline ? 'max-h-[min(640px,calc(100vh-12rem))] overflow-y-auto' : undefined}>
                   {regularPreviewActions.map(action => {
                     const disabled = action === LibraryItemAction.OpenWithApp
                       && localItem?.availability !== LibraryAvailability.Available;
@@ -528,7 +526,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                         type="button"
                         role="menuitem"
                         disabled={isDarklineBusy}
-                        onClick={runDarklineSearch}
+                        onClick={() => requestPdfInput(DarklineOperation.Search)}
                         className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
                       >
                         <DocumentTextIcon className="h-4 w-4" />
@@ -558,7 +556,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                         type="button"
                         role="menuitem"
                         disabled={isDarklineBusy}
-                        onClick={() => { void runDarklineDiff(); }}
+                        onClick={() => { void runDarkline(DarklineOperation.Diff, { pickAdditionalPdfs: true }); }}
                         className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
                       >
                         <DocumentTextIcon className="h-4 w-4" />
@@ -578,7 +576,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                         type="button"
                         role="menuitem"
                         disabled={isDarklineBusy}
-                        onClick={runDarklineSplit}
+                        onClick={() => requestPdfInput(DarklineOperation.Split)}
                         className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
                       >
                         <DocumentTextIcon className="h-4 w-4" />
@@ -588,7 +586,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                         type="button"
                         role="menuitem"
                         disabled={isDarklineBusy}
-                        onClick={runDarklineRotate}
+                        onClick={() => requestPdfInput(DarklineOperation.Rotate)}
                         className={`${CARD_OVERFLOW_MENU_ITEM_CLASSNAME} text-foreground disabled:cursor-not-allowed disabled:opacity-50`}
                       >
                         <DocumentTextIcon className="h-4 w-4" />
@@ -673,6 +671,14 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
             </div>
           )}
         </header>
+        {pdfResult && (
+          <div className="flex items-center gap-3 border-b border-border px-4 py-2 text-sm">
+            <span className="min-w-0 flex-1 truncate">{pdfResult.title}</span>
+            <button type="button" className="text-primary" onClick={() => setPdfResult(undefined)}>
+              {i18nService.t('darklineBackToPdf')}
+            </button>
+          </div>
+        )}
 
         <div
           className="min-h-0 min-w-0 flex-1 overflow-hidden bg-surface"
@@ -687,7 +693,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
                 {i18nService.t('loading')}
               </div>
             ) : artifact ? (
-              <ArtifactRenderer artifact={artifact} />
+              <ArtifactRenderer artifact={pdfResult ?? artifact} />
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
                 <InformationCircleIcon className="h-9 w-9 text-tertiary" />

@@ -27,17 +27,33 @@ function extractReferences(text, extension) {
 }
 
 async function download(url) {
-  const response = await fetch(url, { headers: { 'user-agent': USER_AGENT } });
+  const response = await fetch(url, { signal: AbortSignal.timeout(120_000), headers: { 'user-agent': USER_AGENT } });
   if (!response.ok) throw new Error(`Darkline Web download failed with HTTP ${response.status}: ${url}`);
   return Buffer.from(await response.arrayBuffer());
 }
 
 function outputPathFor(relativePath) {
   const normalized = path.posix.normalize(relativePath).replace(/^\.\//, '');
-  if (!normalized || normalized.startsWith('../') || path.posix.isAbsolute(normalized)) {
+  if (!normalized || normalized === '..' || /[\\:]/.test(relativePath)
+    || normalized.startsWith('../') || path.posix.isAbsolute(normalized)) {
     throw new Error(`Darkline Web asset escapes the app root: ${relativePath}`);
   }
   return path.join(OUTPUT_ROOT, ...normalized.split('/'));
+}
+
+function validCache() {
+  try {
+    const { source, files } = JSON.parse(fs.readFileSync(path.join(OUTPUT_ROOT, 'version.json'), 'utf8'));
+    return source === BASE_URL && files.some(file => file.path === 'index.html')
+      && files.some(file => file.path.endsWith('.wasm'))
+      && files.every(file => {
+        const target = outputPathFor(file.path);
+        return fs.statSync(target).size === file.bytes
+          && crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex') === file.sha256;
+      });
+  } catch {
+    return false;
+  }
 }
 
 async function main() {
@@ -45,9 +61,7 @@ async function main() {
     console.log('[Darkline] Web viewer setup skipped by DARKLINE_SKIP_WEB=1');
     return;
   }
-  if (process.env.DARKLINE_WEB_FORCE !== '1'
-    && fs.existsSync(path.join(OUTPUT_ROOT, 'index.html'))
-    && fs.existsSync(path.join(OUTPUT_ROOT, 'version.json'))) {
+  if (process.env.DARKLINE_WEB_FORCE !== '1' && validCache()) {
     console.log('[Darkline] Reusing Web viewer assets');
     return;
   }
@@ -57,6 +71,7 @@ async function main() {
   while (queue.length > 0) {
     const relativePath = queue.shift();
     if (seen.has(relativePath)) continue;
+    outputPathFor(relativePath);
     seen.add(relativePath);
     const bytes = await download(new URL(relativePath, BASE_URL).href);
     files.push({ relativePath, bytes });
@@ -78,6 +93,9 @@ async function main() {
     }
   }
 
+  if (!files.some(file => file.relativePath.endsWith('.wasm') && file.bytes.readUInt32LE(0) === 0x6d736100)) {
+    throw new Error('Darkline Web assets are missing the WASM module');
+  }
   fs.rmSync(OUTPUT_ROOT, { recursive: true, force: true });
   fs.mkdirSync(OUTPUT_ROOT, { recursive: true });
   const manifest = [];

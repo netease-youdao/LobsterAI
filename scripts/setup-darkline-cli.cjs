@@ -40,7 +40,7 @@ function pruneUnrequestedTargets(targets) {
 }
 
 async function download(url) {
-  const response = await fetch(url, { redirect: 'follow' });
+  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120_000) });
   if (!response.ok) throw new Error(`Darkline download failed with HTTP ${response.status}: ${url}`);
   return Buffer.from(await response.arrayBuffer());
 }
@@ -73,23 +73,27 @@ function extractTarball(archivePath, targetDirectory) {
   }
 }
 
-async function installTarget(target, checksums) {
+async function installTarget(target, getChecksums) {
   const metadata = TARGETS[target];
-  if (!metadata) throw new Error(`Unsupported Darkline target: ${target}`);
+  if (!Object.hasOwn(TARGETS, target)) throw new Error(`Unsupported Darkline target: ${target}`);
   const targetDirectory = path.join(OUTPUT_ROOT, target);
   const executableName = metadata.platform === 'win32' ? 'darkline.exe' : 'darkline';
   const executablePath = path.join(targetDirectory, executableName);
   const versionPath = path.join(targetDirectory, 'version.json');
   try {
     const version = JSON.parse(fs.readFileSync(versionPath, 'utf8'));
-    if (version.version === DARKLINE_VERSION && version.target === target && fs.existsSync(executablePath)) {
+    const file = fs.statSync(executablePath);
+    const expected = metadata.platform === 'win32' ? version.sha256 : version.executableSha256;
+    if (version.version === DARKLINE_VERSION && version.target === target && file.isFile() && file.size > 0
+      && (!expected || crypto.createHash('sha256').update(fs.readFileSync(executablePath)).digest('hex') === expected)) {
+      if (metadata.platform !== 'win32' && process.platform !== 'win32') fs.chmodSync(executablePath, 0o755);
       console.log(`[Darkline] Reusing ${target} CLI ${DARKLINE_VERSION}`);
       return;
     }
   } catch {
     // A missing or malformed install is repaired below.
   }
-  const checksum = findChecksum(checksums, metadata.asset);
+  const checksum = findChecksum(await getChecksums(), metadata.asset);
   if (!checksum) throw new Error(`No checksum found for Darkline asset ${metadata.asset}`);
   const bytes = await download(`${GITHUB_RELEASE_ROOT}/${metadata.asset}`);
   verifyChecksum(bytes, checksum, metadata.asset);
@@ -109,6 +113,7 @@ async function installTarget(target, checksums) {
     target,
     asset: metadata.asset,
     sha256: checksum,
+    executableSha256: crypto.createHash('sha256').update(fs.readFileSync(executablePath)).digest('hex'),
   }, null, 2) + '\n');
   console.log(`[Darkline] Installed ${target} CLI ${DARKLINE_VERSION}`);
 }
@@ -120,9 +125,13 @@ async function main() {
   }
   const targets = requestedTargets();
   if (targets.length === 0) throw new Error('Darkline CLI has no release target for this platform and architecture');
+  let checksums;
+  const getChecksums = async () => {
+    checksums ??= (await download(`${GITHUB_RELEASE_ROOT}/SHA256SUMS`)).toString('utf8');
+    return checksums;
+  };
+  for (const target of targets) await installTarget(target, getChecksums);
   pruneUnrequestedTargets(targets);
-  const checksums = await download(`${GITHUB_RELEASE_ROOT}/SHA256SUMS`).then(bytes => bytes.toString('utf8'));
-  for (const target of targets) await installTarget(target, checksums);
 }
 
 main().catch(error => {

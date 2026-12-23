@@ -1,7 +1,9 @@
 import { describe, expect, test, vi } from 'vitest';
 
 import { DarklineOperation } from '../../../shared/darkline/constants';
-import { createDshDarklineToolProvider } from './dshDarklineTool';
+import { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
+import { createDshDarklineToolProvider, DARKLINE_TOOL_NAME } from './dshDarklineTool';
+import { evaluateDshToolApproval } from './dshHostBridgeWiring';
 
 describe('createDshDarklineToolProvider', () => {
   test('passes the session workspace and abort signal to the manager', async () => {
@@ -24,4 +26,15 @@ describe('createDshDarklineToolProvider', () => {
       signal,
     );
   });
+});
+
+test.each(Object.values(DarklineOperation))('read-only sessions check PDF %s before execution', operation => {
+  const request = { toolName: DARKLINE_TOOL_NAME, args: { operation }, agentId: 'main' };
+  const writes = new Set<DarklineOperation>([
+    DarklineOperation.Export, DarklineOperation.Merge, DarklineOperation.Rotate, DarklineOperation.Split,
+  ]);
+  expect(evaluateDshToolApproval({ ...request, permissionPreset: DshPermissionPreset.ReadOnly }).kind)
+    .toBe(writes.has(operation) ? 'deny' : 'passthrough');
+  expect(evaluateDshToolApproval({ ...request, permissionPreset: DshPermissionPreset.WorkspaceWrite }).kind)
+    .toBe('passthrough');
 });

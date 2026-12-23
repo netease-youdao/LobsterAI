@@ -36,6 +36,7 @@ export interface DarklineExecuteRequest {
   filePath?: string;
   filePaths?: string[];
   secondFilePath?: string;
+  pickAdditionalPdfs?: boolean;
   outputPath?: string;
   query?: string;
   format?: DarklineExportFormat;
@@ -46,6 +47,7 @@ export interface DarklineExecuteRequest {
 
 export interface DarklineExecuteResponse {
   success: boolean;
+  canceled?: boolean;
   operation?: DarklineOperation;
   data?: unknown;
   outputPath?: string;
@@ -54,10 +56,22 @@ export interface DarklineExecuteResponse {
 }
 
 export interface DarklineWebViewerRequest {
+  sessionId?: string;
   filePath?: string;
 }
 
 export interface DarklineWebViewerResponse {
   success: boolean;
   error?: string;
+}
+
+const WRITE_OPERATIONS = new Set<DarklineOperation>([
+  DarklineOperation.Export,
+  DarklineOperation.Merge,
+  DarklineOperation.Split,
+  DarklineOperation.Rotate,
+]);
+
+export function isDarklineWrite(operation: unknown): boolean {
+  return WRITE_OPERATIONS.has(operation as DarklineOperation);
 }

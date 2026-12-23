@@ -24,7 +24,7 @@ export function createDshDarklineToolProvider(manager: Pick<DarklineManager, 'ex
           filePath: { type: 'string', description: 'One PDF path relative to the workspace.' },
           filePaths: { type: 'array', items: { type: 'string' }, description: 'Input paths for merge.' },
           secondFilePath: { type: 'string', description: 'Second PDF path for diff.' },
-          outputPath: { type: 'string', description: 'Output path relative to the workspace for writing operations.' },
+          outputPath: { type: 'string', description: 'New workspace file with the target extension. For split use part-{n}.pdf. Existing names get a numeric suffix.' },
           query: { type: 'string', description: 'Search query.' },
           format: { type: 'string', enum: Object.values(DarklineExportFormat) },
           pages: { type: 'string', description: '1-based page expression such as 1-3 or all.' },

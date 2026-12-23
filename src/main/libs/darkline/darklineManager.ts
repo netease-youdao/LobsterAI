@@ -7,19 +7,14 @@ import {
   DarklineExportFormat,
   DarklineOperation,
   type DarklineOperation as DarklineOperationValue,
+  isDarklineWrite,
 } from '../../../shared/darkline/constants';
+import { stageDarklineWrite } from './darklineOutput';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const OCR_TIMEOUT_MS = 300_000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const CLI_ENV_VAR = 'DARKLINE_CLI_PATH';
-const WRITE_OPERATIONS = new Set<DarklineOperationValue>([
-  DarklineOperation.Export,
-  DarklineOperation.Merge,
-  DarklineOperation.Split,
-  DarklineOperation.Rotate,
-]);
-
 export const DarklineErrorCode = {
   InvalidRequest: 'darkline/invalid-request',
   MissingExecutable: 'darkline/missing-executable',
@@ -27,6 +22,7 @@ export const DarklineErrorCode = {
   Cancelled: 'darkline/cancelled',
   OutputLimit: 'darkline/output-limit',
   ProcessFailed: 'darkline/process-failed',
+  WriteFailed: 'darkline/write-failed',
   InvalidJson: 'darkline/invalid-json',
   PathOutsideWorkspace: 'darkline/path-outside-workspace',
 } as const;
@@ -79,7 +75,9 @@ export function resolveBundledDarklineExecutable(
   const executableName = platform === 'win32' ? 'darkline.exe' : 'darkline';
   const candidates = [
     resourcesPath ? path.join(resourcesPath, 'darkline', target, executableName) : undefined,
-    path.join(workingDirectory, 'resources', 'darkline', target, executableName),
+    !process.versions.electron || process.defaultApp
+      ? path.join(workingDirectory, 'resources', 'darkline', target, executableName)
+      : undefined,
   ].filter((candidate): candidate is string => Boolean(candidate));
   return candidates.find(candidate => fs.existsSync(candidate));
 }
@@ -95,54 +93,29 @@ export function resolveDarklineWorkspacePath(
   suppliedPath: string,
   mode: PathMode = 'input',
 ): string {
-  const root = path.resolve(workspaceDir);
-  const candidate = path.resolve(root, suppliedPath);
-  if (!isPathInside(root, candidate)) {
-    throw new DarklineError(
-      DarklineErrorCode.PathOutsideWorkspace,
-      `Darkline path is outside the session workspace: ${suppliedPath}`,
-    );
-  }
-
-  if (mode === 'input') {
-    let realCandidate: string;
-    try {
-      realCandidate = fs.realpathSync(candidate);
-    } catch {
-      throw new DarklineError(DarklineErrorCode.InvalidRequest, `Darkline input does not exist: ${suppliedPath}`);
-    }
-    if (!isPathInside(root, realCandidate)) {
-      throw new DarklineError(
-        DarklineErrorCode.PathOutsideWorkspace,
-        `Darkline input resolves outside the session workspace: ${suppliedPath}`,
-      );
-    }
-    return realCandidate;
-  }
-
-  const parent = path.dirname(candidate);
+  const workspace = requireWorkspace(workspaceDir);
+  const candidate = path.resolve(workspace, suppliedPath);
+  const outside = () => new DarklineError(DarklineErrorCode.PathOutsideWorkspace, 'Path outside the session workspace.');
   try {
-    const realParent = fs.realpathSync(parent);
-    if (!isPathInside(root, realParent)) {
-      throw new DarklineError(
-        DarklineErrorCode.PathOutsideWorkspace,
-        `Darkline output resolves outside the session workspace: ${suppliedPath}`,
-      );
-    }
-    if (fs.existsSync(candidate)) {
-      const realCandidate = fs.realpathSync(candidate);
-      if (!isPathInside(root, realCandidate)) {
-        throw new DarklineError(
-          DarklineErrorCode.PathOutsideWorkspace,
-          `Darkline output resolves outside the session workspace: ${suppliedPath}`,
-        );
+    const root = fs.realpathSync(workspace);
+    if (!isPathInside(workspace, candidate) && !isPathInside(root, candidate)) throw outside();
+    if (mode === 'input') {
+      const file = fs.realpathSync(candidate);
+      if (!isPathInside(root, file)) throw outside();
+      if (path.extname(file).toLowerCase() !== '.pdf' || !fs.statSync(file).isFile()) {
+        throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Expected a PDF file.');
       }
+      return file;
     }
+    const parent = fs.realpathSync(path.dirname(candidate));
+    if (!isPathInside(root, parent)) throw outside();
+    const output = path.join(parent, path.basename(candidate));
+    if (fs.lstatSync(output, { throwIfNoEntry: false })?.isSymbolicLink()) throw outside();
+    return output;
   } catch (error) {
     if (error instanceof DarklineError) throw error;
-    throw new DarklineError(DarklineErrorCode.InvalidRequest, `Darkline output directory does not exist: ${parent}`);
+    throw new DarklineError(DarklineErrorCode.InvalidRequest, 'File or directory is unavailable.');
   }
-  return candidate;
 }
 
 function requireWorkspace(workspaceDir: string | undefined): string {
@@ -161,6 +134,14 @@ function requireInput(request: DarklineExecuteRequest, workspaceDir: string): st
 function requireOutput(request: DarklineExecuteRequest, workspaceDir: string): string {
   const outputPath = request.outputPath?.trim();
   if (!outputPath) throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Darkline requires outputPath.');
+  const format = request.format ?? DarklineExportFormat.Markdown;
+  const exporting = request.operation === DarklineOperation.Export;
+  const extension = exporting ? '.' + format : '.pdf';
+  if ((exporting && !Object.values(DarklineExportFormat).includes(format))
+    || path.extname(outputPath).toLowerCase() !== extension
+    || (process.platform === 'win32' && path.basename(outputPath).includes(':'))) {
+    throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Invalid output format or file extension.');
+  }
   return resolveDarklineWorkspacePath(workspaceDir, outputPath, 'output');
 }
 
@@ -169,7 +150,11 @@ function appendIfPresent(args: string[], flag: string, value: string | number | 
   args.push(flag, String(value));
 }
 
-function buildDarklineArguments(request: DarklineExecuteRequest, workspaceDir: string): {
+function buildDarklineArguments(
+  request: DarklineExecuteRequest,
+  workspaceDir: string,
+  pickedPdfs?: readonly string[],
+): {
   args: string[];
   outputPath?: string;
 } {
@@ -190,14 +175,15 @@ function buildDarklineArguments(request: DarklineExecuteRequest, workspaceDir: s
       args.push(input!);
       break;
     case DarklineOperation.Ocr:
-      args.push('ocr', '--force');
+      args.push('ocr', '--force', '--threads', '2');
       appendIfPresent(args, '--pages', request.pages);
       args.push(input!);
       break;
     case DarklineOperation.Search:
       if (!request.query?.trim()) throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Darkline search requires query.');
-      args.push('search', input!, request.query);
+      args.push('search');
       appendIfPresent(args, '--pages', request.pages);
+      args.push('--', input!, request.query);
       break;
     case DarklineOperation.Export: {
       const format = request.format ?? DarklineExportFormat.Markdown;
@@ -205,16 +191,22 @@ function buildDarklineArguments(request: DarklineExecuteRequest, workspaceDir: s
       args.push('export', '--to', format, '--output', outputPath, input!);
       break;
     }
-    case DarklineOperation.Diff:
-      if (!request.secondFilePath?.trim()) throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Darkline diff requires secondFilePath.');
-      args.push('diff', input!, resolveDarklineWorkspacePath(workspaceDir, request.secondFilePath, 'input'));
+    case DarklineOperation.Diff: {
+      const second = pickedPdfs?.[0] ?? (request.secondFilePath?.trim()
+        ? resolveDarklineWorkspacePath(workspaceDir, request.secondFilePath)
+        : undefined);
+      if (!second) throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Darkline diff requires secondFilePath.');
+      args.push('diff', input!, second);
       appendIfPresent(args, '--pages', request.pages);
       break;
+    }
     case DarklineOperation.Merge: {
-      const files = request.filePaths?.length ? request.filePaths : request.filePath ? [request.filePath] : [];
+      const files = pickedPdfs
+        ? [requireInput(request, workspaceDir), ...pickedPdfs]
+        : (request.filePaths ?? []).map(file => resolveDarklineWorkspacePath(workspaceDir, file));
       if (files.length < 2) throw new DarklineError(DarklineErrorCode.InvalidRequest, 'Darkline merge requires at least two filePaths.');
       outputPath = requireOutput(request, workspaceDir);
-      args.push('merge', '--output', outputPath, ...files.map(file => resolveDarklineWorkspacePath(workspaceDir, file, 'input')));
+      args.push('merge', '--output', outputPath, ...files);
       break;
     }
     case DarklineOperation.Split:
@@ -271,24 +263,37 @@ export class DarklineManager {
     request: DarklineExecuteRequest,
     workspaceDir: string | undefined,
     signal?: AbortSignal,
+    // Only the main-process file picker supplies these, independently of renderer and agent input.
+    pickedPdfs?: readonly string[],
   ): Promise<DarklineExecutionResult> {
     const root = requireWorkspace(workspaceDir);
-    const { args, outputPath } = buildDarklineArguments(request, root);
-    const executable = this.options.executablePath
-      || process.env[CLI_ENV_VAR]
-      || resolveBundledDarklineExecutable()
-      || 'darkline';
+    const executable = this.options.executablePath || process.env[CLI_ENV_VAR] || resolveBundledDarklineExecutable();
+    if (!executable) throw new DarklineError(DarklineErrorCode.MissingExecutable, 'Darkline is unavailable.');
     const timeoutMs = request.operation === DarklineOperation.Ocr
       ? Math.max(this.options.timeoutMs, OCR_TIMEOUT_MS)
       : this.options.timeoutMs;
-    const run = () => this.run(executable, args, root, timeoutMs, signal);
-    const data = WRITE_OPERATIONS.has(request.operation)
-      ? await this.runSerializedWrite(run)
-      : await run();
-    return { operation: request.operation, data, ...(outputPath ? { outputPath } : {}) };
+    const execute = async (): Promise<DarklineExecutionResult> => {
+      if (signal?.aborted) throw new DarklineError(DarklineErrorCode.Cancelled, 'Darkline operation was cancelled.');
+      // Resolve paths after any queued writes, including changes to symlinks while waiting.
+      const { args, outputPath } = buildDarklineArguments(request, root, pickedPdfs);
+      const run = (cwd: string) => this.run(executable, args, cwd, timeoutMs, request.operation, signal);
+      if (!outputPath) return { operation: request.operation, data: await run(root) };
+      try {
+        const result = await stageDarklineWrite(outputPath, async (cwd, name) => {
+          args[args.indexOf('--output') + 1] = name;
+          return run(cwd);
+        }, signal);
+        return { operation: request.operation, ...result };
+      } catch (error) {
+        if (error instanceof DarklineError) throw error;
+        if (signal?.aborted) throw new DarklineError(DarklineErrorCode.Cancelled, 'Darkline operation was cancelled.');
+        throw new DarklineError(DarklineErrorCode.WriteFailed, 'Could not save Darkline output.');
+      }
+    };
+    return isDarklineWrite(request.operation) ? this.runSerializedWrite(execute) : execute();
   }
 
-  private async runSerializedWrite(factory: () => Promise<unknown>): Promise<unknown> {
+  private async runSerializedWrite<T>(factory: () => Promise<T>): Promise<T> {
     const previous = this.writeTail;
     let release!: () => void;
     this.writeTail = new Promise<void>(resolve => {
@@ -307,6 +312,7 @@ export class DarklineManager {
     args: string[],
     cwd: string,
     timeoutMs: number,
+    operation: DarklineOperationValue,
     signal?: AbortSignal,
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
@@ -319,6 +325,7 @@ export class DarklineManager {
         child = spawn(executable, args, {
           cwd,
           shell: false,
+          windowsHide: true,
           env: { ...process.env, ...this.options.env },
           stdio: ['ignore', 'pipe', 'pipe'],
         });
@@ -355,17 +362,19 @@ export class DarklineManager {
       };
 
       signal?.addEventListener('abort', abort, { once: true });
-      child.stdout.on('data', (chunk: Buffer) => {
-        outputBytes += chunk.length;
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        if (settled) return;
+        outputBytes += Buffer.byteLength(chunk);
         if (outputBytes > this.options.maxOutputBytes) {
           child.kill();
           finishReject(new DarklineError(DarklineErrorCode.OutputLimit, `Darkline output exceeded ${this.options.maxOutputBytes} bytes.`));
           return;
         }
-        stdout += chunk.toString('utf8');
+        stdout += chunk;
       });
       child.stderr.on('data', (chunk: Buffer) => {
-        if (stderr.length < 8_000) stderr += chunk.toString('utf8');
+        if (!settled && stderr.length < 8_000) stderr += chunk.toString('utf8');
       });
       child.once('error', error => {
         const code = (error as NodeJS.ErrnoException).code === 'ENOENT'
@@ -375,6 +384,18 @@ export class DarklineManager {
       });
       child.once('close', (code, signalName) => {
         if (settled) return;
+        // Like diff(1), Darkline returns 1 for differences as well as reporting them in JSON.
+        if (operation === DarklineOperation.Diff && code === 1) {
+          try {
+            const report = JSON.parse(stdout);
+            if (report?.schema === 'reader.diff/2' && report.identical === false && Array.isArray(report.changes)) {
+              finishResolve(report);
+              return;
+            }
+          } catch {
+            // Preserve the normal CLI error when the process did not produce a report.
+          }
+        }
         if (code !== 0) {
           finishReject(new DarklineError(
             DarklineErrorCode.ProcessFailed,

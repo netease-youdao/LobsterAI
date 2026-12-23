@@ -5,45 +5,39 @@ import type {
   DarklineWebViewerResponse,
 } from '../../shared/darkline/constants';
 
-const DARKLINE_RENDERER_LOG_TAG = '[DarklineRenderer]';
-
-export async function executeDarkline(request: DarklineExecuteRequest): Promise<DarklineExecuteResponse> {
-  const startedAt = performance.now();
-  console.debug(`${DARKLINE_RENDERER_LOG_TAG} operation started`, { operation: request.operation });
+function log(message: string, failed = false) {
   try {
-    const response = await window.electron.darkline.execute(request);
-    console.debug(`${DARKLINE_RENDERER_LOG_TAG} operation finished`, {
-      operation: request.operation,
-      success: response.success,
-      durationMs: Math.round(performance.now() - startedAt),
-      ...(response.code ? { code: response.code } : {}),
-    });
-    return response;
+    window.electron?.log?.fromRenderer?.(failed ? 'warn' : 'debug', 'Darkline', message);
+  } catch {
+    // A closing renderer may already have lost its IPC bridge.
+  }
+}
+
+async function trace<T extends DarklineExecuteResponse>(
+  operation: string,
+  invoke: () => Promise<T>,
+): Promise<T> {
+  const startedAt = performance.now();
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  log(`operation=${operation} started`);
+  try {
+    const result = await invoke();
+    const status = result.canceled ? 'canceled' : result.success ? 'completed' : 'failed';
+    const code = result.code ? ` code=${result.code}` : '';
+    log(`operation=${operation} ${status} durationMs=${elapsed()}${code}`, !result.success && !result.canceled);
+    return result;
   } catch (error) {
-    console.warn(`${DARKLINE_RENDERER_LOG_TAG} operation threw`, {
-      operation: request.operation,
-      durationMs: Math.round(performance.now() - startedAt),
-      error: error instanceof Error ? error.message : String(error),
-    });
+    log(`operation=${operation} IPC failed durationMs=${elapsed()}`, true);
     throw error;
   }
 }
 
-export async function openDarklineWebViewer(
+export function executeDarkline(request: DarklineExecuteRequest): Promise<DarklineExecuteResponse> {
+  return trace(request.operation, () => window.electron.darkline.execute(request));
+}
+
+export function openDarklineWebViewer(
   request: DarklineWebViewerRequest = {},
 ): Promise<DarklineWebViewerResponse> {
-  console.debug(`${DARKLINE_RENDERER_LOG_TAG} opening Web viewer`);
-  try {
-    const response = await window.electron.darkline.openWebViewer(request);
-    console.debug(`${DARKLINE_RENDERER_LOG_TAG} Web viewer response`, {
-      success: response.success,
-      ...(response.error ? { error: response.error } : {}),
-    });
-    return response;
-  } catch (error) {
-    console.warn(`${DARKLINE_RENDERER_LOG_TAG} Web viewer threw`, {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    throw error;
-  }
+  return trace('viewer', () => window.electron.darkline.openWebViewer(request));
 }

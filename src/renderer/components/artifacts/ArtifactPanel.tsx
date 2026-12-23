@@ -74,6 +74,7 @@ import { subscribeArtifactBrowserWindowOpen } from '@/services/artifactWorkspace
 import { authService } from '@/services/auth';
 import { copyTextToClipboard } from '@/services/clipboard';
 import { executeDarkline, openDarklineWebViewer } from '@/services/darkline';
+import { createDarklineResult, type DarklineResultOperation } from '@/services/darklineResult';
 import { getPortalPricingUrl, PortalPricingKeyfrom } from '@/services/endpoints';
 import { i18nService } from '@/services/i18n';
 import {
@@ -257,16 +258,6 @@ function darklineSiblingPath(filePath: string, suffix: string): string {
   const separatorIndex = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
   const directory = separatorIndex >= 0 ? filePath.slice(0, separatorIndex + 1) : '';
   return `${directory}${darklinePathStem(filePath)}.${suffix}.pdf`;
-}
-
-function darklineResultText(data: unknown): string {
-  const pages = Array.isArray(data) ? data : [data];
-  return pages.map((page, index) => {
-    const text = page && typeof page === 'object' && 'text' in page
-      ? (page as { text?: unknown }).text
-      : undefined;
-    return `## ${t('darklinePage')} ${index + 1}\n\n${typeof text === 'string' ? text : JSON.stringify(page, null, 2)}`;
-  }).join('\n\n');
 }
 
 const ArtifactToolbarTooltip: React.FC<{
@@ -4890,61 +4881,22 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
     }
   }, [onOpenWorkspaceFile, selectedArtifact?.filePath, sessionId]);
 
-  const handleDarklineOcr = useCallback(async () => {
-    if (!selectedArtifact?.filePath) return;
-    setIsDarklineBusy(true);
-    try {
-      const result = await executeDarkline({
-        sessionId,
-        operation: DarklineOperation.Ocr,
-        filePath: selectedArtifact.filePath,
-      });
-      if (!result.success) throw new Error(result.error || t('darklineOperationFailed'));
-      const content = darklineResultText(result.data);
-      dispatch(addArtifact({
-        sessionId,
-        artifact: {
-          id: crypto.randomUUID(),
-          messageId: selectedArtifact.messageId,
-          sessionId,
-          type: ArtifactTypeValue.Markdown,
-          title: `${selectedArtifact.title} ${t('darklineOcrResultSuffix')}`,
-          fileName: `${selectedArtifact.fileName || 'document'}.ocr.md`,
-          content,
-          source: 'tool',
-          createdAt: Date.now(),
-        },
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('darklineOcrCompleted') }));
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : t('darklineOperationFailed'),
-      }));
-    } finally {
-      setIsDarklineBusy(false);
+  const activePdfRef = useRef(selectedArtifactId);
+  activePdfRef.current = selectedArtifactId;
+  const addDarklineResultArtifact = useCallback((
+    operation: DarklineResultOperation,
+    data: unknown,
+  ) => {
+    if (!selectedArtifact) return;
+    const artifact = createDarklineResult(selectedArtifact, operation, data, t);
+    dispatch(addArtifact({ sessionId, artifact }));
+    if (activePdfRef.current === selectedArtifact.id) {
+      dispatch(openArtifactPreviewTab({ sessionId, artifactId: artifact.id }));
     }
   }, [dispatch, selectedArtifact, sessionId]);
 
-  const addDarklineResultArtifact = useCallback((titleSuffix: string, resultData: unknown): void => {
-    if (!selectedArtifact) return;
-    dispatch(addArtifact({
-      sessionId,
-      artifact: {
-        id: crypto.randomUUID(),
-        messageId: selectedArtifact.messageId,
-        sessionId,
-        type: ArtifactTypeValue.Markdown,
-        title: `${selectedArtifact.title} ${titleSuffix}`,
-        fileName: `${selectedArtifact.fileName || 'document'}.${titleSuffix.toLowerCase().replace(/\s+/g, '-')}.md`,
-        content: darklineResultText(resultData),
-        source: 'tool',
-        createdAt: Date.now(),
-      },
-    }));
-  }, [dispatch, selectedArtifact, sessionId]);
-
   const runDarklineReadOperation = useCallback(async (
-    operation: typeof DarklineOperation.Info | typeof DarklineOperation.Text | typeof DarklineOperation.Search,
+    operation: typeof DarklineOperation.Info | typeof DarklineOperation.Text | typeof DarklineOperation.Search | typeof DarklineOperation.Ocr,
     query?: string,
   ): Promise<void> => {
     if (!selectedArtifact?.filePath) return;
@@ -4963,8 +4915,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
           detail: t('darklineInfoResult').replace('{count}', String(info?.page_count ?? '?')),
         }));
       } else {
-        addDarklineResultArtifact(operation === DarklineOperation.Search ? t('darklineSearchResultSuffix') : t('darklineTextResultSuffix'), result.data);
-        window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('darklineOperationCompleted') }));
+        addDarklineResultArtifact(operation, result.data);
       }
     } catch (error) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
@@ -4975,28 +4926,19 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
     }
   }, [addDarklineResultArtifact, selectedArtifact?.filePath, sessionId]);
 
-  const handleDarklineSearch = useCallback(() => {
-    const query = window.prompt(t('darklineSearchPrompt'))?.trim();
-    if (query) void runDarklineReadOperation(DarklineOperation.Search, query);
-  }, [runDarklineReadOperation]);
-
   const handleDarklineDiff = useCallback(async () => {
     if (!selectedArtifact?.filePath) return;
     try {
-      const picked = await window.electron.dialog.selectFile({
-        title: t('darklineSelectDiffPdf'),
-        filters: [{ name: 'PDF', extensions: ['pdf'] }],
-      });
-      if (!picked.success || !picked.path) return;
       setIsDarklineBusy(true);
       const result = await executeDarkline({
         sessionId,
         operation: DarklineOperation.Diff,
         filePath: selectedArtifact.filePath,
-        secondFilePath: picked.path,
+        pickAdditionalPdfs: true,
       });
+      if (result.canceled) return;
       if (!result.success) throw new Error(result.error || t('darklineOperationFailed'));
-      addDarklineResultArtifact(t('darklineDiffResultSuffix'), result.data);
+      addDarklineResultArtifact(DarklineOperation.Diff, result.data);
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('darklineOperationCompleted') }));
     } catch (error) {
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: error instanceof Error ? error.message : t('darklineOperationFailed') }));
@@ -5008,20 +4950,16 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   const handleDarklineMerge = useCallback(async () => {
     if (!selectedArtifact?.filePath) return;
     try {
-      const picked = await window.electron.dialog.selectFiles({
-        title: t('darklineSelectMergePdf'),
-        filters: [{ name: 'PDF', extensions: ['pdf'] }],
-      });
-      const filePaths = Array.from(new Set([selectedArtifact.filePath, ...(picked.paths || [])]));
-      if (!picked.success || filePaths.length < 2) return;
       setIsDarklineBusy(true);
       const outputPath = darklineSiblingPath(selectedArtifact.filePath, 'merged');
       const result = await executeDarkline({
         sessionId,
         operation: DarklineOperation.Merge,
-        filePaths,
+        filePath: selectedArtifact.filePath,
+        pickAdditionalPdfs: true,
         outputPath,
       });
+      if (result.canceled) return;
       if (!result.success || !result.outputPath) throw new Error(result.error || t('darklineOperationFailed'));
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('darklineOperationCompleted') }));
       await onOpenWorkspaceFile?.(result.outputPath);
@@ -5032,10 +4970,8 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
     }
   }, [onOpenWorkspaceFile, selectedArtifact?.filePath, sessionId]);
 
-  const handleDarklineSplit = useCallback(async () => {
+  const handleDarklineSplit = useCallback(async (every: number) => {
     if (!selectedArtifact?.filePath) return;
-    const every = Number(window.prompt(t('darklineSplitPrompt'), '1'));
-    if (!Number.isInteger(every) || every < 1) return;
     setIsDarklineBusy(true);
     try {
       const result = await executeDarkline({
@@ -5054,10 +4990,8 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
     }
   }, [selectedArtifact?.filePath, sessionId]);
 
-  const handleDarklineRotate = useCallback(async () => {
+  const handleDarklineRotate = useCallback(async (degrees: number) => {
     if (!selectedArtifact?.filePath) return;
-    const degrees = Number(window.prompt(t('darklineRotatePrompt'), '90'));
-    if (![90, 180, 270, -90, -180, -270].includes(degrees)) return;
     setIsDarklineBusy(true);
     try {
       const result = await executeDarkline({
@@ -5078,27 +5012,29 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   }, [onOpenWorkspaceFile, selectedArtifact?.filePath, sessionId]);
 
   const handleDarklineOpenWebViewer = useCallback(async () => {
+    if (!selectedArtifact?.filePath) return;
+    setIsDarklineBusy(true);
     try {
-      const result = await openDarklineWebViewer({ filePath: selectedArtifact?.filePath });
-      if (!result.success) window.dispatchEvent(new CustomEvent('app:showToast', { detail: result.error || t('darklineOperationFailed') }));
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : t('darklineOperationFailed'),
-      }));
+      const result = await openDarklineWebViewer({ sessionId, filePath: selectedArtifact.filePath });
+      if (!result.success) throw new Error(result.error);
+    } catch {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: t('darklineViewerFailed') }));
+    } finally {
+      setIsDarklineBusy(false);
     }
-  }, [selectedArtifact?.filePath]);
+  }, [selectedArtifact?.filePath, sessionId]);
 
   const darklineActions = selectedArtifact?.filePath && /\.pdf$/i.test(selectedArtifact.filePath)
     ? {
         onInfo: () => { void runDarklineReadOperation(DarklineOperation.Info); },
         onText: () => { void runDarklineReadOperation(DarklineOperation.Text); },
-        onSearch: handleDarklineSearch,
+        onSearch: (query: string) => runDarklineReadOperation(DarklineOperation.Search, query),
         onExportMarkdown: () => { void handleDarklineExportMarkdown(); },
-        onOcr: () => { void handleDarklineOcr(); },
+        onOcr: () => { void runDarklineReadOperation(DarklineOperation.Ocr); },
         onDiff: () => { void handleDarklineDiff(); },
         onMerge: () => { void handleDarklineMerge(); },
-        onSplit: () => { void handleDarklineSplit(); },
-        onRotate: () => { void handleDarklineRotate(); },
+        onSplit: handleDarklineSplit,
+        onRotate: handleDarklineRotate,
         onOpenWebViewer: () => { void handleDarklineOpenWebViewer(); },
         isBusy: isDarklineBusy,
       }

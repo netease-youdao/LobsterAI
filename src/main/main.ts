@@ -546,6 +546,7 @@ import {
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
 import { DarklineManager } from './libs/darkline/darklineManager';
+import { openDarklineViewer } from './libs/darkline/darklineViewer';
 import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
 import { isDecisionModelActive } from './libs/decisionModelConfig';
@@ -2421,7 +2422,6 @@ let imCommandModelBridge: {
 
 let dshBootstrap: DshBootstrap | null = null;
 let darklineManager: DarklineManager | null = null;
-let darklineWebViewerWindow: BrowserWindow | null = null;
 let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
@@ -15977,51 +15977,7 @@ if (!gotTheLock) {
     manager: darklineManager,
     getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
     getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
-    openWebViewer: async request => {
-      const candidates = [
-        path.join(process.resourcesPath, 'darkline-web'),
-        path.join(app.getAppPath(), 'resources', 'darkline-web'),
-        path.join(process.cwd(), 'resources', 'darkline-web'),
-      ];
-      const webRoot = candidates.find(candidate => fs.existsSync(path.join(candidate, 'index.html')));
-      if (!webRoot) {
-        console.warn('[Darkline] Web viewer assets unavailable');
-        return { success: false, error: 'Darkline Web viewer assets are unavailable.' };
-      }
-      if (darklineWebViewerWindow && !darklineWebViewerWindow.isDestroyed()) {
-        console.debug('[Darkline] reusing Web viewer window');
-        darklineWebViewerWindow.show();
-        darklineWebViewerWindow.focus();
-        return { success: true };
-      }
-      darklineWebViewerWindow = new BrowserWindow({
-        width: 1280,
-        height: 860,
-        minWidth: 900,
-        minHeight: 640,
-        title: request.filePath ? `Darkline · ${path.basename(request.filePath)}` : 'Darkline PDF',
-        webPreferences: {
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-        },
-      });
-      darklineWebViewerWindow.on('closed', () => {
-        console.debug('[Darkline] Web viewer window closed');
-        darklineWebViewerWindow = null;
-      });
-      console.debug('[Darkline] creating Web viewer window');
-      try {
-        await darklineWebViewerWindow.loadFile(path.join(webRoot, 'index.html'));
-      } catch (error) {
-        console.warn('[Darkline] Web viewer window failed to load:', error);
-        if (!darklineWebViewerWindow.isDestroyed()) darklineWebViewerWindow.destroy();
-        darklineWebViewerWindow = null;
-        throw error;
-      }
-      console.debug('[Darkline] Web viewer window loaded');
-      return { success: true };
-    },
+    openWebViewer: openDarklineViewer,
   });
   const wordPanel = registerWordPanelHandlers({
     getWindow: () => mainWindow, capture: captureLibraryFileAccess, preload: path.join(__dirname, 'wordPanelPreload.js'),
@@ -16472,15 +16428,6 @@ if (!gotTheLock) {
     }
   };
 
-  const isDarklineWebUrl = (url: string): boolean => {
-    try {
-      const parsed = new URL(url);
-      return parsed.protocol === 'file:' && parsed.pathname.includes('/darkline-web/');
-    } catch {
-      return false;
-    }
-  };
-
   // 设置 Content Security Policy
   const sanitizeResponseHeaders = (
     headers: Record<string, string[]> | undefined
@@ -16511,14 +16458,6 @@ if (!gotTheLock) {
 
       // 跳过 artifact 沙箱及其 vendor 脚本的 CSP（iframe sandbox="allow-scripts" 隔离）
       if (isArtifactSandboxUrl(details.url)) {
-        callback({ responseHeaders: sanitizeResponseHeaders(details.responseHeaders) });
-        return;
-      }
-
-      // Darkline's bundled WebAssembly runtime supplies its own static assets and requires
-      // wasm-unsafe-eval during initialization. Keep it isolated in its dedicated BrowserWindow
-      // while leaving the application-wide CSP unchanged for every other page.
-      if (isDarklineWebUrl(details.url)) {
         callback({ responseHeaders: sanitizeResponseHeaders(details.responseHeaders) });
         return;
       }
