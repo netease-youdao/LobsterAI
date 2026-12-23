@@ -2395,6 +2395,16 @@
 "正在搜索网页" = "Searching the web";
 "正在准备提问" = "Preparing a question";
 "正在调用工具" = "Using a tool";
+"conversation.question.stopRun" = "Stop this turn";
+"conversation.question.status.stopping" = "Stopping… Your draft will be kept.";
+"conversation.question.status.expiredCanStop" = "Time’s up. Answer on your computer or stop this turn.";
+"conversation.question.status.expired" = "Time’s up. Answer on your computer.";
+"conversation.question.status.desktopOnly" = "Answer on your computer only.";
+"conversation.question.status.phoneOffline" = "Phone offline. Check your connection.";
+"conversation.question.status.desktopOffline" = "Computer offline. Check its connection.";
+"conversation.question.status.syncing" = "Syncing question…";
+"conversation.question.status.unsupported" = "Use your computer to respond.";
+"conversation.question.status.verifying" = "Checking your response. Don’t resubmit.";
 "conversation.question.title" = "Question";
 "conversation.question.replyPlaceholder" = "Reply...";
 "conversation.question.skip" = "Skip";

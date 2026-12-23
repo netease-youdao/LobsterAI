@@ -4507,14 +4507,21 @@ final class RemoteSessionsViewModel: ObservableObject {
         return Self.isTerminalRun(run.status)
     }
 
-    var canCancelCurrentRun: Bool {
+    var canCancelCurrentRun: Bool { canStopRun(for: nil) }
+
+    func canStopRun(for expiredQuestion: RemoteQuestion?) -> Bool {
         guard isNetworkAvailable, isCurrentControlReady, !isSubmittingCommand,
               let session = detail?.session, let run = currentRunForControl,
               let device = devices.first(where: { $0.deviceId == session.deviceId }),
               let capabilities = capabilities,
               capabilities.features.sessionControl, device.isReadyForControl,
               device.capabilities.contains("run.cancel") else { return false }
-        return RemoteRunControlResolver.canRequestStop(status: run.status) && !isStoppingCurrentRun
+        if let question = expiredQuestion {
+            guard question.runId == run.runId, detail?.questions.contains(question) == true,
+                  question.isPendingForDisplay, responseState(for: question) == .expired else { return false }
+        }
+        return RemoteRunControlResolver.canRequestStop(status: run.status, hasExpiredQuestion: expiredQuestion != nil)
+            && !isStoppingCurrentRun
     }
 
     func isChangingPermission(in target: RemoteSessionSummary) -> Bool {
@@ -5943,8 +5950,10 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
-    func cancelCurrentRun() {
-        guard canCancelCurrentRun, let context = context,
+    func cancelCurrentRun() { stopRun(for: nil) }
+
+    func stopRun(for expiredQuestion: RemoteQuestion?) {
+        guard canStopRun(for: expiredQuestion), let context = context,
               let capabilities = capabilities, let session = detail?.session,
               let run = currentRunForControl else { return }
         if pendingCommands.values.contains(where: {
@@ -5998,54 +6007,33 @@ final class RemoteSessionsViewModel: ObservableObject {
         submit(request, context: context, maxTextBytes: capabilities.limits.maxTextBytes)
     }
 
-    func canRespond(to question: RemoteQuestion) -> Bool {
-        guard isNetworkAvailable, isCurrentControlReady, !isSubmittingCommand, !questionResponseLocks.contains(question.questionId),
-              capabilities?.negotiatedProjectionVersion?.supportsQuestionResponse == true,
-              let capabilities, let session = detail?.session,
-              let device = devices.first(where: { $0.deviceId == session.deviceId }),
-              capabilities.capabilities.contains("question_response_v1"),
-              device.capabilities.contains("question_response_v1"),
-              capabilities.features.sessionControl, device.isReadyForControl,
-              question.status == "pending", question.resolution.phase == .idle,
-              question.isValidForRemoteResponse,
-              question.remoteAllowed, !question.requiresLocalAction,
-              question.runId == session.run?.runId,
-              RemoteCommandDate.date(question.expiresAt).map({ $0 > serverClock.now() }) == true else { return false }
-        return !pendingCommands.values.contains {
+    func localDeadline(for question: RemoteQuestion) -> Date? {
+        RemoteCommandDate.date(question.expiresAt)?.addingTimeInterval(-serverClock.offset)
+    }
+
+    func responseState(for question: RemoteQuestion, at localNow: Date = Date()) -> RemoteQuestionResponseState {
+        let session = detail?.session
+        let hasPendingAnswer = questionResponseLocks.contains(question.questionId) || pendingCommands.values.contains {
             $0.request.type == .questionResponse && !$0.status.isTerminal
                 && $0.request.payload.questionId == question.questionId
         }
-    }
-
-    func responseStatus(for question: RemoteQuestion) -> String {
-        if questionResponseLocks.contains(question.questionId) {
-            return L10n.source("正在核对处理结果")
-        }
-        if question.requiresLocalAction || !question.remoteAllowed {
-            return L10n.source("请在电脑处理")
-        }
-        if RemoteCommandDate.date(question.expiresAt).map({ $0 <= serverClock.now() }) != false {
-            return L10n.source("问题已过期")
-        }
-        guard capabilities?.negotiatedProjectionVersion?.supportsQuestionResponse == true,
-              capabilities?.capabilities.contains("question_response_v1") == true else {
-            return L10n.source("请在电脑处理")
-        }
-        if let session = detail?.session,
-           devices.first(where: { $0.deviceId == session.deviceId })?.isReadyForControl != true {
-            return L10n.source("电脑离线")
-        }
-        if !isCurrentControlReady {
-            return L10n.source("问题状态正在同步，可在电脑上回答")
-        }
-        return L10n.source("正在核对处理结果")
+        return .resolve(
+            question: question, now: serverClock.now(localNow: localNow), networkAvailable: isNetworkAvailable,
+            controlReady: isCurrentControlReady, currentRunId: session?.run?.runId,
+            device: devices.first { $0.deviceId == session?.deviceId },
+            serverSupportsAnswers: capabilities.map {
+                $0.negotiatedProjectionVersion?.supportsQuestionResponse == true
+                    && $0.capabilities.contains("question_response_v1") && $0.features.sessionControl
+            },
+            hasPendingAnswer: hasPendingAnswer, isSubmittingCommand: isSubmittingCommand
+        )
     }
 
     func respond(
         to question: RemoteQuestion, action: RemoteQuestionAction,
         answers: [String: [String]]
     ) {
-        guard canRespond(to: question), let context, let capabilities,
+        guard responseState(for: question) == .ready, let context, let capabilities,
               let session = detail?.session,
               question.accepts(action: action, answers: answers) else { return }
         os_log(

@@ -7,8 +7,9 @@ interface CommandError { message?:string }
 export interface StopReceipt { commandId:string; sessionId?:string; runId?:string; status:string; statusVersion:string; error?:CommandError }
 export type CommandRequest = (path:string,body?:string) => Promise<string>;
 
-export function canStop(target:StopTarget,device?:Desktop):boolean {
-  return !!target.run && ['queued','running','reconciling'].includes(target.status) &&
+export function canStop(target:StopTarget,device?:Desktop,expiredQuestionRun?:string):boolean {
+  const expired = target.status === 'waiting_local' && target.run === expiredQuestionRun;
+  return !!target.run && (expired || ['queued','running','reconciling'].includes(target.status)) &&
     device?.deviceId === target.device && device.connectionStatus === 'online' && !device.connectionBlockReason &&
     device.remoteEnabled && device.capabilities.includes('run.cancel') && device.grant?.status === 'active' &&
     device.grant.permissions.includes('sessions:control');

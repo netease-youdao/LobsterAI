@@ -66,10 +66,28 @@ class RemoteQuestionPolicyTest {
     @Test fun incompleteDecisionsAndSubmittedAnswersHaveDistinctLabels() {
         val capabilities = RemoteControlCapabilities(true, 4000, 5, setOf("question_response_v1"))
         val now = Instant.parse("2026-12-04T10:00:00Z")
-        assertEquals("问题状态正在同步，可在电脑上回答",
-            RemoteQuestionPolicy.statusLabel(question(), false, now, capabilities, desktop, false))
-        assertEquals("正在核对处理结果",
-            RemoteQuestionPolicy.statusLabel(question(), true, now, capabilities, desktop, false))
+        fun label(form: RemoteQuestion = question(), ready: Boolean = true, submitting: Boolean = false,
+                  network: Boolean = true, device: RemoteDesktop = desktop) =
+            RemoteQuestionPolicy.statusLabel(form, submitting, now, capabilities, device, ready, network)
+        val local = question().copy(remoteAllowed = false, requiresLocalAction = true)
+        assertEquals("已超时，请在电脑回答", label(local.copy(expiresAt = now.toString())))
+        assertEquals("仅限在电脑上回答", label(local))
+        assertEquals("正在同步问题…", label(ready = false))
+        assertEquals("正在核对回答，请勿重复提交", label(submitting = true))
+        assertEquals("手机已离线，请检查网络", label(network = false, ready = false))
+        assertEquals("电脑已离线，请检查连接", label(device = desktop.copy(connectionStatus = "offline")))
+        assertEquals("暂不支持手机回答，请在电脑处理", label(device = desktop.copy(capabilities = emptySet())))
+    }
+
+    @Test fun expiredQuestionStopTargetsOnlyTheMatchingPendingRun() {
+        val now = Instant.parse(question().expiresAt)
+        assertTrue(RemoteQuestionPolicy.expiredForStop(question(), "run", now))
+        assertFalse(RemoteQuestionPolicy.expiredForStop(question(), "other", now))
+        assertFalse(RemoteQuestionPolicy.expiredForStop(question(), "run", now.minusSeconds(1)))
+        assertFalse(RemoteQuestionPolicy.expiredForStop(question(status = "answered"), "run", now))
+        assertTrue(RemoteCancellationPolicy.canRequestStop("waiting_local", hasExpiredQuestion = true))
+        assertFalse(RemoteCancellationPolicy.canRequestStop("waiting_local"))
+        assertFalse(RemoteCancellationPolicy.canRequestStop("cancelled", hasExpiredQuestion = true))
     }
 
     @Test fun terminalQuestionCannotBeReplacedByNewerPendingState() {
