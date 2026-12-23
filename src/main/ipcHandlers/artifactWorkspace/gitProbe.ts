@@ -3,6 +3,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import type { ProbeGitWorkspaceResponse } from '../../../shared/artifactPreview/blankDocument';
+import { withReadOnlyGitKeychain } from '../../libs/macGitKeychain';
 
 const execFileAsync = promisify(execFile);
 const GIT_PROBE_TIMEOUT_MS = 2500;
@@ -29,6 +30,7 @@ function countPorcelainEntries(stdout: string): number {
 export async function probeGitWorkspaceDirectory(cwd: string): Promise<ProbeGitWorkspaceResponse> {
   const target = cwd.trim();
   if (!target || !path.isAbsolute(target)) return EMPTY_GIT_PROBE;
+  const env = await withReadOnlyGitKeychain({ ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' });
   const runGit = async (...args: string[]): Promise<string> => {
     const { stdout } = await execFileAsync(
       'git',
@@ -36,7 +38,7 @@ export async function probeGitWorkspaceDirectory(cwd: string): Promise<ProbeGitW
       {
         timeout: GIT_PROBE_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' },
+        env,
       },
     );
     return stdout;

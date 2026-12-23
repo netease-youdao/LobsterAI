@@ -70,9 +70,15 @@ export async function probeWorkspaceGitStatus(options: ProbeGitWorkspaceRequest)
   if ('error' in target) return EMPTY_GIT_PROBE;
   const api = window.electron?.artifact?.probeGitWorkspace;
   if (!api) return EMPTY_GIT_PROBE;
+  const start = performance.now();
   try {
-    return await accountBoundRequest(() => api(target));
+    const result = await accountBoundRequest(() => api(target));
+    console.debug('[ArtifactWorkspace] Git probe completed', {
+      elapsedMs: Math.round(performance.now() - start), isGitRepository: result.isGitRepository,
+    });
+    return result;
   } catch {
+    console.debug('[ArtifactWorkspace] Git probe rejected or account changed');
     return EMPTY_GIT_PROBE;
   }
 }
@@ -82,7 +88,18 @@ export async function readWorkspaceChangesReview(
 ): Promise<ResolvedArtifactOutput | null> {
   const api = window.electron?.workspaceReview?.read;
   if (!api) return null;
-  return api({ sessionId, scope: ReviewScope.Repository });
+  const start = performance.now();
+  try {
+    const review = await api({ sessionId, scope: ReviewScope.Repository });
+    console.debug('[ArtifactWorkspace] Repository review completed', {
+      elapsedMs: Math.round(performance.now() - start), available: Boolean(review),
+    });
+    return review;
+  } catch (error) {
+    // Git error text may include private remote URLs or local paths.
+    console.warn('[ArtifactWorkspace] Repository review failed', { elapsedMs: Math.round(performance.now() - start) });
+    throw error;
+  }
 }
 
 export async function searchLocalLibraryFiles(
