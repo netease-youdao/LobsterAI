@@ -2437,6 +2437,11 @@ struct InstallationConsentRootView: View {
                         .accessibilityIdentifier("consent.decline")
                         Button {
                             accepted = true
+                            #if !REMOTE_UNIT_TESTS
+                            // Existing installs already past consent must not become new installs on upgrade.
+                            UserDefaults.standard.set(Int64(Date().timeIntervalSince1970 * 1000),
+                                                      forKey: AppleAdsAttribution.firstOpenKey)
+                            #endif
                             (UIApplication.shared.delegate as? AppDelegate)?.startConsentedServices()
                         } label: {
                             Text(L10n.text("consent.accept"))
