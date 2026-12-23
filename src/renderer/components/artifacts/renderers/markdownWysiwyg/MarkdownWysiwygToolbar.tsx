@@ -19,11 +19,18 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
+import { formatShortcutHint } from '@/services/shortcuts';
 
 import { BlockStyle, type FormattingState } from './commands';
 import { TableAlign } from './schema';
 
 const t = (key: string) => i18nService.t(key);
+
+const shortcutTitle = (labelKey: string, keys: string) => {
+  const isMac = window.electron?.platform === 'darwin';
+  const hint = formatShortcutHint(`CommandOrControl+${keys}`, { isMac });
+  return `${t(labelKey)} (${hint})`;
+};
 
 const keepFocus = (event: React.MouseEvent) => event.preventDefault();
 
@@ -194,10 +201,10 @@ const MarkdownWysiwygToolbar: React.FC<MarkdownWysiwygToolbarProps> = ({
         <div className="mdw-toolbar-group">
           {!isUltraCompact && (
             <>
-              <ToolbarBtn title={`${t('officeUndo')} (⌘Z)`} disabled={readOnly || !formatting.canUndo} onClick={onUndo}>
+              <ToolbarBtn title={shortcutTitle('officeUndo', 'Z')} disabled={readOnly || !formatting.canUndo} onClick={onUndo}>
                 <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
               </ToolbarBtn>
-              <ToolbarBtn title={`${t('officeRedo')} (⌘⇧Z)`} disabled={readOnly || !formatting.canRedo} onClick={onRedo}>
+              <ToolbarBtn title={shortcutTitle('officeRedo', 'Shift+Z')} disabled={readOnly || !formatting.canRedo} onClick={onRedo}>
                 <ArrowUturnRightIcon className="h-3.5 w-3.5" />
               </ToolbarBtn>
               <ToolbarSep />
@@ -224,19 +231,19 @@ const MarkdownWysiwygToolbar: React.FC<MarkdownWysiwygToolbarProps> = ({
 
           <ToolbarSep />
 
-          <ToolbarBtn title={`${t('officeBold')} (⌘B)`} active={formatting.bold} disabled={inlineDisabled} onClick={onToggleBold}>
+          <ToolbarBtn title={shortcutTitle('officeBold', 'B')} active={formatting.bold} disabled={inlineDisabled} onClick={onToggleBold}>
             <BoldIcon className="h-3.5 w-3.5" />
           </ToolbarBtn>
-          <ToolbarBtn title={`${t('officeItalic')} (⌘I)`} active={formatting.italic} disabled={inlineDisabled} onClick={onToggleItalic}>
+          <ToolbarBtn title={shortcutTitle('officeItalic', 'I')} active={formatting.italic} disabled={inlineDisabled} onClick={onToggleItalic}>
             <ItalicIcon className="h-3.5 w-3.5" />
           </ToolbarBtn>
-          <ToolbarBtn title={`${t('markdownToolbarStrike')} (⌘⇧X)`} active={formatting.strike} disabled={inlineDisabled} onClick={onToggleStrike}>
+          <ToolbarBtn title={shortcutTitle('markdownToolbarStrike', 'Shift+X')} active={formatting.strike} disabled={inlineDisabled} onClick={onToggleStrike}>
             <StrikethroughIcon className="h-3.5 w-3.5" />
           </ToolbarBtn>
-          <ToolbarBtn title={`${t('markdownToolbarInlineCode')} (⌘E)`} active={formatting.code} disabled={inlineDisabled} onClick={onToggleInlineCode}>
+          <ToolbarBtn title={shortcutTitle('markdownToolbarInlineCode', 'E')} active={formatting.code} disabled={inlineDisabled} onClick={onToggleInlineCode}>
             <CodeBracketIcon className="h-3.5 w-3.5" />
           </ToolbarBtn>
-          <ToolbarBtn title={`${t('markdownToolbarLink')} (⌘K)`} active={Boolean(formatting.link)} disabled={inlineDisabled} onClick={onOpenLink}>
+          <ToolbarBtn title={shortcutTitle('markdownToolbarLink', 'K')} active={Boolean(formatting.link)} disabled={inlineDisabled} onClick={onOpenLink}>
             <LinkIcon className="h-3.5 w-3.5" />
           </ToolbarBtn>
 
@@ -335,7 +342,7 @@ const MarkdownWysiwygToolbar: React.FC<MarkdownWysiwygToolbarProps> = ({
         </div>
 
         <div className="mdw-toolbar-right">
-          <ToolbarBtn title={`${t('markdownSearchFind')} (⌘F)`} onClick={onToggleSearch}>
+          <ToolbarBtn title={shortcutTitle('markdownSearchFind', 'F')} onClick={onToggleSearch}>
             <MagnifyingGlassIcon className="h-3.5 w-3.5" />
           </ToolbarBtn>
         </div>
