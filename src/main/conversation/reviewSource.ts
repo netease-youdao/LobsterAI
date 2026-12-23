@@ -8,6 +8,7 @@ import { MAX_REVIEW_SOURCE_BYTES, ReviewSourceReason, type ReviewSourceRequest, 
 import { artifactContentRevision } from '../../shared/artifactPreview/workspace';
 import { buildWorkspaceChangesArtifact } from '../../shared/artifactPreview/workspaceChanges';
 import { parseWorkspaceDiff, type WorkspaceDiffFile } from '../../shared/artifactPreview/workspaceDiff';
+import { withReadOnlyGitKeychain } from '../libs/macGitKeychain';
 import { readEnvironmentSnapshot } from './environmentSnapshot';
 
 const exec = promisify(execFile);
@@ -58,7 +59,8 @@ export async function readWorktreeFile(root: string, name: string): Promise<stri
 
 export async function readGitFile(root: string, baseRevision: string, name: string): Promise<string> {
   const object = `${baseRevision}:${name}`;
-  const opts = { cwd: root, timeout: 10_000, maxBuffer: MAX_REVIEW_SOURCE_BYTES + 1, windowsHide: true };
+  const env = await withReadOnlyGitKeychain(process.env);
+  const opts = { cwd: root, env, timeout: 10_000, maxBuffer: MAX_REVIEW_SOURCE_BYTES + 1, windowsHide: true };
   const { stdout: size } = await exec('git', ['cat-file', '-s', object], opts);
   if (Number(size.trim()) > MAX_REVIEW_SOURCE_BYTES) throw new SourceUnavailable(ReviewSourceReason.TooLarge);
   const { stdout } = await exec('git', ['cat-file', 'blob', object], { ...opts, encoding: 'buffer' });

@@ -13,6 +13,7 @@ import {
   createBlankWorkspaceDocument,
   listWorkspaceDirectory,
   probeWorkspaceGitStatus,
+  readWorkspaceChangesReview,
   subscribeArtifactBrowserWindowOpen,
 } from './artifactWorkspace';
 import { i18nService } from './i18n';
@@ -34,6 +35,21 @@ describe('artifact workspace requests', () => {
   }
 
   afterEach(() => vi.unstubAllGlobals());
+
+  test('logs review failures without exposing the Git error or session and preserves the rejection', async () => {
+    const error = new Error('private remote URL');
+    const read = vi.fn().mockRejectedValue(error);
+    vi.stubGlobal('window', { electron: { workspaceReview: { read } } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(readWorkspaceChangesReview('private session')).rejects.toBe(error);
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[ArtifactWorkspace] Repository review failed', {
+        elapsedMs: expect.any(Number),
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   test('Home uses the current directory for every operation without sending the UI scope', async () => {
     const api = setup();

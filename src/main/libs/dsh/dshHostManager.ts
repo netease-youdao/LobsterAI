@@ -53,6 +53,7 @@ import type {
 import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
 import { clearDshHostPidRecord, writeDshHostPidRecord } from '../dshOrphanReaper';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
+import { withReadOnlyGitKeychain } from '../macGitKeychain';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
@@ -1360,8 +1361,8 @@ export class DshHostManager extends EventEmitter {
       preparingProfile = false;
 
       await this.ensureBridgeServer();
+      const childEnv = await withReadOnlyGitKeychain(this.buildChildEnv());
       if (this.stopping) throw new Error('DSH host stopped during startup');
-      const childEnv = this.buildChildEnv();
       const launchInfo = this.prepareLaunchEntry(childEnv);
 
       this.cliShimPath = writeDshCliShim({
