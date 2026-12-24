@@ -16,21 +16,25 @@ const repair = `
 				}
 			}
 		}
-		// Without a matching canonical cwd, leave the original validation error intact.
-		if (owners.size !== duplicates.size) return this.validateStoredState(this.requireState());
+		// A missing header or offline drive can recover. Keep its claims on disk
+		// but expose none until a canonical cwd proves ownership.
+		const deferred = this.host.deferredMembership;
+		for (const sessionId of duplicates) {
+			if (!owners.has(sessionId)) deferred.add(sessionId);
+		}
 		for (const [id, record] of table.entries()) {
 			const seen = new Set();
 			const sessionIds = record.sessionIds.filter(sessionId => {
 				if (!duplicates.has(sessionId)) return true;
-				if (owners.get(sessionId) !== id || seen.has(sessionId)) return false;
+				if (seen.has(sessionId)) return false;
 				seen.add(sessionId);
-				return true;
+				return deferred.has(sessionId) || owners.get(sessionId) === id;
 			});
 			if (sessionIds.length !== record.sessionIds.length) {
 				await table.update(id, current => ({ ...current, sessionIds, updatedAt: new Date().toISOString() }));
 			}
 		}
-		this.ctx.logger.warn("Repaired duplicate workspace membership for %d sessions", duplicates.size);
+		this.ctx.logger.warn("Duplicate workspace membership: repaired %d sessions, deferred %d", owners.size, deferred.size);
 	}`;
 
 const edits = [
@@ -40,7 +44,7 @@ import { confirmedWorkspaceDeletions, forgetWorkspaceSessions } from "./workspac
 		this.validateStoredState(this.state, duplicates);`],
   ['validateStoredState(state) {', `validateStoredState(state, duplicates) {`],
   ['if (holder !== void 0) throw', `if (holder !== void 0 && duplicates) duplicates.add(sessionId);
-				else if (holder !== void 0) throw`],
+				else if (holder !== void 0 && !this.host.deferredMembership.has(sessionId)) throw`],
   ['await this.indexLiveSessions();', `await this.indexLiveSessions();
 		const deleted = await confirmedWorkspaceDeletions(this);
 		await forgetWorkspaceSessions(this, deleted);
@@ -53,6 +57,19 @@ import { confirmedWorkspaceDeletions, forgetWorkspaceSessions } from "./workspac
 		if (this.host.deletedSessions.has(id)) return false;`],
   ['async attachSession(sessionId) {', `async attachSession(sessionId) {
 		if (this.host.deletedSessions.has(sessionId)) return;`],
+  // A deferred slot is not proof of ownership. Revalidate even on reattach.
+  ['if (!this.record.sessionIds.includes(sessionId)) {',
+    'if (this.host.deferredMembership.has(sessionId) || !this.record.sessionIds.includes(sessionId)) {'],
+  // Re-publish an existing slot once a validated reattach makes it visible.
+  ['record.sessionIds.includes(sessionId) ? record : {',
+    'record.sessionIds.includes(sessionId) ? (this.host.deferredMembership.has(sessionId) ? { ...record } : record) : {'],
+  // DSH normally shows an offline session in its last workspace. With
+  // conflicting claims that would expose it in multiple workspaces.
+  ['|| this.missingSessionPaths.has(id),',
+    '|| (this.missingSessionPaths.has(id) && !this.host.deferredMembership.has(id)),'],
+  // A title edit or unrelated attach must not prune the deferred slots.
+  ['changed.sessionIds.filter((id) => this.host.candidateMatches(id, changed.path))',
+    'changed.sessionIds.filter((id) => this.host.deferredMembership.has(id) || this.host.candidateMatches(id, changed.path))'],
   // A delayed agent/created event or an old syncAgents snapshot may race deletion.
   ['this.host.rememberSessionPath(sessionId, cwd);', `if (this.host.deletedSessions.has(sessionId)) return;
 			this.host.rememberSessionPath(sessionId, cwd);`],
@@ -70,6 +87,7 @@ import { confirmedWorkspaceDeletions, forgetWorkspaceSessions } from "./workspac
 		if (this.record.sessionIds.includes(sessionId)) await this.host.detachPreviousWorkspace(sessionId, this.id);`],
   ['table: () => this.requireTable(),', `table: () => this.requireTable(),
 		deletedSessions: new Set(),
+		deferredMembership: new Set(),
 		detachPreviousWorkspace: async (sessionId, destination) => {
 			for (const [id, entity] of this.entities) {
 				if (id === destination || !entity.record.sessionIds.includes(sessionId)) continue;
@@ -83,12 +101,29 @@ import { confirmedWorkspaceDeletions, forgetWorkspaceSessions } from "./workspac
 					};
 				});
 			}
+			this.host.deferredMembership.delete(sessionId);
 		},`],
 ];
 
 module.exports = {
   description: 'repair workspace membership after session moves and confirmed deletions',
   apply(runtimeRoot) {
+    // Workspace follow increments are projected from raw table writes, bypassing
+    // the entity getter used for the baseline. Hide deferred claims there too.
+    const controller = path.join(runtimeRoot, 'node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/index.js');
+    const feed = fs.readFileSync(controller, 'utf8');
+    const raw = 'workspace: changedWorkspaceView(change.key, change.value)';
+    const filtered = `workspace: changedWorkspaceView(change.key, {
+				...change.value,
+				sessionIds: change.value.sessionIds.filter(id => {
+					const host = this.ctx.workspaceRegistry.host;
+					return !host.deferredMembership.has(id) || host.candidateMatches(id, change.value.path);
+				})
+			})`;
+    if (!feed.includes(filtered)) {
+      if (feed.split(raw).length !== 2) throw new Error('Unexpected workspace feed source');
+      fs.writeFileSync(controller, feed.replace(raw, filtered));
+    }
     const file = path.join(runtimeRoot, 'node_modules/@deepseek-ai/dsh-workspace/lib/index.js');
     fs.copyFileSync(path.join(__dirname, 'workspace-deletions.mjs'), path.join(path.dirname(file), 'workspace-deletions.mjs'));
     let source = fs.readFileSync(file, 'utf8');
