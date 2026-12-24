@@ -152,7 +152,7 @@ export struct ArtifactCard {
       if (action === 'share') {
         let exported = exportFile(file,this.tr('仅预览副本'));
         const name = safeName(exported.name);
-        const video = await verifiedVideoName(path,name).catch(() => '');
+        const video = file.downloadOnly ? '' : await verifiedVideoName(path,name).catch(() => '');
         if (!current()) return;
         if (video && video !== name) exported = {name:video,mimeType:videoMime(video)};
         const sharing = analytics.begin('file_action',{operation:'present_share_sheet',resource_source:'download'});

@@ -832,6 +832,7 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     var videoHistoryKey: String?
     var previewKind: String?
     var isPreviewOnly = false
+    var isDownloadOnly = false
     var representationName: String?
     var loadOriginal: ((@escaping (Result<URL, Error>) -> Void) -> Void)?
 
@@ -871,7 +872,10 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     }
 
     var descriptor: ConversationArtifactDescriptor {
-        ConversationArtifactDescriptor.describe(fileName: representationName ?? name, mimeType: mimeType, previewKind: previewKind)
+        var result = ConversationArtifactDescriptor.describe(fileName: representationName ?? name,
+                                                             mimeType: mimeType, previewKind: previewKind)
+        if isDownloadOnly { result.previewMode = .exportOnly }
+        return result
     }
 
     var resolvedFileSize: Int64? {
@@ -3054,7 +3058,7 @@ struct ConversationArtifactDescriptor: Equatable {
     let fileExtension: String
     let iconStyle: ConversationArtifactIconStyle
     let kindLocalizationKey: String
-    let previewMode: ConversationArtifactPreviewMode
+    var previewMode: ConversationArtifactPreviewMode
     let isRichFinishedDeliverable: Bool
     let isAuxiliaryFile: Bool
 
