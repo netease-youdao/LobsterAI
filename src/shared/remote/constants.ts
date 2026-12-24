@@ -17,6 +17,12 @@ export const RemoteSettingsError = {
   ActiveWorkloads: 'remoteResetIdentityActiveWorkloads',
   IdentityProbeIncomplete: 'remoteResetIdentityProbeIncomplete',
 } as const;
+export const RemoteSyncErrorCode = {
+  ArchiveDamaged: 'REMOTE_SYNC_ARCHIVE_DAMAGED',
+} as const;
+export const RemoteSyncErrorMessage = {
+  ArchiveDamaged: 'Synchronization recovery archive is missing or damaged',
+} as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_TEXT_BYTES = 16 * 1024;
