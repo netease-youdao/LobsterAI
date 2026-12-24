@@ -526,6 +526,7 @@ type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 interface OpenClawEngineStatus {
   profileRecovery?: import('../../shared/dshEngine/pluginRecovery').DshProfileRecoveryState;
+  channelsUnavailable?: boolean;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;

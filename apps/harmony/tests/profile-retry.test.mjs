@@ -120,7 +120,7 @@ test('pricing and subscription catalog taps leave the failure state, retry once 
       loadCatalog:read,loadPurchasePlans:read,clearTimeout(){},setTimeout(){return 1}
     });
     Object.assign(view,{epoch:0,plans:[],selected:'one',language:'zh-Hans',tr:s=>s,t:s=>s,
-      chosen:()=>undefined,scheduleExpiry(){}});
+      chosen:()=>undefined,updatePrices(){this.plans=this.catalog},scheduleExpiry(){}});
     await view.reload();assert.equal(view.failed,true);
     const onClick=retryClick(view,page,key);
     onClick();onClick();

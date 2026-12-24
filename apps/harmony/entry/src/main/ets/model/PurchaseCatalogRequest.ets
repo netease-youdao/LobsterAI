@@ -17,7 +17,7 @@ export async function loadPurchasePlans(language:string):Promise<PurchaseCatalog
     } finally { conn.destroy(); }
   };
   const raw = await request('/api/plans?includeMonthlyPresentation=true&channel=android');
-  const initial = purchasePlans(raw,language);
+  const initial = purchasePlans(raw,language,undefined,undefined,true);
   if (!initial.length || initial.some(plan => plan.serverDriven)) return {plans:initial,baseline:[],expiresAt:0};
   let campaignReceivedAt = 0;
   const extras = await Promise.all([
@@ -29,9 +29,9 @@ export async function loadPurchasePlans(language:string):Promise<PurchaseCatalog
   ]);
   const campaign = extras[0] as PlanCampaign|undefined;
   const discount = extras[1] as PlanDiscount|undefined;
-  const baseline = purchasePlans(raw,language,undefined,discount);
+  const baseline = purchasePlans(raw,language,undefined,discount,true);
   if (!campaign?.active || campaign.startAtEpochMs < 0 || campaign.serverTimeEpochMs < campaign.startAtEpochMs ||
       campaign.endAtEpochMs <= campaign.serverTimeEpochMs) return {plans:baseline,baseline:[],expiresAt:0};
-  return {plans:purchasePlans(raw,language,campaign,discount),baseline,
+  return {plans:purchasePlans(raw,language,campaign,discount,true),baseline,
     expiresAt:campaignReceivedAt+campaign.endAtEpochMs-campaign.serverTimeEpochMs};
 }
