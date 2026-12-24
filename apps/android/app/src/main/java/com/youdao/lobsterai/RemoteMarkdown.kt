@@ -232,7 +232,6 @@ internal fun RemoteMarkdownNativeLeaf(
         remoteMarkdownRenderer(context, textSizePx, tone, linkColor, dark, files = names, readable = readable)
     }
     val linkHandler = LocalConversationLinkHandler.current
-    val cloudSnapshot = LocalCloudMessageSnapshot.current
     AndroidView(
         modifier = modifier.fillMaxWidth(),
         factory = { ctx ->
@@ -254,7 +253,7 @@ internal fun RemoteMarkdownNativeLeaf(
                 // Match CSS line-height rather than multiplying Android font spacing.
                 view.setLineSpacing((lineHeightPx - view.paint.fontSpacing).coerceAtLeast(0f), 1f)
             }
-            view.streaming.submit(source, renderKey, markwon, isStreaming, showInitialSnapshot = cloudSnapshot)
+            view.streaming.submit(source, renderKey, markwon, isStreaming, showInitialSnapshot = true)
         },
     )
 }

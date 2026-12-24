@@ -73,7 +73,7 @@ import { HomeAgentHeader } from '../components/HomeAgentHeader';
 import { customHomeAgent, homeAgentRestriction, composerAgent,ComposerAgent,conversationAvatar } from '../model/DrawerAgents';
 import { AgentDirectory, CatalogAgent, canSelectAgent, catalogLabel, loadAgentDirectory, usableAgent } from '../model/AgentCatalog';
 import { ConversationCache, cacheGeneration } from '../model/ConversationCache';
-import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
+import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, isUnfinishedCache, isNewerHistory, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
 import { historyRequest, readDesktopHistory, SessionReadUnavailable, HistoryReadFailure, BusinessReadUnauthorized } from '../model/RemoteHistoryRequest';
 import { SnapshotRateLimit, SnapshotReadRetry } from '../model/RemoteReadRetry';
 import { downloadInputFile, InputConnection } from '../model/RemoteInputFile';
@@ -1489,10 +1489,13 @@ struct Index {
     const epoch = ++this.historyEpoch;
     const generation = cacheGeneration();
     const scope = JSON.stringify([connection.origin,connection.owner]);
+    let fallback:HistoryPage | undefined;
     if (!before && !session.messages.length) {
       try {
         const cached = this.snapshotStore?.read(scope,session.deviceId,id);
-        if (cached) { this.showHistory(id,cached,false); }
+        if (cached && isUnfinishedCache(session,cached)) {
+          fallback = {messages:cached.messages,tools:cached.tools,before:cached.before};
+        } else if (cached) { this.showHistory(id,cached,false); }
       } catch (_) { /* A cache miss must still allow a network refresh. */ }
     }
     this.readingMessages = true; this.messageReadFailed = false;
@@ -1515,7 +1518,7 @@ struct Index {
         try {
           this.snapshotStore?.save(scope,session.deviceId,id,page,generation);
           const newest = this.snapshotStore?.read(scope,session.deviceId,id);
-          if (newest && newest.sequence !== page.sequence) {
+          if (newest && isNewerHistory(newest,page)) {
             this.olderCursors.clear();
             if (newest.before) { this.olderCursors.add(newest.before); }
             page = newest;
@@ -1544,6 +1547,7 @@ struct Index {
       if (epoch === this.historyEpoch && generation === cacheGeneration() && this.currentId === id &&
         this.current()?.deviceId === session.deviceId && connection === AppStorage.get<InputConnection>('remoteInputConnection')) {
         if (this.handleMissingHistory(e as Error,id,session.deviceId)) return;
+        if (fallback && !this.current()?.messages.length) this.showHistory(id,fallback,false);
         if (!before && e instanceof SnapshotRateLimit) {
           // The command is already accepted. A transient admission limit on reading its
           // first projection should not offer to retry the submission.
