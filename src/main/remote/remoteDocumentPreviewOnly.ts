@@ -11,7 +11,7 @@ import { captureRemoteFileSnapshot, remoteFileCacheDirectory, type RemoteFileSna
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
 const maxBytes = 30 * 1024 * 1024;
-interface Context { cacheRoot: string; owner: RemoteOwner; assert(): void }
+interface Context { cacheRoot: string; owner: RemoteOwner; assert(): void; complexOnly?: boolean; maxOutputBytes?: number }
 interface Page { width: number; height: number; widthPoints: number; heightPoints: number; pixels: Buffer }
 
 // Write an image-only PDF from Chromium's JPEG encoder. No input PDF object, Office part,
@@ -45,9 +45,9 @@ export function documentRasterPdf(pages: Page[]): Buffer {
   return Buffer.concat(parts, length);
 }
 
-async function preflightOffice(extension: string, snapshot: RemoteFileSnapshot, assert: () => void): Promise<boolean> {
+async function preflightOffice(extension: string, snapshot: RemoteFileSnapshot, { assert, complexOnly }: Context): Promise<boolean> {
   const worker = new Worker(remoteWorkerPath(RemoteWorkerFile.WorkbookPreview), {
-    workerData: { preflightDocument: extension, source: snapshot.path, sha256: snapshot.sha256 }, resourceLimits: { maxOldGenerationSizeMb: 256 },
+    workerData: { preflightDocument: extension, complexOnly, source: snapshot.path, sha256: snapshot.sha256 }, resourceLimits: { maxOldGenerationSizeMb: 256 },
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   let guard: ReturnType<typeof setInterval> | undefined;
@@ -62,10 +62,11 @@ async function preflightOffice(extension: string, snapshot: RemoteFileSnapshot, 
 
 export async function captureDocumentPreviewOnly(name: string, snapshot: RemoteFileSnapshot, context: Context): Promise<RemoteFileSnapshot | undefined> {
   const extension = path.extname(name).toLowerCase();
+  const outputBudget = Math.min(maxBytes, context.maxOutputBytes ?? maxBytes);
   if (!['.docx', '.pptx', '.pdf'].includes(extension) || !snapshot.sha256 || Number(snapshot.sizeBytes) > maxBytes
     || path.dirname(snapshot.path) !== remoteFileCacheDirectory(context.cacheRoot, context.owner)) return;
   context.assert();
-  if (extension !== '.pdf' && !await preflightOffice(extension, snapshot, context.assert)) return;
+  if (extension !== '.pdf' && !await preflightOffice(extension, snapshot, context)) return;
   const handle = await fs.open(snapshot.path, constants.O_RDONLY | constants.O_NOFOLLOW);
   let bytes: Buffer;
   try {
@@ -116,7 +117,7 @@ export async function captureDocumentPreviewOnly(name: string, snapshot: RemoteF
         if (image.isEmpty()) return;
         const encoded = image.resize({ width, height }).toJPEG(87);
         total += encoded.length;
-        if (total > maxBytes) return;
+        if (total > outputBudget) return;
         pages.push({ width, height, widthPoints, heightPoints, pixels: encoded });
       }
       return documentRasterPdf(pages);
@@ -132,13 +133,13 @@ export async function captureDocumentPreviewOnly(name: string, snapshot: RemoteF
       if (error instanceof Error && error.message === RemoteFileReason.Access) throw error;
       return;
     }
-    if (!pdf || pdf.length > maxBytes) return;
+    if (!pdf || pdf.length > outputBudget) return;
     context.assert();
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-document-preview-'));
     try {
       const file = path.join(directory, 'preview.pdf');
       await fs.writeFile(file, pdf, { flag: 'wx', mode: 0o600 });
-      return await captureRemoteFileSnapshot(file, context.cacheRoot, context.owner, maxBytes, context.assert);
+      return await captureRemoteFileSnapshot(file, context.cacheRoot, context.owner, outputBudget, context.assert);
     } finally { await fs.rm(directory, { recursive: true, force: true }); }
   } finally {
     clearTimeout(timeout); clearInterval(guard);
