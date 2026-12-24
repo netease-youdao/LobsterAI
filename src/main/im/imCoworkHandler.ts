@@ -159,17 +159,12 @@ export class IMCoworkHandler extends EventEmitter {
    * Handle message update event (streaming content)
    */
   private handleMessageUpdate(sessionId: string, messageId: string, content: string): void {
-    // Only process updates from IM sessions
-    if (!this.ensureTrackedSession(sessionId)) return;
-
+    // Only a message (or an inbound IM turn) can create an accumulator.
+    // Desktop deltas cannot add messages, so they never need a mapping lookup.
     const accumulator = this.messageAccumulators.get(sessionId);
-    if (accumulator) {
-      // Update the message content in the accumulator
-      const existingIndex = accumulator.messages.findIndex(m => m.id === messageId);
-      if (existingIndex >= 0) {
-        accumulator.messages[existingIndex].content = content;
-      }
-    }
+    if (!accumulator || !this.ensureTrackedSession(sessionId)) return;
+    const message = accumulator.messages.find(m => m.id === messageId);
+    if (message) message.content = content;
   }
 
   private createConversationKey(conversationId: string, platform: Platform): string {

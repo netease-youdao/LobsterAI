@@ -1092,8 +1092,10 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.HydrateSessionModes, options),
     refreshTurnUsage: (options: { sessionId: string; messageId: string }): Promise<CoworkTurnUsage | null> =>
       ipcRenderer.invoke(CoworkIpcChannel.RefreshTurnUsage, options),
-    stopSession: (sessionId: string) =>
-      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId),
+    stopSession: (sessionId: string, target?: import('../shared/cowork/desktopStop').DesktopStopTarget) =>
+      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId, target),
+    desktopStopControl: (input: import('../shared/cowork/desktopStop').DesktopStopControl) =>
+      ipcRenderer.invoke(CoworkIpcChannel.DesktopStopControl, input),
     deleteSession: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.DeleteSession, sessionId),
     deleteSessions: (sessionIds: string[]) =>
       ipcRenderer.invoke(CoworkIpcChannel.DeleteSessions, sessionIds),

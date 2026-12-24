@@ -61,7 +61,6 @@ import {
   type CoworkPendingSteer,
   CoworkSteerDelivery,
   CoworkSteerStatus,
-  CoworkStopPhase,
 } from '../../../shared/cowork/steer';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import { hasImageEditModel } from '../../../shared/imageEditing/availability';
@@ -70,6 +69,7 @@ import { modelPresetModelId } from '../../../shared/modelPresets/constants';
 import { buildPptOutlineSystemPrompt, shouldUsePptOutlinePrompt } from '../../../shared/pptCreation/outline';
 import { isManualContextWindowSession } from '../../../shared/providers/modelContextWindow';
 import { SkinPackKitId } from '../../../shared/skin/kit';
+import { ShortcutAction } from '../../config';
 import { getImConnectorChatChip } from '../../data/mcpRegistry';
 import {
   type AttachmentIntakeError,
@@ -164,6 +164,7 @@ import { getCompactFolderName } from '../../utils/path';
 import { AccountConnectionNotice } from '../AccountConnectionNotice';
 import { getModelConnectionState } from '../accountConnectionState';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
+import { useShortcutHint } from '../agentSidebar/useShortcutHint';
 import { ImageEditDraftCard } from '../artifacts/imageEditor/ImageEditDraftCard';
 import { useImageEditSubmission } from '../artifacts/imageEditor/useImageEditSubmission';
 import Modal from '../common/Modal';
@@ -214,6 +215,7 @@ import { getClipboardAttachmentFiles, getCopiedMessageImageFiles } from './clipb
 import { CoworkUiEvent } from './constants';
 import { ContextChipTone } from './ContextChip';
 import CoworkPageFileDropOverlay from './CoworkPageFileDropOverlay';
+import { DesktopStopStatus } from './DesktopStopStatus';
 import { DshAgentPresetMenuItem, DshAgentPresetPill } from './DshAgentPresetControl';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
@@ -647,7 +649,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       sessionId ? state.cowork.pendingSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
     ));
     const stopPhase = useSelector((state: RootState) => (
-      isStreaming && sessionId ? state.cowork.stopRequests[sessionId]?.phase : undefined
+      sessionId ? state.cowork.stopRequests[sessionId]?.phase : undefined
     ));
     const rejectedSteers = useSelector((state: RootState) => (
       sessionId ? state.cowork.rejectedSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
@@ -1633,6 +1635,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [dispatch, draftKey]);
 
   const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button', retry?: FollowUpSubmission) => {
+    if (sessionId && store.getState().cowork.stopRequests[sessionId]) return;
     const draft = retry?.draft ?? currentDraft;
     const { text: value, attachments, selectedTextSnippets, browserAnnotationBatches } = draft;
     if (retry && (retry.sessionId !== sessionId || retry.phase !== FollowUpPhase.Failed || isStreaming
@@ -3193,7 +3196,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     });
   }, [attachments, dispatch, draftKey, reportPromptControl, value]);
 
-  const canSubmit = !disabled
+  const canSubmit = !disabled && !stopPhase
     && !submitDisabled
     && !isVoiceRecognizing
     && !modelChangePending
@@ -3208,8 +3211,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     () => configService.getConfig().shortcuts?.sendMessage ?? 'Enter'
   );
   const sendButtonTitle = `${i18nService.t('sendMessage')} (${getSendShortcutLabel(currentSendShortcut)})`;
-  const stopping = stopPhase === CoworkStopPhase.Requesting;
-  const stopButtonLabel = i18nService.t(stopping ? 'coworkStopRequested' : stopPhase ? 'coworkStopRetry' : 'stop');
+  const stopping = Boolean(stopPhase);
+  const stopShortcut = useShortcutHint(ShortcutAction.StopCurrentTask);
+  const stopButtonLabel = i18nService.t(stopping ? 'coworkStopRequested' : 'stop');
   const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
   const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
   const streamingSubmitCanRun = goalCommandCanRunWhileStreaming || followUpCanQueueWhileStreaming;
@@ -3663,7 +3667,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       aria-busy={stopping}
       className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none disabled:cursor-wait"
       aria-label={stopButtonLabel}
-      title={stopButtonLabel}
+      title={!stopping && stopShortcut ? `${stopButtonLabel} (${stopShortcut})` : stopButtonLabel}
     >
       {stopping
         ? <span className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true" />
@@ -4374,15 +4378,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && compactAttachmentPreview}
       {!isLarge && selectedTextSnippetPreview}
       {!isLarge && browserAnnotationPreview}
-      {isRealSession && sessionId && !remoteManaged && <RecoveredSteers key={`${authAccountGeneration}:${sessionId}`}
+      {isRealSession && sessionId && !remoteManaged && <RecoveredSteers key={`recovered-steers:${authAccountGeneration}:${sessionId}`}
         sessionId={sessionId} disabled={disabled || sessionModelBusy || submitDisabled || modelChangePending} />}
       {!isLarge && steerPreview}
-      {stopPhase && (
-        <div role="status" className={`px-4 py-1.5 text-xs ${stopping ? 'text-secondary' : 'text-warning'}`}>
-          {i18nService.t(stopping ? 'coworkStopRequested' : 'coworkStopAwaitingConfirmation')}
-          {steerPreviewItems.length > 0 && <span className="ml-1">{i18nService.t('coworkStopQueueHeld')}</span>}
-        </div>
-      )}
+      {sessionId && currentSession?.id === sessionId && <DesktopStopStatus
+        key={`desktop-stop:${authAccountGeneration}:${sessionId}`} session={currentSession} input={textareaRef}
+        hasQueue={steerPreviewItems.length > 0} />}
       {attachmentPermissionError && (
         <AttachmentPermissionBanner
           error={attachmentPermissionError}

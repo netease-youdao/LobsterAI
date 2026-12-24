@@ -154,7 +154,8 @@ test('collapsed agent row shows a right-aligned running spinner that hides for t
     expect(idleCollapsedHtml).not.toContain('animate-spin');
 
     const runningCollapsedHtml = renderAgent(makeAgent({ isExpanded: false, hasRunningTask: true }));
-    expect(runningCollapsedHtml).toContain('animate-spin');
+    expect(runningCollapsedHtml).toMatch(/<span[^>]*animate-spin[^>]*><svg/);
+    expect(runningCollapsedHtml).not.toMatch(/<svg[^>]*animate-spin/);
     expect(runningCollapsedHtml).toContain('role="img"');
     expect(runningCollapsedHtml).toContain('title="运行中"');
     expect(runningCollapsedHtml).toContain('aria-label="运行中"');

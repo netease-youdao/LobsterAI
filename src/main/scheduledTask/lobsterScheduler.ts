@@ -558,6 +558,7 @@ function defaultState(nextRunAtMs: number | null): TaskState {
 
 export class LobsterScheduler extends EventEmitter {
   private readonly db: Database.Database;
+  private readonly dueTasks: Database.Statement;
   private readonly ownership?: AutomationOwnershipPort;
   private toolContext?: { sessionId?: string; actor: RemoteOwner | null };
   private executor: LobsterSchedulerExecutor | null;
@@ -577,6 +578,13 @@ export class LobsterScheduler extends EventEmitter {
     this.now = options.now ?? (() => Date.now());
     this.skipMissedJobs = options.skipMissedJobs ?? true;
     this.ensureSchema();
+    // Do not load prompts, delivery settings or ownership for every task on each idle tick.
+    this.dueTasks = this.db.prepare(`
+      SELECT id, json_extract(state_json, '$.nextRunAtMs') AS nextRunAtMs
+      FROM lobster_scheduled_tasks
+      WHERE enabled = 1 AND json_valid(state_json) AND json_extract(state_json, '$.nextRunAtMs') <= ?
+      ORDER BY created_at DESC
+    `);
   }
 
   setExecutor(executor: LobsterSchedulerExecutor | null): void {
@@ -1193,12 +1201,12 @@ export class LobsterScheduler extends EventEmitter {
   async tick(): Promise<string[]> {
     const nowMs = this.now();
     const firedIds: string[] = [];
-    for (const candidate of this.listTasks()) {
-      if (!candidate.enabled || candidate.state.nextRunAtMs === null || candidate.state.nextRunAtMs > nowMs) continue;
+    const due = this.dueTasks.all(nowMs) as { id: string; nextRunAtMs: number }[];
+    for (const candidate of due.filter(row => this.canAccess(row.id))) {
       if (this.runningControllers.has(candidate.id)) continue;
       // Another tick or manual run may have finished while a preceding task was awaited.
       const task = this.getTask(candidate.id);
-      if (!task?.enabled || task.state.nextRunAtMs !== candidate.state.nextRunAtMs) continue;
+      if (!task?.enabled || task.state.nextRunAtMs !== candidate.nextRunAtMs) continue;
       firedIds.push(task.id);
       await this.startTaskExecution(task, { manual: false }).completion;
     }

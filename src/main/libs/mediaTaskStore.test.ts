@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'url';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { MEDIA_INTENT_BODY_KEY_PREFIX, MEDIA_INTENT_STORE_KEY, MEDIA_TASK_STORE_KEY, MediaProtocol } from '../../shared/media/constants';
 import {
@@ -26,6 +26,23 @@ const intent: MediaGenerationIntentInput = { callKey: 'session:call', ownerAccou
   serverBaseUrl: task.serverBaseUrl!, sessionId: 'session', mediaType: 'image', model: 'model', toolCallId: 'call', requestBody: '{}' };
 
 describe('durable media task recovery', () => {
+  test('reads indexes once and keeps delivered assets out of repeated intent recovery', () => {
+    const { store, kv } = fixture();
+    const pending = store.beginIntent(intent);
+    store.saveIntent({ ...pending, taskId: task.taskId });
+    store.save({ ...task, delivered: true, ownerAccountKey: 'other' });
+    store.save({ ...task, delivered: true, serverBaseUrl: 'https://other.invalid' });
+    expect(store.recoverySnapshot(intent.ownerAccountKey, intent.serverBaseUrl).intents).toHaveLength(1);
+    store.save({ ...task, delivered: true });
+    const next = store.beginIntent({ ...intent, callKey: 'next' });
+    const get = vi.spyOn(kv, 'get');
+    const snapshot = store.recoverySnapshot(intent.ownerAccountKey, intent.serverBaseUrl);
+    expect(get.mock.calls).toEqual([[MEDIA_TASK_STORE_KEY], [MEDIA_INTENT_STORE_KEY]]);
+    expect(snapshot.tasks).toMatchObject([{ taskId: task.taskId, delivered: true }]);
+    expect(snapshot.intents.map(item => item.key)).toEqual([next.key]);
+    expect(snapshot.trackedTaskIds.has(task.taskId)).toBe(true);
+  });
+
   test('only treats an unacknowledged request from the current call and account as recoverable', () => {
     const { store, kv } = fixture();
     const pending = store.beginIntent(intent);

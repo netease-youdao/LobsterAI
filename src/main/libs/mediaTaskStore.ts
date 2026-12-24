@@ -113,6 +113,18 @@ export class MediaTaskStore {
       : records as MediaGenerationIntent[];
   }
 
+  /** Read each index once per tick. Delivered tasks still supply saved assets,
+   * but their intents must not redo session checks or acceptance attribution. */
+  recoverySnapshot(owner: string, server: string) {
+    const tasks = this.tasks().filter(task => task.serverBaseUrl === server);
+    const owned = tasks.filter(task => task.ownerAccountKey === owner);
+    const delivered = new Set(owned.filter(task => task.delivered).map(task => task.taskId));
+    const intents = this.intents().filter(intent => !intent.rejected
+      && intent.ownerAccountKey === owner && intent.serverBaseUrl === server
+      && !(intent.taskId && delivered.has(intent.taskId)));
+    return { tasks: owned, intents, trackedTaskIds: new Set(tasks.map(task => task.taskId)) };
+  }
+
   findUnacknowledgedIntent(callKey: string, ownerAccountKey: string, serverBaseUrl: string): MediaGenerationIntent | undefined {
     return this.intents().find(intent => intent.callKey === callKey && intent.ownerAccountKey === ownerAccountKey
       && intent.serverBaseUrl === serverBaseUrl && !intent.rejected && !intent.taskId);

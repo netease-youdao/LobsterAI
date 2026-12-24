@@ -129,10 +129,10 @@ export class CoworkQueuedFollowUpCoordinator {
     this.cancelPendingClick(sessionId);
   }
 
-  handleStopRequested(sessionId: string): number | undefined {
+  handleStopRequested(sessionId: string, runId?: string): number | undefined {
     if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) return;
     const id = ++this.stopSequence;
-    this.dependencies.dispatch(beginStopRequest({ sessionId, id }));
+    this.dependencies.dispatch(beginStopRequest({ sessionId, id, runId }));
     // Also protect messages queued after the click but before the engine replies.
     this.pausedAfterStop.add(sessionId);
     this.cancelPendingClick(sessionId);

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { foregroundCommands } from './desktop-commands.mjs';
 import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
 import { confirmDesktopChildren } from './desktop-child-recovery.mjs';
 import { INTERRUPTED_TURN, isInterruptedTurnNotice } from './interrupted-turn-context.mjs';
@@ -1007,6 +1008,9 @@ export async function recoverDesktopSteers(ctx, payload) {
   }
 }
 
+// Weak keys prevent a receipt from surviving replacement of a live agent.
+const desktopReceipts = new WeakMap();
+
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const result = await readRemoteTurn(ctx, payload, cancel, desktopStop);
   if (result._childDiscardSeq === undefined) return result;
@@ -1153,12 +1157,22 @@ async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
         return stripInternal(settled !== evidence ? settled : { ...evidence, canCancel: false });
       }
     }
-    if (cancel && evidence.canCancel && evidence.status === 'running') {
+    const stopId = desktopStop && typeof payload.stopId === 'string' && payload.stopId;
+    const receipt = stopId && desktopReceipts.get(agent);
+    let requested = !!receipt && receipt.stopId === stopId && receipt.requestId === requestId && receipt.turn === evidence.turn;
+    if (cancel && evidence.canCancel && evidence.status === 'running' && !requested) {
       // No await between the conditional proof and cancellation on the host event loop.
       agent.cancel({ kind: 'user' }, { keepInbox: true });
+      if (stopId) {
+        requested = true;
+        desktopReceipts.set(agent, { stopId, requestId, turn: evidence.turn });
+      }
     }
+    const foreground = requested ? foregroundCommands(ctx, sessionId, agent, evidence.turn, true) : 0;
     const result = await settleEndedChildrenLive(cancel ? inspect() : evidence);
-    return stripInternal(result);
+    if (!stopId) return stripInternal(result);
+    return { ...stripInternal(result), stopId, cancelRequested: requested, seq: agent.session.seq, foreground,
+      ...(foreground ? { status: 'running', hasActiveRun: true } : {}) };
   }
   const persistence = ctx.get('sessionPersistence');
   if (!persistence) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.PersistenceUnavailable };

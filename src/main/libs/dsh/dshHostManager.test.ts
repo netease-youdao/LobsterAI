@@ -1,4 +1,5 @@
 import { spawnSync } from 'child_process';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -126,6 +127,34 @@ describe('profile recovery through the host lifecycle', () => {
     }
   });
 
+  test.each([null, 0])('confirmed recovery holds the service slot past 10 seconds until supervisor exit (exitCode=%s)', async exitCode => {
+    const { manager, launch } = fixture();
+    await manager.start();
+    const previous = Object.assign(new EventEmitter(), { closed: false, exitCode, signalCode: null, kill: vi.fn() });
+    const control = manager as unknown as { child: typeof previous | null };
+    control.child = previous;
+    const drain = vi.fn(async () => { expect(control.child).toBeNull(); });
+    vi.useFakeTimers();
+    try {
+      const restart = manager.restart({ beforeStop: async () => drain });
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(previous.kill.mock.calls).toEqual(exitCode === null ? [['SIGTERM'], ['SIGKILL']] : []);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(drain).not.toHaveBeenCalled();
+      previous.closed = true;
+      control.child = null;
+      previous.emit('exit');
+      await restart;
+      expect(drain).toHaveBeenCalledOnce();
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(drain.mock.invocationCallOrder[0]).toBeLessThan(launch.mock.invocationCallOrder[1]);
+    } finally {
+      vi.useRealTimers();
+      control.child = null;
+      await manager.stop();
+    }
+  });
+
   test('does not retry cached config after stop or a non-transport failure', async () => {
     const { manager, callOps } = fixture();
     await manager.syncProviders({ providers: [] });
@@ -214,6 +243,28 @@ describe('profile recovery through the host lifecycle', () => {
       await manager.start();
       expect(manager.isReady()).toBe(true);
     } finally {
+      await manager.stop();
+    }
+  });
+
+  test('a missed service exit deadline never authorizes a second writer', async () => {
+    const { manager, launch } = fixture();
+    await manager.start();
+    const previous = Object.assign(new EventEmitter(), { closed: false, exitCode: null, signalCode: null, kill: vi.fn() });
+    const control = manager as unknown as { child: typeof previous | null };
+    control.child = previous;
+    const drain = vi.fn(async () => {});
+    vi.useFakeTimers();
+    try {
+      const failure = expect(manager.restart({ beforeStop: async () => drain })).rejects.toThrow('Could not confirm');
+      await vi.advanceTimersByTimeAsync(31_000);
+      await failure;
+      expect(drain).not.toHaveBeenCalled();
+      expect(launch).toHaveBeenCalledOnce();
+      expect(previous.listenerCount('exit')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      control.child = null;
       await manager.stop();
     }
   });
@@ -462,6 +513,49 @@ describe('DshHostManager', () => {
       manager.setFallbackBridgeToolHandler(null);
       expect((await execute('sample')).status).toBe(404);
     } finally {
+      await manager.stop();
+    }
+  });
+
+  test('retains the bridge writer until it settles and rejects out-of-order execution after cancel', async () => {
+    const temp = createTempDir();
+    const manager = new DshHostManager({
+      userDataDir: temp, runtimeDir: path.join(temp, 'runtime'), hostBundleDir: path.join(temp, 'bundle'),
+      skillsDir: path.join(temp, 'skills'), executablePath: process.execPath,
+    });
+    const started = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    const tool = vi.fn(async ({ signal }: { signal?: AbortSignal }) => {
+      started.resolve(signal!);
+      await release.promise;
+    });
+    manager.registerBridgeToolHandler('slow', tool);
+    await manager['ensureBridgeServer']();
+    const send = (route: string, invocation: string) => fetchOverHostIpc(
+      manager['hostIpcSocketPath'],
+      '/dsh-bridge/' + route,
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + manager['bridgeSecret'] },
+        body: JSON.stringify({ invocation, toolName: 'slow' }),
+      },
+    );
+    try {
+      const execution = send('tool-execute', 'active');
+      const signal = await started.promise;
+      expect(manager.hasPendingBridgeCalls()).toBe(true);
+      expect((await send('tool-cancel', 'early')).ok).toBe(true);
+      expect(signal.aborted).toBe(false);
+      expect((await send('tool-execute', 'early')).ok).toBe(false);
+      expect(tool).toHaveBeenCalledOnce();
+      expect((await send('tool-cancel', 'active')).ok).toBe(true);
+      expect(signal.aborted).toBe(true);
+      expect(manager.hasPendingBridgeCalls()).toBe(true);
+      release.resolve();
+      expect((await execution).ok).toBe(true);
+      expect(manager.hasPendingBridgeCalls()).toBe(false);
+    } finally {
+      release.resolve();
       await manager.stop();
     }
   });

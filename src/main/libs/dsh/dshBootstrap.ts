@@ -1854,7 +1854,7 @@ export class DshBootstrap {
     });
   }
 
-  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean }): Promise<DshCompatEngineStatus> {
+  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean; beforeStop?: () => Promise<() => Promise<void>> }): Promise<DshCompatEngineStatus> {
     const generation = this.lifecycleGeneration;
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
@@ -1866,9 +1866,11 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
-      await this.shutdownChannelsGracefully();
+      // A stalled service may not answer a graceful channel RPC. Validate
+      // the confirmed task set immediately before retiring this exact Host.
+      if (!options?.beforeStop) await this.shutdownChannelsGracefully();
       if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
-      await this.hostManager.restart({ repairProfile: options?.repairProfile });
+      await this.hostManager.restart({ repairProfile: options?.repairProfile, ...(options?.beforeStop ? { beforeStop: options.beforeStop } : {}) });
       if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
