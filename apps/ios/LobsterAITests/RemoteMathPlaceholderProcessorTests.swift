@@ -1,6 +1,41 @@
 import XCTest
 
 final class RemoteMathPlaceholderProcessorTests: XCTestCase {
+    // The unit test target has no Down dependency. Use Foundation's CommonMark
+    // parser to check the exact range of each strongly emphasized run.
+    private func renderStrong(_ source: String) throws -> String {
+        try RemoteMarkdownQuotedStrong.render(source) { markdown in
+            let text = try AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnly))
+            return text.runs.map { run in
+                let value = String(text[run.range].characters)
+                return run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                    ? "<strong>\(value)</strong>" : value
+            }.joined()
+        }
+    }
+
+    func testQuotedStrongBetweenChineseCharacters() throws {
+        XCTAssertEqual(
+            try renderStrong("属于**“赛博朋克程序员猫”**风格"),
+            "属于<strong>“赛博朋克程序员猫”</strong>风格"
+        )
+        XCTAssertEqual(
+            try renderStrong("**「猫」**和**『狗』**都叫**‘小白’**。"),
+            "<strong>「猫」</strong>和<strong>『狗』</strong>都叫<strong>‘小白’</strong>。"
+        )
+    }
+
+    func testQuotedStrongRespectsCodeEscapesAndStreamingFragments() throws {
+        XCTAssertEqual(try renderStrong("`属于**“猫”**风格`"), "属于**“猫”**风格")
+        XCTAssertEqual(try renderStrong(#"属于\*\*“猫”\*\*风格"#), "属于**“猫”**风格")
+        XCTAssertEqual(try renderStrong("属于**“猫”"), "属于**“猫”")
+        XCTAssertEqual(try renderStrong("如**“猫”*"), "如**“猫”*")
+        XCTAssertEqual(try renderStrong("前**“猫”**粗体**"), "前**“猫”<strong>粗体</strong>")
+        XCTAssertEqual(try renderStrong("如**“未完，后面**粗体**"), "如**“未完，后面<strong>粗体</strong>")
+        XCTAssertEqual(try renderStrong("前**“测试**加粗**结束”**后"), "前**“测试<strong>加粗</strong>结束”**后")
+        XCTAssertEqual(try renderStrong("**普通**“猫”**加粗**"), "<strong>普通</strong>“猫”<strong>加粗</strong>")
+    }
+
     func testRemoteFileStatusBeforeAndAfterPublication() {
         typealias Status = RemoteMarkdownArtifactLinkContext.Availability
         XCTAssertEqual(Status.remoteFile("desktop_only", reason: nil), .notSynced)
