@@ -2841,7 +2841,7 @@ private struct RemoteConversationDetail: View {
                                 : responseBlocks
                             let isHistoricalTurn = RemoteActivityPresentation.isSuperseded(value, latestUser: latestUser)
                                 || (matchingOptimisticContinuation?.isPreviousResponse(value) == true)
-                            let smoothReveal = shouldSmoothRevealMessage(value)
+                            let smoothReveal = allowsLiveActivity && !isHistoricalTurn && shouldSmoothRevealMessage(value)
                             ForEach(displayBlocks) { item in
                                 renderBlock(
                                     item,
@@ -4445,9 +4445,9 @@ private struct RemoteConversationDetail: View {
     }
 
     private func shouldSmoothRevealMessage(_ message: RemoteMessage) -> Bool {
-        guard message.role != "user" else { return false }
+        guard let cache = matchingDetail,
+              RemoteActivityPresentation.canAnimateReply(message, run: cache.session.run) else { return false }
         if message.status == "streaming" { return true }
-        guard let cache = matchingDetail else { return false }
         if liveRevealSessionID == cache.session.sessionId {
             guard hasObservedLiveTurn else { return false }
             if baselineAssistantMessageIDs.contains(message.messageId) { return false }
@@ -5413,7 +5413,6 @@ private struct RemoteReadableText: View {
     @State private var revealDuration: TimeInterval = 0
     @State private var isAnimating = false
     @State private var settleWork: DispatchWorkItem?
-    @State private var didObserveLive = false
     @State private var applicationActive = UIApplication.shared.applicationState == .active
 
     private var activeSize: CGFloat {
@@ -5426,7 +5425,7 @@ private struct RemoteReadableText: View {
 
     private var shouldSmoothReveal: Bool {
         !reduceMotion && !voiceOverEnabled && applicationActive
-            && (isStreaming || didObserveLive || (prefersSmoothReveal && !RemoteMarkdownRevealTracker.hasCompleted(revealID)))
+            && (isStreaming || (prefersSmoothReveal && !RemoteMarkdownRevealTracker.hasCompleted(revealID)))
     }
 
     private func displayedSource(at now: Date) -> String {
@@ -5465,14 +5464,13 @@ private struct RemoteReadableText: View {
         }
         .onAppear {
             applicationActive = UIApplication.shared.applicationState == .active
-            syncTarget(source.count, initial: true)
+            finishImmediately(source.count)
         }
         .onChange(of: source.count) { next in
-            syncTarget(next, initial: false)
+            syncTarget(next)
         }
         .onChange(of: isStreaming) { streaming in
-            if streaming { didObserveLive = true }
-            else if !isAnimating { RemoteMarkdownRevealTracker.markCompleted(revealID) }
+            if !streaming { finishImmediately(source.count) }
         }
         .onDisappear {
             settleWork?.cancel()
@@ -5503,19 +5501,16 @@ private struct RemoteReadableText: View {
         }
     }
 
-    private func syncTarget(_ nextTotal: Int, initial: Bool) {
+    private func syncTarget(_ nextTotal: Int) {
         settleWork?.cancel()
         settleWork = nil
         guard shouldSmoothReveal, nextTotal > 0 else {
             finishImmediately(nextTotal)
             return
         }
-        didObserveLive = true
         let now = Date()
         let currentVisible: Int
-        if initial {
-            currentVisible = min(nextTotal, 4)
-        } else if nextTotal < baseCount {
+        if nextTotal < baseCount {
             finishImmediately(nextTotal)
             return
         } else if isAnimating {
@@ -6382,9 +6377,10 @@ private struct RemoteReplyBlockView: View {
     }
 
     private var isMessageStreaming: Bool {
-        guard let item = viewModel.detail?.messages.first(where: { $0.id == messageId }),
+        guard !isHistoricalTurn, let detail = viewModel.detail, detail.session.sessionId == sessionId,
+              let item = detail.messages.first(where: { $0.id == messageId }),
               case .message(let message) = item else { return false }
-        return message.status == "streaming"
+        return message.status == "streaming" && RemoteActivityPresentation.canAnimateReply(message, run: detail.session.run)
     }
 
     private var markdownArtifactLinkContext: RemoteMarkdownArtifactLinkContext {
@@ -6443,6 +6439,7 @@ private struct RemoteReplyBlockView: View {
                     tone: isProcess ? .process : .primary,
                     isStreaming: isMessageStreaming,
                     prefersSmoothReveal: prefersSmoothReveal,
+                    showsInitialStreamingSnapshot: true,
                     revealID: revealKey,
                     artifactLinks: markdownArtifactLinkContext,
                     onOpenArtifactLink: onOpenArtifactLink
@@ -6490,7 +6487,8 @@ private struct RemoteReplyBlockView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if !thinkingBody.isEmpty {
                         if markdown {
-                            RemoteMarkdownView(source: thinkingBody, tone: .process, isStreaming: isMessageStreaming)
+                            RemoteMarkdownView(source: thinkingBody, tone: .process, isStreaming: isMessageStreaming,
+                                               showsInitialStreamingSnapshot: true)
                         } else {
                             RemoteReadableText(source: thinkingBody, markdown: false, foregroundColor: LobsterTheme.Colors.processText, typography: .secondaryBody)
                         }

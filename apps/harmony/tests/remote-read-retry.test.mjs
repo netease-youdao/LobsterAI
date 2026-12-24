@@ -134,6 +134,24 @@ test('non-retryable limits pause initial loads and live polling, session switche
   assert.equal(view.snapshotUnverified,false);assert.equal(view.liveTimer,-1);
 });
 
+test('reopening a completed run skips its cached streaming prefix and keeps offline fallback static',async()=>{
+  const partial = {...snapshot,sequence:'3',control:{...target,status:'running'},
+    messages:[{...answer,runId:'r',status:'streaming',text:'完整'}]};
+  for (const offline of [false,true]) {
+    let resolve;
+    const {view}=desktop(new Promise(done=>{resolve=done}));
+    Object.assign(view.current(),{runId:'r',messages:[]});
+    view.snapshotStore={read:()=>partial,save:()=>{}};
+    const pending=view.restoreHistory('a');
+    assert.equal(view.current().messages.length,0);
+    resolve(offline ? Promise.reject(limit()) : snapshot);
+    await pending;
+    assert.equal(view.current().runStatus,'succeeded');
+    assert.equal(view.current().messages[0].text,offline ? '完整' : answer.text);
+    assert.equal(history.detailHasStreaming(view.current()),false);
+  }
+});
+
 test('a cache-only read shows immediate retry without losing the answer or allowing hints to skip Retry-After',async()=>{
   const {view,reads,hint,tick}=desktop(limit({retryAfterMs:12000}),snapshot);
   view.current().messages=[];view.snapshotStore={read:()=>snapshot,save:()=>{}};

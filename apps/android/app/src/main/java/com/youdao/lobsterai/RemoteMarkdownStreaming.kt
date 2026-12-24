@@ -154,14 +154,13 @@ internal class RemoteMarkdownStream(private val view: TextView) {
         if (disposed) return
         val request = Request(source, style, renderer, streaming, allowAnimation)
         if (requested == request) return
-        // A newly composed cloud row receives the entire accumulated reply, including
-        // deltas received offscreen. Reveal only revisions following that snapshot.
-        val initialSnapshot = requested == null && streaming && showInitialSnapshot
-        if (initialSnapshot) resumeWithoutAnimation = true
+        // Display accumulated text on entry and flush any pending reveal on completion.
+        val snapshot = showInitialSnapshot && (requested == null || !streaming)
+        if (snapshot) resumeWithoutAnimation = true
         requested = request
         pending = request
         observedLive = observedLive || streaming
-        if ((initialSnapshot || !streaming && !observedLive && applied?.streaming != true && progress >= ends.lastIndex) &&
+        if ((snapshot || !streaming && !observedLive && applied?.streaming != true && progress >= ends.lastIndex) &&
             active && !view.hasSelection()) {
             handler.removeCallbacks(render); renderScheduled = false
             applyPending()
