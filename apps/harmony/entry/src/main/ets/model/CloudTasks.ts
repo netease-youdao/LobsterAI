@@ -411,9 +411,13 @@ export class CloudTaskDetail {
       if (row!==input) ordered.push(row);
     }
     const lastAnswer = new Map<string,CloudTimelineItem>();
+    const toolRuns = new Set<string>();
     for (const row of ordered) {
+      if (row.tool?.runId) toolRuns.add(row.tool.runId);
       const m = row.message;
-      if (m?.role==='assistant' && m.runId && (m.contentRef || m.text || m.blocks?.some(b => b.type!=='thinking' && !!b.text))) {
+      // Keep a file-only tool result on its own message instead of folded progress text.
+      if (m?.role==='assistant' && m.runId && (m.contentRef || m.text?.trim() ||
+        m.blocks?.some(b => b.type!=='thinking' && !!b.text?.trim()) || row.files?.length && toolRuns.has(m.runId))) {
         lastAnswer.set(m.runId,row);
       }
     }

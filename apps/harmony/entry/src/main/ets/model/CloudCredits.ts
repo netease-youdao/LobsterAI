@@ -22,7 +22,7 @@ export function usageHosts(rows:ActivityRow[],current?:string):Map<string,string
   const hosts = new Map<string,string>();
   for (const row of rows) {
     const m = row.message;
-    if (m?.role!=='assistant' || m.contentRef) continue;
+    if (row.processMessage || m?.role!=='assistant' || m.contentRef) continue;
     if (!(m.text || (m.blocks || []).filter(b => b.type!=='thinking').map(b => b.text || '').join('\n')).trim()) continue;
     const owner = m.runId || current;
     if (owner) hosts.set(owner,row.key);

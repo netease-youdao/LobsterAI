@@ -1612,7 +1612,8 @@ struct CloudTaskDetailView: View {
                                 let effectiveRunID = row.item.runId ?? fallbackRunID
                                 let run = effectiveRunID.flatMap { $0 == snapshot.run?.id ? snapshot.run : cloud.previousRuns[$0] }
                                 let runIsTerminal = run?.isTerminal ?? (snapshot.run?.isTerminal == true)
-                                if row.item.role == "assistant", row.item.contentRef == nil, !row.item.displayText.isEmpty,
+                                if case .row = sections.last, row.item.role == "assistant",
+                                   row.item.contentRef == nil, !row.item.displayText.isEmpty,
                                    runIsTerminal {
                                     let turnCredits: TurnCreditsDisplay? = {
                                         guard let effectiveRunID,
