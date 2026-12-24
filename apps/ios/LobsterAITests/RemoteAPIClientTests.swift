@@ -2900,6 +2900,80 @@ final class RemoteAPIClientTests: XCTestCase {
         cloud.configure(nil)
     }
 
+    func testCloudInputThumbnail() throws {
+        func input(_ name: String, size: Int = 1024, mode: String = "preview") throws -> CloudTaskSnapshot.Item {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "assetId": "photo", "fileName": name, "version": "1", "previewMode": mode,
+                "sizeBytes": String(size), "sha256": String(repeating: "a", count: 64)
+            ])
+            return try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: data)
+        }
+        XCTAssertTrue(try input("cat.JPG").canShowInputThumbnail)
+        XCTAssertFalse(try input("table.xlsx").canShowInputThumbnail)
+        XCTAssertFalse(try input("table.csv").canShowInputThumbnail)
+        XCTAssertFalse(try input("empty.png", size: 0).canShowInputThumbnail)
+        XCTAssertFalse(try input("large.png", size: 10_485_761).canShowInputThumbnail)
+        XCTAssertFalse(try input("image.jpg", mode: "downloadOnly").canShowInputThumbnail)
+        let files = try [input("a.jpg"), input("b.jpg"), input("c.png", mode: "downloadOnly"),
+                         input("d.jpg"), input("e.png")]
+        let groups = ConversationAttachmentLayout.groups(files, isImage: \.canShowInputThumbnail)
+        XCTAssertEqual(groups.map(\.count), [2, 1, 2])
+    }
+
+    func testCloudInputThumbnailSharesDownloadAcrossRecreatedCells() throws {
+        let auth = RemoteAuthStub()
+        let claims = try JSONEncoder().encode(["sub": UUID().uuidString])
+        auth.accessTokens = [.success("fixture." + claims.base64EncodedString().replacingOccurrences(of: "=", with: "") + ".fixture")]
+        let cloud = CloudWorkspace(auth: auth, client: makeClient())
+        let bytes = Data("input image bytes".utf8)
+        let hash = CloudWorkspace.digest(bytes)
+        let task = #"{"id":"task-photo","version":"1","title":"Photo","canContinue":false}"#
+        let photo = #"{"assetId":"photo","version":"1","fileName":"cat.jpg","sha256":"\#(hash)","sizeBytes":"\#(bytes.count)"}"#
+        let empty = #"{"items":[],"snapshotSeq":"2","snapshotId":"s"}"#
+        var downloads = 0
+        RemoteURLProtocolStub.install { request in
+            let url = try XCTUnwrap(request.url)
+            let data: String
+            switch url.path {
+            case "/api/cloud/v1/capabilities":
+                data = #"{"environmentId":"test","protocolVersions":[1],"admission":{"available":true},"features":{"mainAgent":true,"inputAttachmentHistory":true}}"#
+            case "/api/cloud/v1/main-agent": data = #"{"catalogVersion":"1","executionModes":[]}"#
+            case "/api/cloud/v1/tasks": data = #"{"items":[]}"#
+            case "/api/cloud/v1/tasks/task-photo/snapshot":
+                data = #"{"task":\#(task),"run":{"id":"r","version":"1","status":"completed"},"snapshotSeq":"2","snapshotId":"s","messages":\#(empty),"tools":\#(empty),"questions":\#(empty),"artifacts":\#(empty)}"#
+            case "/api/cloud/v1/tasks/task-photo/messages/m1/attachments/photo/versions/1/content":
+                downloads += 1
+                return .init(statusCode: 206, data: bytes, headers: [
+                    "Content-Type": "image/jpeg", "ETag": "\"" + hash + "\"",
+                    "Content-Range": "bytes 0-\(bytes.count - 1)/\(bytes.count)"
+                ])
+            default: XCTFail("Unexpected request: " + url.path); throw URLError(.badURL)
+            }
+            return .init(statusCode: 200, data: Data(#"{"code":0,"data":\#(data)}"#.utf8))
+        }
+        func until(_ condition: @escaping () -> Bool) {
+            wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)], timeout: 6)
+        }
+        cloud.configure(RemoteTestFixture.user)
+        until { cloud.catalog != nil }
+        cloud.open(try JSONDecoder().decode(CloudTaskSummary.self, from: Data(task.utf8)))
+        until { cloud.snapshot != nil }
+        let file = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: Data(photo.utf8))
+        let received = expectation(description: "Both cells receive the verified image")
+        received.expectedFulfillmentCount = 2
+        for _ in 0..<2 {
+            cloud.fetchInlineImageData(for: file, messageID: "m1") { data in
+                XCTAssertEqual(data, bytes)
+                received.fulfill()
+            }
+        }
+        wait(for: [received], timeout: 6)
+        XCTAssertEqual(downloads, 1)
+        XCTAssertTrue(cloud.activeThumbnailDownloads.isEmpty)
+        XCTAssertFalse(cloud.transferring)
+        XCTAssertNil(cloud.previewTarget)
+    }
+
     func testCloudArtifactDownloadPersistsInArtifactCacheAcrossClearPreview() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("cloud-artifact-cache-\(UUID().uuidString)", isDirectory: true)

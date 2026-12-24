@@ -206,3 +206,19 @@ test('file telemetry distinguishes cloud attachments from pinned desktop artifac
   assert.equal(events[2].page,'cloud_conversation');
   assert.doesNotMatch(JSON.stringify(events),/report\.pdf|\/sample/);
 });
+
+test('cloud input attachments use thumbnails or the message label without export',async()=>{
+  const inputs=source('CloudDetailContent').split('\n').find(line=>line.includes('inputAttachment:true'));
+  assert.match(inputs,/inputAttachment:true.*showShare:false/);
+  assert.doesNotMatch(inputs,/listRow:true/);
+  assert.match(source('ArtifactCard'),/else if \(this.inputAttachment\) \{\s*MessageAttachmentLabel/);
+  for (const name of ['cat.jpg','sheet.xlsx','data.csv']) {
+    const {card,state}=fixture({...origin,name,sizeBytes:1024});
+    Object.assign(card,{cloud:true,inputAttachment:true,showShare:false});
+    await card.loadThumbnail();
+    assert.equal(card.thumbnail,name==='cat.jpg' ? 'file:///sample' : undefined);
+    await card.request('preview');
+    assert.equal(card.open,true);
+    assert.deepEqual(state.shares,[]);
+  }
+});

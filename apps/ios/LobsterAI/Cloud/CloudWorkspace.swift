@@ -495,6 +495,7 @@ struct CloudTaskSnapshot: Decodable {
         var schedule: ScheduleAgentEnvelope?
         var modelLabel: String?
         let role, name, summary, status, fileName, prompt, outcome: String?
+        let previewMode: String?
         let inputSummary, outputSummary, reason: String?
 
         var toolInputText: String? { blocks?.first { $0.type == "tool_input" }?.text ?? inputSummary }
@@ -737,7 +738,11 @@ final class CloudWorkspace: ObservableObject {
     @Published var previewFile: URL?
     @Published var previewTarget: CloudPreviewTarget?
     @Published var artifactDownloadStates: [String: RemoteArtifactTransferState] = [:]
-    var activeThumbnailDownloads = Set<String>()
+    struct ThumbnailDownload {
+        let id = UUID()
+        var completions: [(Data?) -> Void]
+    }
+    var activeThumbnailDownloads: [String: ThumbnailDownload] = [:]
     let artifactStore: RemoteArtifactFileStore
     @Published var taskInputPolicy: CloudCatalog.InputPolicy?
     var optionsTaskID: String?

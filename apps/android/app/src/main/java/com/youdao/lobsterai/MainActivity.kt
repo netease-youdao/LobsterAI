@@ -4888,9 +4888,10 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         }
         suspend fun conversationFile(item: JSONObject, messageId: String?, progress: ((Int) -> Unit)? = null): RemoteDownloadedFile {
-            val dir = if (messageId == null) File(cacheDir, "remote-downloads/cloud")
+            val cache = messageId == null || item.isCloudInputThumbnail()
+            val dir = if (cache) File(cacheDir, "remote-downloads/cloud")
                 else File(cacheDir, "remote-downloads/cloud/" + cloudUuid()).apply { mkdirs() }
-            return cloudHistoryFile(ws, id, item, messageId, dir, cacheArtifact = messageId == null, progress = progress)
+            return cloudHistoryFile(ws, id, item, messageId, dir, cacheArtifact = cache, progress = progress)
         }
         fun download(item: JSONObject, share: Boolean, messageId: String? = null, entry: String = "message") {
             if (busyFile != null) return
@@ -5092,11 +5093,21 @@ class MainActivity : AdaptiveOrientationActivity() {
                                     LobsterActivityIndicator()
                                 }
                             }
-                            ws.originalFiles[mid].orEmpty().forEach { asset ->
+                            UserAttachmentRows(ws.originalFiles[mid].orEmpty(), { asset ->
+                                row.field("role") == "user" && asset.isCloudInputThumbnail()
+                            }) { asset, _ ->
                                 val busy = busyFile != null && busyFile == asset.field("assetId")
-                                CloudArtifactButton(asset, videoName = ws.attachmentVideoName(asset), busy = busy,
-                                    percent = if (busy) fileProgress.collectAsState().value else null,
-                                    onShare = { download(asset, true, mid) }) { download(asset, false, mid) }
+                                val name = ws.attachmentVideoName(asset) ?: asset.field("fileName") ?: t("文件")
+                                val open = { download(asset, false, mid) }
+                                val label: @Composable () -> Unit = {
+                                    CloudInputFileLabel(name, asset.field("mimeType"), busy, open)
+                                }
+                                if (asset.isCloudInputThumbnail()) {
+                                    InlineArtifactImage(
+                                        listOf(ws, id, mid, asset.field("assetId"), asset.field("version"), asset.field("sha256")),
+                                        name, load = { conversationFile(asset, mid).file }, open = open, fallback = label,
+                                    )
+                                } else label()
                             }
                         }
                         if (row.optJSONObject("contentRef") != null) {
@@ -8690,7 +8701,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 .ifBlank { if (attachments.isEmpty()) message.body else "" }.trim()
             ConversationUserBubble(visibleText, message.id, modifier, textBlocks = if (desktopActions) textBlocks else emptyList()) {
                 userAttachments?.invoke()
-                attachments.forEach { attachment -> RemoteUserAttachment(attachment, sessionId, message.id) }
+                UserAttachmentRows(attachments, RemoteContentBlock::canPreviewInputImage) { attachment, inGrid ->
+                    RemoteUserAttachment(attachment, sessionId, message.id, inGrid)
+                }
                 if (activityAvailable && responseIsActive && message.status == "streaming") RemoteGeneratingLabel()
             }
             return
@@ -9329,6 +9342,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         attachment: RemoteContentBlock,
         sessionId: String,
         messageId: String,
+        inGrid: Boolean = false,
     ) {
         val directoryAttachment = isDirectoryAttachmentMimeType(attachment.mimeType)
         val imageAttachment = !directoryAttachment && attachment.mimeType?.startsWith("image/") == true
@@ -9341,16 +9355,18 @@ class MainActivity : AdaptiveOrientationActivity() {
         val fileKey = listOf(sessionId, messageId, attachment.assetId, attachment.version).joinToString(":")
         val bitmap = key?.let(remoteAttachmentImages::get)
         LaunchedEffect(key, attachment.availability) {
-            if (imageAttachment && attachment.type == "attachment" &&
-                attachment.availability == "ready" && key != null && bitmap == null) {
+            if (attachment.canPreviewInputImage() && key != null && bitmap == null) {
                 loadRemoteAttachmentImage(attachment, sessionId, messageId, key)
             }
         }
         if (bitmap != null) {
+            val frame = if (inGrid) {
+                Modifier.heightIn(max = 260.dp).aspectRatio(bitmap.width.toFloat() / bitmap.height)
+            } else Modifier.size(width = 220.dp, height = 180.dp)
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = attachment.name ?: "图片",
-                modifier = Modifier.size(width = 220.dp, height = 180.dp)
+                modifier = frame
                     .clip(RoundedCornerShape(10.dp)).clickable { AppAnalytics.record(RLogAction.FILE, "operation" to "preview", "page" to "conversation", "resource_source" to "input_attachment"); previewRemoteAttachment = bitmap },
                 contentScale = ContentScale.Fit,
             )
@@ -10394,7 +10410,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
     internal fun InlineArtifactImage(identity: Any, name: String, load: suspend () -> File, open: () -> Unit,
-        share: (() -> Unit)? = null) {
+        share: (() -> Unit)? = null, fallback: (@Composable () -> Unit)? = null) {
         val grid = LocalImageGridTile.current
         val shape = RoundedCornerShape(if (grid) 12.dp else 16.dp)
         var failed by remember(identity) { mutableStateOf(false) }
@@ -10428,7 +10444,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                     LobsterActionMenuItem(t("分享文件"), LobsterIconName.Share) { menu = false; share() }
                 }
             }
-        } else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
+        } else if (failed && fallback != null) fallback()
+        else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
         else Box((if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 260.dp).fillMaxWidth().height(176.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
             contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
