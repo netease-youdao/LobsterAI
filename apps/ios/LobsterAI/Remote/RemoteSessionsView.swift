@@ -2800,7 +2800,7 @@ private struct RemoteConversationDetail: View {
                     } else if !text.isEmpty {
                         ConversationUserMessageText(source: text)
                     }
-                    ForEach(userAttachments(value)) { attachment in
+                    ConversationAttachmentRows(groups: value.userAttachmentGroups) { attachment in
                         userAttachmentRow(attachment, messageId: value.messageId)
                     }
                     if showsStreamingIndicator && !suppressStreamingIndicator { streamingLabel }
@@ -2991,10 +2991,6 @@ private struct RemoteConversationDetail: View {
         return (!respectsConnection || allowsLiveActivity) && RemoteActivityPresentation.isActive(messages: messages, run: currentSession.run, latestUser: latestUser, continuation: matchingOptimisticContinuation)
     }
 
-    private func userAttachments(_ message: RemoteMessage) -> [RemoteContentBlock] {
-        message.blocks.filter { $0.type == "attachment" || $0.type == "artifact" }
-    }
-
     private func renderableBlocks(_ message: RemoteMessage) -> [RemoteContentBlock] {
         message.blocks.filter { !isLegacyUpgradePlaceholder($0) }
     }
@@ -3087,7 +3083,7 @@ private struct RemoteConversationDetail: View {
                     label
                 }
             }
-            .onAppear {
+            .task(id: attachment) {
                 viewModel.loadAttachmentImage(
                     attachment,
                     sessionId: currentSession.sessionId,

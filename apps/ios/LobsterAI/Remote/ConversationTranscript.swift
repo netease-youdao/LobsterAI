@@ -495,6 +495,28 @@ struct ConversationDesktopQuote: View {
     }
 }
 
+struct ConversationAttachmentRows<Item, Content: View>: View {
+    let groups: [ArraySlice<Item>]
+    @ViewBuilder let content: (Item) -> Content
+
+    var body: some View {
+        ForEach(groups, id: \.startIndex) { group in
+            if group.count > 1 {
+                let count = ConversationAttachmentLayout.columns(for: group.count)
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: count)
+                LazyVGrid(columns: columns, spacing: 6) {
+                    ForEach(group.indices, id: \.self) { index in
+                        content(group[index])
+                    }
+                }
+                .frame(maxWidth: 260)
+            } else if let item = group.first {
+                content(item)
+            }
+        }
+    }
+}
+
 struct ConversationUserBubble<Content: View>: View {
     let onCopy: (() -> Void)?
     @ViewBuilder let content: () -> Content

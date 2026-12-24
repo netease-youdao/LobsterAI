@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inputAssetPath, inputFileEnabled, isDirectoryAttachment, matchesInputFile } from '../entry/src/main/ets/model/InputAttachment.ts';
+import {
+  inputAssetPath, inputFileEnabled, inputImageColumns, inputImageEnabled,
+  isDirectoryAttachment, matchesInputFile, userAttachmentGroups
+} from '../entry/src/main/ets/model/InputAttachment.ts';
+
+test('image groups wrap at two or three columns without crossing files or unavailable images', () => {
+  const photo = {type:'attachment', availability:'ready', assetId:'a', mimeType:'image/png'};
+  const files = [photo, photo, {...photo, mimeType:'application/pdf'}, photo,
+    {...photo, availability:'desktop_only'}, photo, photo, photo];
+  const groups = userAttachmentGroups(files, inputImageEnabled);
+  assert.deepEqual(groups.map(group => group.length), [2, 1, 1, 1, 3]);
+  assert.deepEqual(groups.flat(), files);
+  assert.deepEqual([2, 3, 4, 5, 6, 10].map(inputImageColumns), [2, 3, 2, 3, 3, 3]);
+});
 
 test('desktop folders are recognized independently of case and desktop-only labels cannot open a download', () => {
   for (const mimeType of ['inode/directory','INODE/DIRECTORY']) {

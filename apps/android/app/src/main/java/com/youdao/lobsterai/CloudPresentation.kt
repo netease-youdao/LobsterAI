@@ -1,12 +1,15 @@
 package com.youdao.lobsterai
 
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.Alignment
@@ -20,6 +23,32 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+
+internal fun JSONObject.isCloudInputThumbnail(): Boolean {
+    val bytes = field("sizeBytes")?.toLongOrNull() ?: return false
+    return bytes > 0 && field("previewMode") != "downloadOnly" &&
+        inlineDeliverable(field("fileName"), field("mimeType"), bytes)
+}
+
+@Composable
+internal fun CloudInputFileLabel(name: String, mimeType: String?, busy: Boolean, open: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = Modifier.clip(shape)
+            .background(if (isLobsterInDarkTheme()) Color(0xFF383C49) else Color.White)
+            .border(.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+            .heightIn(min = 44.dp)
+            .clickable(enabled = !busy, onClick = open)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        RemoteUserAttachmentIcon(name, mimeType)
+        Text(name, Modifier.weight(1f, fill = false), maxLines = 2,
+            overflow = TextOverflow.Ellipsis, style = LobsterTypography.SecondaryBody)
+        if (busy) LobsterActivityIndicator()
+    }
+}
 
 internal fun JSONObject.cloudArtifact(task: String): RemoteArtifact {
     val id = getString("artifactId")

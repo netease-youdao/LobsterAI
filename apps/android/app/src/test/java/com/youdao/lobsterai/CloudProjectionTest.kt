@@ -7,6 +7,19 @@ import java.net.URL
 import java.time.Instant
 
 class CloudProjectionTest {
+    @Test fun inputThumbnailsRequireAnInlineImageWithinTheSizeLimit() {
+        fun file(name: String, bytes: Long = 1024L) = cloudObject(
+            "fileName" to name, "sizeBytes" to bytes.toString(), "assetId" to "asset",
+        )
+        assertTrue(file("cat.JPG").isCloudInputThumbnail())
+        assertTrue(file("photo").put("mimeType", "image/png").isCloudInputThumbnail())
+        assertFalse(file("sheet.xlsx").isCloudInputThumbnail())
+        assertFalse(file("data.csv").isCloudInputThumbnail())
+        assertFalse(file("empty.jpg", 0).isCloudInputThumbnail())
+        assertFalse(file("large.jpg", 10_485_761L).isCloudInputThumbnail())
+        assertFalse(file("cat.JPG").put("previewMode", "downloadOnly").isCloudInputThumbnail())
+    }
+
     @Test fun replyModelLabelsUseTheirOwnRun() {
         val ref = cloudObject("modelRef" to "model", "displayName" to "快速", "presetId" to "balanced")
         val direct = cloudObject("modelRef" to "direct", "displayName" to "Direct")

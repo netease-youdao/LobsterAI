@@ -7,6 +7,7 @@ import { iconTint } from './IconTint';
 import { interfaceText } from '../model/InterfaceText';
 import { downloadFailureMessage } from '../model/ArtifactDownload';
 import { image } from '@kit.ImageKit';
+import { MessageAttachmentLabel } from './MessageAttachmentLabel';
 import { fileUri } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -220,6 +221,12 @@ export struct ArtifactCard {
           .bindContextMenu(this.menu(),ResponseType.LongPress,{placement:Placement.BottomLeft})
           .onClick(() => { this.request('preview'); })
         if (isPreviewCopy(this.file)) { Text(this.tr('仅预览副本')).fontSize(12).fontColor($r('app.color.secondary')) }
+      } else if (this.inputAttachment) {
+        MessageAttachmentLabel({
+          file:{type:'attachment',name:safeName(this.file.name),mimeType:this.file.mimeType,availability:this.file.availability},
+          busy:this.busy,failed:!!this.retry,interactive:this.readable() && !this.busy && !this.otherTransfer,
+          openFile:() => { this.request('preview'); }
+        })
       } else {
         Row({ space: this.compact ? 10 : 12 }) {
           ArtifactIcon({ file: this.file, iconSize: this.compact ? 32 : 42 })

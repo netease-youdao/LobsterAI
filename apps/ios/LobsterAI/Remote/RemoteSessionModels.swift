@@ -725,6 +725,11 @@ struct RemoteContentBlock: Codable, Equatable, Identifiable {
         mimeType?.lowercased() == Self.directoryMIMEType
     }
 
+    var canLoadAttachmentImage: Bool {
+        type == "attachment" && availability == "ready" && mimeType?.hasPrefix("image/") == true &&
+            assetId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     var userAttachmentIconStyle: ConversationArtifactIconStyle? {
         if isDirectoryAttachment { return nil }
         return ConversationArtifactDescriptor.describe(fileName: name ?? "", mimeType: mimeType).iconStyle
@@ -964,6 +969,24 @@ enum RemoteArtifactTransferState: Equatable {
     case failed(String)
 }
 
+enum ConversationAttachmentLayout {
+    // Group by preview eligibility so images keep their slots as downloads finish out of order.
+    static func groups<Item>(_ files: [Item], isImage: (Item) -> Bool) -> [ArraySlice<Item>] {
+        var remaining = files[...]
+        var groups: [ArraySlice<Item>] = []
+        while let first = remaining.first {
+            let group = isImage(first) ? remaining.prefix(while: isImage) : remaining.prefix(1)
+            groups.append(group)
+            remaining = remaining.dropFirst(group.count)
+        }
+        return groups
+    }
+
+    static func columns(for count: Int) -> Int {
+        count == 2 || count == 4 ? 2 : 3
+    }
+}
+
 struct RemoteMessage: Codable, Equatable, Identifiable {
     let messageId: String
     let ordinal: String
@@ -986,6 +1009,11 @@ struct RemoteMessage: Codable, Equatable, Identifiable {
 
     var id: String { messageId }
     var effectiveDisplayOrdinal: String { displayOrdinal ?? ordinal }
+
+    var userAttachmentGroups: [ArraySlice<RemoteContentBlock>] {
+        let attachments = blocks.filter { $0.type == "attachment" || $0.type == "artifact" }
+        return ConversationAttachmentLayout.groups(attachments, isImage: \.canLoadAttachmentImage)
+    }
 
     func applying(delta: RemoteMessageDelta, blocks: [RemoteContentBlock]) -> RemoteMessage {
         RemoteMessage(

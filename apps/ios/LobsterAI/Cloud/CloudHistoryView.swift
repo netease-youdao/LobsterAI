@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import Toaster
 
@@ -1882,22 +1883,17 @@ struct CloudTaskDetailView: View {
         if let id = item.messageId, item.assets?.isEmpty == false,
            cloud.capabilities?.features.inputAttachmentHistory == true {
             if let files = cloud.originalFiles[id] {
+                let groups = ConversationAttachmentLayout.groups(files) { file in
+                    item.role == "user" && file.canShowInputThumbnail
+                }
                 VStack(spacing: 8) {
-                    ForEach(files, id: \.assetId) { file in
+                    ConversationAttachmentRows(groups: groups) { file in
                         let isDownloading: Bool = {
                             if case .downloading = cloud.artifactDownloadStates[file.artifactVersionID] { return true }
                             return false
                         }()
-                        ConversationArtifactCard(
-                            fileName: WrappedVideoFile.messageCardName(file.fileName ?? L10n.text("cloud.files.originals"),
-                                key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256])),
-                            sizeBytes: file.sizeBytes.flatMap(Int64.init),
-                            disabled: cloud.transferring && !isDownloading,
-                            isDownloading: isDownloading,
-                            onExport: { exportCloudArtifact(file, messageID: id) }
-                        ) {
-                            cloud.download(file, messageID: id)
-                        }
+                        CloudInputAttachment(cloud: cloud, file: file, messageID: id, isDownloading: isDownloading)
+                            .id([cloud.preferenceKey, cloud.openedTask?.id, id, file.artifactVersionID, file.sha256])
                     }
                 }
             } else {
@@ -1916,6 +1912,79 @@ struct CloudTaskDetailView: View {
                 .buttonStyle(LobsterScalePressStyle())
                 .frame(minHeight: 40)
                 .task(id: id) { cloud.loadOriginals(message: id, reportError: false) }
+            }
+        }
+    }
+}
+
+private struct CloudInputAttachment: View {
+    let cloud: CloudWorkspace
+    let file: CloudTaskSnapshot.Item
+    let messageID: String
+    let isDownloading: Bool
+    @State private var thumbnail: UIImage?
+
+    private var cacheKey: String {
+        ["input", cloud.preferenceKey, cloud.openedTask?.id, messageID, file.artifactVersionID, file.sha256]
+            .compactMap { $0 }.joined(separator: "/")
+    }
+
+    var body: some View {
+        let name = WrappedVideoFile.messageCardName(file.fileName ?? L10n.text("cloud.files.originals"),
+            key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256]))
+        Button {
+            cloud.download(file, messageID: messageID)
+        } label: {
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable().scaledToFit()
+                    .frame(maxWidth: 240, maxHeight: 260)
+                    .cornerRadius(10)
+                    .accessibilityLabel(Text(name))
+                    .overlay { if isDownloading { LobsterActivityIndicator(size: 18) } }
+            } else {
+                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                HStack(spacing: 8) {
+                    ArtifactFoldedSheetIcon(style: ConversationArtifactDescriptor.describe(
+                        fileName: name, mimeType: file.mimeType).iconStyle, size: 18)
+                    Text(name).lobsterFont(.secondaryBody).foregroundColor(LobsterTheme.Colors.primaryText)
+                        .lineLimit(2)
+                    if isDownloading { LobsterActivityIndicator(size: 16) }
+                }
+                .padding(10)
+                .frame(minHeight: 44)
+                .background(shape.fill(Color(dynamicLight: 0xFFFFFF, dark: 0x383C49)))
+                .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                .contentShape(shape)
+            }
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(cloud.transferring)
+        .onAppear(perform: loadThumbnail)
+    }
+
+    private func loadThumbnail() {
+        guard thumbnail == nil, file.canShowInputThumbnail else { return }
+        let key = cacheKey
+        if let cached = ConversationInlineImageCache.shared.image(forKey: key) {
+            thumbnail = cached
+            return
+        }
+        cloud.fetchInlineImageData(for: file, messageID: messageID) { data in
+            guard let data else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                          kCGImageSourceCreateThumbnailFromImageAlways: true,
+                          kCGImageSourceCreateThumbnailWithTransform: true,
+                          kCGImageSourceThumbnailMaxPixelSize: 720
+                      ] as CFDictionary) else { return }
+                DispatchQueue.main.async {
+                    guard cacheKey == key else { return }
+                    let preview = UIImage(cgImage: image)
+                    ConversationInlineImageCache.shared.store(preview, forKey: key)
+                    thumbnail = preview
+                }
             }
         }
     }
