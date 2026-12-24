@@ -32,9 +32,9 @@ test('after ten images both new-task and follow-up albums accept videos only unt
   }
 });
 
-test('a thumbnail error affects that card only, preserves the upload data and reuses the two-line file fallback',()=>{
+test('a thumbnail error affects that card only, preserves the upload data and reuses the file fallback',()=>{
   const card=source.split('struct DraftAttachmentPreview {')[1].split('@CustomDialog')[0];
-  const condition=card.match(/if \((.+)\) \{/)[1];
+  const condition=card.split('build() {')[1].match(/if \((.+)\) \{/)[1];
   const onError=card.match(/\.onError\(\(\) => \{ ([^}]+) \}\)/)[1];
   const show=runInNewContext('(function(){return '+condition+';})');
   const fail=runInNewContext('(function(){'+onError+'})');
@@ -46,8 +46,9 @@ test('a thumbnail error affects that card only, preserves the upload data and re
   assert.equal(show.call({item:item(3,false),failed:false}),false);
   assert.equal(first.item,image);
   assert.match(card,/Image\(this\.item\.uri\)\.width\(64\)\.height\(64\)/);
-  assert.match(card,/Text\(this\.item\.label\)[\s\S]*?maxLines\(2\).*TextOverflow\.Ellipsis/);
-  assert.match(card,/\.width\(132\)\.height\(64\)/);
-  assert.doesNotMatch(card,/\.onClick\(/);
-  assert.match(source,/DraftAttachmentPreview\(\{item:item\}\)[\s\S]{0,500}\.width\(34\)\.height\(34\)/);
+  assert.match(card,/this\.removeButton\(true\)/);
+  assert.match(card,/Text\(this\.item\.label\)[\s\S]*?maxLines\(1\).*TextOverflow\.Ellipsis.*EllipsisMode\.CENTER/);
+  assert.match(card,/maxWidth:176[\s\S]*?this\.removeButton\(false\)[\s\S]*?minHeight:48/);
+  assert.match(card,/\.width\(44\)\.height\(44\)[\s\S]*?\.accessibilityText\(this\.removeLabel\)\.onClick\(this\.onRemove\)/);
+  assert.match(source,/removeLabel: this\.tr\('删除%@'\).*item\.label[\s\S]*?this\.removeDraftAttachment\(item\.id\)/);
 });

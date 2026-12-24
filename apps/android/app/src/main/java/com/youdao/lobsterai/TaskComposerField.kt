@@ -4,7 +4,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.border
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -60,7 +59,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -434,12 +432,7 @@ internal fun TaskComposerField(
     ) {
         Column {
             contextHeader?.invoke()
-            val nested = if (homeContext) {
-                val edge = if (dark) Color.White.copy(alpha = .08f) else Color(0xFF0F172A).copy(alpha = .065f)
-                Modifier.clip(shape).background(elevated).border(.75.dp,
-                    Brush.verticalGradient(0f to edge, .65f to edge, 1f to Color.Transparent,
-                        endY = with(localDensity) { (radius * 1.4f).toPx() }), shape)
-            } else Modifier
+            val nested = if (homeContext) Modifier.clip(shape).background(elevated) else Modifier
             Column(nested.padding(vertical = 4.dp)) {
                 if (selectedSkills.isNotEmpty()) {
                     val editorHeight = if (editorLayoutExpanded) with(localDensity) { contentHeightPx.toDp() }

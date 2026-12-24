@@ -2733,8 +2733,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                             submitHomeTask(initialPermission) { initialPermission = null }
                         },
                         attachmentPreview = if (tagged || composerFiles.isEmpty()) null else {{
-                            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 2.dp, start = 8.dp, end = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(Modifier.horizontalScroll(rememberScrollState())
+                                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 composerFiles.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (ws != null) discardCloudUploads()
                                     if (composerFiles.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "new_task", "attachment_count" to 1)
@@ -3586,15 +3588,15 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun AttachmentPreview(attachment: HomeAttachment, remove: () -> Unit) {
         val dark = isLobsterInDarkTheme()
-        val elevatedSurface = if (dark) LobsterColors.DarkElevatedSurface else LobsterColors.ElevatedSurface
+        val shape = RoundedCornerShape(12.dp)
+        val bitmap = attachment.previewBitmap?.takeIf { attachment.isImage }
         Box {
-            if (attachment.isImage && attachment.previewBitmap != null) {
+            if (bitmap != null) {
                 Image(
-                    bitmap = attachment.previewBitmap.asImageBitmap(),
+                    bitmap = bitmap.asImageBitmap(),
                     contentDescription = attachment.label,
-                    modifier = Modifier.padding(top = 14.dp, end = 14.dp).size(64.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
+                    modifier = Modifier.size(64.dp).clip(shape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentScale = ContentScale.Crop,
                 )
             } else {
@@ -3613,32 +3615,31 @@ class MainActivity : AdaptiveOrientationActivity() {
                     "ppt", "pptx" -> if (dark) LobsterColors.DarkFilePresentation else LobsterColors.FilePresentation
                     else -> if (dark) LobsterColors.DarkCatalogAccent else LobsterColors.CatalogAccent
                 }
+                val fill = if (dark) LobsterColors.DarkComposerAttachmentSurface else LobsterColors.ComposerAttachmentSurface
                 Row(
-                    Modifier.padding(top = 14.dp, end = 14.dp).width(132.dp).height(64.dp)
-                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp),
+                    Modifier.heightIn(min = 48.dp).background(fill, shape)
+                        .padding(start = 12.dp, end = 44.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    LobsterIcon(fileIcon, 22.dp, tint = fileColor)
-                    Text(attachment.label,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        style = LobsterTypography.Badge)
+                    LobsterIcon(fileIcon, 20.dp, tint = fileColor)
+                    ArtifactTitle(attachment.label, Modifier.widthIn(max = 176.dp), points = 14f)
                 }
             }
             IconButton(
                 onClick = remove,
-                modifier = Modifier.align(Alignment.TopEnd).size(34.dp),
+                modifier = Modifier.align(if (bitmap != null) Alignment.TopEnd else Alignment.CenterEnd).size(44.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(16.dp).background(elevatedSurface, CircleShape))
-                    LobsterIcon(
-                        LobsterIconName.CloseCircleFilled, 18.dp,
-                        contentDescription = "删除${attachment.label}",
-                        tint = supportingIconColor(),
-                    )
+                val label = t("删除") + " " + attachment.label
+                if (bitmap != null) {
+                    Box(Modifier.fillMaxSize().padding(5.dp), contentAlignment = Alignment.TopEnd) {
+                        Box(Modifier.size(20.dp).background(Color.Black.copy(alpha = .55f), CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            LobsterIcon(LobsterIconName.Close, 14.dp, contentDescription = label, tint = Color.White)
+                        }
+                    }
+                } else {
+                    LobsterIcon(LobsterIconName.Close, 16.dp, contentDescription = label, tint = supportingIconColor())
                 }
             }
         }
@@ -8136,8 +8137,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                         },
                         attachmentPreview = if (remoteDetailAttachments.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState())
-                                .padding(top = 2.dp, start = 8.dp, end = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 remoteDetailAttachments.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (remoteDetailAttachments.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "conversation", "attachment_count" to 1)
                                     releaseAttachment(attachment)
