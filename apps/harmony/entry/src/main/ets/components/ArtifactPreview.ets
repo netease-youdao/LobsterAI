@@ -118,6 +118,7 @@ export struct ArtifactPreview {
       this.systemTop = this.getUIContext().px2vp(w.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height);
     }).catch(() => {});
     if (this.invalidWebsite) { return; }
+    if (this.file.downloadOnly) { this.ready = true; return; }
     if (this.website) { this.ready = true; return; }
     const officeName = officePreviewName(this.file);
     if (officeName) {

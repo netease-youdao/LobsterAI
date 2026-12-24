@@ -24,10 +24,44 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 
+internal const val CLOUD_DOWNLOAD_ONLY = "downloadOnly"
+
+internal fun JSONObject.cloudFileName(): String? {
+    val original = field("originalFileName")?.trim()
+    if (!original.isNullOrEmpty() && original !in setOf(".", "..") &&
+        original.none { it == '/' || it == '\\' || it.isISOControl() }) return original
+
+    val name = field("fileName") ?: return null
+    // Older cloud outputs only have a transport name. Never unwrap arbitrary text files.
+    val suffix = ".download.txt"
+    if (field("artifactId") != null && name.endsWith(suffix, ignoreCase = true) &&
+        (field("previewMode") == null || cloudPreviewKind() == CLOUD_DOWNLOAD_ONLY)) {
+        val candidate = name.dropLast(suffix.length)
+        if (deliverableKind(candidate) == "压缩包") return candidate
+    }
+    return name
+}
+
+internal fun JSONObject.cloudLinkNames(): List<String> =
+    listOfNotNull(cloudFileName(), field("fileName")).distinctBy { it.substringAfterLast('/').lowercase() }
+
+internal fun JSONObject.cloudPreviewKind(): String? =
+    CLOUD_DOWNLOAD_ONLY.takeIf { field("previewMode") == it }
+
+internal fun JSONObject.cloudMimeType(name: String): String? = when {
+    name.endsWith(".zip", ignoreCase = true) -> "application/zip"
+    deliverableKind(name) == "压缩包" && field("mimeType")?.startsWith("text/") == true -> "application/octet-stream"
+    else -> field("mimeType")
+}
+
+internal fun JSONObject.isCloudInlineImage(): Boolean {
+    val name = cloudFileName().orEmpty()
+    return cloudPreviewKind() == null && inlineDeliverable(name, cloudMimeType(name), field("sizeBytes")?.toLongOrNull())
+}
+
 internal fun JSONObject.isCloudInputThumbnail(): Boolean {
     val bytes = field("sizeBytes")?.toLongOrNull() ?: return false
-    return bytes > 0 && field("previewMode") != "downloadOnly" &&
-        inlineDeliverable(field("fileName"), field("mimeType"), bytes)
+    return bytes > 0 && isCloudInlineImage()
 }
 
 @Composable
@@ -52,9 +86,10 @@ internal fun CloudInputFileLabel(name: String, mimeType: String?, busy: Boolean,
 
 internal fun JSONObject.cloudArtifact(task: String): RemoteArtifact {
     val id = getString("artifactId")
-    val name = field("fileName") ?: id
+    val name = cloudFileName() ?: id
     val version = getString("version")
-    val file = RemoteArtifactVersion(version, id, version, name, optString("mimeType"), optString("sizeBytes"), optString("sha256"), optString("createdAt"))
+    val file = RemoteArtifactVersion(version, id, version, name, cloudMimeType(name).orEmpty(),
+        optString("sizeBytes"), optString("sha256"), optString("createdAt"), previewKind = cloudPreviewKind())
     return RemoteArtifact(id, task, name, version, version, "ready", "", null, file, null, null)
 }
 
@@ -394,8 +429,8 @@ internal fun cloudStatus(status: String?): RemoteSessionStatusPresentation? {
 
 @Composable
 internal fun CloudArtifactButton(item: JSONObject, videoName: String? = null, busy: Boolean = false, percent: Int? = null, onShare: (() -> Unit)? = null, onDownload: () -> Unit) {
-    val name = videoName ?: item.field("fileName") ?: L10n.source("文件")
-    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = videoName?.let(DownloadedVideo::mime) ?: item.field("mimeType"), onShare = onShare, onOpen = onDownload)
+    val name = videoName ?: item.cloudFileName() ?: L10n.source("文件")
+    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = videoName?.let(DownloadedVideo::mime) ?: item.cloudMimeType(name), onShare = onShare, onOpen = onDownload)
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -565,7 +600,7 @@ internal fun JSONObject.cloudShareRows(
             listOf("assetId", "version", "sha256").all { file.field(it) == ref.field(it) }
         } }
         fun block(file: JSONObject, input: Boolean) = RemoteContentBlock(
-            if (input) "attachment" else "artifact", null, file.field("fileName"),
+            if (input) "attachment" else "artifact", null, file.cloudFileName(),
             blockId = (file.field("assetId").takeIf { input } ?: file.field("artifactId")) + "/" + file.field("version"),
             artifactId = file.field("artifactId"), assetId = file.field("assetId"), version = file.field("version"),
             mimeType = file.field("mimeType"), sizeBytes = file.field("sizeBytes"))
