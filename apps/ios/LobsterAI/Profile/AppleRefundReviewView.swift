@@ -3,7 +3,7 @@ import SwiftUI
 @MainActor struct AppleRefundReviewView: View {
     @ObservedObject var model: AppleIAPCoordinator
     var trialPage = false
-    var previewSelection: Binding<Bool?>? = nil
+    var previewOnly = false
     @State private var showingDetails = false
 
     var body: some View {
@@ -11,7 +11,7 @@ import SwiftUI
         VStack(alignment: .leading, spacing: 6) {
             if let review = model.refundReview {
                 HStack(spacing: 6) {
-                    checkbox(review, session)
+                    consentStatus(review)
                     Button { showingDetails = true } label: {
                         Text(L10n.text("iap.refund.details")).underline(trialPage)
                     }
@@ -24,7 +24,7 @@ import SwiftUI
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                if previewSelection == nil && review.offsetsEnabled && review.cases.contains(where: { $0.hasPending && $0.authorized }) {
+                if !previewOnly && review.offsetsEnabled && review.cases.contains(where: { $0.hasPending && $0.authorized }) {
                     Text(L10n.text("iap.refund.checkout", String(review.capPercent) + "%"))
                         .lobsterFont(.caption).foregroundColor(LobsterTheme.Colors.secondaryText)
                 }
@@ -40,47 +40,35 @@ import SwiftUI
             }
         }
         .sheet(isPresented: $showingDetails) {
-            AppleRefundDetails(model: model, session: session, showCases: previewSelection == nil)
+            AppleRefundDetails(model: model, session: session, showCases: !previewOnly)
         }
     }
 
-    private func checkbox(_ review: IAPRefundReview, _ session: Int) -> some View {
-        let selected = previewSelection?.wrappedValue ?? review.checkoutConsentSelected
-        return Button {
-            LobsterHaptics.play(.selectionChanged)
-            if let previewSelection {
-                previewSelection.wrappedValue = !selected
-                return
-            }
-            let change = IAPRefundChange.consent(allowed: !selected, revision: review.consentRevision)
-            Task { await model.updateRefund(change, session: session) }
-        } label: {
-            HStack(spacing: 2) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(selected
-                        ? (trialPage ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.purchasePrimaryBorder)
-                        : LobsterTheme.Colors.tertiaryText)
-                    .frame(width: 40, height: 40)
-                    .accessibilityHidden(true)
-                Text(L10n.text("iap.refund.consent_short"))
-                    .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .lineLimit(trialPage ? nil : 1)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: trialPage)
-                    .allowsTightening(true)
-                    .minimumScaleFactor(0.75)
-                    .frame(maxWidth: trialPage ? nil : .infinity, alignment: .leading)
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+    private func consentStatus(_ review: IAPRefundReview) -> some View {
+        let selected = review.checkoutConsentSelected
+        return HStack(spacing: 2) {
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundColor(selected
+                    ? (trialPage ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.purchasePrimaryBorder)
+                    : LobsterTheme.Colors.tertiaryText)
+                .frame(width: 40, height: 40)
+                .accessibilityHidden(true)
+            Text(L10n.text("iap.refund.consent_short"))
+                .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .lineLimit(trialPage ? nil : 1)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: trialPage)
+                .allowsTightening(true)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: trialPage ? nil : .infinity, alignment: .leading)
         }
-        .buttonStyle(PlainButtonStyle())
+        .frame(minHeight: 44)
         .padding(.leading, -6)
-        .disabled(model.updatingRefund || model.purchaseInProgress)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(L10n.text("iap.refund.consent")))
-        .accessibilityValue(Text(L10n.text(selected ? "purchase.agreement.accepted" : "purchase.agreement.not_accepted")))
+        .accessibilityValue(Text(L10n.text(selected ? "iap.refund.selected" : "iap.refund.unselected")))
         .accessibilityIdentifier("iap.refund.consent")
     }
 }

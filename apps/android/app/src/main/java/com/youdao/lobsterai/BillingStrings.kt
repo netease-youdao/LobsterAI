@@ -36,6 +36,7 @@ private val billingLabels = mapOf(
     "invoiceType" to ("发票类型" to "Invoice type"),
     "ordinary" to ("普通发票" to "Standard invoice"),
     "special" to ("专用发票" to "Special VAT invoice"),
+    "specialInvoiceHint" to ("当前仅支持在线申请普通发票，如需开具专用发票，请联系客服。" to "Only standard invoices are available online. To request a special VAT invoice, please contact customer support."),
     "header" to ("发票抬头" to "Invoice title"),
     "nameHint" to ("请输入姓名" to "Full name"),
     "companyHint" to ("请输入企业全称" to "Registered company name"),

@@ -28,6 +28,73 @@ import Combine
         XCTAssertEqual(model.refundReview?.allowed, false)
     }
 
+    func testCheckoutCannotChangeRefundPreference() async throws {
+        let api = IAPAPIStub()
+        let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        await model.updateRefund(.consent(allowed: false, revision: "0"), session: session)
+        XCTAssertTrue(api.refundChoices.isEmpty)
+        XCTAssertEqual(model.refundReview?.checkoutConsentSelected, true)
+
+        await model.updateRefund(.consent(allowed: false, revision: "0", entryPoint: .settings), session: session)
+        let requests = api.refundUsers.count
+        await model.updateRefund(.consent(allowed: true, revision: "1"), session: session)
+        await model.updateRefund(.consent(allowed: true, revision: "0"), session: session)
+        XCTAssertEqual(api.refundUsers.count, requests)
+        XCTAssertEqual(model.refundReview?.checkoutConsentSelected, false)
+
+        await model.updateRefund(.consent(allowed: true, revision: "1", entryPoint: .settings), session: session)
+        XCTAssertEqual(model.refundReview?.checkoutConsentSelected, true)
+    }
+
+    func testLegacyCheckoutDeclineIsProposedOnEveryVisitUntilAnExplicitChoice() async throws {
+        let api = IAPAPIStub()
+        api.refundChoices[user.userID] = (9, false)
+        api.legacyCheckoutDecline = true
+        let store = IAPStoreStub()
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        for _ in 0..<2 {
+            await model.updateRefund(session: model.refundSession)
+            XCTAssertEqual(model.refundReview?.checkoutConsentSelected, true)
+            XCTAssertEqual(model.pendingRefundConsentRevision, "9")
+            XCTAssertEqual(model.refundReview?.allowed, false)
+        }
+        model.buy("monthly") // A retry without the explicit consent action.
+        try await idle(model)
+        XCTAssertEqual(api.refundChoices[user.userID]?.revision, 9)
+        model.buy("monthly", refundConsentRevision: model.pendingRefundConsentRevision)
+        try await idle(model)
+        XCTAssertEqual(api.refundChoices[user.userID]?.revision, 10)
+        XCTAssertEqual(model.refundReview?.allowed, true)
+        XCTAssertNil(model.pendingRefundConsentRevision)
+    }
+
+    func testSettingsCanDisableLegacyCheckoutDefaultWithoutAGrant() async throws {
+        let api = IAPAPIStub()
+        api.refundChoices[user.userID] = (9, false)
+        api.legacyCheckoutDecline = true
+        let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        XCTAssertEqual(model.refundReview?.checkoutConsentSelected, true)
+        await model.updateRefund(.consent(allowed: false, revision: "9", entryPoint: .settings), session: session)
+        await model.updateRefund(session: session)
+        XCTAssertEqual(model.refundReview?.checkoutConsentSelected, false)
+        XCTAssertNil(model.pendingRefundConsentRevision)
+        await model.updateRefund(.consent(allowed: true, revision: "9"), session: session)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        XCTAssertNil(model.refundError)
+    }
+
     func testSettingsOptOutPersistsAcrossRefreshAndPurchase() async throws {
         let api = IAPAPIStub()
         let store = IAPStoreStub()
@@ -59,7 +126,7 @@ import Combine
         defer { model.configure(user: nil) }
         try await idle(model)
         XCTAssertTrue(api.refundChoices.isEmpty)
-        model.buy("monthly")
+        model.buy("monthly", refundConsentRevision: model.pendingRefundConsentRevision)
         try await idle(model)
         XCTAssertEqual(api.refundChoices[user.userID]?.allowed, true)
         await model.updateRefund(.consent(allowed: false, revision: "1", entryPoint: .settings), session: model.refundSession)
@@ -76,7 +143,7 @@ import Combine
         defer { model.configure(user: nil) }
         try await idle(model)
         api.refundChoices[user.userID] = (1, false) // Withdrawn on another device.
-        model.buy("monthly")
+        model.buy("monthly", refundConsentRevision: model.pendingRefundConsentRevision)
         try await idle(model)
         XCTAssertEqual(store.purchases, 1)
         XCTAssertNotNil(model.refundError)
@@ -416,7 +483,7 @@ import Combine
 
         // Changing refund preferences must preserve the separate Apple history confirmation.
         let revision = try XCTUnwrap(model.refundReview?.consentRevision)
-        await model.updateRefund(.consent(allowed: false, revision: revision), session: model.refundSession)
+        await model.updateRefund(.consent(allowed: false, revision: revision, entryPoint: .settings), session: model.refundSession)
         XCTAssertEqual(model.refundReview?.checkoutConsentSelected, false)
         XCTAssertEqual(model.purchaseHistorySyncProductID, "monthly")
         model.synchronizeHistoryAndBuy("monthly")
@@ -2272,6 +2339,35 @@ import Combine
         model.dismissFeedback()
         XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.subscribed")
         model.configure(user: nil)
+    }
+
+    func testFreeWeekSeparatesFirstPaidCreditsFromRecurringCredits() throws {
+        let store = IAPStoreProduct(id: "standard", displayName: "Standard", subscriptionGroupID: "group",
+                                    freeWeek: true, price: 69, currency: "CNY")
+        var offer = IAPOffer(store: store, credits: "7700", mainCredits: "7000", bonusCredits: "700",
+                             entitlementLevel: 1, purchasable: true, purchaseCredits: "8400.000000")
+        let regular = IAPDisplay.credits("7700")
+        XCTAssertEqual(offer.trialRenewalCredits, L10n.text("trial.credits.first_paid", IAPDisplay.credits("8400"), regular))
+        offer.store.price = 48
+        offer.employeeRegularProduct = store
+        XCTAssertEqual(offer.trialRenewalCredits, L10n.text("trial.credits.first_paid", IAPDisplay.credits("8400"), regular))
+        for first in ["7700.000000", "bad", nil] {
+            offer.purchaseCredits = first
+            XCTAssertEqual(offer.trialRenewalCredits, L10n.text("trial.credits.recurring", regular))
+        }
+    }
+
+    func testUpgradePreviewDecodesServerTimeAndSeparatesEstimateFromSettlement() throws {
+        let json = #"{"transactionId":"11","productId":"standard","targets":["advance"],"adjustmentCredits":"0","estimatedAtMs":1798010034000,"differenceMilliunits":"48330","currency":"CNY"}"#
+        let upgrade = try JSONDecoder().decode(IAPEntitlements.Upgrade.self, from: Data(json.utf8))
+        let store = IAPStoreProduct(id: "advance", displayName: "Advance", subscriptionGroupID: "group",
+                                    price: 99, currency: "CNY")
+        let offer = IAPOffer(store: store, credits: "11000", mainCredits: "10000", bonusCredits: "1000",
+                             entitlementLevel: 2, purchasable: true, purchaseCredits: "12000")
+        XCTAssertEqual(upgrade.estimatedAtMs, 1798010034000)
+        XCTAssertEqual(upgrade.estimate(for: offer)?.adjustment, 5858)
+        XCTAssertEqual(upgrade.estimate(for: offer)?.available, 17858)
+        XCTAssertNil(upgrade.settledMessage)
     }
 
     func testUpgradePreviewUsesActualFirstPeriodTotalAndDisplaysSettledGrant() throws {
@@ -6322,6 +6418,7 @@ private enum IAPFixture {
     }
 }
 @MainActor private final class IAPAPIStub: AppleIAPServing {
+    var legacyCheckoutDecline = false
     var refundUnavailable = false
     var refundUsers: [String] = []
     var refundChoices: [String: (revision: Int, allowed: Bool)] = [:]
@@ -6331,13 +6428,15 @@ private enum IAPFixture {
         var choice = refundChoices[user.userID] ?? (revision: 0, allowed: false)
         if case let .consent(value, revision, _)? = change {
             guard revision == String(choice.revision) else { throw IAPError.invalidResponse }
-            if choice.revision == 0 || choice.allowed != value {
+            if choice.revision == 0 || choice.allowed != value || legacyCheckoutDecline {
+                legacyCheckoutDecline = false
                 choice = (choice.revision + 1, value)
                 refundChoices[user.userID] = choice
             }
         }
         return IAPRefundReview(policyVersion: 1, consentRevision: String(choice.revision), allowed: choice.allowed,
-                               capPercent: 50, offsetsEnabled: true, cases: [])
+                               capPercent: 50, offsetsEnabled: true, cases: [],
+                               checkoutDefaultSelected: legacyCheckoutDecline ? true : nil)
     }
     var catalogProduct = IAPFixture.product
     var catalogEnvironment = "sandbox"

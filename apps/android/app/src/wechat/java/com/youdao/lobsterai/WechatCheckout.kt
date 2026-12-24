@@ -156,6 +156,8 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
     var viewingOrder by rememberSaveable { mutableStateOf<String?>(null) }
     var releasedOrder by remember(api) { mutableStateOf<String?>(null) }
     var busy by remember(api) { mutableStateOf(false) }
+    var checkingEntry by remember(api) { mutableStateOf(false) }
+    var manualEntryCheck by remember(api) { mutableStateOf(false) }
     var message by remember(api) { mutableStateOf<String?>(null) }
     var revision by remember(api) { mutableIntStateOf(0) }
     var reported by remember(api) { mutableStateOf<String?>(null) }
@@ -380,6 +382,11 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var cancellationChecks = 0
             while (true) {
+                val manual = manualEntryCheck
+                if (manual) {
+                    checkingEntry = true
+                    notifyBenefits()
+                }
                 try {
                     val requestedFor = trackedNumber
                     val latest = api.plans()
@@ -407,11 +414,36 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
                         }
                         catalog = latest
                         availabilityError = null
+                        if (manual) {
+                            val latestSelected = latest.plans.firstOrNull { it.value("planId") == plan?.id }
+                            val unlocked = latest.pendingPurchase != null || latestSelected != null && (
+                                latestSelected.optBoolean("purchasable") || latestSelected.optBoolean("upgradeable") ||
+                                latestSelected.optBoolean("grantUpgradeable") || latestSelected.optBoolean("trialUpgradeable") ||
+                                latest.upgradeCancellationId(latestSelected.value("planId").orEmpty()) != null
+                            )
+                            message = if (unlocked) null else {
+                                val reason = latestSelected?.let {
+                                    it.value("trialUpgradeUnavailableReason") ?: it.value("grantUpgradeUnavailableReason")
+                                        ?: it.value("upgradeUnavailableReason")?.takeUnless { r -> r == "no_active_monthly_subscription" }
+                                        ?: it.value("unavailableReason")
+                                }
+                                val time = LocalTime.now().withNano(0).format(DateTimeFormatter.ISO_LOCAL_TIME)
+                                problem(reason) + "\n" + checkoutLabel("核对时间 $time", "Checked at $time")
+                            }
+                        }
+                    } else if (manual) {
+                        message = null
                     }
                 } catch (error: CancellationException) { throw error }
                 catch (error: Exception) {
                     catalog = null
                     availabilityError = problem((error as? CheckoutError)?.reason)
+                    if (manual) message = null
+                } finally {
+                    if (manual) {
+                        checkingEntry = false
+                        manualEntryCheck = false
+                    }
                 }
                 // Contract termination and closure of its scheduled debit can finish on separate worker ticks.
                 val pendingCancellation = trackedNumber == null && catalog?.plans?.any {
@@ -476,7 +508,8 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
     val agreement = remember(api, plan?.id, trial, q) { mutableStateOf(false) }
     val newCheckout = trackedNumber == null && op != null
     val pendingUpgrade = trial == null && op == null &&
-        (selected?.value("trialUpgradeUnavailableReason") ?: selected?.value("upgradeUnavailableReason")) in
+        (selected?.value("trialUpgradeUnavailableReason") ?: selected?.value("grantUpgradeUnavailableReason")
+            ?: selected?.value("upgradeUnavailableReason") ?: selected?.value("unavailableReason")) in
         setOf("cancellation_pending", "trial_renewal_in_progress", "purchase_in_progress")
     val retryEntry = trackedNumber == null && (pendingUpgrade || availabilityError != null || quoteError != null ||
         (newCheckout && current != null && current.deadline == null))
@@ -537,19 +570,21 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
             colors = if (trial != null) trialActionButtonColors() else primaryActionButtonColors(),
             border = if (trial != null) trialActionBorder() else null,
             shape = RoundedCornerShape(if (trial != null) 15.dp else 13.dp),
-            enabled = !busy && (trackedNumber != null || upgradeCancellationId != null || retryEntry || trialCheckout || (payableDeadline != null && agreement.value)),
+            enabled = !busy && !checkingEntry && (trackedNumber != null || upgradeCancellationId != null || retryEntry || trialCheckout || (payableDeadline != null && agreement.value)),
             onClick = {
                 if (upgradeCancellationId != null) {
                     confirmCancellation = true
                 } else if (retryEntry) {
-                    message = null
+                    manualEntryCheck = true
+                    checkingEntry = true
+                    message = checkoutLabel("正在核对购买资格…", "Checking availability…")
                     quoteAttempt++
                     revision++
                 } else showOrder()
             }) {
             Text(when {
                 upgradeCancellationId != null -> checkoutLabel("关闭原续费并继续升级", "Turn off renewal to upgrade")
-                retryEntry -> checkoutLabel("重新核对", "Check again")
+                retryEntry -> if (checkingEntry) checkoutLabel("正在核对…", "Checking…") else checkoutLabel("重新核对", "Check again")
                 trackedNumber != null && (order?.value("operation") ?: pending?.value("operation")) == "trial_upgrade" ->
                     checkoutLabel("查看升级订单", "View upgrade order")
                 trackedNumber != null && plan == null -> checkoutLabel("查看订单", "View order")
@@ -659,9 +694,9 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
         val shownOrder = order.takeIf { knownOrder }
         val upgrade = (shownOrder ?: q)?.takeIf { it.value("operation") == "trial_upgrade" && (knownOrder || it.optBoolean("purchasable")) }
         val cancelable = number?.takeIf { target ->
-            target == trackedNumber && knownOrder && orderReadError == null && upgrade?.optBoolean("canCancelPurchase") == true &&
-                upgrade.value("paymentStatus") == "pending" && upgrade.value("cancellationStatus") == "none" &&
-                upgrade.value("signStatus") in setOf("not_started", "signing") && upgrade.value("supportReference") == null
+            target == trackedNumber && knownOrder && orderReadError == null && shownOrder?.optBoolean("canCancelPurchase") == true &&
+                shownOrder.value("paymentStatus") == "pending" && shownOrder.value("cancellationStatus") == "none" &&
+                shownOrder.value("signStatus") in setOf("not_started", "signing") && shownOrder.value("supportReference") == null
         }
         val displayTerms = if (knownOrder) acceptedTerms else q
         val charge = (if (knownOrder) shownOrder?.amountFen("amountFen") else q?.amountFen("firstChargeAmountFen"))?.let(::checkoutMoney)
@@ -725,6 +760,7 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
             canRetry = !knownOrder && !busy && (quoteError != null || availabilityError != null),
             onRetry = { message = null; quoteAttempt++; revision++ },
             onClose = { if (!busy) { confirming = false; message = null } },
+            cancelIsTrialUpgrade = upgrade != null,
             onCancelUpgrade = cancelable?.let { target ->
                 {
                     runAction {

@@ -178,6 +178,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
+    planActionLabel: String? = null,
     beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null, onTrial: (() -> Unit)? = null,
     isTeam: Boolean = false, team: TeamProfile? = null, openTeam: (String) -> Unit = {},
     balance: @Composable () -> Unit) {
@@ -194,6 +195,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
             if (isTeam) {
                 TeamProfileCards(name, team, languageCode, openTeam, balance)
             } else Column(Modifier.fillMaxWidth().profileCard()) {
+                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -210,7 +212,8 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     }
                     onPurchase?.let { purchase ->
                         Box(Modifier.heightIn(min = 44.dp).clickable(role = Role.Button, onClick = purchase), contentAlignment = Alignment.Center) {
-                            Text(if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                            Text(planActionLabel ?: if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                                maxLines = 1,
                                 style = LobsterTypography.Emphasis, color = if (isFreeUser) primaryActionText() else colors.primary,
                                 modifier = Modifier.background(if (isFreeUser) colors.primary else colors.accountSurface,
                                     RoundedCornerShape(50)).padding(horizontal = 14.dp, vertical = 8.dp))
@@ -227,7 +230,6 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     balance()
                     if (onUsage != null) ProfileDisclosure(colors.tertiary)
                 }
-                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.profileCard()) {

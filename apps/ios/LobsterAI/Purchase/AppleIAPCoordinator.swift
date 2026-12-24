@@ -401,9 +401,18 @@ import os.log
         }
     }
 
+    var pendingRefundConsentRevision: String? {
+        guard !updatingRefund, let review = refundReview, !review.allowed, review.checkoutConsentSelected else { return nil }
+        return review.consentRevision
+    }
+
     // Loading the review and handling individual credit adjustments never grant consent.
     func updateRefund(_ change: IAPRefundChange? = nil, session: Int) async {
         guard session == generation, let user, let owner, !updatingRefund else { return }
+        // Checkout can only accept the displayed proposal. Opt-outs belong to Privacy & Permissions.
+        if case let .consent(allowed, revision, .purchase)? = change {
+            guard allowed, revision == pendingRefundConsentRevision else { return }
+        }
         updatingRefund = true
         refundError = nil
         defer { if session == generation { updatingRefund = false } }
@@ -714,7 +723,11 @@ import os.log
             }
         }
         let matches = membership.sources.filter { $0.schedules(productID: id, planID: planID, originalID: chain) }
-        return matches.count == 1 ? matches.first : nil
+        guard matches.count == 1, let source = matches.first else { return nil }
+        // During renewal the effective plan can advance before a legacy source reports its new SKU.
+        if !membership.hasMultipleActiveApplePlans, membership.effectivePlanId == planID,
+           (source.currentProductId ?? "").isEmpty { return nil }
+        return source
     }
 
     private func scheduledMessage(_ source: IAPEntitlements.Source, productID: String) -> String {
@@ -785,7 +798,15 @@ import os.log
         guard let preview = upgradePreview(for: id) else {
             return adjustment == nil ? timing : timing + "\n" + L10n.text("iap.upgrade.unpriced")
         }
-        return timing + "\n" + L10n.text(preview.adjustment < 0 ? "iap.upgrade.freeze_rule" : "iap.upgrade.credit_rule")
+        let estimate: String
+        if let ms = adjustment?.estimatedAtMs, ms > 0 {
+            let time = Date(timeIntervalSince1970: Double(ms) / 1000)
+                .formatted(.dateTime.hour().minute().second().locale(L10n.locale))
+            estimate = L10n.text("iap.upgrade.estimate_at", time)
+        } else {
+            estimate = timing
+        }
+        return estimate + "\n" + L10n.text(preview.adjustment < 0 ? "iap.upgrade.freeze_rule" : "iap.upgrade.credit_rule")
     }
 
     // A slow server must not produce an endless spinner, but expiration of this UI
@@ -992,8 +1013,8 @@ import os.log
         trace("catalog_recheck_completed attempt=\(catalogRecheckAttempts) changed=\(changed)")
     }
 
-    func buy(_ id: String, trial: Bool = false) {
-        buy(id, synchronizeHistory: false, trial: trial)
+    func buy(_ id: String, trial: Bool = false, refundConsentRevision: String? = nil) {
+        buy(id, synchronizeHistory: false, trial: trial, refundConsentRevision: refundConsentRevision)
     }
 
     func invalidateCheckoutPreparation() {
@@ -1003,10 +1024,10 @@ import os.log
 
     func synchronizeHistoryAndBuy(_ id: String, trial: Bool = false) {
         guard purchaseHistorySyncProductID == id else { return }
-        buy(id, synchronizeHistory: true, trial: trial)
+        buy(id, synchronizeHistory: true, trial: trial, refundConsentRevision: nil)
     }
 
-    private func buy(_ id: String, synchronizeHistory: Bool, trial: Bool) {
+    private func buy(_ id: String, synchronizeHistory: Bool, trial: Bool, refundConsentRevision: String?) {
         guard canPurchase(id),
               let offer = offers.first(where: { $0.id == id }), offer.purchasable,
               !trial || (offer.offersStandardTrial && startsTrial(offer)),
@@ -1018,16 +1039,13 @@ import os.log
         let shownPreview = upgradePreview(for: id)
         let switching = canApplyEmployeeRenewal(id) ? currentAppleSource(for: id) : nil
         let action: IAPEmployeeAction? = offer.employeeOffer != nil ? (trial ? .trial : .redeem) : nil
-        // Only submit a displayed first-time selection. A saved choice on any device wins
-        // via the server revision check. A slow or unavailable consent service cannot delay StoreKit.
-        let submitInitialChoice = !updatingRefund && refundReview?.consentRevision == "0"
         run(purchasing: true) { [self] user, owner, epoch in
             defer { if self.current(epoch, owner) { self.purchaseInProgress = false } }
             guard self.current(epoch, owner), self.checkoutInputRevision == inputRevision else { return }
-            if submitInitialChoice {
+            // Only an explicit "Agree and …" action submits the displayed revision. Never block StoreKit.
+            if let revision = refundConsentRevision, revision == self.pendingRefundConsentRevision {
                 Task { [weak self] in
-                    guard let self, self.refundReview?.consentRevision == "0" else { return }
-                    await self.updateRefund(.consent(allowed: true, revision: "0"), session: epoch)
+                    await self?.updateRefund(.consent(allowed: true, revision: revision), session: epoch)
                 }
             }
             self.feedback = nil

@@ -1815,8 +1815,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (readForeground && !imeVisible && !requiresLogin && !busy &&
             drawerState.isClosedAndSettled && !drawerNavigationPending && !openHistoryDrawer &&
-            screen in setOf(Screen.HOME, Screen.CLOUD_DETAIL, Screen.SESSION_DETAIL) &&
-            (screen != Screen.HOME || availableVersion == null || updateDismissed) &&
+            screen == Screen.HOME && (availableVersion == null || updateDismissed) &&
             !remoteSessionDeleting && !showHomeDevicePicker && !showAttachmentMenu &&
             !showRemoteSessionMenu && !showRemoteDeleteConfirmation && !showRemoteArtifactsSheet &&
             !showDetailModelPicker && !showRemoteDetailAttachmentMenu && previewRemoteAttachment == null &&
@@ -5939,6 +5938,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 language = languagePreferenceTitle(languageStore.preference),
                 balanceLabel = t("可用积分"), planName = profilePlanName(),
                 isFreeUser = profileContent?.subscription?.isTrial == true,
+                planActionLabel = profileContent?.subscription?.employeeDiscountLabel(languageStore.language),
                 languageLabel = L10n.text("profile.language.title", languageStore.language),
                 privacyLabel = t("隐私与权限"), logoutLabel = t("退出登录"),
                 onPurchase = if (BuildConfig.SUBSCRIPTIONS_ENABLED) ({

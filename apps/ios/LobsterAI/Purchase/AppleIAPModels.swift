@@ -30,8 +30,9 @@ struct IAPRefundReview: Decodable {
     let offsetsEnabled: Bool
     let cases: [Item]
 
-    // Checkout and Settings share the same initial selection. Reads never grant consent.
-    var checkoutConsentSelected: Bool { allowed || consentRevision == "0" }
+    // Older servers cannot distinguish checkout declines from Settings opt-outs.
+    var checkoutDefaultSelected: Bool?
+    var checkoutConsentSelected: Bool { allowed || consentRevision == "0" || checkoutDefaultSelected == true }
 
     struct Item: Decodable, Identifiable {
         let id, version, appleOrderId, purchaseAt, refundedAt: String
@@ -600,6 +601,7 @@ struct IAPEntitlements: Decodable {
         let differenceMilliunits: String?
         let currency: String?
         var settledTotalCredits: String? = nil
+        var estimatedAtMs: Int64? = nil
 
         struct Preview: Equatable {
             let transactionId: String
@@ -785,6 +787,15 @@ struct IAPOffer: Identifiable {
     var grantVersion: String? = nil
     var grantUpgrade: Bool { grantVersion != nil }
     var offersStandardTrial: Bool { trialEntry && introTrialEligible && store.freeWeek && purchasable && !grantUpgrade }
+
+    var trialRenewalCredits: String {
+        let regular = IAPDisplay.credits(credits)
+        guard let purchaseCredits, let first = IAPDisplay.nonNegativeDecimal(purchaseCredits),
+              let recurring = IAPDisplay.nonNegativeDecimal(credits), first > recurring else {
+            return L10n.text("trial.credits.recurring", regular)
+        }
+        return L10n.text("trial.credits.first_paid", IAPDisplay.credits(purchaseCredits), regular)
+    }
 
     var title: String { presentation?.title ?? store.displayName }
     var isEmployee: Bool { employeeOffer != nil || employeeRegularProduct != nil }
