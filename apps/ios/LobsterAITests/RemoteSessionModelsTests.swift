@@ -4810,6 +4810,54 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertNil(try run("QUEUE_TIMEOUT").displayFailure)
     }
 
+    func testCloudCollapsesOnlyAdjacentMatchingThinkingNotices() throws {
+        let notice = #"{"type":"thinking","displayKind":"activity","text":"模型思考"}"#
+        let json = """
+        {
+          "task":{"id":"t","version":"1","title":"PPT","canContinue":true},
+          "snapshotId":"s","snapshotSeq":"8","run":{"id":"r","status":"running","version":"1"},
+          "messages":{"snapshotId":"s","snapshotSeq":"8","items":[
+            {"messageId":"a","role":"assistant","runId":"r","firstSeq":"1","createdAt":"2026-12-24T10:00:00Z","blocks":[\(notice),\(notice)]},
+            {"messageId":"b","role":"assistant","runId":"r","firstSeq":"2","createdAt":"2026-12-24T10:00:30Z","blocks":[
+              {"type":"thinking","displayKind":"activity","text":" 模型思考 "},\(notice)]},
+            {"messageId":"c","role":"assistant","runId":"r","firstSeq":"4","blocks":[
+              \(notice),{"type":"thinking","text":"分析"},{"type":"thinking","text":"分析"},\(notice),
+              {"type":"thinking","displayKind":"activity","text":"检索素材"},\(notice),
+              {"type":"text","text":"生成中"}]},
+            {"messageId":"d","role":"assistant","runId":"r","firstSeq":"5","blocks":[\(notice)]},
+            {"messageId":"e","role":"assistant","runId":"next","firstSeq":"6","blocks":[\(notice)]}
+          ]},
+          "tools":{"snapshotId":"s","snapshotSeq":"8","items":[{"runId":"r","toolCallId":"read","firstSeq":"3"}]},
+          "questions":{"snapshotId":"s","snapshotSeq":"8","items":[]},
+          "artifacts":{"snapshotId":"s","snapshotSeq":"8","items":[]}
+        }
+        """
+        let snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data(json.utf8))
+        let entries = snapshot.conversationEntries
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(snapshot.turnInterval(forResponseAt: 0, in: entries)?.duration, 30)
+        guard case .response(_, _, let sections, let rowIDs) = entries.first,
+              case .response(_, _, let next, _) = entries.last else {
+            return XCTFail("Expected two runs")
+        }
+        let live = CloudTaskSnapshot.processPresentation(in: sections, isInProgress: true)
+        let stopped = CloudTaskSnapshot.processPresentation(in: sections, isInProgress: false, interrupted: true)
+        guard case .activity(_, let steps) = live.visible.first,
+              case .activity(_, let afterText) = live.visible.last,
+              case .activity(_, let replay) = stopped.folded.first,
+              case .activity(_, let afterRun) = next.first else {
+            return XCTFail("Expected activity before and after the answer and in the next run")
+        }
+        XCTAssertEqual(replay.map(\.id), steps.map(\.id))
+        XCTAssertEqual(rowIDs.count, 5)
+        XCTAssertEqual(steps.map(\.id), [
+            "message/a/thinking/0", "tool/read", "message/c/thinking/0", "message/c/thinking/1",
+            "message/c/thinking/2", "message/c/thinking/3", "message/c/thinking/4", "message/c/thinking/5"
+        ])
+        XCTAssertEqual(afterText.map(\.id), ["message/d/thinking/0"])
+        XCTAssertEqual(afterRun.map(\.id), ["message/e/thinking/0"])
+    }
+
     func testCloudConversationEntriesGroupProcessAndFoldLikeDesktop() throws {
         let language = L10n.language
         defer { L10n.configure(language: language) }

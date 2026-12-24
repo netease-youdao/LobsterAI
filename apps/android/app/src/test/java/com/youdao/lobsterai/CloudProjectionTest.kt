@@ -333,6 +333,34 @@ class CloudProjectionTest {
         assertNull(map["run_2"])
     }
 
+    @Test fun onlyAdjacentMatchingThinkingNoticesCollapseWithinARun() {
+        val notice = """{"type":"thinking","displayKind":"activity","text":"模型思考"}"""
+        val snapshot = JSONObject("""{
+            "run":{"id":"r","status":"running"},
+            "messages":{"items":[
+                {"messageId":"a","runId":"r","firstSeq":"1","role":"assistant","blocks":[$notice,$notice]},
+                {"messageId":"b","runId":"r","firstSeq":"2","role":"assistant","blocks":[
+                    {"type":"thinking","displayKind":"activity","text":" 模型思考 "},$notice]},
+                {"messageId":"c","runId":"r","firstSeq":"4","role":"assistant","blocks":[
+                    $notice,{"type":"thinking","text":"分析"},{"type":"thinking","text":"分析"},$notice,
+                    {"type":"thinking","displayKind":"activity","text":"检索素材"},$notice,
+                    {"type":"text","text":"生成中"}]},
+                {"messageId":"d","runId":"r","firstSeq":"5","role":"assistant","blocks":[$notice]},
+                {"messageId":"e","runId":"next","firstSeq":"6","role":"assistant","blocks":[$notice]}
+            ]},
+            "tools":{"items":[{"toolCallId":"read","runId":"r","firstSeq":"3","name":"read"}]},
+            "questions":{"items":[]},"artifacts":{"items":[]}
+        }""")
+        val entries = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("activity", "messages", "activity", "activity"), entries.map { it.section })
+        assertEquals(listOf(
+            "messages/a/thinking/0", "tools/read", "messages/c/thinking/0", "messages/c/thinking/1",
+            "messages/c/thinking/2", "messages/c/thinking/3", "messages/c/thinking/4", "messages/c/thinking/5"
+        ), entries.first().steps.map { it.key })
+        assertEquals("messages/d/thinking/0", entries[2].steps.single().key)
+        assertEquals("messages/e/thinking/0", entries[3].steps.single().key)
+    }
+
     @Test fun thinkingSummarySuppressesActivityBlocksAndStructuredToolsWork() {
         val withSummary = JSONObject("""{
             "run":{"id":"r1","status":"running"},
