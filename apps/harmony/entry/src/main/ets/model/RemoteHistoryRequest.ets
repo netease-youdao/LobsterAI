@@ -1,6 +1,8 @@
 import { feedbackDiagnostics } from './FeedbackDiagnostics';
 import { retireChangedTarget } from './RemoteSyncTarget';
-import { requestRemoteJson } from './RemoteJsonRequest';
+import { requestRemoteJson, RemoteEnvelope } from './RemoteJsonRequest';
+import { personalProfilePath, teamProfilePath } from './Workspace';
+import json from '@ohos.util.json';
 import { InputConnection } from './RemoteInputFile';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { RemoteCatalogRequestGate, SnapshotRateLimit } from './RemoteReadRetry';
@@ -34,7 +36,7 @@ export function historyRequest(connection:InputConnection, sessionRead:boolean =
     const readState = catalog && connection.supportsSessionReads === true;
     const reply = await requestRemoteJson(connection,readState ? path+'&readState=1' : path,undefined,current);
     const response = reply.response, envelope = reply.envelope;
-    if (path === '/api/user/profile-summary') feedbackDiagnostics.record(connection,'profile_response',response.responseCode);
+    if (path === personalProfilePath || path === teamProfilePath) feedbackDiagnostics.record(connection,'profile_response',response.responseCode);
     else if (path.startsWith('/api/remote/')) feedbackDiagnostics.record(connection,'remote_response',response.responseCode);
     if (response.responseCode === 401 || [401,40100,40101].includes(envelope.code ?? 0)) throw new BusinessReadUnauthorized();
     if (response.responseCode !== 200 || (envelope.code ?? 0) !== 0) {
@@ -61,6 +63,11 @@ export function historyRequest(connection:InputConnection, sessionRead:boolean =
       throw new HistoryReadFailure(envelope.code ?? 0);
     }
     if (!envelope.data) { throw new Error('会话响应缺少 data'); }
+    if (path === teamProfilePath) {
+      // The standard JSON decoder rounds enterprise IDs above Number.MAX_SAFE_INTEGER.
+      const profile = json.parse(response.result as string,undefined,{bigIntMode:json.BigIntMode.PARSE_AS_BIGINT}) as RemoteEnvelope;
+      return json.stringify(profile.data!);
+    }
     // Only negotiated catalog reads are authoritative about another client's receipt.
     const data = envelope.data as SessionReadData;
     if (catalog && Array.isArray(data.items)) {

@@ -15,7 +15,7 @@ import { iconTint } from '../components/IconTint';
 import { TestModeGesture } from '../model/ServiceEnvironment';
 import { switchEnvironment } from '../model/ServiceEnvironmentStore';
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { workspaceTeamId } from '../model/Workspace';
+import { teamCredits, teamQuotaFraction, workspaceProfilePath, workspaceTeamId } from '../model/Workspace';
 import { TeamProfile, AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan } from '../model/ProfileSummary';
 import { historyRequest } from '../model/RemoteHistoryRequest';
 import { InputConnection } from '../model/RemoteInputFile';
@@ -142,16 +142,16 @@ struct Profile {
       if (!current() || accountService.accountDisplay && !native) return;
       if (native?.name) this.account = native.name;
       const request = historyRequest(conn);
-      const summary = json.parse(await request('/api/user/profile-summary'),undefined,
+      const teamId = workspaceTeamId(conn.owner);
+      const summary = json.parse(await request(workspaceProfilePath(teamId)),undefined,
         {bigIntMode:json.BigIntMode.PARSE_AS_BIGINT}) as AccountSummary;
       if (!current()) return;
-      const teamId = workspaceTeamId(conn.owner);
       if (teamId) {
         const team = summary.enterpriseContext;
         if (!team || String(team.enterpriseId) !== teamId || !team.memberQuota || !team.permissions)
           throw new Error('Invalid team profile');
+        this.balance = teamCredits(team.memberQuota.remaining)+' / '+teamCredits(team.memberQuota.limit);
         this.team = team;
-        this.balance = summaryBalance(team.memberQuota.remaining)+' / '+summaryBalance(team.memberQuota.limit);
         return;
       }
       const value = summaryBalance(summary.totalCreditsRemaining);
@@ -364,24 +364,55 @@ struct Profile {
 
   @Builder
   teamCard() {
-    Column({space:14}) {
-      Text(this.account).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+    Column() {
+      Column({space:this.compactMenu ? 10 : 12}) {
+        Text(this.account).fontSize(17).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        if (this.team) {
+          Row({space:8}) {
+            Text(this.tr('所属团队')).fontSize(15).fontColor($r('app.color.secondary'))
+            Text(this.team.enterpriseName?.trim() || this.team.enterpriseCode || String(this.team.enterpriseId))
+              .fontSize(15).fontColor($r('app.color.ink')).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+            Text(this.tr(this.team.role === 'super_admin' ? '超级管理员' : '成员'))
+              .fontSize(12).lineHeight('15fp').fontWeight(FontWeight.Medium).fontColor($r('app.color.appearance_switch'))
+              .padding({left:7,right:7,top:4,bottom:4}).backgroundColor($r('app.color.plan_badge_fill')).borderRadius(6)
+          }.width('100%')
+        } else if (this.summaryFailed) {
+          ProfileRetryAction({controlId:'profile-team-retry',label:this.tr('重试'),appearance:'balance',
+            action:() => this.loadSummary()})
+        } else { ActivityIndicator() }
+      }.padding({left:18,right:18,top:this.compactMenu ? 14 : 18,bottom:this.compactMenu ? 14 : 18})
+        .width('100%').alignItems(HorizontalAlign.Start)
       if (this.team) {
-        Text(this.tr('所属团队')+'   '+(this.team.enterpriseName || this.team.enterpriseCode || String(this.team.enterpriseId))+
-          ' · '+this.tr(this.team.role === 'super_admin' ? '超级管理员' : '成员')).fontSize(15).fontColor($r('app.color.ink'))
-        Text(this.tr('我的额度')+'   '+this.balance+' '+this.tr('积分')).fontSize(15).fontColor($r('app.color.ink'))
-        Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
+        Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:18,right:18})
+        Column({space:this.compactMenu ? 10 : 12}) {
+          Row({space:8}) {
+            Text(this.tr('我的额度')).fontSize(15).lineHeight('20fp').fontColor($r('app.color.ink'))
+            Text(this.balance+' '+this.tr('积分')).fontSize(15).lineHeight('20fp').fontColor($r('app.color.ink'))
+              .fontWeight(FontWeight.Medium).textAlign(TextAlign.End).layoutWeight(1)
+          }.width('100%')
+          Progress({value:teamQuotaFraction(this.team.memberQuota.remaining,this.team.memberQuota.limit)*100,
+            total:100,type:ProgressType.Linear})
+            .style({strokeWidth:4}).width('100%').height(4).color($r('app.color.appearance_switch'))
+            .backgroundColor($r('app.color.profile_separator')).accessibilityLevel('no')
+        }.padding({left:18,right:18,top:this.compactMenu ? 14 : 18,bottom:this.compactMenu ? 14 : 18}).width('100%')
+      }
+    }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+      .border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
+    if (this.team) {
+      Column() {
         if (this.team.role === 'super_admin' && this.team.permissions.manageEnterprise) {
-          Text(this.tr('团队管理后台')).width('100%').constraintSize({minHeight:44}).fontColor($r('app.color.ink'))
-            .onClick(() => this.openTeam(true))
+          Column() {
+            this.row('团队管理后台',$r('app.media.profile_team_console'),$r('app.media.profile_disclosure'))
+          }.id('profile-team-console').onClick(() => this.openTeam(true))
+          Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:52,right:18})
         }
-        Text(this.tr('用量概览')).width('100%').constraintSize({minHeight:44}).fontColor($r('app.color.ink'))
-          .onClick(() => this.openTeam(false))
-      } else if (this.summaryFailed) {
-        ProfileRetryAction({controlId:'profile-team-retry',label:this.tr('重试'),appearance:'balance',
-          action:() => this.loadSummary()})
-      } else { ActivityIndicator() }
-    }.padding(18).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+        Column() {
+          this.row('用量概览',$r('app.media.profile_team_usage'),$r('app.media.profile_disclosure'))
+        }.id('profile-team-usage').onClick(() => this.openTeam(false))
+      }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+        .border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
+    }
   }
 
   @Builder

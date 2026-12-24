@@ -22,7 +22,8 @@ class ProfileContentProviderTest {
     fun fetchesProfileSummaryAndBuildsCreditsPresentation() {
         val refreshFlags = mutableListOf<Boolean>()
         val provider = ProfileContentProvider(
-            api = ProfileSummaryApi { token ->
+            api = ProfileSummaryApi { token, endpoint ->
+                assertEquals("/api/user/profile-summary", endpoint.path)
                 assertEquals("access-token", token)
                 ProfileSummary(" 测试用户 ", BigDecimal("5300.50"))
             },
@@ -36,12 +37,44 @@ class ProfileContentProviderTest {
         assertEquals(listOf(false), refreshFlags)
     }
 
+    @Test fun teamUsesFullProfileEvenAfterTokenRefresh() {
+        val team = TeamProfile(WorkspaceTeam(42, "Studio", true), false, BigDecimal("125"), BigDecimal("8000"))
+        val provider = ProfileContentProvider(
+            api = ProfileSummaryApi { token, endpoint ->
+                assertEquals("/api/user/profile", endpoint.path)
+                if (token == "expired") throw ProfileHttpException(401, "expired")
+                ProfileSummary(null, null, team = team)
+            },
+            tokens = ProfileTokenProvider { _, _, refresh -> if (refresh) "fresh" else "expired" },
+            subscriptions = ProfileSubscriptionApi { throw AssertionError("Team requested personal subscription") },
+        )
+
+        val content = provider.fetch(user.copy(enterpriseId = 42), credentials)
+        assertEquals(team, content.team)
+        assertEquals("125", content.creditsBalance)
+        assertEquals("125 / 8,000", team.formattedQuota())
+    }
+
+    @Test fun quotaBarUsesRemainingShareAndClampsInvalidLimits() {
+        val team = TeamProfile(WorkspaceTeam(42, "Studio", false), false, BigDecimal("25"), BigDecimal("100"))
+        assertEquals(.25f, team.remainingFraction)
+        assertEquals(0f, team.copy(limit = BigDecimal.ZERO).remainingFraction)
+        assertEquals(0f, team.copy(remaining = BigDecimal("-1")).remainingFraction)
+        assertEquals(1f, team.copy(remaining = BigDecimal("105")).remainingFraction)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun rejectsProfileFromAnotherTeam() {
+        val team = TeamProfile(WorkspaceTeam(24, "Other", false), false, BigDecimal.ONE, BigDecimal.TEN)
+        ProfileContent.from(ProfileSummary(null, null, team = team), user.copy(enterpriseId = 42))
+    }
+
     @Test
     fun refreshesExpiredAccessTokenOnce() {
         val requestedTokens = mutableListOf<String>()
         var tokenCalls = 0
         val provider = ProfileContentProvider(
-            api = ProfileSummaryApi { token ->
+            api = ProfileSummaryApi { token, _ ->
                 requestedTokens += token
                 if (token == "expired-token") throw ProfileHttpException(401, "expired")
                 ProfileSummary(null, BigDecimal.ZERO)
@@ -60,7 +93,7 @@ class ProfileContentProviderTest {
     @Test fun businessCodeExpiryUsesRejectedTokenAndRetriesOnlyOnce() {
         var reads = 0
         val provider = ProfileContentProvider(
-            api = ProfileSummaryApi { token ->
+            api = ProfileSummaryApi { token, _ ->
                 reads++
                 if (token == "old") throw ProfileHttpException(200, "expired", 40101)
                 ProfileSummary(null, BigDecimal.ZERO)
@@ -81,7 +114,7 @@ class ProfileContentProviderTest {
     fun doesNotRetryNonAuthorizationFailures() {
         var tokenCalls = 0
         val provider = ProfileContentProvider(
-            api = ProfileSummaryApi { throw ProfileHttpException(500, "failed") },
+            api = ProfileSummaryApi { _, _ -> throw ProfileHttpException(500, "failed") },
             tokens = ProfileTokenProvider { _, _, _ -> tokenCalls += 1; "token" },
         )
         try {
