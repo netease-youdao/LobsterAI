@@ -702,6 +702,7 @@ import {
   stopModelAuthProxy,
 } from './libs/modelAuthProxy';
 import { modelContextWindowOwnerKey, registerModelContextWindowIpc, rememberedContextWindow } from './libs/modelContextWindows';
+import { ModelNetworkRecovery } from './libs/modelNetworkRecovery';
 import { buildPresetContextWindows } from './libs/modelPresetContext';
 import { createModelPresetClient, registerModelPresetIpc } from './libs/modelPresets';
 import { bindNativeRunUsageOwner, claimNativeRunTurnUsage, configureNativeUsageSessionTitleResolver, getNativeRunMediaUsageContext, isNativeUsageSessionId, recordNativeRunMediaTask } from './libs/nativeRunTurnUsage';
@@ -17520,11 +17521,13 @@ if (!gotTheLock) {
     // Start the unified main-process IPC server (Named Pipe / Unix Domain Socket)
     // and mount the model auth gateway at `/llm/*` (zero TCP ports).
     profiler.mark('modelAuthProxy');
+    const modelNetworkRecovery = new ModelNetworkRecovery(() => net.isOnline());
     try {
       const hostIpc = getHostIpcServer();
       hostIpc.registerRoute(DshHostIpcRoutePrefix.Llm, handleModelAuthGatewayRequest);
       const ipcEndpoint = await hostIpc.start();
       configureModelAuthGateway({
+        networkRecovery: modelNetworkRecovery,
         getAuthTokens: () => remoteCredentialsAllowed ? getAuthTokens() : null,
         refreshToken: reason => authSessionManager.refresh(reason),
         getServerBaseUrl: getServerApiBaseUrl,
@@ -18038,10 +18041,14 @@ if (!gotTheLock) {
     deferredStartupTimer.unref();
     app.once('before-quit', () => clearTimeout(deferredStartupTimer));
 
-    powerMonitor.on('suspend', () => remoteBridge?.stop());
+    powerMonitor.on('suspend', () => {
+      modelNetworkRecovery.suspend();
+      remoteBridge?.stop();
+    });
     powerMonitor.on('lock-screen', () => remoteSettingsController?.setScreenLocked(true));
     powerMonitor.on('unlock-screen', () => remoteSettingsController?.setScreenLocked(false));
     powerMonitor.on('resume', () => {
+      modelNetworkRecovery.resume();
       if (isQuitting || isAuthGateBlocked()) return;
       remoteSettingsController?.restoreKeepAwake();
       resumeMobileRemoteOnWake(remoteStartupReady && accountRuntimeReady, remoteBridge, startRemoteForCurrentAccount);
