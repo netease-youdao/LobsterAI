@@ -642,6 +642,8 @@ internal object L10n {
         "任务等待超时，请新建任务重试" to "This task timed out in the queue. Start a new task to try again",
         "可查看聊天记录，如需继续请新建任务" to "You can view this conversation. Start a new task to continue",
         "复制诊断信息" to "Copy diagnostics",
+        "运行 ID：%s" to "Run ID: %s",
+        "复制运行 ID" to "Copy run ID",
         "查看原始附件" to "View original attachments",
         "暂时无法完成操作，请稍后重试" to "Couldn’t complete the action. Try again later",
         "云端服务暂不可用，请稍后重试" to "The cloud service is unavailable. Try again later",

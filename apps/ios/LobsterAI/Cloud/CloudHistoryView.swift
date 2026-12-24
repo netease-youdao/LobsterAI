@@ -967,8 +967,8 @@ struct CloudTaskDetailView: View {
     }
 
     @ViewBuilder private func runStatus(_ snapshot: CloudTaskSnapshot) -> some View {
-        if let run = snapshot.run, let failure = run.displayFailure {
-            CloudFailureNotice(failure: failure, run: run, taskID: snapshot.task.id)
+        if let run = snapshot.run, run.displayFailure != nil || run.status == "failed" {
+            CloudFailureNotice(run: run, taskID: snapshot.task.id)
         } else if let run = snapshot.run, snapshot.historyOnlyMessage == nil || run.status == "cancelled",
                   let status = Self.statusLabel(run.status) {
             switch run.status {
@@ -1496,15 +1496,15 @@ struct CloudTaskDetailView: View {
                 let fallbackCredits: TurnCreditsDisplay? = lastAssistantRowByRun[id] == nil
                     ? cloud.turnUsage(for: id)?.display(runIsTerminal: run.isTerminal)
                     : nil
-                if run.status == "failed", let failure = run.displayFailure {
+                if run.status == "failed" {
                     VStack(alignment: .leading, spacing: 6) {
-                        CloudFailureNotice(failure: failure, run: run, taskID: snapshot.task.id, historical: true)
+                        CloudFailureNotice(run: run, taskID: snapshot.task.id, historical: true)
                         if let credits = fallbackCredits {
                             RemoteCreditsLabel(credits: credits)
                         }
                     }
                     .remoteConversationRow()
-                } else if ["failed", "cancelled"].contains(run.status), let status = Self.statusLabel(run.status) {
+                } else if run.status == "cancelled", let status = Self.statusLabel(run.status) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(status).lobsterFont(.secondaryBody)
                         if let credits = fallbackCredits {
@@ -2385,28 +2385,41 @@ private struct CloudAnswerView: View {
 }
 
 struct CloudFailureNotice: View {
-    let failure: CloudFailure
+    let failure: CloudFailure?
+    let runID: String?
     let diagnostics: [String?]
-    var historical = false
+    let historical: Bool
 
-    init(failure: CloudFailure, diagnostics: [String?]) {
-        self.failure = failure
-        self.diagnostics = diagnostics
-    }
-
-    init(failure: CloudFailure, run: CloudTaskSnapshot.Run, taskID: String, historical: Bool = false) {
-        self.init(failure: failure, diagnostics: [failure.code, failure.businessCode.map(String.init), taskID, run.id, run.attemptId])
+    init(run: CloudTaskSnapshot.Run, taskID: String, historical: Bool = false) {
+        failure = run.displayFailure
+        runID = CloudWorkspace.validID(run.id) ? run.id : nil
+        diagnostics = [failure?.code, failure?.businessCode.map(String.init), taskID, run.id, run.attemptId]
         self.historical = historical
     }
 
     init(rejection: CloudWorkspace.RejectedTurn) {
-        self.init(failure: rejection.failure, diagnostics: [rejection.failure.code,
-            rejection.failure.businessCode.map(String.init), rejection.taskID, rejection.diagnosticID])
+        failure = rejection.failure
+        runID = nil
+        diagnostics = [rejection.failure.code, rejection.failure.businessCode.map(String.init),
+                       rejection.taskID, rejection.diagnosticID]
+        historical = false
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: MessageFooterLayout.contentSpacing) {
+            message
+                .accessibilityAction(named: Text(L10n.text("cloud.error.copyDiagnostics"))) {
+                    copyDiagnostics()
+                }
+            if let runID {
+                runFooter(runID)
+            }
+        }
+    }
+
+    private var message: some View {
         Group {
-            if failure.isPersonalCreditLimit {
+            if let failure, failure.isPersonalCreditLimit {
                 if historical {
                     RemoteCreditsExhaustedCard(message: failure.message, isHistorical: true)
                         .overlay(
@@ -2419,7 +2432,7 @@ struct CloudFailureNotice: View {
                     RemoteCreditsExhaustedCard(message: failure.message, isHistorical: false)
                 }
             } else {
-                Text(failure.message)
+                Text(failure?.message ?? L10n.source("执行失败"))
                     .lobsterFont(.secondaryBody)
                     .foregroundColor(LobsterTheme.Colors.conversationText)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2431,9 +2444,32 @@ struct CloudFailureNotice: View {
                     )
             }
         }
-        .accessibilityAction(named: Text(L10n.text("cloud.error.copyDiagnostics"))) {
-            copyDiagnostics()
+    }
+
+    private func runFooter(_ id: String) -> some View {
+        HStack(spacing: MessageFooterLayout.spacing) {
+            Text(verbatim: L10n.text("cloud.error.runID", id))
+                .lobsterFont(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("cloud.error.runID")
+            Menu {
+                Button { copy(id) } label: {
+                    Label(L10n.text("cloud.error.copyRunID"), systemImage: "number")
+                }
+                Button { copyDiagnostics() } label: {
+                    Label(L10n.text("cloud.error.copyDiagnostics"), systemImage: "doc.on.doc")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: MessageFooterLayout.iconSize, weight: .medium))
+                    .frame(width: MessageFooterLayout.buttonWidth, height: MessageFooterLayout.buttonHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text("conversation.footer.more"))
+            .accessibilityIdentifier("cloud.error.more")
         }
+        .foregroundColor(LobsterTheme.Colors.secondaryText)
     }
 
     private var diagnosticMenuActions: [ConversationScopedContextMenuAction] {
@@ -2448,7 +2484,11 @@ struct CloudFailureNotice: View {
     }
 
     private func copyDiagnostics() {
-        UIPasteboard.general.string = diagnostics.compactMap { $0 }.joined(separator: "\n")
+        copy(diagnostics.compactMap { $0 }.joined(separator: "\n"))
+    }
+
+    private func copy(_ text: String) {
+        UIPasteboard.general.string = text
         LobsterHaptics.play(.copied)
         Toast(text: L10n.source("已复制"), duration: 1.5).show()
     }

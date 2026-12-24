@@ -2592,6 +2592,8 @@
 "devices.action.viewTasks" = "View Synced Tasks";
 "devices.syncOnly.guide" = "Only synced tasks are visible right now. To send tasks or continue chats from your phone, click “Connect your phone” in the bottom-left of LobsterAI on your computer and turn on “Allow phone access” (or enable it in Settings → Device management).";
 "cloud.error.copyDiagnostics" = "Copy diagnostics";
+"cloud.error.runID" = "Run ID: %@";
+"cloud.error.copyRunID" = "Copy run ID";
 "cloud.turn.budgetExceeded" = "This run has used all of its execution time.";
 "cloud.turn.externalResultUnconfirmed" = "This reply could not be saved completely.";
 "cloud.turn.toolOutcomeUnknown" = "The file write outcome could not be confirmed.";

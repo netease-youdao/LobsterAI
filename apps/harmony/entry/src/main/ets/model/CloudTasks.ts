@@ -25,7 +25,7 @@ export function cloudReplyModel(run:Run|undefined,legacy?:string):string {
   if (!model.presetId) return resolved || legacy || model.displayName;
   return resolved ? model.displayName+'（'+resolved+'）' : model.displayName;
 }
-export interface RunNotice { label:string; process?:boolean; diagnostics?:string; credit?:boolean; budget?:boolean; active?:boolean; waiting?:boolean; start?:string; hint?:string; until?:string }
+export interface RunNotice { label:string; process?:boolean; diagnostics?:string; runId?:string; credit?:boolean; budget?:boolean; active?:boolean; waiting?:boolean; start?:string; hint?:string; until?:string }
 function runError(run:Run):RunError|undefined {
   if (run.status === 'failed' && run.reason === 'RUN_BUDGET_EXCEEDED' && run.error?.code !== run.reason) return {code:run.reason,businessCode:run.error?.businessCode};
   if (run.error) return run.error;
@@ -44,8 +44,10 @@ export function cloudFailureNotice(error:RunError,identifiers:(string|undefined)
 export function runNotice(task:string,run:Run,messages:CloudMessage[],tools:CloudTool[],historical:boolean):RunNotice|undefined {
   if (!historical && run.status === 'succeeded') return undefined;
   const error = runError(run);
-  if (error) {
-    return cloudFailureNotice(error,[task,run.id,run.attemptId]);
+  if (error || run.status === 'failed') {
+    const notice = cloudFailureNotice(error ?? {},[task,run.id,run.attemptId]);
+    if (run.id && validCloudId(run.id)) notice.runId = run.id;
+    return notice;
   }
   if (historical) return undefined;
   let label = cloudStatus(run.status), hint:string|undefined, until:string|undefined;
@@ -99,8 +101,11 @@ export function cloudAccess(raw:string):CloudAccess|undefined {
   if (typeof c.environmentId !== 'string' || !c.environmentId.trim() || !Array.isArray(c.protocolVersions) || !c.protocolVersions.includes(1)) return undefined;
   return {imageGeneration:c.features?.imageGeneration===true,mainAgent:c.features?.mainAgent===true,admission:c.admission,errorContractV2:c.errorContractVersions?.includes(2)===true,fileUpload:c.features?.fileUpload===true,uploadTargetPolicy:c.features?.uploadTargetPolicy===true,limits:c.limits,textLimit:Number(c.limits?.maxFileBytes)>=200*1024*1024 ? 512*1024 : 64*1024,environment:c.environmentId,turnSelection:c.features?.turnSelection===true,turnCredits:c.features?.turnCredits === true,inputAttachmentHistory:c.features?.inputAttachmentHistory === true,activity:c.features?.activityTaskList === true,activityNotifications:c.features?.activityNotifications === true,projection:c.messageProjectionVersions?.includes(2) === true};
 }
+function validCloudId(id:string):boolean {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+}
 export function cloudId(id:string):string {
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new Error('云端任务标识无效');
+  if (!validCloudId(id)) throw new Error('云端任务标识无效');
   return id;
 }
 const statuses:Record<string,string> = {queued:'排队中',preparing:'正在准备',starting_sandbox:'正在准备',persisting:'正在保存',
