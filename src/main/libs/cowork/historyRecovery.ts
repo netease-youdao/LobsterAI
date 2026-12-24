@@ -42,19 +42,22 @@ export function historyRecoveryToken(store: CoworkStore, source: CoworkSession, 
 }
 
 export function createSessionFromHistory(store: CoworkStore, sourceId: string, token: string, owner: RemoteOwner | null,
-  epoch: string, cwd: string): CoworkSession {
+  epoch: string, getCwd: (agentId: string) => string): CoworkSession {
   return store.runSessionTransaction(() => {
     const source = store.getSession(sourceId, 0);
     const identity = source && recoveryIdentity(store, source, owner);
-    if (!identity || token !== payloadHash([epoch, identity])) throw new Error(t('coworkHistoryRecoveryChanged'));
+    if (!source || !identity || token !== payloadHash([epoch, identity])) throw new Error(t('coworkHistoryRecoveryChanged'));
+    const agentId = source.agentId.trim() || AgentId.Main;
+    store.assertAgentAccess(agentId, owner);
     const key = `historyRecoverySession:${identity}`;
     const previousId = store.remote.get<string>(key);
     if (previousId && sameOwner(owner, store.remote.owner(previousId))) {
       store.remote.assertNoDeletionEffect(previousId);
       const previous = store.getSession(previousId);
-      if (previous) return previous;
+      // Older versions always created the copy under the main Agent. Preserve any later edits there.
+      if (previous?.agentId === agentId) return previous;
     }
-    const target = store.createSession(t('coworkHistoryRecoveryTitle'), cwd, '', 'local', [], AgentId.Main, '',
+    const target = store.createSession(t('coworkHistoryRecoveryTitle'), getCwd(agentId), '', 'local', [], agentId, '',
       { owner, permissionPreset: DshPermissionPreset.ReadOnly });
     const rows = store.remote.db.prepare(`
       SELECT type, content, created_at FROM cowork_messages

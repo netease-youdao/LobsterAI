@@ -12956,7 +12956,7 @@ if (!gotTheLock) {
   );
 
   registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
-    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
+    resolveAgentDefaultWorkingDirectory, () => mainWindow?.webContents, () => dshBootstrap);
   registerRecoveredSteers(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch, () => mainWindow?.webContents,
     { ...buildMessageEditAttachmentDeps(), discard: ids => getAttachmentStageService().discardMany(ids) });
 

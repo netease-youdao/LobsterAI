@@ -11,9 +11,10 @@ vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 import { delayed, fixture as childJournal, remoteTurnOperation, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
+import { AgentAccessError } from '../agentOwnership';
 import { CoworkStore } from '../coworkStore';
 import { buildExternalDshMessageId, DshExternalMessagePartKind } from '../libs/agentEngine/dshExternalEventTranslator';
 import { DshRuntimeAdapter } from '../libs/agentEngine/dshRuntimeAdapter';
@@ -1236,6 +1237,53 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
   }
 });
 
+it.each([false, true])('keeps history recovery with the source Agent (legacy main copy=%s)', hasLegacyCopy => {
+  const { store, remote, db, start } = fixture();
+  const agentId = 'writer';
+  db.prepare('INSERT INTO agents(id,name,created_at,updated_at) VALUES(?,?,1,1)').run(agentId, agentId);
+  store.agentOwnership.transaction(() => store.agentOwnership.assignNew(agentId, owner));
+  const source = store.createSession('draft', '/old-project', '', 'local', [], agentId, '', { owner });
+  store.addMessage(source.id, { type: 'user', content: 'Original draft' });
+  const run = remote.beginRun(source.id);
+  remote.updateRun(source.id, RemoteRunStatus.Reconciling);
+  const token = historyRecoveryToken(store, source, owner, 'epoch')!;
+  const getCwd = vi.fn((id: string) => `/${id}`);
+  const recover = () => createSessionFromHistory(store, source.id, token, owner, 'epoch', getCwd);
+
+  let legacyId: string | undefined;
+  if (hasLegacyCopy) {
+    const legacy = store.createSession('legacy', '/main', '', 'local', [], AgentId.Main, '', { owner });
+    legacyId = legacy.id;
+    store.addMessage(legacy.id, { type: 'user', content: 'Later edits' });
+    const identity = payloadHash([owner, source.id, run.runId, null, null]);
+    remote.put(`historyRecoverySession:${identity}`, legacy.id);
+  }
+
+  const copy = recover();
+  if (legacyId) {
+    expect(copy.id).not.toBe(legacyId);
+    expect(store.getSession(legacyId)?.messages[0].content).toBe('Later edits');
+  }
+  expect(store.getSession(copy.id)).toMatchObject({
+    agentId, cwd: '/writer', permissionPreset: DshPermissionPreset.ReadOnly,
+    messages: [{ content: 'Original draft' }],
+  });
+  expect(recover().id).toBe(copy.id);
+  expect(getCwd).toHaveBeenCalledExactlyOnceWith(agentId);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('rejects history recovery when the source Agent is unavailable', () => {
+  const { store, remote, createSession } = fixture();
+  const source = store.createSession('draft', '/old-project', '', 'local', [], 'missing', '', { owner });
+  remote.beginRun(source.id);
+  remote.updateRun(source.id, RemoteRunStatus.Reconciling);
+  const token = historyRecoveryToken(store, source, owner, 'epoch')!;
+  createSession.mockClear();
+  expect(() => createSessionFromHistory(store, source.id, token, owner, 'epoch', () => '/main')).toThrow(AgentAccessError);
+  expect(createSession).not.toHaveBeenCalled();
+});
+
 it('isolates search, totals, detail and history recovery across accounts in a file-backed database', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lobster-history-access-'));
   try {
@@ -1273,10 +1321,14 @@ it('isolates search, totals, detail and history recovery across accounts in a fi
     const token = historyRecoveryToken(store, a, owner, 'epoch-a')!;
     expect(token).toEqual(expect.any(String));
     expect(historyRecoveryToken(store, a, other, 'epoch-b')).toBeUndefined();
-    expect(() => createSessionFromHistory(store, a.id, token, owner, 'later', '/current')).toThrow();
-    const copy = createSessionFromHistory(store, a.id, token, owner, 'epoch-a', '/current');
-    expect(createSessionFromHistory(store, a.id, token, owner, 'epoch-a', '/current').id).toBe(copy.id);
-    expect(copy).toMatchObject({ cwd: '/current', status: 'idle', permissionPreset: 'read-only', claudeSessionId: null, activeSkillIds: [] });
+    const getCwd = () => '/current';
+    expect(() => createSessionFromHistory(store, a.id, token, owner, 'later', getCwd)).toThrow();
+    const copy = createSessionFromHistory(store, a.id, token, owner, 'epoch-a', getCwd);
+    expect(createSessionFromHistory(store, a.id, token, owner, 'epoch-a', getCwd).id).toBe(copy.id);
+    expect(copy).toMatchObject({
+      agentId: AgentId.Main, cwd: '/current', status: 'idle', permissionPreset: DshPermissionPreset.ReadOnly,
+      claudeSessionId: null, activeSkillIds: [],
+    });
     expect(copy.messages.map(message => message.content)).toEqual(['Please help', 'Summary. Cookie: [redacted]', 'ongoing', 'committed', 'unrelated seq']);
     expect(copy.messages[0].id).not.toBe(visible.id);
     expect(copy.messages[0].metadata?.requestId).toBeUndefined();
