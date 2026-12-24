@@ -14,6 +14,7 @@ import {
   DEFAULT_DSH_PERMISSION_PRESET,
   DSH_BUILTIN_DEVELOPER_AGENT_PRESET_IDS,
   DshHostIpc,
+  DshHostPhase,
   DshPermissionPreset,
   DshPluginApplicationStatus,
   DshPluginUpdateOutcomeKind,
@@ -280,6 +281,24 @@ function readRuntimeVersionFallback(runtimeDir: string): string {
   } catch {
     return '';
   }
+}
+
+export function registerDshHostConnectionNotifications(
+  host: Pick<DshHostManager, 'on' | 'getDisconnectedAt' | 'isReady'>,
+  { onDisconnect, notifyRenderer }: { onDisconnect: () => void; notifyRenderer: () => void },
+): void {
+  host.on('connectionChange', () => {
+    if (host.getDisconnectedAt() !== null) {
+      onDisconnect();
+      notifyRenderer();
+    } else if (host.isReady()) {
+      notifyRenderer();
+    }
+  });
+  host.on('phaseChange', (phase: DshHostPhase) => {
+    // Initial startup and restart become usable after cached settings are replayed.
+    if (phase === DshHostPhase.Ready) notifyRenderer();
+  });
 }
 
 export function registerDshHostHandlers(deps: DshHostIpcDeps): void {

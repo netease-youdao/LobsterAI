@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+
 import type { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -36,6 +38,7 @@ import {
   isAllowedDshEmbedWebviewUrl,
   normalizePluginUpdateOutcome,
   readInstalledProfilePlugins,
+  registerDshHostConnectionNotifications,
   registerDshHostHandlers,
   runDshPluginCommand,
   setProfilePluginEnabled,
@@ -1947,6 +1950,70 @@ describe('registerDshHostHandlers live HMR Typert RPC path', () => {
     hostReady = false;
     const offlineRes = await registeredHandlers.get(DshHostIpc.ListPluginModels)!({});
     expect(offlineRes).toMatchObject({ ok: false, groups: [], models: [], failures: [] });
+  });
+
+  test('refreshes renderer presets when the host becomes ready and after a live reconnect', async () => {
+    let phase: DshHostPhase = DshHostPhase.Starting;
+    let disconnectedAt: number | null = null;
+    const listAgentPresets = vi.fn(async () => [
+      { id: 'lobsterai', name: 'LobsterAI', order: 0, isDefault: true },
+      { id: 'standard', name: 'Standard', order: 1, isDefault: false },
+      { id: 'ptc', name: 'PTC', order: 2, isDefault: false },
+      { id: 'broken-mode', name: 'Broken', order: 3, broken: 'missing', isDefault: false },
+    ]);
+    const host = Object.assign(new EventEmitter(), {
+      getDisconnectedAt: () => disconnectedAt,
+      isReady: () => phase === DshHostPhase.Ready && disconnectedAt === null,
+      listAgentPresets,
+    });
+    registerDshHostHandlers({
+      getHostManager: () => host as unknown as DshHostManager,
+      getRuntimeDir: () => '/tmp/runtime',
+      getExecutablePath: () => '/tmp/electron',
+    });
+    const getPresets = () => registeredHandlers.get(DshHostIpc.ListAgentPresets)!({});
+    const refreshes: unknown[] = [];
+    const onDisconnect = vi.fn();
+    registerDshHostConnectionNotifications(host, {
+      onDisconnect,
+      notifyRenderer: () => { refreshes.push(getPresets()); },
+    });
+
+    expect(await getPresets()).toMatchObject({ ok: false, usablePresets: [] });
+    expect(listAgentPresets).not.toHaveBeenCalled();
+
+    phase = DshHostPhase.Ready;
+    host.emit('phaseChange', phase);
+    expect(refreshes).toHaveLength(1);
+    const ready = await refreshes[0];
+    expect(ready).toMatchObject({ ok: true, usablePresets: [
+      { id: 'lobsterai' }, { id: 'standard' }, { id: 'ptc' },
+    ] });
+
+    disconnectedAt = 10;
+    host.emit('connectionChange');
+    expect(await refreshes[1]).toMatchObject({ ok: false, usablePresets: [] });
+    expect(onDisconnect).toHaveBeenCalledOnce();
+
+    phase = DshHostPhase.Starting;
+    disconnectedAt = null;
+    host.emit('connectionChange');
+    expect(refreshes).toHaveLength(2);
+
+    phase = DshHostPhase.Ready;
+    host.emit('phaseChange', phase);
+    expect(refreshes).toHaveLength(3);
+    expect(await refreshes[2]).toEqual(ready);
+
+    disconnectedAt = 20;
+    host.emit('connectionChange');
+    expect(await refreshes[3]).toMatchObject({ ok: false, usablePresets: [] });
+
+    disconnectedAt = null;
+    host.emit('connectionChange');
+    expect(refreshes).toHaveLength(5);
+    expect(await refreshes[4]).toEqual(ready);
+    expect(onDisconnect).toHaveBeenCalledTimes(2);
   });
 
   test('ListAgentPresets and ListPluginSkills filter, sort, and fail soft when host is offline', async () => {
