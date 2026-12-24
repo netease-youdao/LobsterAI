@@ -7497,7 +7497,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     RemoteConversationEntry.PendingUser("optimistic-create", session.id, optimistic.text.trim(), optimistic.attachmentCount, isCreate = true)
                 continuation != null && continuation.projectedUser(remoteMessages) == null ->
                     RemoteConversationEntry.PendingUser("optimistic-continuation-${continuation.submissionId}", session.id,
-                        continuation.text.trim(), continuation.attachmentCount, isCreate = false)
+                        continuation.text.trim(), continuation.attachmentIds.size, isCreate = false)
                 else -> null
             }
             RemoteConversationTimeline.entries(displayedTurnMessages, remoteTools, localModelChanges.notices, pendingUser, placementResponseId)
@@ -7782,7 +7782,9 @@ class MainActivity : AdaptiveOrientationActivity() {
         val canDeleteSession = canDeleteRemoteSession(session, detailDevice)
         val showsStopControl = isOptimisticCreate || RemoteCancellationPolicy.canRequestStop(currentRun?.status) || currentRun?.status == "cancelling"
         val detailLock = conversationLockedMessage(detailDevice, networkAvailable).takeUnless { showsStopControl || isOptimisticCreate }
-        val lockedEmpty = detailLock != null && remoteDetailDraft.isEmpty() && remoteDetailAttachments.isEmpty()
+        // Keep the upload sources alive until confirmation. A failed turn exposes them for retry.
+        val draftAttachments = remoteDetailAttachments.filterNot { it.id in continuation?.attachmentIds.orEmpty() }
+        val lockedEmpty = detailLock != null && remoteDetailDraft.isEmpty() && draftAttachments.isEmpty()
         val hasStopRequest = currentRun?.let {
             remoteStopRequests[session.id to it.id]?.blocksRetry(it.status)
         } == true
@@ -7843,7 +7845,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         var requestedAlbumDestination by rememberSaveable { mutableStateOf<String?>(null) }
         val importAlbum = rememberAlbumImporter(albumDestination,
             isCurrent = { user?.ownerId == albumOwner && screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id },
-            imageCount = { remoteDetailAttachments.count { it.isImage } }, add = { remoteDetailAttachments.addAll(it); it.size },
+            imageCount = {
+                // Upload failure can restore earlier photos while the album is importing.
+                val sendingIds = remoteOptimisticContinuation?.takeIf { it.sessionId == session.id }?.attachmentIds.orEmpty()
+                remoteDetailAttachments.count { it.isImage && it.id !in sendingIds }
+            },
+            add = { remoteDetailAttachments.addAll(it); it.size },
             report = { attachmentFailure(it) })
         val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
             val destination = requestedAlbumDestination
@@ -7871,7 +7878,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             if (!saved || uri == null) {
                 uri?.let(::deleteTemporaryAttachment)
                 if (saved) attachmentFailure("未获取到相机照片", "无法打开相机")
-            } else if (remoteDetailAttachments.count { it.isImage } >= 10) {
+            } else if (draftAttachments.count { it.isImage } >= 10) {
                 analytics?.record("end", "failed", "attachment_count" to 0, "reason_code" to "invalid")
                 deleteTemporaryAttachment(uri)
                 attachmentFailure("最多可添加 10 张图片", "图片数量已达上限")
@@ -7889,7 +7896,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     else "当前电脑暂不支持在会话中发送附件")
                 return
             }
-            if (remoteDetailAttachments.count { it.isImage } >= 10) {
+            if (draftAttachments.count { it.isImage } >= 10) {
                 attachmentFailure("最多可添加 10 张图片", "图片数量已达上限")
                 return
             }
@@ -7918,7 +7925,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     else "当前电脑暂不支持在会话中发送附件")
                 return
             }
-            if (remoteDetailAttachments.count { it.isImage } >= 10) {
+            if (draftAttachments.count { it.isImage } >= 10) {
                 attachmentFailure("最多可添加 10 张图片", "图片数量已达上限")
                 return
             }
@@ -8032,7 +8039,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     }
                 }
-                if ((!questionReplyFocused || visibleQuestion == null) && (unavailable == null || remoteDetailDraft.isNotBlank() || remoteDetailAttachments.isNotEmpty())) {
+                if ((!questionReplyFocused || visibleQuestion == null) && (unavailable == null || remoteDetailDraft.isNotBlank() || draftAttachments.isNotEmpty())) {
                     if (unavailable != null) {
                         if (unavailable.first == "电脑已离线") {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
@@ -8046,7 +8053,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             LobsterIcon(LobsterIconName.AlertCircleFilled, 13.5.dp,
                                 tint = if (isLobsterInDarkTheme()) Color(0xFFFBBF24) else Color(0xFFF59E0B))
-                            val status = if (remoteDetailDraft.isNotEmpty() || remoteDetailAttachments.isNotEmpty())
+                            val status = if (remoteDetailDraft.isNotEmpty() || draftAttachments.isNotEmpty())
                                 "电脑离线，草稿会保留" else "电脑离线"
                             Text(session.deviceName + " · " + t(status), Modifier.weight(1f), style = LobsterTypography.Caption,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -8111,7 +8118,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 showDetailModelPicker = true
                             }
                         }},
-                        hasAttachments = remoteDetailAttachments.isNotEmpty(),
+                        hasAttachments = draftAttachments.isNotEmpty(),
                         canSend = resendJob == null && !importingDocument && detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
                         canStartVoiceInput = !lockedEmpty && !remoteCommandBusy,
                         onAttachment = {
@@ -8143,11 +8150,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                             focusManager.clearFocus(); keyboardController?.hide()
                             sendRemoteCurrentMessage()
                         },
-                        attachmentPreview = if (remoteDetailAttachments.isEmpty()) null else {{
+                        attachmentPreview = if (draftAttachments.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState())
                                 .padding(top = 2.dp, start = 8.dp, end = 2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                remoteDetailAttachments.forEach { attachment -> AttachmentPreview(attachment) {
+                                draftAttachments.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (remoteDetailAttachments.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "conversation", "attachment_count" to 1)
                                     releaseAttachment(attachment)
                                 } }
@@ -8513,7 +8520,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     showRemoteDetailAttachmentMenu = false
                     requestedAlbumDestination = albumDestination
                     try {
-                        photos.launch(PickVisualMediaRequest(if (remoteDetailAttachments.count { it.isImage } >= 10)
+                        photos.launch(PickVisualMediaRequest(if (draftAttachments.count { it.isImage } >= 10)
                             ActivityResultContracts.PickVisualMedia.VideoOnly else ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     } catch (_: Exception) {
                         requestedAlbumDestination = null
@@ -11438,7 +11445,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         remoteOptimisticContinuation = RemoteOptimisticContinuation(
             sessionId = session.id,
             text = text,
-            attachmentCount = submittedAttachments.size,
+            attachmentIds = submittedAttachmentIds,
             baselineUserMessageIds = remoteMessages.filter { !it.isReference && it.role == "user" }.mapTo(mutableSetOf()) { it.id },
             baselineResponseMessageIds = remoteMessages.filter { !it.isReference && it.role != "user" }.mapTo(mutableSetOf()) { it.id },
             baselineRunId = session.runId,
@@ -11768,6 +11775,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (user?.userId == ownerId && selectedSession?.id == pending.sessionId &&
             remotePendingSend?.id == pending.id) {
             detailDraftSubmission.clear()
+            if (remoteOptimisticContinuation?.commandId == pending.id) remoteOptimisticContinuation = null
             detailModelDraftSubmission.observe(pending.id, "rejected")
             remotePendingSend = null
             if (remoteDetailDraft.isBlank()) updateRemoteDetailDraft(pending.text)

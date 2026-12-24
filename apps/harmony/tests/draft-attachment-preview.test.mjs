@@ -7,7 +7,7 @@ import test from 'node:test';
 import * as policy from '../entry/src/main/ets/model/HomeAttachmentPolicy.ts';
 
 const source=readFileSync(new URL('../entry/src/main/ets/components/HomeComposer.ets',import.meta.url),'utf8');
-const pickerCode=stripTypeScriptTypes('new class {\n'+source.slice(source.indexOf('  private async selectMedia('),
+const pickerCode=stripTypeScriptTypes('new class {\n'+source.slice(source.indexOf('  private draftAttachments('),
   source.indexOf('  private attachmentRejected('))+'\n}');
 const item=(id,image=true)=>({id:'id-'+id,image,label:'图片',uri:'mock://'+id});
 
@@ -19,7 +19,7 @@ test('after ten images both new-task and follow-up albums accept videos only unt
       photoAccessHelper:{PhotoViewMIMETypes:{IMAGE_VIDEO_TYPE:'mixed',VIDEO_TYPE:'video'},
         PhotoViewPicker:class {async select(options){calls.push({...options});return {photoUris:[]};}}}
     });
-    Object.assign(view,{[page]:true,importSequence:0,generation:0,attachmentEnabled:true,attachmentLimit:14,
+    Object.assign(view,{[page]:true,importSequence:0,generation:0,attachmentEnabled:true,attachmentLimit:14,submittedAttachmentIds:[],
       attachments:[...Array.from({length:10},(_,i)=>item(i)),item('doc',false)],closeImportProgress(){}});
     await view.selectMedia('照片与视频');
     view.attachments.shift();
@@ -29,6 +29,12 @@ test('after ten images both new-task and follow-up albums accept videos only unt
       {MIMEType:'mixed',maxSelectNumber:page.startsWith('cloud')?4:10}
     ]);
     assert.equal(view.picking,false);
+    if (page==='remoteDetail') {
+      view.attachments.unshift(item(0));
+      view.submittedAttachmentIds=[item(0).id];
+      await view.selectMedia('照片与视频');
+      assert.deepEqual(calls.at(-1),{MIMEType:'mixed',maxSelectNumber:10});
+    }
   }
 });
 
