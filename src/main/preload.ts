@@ -141,6 +141,13 @@ import {
 } from '../shared/cowork/sideChat';
 import type { CoworkSteerRequest } from '../shared/cowork/steer';
 import {
+  type DarklineExecuteRequest,
+  type DarklineExecuteResponse,
+  DarklineIpc,
+  type DarklineWebViewerRequest,
+  type DarklineWebViewerResponse,
+} from '../shared/darkline/constants';
+import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
   type DataMigrationProgressEvent,
@@ -240,6 +247,7 @@ import {
   type ProviderConnectionTestRequest,
   ProviderModelDiscoveryIpcChannel,
   type ProviderModelDiscoveryRequest,
+  type ProviderModelMetadataLookupRequest,
 } from '../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
@@ -668,6 +676,8 @@ contextBridge.exposeInMainWorld('electron', {
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.Discover, request),
+    lookupModelMetadata: (request: ProviderModelMetadataLookupRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.LookupModelMetadata, request),
     testConnection: (request: ProviderConnectionTestRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.TestConnection, request),
   },
@@ -1704,6 +1714,12 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(ArtifactWorkspaceIpc.RenameFile, request) as Promise<RenameArtifactFileResponse>,
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) =>
       ipcRenderer.invoke(ArtifactWorkspaceIpc.ListDirectory, request ?? {}) as Promise<ListWorkspaceDirectoryResponse>,
+  },
+  darkline: {
+    execute: (request: DarklineExecuteRequest) =>
+      ipcRenderer.invoke(DarklineIpc.Execute, request) as Promise<DarklineExecuteResponse>,
+    openWebViewer: (request?: DarklineWebViewerRequest) =>
+      ipcRenderer.invoke(DarklineIpc.OpenWebViewer, request ?? {}) as Promise<DarklineWebViewerResponse>,
   },
   autoLaunch: {
     get: () => ipcRenderer.invoke(AppSettingsIpc.GetAutoLaunch),

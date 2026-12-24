@@ -17,6 +17,7 @@ import {
   WakeMode,
 } from '../../../scheduledTask/constants';
 import type { Schedule, ScheduledTask, ScheduledTaskInput } from '../../../scheduledTask/types';
+import { isDarklineWrite } from '../../../shared/darkline/constants';
 import {
   DSH_AGENT_RULES_TOOL,
   DSH_DELIVER_FILE_TOOL,
@@ -46,6 +47,7 @@ import {
   getCommandDangerLevel,
   isDangerousCommand,
 } from '../commandSafety';
+import { DARKLINE_TOOL_NAME } from './dshDarklineTool';
 import { isDeliverDestinationInsideWorkspace } from './dshDeliverFileTool';
 import type {
   DshBridgeApprovalDecision,
@@ -93,7 +95,15 @@ export interface HostToolProvider {
   execute(
     toolName: string,
     args: Record<string, unknown>,
-    context: { remoteRequestId?: string; sessionId?: string; agentId: string; coworkSessionId?: string; callId?: string; signal?: AbortSignal },
+    context: {
+      remoteRequestId?: string;
+      sessionId?: string;
+      agentId: string;
+      coworkSessionId?: string;
+      callId?: string;
+      workspaceDir?: string;
+      signal?: AbortSignal;
+    },
   ): Promise<unknown>;
 }
 
@@ -137,6 +147,11 @@ export function evaluateDshToolApproval(
   const command = isShellTool ? extractShellCommandFromArgs(request.args) : '';
   const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
   const scopeKey = buildApprovalScopeKey(toolName, request.args, danger.reason);
+
+  if (toolName === DARKLINE_TOOL_NAME && request.permissionPreset === DshPermissionPreset.ReadOnly
+    && isDarklineWrite((request.args as { operation?: unknown } | null)?.operation)) {
+    return { kind: 'deny', reason: t('deliverFileReadOnly') };
+  }
 
   if (request.requiresPluginApproval) {
     if (request.remoteRequestId || !request.coworkSessionId || !request.sessionId || !request.callId
@@ -741,6 +756,7 @@ export function wireDshHostBridge(options: {
       agentId: req.agentId,
       coworkSessionId: req.coworkSessionId,
       callId: req.callId,
+      ...(req.workspaceDir ? { workspaceDir: req.workspaceDir } : {}),
       ...(req.signal ? { signal: req.signal } : {}),
     });
   });

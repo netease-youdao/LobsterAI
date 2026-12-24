@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import http from 'http';
-import type { AddressInfo } from 'net';
+
+import { listenOnLoopback } from './loopbackListen';
 
 const AUTH_CALLBACK_PATH = '/auth/callback';
 const AUTH_LOCAL_CALLBACK_HOST = '127.0.0.1';
@@ -226,33 +227,14 @@ async function createAuthLocalCallback(
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error) => {
-      server.off('listening', onListening);
-      reject(error);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(0, AUTH_LOCAL_CALLBACK_HOST);
-  });
-
-  const address = server.address() as AddressInfo | null;
-  if (!address?.port) {
-    await callback.close();
-    throw new Error('Local auth callback server did not expose a port');
-  }
-
-  callback.redirectUri = `http://${AUTH_LOCAL_CALLBACK_HOST}:${address.port}${AUTH_CALLBACK_PATH}`;
+  const { port } = await listenOnLoopback(server, AUTH_LOCAL_CALLBACK_HOST);
+  callback.redirectUri = `http://${AUTH_LOCAL_CALLBACK_HOST}:${port}${AUTH_CALLBACK_PATH}`;
   activeCallback = callback;
   server.on('error', error => {
     console.error(`[AuthLocalCallback] local callback server failed at ${callback.redirectUri}:`, error);
     void callback.close();
   });
-  console.log(`[AuthLocalCallback] started local callback server on ${AUTH_LOCAL_CALLBACK_HOST}:${address.port}`);
+  console.log(`[AuthLocalCallback] started local callback server on ${AUTH_LOCAL_CALLBACK_HOST}:${port}`);
 
   callback.refreshTimeout(options.timeoutMs ?? AUTH_LOCAL_CALLBACK_TIMEOUT_MS);
 

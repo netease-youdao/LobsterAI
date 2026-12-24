@@ -2,7 +2,13 @@ import { createSlice, current, type PayloadAction } from '@reduxjs/toolkit';
 import { ProviderName } from '@shared/providers/constants';
 import type { LobsterAIRequestCapability } from '@shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles';
-import type { ModelThinkingConfig, ModelThinkingLevel } from '@shared/providers/modelThinking';
+import {
+  buildThinkingConfigFromLevelMap,
+  type ModelThinkingConfig,
+  type ModelThinkingLevel,
+  type ModelThinkingLevelMap,
+  sanitizeModelThinkingLevelMap,
+} from '@shared/providers/modelThinking';
 
 import type { ModelPresetId } from '../../../shared/modelPresets/constants';
 import {
@@ -38,6 +44,7 @@ export interface Model {
   supportsImage?: boolean;
   supportsVideo?: boolean;
   supportsThinking?: boolean;
+  thinkingLevelMap?: ModelThinkingLevelMap;
   thinkingConfig?: ModelThinkingConfig;
   requestCapabilities?: LobsterAIRequestCapability[];
   supportsToolCalling?: boolean;
@@ -122,6 +129,12 @@ function buildInitialModels(): Model[] {
         const providerHost = extractProviderHost(config.oauthBaseUrl || config.baseUrl);
         const unnamedCustomProvider = isUnnamedCustomProvider(providerName, config);
         config.models.forEach(model => {
+          const thinkingLevelMap = model.supportsThinking
+            ? sanitizeModelThinkingLevelMap(model.thinkingLevelMap)
+            : undefined;
+          const thinkingConfig = thinkingLevelMap
+            ? buildThinkingConfigFromLevelMap(thinkingLevelMap)
+            : undefined;
           models.push({
             id: model.id,
             name: model.name,
@@ -131,6 +144,8 @@ function buildInitialModels(): Model[] {
             ...(unnamedCustomProvider ? { isUnnamedCustomProvider: true } : {}),
             supportsImage: model.supportsImage ?? false,
             ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+            ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+            ...(thinkingConfig ? { thinkingConfig } : {}),
             ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
             ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
           });

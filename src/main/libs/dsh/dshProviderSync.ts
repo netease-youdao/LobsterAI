@@ -110,6 +110,31 @@ export function usesLobsterPlanAuth(providerId: string, authType?: string): bool
   return authType === 'lobster_plan' || LOBSTER_PLAN_PROXY_PROVIDERS.has(canonicalizeDshProviderId(providerId));
 }
 
+const PI_AI_CATALOG_BACKED_PROVIDERS = new Set<string>([
+  ProviderName.OpenAI,
+  ProviderName.Anthropic,
+  ProviderName.DeepSeek,
+  ProviderName.Gemini,
+  ProviderName.Zhipu,
+  ProviderName.Moonshot,
+  ProviderName.Minimax,
+  ProviderName.Xai,
+  ProviderName.OpenRouter,
+  ProviderName.Copilot,
+  ProviderName.Xiaomi,
+  ProviderName.Nvidia,
+]);
+
+function isCatalogBackedDshProvider(
+  providerId: string,
+  catalogProvider: string | undefined,
+  isCatalogRouted: boolean,
+): boolean {
+  return isCatalogRouted
+    || Boolean(catalogProvider)
+    || PI_AI_CATALOG_BACKED_PROVIDERS.has(providerId);
+}
+
 const CONFIGURABLE_THINKING_KEYS: readonly ModelThinkingLevel[] = [
   ModelThinkingLevel.Minimal,
   ModelThinkingLevel.Low,
@@ -416,6 +441,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       && !usesProxy
       && catalogProvider,
     );
+    const isCatalogBacked = isCatalogBackedDshProvider(providerId, catalogProvider, isCatalogRouted);
 
     const api = isCatalogRouted
       ? undefined
@@ -535,9 +561,13 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           : thinkingConfig
             ? buildDshThinkingLevelMap(thinkingConfig)
             : undefined;
-        const thinkingLevelMap = m.thinkingLevelMap && Object.keys(m.thinkingLevelMap).length > 0
-          ? { ...(baseThinkingLevelMap ?? {}), ...m.thinkingLevelMap }
-          : baseThinkingLevelMap;
+        const thinkingLevelMap = reasoning
+          ? (
+              m.thinkingLevelMap && Object.keys(m.thinkingLevelMap).length > 0
+                ? { ...(baseThinkingLevelMap ?? {}), ...m.thinkingLevelMap }
+                : baseThinkingLevelMap
+            )
+          : undefined;
         const customParams = sanitizeModelCustomParams(m.customParams, runtimeProfile);
 
         const modelCompat: Record<string, unknown> = {
@@ -582,10 +612,10 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           ...(isLobsterPlanProvider && rawMaxTokens === undefined ? { maxTokensIsDefault: true } : {}),
           ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
           ...(nativeOutputLimit ? { nativeOutputLimit } : {}),
-          ...(!isCatalogRouted || m.supportsImage !== undefined
+          ...(!isCatalogBacked || m.supportsImage !== undefined || profileDef
             ? { input: supportsImage ? ['text', 'image'] : ['text'] }
             : {}),
-          ...(!isCatalogRouted || hasExplicitReasoning || profileDef
+          ...(!isCatalogBacked || hasExplicitReasoning || profileDef
             ? { reasoning }
             : {}),
           ...(thinkingLevelMap ? { thinkingLevelMap } : {}),

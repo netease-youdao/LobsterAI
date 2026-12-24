@@ -104,7 +104,7 @@ const keyfrom = readBuildKeyfrom();
 const isChannelBuild = isTruthyBuildEnv(BuildEnv.ChannelBuild);
 const silentOnDoubleClick = isChannelBuild && isTruthyBuildEnv(BuildEnv.SilentOnDoubleClick);
 
-for (const platformName of ['mac', 'win']) {
+for (const platformName of ['mac', 'win', 'linux']) {
   mergeExtraResources(platformName);
 }
 

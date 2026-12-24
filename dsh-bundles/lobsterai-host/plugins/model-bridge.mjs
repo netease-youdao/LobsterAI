@@ -24,8 +24,10 @@ import {
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { classifyStreamRejection, guardEmptyStopStream } from './empty-stop-guard.mjs';
 import { createGatewayRetryPolicy } from './gateway-retry.mjs';
+import { isHostIpcUrl } from './host-ipc-client.mjs';
 import {
   applyLobsterRequestHeaders,
+  buildBuiltinCatalogIndex,
   prepareLobsterRouteHeaders,
   canonicalizeProviderId,
   CONTEXT_WINDOW_EXCEEDED_CODE,
@@ -36,6 +38,7 @@ import {
   fitRequestMaxTokens,
   formatCatalogModelSummary,
   formatProviderProbeError,
+  hasExplicitModelThinkingLevels,
   hasVerifiedModelThinkingLevels,
   isProbeSuccessChunk,
   lookupBuiltinCatalogModel,
@@ -44,6 +47,7 @@ import {
   reconcileSessionWindowOverflowStream,
   resolveAuthorizedContextCeiling,
   resolveCatalogModelCompat,
+  resolveCatalogModelMetadataBatch,
   resolveCatalogProviderCandidates,
   resolveDefaultRequestMaxTokens,
   resolveEffectiveContextWindow,
@@ -63,7 +67,7 @@ export const inject = ['llm'];
 
 const NO_COST = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 const DEFAULT_CONTEXT_WINDOW = 200_000;
-const DEFAULT_MAX_TOKENS = 16_384;
+const DEFAULT_MAX_TOKENS = 32_768;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
 const CONNECTION_PROBE_TIMEOUT_MS = 30_000;
 const CONNECTION_PROBE_MAX_TOKENS = 64;
@@ -116,13 +120,18 @@ async function loadPiAiRuntime() {
         ? catalogModule.getBuiltinModels
         : undefined;
       const catalogProviders = new Map();
+      const builtinProviderIds = [];
       if (typeof catalogModule?.builtinProviders === 'function') {
         for (const provider of catalogModule.builtinProviders()) {
-          if (provider && typeof provider.id === 'string' && typeof provider.streamSimple === 'function') {
-            catalogProviders.set(provider.id, provider);
+          if (provider && typeof provider.id === 'string') {
+            builtinProviderIds.push(provider.id);
+            if (typeof provider.streamSimple === 'function') {
+              catalogProviders.set(provider.id, provider);
+            }
           }
         }
       }
+      const catalogIndex = buildBuiltinCatalogIndex(builtinProviderIds, getBuiltinModels);
       return {
         protocols: {
           'openai-completions': openAICompletionsApi,
@@ -135,6 +144,7 @@ async function loadPiAiRuntime() {
           : undefined,
         getBuiltinModels,
         catalogProviders,
+        catalogIndex,
       };
     })();
   }
@@ -223,9 +233,16 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
     const originalOnResponse = typeof effectiveOptions?.onResponse === 'function'
       ? effectiveOptions.onResponse
       : undefined;
+    const targetBaseUrl = effectiveModel?.baseUrl ?? spec.baseURL;
+    const ipcFetch = state?.hostIpcClient && isHostIpcUrl(targetBaseUrl)
+      ? state.hostIpcClient.fetch
+      : undefined;
+    const baseOptions = ipcFetch
+      ? { ...(effectiveOptions ?? {}), fetch: ipcFetch }
+      : effectiveOptions;
     const observedOptions = requestContext?.streamTelemetry
       ? {
-          ...(effectiveOptions ?? {}),
+          ...(baseOptions ?? {}),
           onLobsterStreamError: (code, type) => {
             requestContext.streamTelemetry.rejection = classifyStreamRejection(code, type);
           },
@@ -237,7 +254,7 @@ function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestConte
             return originalOnResponse?.(response, model);
           },
         }
-      : effectiveOptions;
+      : baseOptions;
     return dispatchProviderStream({
       method,
       spec,
@@ -443,6 +460,7 @@ function buildResolvedProfile(
       reusingCatalogProvider && catalogModel && !rawBaseURL && !hasExplicitModelBaseUrl,
     );
     const route = { provider, model: modelId };
+    const hasExplicitThinkingLevelMap = hasExplicitModelThinkingLevels(rawModel, reasoning);
     const compat = resolveModelCompat(
       modelApi,
       modelBaseUrl,
@@ -452,6 +470,7 @@ function buildResolvedProfile(
       catalogCompat,
       route,
       preserveCatalogCompat,
+      hasExplicitThinkingLevelMap,
     );
     const catalogExtras = extractCatalogModelExtras(catalogModel, route);
     const thinkingLevelMap = resolveModelThinkingLevelMap(rawModel, reasoning, catalogModel);
@@ -1071,6 +1090,11 @@ export function apply(ctx) {
     return { models };
   };
 
+  state.resolveCatalogModels = async (payload) => {
+    const { catalogIndex } = await loadPiAiRuntime();
+    return resolveCatalogModelMetadataBatch(catalogIndex, payload);
+  };
+
   state.testProviderConnection = async (payload, callerSignal) => {
     const body = payload && typeof payload === 'object' ? payload : {};
     const providerId = canonicalizeProviderId(String(body.provider || ''));
@@ -1193,11 +1217,13 @@ export function apply(ctx) {
     }
     state.syncProviders = null;
     state.listCatalogModels = null;
+    state.resolveCatalogModels = null;
     state.testProviderConnection = null;
     state.getProviderAuth = null;
     state.workbenchModelSource = null;
     state.resolveSessionModelWindow = null;
     state.pluginsReady.modelBridge = false;
+    state.hostIpcClient?.close();
   }, 'lobster-model-bridge cleanup');
 
   state.pluginsReady.modelBridge = true;

@@ -9,6 +9,7 @@ export interface ArtifactDocumentToolbarModelInput {
   hasCodeControls: boolean;
   hasZoomControls: boolean;
   canOpenFileList: boolean;
+  hasDarklineActions?: boolean;
 }
 
 export interface ArtifactDocumentToolbarModel {
@@ -165,6 +166,7 @@ export function resolveArtifactDocumentToolbarModel({
   hasCodeControls,
   hasZoomControls,
   canOpenFileList,
+  hasDarklineActions = false,
 }: ArtifactDocumentToolbarModelInput): ArtifactDocumentToolbarModel {
   const isLocalFile = Boolean(
     artifact.filePath && artifact.type !== ArtifactTypeValue.LocalService,
@@ -181,7 +183,7 @@ export function resolveArtifactDocumentToolbarModel({
     showRefreshInMenu,
     showRevealInFolderInMenu,
     hasMenuActions,
-    showMoreMenu: hasMenuActions || Boolean(hasZoomControls),
+    showMoreMenu: hasMenuActions || Boolean(hasZoomControls) || hasDarklineActions,
     showFileListButton: Boolean(canOpenFileList),
   };
 }

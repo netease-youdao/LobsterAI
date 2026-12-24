@@ -53,6 +53,28 @@ test('a custom provider choice stays custom even when a same-ID plan model is av
   expect(captureExpertModelSelection(state)).toEqual({ model: toOpenClawModelRef(custom), thinkingLevel: '' });
 });
 
+test('resolves thinking level for a custom model carrying verified thinkingLevelMap', () => {
+  const customReasoning: Model = {
+    id: 'claude-sonnet-4-6',
+    name: 'Claude Sonnet 4.6',
+    providerKey: 'custom_0',
+    supportsThinking: true,
+    thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+    thinkingConfig: {
+      defaultLevel: ModelThinkingLevel.High,
+      options: [
+        { level: ModelThinkingLevel.Low, openclawLevel: 'low' },
+        { level: ModelThinkingLevel.High, openclawLevel: 'high' },
+        { level: ModelThinkingLevel.Max, openclawLevel: 'xhigh' },
+      ],
+    },
+  };
+  const state = snapshot(customReasoning);
+  state.agent.agents[0].thinkingLevel = ModelThinkingLevel.Max;
+  const home = resolveNewTaskModelSelection(state.model, AgentId.Main, state.agent.agents[0]);
+  expect(home.thinkingLevel).toBe(ModelThinkingLevel.Max);
+});
+
 test.each([
   [ModelPresetId.Balanced, 'yd-fast'],
   [ModelPresetId.Ultimate, 'yd-ultra'],

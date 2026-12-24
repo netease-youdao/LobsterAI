@@ -77,7 +77,6 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
-import { BrowserCredentialMcpServer, BrowserCredentialTimeout } from '../shared/browserCredentials/constants';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -90,8 +89,6 @@ import {
   type AgentBrowserHostSetViewRequest,
   type AgentBrowserHostState,
   type AgentBrowserHostZoomRequest,
-  AgentBrowserMcpBindingEnv,
-  AgentBrowserMcpServerName,
   AgentBrowserPartition,
   AgentBrowserZoom,
   BrowserDisplayMode,
@@ -177,6 +174,7 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshHostIpc,
+  DshHostIpcRoutePrefix,
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
@@ -256,12 +254,14 @@ import {
 import { OwnershipIpc } from '../shared/ownership/constants';
 import type { PptCoverRequest } from '../shared/pptCreation/cover';
 import {
+  buildThinkingConfigFromLevelMap,
   canonicalizeDshProviderId,
   ModelDiscoveryErrorCode,
   ModelRuntimeProfile,
   OpenClawProviderId,
   parseModelThinkingLevel,
   ProviderName,
+  ProviderRegistry,
 } from '../shared/providers';
 import {
   isManualContextWindowSession,
@@ -390,6 +390,7 @@ import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEd
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
 import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import { registerDarklineHandlers } from './ipcHandlers/darkline';
 import {
   createRestoreProgressWindowController,
   registerDataMigrationHandlers,
@@ -506,11 +507,6 @@ import {
 } from './libs/clientBannerRequest';
 import { resolveAndPersistCloudSyncDefaultPolicy } from './libs/cloudSyncDefaultPolicy';
 import {
-  getCopilotLoopbackPort,
-  startCopilotLoopbackProxy,
-  stopCopilotLoopbackProxy,
-} from './libs/copilotLoopbackProxy';
-import {
   clearCopilotTokenState,
   initCopilotTokenManager,
   refreshCopilotTokenNow,
@@ -536,15 +532,14 @@ import {
 } from './libs/coworkTempJanitor';
 import { CoworkTurnUsageService, type NativeTurnRuns } from './libs/coworkTurnUsage';
 import {
-  getElectronNodeRuntimePath,
-} from './libs/coworkUtil';
-import {
   checkCoworkWorkingDirectory,
   type CoworkWorkingDirectoryCheck,
   CoworkWorkingDirectoryIssue,
   type CoworkWorkingDirectoryProblem,
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
+import { DarklineManager } from './libs/darkline/darklineManager';
+import { openDarklineViewer } from './libs/darkline/darklineViewer';
 import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
 import { isDecisionModelActive } from './libs/decisionModelConfig';
@@ -571,6 +566,8 @@ import {
   runPreBootLegacyOpenClawMigration,
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
+import { createDshBrowserToolProvider } from './libs/dsh/dshBrowserToolProvider';
+import { createDshDarklineToolProvider } from './libs/dsh/dshDarklineTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
 import {
   createDshDeliverFileProvider,
@@ -611,6 +608,11 @@ import { ExternalBrowserHost } from './libs/externalBrowserHost';
 import { refreshFakeIpNetworkState } from './libs/fakeIpNetwork';
 import { fitImageBytesForModel } from './libs/fitImageForModel';
 import { isFixedWatermarkErase, watermarkEraseSource } from './libs/fixedImageWatermark';
+import {
+  getActiveHostIpcEndpoint,
+  getHostIpcServer,
+  stopActiveHostIpcServer,
+} from './libs/hostIpcServer';
 import { renderHtmlFilesOffscreen } from './libs/htmlOffscreenRenderer';
 import {
   createOfficePreviewSession,
@@ -655,9 +657,6 @@ import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { shouldRejectNativeLibraryThumbnail } from './libs/libraryThumbnailValidation';
 import { configureLlmUsageContextResolver, configureUsageTitleReporter, getMediaUsageContext, registerLlmUsageContext, reportUsageSessionTitle } from './libs/llmUsageContext';
-import {
-  resolveLobsterBrowserMcpStdioLaunch,
-} from './libs/lobsterBrowserMcpServer';
 import { createScreenScaleThumbnail, LocalImageThumbnails } from './libs/localImageThumbnails';
 import { exportLogsZip } from './libs/logExport';
 import { getLogExportEntries } from './libs/logExportEntries';
@@ -671,6 +670,7 @@ import {
 import { installMainWindowZoom, MAC_TRAFFIC_LIGHT_POSITION, scaleRendererCoordinates } from './libs/mainWindowZoom';
 import { formatPersistedImageLink, inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
 import { mediaConfirmationQuote } from './libs/mediaConfirmationRequests';
+import { mediaCreditErrorMessage } from './libs/mediaCreditError';
 import { MediaDownloadCoordinator } from './libs/mediaDownloadCoordinator';
 import { formatMediaLayerLines } from './libs/mediaLayers';
 import { compactMediaDetails, compactMessageMetadataMedia, mediaSourceKey } from './libs/mediaMetadataCompaction';
@@ -692,10 +692,10 @@ import { MobileRemoteAccountFence, waitForCoworkAccount } from './libs/mobileRem
 import { buildMobileRemoteBridge } from './libs/mobileRemoteControl';
 import { resumeMobileRemoteOnWake } from './libs/mobileRemoteStartup';
 import {
-  getModelAuthProxyPort,
+  configureModelAuthGateway,
   getModelAuthProxyTraceStats,
   getModelAuthProxyUrl,
-  startModelAuthProxy,
+  handleModelAuthGatewayRequest,
   stopModelAuthProxy,
 } from './libs/modelAuthProxy';
 import { modelContextWindowOwnerKey, registerModelContextWindowIpc, rememberedContextWindow } from './libs/modelContextWindows';
@@ -716,7 +716,6 @@ import {
   resolveCoworkSessionIdByOpenClawSessionKey,
   resolveSubagentRequesterCoworkSessionId,
 } from './libs/openclawLocalSessionResolver';
-import { OPENCLAW_LOOPBACK_STATE_FILE, OpenClawLoopbackService, OpenClawLoopbackState } from './libs/openclawLoopbackState';
 import {
   ensureDefaultIdentity,
   readBootstrapFile,
@@ -2420,6 +2419,7 @@ let imCommandModelBridge: {
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
+let darklineManager: DarklineManager | null = null;
 let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
@@ -2546,6 +2546,7 @@ const getDshBootstrap = (): DshBootstrap => {
   if (!dshBootstrap) {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
+    darklineManager ??= new DarklineManager();
     dshBootstrap = new DshBootstrap({
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
@@ -2559,6 +2560,14 @@ const getDshBootstrap = (): DshBootstrap => {
           session: id => canViewCoworkSession(id) ? getCoworkStore().getSession(id, 0) : null,
           turnSignal: id => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(id),
           execute: (request, sessionId) => getAgentBrowserHost().handleToolRequest(request, sessionId),
+        }),
+        createDshBrowserToolProvider({
+          execute: request => {
+            const browser = getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
+              ? getExternalBrowserHost()
+              : getAgentBrowserHost();
+            return browser.handleToolRequest(request);
+          },
         }),
         createDshOfficeToolProvider(officeEditing),
         neteaseMailDesktop.host,
@@ -2593,6 +2602,7 @@ const getDshBootstrap = (): DshBootstrap => {
           getConfig: () => readDecisionModelConfig(getStore()),
           fetch: (url, init) => session.defaultSession.fetch(url, init),
         }),
+        createDshDarklineToolProvider(darklineManager),
         createDshHtmlRenderProvider({
           resolveAllowedRoots: ({ coworkSessionId, agentId }) => {
             const roots: string[] = [];
@@ -2628,6 +2638,7 @@ const getDshBootstrap = (): DshBootstrap => {
       webSearchHandler: ({ query, maxResults, signal }) => (
         getWebSearchHost().search({ query, maxResults }, signal)
       ),
+      hostIpcServer: getHostIpcServer(),
       userDataDir,
       db: getStore().getDatabase(),
       skillsDir: path.join(userDataDir, 'SKILLs'),
@@ -2815,9 +2826,27 @@ const getDshBootstrap = (): DshBootstrap => {
           ? getServerModelMetadata(selection.model)
           : undefined;
         const contextWindowMeta = serverMeta ?? presetServerMeta;
+        const configuredProviderModel = serverMeta
+          ? undefined
+          : (() => {
+            for (const providerCfg of resolveAllEnabledProviderConfigs()) {
+              if (canonicalizeDshProviderId(providerCfg.providerName) !== selection.provider) continue;
+              const matched = providerCfg.models.find(m => m.id === selection.model);
+              if (matched) return matched;
+            }
+            return undefined;
+          })();
+        const customThinkingConfig = configuredProviderModel?.supportsThinking
+          ? buildThinkingConfigFromLevelMap(configuredProviderModel.thinkingLevelMap)
+          : undefined;
         const reasoningEffort = resolveEffectiveDshReasoningEffort({
           providerId: selection.provider,
-          modelMetadata: serverMeta,
+          modelMetadata: serverMeta ?? (configuredProviderModel
+            ? {
+                supportsThinking: configuredProviderModel.supportsThinking,
+                ...(customThinkingConfig ? { thinkingConfig: customThinkingConfig } : {}),
+              }
+            : undefined),
           overrideThinkingLevel: thinkingLevelOverride,
           sessionThinkingLevel: session?.thinkingLevel,
           agentThinkingLevel: effectiveAgentThinkingLevel,
@@ -2837,14 +2866,9 @@ const getDshBootstrap = (): DshBootstrap => {
 
         const configuredSupportsImage = typeof serverMeta?.supportsImage === 'boolean'
           ? serverMeta.supportsImage
-          : (() => {
-            for (const providerCfg of resolveAllEnabledProviderConfigs()) {
-              if (canonicalizeDshProviderId(providerCfg.providerName) !== selection.provider) continue;
-              const matched = providerCfg.models.find(m => m.id === selection.model);
-              if (typeof matched?.supportsImage === 'boolean') return matched.supportsImage;
-            }
-            return undefined;
-          })();
+          : typeof configuredProviderModel?.supportsImage === 'boolean'
+            ? configuredProviderModel.supportsImage
+            : undefined;
 
         return {
           provider: selection.provider,
@@ -2949,19 +2973,6 @@ const getDshBootstrap = (): DshBootstrap => {
   return dshBootstrap;
 };
 
-let openClawLoopbackState: OpenClawLoopbackState | null = null;
-const getOpenClawLoopbackState = (): OpenClawLoopbackState => {
-  if (!openClawLoopbackState) {
-    openClawLoopbackState = new OpenClawLoopbackState(
-      path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME, OPENCLAW_LOOPBACK_STATE_FILE),
-      app.getVersion(),
-    );
-  }
-  return openClawLoopbackState;
-};
-
-let browserBridgeGeneration = crypto.randomUUID();
-const currentBrowserBridgeBinding = (): string => `${browserBridgeGeneration}:${getBrowserWebAccessConfig().displayMode}`;
 const getBrowserAccountScope = (): string => payloadHash([normalizePublicationRoute(getServerApiBaseUrl()), getCoworkStore().remoteCreationOwner()]);
 
 const getBrowserCredentialService = (): BrowserCredentialService => {
@@ -3098,8 +3109,8 @@ const getMainLogReporter = (): MainLogReporter => {
 const dshUsageTelemetry = new DshUsageTelemetry({
   getReporter: getMainLogReporter,
   getProxyBaseUrl: () => {
-    const port = getModelAuthProxyPort();
-    return port ? `http://127.0.0.1:${port}/v1` : null;
+    const baseUrl = getModelAuthProxyUrl();
+    return baseUrl ? `${baseUrl}/v1` : null;
   },
 });
 
@@ -3400,12 +3411,25 @@ const syncOpenClawConfig = async (options: {
         }
         const modelList = providers[providerId].models!;
         if (!modelList.some(existing => existing.id === selection.sessionModelId)) {
+          const isExplicitImage = model.capabilityOverrides?.image !== undefined
+            || model.supportsImage === true
+            || ProviderRegistry.getProviderModelSupportsImage(provider.providerName, model.id) !== undefined;
+          const isExplicitThinking = model.capabilityOverrides?.thinking !== undefined
+            || model.supportsThinking === true
+            || ProviderRegistry.getProviderModelSupportsThinking(provider.providerName, model.id) !== undefined;
           modelList.push({
             id: selection.sessionModelId,
             name: model.name || selection.sessionModelId,
-            supportsImage: model.supportsImage,
-            supportsThinking: model.supportsThinking,
-            reasoning: Boolean(model.supportsThinking),
+            ...(isExplicitImage ? { supportsImage: model.supportsImage } : {}),
+            ...(isExplicitThinking
+              ? {
+                  supportsThinking: model.supportsThinking,
+                  reasoning: Boolean(model.supportsThinking),
+                }
+              : {}),
+            ...(model.supportsThinking && model.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0
+              ? { thinkingLevelMap: model.thinkingLevelMap }
+              : {}),
             contextWindow: model.contextWindow,
             maxTokens: model.maxTokens,
             ...(model.customParams && Object.keys(model.customParams).length > 0
@@ -3416,9 +3440,8 @@ const syncOpenClawConfig = async (options: {
       }
     }
 
-    const proxyPort = getModelAuthProxyPort();
-    const proxyUrl = proxyPort ? `http://127.0.0.1:${proxyPort}` : null;
-    const proxySecret = getOpenClawLoopbackState().proxyToken;
+    const proxyUrl = getModelAuthProxyUrl();
+    const proxySecret = getActiveHostIpcEndpoint()?.secret ?? '';
 
     // Attach LobsterAI Plan server models under lobsterai-server if signed in.
     const serverModels = getAllServerModelMetadata();
@@ -3484,30 +3507,9 @@ const syncOpenClawConfig = async (options: {
           ...(srv.connectionTimeoutMs ? { connectionTimeoutMs: srv.connectionTimeoutMs } : {}),
         });
       }
-      const generatedDir = path.join(app.getPath("userData"), "dsh-generated-mcp");
-      fs.mkdirSync(generatedDir, { recursive: true });
-      const browserBridgeUrl = getMcpRuntime().getBrowserCallbackUrl();
-      if (browserBridgeUrl) {
-        const browserLaunch = resolveLobsterBrowserMcpStdioLaunch(generatedDir, {
-          electronNodeRuntimePath: getElectronNodeRuntimePath(),
-          bridgeUrl: browserBridgeUrl,
-          bridgeSecret: getMcpRuntime().getBridgeSecret(),
-        });
-        if (browserLaunch) {
-          mcpServers.push({
-            id: AgentBrowserMcpServerName,
-            name: AgentBrowserMcpServerName,
-            enabled: true,
-            transportType: "stdio",
-            requestTimeoutMs: BrowserCredentialTimeout.McpRequest,
-            command: browserLaunch.command,
-            args: [...browserLaunch.args, BrowserCredentialMcpServer.WithoutCredentialsArgument],
-            env: { ...browserLaunch.env, [AgentBrowserMcpBindingEnv]: currentBrowserBridgeBinding() },
-          });
-        }
-      }
-      // Office editors (Word/Excel/PPT) are exposed via native DSH HostToolProvider
-      // (`createDshOfficeToolProvider`) instead of three separate stdio child processes.
+      // Managed browser (`createDshBrowserToolProvider`) and Office editors
+      // (`createDshOfficeToolProvider`) are exposed via native DSH HostToolProvider
+      // over Host IPC instead of separate stdio child processes.
     } catch (mcpErr) {
       console.warn("[DSH] Failed to collect MCP servers during config sync:", mcpErr);
     }
@@ -3633,6 +3635,7 @@ const syncOpenClawConfig = async (options: {
         webFetchEnabled: true,
         browserSearchEnabled: true,
         blockedHostnames,
+        remoteBrowserInApp: getBrowserWebAccessConfig().displayMode !== BrowserDisplayMode.External,
       },
       agents,
       imInstances,
@@ -4179,9 +4182,7 @@ const getMcpRuntime = (): McpRuntime => {
       getMailToken: id => dshBootstrap?.mcpOAuthManager.getToken(id) ?? null,
       getStore,
       syncOpenClawConfig,
-      bridgeSecret: getOpenClawLoopbackState().mcpBridgeSecret,
-      getBridgePreferredPort: () => getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.McpBridge),
-      onBridgePortBound: port => getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.McpBridge, port),
+      hostIpcServer: getHostIpcServer(),
       onAskUserRequested: (sessionId, request) => {
         getDesktopNotificationManager().handlePermissionRequest(sessionId, request);
       },
@@ -4196,22 +4197,11 @@ const getMcpRuntime = (): McpRuntime => {
 const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
-  runtime.setBrowserToolHandler(request => {
-    if (request.desktopBinding !== undefined && request.desktopBinding !== currentBrowserBridgeBinding()) {
-      throw new Error(t('authAccountChanged'));
-    }
-    const browser = getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
-      ? getExternalBrowserHost() : getAgentBrowserHost();
-    return browser.handleToolRequest(request);
-  });
   // Clean up any stale legacy web-search bridge file left behind by older installs.
   try {
     fs.rmSync(path.join(app.getPath('userData'), 'web-search-bridge.json'), { force: true });
   } catch {
     // Best-effort cleanup only.
-  }
-  for (const editor of officeEditing.editors) {
-    runtime.setEditorToolHandler(editor.id, editor.editorName, request => officeEditing.callTool(editor.id, request.tool, request.args));
   }
 };
 
@@ -6793,7 +6783,6 @@ if (!gotTheLock) {
     let resumeScheduler = false;
     const fence = (preserveCompanionLogin = false) => {
       ownershipClaimProbe.reset();
-      browserBridgeGeneration = crypto.randomUUID();
       desktopCompanionManager?.resetForAccountChange(preserveCompanionLogin);
       browserCredentialApprovalService?.clearAllGrants();
       browserCredentialService = null;
@@ -8306,12 +8295,13 @@ if (!gotTheLock) {
           details: { status: 'failed', warnings: ['MEDIA_SUBSCRIPTION_REQUIRED'] },
         };
       }
-      if (body.code === 40204) {
-        console.warn('[MediaGeneration] server rejected generate request because quota was exhausted.');
+      const creditError = mediaCreditErrorMessage(body);
+      if (creditError) {
+        console.warn('[MediaGeneration] Server rejected generation due to insufficient credits.');
         return {
-          content: [{ type: 'text', text: 'Media generation quota exhausted for this period. Please wait for quota reset or upgrade your plan.' }],
+          content: [{ type: 'text', text: creditError }],
           isError: true,
-          details: { status: 'failed', warnings: ['MEDIA_QUOTA_EXHAUSTED'] },
+          details: { status: MediaTaskStatus.Failed, warnings: ['MEDIA_QUOTA_EXHAUSTED'] },
         };
       }
       if (body.code !== 0) {
@@ -8930,7 +8920,7 @@ if (!gotTheLock) {
           getMediaTaskStore().saveIntent({ ...intent, rejected: true });
           mediaUsage.reject(intent.toolCallId, body.code,
             mediaServerFailureFields(body.code, Boolean(resolveEnterpriseQuotaError(body.code, body.message))));
-          emitMediaTaskMessage(intent.sessionId, body.message || t('mediaGenerationRecoveryFailed'));
+          emitMediaTaskMessage(intent.sessionId, mediaCreditErrorMessage(body) || body.message || t('mediaGenerationRecoveryFailed'));
         }
       } catch (error) { console.debug('[MediaGeneration] Intent recovery deferred:', error); }
     }
@@ -11324,7 +11314,6 @@ if (!gotTheLock) {
 
   registerDecisionModelHandlers({
     getStore: () => getStore(),
-    setDecisionToolHandler: handler => getMcpRuntime().setDecisionToolHandler(handler),
     syncOpenClawConfig,
   });
 
@@ -11352,6 +11341,13 @@ if (!gotTheLock) {
           message: error instanceof Error ? error.message : String(error),
         };
       }
+    },
+    resolveCatalogModels: async (params) => {
+      const manager = getDshBootstrap().hostManager;
+      if (!manager.isReady()) {
+        return {};
+      }
+      return manager.resolveCatalogModels(params);
     },
     testCatalogConnection: async (request) => {
       const manager = getDshBootstrap().hostManager;
@@ -13294,7 +13290,7 @@ if (!gotTheLock) {
     },
     syncOpenClawConfig,
     generateAgentDraft: (request, options) => generateAgentDraft(request, {
-      getProxyToken: () => getOpenClawLoopbackState().proxyToken,
+      getProxyToken: () => getActiveHostIpcEndpoint()?.secret ?? null,
       getProxyBaseUrl: getModelAuthProxyUrl,
       resolvePreset: (presetId, signal) => modelPresetClient.resolve(crypto.randomUUID(), presetId, false, signal),
       signal: options?.signal,
@@ -15999,6 +15995,13 @@ if (!gotTheLock) {
     capture: captureLibraryFileAccess,
     getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
   });
+  darklineManager ??= new DarklineManager();
+  registerDarklineHandlers({
+    manager: darklineManager,
+    getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
+    getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
+    openWebViewer: openDarklineViewer,
+  });
   const wordPanel = registerWordPanelHandlers({
     getWindow: () => mainWindow, capture: captureLibraryFileAccess, preload: path.join(__dirname, 'wordPanelPreload.js'),
     pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
@@ -17041,17 +17044,18 @@ if (!gotTheLock) {
     const stopFailure = await dshStopped;
     if (stopFailure && options.requireGatewayStopped) throw stopFailure.error;
 
-    currentAppCleanupStep = 'copilot-loopback-proxy';
-    await stopCopilotLoopbackProxy().catch(error => {
-      console.error('Failed to stop Copilot loopback proxy:', error);
-    });
-
     currentAppCleanupStep = 'html-preview-server';
     await stopHtmlPreviewServer().catch(error => {
       console.error('[HtmlPreviewServer] Failed to stop:', error);
     });
 
+    await mcpRuntime?.stopAskUserServer().catch(error => {
+      console.error('[AskUser] Failed to stop:', error);
+    });
     stopModelAuthProxy();
+    await stopActiveHostIpcServer().catch(error => {
+      console.error('[HostIpcServer] Failed to stop:', error);
+    });
 
     // Stop the cron job polling
     currentAppCleanupStep = 'cron-and-store';
@@ -17505,11 +17509,14 @@ if (!gotTheLock) {
         });
     }
 
-    // Start the unified model auth proxy before DSH starts so LobsterAI Plan,
-    // Copilot, Codex OAuth, and xAI OAuth route through loopback `/v1/<provider>`.
+    // Start the unified main-process IPC server (Named Pipe / Unix Domain Socket)
+    // and mount the model auth gateway at `/llm/*` (zero TCP ports).
     profiler.mark('modelAuthProxy');
     try {
-      const tokenProxy = await startModelAuthProxy({
+      const hostIpc = getHostIpcServer();
+      hostIpc.registerRoute(DshHostIpcRoutePrefix.Llm, handleModelAuthGatewayRequest);
+      const ipcEndpoint = await hostIpc.start();
+      configureModelAuthGateway({
         getAuthTokens: () => remoteCredentialsAllowed ? getAuthTokens() : null,
         refreshToken: reason => authSessionManager.refresh(reason),
         getServerBaseUrl: getServerApiBaseUrl,
@@ -17535,13 +17542,11 @@ if (!gotTheLock) {
             source: EnterpriseMembershipRevocationSource.LlmSse,
           });
         },
-        preferredPort: getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.TokenProxy),
-        getInboundAuthToken: () => getOpenClawLoopbackState().proxyToken,
+        getInboundAuthToken: () => ipcEndpoint.secret,
       });
-      getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.TokenProxy, tokenProxy.port);
-      console.log('[Main] Model auth proxy started');
+      console.log('[Main] Model auth gateway mounted on Host IPC');
     } catch (err) {
-      console.warn('[Main] Model auth proxy failed to start (non-fatal):', err);
+      console.warn('[Main] Model auth gateway failed to start (non-fatal):', err);
     }
     profiler.measure('modelAuthProxy');
 
@@ -17665,19 +17670,6 @@ if (!gotTheLock) {
     const proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
       console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
     });
-
-    profiler.mark('copilotLoopbackProxy');
-    // A stable port keeps the Copilot baseUrl rendered into provider sync consistent.
-    await startCopilotLoopbackProxy({
-      authToken: getOpenClawLoopbackState().proxyToken,
-      preferredPort: getOpenClawLoopbackState().getPreferredPort(OpenClawLoopbackService.CopilotProxy),
-    }).then(() => {
-      const copilotProxyPort = getCopilotLoopbackPort();
-      if (copilotProxyPort) getOpenClawLoopbackState().rememberPort(OpenClawLoopbackService.CopilotProxy, copilotProxyPort);
-    }).catch(error => {
-      console.error('Failed to start Copilot loopback proxy:', error);
-    });
-    profiler.measure('copilotLoopbackProxy');
 
     const runAgentModelMigration = () => {
       const defaultAgentModelRef = resolveDefaultAgentModelRef();
@@ -17823,7 +17815,7 @@ if (!gotTheLock) {
         languageClient: desktopLanguageClient,
         beforeSpeech: () => messageSpeechController?.stop(),
         quickAnswer: new CompanionQuickAnswerService({ getSessionKey: getAuthSessionKey,
-          getProxyToken: () => getOpenClawLoopbackState().proxyToken,
+          getProxyToken: () => getActiveHostIpcEndpoint()?.secret ?? null,
           getProxyBaseUrl: getModelAuthProxyUrl,
           resolvePreset: (presetId, signal) => modelPresetClient.resolve(crypto.randomUUID(), presetId, false, signal),
           reportAnalytics: event => getMainLogReporter().report(event) }),

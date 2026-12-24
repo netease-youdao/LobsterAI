@@ -25,11 +25,13 @@ import {
 } from '../../shared/providers/modelRuntimeProfiles';
 import {
   type ModelThinkingConfig,
+  type ModelThinkingLevelMap,
   parseModelThinkingConfig,
+  sanitizeModelThinkingLevelMap,
 } from '../../shared/providers/modelThinking';
 import type { SqliteStore } from '../sqliteStore';
 import { readOpenAICodexAuthFile } from './openaiCodexAuth';
-import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
+import { getOpenClawTokenProxyPort, isModelGatewayConfigured } from './openclawTokenProxy';
 import { hasXaiOAuthCredential } from './xaiAuth';
 
 type AnthropicApiFormat = 'anthropic' | 'openai';
@@ -70,6 +72,7 @@ type ProviderModelConfig = {
   supportsImage?: boolean;
   supportsVideo?: boolean;
   supportsThinking?: boolean;
+  thinkingLevelMap?: ModelThinkingLevelMap;
   contextWindow?: number;
   maxTokens?: number;
   customParams?: Record<string, unknown>;
@@ -82,6 +85,7 @@ type ProviderModelInputConfig = {
   supportsImage?: boolean;
   supportsVideo?: boolean;
   supportsThinking?: boolean;
+  thinkingLevelMap?: ModelThinkingLevelMap;
   contextWindow?: number;
   maxTokens?: number;
   customParams?: Record<string, unknown>;
@@ -507,8 +511,12 @@ function normalizeProviderModels(providerName: string, models?: ProviderModelInp
         model.id,
         model.maxTokens,
       );
+      const { thinkingLevelMap: rawThinkingLevelMap, ...restModel } = model;
+      const thinkingLevelMap = supportsThinking
+        ? sanitizeModelThinkingLevelMap(rawThinkingLevelMap)
+        : undefined;
       return {
-        ...model,
+        ...restModel,
         name: model.name || model.id,
         supportsImage: ProviderRegistry.resolveModelSupportsImage(
           providerName,
@@ -518,6 +526,7 @@ function normalizeProviderModels(providerName: string, models?: ProviderModelInp
         ),
         ...(supportsVideo ? { supportsVideo } : {}),
         ...(supportsThinking ? { supportsThinking } : {}),
+        ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(maxTokens !== undefined ? { maxTokens } : {}),
       };
@@ -899,7 +908,7 @@ export function resolveAllProviderApiKeys(): Record<string, string> {
 
   // lobsterai-server token is now managed by the token proxy
   // (openclawTokenProxy.ts) — no longer injected as an env var.
-  const shouldInjectServerToken = !getOpenClawTokenProxyPort();
+  const shouldInjectServerToken = !getOpenClawTokenProxyPort() && !isModelGatewayConfigured();
   if (shouldInjectServerToken) {
     const tokens = authTokensGetter?.();
     const serverBaseUrl = serverBaseUrlGetter?.();

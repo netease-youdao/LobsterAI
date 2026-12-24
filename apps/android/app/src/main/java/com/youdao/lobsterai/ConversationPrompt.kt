@@ -33,6 +33,7 @@ internal fun ConversationPrompt(
     collapseLabel: String? = null,
     stacked: Boolean = false,
     headerTint: Color? = null,
+    notice: String? = null,
     header: (@Composable () -> Unit)? = null,
     stepper: @Composable (() -> Unit)? = null,
     reply: @Composable (() -> Unit)? = null,
@@ -74,6 +75,12 @@ internal fun ConversationPrompt(
                                     LobsterIcon(LobsterIconName.Close, 23.dp, contentDescription = L10n.source("稍后"),
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                            }
+                            notice?.let {
+                                Text(it, Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
+                                    RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 8.dp),
+                                    style = LobsterTypography.SecondaryBody.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             stepper?.invoke()
                             Column(Modifier.weight(1f, fill = false).heightIn(max = bodyLimit).fillMaxWidth().verticalScroll(rememberScrollState()),

@@ -152,12 +152,13 @@ export function dismissCompanionPanelOnBlur(win: BrowserWindow, dismiss: () => v
 
 /** Companion surfaces are transparent, frameless, always-on-top windows. */
 export function createCompanionWindow(env: CompanionWindowEnvironment, options: CompanionWindowOptions): BrowserWindow {
+  const isMac = process.platform === 'darwin';
   const isSelection = options.surface === DesktopCompanionSurface.Selection;
   const isScreenshot = options.surface === DesktopCompanionSurface.Screenshot;
   const isMenu = options.surface === DesktopCompanionSurface.Menu;
   const win = new BrowserWindow({
     ...options.bounds,
-    title: env.title,
+    title: isMac ? '' : env.title,
     show: false,
     frame: false,
     transparent: true,
@@ -177,7 +178,8 @@ export function createCompanionWindow(env: CompanionWindowEnvironment, options: 
     ...(process.platform === 'win32' ? { type: 'toolbar' as const } : {}),
     // macOS shows only panel windows over another app's full-screen Space, so a task card needs it too.
     // Its occlusion `hide` events (app switch, Space change) leave the window visible; handlers check isVisible().
-    ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
+    // Hide companion panels from Mission Control / App Exposé as well.
+    ...(isMac ? { type: 'panel' as const, hiddenInMissionControl: true } : {}),
     webPreferences: {
       preload: env.preloadPath,
       nodeIntegration: false,
@@ -195,6 +197,12 @@ export function createCompanionWindow(env: CompanionWindowEnvironment, options: 
     },
   });
   win.setMenu(null);
+  if (isMac) {
+    // Keep companion panels out of macOS's Window menu and Dock right-click window list,
+    // and prevent document.title updates from restoring a native window title there.
+    win.excludedFromShownWindowsMenu = true;
+    win.on('page-title-updated', event => event.preventDefault());
+  }
   if (process.platform === 'win32' && (isScreenshot || options.surface === DesktopCompanionSurface.Mascot)) {
     // Windows clamps initial bounds to the work area (affecting full-screen screenshots) and may
     // scale frameless windows by the primary display's DPI when created on a secondary monitor.

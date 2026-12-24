@@ -5301,6 +5301,33 @@ struct RemoteQuestion: Codable, Equatable, Identifiable {
     }
 }
 
+enum RemoteQuestionResponseState: Equatable {
+    case ready, expired, desktopOnly, phoneOffline, desktopOffline, syncing, unsupported, verifying, stopping
+
+    static func resolve(
+        question: RemoteQuestion, now: Date, networkAvailable: Bool,
+        controlReady: Bool, currentRunId: String?, device: RemoteDesktopDevice?,
+        serverSupportsAnswers: Bool?, hasPendingAnswer: Bool, isSubmittingCommand: Bool
+    ) -> Self {
+        // A submitted answer may still win after the deadline. Never invite a second response.
+        if hasPendingAnswer || question.resolution.phase == .submitting || question.resolution.phase == .unknown {
+            return .verifying
+        }
+        guard let deadline = RemoteCommandDate.date(question.expiresAt) else { return .unsupported }
+        if now >= deadline { return .expired }
+        if question.requiresLocalAction || !question.remoteAllowed { return .desktopOnly }
+        if !networkAvailable { return .phoneOffline }
+        if device?.isOnline == false { return .desktopOffline }
+        guard controlReady, let device, let serverSupportsAnswers,
+              question.runId == currentRunId, !isSubmittingCommand else { return .syncing }
+        guard serverSupportsAnswers, device.isReadyForControl,
+              device.capabilities.contains("question_response_v1"),
+              question.status == "pending", question.resolution.phase == .idle,
+              question.isValidForRemoteResponse else { return .unsupported }
+        return .ready
+    }
+}
+
 struct RemoteQuestionPage: Decodable, Equatable {
     let items: [RemoteQuestion]
     let nextCursor: String?

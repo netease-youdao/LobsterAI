@@ -9,6 +9,7 @@ import {
 import {
   buildModelDiscoveryUrls,
   discoverProviderModels,
+  enrichDiscoveredModelsWithCatalog,
   MAX_MODEL_DISCOVERY_RESPONSE_BYTES,
   normalizeDiscoveryApiKey,
   parseGeminiListing,
@@ -445,5 +446,116 @@ describe('discoverProviderModels', () => {
       { fetch: async () => jsonResponse({ items: [] }) },
     );
     expect(badFormatRes).toMatchObject({ ok: false, code: ModelDiscoveryErrorCode.InvalidFormat });
+  });
+
+  test('parses Anthropic nested capabilities, vLLM max_model_len, OpenRouter modality, string ints, and Gemini thinking', () => {
+    const openAiAnthropic = parseOpenAIOrAnthropicListing({
+      data: [
+        {
+          id: 'claude-opus-4-6',
+          display_name: 'Claude Opus 4.6',
+          max_input_tokens: '1000000',
+          max_tokens: '128000',
+          capabilities: {
+            image_input: { supported: true },
+            thinking: { supported: true },
+          },
+        },
+        {
+          id: 'local-vllm-vl',
+          max_model_len: 131_072,
+          supports_vision: true,
+          supports_thinking: true,
+        },
+        {
+          id: 'openrouter/vision-model',
+          architecture: { modality: 'text+image->text' },
+          top_provider: { max_output_tokens: 32_768 },
+        },
+      ],
+    });
+    expect(openAiAnthropic).toEqual([
+      {
+        id: 'claude-opus-4-6',
+        name: 'Claude Opus 4.6',
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+      },
+      {
+        id: 'local-vllm-vl',
+        name: 'local-vllm-vl',
+        contextWindow: 131_072,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+      },
+      {
+        id: 'openrouter/vision-model',
+        name: 'openrouter/vision-model',
+        maxTokens: 32_768,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+      },
+    ]);
+
+    const gemini = parseGeminiListing({
+      models: [
+        {
+          name: 'models/gemini-2.5-pro',
+          displayName: 'Gemini 2.5 Pro',
+          inputTokenLimit: 1_048_576,
+          outputTokenLimit: 65_536,
+          thinking: true,
+          supportedGenerationMethods: ['generateContent'],
+        },
+      ],
+    });
+    expect(gemini).toEqual([
+      {
+        id: 'gemini-2.5-pro',
+        name: 'Gemini 2.5 Pro',
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+        reasoning: true,
+      },
+    ]);
+  });
+
+  test('enrichDiscoveredModelsWithCatalog preserves explicit remote limits while filling missing fields from catalog and registry', () => {
+    const enriched = enrichDiscoveredModelsWithCatalog(
+      [
+        { id: 'anthropic/claude-sonnet-4-6', name: 'anthropic/claude-sonnet-4-6', contextWindow: 200_000 },
+        { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro' },
+      ],
+      {
+        'anthropic/claude-sonnet-4-6': {
+          id: 'claude-sonnet-4-6',
+          name: 'Claude Sonnet 4.6',
+          contextWindow: 1_000_000,
+          maxTokens: 128_000,
+          inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+          reasoning: true,
+          thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+        },
+      },
+      'custom_0',
+    );
+
+    expect(enriched[0]).toEqual({
+      id: 'anthropic/claude-sonnet-4-6',
+      name: 'Claude Sonnet 4.6',
+      contextWindow: 200_000, // remote explicit cap preserved
+      maxTokens: 128_000,
+      inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+      reasoning: true,
+      thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+    });
+    // Missing from catalog map -> enriched from ProviderRegistry
+    expect(enriched[1]).toEqual({
+      id: 'deepseek-v4-pro',
+      name: 'deepseek-v4-pro',
+      contextWindow: 1_000_000,
+      reasoning: true,
+    });
   });
 });

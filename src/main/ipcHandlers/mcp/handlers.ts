@@ -22,6 +22,7 @@ import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { t } from '../../i18n';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import { untilAborted } from '../../libs/dsh/dshTurnRecovery';
+import { listenOnLoopback } from '../../libs/loopbackListen';
 import { cliAccountConnected, connectCliAccount } from '../../mcp/cliMarketplaceLogin';
 import {
   getTdxResourceUrl,
@@ -287,16 +288,7 @@ async function requestNativeMcpOAuthToken(options: NativeLoginOptions) {
     resolveCallback({ code, state });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
-
-  const addr = server.address();
-  const port = addr && typeof addr !== 'string' ? addr.port : 0;
+  const { port } = await listenOnLoopback(server, '127.0.0.1');
   const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
 
   const onAbort = () => {

@@ -29,6 +29,7 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_PROFILE_NAME,
   DshHostBundleEnvVar,
+  DshHostIpcRoutePrefix,
   DshHostPhase,
   type DshMcpTransport,
   DshOpsAction,
@@ -53,6 +54,8 @@ import type {
 import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
 import { clearDshHostPidRecord, writeDshHostPidRecord } from '../dshOrphanReaper';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
+import { LobsterHostIpcServer } from '../hostIpcServer';
+import { isUsableLoopbackPort, probeSafeLoopbackPort } from '../loopbackListen';
 import { withReadOnlyGitKeychain } from '../macGitKeychain';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
@@ -76,6 +79,18 @@ import {
 import { DshExtensionBootError, DshProfileRecovery, ExtensionBootDiagnostics } from './dshProfileRecovery';
 import { DshTypertClient } from './dshTypertClient';
 import { PluginRecovery } from './pluginRecovery';
+
+const MAX_SAFE_DSH_PORT_RETRIES = 3;
+
+export function isSafeDshLaunchUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const port = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
+    return isUsableLoopbackPort(port);
+  } catch {
+    return false;
+  }
+}
 
 export const DshHostErrorCode = {
   HostStopping: 'host/stopping',
@@ -180,6 +195,8 @@ export interface DshHostWebAccessPolicy {
   blockedHostnames: string[];
   allowedHostnames?: string[];
   searchPolicy?: DshSearchPolicy;
+  /** Whether LobsterAI's native browser tools are targeting the in-app isolated browser (safe for remote sessions). */
+  remoteBrowserInApp?: boolean;
   /** Optional DeepSeek Messages search endpoint override (used in local mock E2E tests). */
   deepseekSearchBaseUrl?: string | null;
 }
@@ -473,6 +490,8 @@ export interface DshHostManagerOptions {
   extraPathDirs?: string[];
   /** Additional non-DSH runtime environment variables merged into the DSH child env. */
   extraEnv?: Record<string, string>;
+  /** Optional shared main-process IPC server (Named Pipe / UDS) hosting `/dsh-bridge/*`. */
+  hostIpcServer?: LobsterHostIpcServer;
 }
 
 const DEFAULT_BOOT_TIMEOUT_MS = 45_000;
@@ -585,6 +604,7 @@ export function buildIsolatedDshChildEnv(params: {
   dshHomeDir: string;
   bridgeUrl: string;
   bridgeSecret: string;
+  hostIpcSocketPath?: string;
   workspacesDir: string;
   skillsDir: string;
   emailAccountsPath?: string;
@@ -626,6 +646,10 @@ export function buildIsolatedDshChildEnv(params: {
 
   env[DshHostBundleEnvVar.BridgeUrl] = params.bridgeUrl;
   env[DshHostBundleEnvVar.BridgeSecret] = params.bridgeSecret;
+  if (params.hostIpcSocketPath?.trim()) {
+    env[DshHostBundleEnvVar.HostIpcSocket] = params.hostIpcSocketPath.trim();
+    env[DshHostBundleEnvVar.HostIpcSecret] = params.bridgeSecret;
+  }
   env[DshHostBundleEnvVar.WorkspacesDir] = params.workspacesDir;
   env[DshHostBundleEnvVar.SkillsDir] = params.skillsDir;
   env.SKILLS_ROOT = normalizedSkillsRoot;
@@ -701,12 +725,13 @@ export class DshHostManager extends EventEmitter {
   private readonly profileDir: string;
   private readonly workspacesDir: string;
   private readonly emailConfigDir: string;
-  private readonly bridgeSecret: string;
+  private bridgeSecret: string;
 
   private phase: DshHostPhase = DshHostPhase.Stopped;
   private child: SupervisedProcess | null = null;
   private client: DshTypertClient | null = null;
-  private bridgeServer: http.Server | null = null;
+  private ownedHostIpcServer: LobsterHostIpcServer | null = null;
+  private hostIpcSocketPath = '';
   private bridgeUrl = '';
   private authenticatedWebUrl: string | null = null;
   private origin: string | null = null;
@@ -1112,6 +1137,19 @@ export class DshHostManager extends EventEmitter {
     return { models: Array.isArray(result?.models) ? result.models : [] };
   }
 
+  async resolveCatalogModels(params: {
+    modelIds: string[];
+    provider?: string;
+    baseUrl?: string;
+  }): Promise<Record<string, DiscoveredModel>> {
+    if (params.modelIds.length === 0) return {};
+    const result = await this.getClient().callOps<{ models?: Record<string, DiscoveredModel> }>(
+      DshOpsAction.ResolveCatalogModels,
+      params,
+    );
+    return result?.models && typeof result.models === 'object' ? result.models : {};
+  }
+
   async testProviderConnection(
     request: ProviderConnectionTestRequest & { catalogProvider?: string },
   ): Promise<ProviderConnectionTestResult> {
@@ -1374,7 +1412,7 @@ export class DshHostManager extends EventEmitter {
         dshHomeDir: this.dshHomeDir,
       });
 
-      const launchUrl = await this.spawnAndWaitForLaunchUrl(launchInfo.entryPath, childEnv, startRequestedAt);
+      const launchUrl = await this.spawnAndWaitForSafeLaunchUrl(launchInfo.entryPath, childEnv, startRequestedAt);
       const owner = this.child;
       const readyUrlAt = performance.now();
 
@@ -1555,6 +1593,7 @@ export class DshHostManager extends EventEmitter {
       dshHomeDir: this.dshHomeDir,
       bridgeUrl: this.bridgeUrl,
       bridgeSecret: this.bridgeSecret,
+      hostIpcSocketPath: this.hostIpcSocketPath,
       workspacesDir: this.workspacesDir,
       skillsDir: this.options.skillsDir,
       emailAccountsPath: path.join(this.emailConfigDir, 'accounts.json'),
@@ -1606,8 +1645,66 @@ export class DshHostManager extends EventEmitter {
     return prepared;
   }
 
+  private async terminateChildForRetry(child: SupervisedProcess): Promise<void> {
+    if (this.child === child) this.child = null;
+    if (child.closed || child.exitCode !== null || child.signalCode != null) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(escalate);
+        clearTimeout(deadline);
+        resolve();
+      };
+      const escalate = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode == null) child.kill('SIGKILL');
+      }, 2_000);
+      const deadline = setTimeout(() => {
+        child.off('exit', done);
+        resolve();
+      }, 5_000);
+      child.once('exit', done);
+      child.kill('SIGTERM');
+    });
+  }
+
+  private async spawnAndWaitForSafeLaunchUrl(
+    launchEntryPath: string,
+    childEnv: NodeJS.ProcessEnv,
+    startRequestedAt: number,
+  ): Promise<string> {
+    let requestedPort = 0;
+    for (let attempt = 0; attempt <= MAX_SAFE_DSH_PORT_RETRIES; attempt += 1) {
+      const launchUrl = await this.spawnAndWaitForLaunchUrl(
+        launchEntryPath,
+        childEnv,
+        startRequestedAt,
+        requestedPort,
+      );
+      if (isSafeDshLaunchUrl(launchUrl)) {
+        return launchUrl;
+      }
+      console.warn(
+        `[DSH Host] launch URL used restricted HTTP port (${new URL(launchUrl).port || 'unknown'}); restarting on a safe port (attempt ${attempt + 1}/${MAX_SAFE_DSH_PORT_RETRIES})`,
+      );
+      const badChild = this.child;
+      if (badChild) {
+        await this.terminateChildForRetry(badChild);
+      }
+      if (this.stopping) {
+        throw new DshHostStoppingError();
+      }
+      if (attempt === MAX_SAFE_DSH_PORT_RETRIES) {
+        throw new Error(`DSH host repeatedly bound a restricted HTTP port (${new URL(launchUrl).port})`);
+      }
+      requestedPort = await probeSafeLoopbackPort('127.0.0.1');
+    }
+    throw new Error('DSH host failed to acquire a safe launch port');
+  }
+
   private spawnAndWaitForLaunchUrl(
-    launchEntryPath: string, childEnv: NodeJS.ProcessEnv, startRequestedAt: number,
+    launchEntryPath: string,
+    childEnv: NodeJS.ProcessEnv,
+    startRequestedAt: number,
+    port = 0,
   ): Promise<string> {
     fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
     const win32CursorGuard = ensureWin32AppStartingGuardScript(this.dshHomeDir);
@@ -1621,7 +1718,7 @@ export class DshHostManager extends EventEmitter {
       '--host',
       '127.0.0.1',
       '--port',
-      '0',
+      String(port),
     ];
     if (this.child && !this.child.closed) throw new Error('Previous DSH host is still terminating');
     const requestedAt = performance.now();
@@ -1806,35 +1903,41 @@ export class DshHostManager extends EventEmitter {
   // ── Authenticated Local Callback Bridge ────────────────────────────────────
 
   private async ensureBridgeServer(): Promise<void> {
-    if (this.bridgeServer && this.bridgeUrl) return;
-    const server = http.createServer((req, res) => {
-      void this.handleBridgeRequest(req, res);
-    });
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', reject);
-        const addr = server.address();
-        if (!addr || typeof addr === 'string') {
-          reject(new Error('Failed to bind DSH local callback bridge'));
-          return;
-        }
-        this.bridgeServer = server;
-        this.bridgeUrl = `http://127.0.0.1:${addr.port}`;
-        resolve();
-      });
-    });
+    if (this.hostIpcSocketPath && this.bridgeUrl) return;
+    if (this.options.hostIpcServer) {
+      this.options.hostIpcServer.registerRoute(
+        DshHostIpcRoutePrefix.DshBridge,
+        (req, res) => this.handleBridgeRequest(req, res),
+      );
+      const endpoint = await this.options.hostIpcServer.start();
+      this.hostIpcSocketPath = endpoint.socketPath;
+      this.bridgeSecret = endpoint.secret;
+      this.bridgeUrl = endpoint.origin;
+      return;
+    }
+    const owned = new LobsterHostIpcServer({ secret: this.bridgeSecret });
+    owned.registerRoute(
+      DshHostIpcRoutePrefix.DshBridge,
+      (req, res) => this.handleBridgeRequest(req, res),
+    );
+    const endpoint = await owned.start();
+    this.ownedHostIpcServer = owned;
+    this.hostIpcSocketPath = endpoint.socketPath;
+    this.bridgeSecret = endpoint.secret;
+    this.bridgeUrl = endpoint.origin;
   }
 
   private async stopBridgeServer(): Promise<void> {
-    const server = this.bridgeServer;
-    this.bridgeServer = null;
+    this.hostIpcSocketPath = '';
     this.bridgeUrl = '';
-    if (!server) return;
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      server.closeAllConnections?.();
-    });
+    if (this.options.hostIpcServer) {
+      this.options.hostIpcServer.unregisterRoute(DshHostIpcRoutePrefix.DshBridge);
+    }
+    const owned = this.ownedHostIpcServer;
+    this.ownedHostIpcServer = null;
+    if (owned) {
+      await owned.stop();
+    }
   }
 
   private isAuthorizedBridgeRequest(req: http.IncomingMessage): boolean {

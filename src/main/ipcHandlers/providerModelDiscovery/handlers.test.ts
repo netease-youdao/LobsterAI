@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   ModelDiscoveryErrorCode,
+  ModelDiscoveryModality,
   ProviderDiscoveryProtocol,
   ProviderModelDiscoveryIpcChannel,
   ProviderName,
@@ -25,28 +26,83 @@ describe('registerProviderModelDiscoveryHandlers', () => {
     vi.mocked(ipcMain.handle).mockReset();
   });
 
-  test('registers IPC handlers and delegates discover to injected fetch', async () => {
+  test('registers IPC handlers, delegates discover to injected fetch, and enriches with catalog + registry metadata', async () => {
     const fetchMock = vi.fn(async () => new Response(
       JSON.stringify({ data: [{ id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }] }),
       { status: 200, headers: { 'content-type': 'application/json' } },
     ));
+    const resolveCatalogModels = vi.fn(async () => ({
+      'deepseek-v4-pro': {
+        id: 'deepseek-v4-pro',
+        name: 'DeepSeek V4 Pro',
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+        inputModalities: [ModelDiscoveryModality.Text],
+        reasoning: true,
+        thinkingLevelMap: { off: null, high: 'high', max: 'max' },
+      },
+    }));
 
-    registerProviderModelDiscoveryHandlers({ fetch: fetchMock });
+    registerProviderModelDiscoveryHandlers({ fetch: fetchMock, resolveCatalogModels });
 
-    expect(ipcMain.handle).toHaveBeenCalledTimes(2);
+    expect(ipcMain.handle).toHaveBeenCalledTimes(3);
     const handler = getHandler(ProviderModelDiscoveryIpcChannel.Discover);
 
     const result = await handler({} as Electron.IpcMainInvokeEvent, {
-      baseUrl: 'https://api.deepseek.com',
+      provider: 'custom_0',
+      baseUrl: 'https://relay.example.com/v1',
+      apiProtocol: ProviderDiscoveryProtocol.OpenAICompletions,
+      apiKey: 'sk-test',
+    });
+
+    expect(resolveCatalogModels).toHaveBeenCalledWith({
+      modelIds: ['deepseek-v4-pro'],
+      provider: 'custom_0',
+      baseUrl: 'https://relay.example.com/v1',
+    });
+    expect(result).toEqual({
+      ok: true,
+      models: [{
+        id: 'deepseek-v4-pro',
+        name: 'DeepSeek V4 Pro',
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+        inputModalities: [ModelDiscoveryModality.Text],
+        reasoning: true,
+        thinkingLevelMap: { off: null, high: 'high', max: 'max' },
+      }],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('falls back gracefully to registry enrichment when catalog resolver throws', async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ data: [{ id: 'deepseek-v4-pro' }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    const resolveCatalogModels = vi.fn(async () => {
+      throw new Error('DSH host starting');
+    });
+
+    registerProviderModelDiscoveryHandlers({ fetch: fetchMock, resolveCatalogModels });
+    const handler = getHandler(ProviderModelDiscoveryIpcChannel.Discover);
+
+    const result = await handler({} as Electron.IpcMainInvokeEvent, {
+      provider: 'custom_0',
+      baseUrl: 'https://relay.example.com/v1',
       apiProtocol: ProviderDiscoveryProtocol.OpenAICompletions,
       apiKey: 'sk-test',
     });
 
     expect(result).toEqual({
       ok: true,
-      models: [{ id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }],
+      models: [{
+        id: 'deepseek-v4-pro',
+        name: 'deepseek-v4-pro',
+        contextWindow: 1_000_000,
+        reasoning: true,
+      }],
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   test('rejects malformed requests before issuing network calls', async () => {
@@ -85,9 +141,57 @@ describe('registerProviderModelDiscoveryHandlers', () => {
     expect(listCatalogModels).toHaveBeenCalledWith('opencode');
     expect(result).toEqual({
       ok: true,
-      models: [{ id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', api: 'anthropic-messages' }],
+      models: [{
+        id: 'claude-sonnet-4-6',
+        name: 'Claude Sonnet 4.6',
+        api: 'anthropic-messages',
+        contextWindow: 1_000_000,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+      }],
     });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('handles single-model metadata lookup for manual model entry', async () => {
+    const resolveCatalogModels = vi.fn(async () => ({
+      'anthropic/claude-sonnet-4-6': {
+        id: 'claude-sonnet-4-6',
+        name: 'Claude Sonnet 4.6',
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+        thinkingLevelMap: { off: null, low: 'low', high: 'high' },
+      },
+    }));
+
+    registerProviderModelDiscoveryHandlers({ resolveCatalogModels });
+    const lookupHandler = getHandler(ProviderModelDiscoveryIpcChannel.LookupModelMetadata);
+
+    const found = await lookupHandler({} as Electron.IpcMainInvokeEvent, {
+      provider: 'custom_0',
+      baseUrl: 'https://relay.example.com/v1',
+      modelId: 'anthropic/claude-sonnet-4-6',
+    });
+    expect(found).toEqual({
+      ok: true,
+      metadata: {
+        id: 'anthropic/claude-sonnet-4-6',
+        name: 'Claude Sonnet 4.6',
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+        thinkingLevelMap: { off: null, low: 'low', high: 'high' },
+      },
+    });
+
+    const missing = await lookupHandler({} as Electron.IpcMainInvokeEvent, {
+      provider: 'custom_0',
+      modelId: 'my-completely-unknown-private-model',
+    });
+    expect(missing).toEqual({ ok: true, metadata: null });
   });
 
   test('validates and delegates catalog-routed connection test requests', async () => {

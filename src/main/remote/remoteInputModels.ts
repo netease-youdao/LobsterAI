@@ -1,5 +1,6 @@
 import { OpenClawProviderId } from '../../shared/providers/constants';
 import { supportsLobsterAIRequestOptionsV1 } from '../../shared/providers/lobsterAIRequestOptions';
+import { buildThinkingConfigFromLevelMap } from '../../shared/providers/modelThinking';
 import { RemoteModelUnavailableReason } from '../../shared/remote/input';
 import { evaluateServerModelRunGate, getAllServerModelMetadata, listProviderSourceEntries, resolveAllEnabledProviderConfigs } from '../libs/claudeSettings';
 import { buildProviderSelection } from '../libs/providerSelection';
@@ -14,9 +15,15 @@ export function listRemoteInputModels(server: { token: string | null; baseURL: s
       const selection = buildProviderSelection({ apiKey: provider.apiKey, baseURL: provider.baseURL, modelId: model.id,
         apiType: provider.apiType, providerName: provider.providerName, authType: provider.authType,
         codingPlanEnabled: provider.codingPlanEnabled, supportsImage: model.supportsImage, modelName: model.name });
+      const customThinking = model.supportsThinking
+        ? buildThinkingConfigFromLevelMap(model.thinkingLevelMap)
+        : undefined;
       items.push({ identity: JSON.stringify([provider.providerName, model.id]), runtimeRef: selection.primaryModel, modelId: model.id,
         source: 'custom', displayName: model.name || model.id, providerLabel: providerLabels.get(provider.providerName) || provider.providerName,
-        available: true, image: model.supportsImage === true, toolCalling: true, thinking: { options: [] },
+        available: true, image: model.supportsImage === true, toolCalling: true,
+        thinking: customThinking
+          ? { options: customThinking.options.map(option => option.level), default: customThinking.defaultLevel }
+          : { options: [] },
         configuration: JSON.parse(JSON.stringify({ provider, model })) });
     }
   }

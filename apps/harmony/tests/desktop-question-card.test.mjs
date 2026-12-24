@@ -13,10 +13,11 @@ function between(a,b) {
 }
 const Panel=runInNewContext(stripTypeScriptTypes('class Panel {\n'+
   between('  private setReplyFocus','  private panel:')+
+  between('  private requestKey(','  private schedule(')+
   between('  private values(','  private title(')+
   between('  private nextLabel(','  private promptCanExpand(')+
-  between('  private decisionStatus(','  @Builder')+'}\nPanel'),
-  {decisionKey,decisionProjection,playTapFeedback(){},validAnswer,Edge:{Top:1}});
+  between('  private showsQuestionStop(','  @Builder')+'}\nPanel'),
+  {decisionKey,decisionProjection,submitted:new Map(),playTapFeedback(){},validAnswer,Edge:{Top:1}});
 function fixture() {
   const options=[{label:'A'},{label:'B'}];
   const questions=[{questionId:'one',options,isOther:true},{questionId:'two',options,multiSelect:true,isOther:true,allowSkip:true},
@@ -28,12 +29,26 @@ function fixture() {
     canRespond(){return !this.busy && !this.pending && !this.stale;},
     send(row,action,answers){this.busy=true;sent.push(JSON.parse(JSON.stringify(answers)));},
     onReplyFocus:v=>focus.push(v), getUIContext:()=>({getFocusController:()=>({clearFocus(){}})}),
-    now:()=>0,view:{ready:true,run:'r'},run:'r',baseline:true,
+    networkAvailable:true,now:()=>0,view:{ready:true,run:'r'},run:'r',baseline:true,
     device:{connectionStatus:'online',remoteEnabled:true,grant:{status:'active',permissions:['sessions:control']}},
     caps:{projectionVersions:[5],capabilities:['question_response_v1']}
   });
   return {state,d,sent,focus,questions};
 }
+
+test('a version refresh preserves choices only for the same question and operation',()=>{
+  const {state:s,d,questions:[q]}=fixture();
+  d.operationDigest='a'.repeat(64);
+  s.selected=decisionKey(d);
+  s.toggle(d,q,'A');
+  const next={...d,questionVersion:'3'};
+  s.choose(next,d);
+  assert.deepEqual([...s.values(q)],['A']);
+  s.toggle(d,q,'B');
+  assert.deepEqual([...s.values(q)],['A']);
+  s.choose({...next,operationDigest:'b'.repeat(64)},next);
+  assert.equal(s.values(q).length,0);
+});
 
 test('desktop question input and single choice are exclusive and dismiss the reply keyboard',()=>{
   const {state:s,d,focus,questions:[q]}=fixture();
@@ -88,12 +103,23 @@ test('skip clears only the optional question and a stale or folded card cannot c
 });
 test('question status distinguishes local action, expiry, offline, resync and pending',()=>{
   const {state:s,d}=fixture();
-  s.stale=true;assert.equal(s.decisionStatus(d),'问题状态正在同步，可在电脑上回答');
-  s.device.connectionStatus='offline';assert.equal(s.decisionStatus(d),'电脑离线');
-  s.caps=undefined;assert.equal(s.decisionStatus(d),'请在电脑处理');
-  d.expiresAt='invalid';assert.equal(s.decisionStatus(d),'问题已过期');
-  d.remoteAllowed=false;assert.equal(s.decisionStatus(d),'请在电脑处理');
-  s.pending=true;assert.equal(s.decisionStatus(d),'正在核对处理结果');
+  s.stale=true;assert.equal(s.decisionStatus(d),'正在同步问题…');
+  s.device.connectionStatus='offline';assert.equal(s.decisionStatus(d),'电脑已离线，请检查连接');
+  s.networkAvailable=false;assert.equal(s.decisionStatus(d),'手机已离线，请检查网络');
+  d.remoteAllowed=false;assert.equal(s.decisionStatus(d),'仅限在电脑上回答');
+  d.expiresAt='1970-01-01T00:00:00Z';assert.equal(s.decisionStatus(d),'已超时，请在电脑回答');
+  d.expiresAt='invalid';assert.equal(s.decisionStatus(d),'暂不支持手机回答，请在电脑处理');
+  s.pending=true;assert.equal(s.decisionStatus(d),'正在核对回答，请勿重复提交');
+});
+
+test('stop is scoped to the pending expired question and its current turn',()=>{
+  const {state:s,d}=fixture();
+  Object.assign(d,{status:'pending',resolution:{phase:'idle'},expiresAt:'1970-01-01T00:00:00Z',remoteAllowed:false});
+  s.canStopExpired=true;
+  assert.equal(s.showsQuestionStop(d),true);
+  assert.equal(s.decisionStatus(d),'已超时，可在电脑回答或停止本轮');
+  s.stopping=true;assert.equal(s.showsQuestionStop(d),false);
+  s.stopping=false;s.run='new';assert.equal(s.showsQuestionStop(d),false);
 });
 
 test('media confirmation separates wrapped actions and reserves the filled button for the first option',()=>{
