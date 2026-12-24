@@ -65,11 +65,27 @@ internal const val SCHEDULE_CARD_SECTION = "scheduleCard"
 internal data class CloudTimelineRow(val section: String, val key: String, val item: JSONObject, val files: List<JSONObject> = emptyList(),
     val steps: List<CloudTimelineRow> = emptyList(), val folded: List<CloudTimelineRow> = emptyList(),
     val runId: String? = item.field("runId"), val timestamps: List<Long> = emptyList(), val liveActivity: Boolean = false,
-    val scheduleCard: ScheduleCardReference? = null)
+    val scheduleCard: ScheduleCardReference? = null, val isProcessMessage: Boolean = false)
 
 private fun CloudTimelineRow.hasAnswerContent(body: String? = null): Boolean =
     item.optJSONObject("contentRef") != null || (body ?: item.cloudMessage().body).isNotBlank() ||
         files.isNotEmpty() || item.cloudRows("assets").isNotEmpty()
+
+private fun CloudTimelineRow.isAssistantReply(): Boolean =
+    section == "messages" && item.field("role") == "assistant" && item.optJSONObject("contentRef") == null &&
+        item.field("status") != "error" && (files.isNotEmpty() || item.cloudMessage().body.isNotBlank())
+
+private fun List<CloudTimelineRow>.answerStartIndex(): Int {
+    val start = indexOfLast { it.section == "activity" } + 1
+    if (start == 0 || this[start - 1].steps.none { it.section == "tools" }) return start
+    // Progress can follow the last tool. Keep all blocks of the last consecutive reply together.
+    var answer = start
+    for (index in start until size) {
+        if (!this[index].isAssistantReply()) break
+        answer = index
+    }
+    return answer
+}
 
 internal fun JSONObject.cloudTimeline(): List<CloudTimelineRow> {
     val assistantIds = optJSONObject("messages")?.cloudRows("items").orEmpty()
@@ -93,9 +109,13 @@ internal fun JSONObject.cloudTimeline(): List<CloudTimelineRow> {
 private fun JSONObject.cloudConversationRows(): List<CloudTimelineRow> {
     val rows = cloudTimeline()
     val answers = mutableMapOf<String, String>()
+    val toolRuns = mutableSetOf<String>()
     for (row in rows) {
+        if (row.section == "tools" && row.runId != null) toolRuns.add(row.runId)
+        // A file-only result after a tool must not move back onto folded progress text.
         if (row.section == "messages" && row.runId != null && row.item.field("role") == "assistant" &&
-            (row.item.optJSONObject("contentRef") != null || row.item.cloudMessage().body.isNotEmpty())) {
+            (row.item.optJSONObject("contentRef") != null || row.item.cloudMessage().body.isNotBlank() ||
+                row.files.isNotEmpty() && row.runId in toolRuns)) {
             answers[row.runId] = row.key
         }
     }
@@ -161,7 +181,11 @@ internal fun JSONObject.cloudTimelineEntries(): List<CloudTimelineRow> {
     }
     fun flushTurn() {
         flushSteps()
-        val answerStart = sections.indexOfLast { it.section == "activity" } + 1
+        val answerStart = sections.answerStartIndex()
+        for (index in 0 until answerStart) {
+            val row = sections[index]
+            if (row.section == "messages") sections[index] = row.copy(isProcessMessage = true)
+        }
         val live = run?.cloudActive() == true && (runId == run.field("id") || runId == null && containsLastResponse)
         val tail = sections.lastOrNull()
         if (live && tail?.section == "activity") {
@@ -240,7 +264,7 @@ internal fun JSONObject.cloudLastVisibleAssistantKeyByRun(entries: List<CloudTim
     val currentRunId = optJSONObject("run")?.field("id")
     val result = mutableMapOf<String, String>()
     for (entry in entries) {
-        if (entry.section != "messages") continue
+        if (entry.section != "messages" || entry.isProcessMessage) continue
         val item = entry.item
         if (item.field("role") != "assistant" || item.optJSONObject("contentRef") != null) continue
         if (item.cloudMessage().body.isBlank()) continue
@@ -485,13 +509,22 @@ internal fun CloudDrawerTasks(
 
 internal val cloudDrawerLoadingStates = setOf("preparing", "queued", "starting", "running", "cancelling", "reconciling", "persisting")
 
-internal fun CloudWorkspace.shareRows(): List<ConversationShareRow> {
-    val snapshot = snapshot ?: return emptyList()
-    return snapshot.cloudConversationRows().filter { it.section == "messages" }.mapNotNull { row ->
+internal fun CloudWorkspace.shareRows(): List<ConversationShareRow> =
+    snapshot?.cloudShareRows(originalFiles, runs).orEmpty()
+
+internal fun JSONObject.cloudShareRows(
+    originalFiles: Map<String, List<JSONObject>>,
+    runs: Map<String, JSONObject>,
+): List<ConversationShareRow> {
+    val run = optJSONObject("run")
+    return cloudTimelineEntries().mapNotNull { row ->
+        if (row.section != "messages" || row.isProcessMessage) return@mapNotNull null
         val item = row.item
         val message = item.cloudMessage()
         val user = message.role == "user"
         if (!user && (message.role != "assistant" || !row.hasAnswerContent(message.body))) return@mapNotNull null
+        val ownerRun = if (message.runId == null || message.runId == run?.field("id")) run else runs[message.runId]
+        if (!user && ownerRun?.cloudActive() == true) return@mapNotNull null
         val refs = item.cloudRows("assets")
         val originals = originalFiles[message.id].orEmpty()
         val inputs = refs.mapNotNull { ref -> originals.firstOrNull { file ->
@@ -503,7 +536,6 @@ internal fun CloudWorkspace.shareRows(): List<ConversationShareRow> {
             artifactId = file.field("artifactId"), assetId = file.field("assetId"), version = file.field("version"),
             mimeType = file.field("mimeType"), sizeBytes = file.field("sizeBytes"))
         val blocks = message.blocks + inputs.map { block(it, true) } + row.files.map { block(it, false) }
-        val ownerRun = if (message.runId == null || message.runId == run?.field("id")) run else runs[message.runId]
         val eligible = blocks.isNotEmpty() && item.optJSONObject("contentRef") == null && inputs.size == refs.size &&
             (user || ownerRun?.field("status") in setOf("failed", "succeeded", "cancelled"))
         ConversationShareRow(message.id, listOf(message.copy(blocks = blocks)), user, eligible)
