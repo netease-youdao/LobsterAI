@@ -1171,20 +1171,15 @@ export struct HomeComposer {
       Column() {
         if (this.draftAttachments().length > 0) {
           Scroll() {
-            Row({ space: 2 }) {
+            Row({ space: 8 }) {
               ForEach(this.draftAttachments(), (item: HomeAttachment) => {
-                Stack({ alignContent: Alignment.TopEnd }) {
-                  DraftAttachmentPreview({item:item})
-                  Button({ type: ButtonType.Circle, stateEffect: false }) {
-                    Stack() {
-                      Circle().width(16).height(16).foregroundColor($r('app.color.surface'))
-                      Image($r('app.media.composer_attachment_remove')).width(18).height(18).scale({x:1.05,y:1.05})
-                    }
-                  }.width(34).height(34).padding(0).backgroundColor(Color.Transparent).accessibilityText(this.tr('删除%@').replace('%@',() => item.label))
-                    .onClick(() => { playTapFeedback(); this.removeDraftAttachment(item.id); })
-                }
+                DraftAttachmentPreview({
+                  item: item,
+                  removeLabel: this.tr('删除%@').replace('%@', () => item.label),
+                  onRemove: () => { playTapFeedback(); this.removeDraftAttachment(item.id); }
+                })
               }, (item: HomeAttachment) => item.id)
-            }.padding({ left: 8, right: 2, top: 2 })
+            }.padding({ left: 16, right: 16, top: 4 })
           }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%').scrollBar(BarState.Off)
         }
         if (this.voicePhase) { this.dictationBar() } else {
@@ -1266,7 +1261,8 @@ export struct HomeComposer {
             .enabled(!this.permissionPending)
         }
       }.width('100%').padding({ top: 8, bottom: 8 }).borderRadius(24)
-      .attributeModifier(glassPanel)
+      .backgroundColor(this.cloudDetail || this.remoteDetail ? Color.Transparent : $r('app.color.surface'))
+      .attributeModifier(this.cloudDetail || this.remoteDetail ? glassPanel : undefined)
     }.id('composer-touch-region').alignItems(HorizontalAlign.Start).width('100%').borderRadius(24)
     .backgroundColor(this.cloudDetail || this.remoteDetail ? Color.Transparent : $r('app.color.context'))
     .border({width:this.cloudDetail || this.remoteDetail ? 0 : 0.75,color:$r('app.color.glass_panel_edge'),radius:24})
@@ -1293,18 +1289,42 @@ struct DraftAttachmentPreview {
   @Prop item:HomeAttachment;
   @State private failed:boolean = false;
 
+  @Prop removeLabel:string = '';
+  onRemove:() => void = () => {};
+
+  @Builder
+  removeButton(overImage:boolean) {
+    Button({ type: ButtonType.Normal, stateEffect: false }) {
+      if (overImage) {
+        Stack() {
+          Circle().width(20).height(20).foregroundColor('#8C000000')
+          Image($r('app.media.close')).width(14).height(14).colorFilter(iconTint(Color.White))
+        }
+      } else {
+        Image($r('app.media.composer_attachment_remove')).width(16).height(16)
+      }
+    }.width(44).height(44).padding(overImage ? 5 : 0).backgroundColor(Color.Transparent)
+      .align(overImage ? Alignment.TopEnd : Alignment.Center)
+      .accessibilityText(this.removeLabel).onClick(this.onRemove)
+  }
+
   build() {
     if (this.item.image && !this.failed) {
-      Image(this.item.uri).width(64).height(64).objectFit(ImageFit.Cover).borderRadius(8)
-        .backgroundColor($r('app.color.profile_canvas')).accessibilityText(this.item.label).margin({top:14,right:14})
-        .onError(() => { this.failed = true; })
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Image(this.item.uri).width(64).height(64).objectFit(ImageFit.Cover).borderRadius(12)
+          .backgroundColor($r('app.color.composer_attachment_surface')).accessibilityText(this.item.label)
+          .onError(() => { this.failed = true; })
+        this.removeButton(true)
+      }
     } else {
-      Row({space:8}) {
-        Image(attachmentIcon(this.item.fileName || this.item.label)).width(22).height(22).scale({x:1.05,y:1.05})
-        Text(this.item.label).fontSize(11.5).lineHeight('16fp').fontWeight(500).fontColor($r('app.color.ink'))
-          .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      }.width(132).height(64).padding({left:10,right:10}).borderRadius(8)
-        .backgroundColor($r('app.color.profile_canvas')).margin({top:14,right:14})
+      Row() {
+        Image(attachmentIcon(this.item.fileName || this.item.label)).width(20).height(20).margin({right:8})
+        Text(this.item.label).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).ellipsisMode(EllipsisMode.CENTER)
+          .constraintSize({maxWidth:176})
+        this.removeButton(false)
+      }.constraintSize({minHeight:48}).padding({left:12}).borderRadius(12)
+        .backgroundColor($r('app.color.composer_attachment_surface'))
     }
   }
 }

@@ -19,6 +19,8 @@ internal object LobsterColors {
     val ModelCustomTagSurface = Color(0xFFE6F7F5)
     val DarkModelCustomTagSurface = Color(0xFF163834)
     // Desktop send button neutrals; retain the mobile artwork and hit target sizes.
+    val ComposerAttachmentSurface = Color(0xFFF2F3F8)
+    val DarkComposerAttachmentSurface = Color(0xFF262A37)
     val ComposerSendBackground = Color(0xFF111318)
     val DarkComposerSendBackground = Color(0xFFFFFFFF)
     val ComposerSendForeground = Color(0xFFFFFFFF)
