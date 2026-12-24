@@ -1,4 +1,5 @@
 import type { AgentDirectory,CatalogAgent } from './AgentCatalog';
+import { compareRevision } from './ArtifactHistory.ts';
 import type { Desktop } from './DesktopCatalog';
 import type { UploadedInput } from './InputUpload';
 import type { CommandRequest,StopTarget } from './RemoteStop';
@@ -14,6 +15,35 @@ interface Model { source?:string; inputCapabilities?:ImageFeatures; thinking?:Th
 interface ImageFeatures { image?:boolean }
 interface Thinking { options:string[] }
 export class ModelSelectionUnavailable extends Error {}
+export class InputVersionConflict extends Error {}
+export const inputVersionReason = 'INPUT_VERSION_CONFLICT';
+export const inputVersionCode = 47033;
+export const inputRetryDelays = [1000,3000,6000,10000];
+export const inputSendTimeout = 10000;
+
+export interface InputBaseline {
+  session:string;
+  device:string;
+  version?:string;
+  inputVersion?:string;
+}
+
+export function inputAdvanced(base:InputBaseline,next?:InputBaseline):boolean {
+  if (!next || base.session !== next.session || base.device !== next.device ||
+      !base.version || !next.version) return false;
+  const input = base.inputVersion ?? '0', updated = next.inputVersion ?? '0';
+  if (![base.version,next.version,input,updated].every(value => /^\d+$/.test(value))) return false;
+  const controlDiff = compareRevision(next.version,base.version);
+  const inputDiff = compareRevision(updated,input);
+  return controlDiff >= 0 && inputDiff >= 0 && (controlDiff > 0 || inputDiff > 0);
+}
+
+// Compare against the original request even if a newer snapshot arrived during command recovery.
+export function submittedInput(pending:PendingText):InputBaseline {
+  const body = JSON.parse(pending.body) as Record<string,string>;
+  return {session:pending.session,device:pending.device,version:body.expectedControlVersion,
+    inputVersion:body.expectedInputVersion};
+}
 export interface ModelChoice { ref:string; version:string; thinking:string }
 export function restoreHomeModel(saved:string, rows:Model[], agent?:CatalogAgent):ModelChoice {
   const inherit:ModelChoice = {ref:'',version:'',thinking:''};
@@ -66,7 +96,7 @@ export function preparationFailure(reason?:string):string {
     case 'ASSET_UNAVAILABLE': return '电脑端未能读取或验证附件，请确认电脑在线后重试。';
     case 'ATTACHMENT_INVALID': return '附件格式或内容无法处理，请更换附件后重试。';
     case 'WORKSPACE_UNAVAILABLE': return '电脑上的工作区当前不可用，请回电脑检查后重试。';
-    case 'INPUT_VERSION_CONFLICT': return '会话内容已更新，请刷新后重新发送。';
+    case inputVersionReason: return '会话内容已更新，请刷新后重新发送。';
     case 'PREPARATION_FAILED': return '电脑端准备输入失败，请检查电脑状态后重试。';
     default: return '输入准备失败，请重试。';
   }
@@ -99,6 +129,9 @@ async function awaitPreparation(request:CommandRequest,path:string,body:string,i
     if (receipt.preparationId!==id) throw new Error('输入准备未完成，草稿已保留');
     if (receipt.status==='ready' && receipt.inputDigest?.trim()) return receipt.inputDigest;
     if (!receipt.status || receipt.status==='ready' || terminalPreparations.includes(receipt.status)) {
+      if (receipt.reason === inputVersionReason && terminalPreparations.includes(receipt.status)) {
+        throw new InputVersionConflict(preparationFailure(receipt.reason));
+      }
       throw new Error(preparationFailure(receipt.reason));
     }
     const ttl = Date.parse(receipt.expiresAt || '')-Date.parse(receipt.serverTime || '');
@@ -110,7 +143,7 @@ async function awaitPreparation(request:CommandRequest,path:string,body:string,i
 
 interface SendExecutionTarget { agentId?:string }
 export interface SendReceipt { commandId:string; executionTarget?:SendExecutionTarget; deviceId?:string; sessionId?:string; runId?:string; status:string; statusVersion:string; error?:SendError }
-interface SendError { code?:number; message?:string }
+interface SendError { code?:number; message?:string; reason?:string }
 interface CommandFailure {
   name?:string;
   message?:string;

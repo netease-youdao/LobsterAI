@@ -1266,6 +1266,7 @@ private struct RemoteConversationDetail: View {
     @State private var isPreparingAttachments = false
     @State private var previewImage: UIImage?
     @State private var optimisticContinuation: RemoteOptimisticContinuation?
+    @State private var resendRefresh: AnyCancellable?
     @State private var continuationRefreshKey: String?
     @State private var artifactPresentation: ConversationArtifactPreviewItem?
     @State private var previewExport: RemoteArtifactExport?
@@ -1448,6 +1449,7 @@ private struct RemoteConversationDetail: View {
         }
         .onChange(of: isActive) { active in
             if !active {
+                cancelPendingResend()
                 headerCompletionHighlighted = false
                 isQuestionInputFocused = false
                 detailVoiceInput.cancel()
@@ -1542,7 +1544,13 @@ private struct RemoteConversationDetail: View {
                 cache.approvals.count
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            cancelPendingResend()
+        }
+        .onChange(of: viewModel.detailDraftText) { _ in cancelPendingResend() }
+        .onChange(of: attachments.map(\.id)) { _ in cancelPendingResend() }
         .onDisappear {
+            cancelPendingResend()
             viewModel.setReadVisibility(sessionID: session.sessionId, visible: false)
             localModelChanges = RemoteLocalModelChanges()
             modelChangeTipID = nil
@@ -3558,6 +3566,7 @@ private struct RemoteConversationDetail: View {
                 voiceInput: detailVoiceInput,
                 attachments: $attachments,
                 canSend: viewModel.canContinueCurrentSession
+                    && resendRefresh == nil
                     && activeAttachmentPicker != .file
                     && !viewModel.isSubmittingCommand
                     && !isPreparingAttachments,
@@ -3702,6 +3711,28 @@ private struct RemoteConversationDetail: View {
                 }
                 .padding(.horizontal, 20)
                 .accessibilityIdentifier("conversation.currentDevice")
+            )
+        }
+        if let conflict = viewModel.inputVersionConflict, conflict.sessionId == currentSession.sessionId {
+            return AnyView(
+                HStack(spacing: 8) {
+                    if conflict.needsManualRetry {
+                        Text(L10n.text("conversation.inputConflict.waiting"))
+                        Spacer()
+                        Button(L10n.text("conversation.inputConflict.retry")) {
+                            viewModel.retryInputVersionSync()
+                        }
+                        .accessibilityIdentifier("conversation.inputConflict.retry")
+                    } else {
+                        LobsterActivityIndicator()
+                        Text(L10n.text(resendRefresh == nil
+                            ? "conversation.inputConflict.syncing" : "conversation.inputConflict.sending"))
+                            .accessibilityIdentifier("conversation.inputConflict.syncing")
+                    }
+                }
+                .lobsterFont(.caption)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .padding(.horizontal, 20)
             )
         }
         if let device = viewModel.devices.first(where: { $0.deviceId == currentSession.deviceId }) {
@@ -3901,7 +3932,8 @@ private struct RemoteConversationDetail: View {
     }
 
     private var showsUnavailableControlNotice: Bool {
-        guard currentSession.run?.status != "reconciling" || viewModel.isStoppingCurrentRun,
+        guard viewModel.inputVersionConflict == nil,
+              currentSession.run?.status != "reconciling" || viewModel.isStoppingCurrentRun,
               !viewModel.isStoppingCurrentRun,
               conversationStatusNotice == nil else { return false }
         return !isOptimisticCreate
@@ -4095,11 +4127,35 @@ private struct RemoteConversationDetail: View {
                log: AppLog.renderer, type: .error, title)
     }
 
+    private func cancelPendingResend() {
+        guard let resendRefresh else { return }
+        resendRefresh.cancel()
+        self.resendRefresh = nil
+    }
+
     private func submitConversationTask(_ text: String, hasAttachments: Bool, analytics: AnalyticsOperation) -> Bool {
-        guard let device = currentDevice, viewModel.canContinueCurrentSession else { return false }
+        guard viewModel.canContinueCurrentSession, resendRefresh == nil, !isPreparingAttachments else { return false }
         let submittedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !submittedText.isEmpty || hasAttachments else { return false }
-        guard !isPreparingAttachments else { return false }
+        if let conflict = viewModel.inputVersionConflict, conflict.sessionId == currentSession.sessionId {
+            let attachmentIds = attachments.map(\.id)
+            resendRefresh = viewModel.refreshBeforeResend { isCurrent in
+                self.resendRefresh = nil
+                guard isCurrent, self.isMounted, UIApplication.shared.applicationState == .active,
+                      self.viewModel.navigationSessionId == conflict.sessionId,
+                      self.viewModel.inputVersionConflict == nil,
+                      conflict.resolved(by: self.currentSession),
+                      self.viewModel.detailDraftText.trimmingCharacters(in: .whitespacesAndNewlines) == submittedText,
+                      self.attachments.map(\.id) == attachmentIds else { return }
+                _ = self.prepareConversationTask(submittedText, analytics: analytics)
+            }
+            return true
+        }
+        return prepareConversationTask(submittedText, analytics: analytics)
+    }
+
+    private func prepareConversationTask(_ submittedText: String, analytics: AnalyticsOperation) -> Bool {
+        guard let device = currentDevice, viewModel.canContinueCurrentSession else { return false }
         let selectedAttachments = attachments
         let submittedAttachmentIds = Set(selectedAttachments.map(\.id))
         if let limits = viewModel.inputCapabilitiesByDevice[device.deviceId]?.limits {
@@ -4212,6 +4268,7 @@ private struct RemoteConversationDetail: View {
                     self.optimisticContinuation = nil
                     self.continuationRefreshKey = nil
                 }
+                guard self.viewModel.inputVersionConflict == nil else { return }
                 self.reportAttachmentError(title: L10n.source("消息未发送"), message: message)
             }
         )

@@ -13,7 +13,7 @@ interface RunFact { runId?:string; status?:string; statusVersion?:string; finish
 interface SessionAgent { agentId?:string }
 export interface SessionFact {
   agent?:SessionAgent;
-  sessionId:string; deviceId:string; run?:RunFact|null; latestSeq?:string; controlVersion?:string; localStatus?:string; createdAt?:string;
+  sessionId:string; deviceId:string; run?:RunFact|null; latestSeq?:string; controlVersion?:string; inputVersion?:string; localStatus?:string; createdAt?:string;
   lastReadRunId?:string;
 }
 export interface RemoteReadReceipt { deviceId:string; sessionId:string; runId:string }

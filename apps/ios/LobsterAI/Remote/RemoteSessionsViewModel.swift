@@ -334,6 +334,9 @@ final class RemoteSessionsViewModel: ObservableObject {
     @Published private(set) var routedSession: RemoteSessionSummary?
     @Published private(set) var detail: RemoteSessionCache? {
         didSet {
+            if let session = detail?.session, inputVersionConflict?.resolved(by: session) == true {
+                inputVersionConflict = nil
+            }
             if let request = awaitingPermissionSnapshot, let session = detail?.session,
                request.isPermissionReflected(in: session) {
                 awaitingPermissionSnapshot = nil
@@ -647,7 +650,10 @@ final class RemoteSessionsViewModel: ObservableObject {
     @Published private var drawerAgentFilters = RemoteHistoryAgentFilters()
     private var activeSessionId: String? {
         didSet {
-            if oldValue != activeSessionId { awaitingPermissionSnapshot = nil }
+            if oldValue != activeSessionId {
+                awaitingPermissionSnapshot = nil
+                inputVersionConflict = nil
+            }
         }
     }
     private var activeSessionDeviceId: String?
@@ -4488,6 +4494,47 @@ final class RemoteSessionsViewModel: ObservableObject {
             && device.isReadyForControl && device.supportsSessionCreation
     }
 
+    @Published private(set) var inputVersionConflict: RemoteInputVersionConflict?
+
+    private func syncRejectedInput(_ request: RemoteInputPreparationRequest, deviceId: String) {
+        guard let sessionId = request.sessionId, activeSessionId == sessionId,
+              detail?.session.deviceId == deviceId, detail?.session.sessionId == sessionId,
+              let input = request.expectedInputVersion, let control = request.expectedControlVersion else { return }
+        inputVersionConflict = RemoteInputVersionConflict(
+            sessionId: sessionId, deviceId: deviceId, inputVersion: input, controlVersion: control
+        )
+        rebuildSnapshot(sessionId: sessionId, generation: detailGeneration, silent: true)
+    }
+
+    func retryInputVersionSync() {
+        guard let conflict = inputVersionConflict, conflict.needsManualRetry,
+              activeSessionId == conflict.sessionId, isNetworkAvailable else { return }
+        inputVersionConflict?.restart()
+        rebuildSnapshot(sessionId: conflict.sessionId, generation: detailGeneration, silent: true)
+    }
+
+    /// Restart the bounded snapshot retries on an explicit send. Only the first
+    /// newer snapshot may release this send. On timeout the draft stays editable.
+    func refreshBeforeResend(_ completion: @escaping (Bool) -> Void) -> AnyCancellable {
+        let generation = detailGeneration
+        let sessionId = activeSessionId
+        inputVersionConflict?.restart()
+        let refreshed = $inputVersionConflict.filter { $0 == nil }.map { _ in true }
+        let deadline = Just(false).delay(for: .seconds(10), scheduler: DispatchQueue.main)
+        let subscription = refreshed.merge(with: deadline).first()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] ready in
+                guard let self, self.isActive, self.detailGeneration == generation,
+                      self.activeSessionId == sessionId else { return completion(false) }
+                if !ready {
+                    self.detailCommandErrors.send(L10n.text("conversation.inputConflict.timeout"))
+                }
+                completion(ready)
+            }
+        if let sessionId { refreshReturningDetail(sessionId: sessionId) }
+        return subscription
+    }
+
     var canContinueCurrentSession: Bool {
         guard isNetworkAvailable, isCurrentControlReady, !isSubmittingCommand,
               let session = detail?.session,
@@ -5574,19 +5621,14 @@ final class RemoteSessionsViewModel: ObservableObject {
                     completion: { [weak self] value in
                     guard let self = self else { return }
                     if value.status == .rejected || value.status == .expired {
-                        if Self.isInputVersionConflict(value.response?.error),
-                           self.activeSessionId == session.sessionId {
-                            self.detailRefreshBoostUntil = Date().addingTimeInterval(120)
-                            self.rebuildSnapshot(
-                                sessionId: session.sessionId,
-                                generation: self.detailGeneration
-                            )
+                        if Self.isInputVersionConflict(value.response?.error) {
+                            self.syncRejectedInput(current.request, deviceId: device.deviceId)
                         }
                         let message = Self.commandFailureMessage(
                             value.response?.error,
                             fallback: L10n.source("消息未能发送，请检查电脑状态后重试。")
                         )
-                        self.errorMessage = message
+                        if self.inputVersionConflict == nil { self.errorMessage = message }
                         onError?(message)
                         return
                     }
@@ -5597,8 +5639,10 @@ final class RemoteSessionsViewModel: ObservableObject {
                     onAccepted?(value)
                 }, failure: onError)
             } onFailure: { [weak self] message in
-                self?.errorMessage = message
-                self?.detailCommandErrors.send(message)
+                if self?.inputVersionConflict == nil {
+                    self?.errorMessage = message
+                    self?.detailCommandErrors.send(message)
+                }
                 onError?(message)
             }
         }
@@ -5740,6 +5784,9 @@ final class RemoteSessionsViewModel: ObservableObject {
             preparationRefreshAction = nil
             preparationPollScheduleGeneration += 1
             if let record = recoveryRecord, record.draftId == recoveryDraftId {
+                if receipt.isTerminalFailure, receipt.reason == RemoteInputPreparationFailure.versionConflict {
+                    syncRejectedInput(record.request, deviceId: record.deviceId)
+                }
                 publishRecoveryPrompt(
                     record: record,
                     message: receipt.status == "bound"
@@ -7861,7 +7908,14 @@ final class RemoteSessionsViewModel: ObservableObject {
                 refreshArtifactPolicyAndList(session: session, generation: generation)
             }
             resumeDetailWork()
-            scheduleDetailRefresh()
+            if let session = detail?.session, inputVersionConflict?.resolved(by: session) == true {
+                inputVersionConflict = nil
+            }
+            if let delay = inputVersionConflict?.nextRetryDelay() {
+                scheduleDetailRefresh(after: delay)
+            } else {
+                scheduleDetailRefresh()
+            }
         }
     }
 
@@ -9560,7 +9614,7 @@ final class RemoteSessionsViewModel: ObservableObject {
 
     private static func isInputVersionConflict(_ error: RemoteCommonError?) -> Bool {
         guard let error = error else { return false }
-        return error.code == 47033 || error.reason == "INPUT_VERSION_CONFLICT"
+        return error.code == 47033 || error.reason == RemoteInputPreparationFailure.versionConflict
     }
 
     private static func preparationFailureMessage(_ reason: String?) -> String {

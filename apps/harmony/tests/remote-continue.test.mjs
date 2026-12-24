@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {commandErrorMessage,restoreHomeModel,canContinue,parseSend,prepareText} from '../entry/src/main/ets/model/RemoteContinue.ts';
+import {inputAdvanced,inputRetryDelays,submittedInput,InputVersionConflict,commandErrorMessage,restoreHomeModel,canContinue,parseSend,prepareText} from '../entry/src/main/ets/model/RemoteContinue.ts';
 
 const target={session:'task',device:'d/a',run:'r',status:'succeeded',version:'11',inputVersion:'7'};
 const device={deviceId:'d/a',protocolVersion:1,connectionStatus:'online',remoteEnabled:true,
@@ -12,6 +12,17 @@ function prepare(request,dev=device,draft=' 你好 ',current=()=>true) {
   let counter=0,clock=0;
   return prepareText(request,target,dev,draft,()=>String(++counter),current,()=>clock,async ms=>{clock+=ms});
 }
+test('resend requires an advance of the original input or control on the same device and session',()=>{
+  const base=submittedInput({session:target.session,device:target.device,body:JSON.stringify({expectedControlVersion:'11',expectedInputVersion:'7'})});
+  for(const stale of [{},{inputVersion:'007'},{version:'10',inputVersion:'8'},{version:'12',inputVersion:'6'},
+    {version:'12',device:'other'},{version:'12',session:'other'},{inputVersion:'invalid'}]){
+    assert.equal(inputAdvanced(base,{...target,...stale}),false);
+  }
+  assert.ok(inputAdvanced(base,{...target,version:'12'}));
+  assert.ok(inputAdvanced(base,{...target,inputVersion:'1000000000000000000000'}));
+  assert.deepEqual(inputRetryDelays,[1000,3000,6000,10000]);
+});
+
 test('only a fresh controllable idle or terminal run permits a continuation',()=>{
   assert.ok(canContinue(target,device));
   for(const state of [{version:'-1'},{status:'running'},{status:'waiting_user'},{status:'',run:'r'}])
@@ -207,7 +218,8 @@ test('terminal preparation receipts give actionable messages without echoing unk
   for(const [reason,expected] of [['AGENT_UNAVAILABLE',/Agent 不可用/],['MODEL_VERSION_CONFLICT',/重新选择模型/],
     ['MODEL_UNAVAILABLE',/所选模型当前不可用/],['INPUT_UNSUPPORTED',/更换模型或移除附件/],['ASSET_NOT_READY',/附件尚未准备完成/],
     ['ASSET_UNAVAILABLE',/读取或验证附件/],['ATTACHMENT_INVALID',/更换附件/],['WORKSPACE_UNAVAILABLE',/工作区/],
-    ['INPUT_VERSION_CONFLICT',/刷新后重新发送/],['PREPARATION_FAILED',/检查电脑状态/],['UNKNOWN',/输入准备失败，请重试/]]){
+    ['INPUT_VERSION_CONFLICT',error=>error instanceof InputVersionConflict && error.message==='会话内容已更新，请刷新后重新发送。'],
+    ['PREPARATION_FAILED',/检查电脑状态/],['UNKNOWN',/输入准备失败，请重试/]]){
     const s=preparationServer(()=>({status:'failed',reason}));
     await assert.rejects(s.send,expected);
     assert.equal(s.paths.length,1);

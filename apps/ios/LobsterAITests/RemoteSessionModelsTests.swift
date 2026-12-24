@@ -3909,6 +3909,49 @@ final class RemoteSessionModelsTests: XCTestCase {
         }
     }
 
+    func testInputVersionRefreshWithoutMessageOrControlChanges() throws {
+        let initial = try Self.snapshot().session
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(initial)) as? [String: Any])
+        func summary(_ input: String, control: String = "1", device: String = "d1") throws -> RemoteSessionSummary {
+            fields["inputVersion"] = input
+            fields["controlVersion"] = control
+            fields["deviceId"] = device
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        var cache = RemoteSessionCache(
+            session: initial, messages: [], tools: [], approvals: [], messageTombstones: [:],
+            messagesBeforeCursor: nil, toolsNextCursor: nil, approvalsNextCursor: nil,
+            lastAppliedSeq: initial.latestSeq, cacheGeneration: 1
+        )
+        XCTAssertTrue(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("1"), of: cache))
+        cache.session = try summary("9")
+        XCTAssertTrue(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("10"), of: cache))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("09"), of: cache))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("10", device: "d2"), of: cache))
+
+        let conflict = RemoteInputVersionConflict(sessionId: "s1", deviceId: "d1", inputVersion: "9", controlVersion: "1")
+        XCTAssertFalse(conflict.resolved(by: cache.session))
+        XCTAssertFalse(conflict.resolved(by: try summary("10", device: "d2")))
+        XCTAssertFalse(conflict.resolved(by: try summary("10", control: "0")))
+        XCTAssertFalse(conflict.resolved(by: try summary("8", control: "2")))
+        XCTAssertFalse(conflict.resolved(by: try summary("invalid", control: "2")))
+        XCTAssertTrue(conflict.resolved(by: try summary("10")))
+        XCTAssertTrue(conflict.resolved(by: try summary("9", control: "2")))
+    }
+
+    func testInputVersionRecoveryLimitsStaleReadsAndAllowsManualRetry() {
+        var conflict = RemoteInputVersionConflict(sessionId: "s1", deviceId: "d1", inputVersion: "1", controlVersion: "1")
+        for delay: TimeInterval in [1, 3, 6, 10] {
+            XCTAssertEqual(conflict.nextRetryDelay(), delay)
+            XCTAssertFalse(conflict.needsManualRetry)
+        }
+        XCTAssertNil(conflict.nextRetryDelay())
+        XCTAssertTrue(conflict.needsManualRetry)
+        conflict.restart()
+        XCTAssertFalse(conflict.needsManualRetry)
+        XCTAssertEqual(conflict.nextRetryDelay(), 1)
+    }
+
     func testDetailRecoveryDetectsControlCompletionWithoutMessageSequenceChange() throws {
         let session = try Self.snapshot().session
         let running = RemoteSessionRun(runId: "r1", status: "running", statusVersion: "1",

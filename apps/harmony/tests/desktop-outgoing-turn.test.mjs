@@ -1,4 +1,6 @@
-import {confirmedDraftIds} from '../entry/src/main/ets/model/RemoteContinue.ts';
+import {InputVersionConflict,inputVersionCode,inputVersionReason,submittedInput,confirmedDraftIds,
+  inputAdvanced,inputRetryDelays,inputSendTimeout} from '../entry/src/main/ets/model/RemoteContinue.ts';
+import {SettingsRejected} from '../entry/src/main/ets/model/AgentSettings.ts';
 import {analytics} from './fixtures/analytics.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -92,19 +94,90 @@ function detailFixture() {
   const target={device:'pc',session:'session',run:'previous',version:'2',inputVersion:'1',status:'succeeded'};
   const device={deviceId:'pc'};
   const conn={}; let seq=0;
-  const globals={analytics,confirmedDraftIds,DesktopOutgoingTurn,AppStorage:{get:()=>conn},canContinue:()=>true,prepareText:()=>prep.promise,
+  const globals={analytics,InputVersionConflict,inputVersionCode,inputVersionReason,submittedInput,confirmedDraftIds,DesktopOutgoingTurn,AppStorage:{get:()=>conn},canContinue:()=>true,prepareText:()=>prep.promise,
     util:{generateRandomUUID:()=>String(++seq)},settingsRequest:()=>()=>command.promise,settingsConversation:{submitted(){},observe(){}},parseSend:JSON.parse,
-    clearTimeout, SettingsRejected:class extends Error {},ModelSelectionUnavailable:class extends Error {},
+    setTimeout,clearTimeout,SettingsRejected,inputAdvanced,inputRetryDelays,inputSendTimeout,ModelSelectionUnavailable:class extends Error {},
     commandErrorMessage:(_,reason)=>reason};
-  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+['submitText','releaseSubmittedFiles','desktopDisplayMessages'].map(method).join('\n')+'\n}'),globals);
+  const methods=['submitText','releaseSubmittedFiles','desktopDisplayMessages','remoteTextEnabled','attachmentKey',
+    'syncRejectedInput','retryInputSync','pauseInputSync','clearInputSync','resolveInputSync','refreshBeforeResend','cancelResend'];
+  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+methods.map(method).join('\n')+'\n}'),globals);
   const session={deviceId:'pc',id:'session',messages:[...previous]};
   Object.assign(view,{requestNotificationAccess(){this.requested=true},sendEpoch:1,currentId:'session',historyScope:'u',pageVisible:true,liveControl:target,attachments:[],draft:'重复提问',
-    detailChoice:{},detailChanges:{notices:[]},current:()=>session,findDesktop:()=>device,remoteTextEnabled:()=>true,
+    detailChoice:{},detailChanges:{notices:[]},current:()=>session,findDesktop:()=>device,pickerOnline:true,desktopLock:()=>false,
     draftDatabase:()=>({write:()=>{},savePending:(_,p)=>saved.push(p),finishPending:()=>saved.pop()}),tr:x=>x,
     getUIContext:()=>({getPromptAction:()=>({showToast:({message})=>failures.push(message)})}),
     replaceDraft:text=>{view.draft=text},writeDraft:()=>{},cancelDraftSave:()=>{},scheduleLive:()=>{},queueTextCheck:()=>{}});
   return {view,session,prep,command,saved,failures};
 }
+
+async function conflictFixture(t) {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {view,prep,failures}=detailFixture();
+  view.inForeground=true;
+  view.readLive=t.mock.fn();
+  const done=view.submitText();
+  prep.reject(new SettingsRejected(inputVersionReason,0,409));
+  await done;
+  assert.equal(view.inputSyncing,true);
+  assert.equal(view.remoteTextEnabled(),true);
+  assert.equal(view.draft,'重复提问');
+  assert.deepEqual(failures,[]);
+  const advance=async()=>{
+    view.liveControl={...view.liveControl,inputVersion:'2'};
+    view.resolveInputSync(view.liveControl);
+    await Promise.resolve();
+  };
+  return {view,failures,advance};
+}
+
+test('a second tap and repeated snapshots cannot duplicate a send waiting for sync',async t=>{
+  const {view,advance}=await conflictFixture(t);
+  await view.submitText();
+  await view.submitText();
+  assert.equal(view.readLive.mock.callCount(),2);
+  assert.equal(view.remoteTextEnabled(),false);
+  view.submitText=t.mock.fn();
+  view.resolveInputSync(view.liveControl);
+  assert.equal(view.resendPending,true);
+  await advance();
+  await advance();
+  assert.equal(view.submitText.mock.callCount(),1);
+  assert.equal(view.remoteTextEnabled(),true);
+});
+
+test('sync retries stop, sending restarts them and late updates keep the timed-out draft',async t=>{
+  const {view,advance,failures}=await conflictFixture(t);
+  for (const delay of [1000,3000,6000,10000]) t.mock.timers.tick(delay);
+  assert.equal(view.readLive.mock.callCount(),5);
+  assert.equal(view.inputSyncPaused,true);
+  await view.submitText();
+  assert.equal(view.inputSyncPaused,false);
+  view.submitText=t.mock.fn();
+  t.mock.timers.tick(9999);
+  assert.equal(view.resendPending,true);
+  t.mock.timers.tick(1);
+  assert.equal(view.remoteTextEnabled(),true);
+  assert.deepEqual(failures,['消息未发送，草稿已保留，请稍后重试。']);
+  await advance();
+  assert.equal(view.submitText.mock.callCount(),0);
+  assert.equal(view.draft,'重复提问');
+});
+
+test('an edit, attachment change, background or session switch cancels a waiting send',async t=>{
+  const {view,advance}=await conflictFixture(t);
+  const submit=view.submitText.bind(view);
+  view.submitText=t.mock.fn();
+  for (const change of [()=>{view.draft='新草稿';},()=>{view.attachments=[{id:'file'}];},
+    ()=>view.pauseInputSync(),()=>{view.currentId='other';}]) {
+    view.liveControl={...view.liveControl,inputVersion:'1'};
+    view.syncRejectedInput(view.liveControl);
+    await submit();
+    assert.equal(view.resendPending,true);
+    change();
+    await advance();
+    assert.equal(view.submitText.mock.callCount(),0);
+  }
+});
 
 test('normal send entry displays before preparation, then survives an AI-only snapshot and applied receipt',async()=>{
   const {view,session,prep,command,saved}=detailFixture();
