@@ -444,13 +444,14 @@ extension CloudWorkspace {
         part()
     }
 
-    /// Background image fetch for inline image deliverables; writes into ArtifactCache
+    /// Only generated files belong in ArtifactCache. Fetch input thumbnails in memory
     /// without blocking interactive card downloads (`transferring`).
     func fetchInlineImageData(
-        for item: CloudTaskSnapshot.Item,
+        for item: CloudTaskSnapshot.Item, messageID: String? = nil,
         completion: @escaping (Data?) -> Void
     ) {
-        guard let task = openedTask, let asset = item.artifactId, Self.validID(asset),
+        guard !item.isDownloadOnly, let task = openedTask,
+              let asset = messageID == nil ? item.artifactId : item.assetId, Self.validID(asset),
               let version = item.version, let bytes = item.downloadSize,
               bytes > 0, Int64(bytes) <= ConversationArtifactDescriptor.maxInlineImageBytes,
               let hash = item.sha256, let namespace = preferenceKey else {
@@ -458,7 +459,18 @@ extension CloudWorkspace {
             return
         }
         let name = item.fileName ?? asset
-        if let cached = artifactStore.cachedCloudArtifactURL(
+        var route = "/api/cloud/v1/tasks/" + task.id
+        if let messageID {
+            guard Self.validID(messageID), capabilities?.features.inputAttachmentHistory == true else {
+                completion(nil)
+                return
+            }
+            route += "/messages/" + messageID + "/attachments/" + asset
+        } else {
+            route += "/artifacts/" + asset
+        }
+        route += "/versions/" + version + "/content"
+        if messageID == nil, let cached = artifactStore.cachedCloudArtifactURL(
             namespace: namespace, taskId: task.id, artifactId: asset,
             version: version, fileName: name, sizeBytes: Int64(bytes), sha256: hash
         ) {
@@ -468,20 +480,24 @@ extension CloudWorkspace {
             }
             return
         }
-        let downloadKey = task.id + "/" + item.artifactVersionID
-        guard activeThumbnailDownloads.insert(downloadKey).inserted else {
-            completion(nil)
+        // A recycled cell can request the same thumbnail before the first load completes.
+        let downloadKey = route + "/" + hash
+        if activeThumbnailDownloads[downloadKey] != nil {
+            activeThumbnailDownloads[downloadKey]?.completions.append(completion)
             return
         }
+        let download = ThumbnailDownload(completions: [completion])
+        activeThumbnailDownloads[downloadKey] = download
+        let downloadID = download.id
         let stamp = identityGeneration
-        let route = "/api/cloud/v1/tasks/" + task.id + "/artifacts/" + asset + "/versions/" + version + "/content"
         let etag = "\"" + hash + "\""
         var accumulated = Data()
         accumulated.reserveCapacity(bytes)
 
         func finish(_ data: Data?) {
-            activeThumbnailDownloads.remove(downloadKey)
-            completion(data)
+            guard activeThumbnailDownloads[downloadKey]?.id == downloadID,
+                  let current = activeThumbnailDownloads.removeValue(forKey: downloadKey) else { return }
+            for callback in current.completions { callback(data) }
         }
 
         func fetchChunk(offset: Int) {
@@ -517,6 +533,10 @@ extension CloudWorkspace {
                     finish(nil)
                     return
                 }
+                if messageID != nil {
+                    finish(accumulated)
+                    return
+                }
                 let verifiedData = accumulated
                 DispatchQueue.global(qos: .utility).async {
                     if var prep = try? self.artifactStore.prepareCloudArtifact(
@@ -540,6 +560,15 @@ extension CloudWorkspace {
 
 
 extension CloudTaskSnapshot.Item {
+    var canShowInputThumbnail: Bool {
+        guard !isDownloadOnly, let bytes = downloadSize, bytes > 0 else { return false }
+        return ConversationArtifactDescriptor.isInlinePreviewableImage(
+            fileName: fileName ?? "", mimeType: mimeType, sizeBytes: Int64(bytes)
+        )
+    }
+
+    var isDownloadOnly: Bool { previewMode == "downloadOnly" }
+
     var downloadSize: Int? {
         let name = fileName ?? artifactId ?? assetId ?? ""
         guard let version, UInt64(version) != nil, let bytes = sizeBytes.flatMap(Int.init),
