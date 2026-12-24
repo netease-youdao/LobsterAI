@@ -136,6 +136,23 @@ describe('htmlSharePackager', () => {
     expect(packaged.warnings).toEqual([]);
   });
 
+  test('distinguishes escaped quotes in CSS text from real asset references', async () => {
+    const root = await createTempRoot();
+    const entry = path.join(root, 'index.html');
+    await writeFile(entry, '<link rel="stylesheet" href="site.css">');
+    await writeFile(path.join(root, 'site.css'), String.raw`
+      p::before { content: "\"url(unused.png)\""; }
+      h1::before { content: "\""; }
+      body { background: url(logo.png); }
+      h1::after { content: "end"; }
+    `);
+    await writeFile(path.join(root, 'logo.png'), Buffer.from([1]));
+    await writeFile(path.join(root, 'unused.png'), Buffer.from([2]));
+
+    const packaged = await packageHtmlFile(entry);
+    expect(await getArchiveEntries(packaged.archivePath)).toEqual(['index.html', 'logo.png', 'site.css']);
+  });
+
   test('recursively includes CSS imports and url dependencies', async () => {
     const root = await createTempRoot();
     await writeFile(

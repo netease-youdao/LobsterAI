@@ -13,6 +13,15 @@ export const SESSION_AGNOSTIC_PERMISSION_SESSION_ID = '__askuser__';
  */
 export const ASK_USER_QUESTION_TOOL_NAME = 'AskUserQuestion';
 
+export const EXIT_PLAN_MODE_TOOL_NAME = 'exit_plan_mode';
+
+export const PlanReviewProtocol = {
+  QuestionId: 'plan-review',
+  IntentKind: 'plan-review',
+  ApproveLabel: 'Approve',
+  KeepPlanningLabel: 'Keep planning',
+} as const;
+
 /**
  * How long an AskUserQuestion request waits for the user, matching OpenClaw's
  * native ask_user default (900 s): it carries choice questions as well as
@@ -27,6 +36,9 @@ export const ASK_USER_QUESTION_TIMEOUT_MS = 15 * 60_000;
  * replaces it, so a session carrying it has not reached the runtime yet.
  */
 export const COWORK_TEMP_SESSION_ID_PREFIX = 'temp-';
+
+export const getPersistedCoworkSessionId = (sessionId: string | null | undefined): string | null =>
+  sessionId && !sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX) ? sessionId : null;
 
 export const desktopRequestId = (submissionId: string): string => `desktop-${submissionId}`;
 
@@ -108,6 +120,12 @@ export const COWORK_TEMP_DIR_NAME = '.cowork-temp';
  */
 export const COWORK_TEMP_ATTACHMENTS_DIR_NAME = 'attachments';
 
+/**
+ * Per-run scratch directory under `.cowork-temp` where shell scripts stage
+ * intermediate files before promoting final deliverables via `lobster_deliver_file`.
+ */
+export const COWORK_TEMP_RUN_ARTIFACTS_DIR_NAME = 'run-artifacts';
+
 export const CoworkTempDirKind = {
   SessionTemp: 'session-temp',
   LegacySqliteBackup: 'legacy-sqlite-backup',
@@ -132,6 +150,7 @@ export const CoworkIpcChannel = {
   RecoverMessageEdit: 'cowork:message:recoverEdit',
   SwitchMessageVersion: 'cowork:message:switchVersion',
   ListSessions: 'cowork:session:list',
+  PinSession: 'cowork:session:pin',
   GenerateSessionTitle: 'cowork:session:generateTitle',
   RenameSession: 'cowork:session:rename',
   PermissionRespond: 'cowork:permission:respond',
@@ -154,14 +173,23 @@ export const CoworkIpcChannel = {
   MediaStatusPollUpdate: 'cowork:media:statusPollUpdate',
   ForkSession: 'cowork:session:fork',
   ContinueLegacySession: 'cowork:session:continueLegacy',
+  ListRecoveredSteers: 'cowork:recoveredSteers:list',
+  PrepareRecoveredSteer: 'cowork:recoveredSteers:prepare',
+  DeleteRecoveredSteer: 'cowork:recoveredSteers:delete',
+  RecoveredSteersChanged: 'cowork:recoveredSteers:changed',
   CreateFromHistory: 'cowork:session:createFromHistory',
+  RestoreReadOnlySession: 'cowork:session:restoreReadOnly',
   DeleteSession: 'cowork:session:delete',
   DeleteSessions: 'cowork:session:deleteBatch',
   StopSession: 'cowork:session:stop',
+  DesktopStopControl: 'cowork:session:stop-control',
   SubTaskHistory: 'cowork:subTask:history',
   SubagentList: 'cowork:subagent:list',
   SubagentListByAgent: 'cowork:subagent:listByAgent',
+  SubagentSearch: 'cowork:subagent:search',
+  SubagentPromote: 'cowork:subagent:promote',
   SubagentDelete: 'cowork:subagent:delete',
+  SubagentsChanged: 'cowork:subagents:changed',
   MarkSessionViewed: 'cowork:session:markViewed',
   SetActiveSession: 'cowork:session:setActive',
   SeedNewUserWelcomeTask: 'cowork:session:seedNewUserWelcomeTask',
@@ -174,6 +202,9 @@ export const CoworkIpcChannel = {
   OpenSessionFromNotification: 'cowork:session:openFromNotification',
   OpenSessionFromNotificationReady: 'cowork:session:openFromNotificationReady',
   GoalCommand: 'cowork:session:goalCommand',
+  GoalAction: 'cowork:session:goalAction',
+  SetPlanMode: 'cowork:session:setPlanMode',
+  HydrateSessionModes: 'cowork:session:hydrateModes',
   SubmitBtw: 'cowork:session:submitBtw',
   AbortBtw: 'cowork:session:abortBtw',
   SubmitSteer: 'cowork:session:submitSteer',
@@ -181,6 +212,7 @@ export const CoworkIpcChannel = {
   SessionsChanged: 'cowork:sessions:changed',
   StreamBtwResult: 'cowork:stream:btwResult',
   StreamGoal: 'cowork:stream:goal',
+  StreamPlan: 'cowork:stream:plan',
   StreamTurnUsage: 'cowork:stream:turnUsage',
   RefreshTurnUsage: 'cowork:turnUsage:refresh',
   MemoryListEntries: 'cowork:memory:listEntries',
@@ -201,6 +233,28 @@ export type CoworkIpcChannel = typeof CoworkIpcChannel[keyof typeof CoworkIpcCha
 export interface CoworkSessionsChangedPayload {
   sessionIds: string[];
   deletedSessionIds?: string[];
+  historyReset?: boolean;
+}
+
+export const SubagentRunStatusValue = {
+  Running: 'running',
+  Done: 'done',
+  Error: 'error',
+} as const;
+export type SubagentRunStatusValue =
+  typeof SubagentRunStatusValue[keyof typeof SubagentRunStatusValue];
+
+export interface CoworkSubagentsChangedPayload {
+  parentSessionId: string;
+  agentIds: string[];
+  runId?: string;
+  status?: SubagentRunStatusValue;
+}
+
+export interface PromoteSubagentRunRequest {
+  parentSessionId: string;
+  runId: string;
+  initialPrompt?: string;
 }
 
 export const CoworkOnboardingMessageKind = {

@@ -24,7 +24,7 @@ type Layout = z.infer<typeof layout>;
 interface Donor extends Layout { fields: Map<string, TemplateSlot> }
 
 function fitFrame(frame: Contents, donor: Donor, allowDefaults: boolean, format: (s: string) => string,
-  canvas: TemplateInspection['inventory'], extra: Record<string, string>, keep: Set<string>): Contents | string {
+  canvas: TemplateInspection['inventory'], extra: Record<string, string>, keep: Set<string>, imageFrame?: string): Contents | string {
   const text: Contents['text'] = [];
   for (const item of frame.text) {
     if (!donor.numbered && item.name === 'page-number') continue;
@@ -61,7 +61,15 @@ function fitFrame(frame: Contents, donor: Donor, allowDefaults: boolean, format:
     result.table = { ...frame.table, box, weights, size };
   }
   if (frame.photo) {
-    const image = donor.fields.get(Slot.Image);
+    let image = donor.fields.get(Slot.Image);
+    if (imageFrame) {
+      const page = canvas.pages[donor.from - 1];
+      const candidate = page.frames.find(f => f.id === imageFrame);
+      const label = candidate && page.slots.find(s => s.id === candidate.label);
+      if (!candidate || keep.has(candidate.token) || !label || keep.has(label.token) || extra[label.id] !== undefined
+        || frame.text.some(item => donor.slots[item.name] === label.id)) return 'missing, protected or occupied picture frame';
+      image = page.slots.find(s => s.id === candidate.id);
+    }
     if (!image) return 'missing image slot';
     result.photo = { ...frame.photo, box: contained(frame.photo.image, bounds(image)) };
   }
@@ -128,7 +136,10 @@ function mapTemplate(source: TemplateInspection, recipe: unknown) {
   const profile = mapping.parse(recipe);
   const { inventory } = source;
   if (inventory.sha256 !== profile.sha256) throw new Error('The template changed after review. Inspect it again.');
-  const keep = new Set(profile.keep);
+  // Preserved backgrounds accumulate as layouts are used. Only the caller's
+  // protected slots should prevent reusing a reviewed frame on another slide.
+  const protectedSlots = new Set(profile.keep);
+  const keep = new Set(protectedSlots);
   const valid = new Set([...inventory.audit.backgrounds, ...inventory.decorations.map(d => d.token), ...inventory.pages.filter(p => !p.hidden).flatMap(p => p.slots.map(s => s.token))]);
   for (const token of keep) if (!valid.has(token)) throw new Error('Unknown protected template object.');
   const layouts: Donor[] = profile.layouts.map(rule => {
@@ -159,13 +170,15 @@ function mapTemplate(source: TemplateInspection, recipe: unknown) {
   const painted = new Map<number, Set<string>>();
   const transform: FrameTransform = (original, index, plan) => {
     const frame = fitCanvas(original, inventory);
-    const { kind, templatePage, fields, display } = plan.pages[index];
+    const page = plan.pages[index];
+    const { kind, templatePage, fields, display } = page;
+    const imageFrame = page.kind === Kind.Section ? page.image?.frame : undefined;
     const candidates = layouts.filter(l => l.kind === kind && (!templatePage || l.from === templatePage));
     if (!candidates.length && !templatePage && profile.allowDefaults) return frame;
     const reasons: string[] = [];
     const score = (d: Donor) => (d.fields.get(Slot.Table)?.rows ?? 0) - d.fields.size / 100;
     for (const donor of candidates.sort((a, b) => score(a) - score(b))) {
-      let result = fitFrame(frame, donor, profile.allowDefaults, plan.format, inventory, fields ?? {}, keep);
+      let result = fitFrame(frame, donor, profile.allowDefaults, plan.format, inventory, fields ?? {}, protectedSlots, imageFrame);
       if (typeof result === 'string') {
         reasons.push('template page ' + donor.from + ' — ' + result);
         continue;

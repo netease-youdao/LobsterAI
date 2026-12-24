@@ -84,6 +84,7 @@ export async function readHomeAttachment(uri: string, source: string, applyAlbum
 export function attachmentIcon(name: string): Resource {
   const ext = name.includes('.') ? name.toLowerCase().split('.').pop() : '';
   switch (ext) {
+    case 'pdf': return $r('app.media.attachment_pdf');
     case 'xls': case 'xlsx': case 'csv': return $r('app.media.attachment_table');
     case 'ppt': case 'pptx': return $r('app.media.attachment_presentation');
     case 'zip': case 'rar': case '7z': return $r('app.media.attachment_archive');
@@ -91,11 +92,4 @@ export function attachmentIcon(name: string): Resource {
     case 'mp4': case 'mov': case 'webm': case 'm4v': return $r('app.media.attachment_video');
     default: return $r('app.media.attachment_document_filled');
   }
-}
-
-export function attachmentColor(name: string): Resource {
-  if (/\.pdf$/i.test(name)) { return $r('app.color.file_pdf'); }
-  if (/\.(xlsx?|csv)$/i.test(name)) { return $r('app.color.file_table'); }
-  if (/\.pptx?$/i.test(name)) { return $r('app.color.file_slides'); }
-  return $r('app.color.file_default');
 }

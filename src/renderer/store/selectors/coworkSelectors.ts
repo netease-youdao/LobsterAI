@@ -14,6 +14,7 @@ const EMPTY_COWORK_MESSAGES: CoworkMessage[] = [];
 export const selectCoworkSessions = (state: RootState) => state.cowork.sessions;
 export const selectCurrentSessionId = (state: RootState) => state.cowork.currentSessionId;
 export const selectCurrentSession = (state: RootState) => state.cowork.currentSession;
+export const selectActiveDelegatedRun = (state: RootState) => state.cowork.activeDelegatedRun;
 export const selectSessionNavigationTargetId = (
   state: RootState,
 ) => state.cowork.sessionNavigationTargetId;

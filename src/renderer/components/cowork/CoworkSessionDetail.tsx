@@ -313,6 +313,11 @@ import {
   hasPendingConversationSearch,
   takePendingConversationSearch,
 } from './pendingConversationSearch';
+import {
+  clearPendingSubagentSelection,
+  consumePendingSubagentSelection,
+  subagentSelectionForSession,
+} from './pendingSubagentSelection';
 import { buildPermissionModalPresentation } from './permissionModalPresentation';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
@@ -362,6 +367,7 @@ import UserMessageContent from './UserMessageContent';
 import UserMessageInlineEditor from './UserMessageInlineEditor';
 import UserMessageItem from './UserMessageItem';
 import { useSessionExtensions } from './useSessionExtensions';
+import { useSessionSubagents } from './useSessionSubagents';
 import { resolveTurnKey, useTurnEntryAnimation } from './useTurnEntryAnimation';
 import { useUserMessageEdit } from './useUserMessageEdit';
 import { WecomRecoveryNotice } from './WecomRecoveryNotice';
@@ -464,7 +470,6 @@ type AutoScrollDetachSource = typeof AutoScrollDetachSource[keyof typeof AutoScr
 const AUTO_PREVIEW_ARTIFACT_SETTLE_MS = 600;
 const MAX_AUTO_PREVIEW_HANDLED_TURNS = 128;
 const LOCAL_SERVICE_PROCESS_DIRECTORY_RETRY_DELAY_MS = 900;
-const SUBAGENT_PANEL_POLL_INTERVAL_MS = 5_000;
 const INVALID_FILE_NAME_PATTERN = /[<>:"/\\|?*\u0000-\u001F]/g;
 const SELECTED_TEXT_ACTION_HALF_WIDTH = 150;
 const SELECTED_TEXT_ACTION_SUPPRESS_MS = 250;
@@ -1425,13 +1430,19 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron.platform === 'win32';
   const toggleArtifactPanelShortcutHint = useShortcutHint(ShortcutAction.ToggleArtifacts);
   const currentSession = useSelector(selectCurrentSession);
-  useRemoteSessionRead(currentSession);
+  const readOnlyHistory = currentSession?.readOnlyHistory === true;
+  useRemoteSessionRead(readOnlyHistory ? null : currentSession);
   const sessionId = currentSession?.id;
+  useEffect(() => {
+    if (readOnlyHistory && sessionId) return coworkService.watchReadOnlyRecovery(sessionId);
+  }, [readOnlyHistory, sessionId]);
   const pendingPermissions = useSelector(selectPendingPermissions);
   const enterpriseAccountContext = useSelector(selectEnterpriseAccountContext);
   const isStreaming = useSelector(selectIsStreaming);
+  const stoppingTurn = useSelector((state: RootState) => Boolean(sessionId && state.cowork.stopRequests[sessionId]));
   const recovery = useDshMessageRecovery(currentSession?.id, isStreaming);
-  const remoteManaged = useSelector(selectRemoteManaged);
+  // Restored history shares the local action restrictions of IM sessions, but has its own notice.
+  const remoteManaged = useSelector(selectRemoteManaged) || readOnlyHistory;
   const lastMessageContent = useSelector(selectLastMessageContent);
   const messagesLength = useSelector(selectCurrentMessagesLength);
   const skills = useSelector((state: RootState) => state.skill.skills);
@@ -2222,6 +2233,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [currentSession?.id, currentSession?.historyRecoveryToken]);
 
+  const handleRestoreReadOnlySession = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const token = currentSession?.readOnlyRestoreToken;
+    if (!sessionId || !token || runningSessionRecoveryRef.current) return;
+    runningSessionRecoveryRef.current = true;
+    setIsRunningSessionRecovery(true);
+    try {
+      await coworkService.restoreReadOnlySession(sessionId, token);
+    } finally {
+      runningSessionRecoveryRef.current = false;
+      setIsRunningSessionRecovery(false);
+    }
+  }, [currentSession?.id, currentSession?.readOnlyRestoreToken]);
+
   const handleAdjustPlan = useCallback((messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
     dispatch(setPlanConfirmationHandled({
@@ -2372,7 +2397,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [artifactTabsIsOverflowing, setArtifactTabsIsOverflowing] = useState(false);
   const [artifactPanelMinWidth, setArtifactPanelMinWidth] = useState(MIN_PANEL_WIDTH);
   const [artifactPanelMaxWidth, setArtifactPanelMaxWidth] = useState(MAX_PANEL_WIDTH);
-  const [subagents, setSubagents] = useState<SubagentSessionSummary[]>([]);
+  const { subagents, subagentsLoading, fetchSubagents } = useSessionSubagents(
+    sessionId, isSubagentPreviewTabOpen, currentSession?.status === CoworkSessionStatusValue.Running,
+  );
   const subagentWaitPhase = useMemo(
     () => getSubagentWaitPhase(currentSession?.messages ?? [], subagents),
     [currentSession?.messages, subagents],
@@ -2386,7 +2413,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         : null;
   // The optimistic session exists only until its start request returns.
   const isAwaitingRunStart = currentSession?.id.startsWith(COWORK_TEMP_SESSION_ID_PREFIX) ?? false;
-  const [subagentsLoading, setSubagentsLoading] = useState(false);
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
   const [contentRowWidth, setContentRowWidth] = useState(0);
   const [promptInputAreaHeight, setPromptInputAreaHeight] = useState(0);
@@ -2468,65 +2494,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const shouldShowArtifactAddButton = !isNewTabPreviewTabOpen;
   const shouldPinArtifactAddTab = shouldShowArtifactAddButton
     && (artifactTabsIsOverflowing || artifactTabsCanScrollLeft || artifactTabsCanScrollRight);
-  const fetchSubagents = useCallback(async (targetSessionId: string, options: { showLoading?: boolean } = {}) => {
-    if (!targetSessionId) return;
-    if (options.showLoading) {
-      setSubagentsLoading(true);
-    }
-    try {
-      const result = await window.electron?.cowork?.listSubagentSessions(targetSessionId);
-      if (targetSessionId !== currentSession?.id) return;
-      if (!result?.success || !result.runs) {
-        setSubagents([]);
-        return;
-      }
-      setSubagents(result.runs.map((run) => ({
-        id: run.id,
-        agentId: run.agentId,
-        task: run.task,
-        label: run.label,
-        sessionKey: run.sessionKey,
-        childCoworkSessionId: run.childCoworkSessionId,
-        parentSessionId: targetSessionId,
-        status: run.status,
-        createdAt: run.createdAt,
-        endedAt: run.endedAt,
-      })));
-    } catch {
-      if (targetSessionId === currentSession?.id) {
-        setSubagents([]);
-      }
-    } finally {
-      if (targetSessionId === currentSession?.id) {
-        setSubagentsLoading(false);
-      }
-    }
-  }, [currentSession?.id]);
-
-  useEffect(() => {
-    if (!sessionId) return;
-    void fetchSubagents(sessionId, { showLoading: subagents.length === 0 });
-  }, [fetchSubagents, messagesLength, sessionId, subagents.length]);
-
-  useEffect(() => {
-    if (!sessionId) return undefined;
-    const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
-    const shouldPoll = isSubagentPreviewTabOpen ||
-      hasRunningSubagents ||
-      currentSession?.status === CoworkSessionStatusValue.Running;
-    if (!shouldPoll) return undefined;
-    const timer = window.setInterval(() => {
-      void fetchSubagents(sessionId);
-    }, SUBAGENT_PANEL_POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [
-    currentSession?.status,
-    fetchSubagents,
-    isSubagentPreviewTabOpen,
-    sessionId,
-    subagents,
-  ]);
-
   const subagentsByRunId = useMemo(() => new Map(
     subagents.map(subagent => [subagent.id, subagent]),
   ), [subagents]);
@@ -2809,9 +2776,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setRenamingArtifactTabId(null);
     setIsExpandedPromptInputHidden(false);
     setIsExpandedConversationPreviewOpen(false);
-    setSubagents([]);
-    setSubagentsLoading(false);
-    setSelectedSubagent(null);
+    // StrictMode replays this effect after the one-shot source selection has been consumed.
+    setSelectedSubagent(previous => subagentSelectionForSession(previous, sessionId));
     loadedFileIdsRef.current = new Set();
     localServiceProjectResolutionKeysRef.current = new Map();
     for (const timer of localServiceProjectRetryTimersRef.current.values()) {
@@ -3333,29 +3299,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const handleSelectSubagentEvent = (event: Event) => {
       const detail = (event as CustomEvent<SubagentSessionSummary | null>).detail;
       if (!detail) {
+        clearPendingSubagentSelection();
         setSelectedSubagent(null);
         return;
       }
       if (!sessionId || detail.parentSessionId !== sessionId) return;
-      setSelectedSubagent(detail);
-      setSessionSubagentPreviewTabOpen(true);
-      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Subagents);
-      dispatch(activateArtifactSubagentTab({ sessionId }));
-      void fetchSubagents(sessionId, { showLoading: subagents.length === 0 });
+      clearPendingSubagentSelection();
+      handleSelectSubagent(detail);
     };
 
     window.addEventListener(CoworkUiEvent.SelectSubagent, handleSelectSubagentEvent);
+    const pending = sessionId && consumePendingSubagentSelection(sessionId);
+    if (pending) handleSelectSubagent(pending);
     return () => {
       window.removeEventListener(CoworkUiEvent.SelectSubagent, handleSelectSubagentEvent);
     };
-  }, [
-    dispatch,
-    fetchSubagents,
-    sessionId,
-    setSessionActiveSpecialPreviewTab,
-    setSessionSubagentPreviewTabOpen,
-    subagents.length,
-  ]);
+  }, [handleSelectSubagent, sessionId]);
 
   const handleToggleArtifactPanelExpanded = useCallback(() => {
     setIsArtifactPanelExpanded(value => {
@@ -7224,7 +7183,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             }}
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
-            showActivityIndicator={!recovery}
+            showActivityIndicator={!recovery && !stoppingTurn}
             activityStatusOverride={activityStatusOverride}
             activityStartedAt={manualCompactionStartedAt}
             showCopyButtons={!isStreaming}
@@ -7249,11 +7208,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const turnMessageIds = getTurnMessageIds(turn);
       // Persistent busy-state indicator at the insertion point of the
       // running turn (Codex/ChatGPT style: visible for the whole run).
-      const phase = recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
+      const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
       const outcome = turn.userMessage?.metadata?.dshDelivery;
       const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
       const canAct = isLastTurn && !isSessionBusy && !remoteManaged && !isExportingImage && !messageEdit.editing && !messageEdit.pending;
-      const showActivityIndicator = isSessionBusy && isLastTurn && !phase && !outcome && !local;
+      const showActivityIndicator = isSessionBusy && !stoppingTurn && isLastTurn && !phase && !outcome && !local;
       const showAssistantBlock = turn.assistantItems.length > 0
         || showActivityIndicator
         || Boolean(getDisplayableConversationTurnUsage(turn));
@@ -7392,6 +7351,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 onAdjustPlan={handleAdjustPlan}
                 searchTargetMessageId={activeConversationSearchMatch?.messageId}
                 isStreamingTurn={isStreaming && isLastTurn}
+                isStoppingTurn={stoppingTurn && isLastTurn}
                 hasRunningSubagents={turnHasRunningSubagents}
                 continuationMessageId={continuationMessageId}
                 onContinueGeneration={handleContinueGeneration}
@@ -8098,7 +8058,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         {recoveryPresentation.primaryNoticeKey && recoveryActions && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
             <SessionRecoveryNotice
+              key={currentSession.id}
               noticeKey={recoveryPresentation.primaryNoticeKey}
+              onCheck={recoveryPresentation.hasHistoryRecovery && !recoveryPresentation.hasLegacyContinuation
+                ? () => coworkService.refreshSessionRecoveryTokens(currentSession.id, true) : undefined}
               onContinueLegacy={recoveryActions.onContinueLegacy}
               onCreateFromHistory={recoveryActions.onCreateFromHistory}
               busy={recoveryActions.busy}
@@ -8278,7 +8241,28 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               <div ref={setSteerPreviewPortalTarget} />
             </div>
           )}
-          <CoworkPromptInput
+          {readOnlyHistory ? (
+            <div role="status" className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm text-secondary">
+              <span>{i18nService.t(currentSession?.readOnlyRestoreToken ? 'coworkReadOnlyHistoryRestorable' : 'coworkReadOnlyHistory')}</span>
+              <div className="flex shrink-0 items-center gap-3">
+                {currentSession?.readOnlyRestoreToken && (
+                  <button
+                    type="button"
+                    disabled={isRunningSessionRecovery}
+                    onClick={() => { void handleRestoreReadOnlySession(); }}
+                    className="shrink-0 font-medium text-primary hover:underline disabled:opacity-50"
+                  >
+                    {i18nService.t(isRunningSessionRecovery ? 'coworkRestoringReadOnlySession' : 'coworkRestoreReadOnlySession')}
+                  </button>
+                )}
+                {onNewChat && (
+                  <button type="button" onClick={onNewChat} className="shrink-0 font-medium text-primary hover:underline">
+                    {i18nService.t('newChat')}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : <CoworkPromptInput
             ref={promptInputRef}
             onSubmit={handlePromptSubmit}
             onFollowUpBegin={followSubmittedMessage}
@@ -8344,7 +8328,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 className={isArtifactPanelExpanded ? '-mr-1' : undefined}
               />
             ) : undefined}
-          />
+          />}
         </div>
       </div>
       {isArtifactPanelExpanded && isExpandedPromptInputHidden && (

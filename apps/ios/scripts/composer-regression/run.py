@@ -167,7 +167,8 @@ composer = composer.replace(
     '.accessibilityIdentifier("composer.voiceFinishButton")',
     '.accessibilityIdentifier("composer.voiceFinishButton").background(ComposerTestActionProbe(id: "composer.voiceFinishButton", isEnabled: !isFinalizing, action: finishVoiceDictation))'
 )
-dismiss_area = home_source[home_source.index('private struct HomeKeyboardDismissArea:'):home_source.index('private struct HomeWorkspace:')]
+dismiss_start = home_source.index('private struct HomeKeyboardDismissArea:')
+dismiss_area = home_source[dismiss_start:home_source.index('\n}', dismiss_start) + len('\n}')]
 (root / 'Composer.swift').write_text(stubs + source + '\n' + surface + '\n' + footer + '\n' + composer + '\n' + dismiss_area)
 shutil.copy(Path(__file__).with_name('ComposerReviewTests.swift'), root)
 shutil.copy(Path(__file__).with_name('DirectVoiceComposerTests.swift'), root)

@@ -116,3 +116,30 @@ test('both Windows npx shims apply the preload only to the requested connector p
   const args = ['--yes', 'other-cli', '@wecom/cli@1.3.4'];
   expect(invoke(args)).toEqual({ argv: [npx, ...args], nodeOptions: '--no-warnings', npmOptions: '--trace-warnings' });
 });
+
+test('the Node shim keeps CLI arguments and Electron launch mode separate', async () => {
+  const { ensureElectronNodeShim } = await import('./coworkUtil');
+  const dir = ensureElectronNodeShim(hostProcess.execPath)!;
+  const preload = path.join(dir, 'node-argv.cjs');
+  // Exercise both layouts without starting a child CLI. In the broken case
+  // yargs.hideBin returns the CLI itself as the first command.
+  const emulate = path.join(appContents, 'simulate.cjs');
+  fs.writeFileSync(emulate, 'Object.defineProperty(process.versions, "electron", { value: "43" });');
+  const entry = path.join(appContents, 'cli.cjs');
+  const check = `
+    const { hideBin } = require(${JSON.stringify(require.resolve('yargs/helpers'))});
+    console.log(JSON.stringify([hideBin(process.argv), process.env.ELECTRON_RUN_AS_NODE]));
+  `;
+  const args = ['--kill-others', 'first command', 'second command'];
+  const run = (file: string, simulated: boolean) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, check);
+    return JSON.parse(execFileSync(hostProcess.execPath,
+      [...simulated ? ['--require', emulate] : [], '--require', preload, file, ...args],
+      { encoding: 'utf8', env: { ...hostProcess.env, ELECTRON_RUN_AS_NODE: '1' } }));
+  };
+  expect(run(entry, true)).toEqual([args, '1']);
+  expect(run(entry, false)).toEqual([args, '1']);
+  expect(run(path.join(appContents, 'electron', 'cli.js'), true)).toEqual([args, null]);
+  expect(run(path.join(appContents, '.bin', 'electron'), true)).toEqual([args, null]);
+});

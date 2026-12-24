@@ -112,16 +112,17 @@ import type {
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
 import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
-import type { CoworkGoal } from '../../shared/cowork/goal';
+import type { CoworkGoal, CoworkGoalActionRequest } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';
+import type { CoworkCollaborationMode, CoworkPlanState } from '../../shared/cowork/planMode';
 import type { CoworkMessageRailIndexItem } from '../../shared/cowork/rail';
 import type {
   CoworkSearchMessage,
   CoworkSearchMessageCursor,
   CoworkSessionContentMatch,
 } from '../../shared/cowork/search';
-import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions, DelegatedRunSearchRequest } from '../../shared/cowork/sessionFilter';
 import type {
   CoworkSideChatActionResponse,
   CoworkSideChatCreateRequest,
@@ -143,7 +144,13 @@ import type {
   CoworkSideChatStreamPermissionResolvedEvent,
   CoworkSideChatStreamStatusEvent,
 } from '../../shared/cowork/sideChat';
-import type { CoworkSteerRequest, CoworkSteerResponse } from '../../shared/cowork/steer';
+import type { CoworkSteerRequest, CoworkSteerResponse, RecoveredSteer } from '../../shared/cowork/steer';
+import type {
+  DarklineExecuteRequest,
+  DarklineExecuteResponse,
+  DarklineWebViewerRequest,
+  DarklineWebViewerResponse,
+} from '../../shared/darkline/constants';
 import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
@@ -248,6 +255,8 @@ import type {
   ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
+  ProviderModelMetadataLookupRequest,
+  ProviderModelMetadataLookupResult,
 } from '../../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
 import type {
@@ -326,6 +335,8 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  readOnlyHistory?: boolean;
+  readOnlyRestoreToken?: string;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -379,6 +390,7 @@ interface CoworkSessionSummary {
   forkedAt?: number | null;
   forkMode?: 'none' | 'conversation' | 'worktree';
   forkGitBranch?: string | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -1074,6 +1086,9 @@ interface IElectronAPI {
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
+    lookupModelMetadata: (
+      request: ProviderModelMetadataLookupRequest,
+    ) => Promise<ProviderModelMetadataLookupResult>;
     testConnection: (request: ProviderConnectionTestRequest) => Promise<ProviderConnectionTestResult>;
   };
   openclaw: {
@@ -1186,6 +1201,7 @@ interface IElectronAPI {
       prompt: string;
       cwd?: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       title?: string;
       activeSkillIds?: string[];
       exampleConnectorId?: string;
@@ -1225,6 +1241,7 @@ interface IElectronAPI {
       sessionId: string;
       prompt: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       activeSkillIds?: string[];
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
@@ -1270,13 +1287,41 @@ interface IElectronAPI {
     runGoalCommand: (options: { sessionId: string; command: string }) => Promise<{
       success: boolean;
       goal?: CoworkGoal | null;
+      message?: string;
       isRunning?: boolean;
       error?: string;
       code?: string;
       engineStatus?: OpenClawEngineStatus;
     }>;
+    runGoalAction?: (options: CoworkGoalActionRequest) => Promise<{
+      success: boolean;
+      stale?: boolean;
+      goal?: CoworkGoal | null;
+      isRunning?: boolean;
+      error?: string;
+      code?: string;
+      engineStatus?: OpenClawEngineStatus;
+    }>;
+    setPlanMode?: (options: { sessionId: string; active: boolean }) => Promise<{
+      success: boolean;
+      plan?: CoworkPlanState;
+      outcomeText?: string;
+      error?: string;
+      code?: string;
+      engineStatus?: OpenClawEngineStatus;
+    }>;
+    hydrateSessionModes?: (options: { sessionId: string }) => Promise<{
+      success: boolean;
+      goal: CoworkGoal | null;
+      plan: CoworkPlanState;
+      live: boolean;
+      error?: string;
+    }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
-    stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
+    stopSession: (sessionId: string, target?: import('../../shared/cowork/desktopStop').DesktopStopTarget) =>
+      Promise<{ success: boolean; pending?: boolean; stale?: boolean; error?: string }>;
+    desktopStopControl: (input: import('../../shared/cowork/desktopStop').DesktopStopControl) =>
+      Promise<import('../../shared/cowork/desktopStop').DesktopStopSnapshot>;
     deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
     deleteSessions: (sessionIds: string[]) => Promise<{ success: boolean; error?: string }>;
     setSessionPinned: (options: {
@@ -1291,7 +1336,12 @@ interface IElectronAPI {
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
     continueLegacySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
+    listRecoveredSteers: (sessionId: string) => Promise<RecoveredSteer[]>;
+    prepareRecoveredSteer: (sessionId: string, id: string) => Promise<CoworkStagedAttachmentInput[]>;
+    deleteRecoveredSteer: (sessionId: string, id: string) => Promise<void>;
+    onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => () => void;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
+    restoreReadOnlySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -1299,6 +1349,7 @@ interface IElectronAPI {
     }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     getSession: (
       sessionId: string,
+      options?: { awaitRecovery?: boolean },
     ) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     markSessionViewed: (
       sessionId: string,
@@ -1457,6 +1508,7 @@ interface IElectronAPI {
       agentId: string;
       limit?: number;
       offset?: number;
+      crossAgentOnly?: boolean;
     }) => Promise<{
       success: boolean;
       runs?: Array<{
@@ -1470,6 +1522,10 @@ interface IElectronAPI {
         parentAgentId?: string | null;
         parentTitle?: string | null;
         parentUpdatedAt?: number | null;
+        callerAgentId?: string | null;
+        rootAgentId?: string | null;
+        promotedSessionId?: string | null;
+        updatedAt?: number;
         status: 'running' | 'done' | 'error';
         createdAt: number;
         endedAt: number | null;
@@ -1477,10 +1533,46 @@ interface IElectronAPI {
       hasMore?: boolean;
       error?: string;
     }>;
+    searchSubagentSessions?: (options?: DelegatedRunSearchRequest) => Promise<{
+      success: boolean;
+      runs?: Array<{
+        id: string;
+        agentId: string | null;
+        task: string | null;
+        label: string | null;
+        sessionKey: string | null;
+        childCoworkSessionId?: string | null;
+        parentSessionId: string;
+        parentAgentId?: string | null;
+        parentTitle?: string | null;
+        parentUpdatedAt?: number | null;
+        callerAgentId?: string | null;
+        rootAgentId?: string | null;
+        promotedSessionId?: string | null;
+        updatedAt?: number;
+        status: 'running' | 'done' | 'error';
+        createdAt: number;
+        endedAt: number | null;
+      }>;
+      error?: string;
+    }>;
+    promoteSubagentRun?: (options: {
+      parentSessionId: string;
+      runId: string;
+      initialPrompt?: string;
+    }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     deleteSubagentSession: (options: {
       parentSessionId: string;
       runId: string;
     }) => Promise<{ success: boolean; deleted?: boolean; error?: string }>;
+    onSubagentsChanged?: (
+      callback: (data: {
+        parentSessionId: string;
+        agentIds: string[];
+        runId?: string;
+        status?: 'running' | 'done' | 'error';
+      }) => void,
+    ) => () => void;
     listPendingPermissions?: () => Promise<{ success: boolean; items: Array<{ sessionId: string; request: CoworkPermissionRequest }> }>;
     respondToPermission: (options: {
       requestId: string;
@@ -1573,6 +1665,9 @@ interface IElectronAPI {
     ) => () => void;
     onStreamGoal?: (
       callback: (data: { sessionId: string; goal: CoworkGoal | null }) => void,
+    ) => () => void;
+    onStreamPlan?: (
+      callback: (data: { sessionId: string; plan: CoworkPlanState }) => void,
     ) => () => void;
     onStreamTurnUsage?: (
       callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
@@ -1939,6 +2034,10 @@ interface IElectronAPI {
     renameFile: (request: RenameArtifactFileRequest) => Promise<RenameArtifactFileResponse>;
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) => Promise<ListWorkspaceDirectoryResponse>;
   };
+  darkline: {
+    execute: (request: DarklineExecuteRequest) => Promise<DarklineExecuteResponse>;
+    openWebViewer: (request?: DarklineWebViewerRequest) => Promise<DarklineWebViewerResponse>;
+  };
   autoLaunch: {
     get: () => Promise<{ enabled: boolean }>;
     set: (enabled: boolean) => Promise<{ success: boolean; enabled?: boolean; error?: string; errorCode?: string }>;
@@ -2197,7 +2296,10 @@ interface IElectronAPI {
       task?: import('../../scheduledTask/types').ScheduledTask;
       error?: string;
     }>;
-    delete: (id: string) => Promise<{ success: boolean; error?: string }>;
+    delete: (
+      id: string,
+      options?: import('../../scheduledTask/types').DeleteScheduledTaskOptions,
+    ) => Promise<{ success: boolean; deletedSessionsCount?: number; error?: string }>;
     toggle: (
       id: string,
       enabled: boolean,
@@ -2221,6 +2323,30 @@ interface IElectronAPI {
       error?: string;
     }>;
     countRuns: (taskId: string) => Promise<{ success: boolean; count?: number; error?: string }>;
+    runFollowUp: (input: import('../../scheduledTask/types').RunFollowUpRequest) =>
+      Promise<import('../../scheduledTask/types').RunFollowUpResult | null>;
+    runNotices: (readIds?: string[]) => Promise<import('../../scheduledTask/types').RunNotice[]>;
+    getStorageSummary: () => Promise<{
+      success: boolean;
+      summary?: import('../../scheduledTask/types').ScheduledTaskStorageSummary;
+      error?: string;
+    }>;
+    cleanStorage: () => Promise<{
+      success: boolean;
+      error?: string;
+    } & Partial<import('../../scheduledTask/types').ScheduledTaskStorageCleanResult>>;
+    getRetentionPolicy: () => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
+    setRetentionPolicy: (
+      policy: import('../../scheduledTask/constants').ScheduledTaskRetentionPolicy,
+    ) => Promise<{
+      success: boolean;
+      settings?: import('../../scheduledTask/types').ScheduledTaskRetentionSettings;
+      error?: string;
+    }>;
     listAllRuns: (
       limit?: number,
       offset?: number,

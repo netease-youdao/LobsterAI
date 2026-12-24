@@ -29,7 +29,8 @@ export class RemoteImportSnapshots {
   private async work<T>(input: ImportSnapshotWork, current: () => boolean): Promise<T> {
     try {
       return await this.encoder.run<T>(this.workerPath, input, {
-        timeoutMs: input.operation === 'build' ? 125_000 : 10_000, memoryMb: 128, current, prefix: 'REMOTE_IMPORT',
+        timeoutMs: input.operation === 'build' ? 125_000 : 10_000, memoryMb: 128,
+        keepAliveMs: 15_000, maxJobs: 32, current, prefix: 'REMOTE_IMPORT',
       });
     } catch (error) {
       throw new RemoteImportSnapshotError(error instanceof Error ? error.message : 'REMOTE_IMPORT_PART_UNAVAILABLE');

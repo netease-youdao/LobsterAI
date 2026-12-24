@@ -15,7 +15,7 @@
  * - `syncSubagentBindings`: restore durable childSessionId -> targetAgentId delegation bindings
  * - `bindSessionContext`: bind `{ agentId, coworkSessionId, allowedSkillIds, customSystemPrompt, executionMode }`
  * - `syncHostTools`: hot-sync native host tool definitions
- * - `deleteSessionFiles`: cancel/stop live agent and delete persisted JSONL session dir
+ * - `deleteSessionFiles`: stop the agent, detach workspace membership and delete its JSONL session dir
  */
 
 import { existsSync } from 'node:fs';
@@ -25,6 +25,7 @@ import { interruptedTurnClosers } from '@deepseek-ai/dsh-session';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import { attachSessionToWorkspace, createAgentWorkspaceSync } from './agent-workspace-sync.mjs';
+import { desktopCommands } from './desktop-commands.mjs';
 import { createMcpSseBridge } from './mcp-sse-bridge.mjs';
 import { reconcileMcpServers } from './mcp-sync-helpers.mjs';
 import { normalizeMcpToolFilter } from './mcp-tool-filter-helpers.mjs';
@@ -36,7 +37,7 @@ import {
   VALID_PERMISSION_PRESETS,
 } from './ops-rpc-helpers.mjs';
 import { applyModelOperation, inspectModelOperation } from './remote-model.mjs';
-import { inspectDecisionReceipt, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
+import { inspectDecisionReceipt, inspectSessionIdle, recoverDesktopSteers, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
 import { getHostState } from './shared-state.mjs';
 import { DSH_SEARCH_POLICY, normalizeHostnamePolicyList } from './web-access-guard-helpers.mjs';
 
@@ -126,6 +127,7 @@ export function apply(ctx) {
   /** Serialize concurrent `syncMcpServers` RPC calls so map/disposal ops never race. */
   let mcpSyncTail = Promise.resolve();
   const modelWrites = new Set();
+  const stopping = new Map();
 
   const REMOVED_UNMOUNT_WAIT_MS = 5_000;
 
@@ -161,7 +163,8 @@ export function apply(ctx) {
   }
 
   async function runSyncMcpServers(payload) {
-    state.remoteBrowserInApp = false;
+    state.legacyBrowserMcpInApp = false;
+    state.remoteBrowserInApp = state.nativeBrowserInApp === true;
     const mcpManager = ctx.get('mcpManager');
     const tools = ctx.get('tools');
     if (!mcpManager && !tools) {
@@ -272,8 +275,9 @@ export function apply(ctx) {
     }
     const browsers = servers.filter(entry => entry?.enabled !== false && entry?.name === 'lobster-browser');
     const browserBinding = browsers[0]?.env?.LOBSTERAI_DESKTOP_BROWSER_BINDING;
-    state.remoteBrowserInApp = browsers.length === 1 && activeRegistered.has('lobster-browser')
+    state.legacyBrowserMcpInApp = browsers.length === 1 && activeRegistered.has('lobster-browser')
       && typeof browserBinding === 'string' && browserBinding.endsWith(':in-app');
+    state.remoteBrowserInApp = state.nativeBrowserInApp === true || state.legacyBrowserMcpInApp === true;
     state.reconcileToolDisclosure?.();
 
     return {
@@ -394,7 +398,8 @@ export function apply(ctx) {
               bootedAt: state.bootedAt,
               remoteTurnEvidenceVersion: 1,
               desktopTurnStopVersion: 1,
-              remoteModelReceiptVersion: 1,
+              remoteModelReceiptVersion: ctx.get('sessionController') ? 1 : 0,
+              sessionServicesReady: Boolean(ctx.get('workspaceRegistry') && ctx.get('sessionController')),
               pluginsReady: { ...state.pluginsReady },
               providers: llm ? llm.listProviders() : [],
               mcpServers: [
@@ -424,6 +429,14 @@ export function apply(ctx) {
               return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
             }
             const result = await state.listCatalogModels(payload);
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'resolveCatalogModels': {
+            if (!state.resolveCatalogModels) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.resolveCatalogModels(payload);
             return jsonResponse({ ok: true, result });
           }
 
@@ -626,8 +639,15 @@ export function apply(ctx) {
             });
           }
 
-          case 'inspectModelOperation':
-            return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+          case 'inspectModelOperation': {
+            const id = payload?.sessionId;
+            if (!payload?.confirmNotReceived) return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { matched: false } });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload, true) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'applyModelOperation': {
             const id = payload?.sessionId;
             if (modelWrites.has(id)) throw new Error('Model selection already pending');
@@ -675,10 +695,34 @@ export function apply(ctx) {
             }
             return jsonResponse({ ok: true, result: { requested, status } });
           }
+          case 'desktopCommands': {
+            if (!payload?.command && !ctx.get('agents')?.get(payload?.sessionId)) return jsonResponse({ ok: true, result: [] });
+            const bound = state.sessionContexts.get(payload?.sessionId);
+            if (!bound?.coworkSessionId || bound.coworkSessionId !== payload.coworkSessionId) throw new Error('Desktop binding changed');
+            return jsonResponse({ ok: true, result: desktopCommands(ctx, payload) });
+          }
           case 'inspectDesktopTurn':
-            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, false, true) });
-          case 'cancelDesktopTurn':
-            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+          case 'cancelDesktopTurn': {
+            const cancel = action === 'cancelDesktopTurn';
+            if (!payload?.confirmReturnedInput && !payload?.confirmChildren) {
+              if (!payload?.stopId) return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
+              // An inspection cannot acknowledge a later request to actually cancel.
+              const key = JSON.stringify([action, payload.sessionId, payload.requestId, payload.stopId, payload.localSteerIds, payload.recoverCompletedCua]);
+              let work = stopping.get(key);
+              if (!work) {
+                work = remoteTurnOperation(ctx, payload, cancel, true).finally(() => stopping.delete(key));
+                stopping.set(key, work);
+              }
+              const result = await work;
+              return jsonResponse({ ok: true, result: { ...result, stopId: payload.stopId } });
+            }
+            const id = payload.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { status: 'unknown' } });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'inspectUserTerminal': {
             const controller = ctx.get('terminalController');
             const agent = ctx.get('agents')?.get(payload?.sessionId);
@@ -689,8 +733,22 @@ export function apply(ctx) {
           }
           case 'inspectSessionIdle':
             return jsonResponse({ ok: true, result: await inspectSessionIdle(ctx, payload) });
-          case 'repairInterruptedRemoteTurn':
-            return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+          case 'repairInterruptedRemoteTurn': {
+            const id = payload?.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: false });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+            } finally { modelWrites.delete(id); }
+          }
+          case 'recoverDesktopSteers': {
+            const id = payload?.sessionId;
+            if (modelWrites.has(id)) return jsonResponse({ ok: true, result: false });
+            modelWrites.add(id);
+            try {
+              return jsonResponse({ ok: true, result: await recoverDesktopSteers(ctx, payload) });
+            } finally { modelWrites.delete(id); }
+          }
           case 'inspectRemoteTurn':
           case 'cancelRemoteTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, action === 'cancelRemoteTurn') });
@@ -820,6 +878,11 @@ export function apply(ctx) {
             if (typeof p.searchPolicy === 'string' && validSearchPolicies.has(p.searchPolicy)) {
               state.searchPolicy = p.searchPolicy;
             }
+            if (typeof p.remoteBrowserInApp === 'boolean') {
+              state.nativeBrowserInApp = p.remoteBrowserInApp;
+              state.remoteBrowserInApp = state.nativeBrowserInApp || state.legacyBrowserMcpInApp === true;
+              state.reconcileToolDisclosure?.();
+            }
             state.resetWebSearchCooldown?.();
             ctx.emit('web/providers-changed');
             return jsonResponse({
@@ -903,6 +966,10 @@ export function apply(ctx) {
             if (!sessionId) {
               return jsonResponse({ ok: false, error: 'sessionId is required' }, 400);
             }
+            // The RPC can mount before the workspace registry. Leave the deletion
+            // pending until both the membership and journal can be removed.
+            const registry = ctx.get('workspaceRegistry');
+            if (!registry) return jsonResponse({ ok: true, result: { sessionId, skipped: true } });
             const removedSession = state.sessionContexts.delete(sessionId);
             const removedDelegated = state.delegatedChildAgents.delete(sessionId);
             if (removedSession || removedDelegated) {
@@ -919,6 +986,7 @@ export function apply(ctx) {
               }
             }
             await state.disposeLiveAgent?.(sessionId, 'session-deleted');
+            await registry.forgetDeletedSession(sessionId);
             const removedPaths = await removeSessionDirectories(sessionId);
             return jsonResponse({ ok: true, result: { sessionId, removedPaths } });
           }

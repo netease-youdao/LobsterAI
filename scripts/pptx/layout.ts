@@ -42,7 +42,7 @@ export interface Contents {
   chart?: { box: Box; data: Extract<Page, { kind: typeof Kind.Chart }>['chart'] };
   table?: { box: Box; rows: string[][]; weights: number[]; size: number };
 }
-interface Picture { box: Box; alt: string; image: Illustration }
+interface Picture { box: Box; alt: string; image: Illustration; bleed?: boolean }
 
 export const palette = {
   [Theme.Brief]: { paper: 'F9FBFA', ink: '102E37', muted: '47616B', accent: '006D64', tint: 'D8EDE6', series: ['547B99', '007463', 'AE5425'] },
@@ -107,7 +107,7 @@ function picturePair(a: Illustration, b: Illustration, area: Box) {
   return [rect(x, y, h * r1, h), rect(x + h * r1 + gap, y, h * r2, h)];
 }
 
-function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, Illustration>, arrangement: Arrangement): Contents {
+function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, Illustration>, arrangement: Arrangement, timeline: boolean): Contents {
   const wide = arrangement === Arrangement.Wide, stacked = arrangement === Arrangement.Stack;
   const page = plan.pages[index];
   const p = resolvePalette(plan, assets);
@@ -145,7 +145,37 @@ function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, 
   }
   const pageNumber = (index + 1).toString().padStart(2, '0');
   const photo = 'image' in page ? page.image : undefined;
-  if (photo) {
+  if (opener && photo && 'bleed' in photo && photo.bleed) {
+    const image = assets.get(photo.asset);
+    if (!image) throw new Error('Supply the authorized local image for ' + photo.asset + '.');
+    output.background = '151B24';
+    output.photo = { box: rect(0, 0, 960, 540), image, alt: photo.alt, bleed: true };
+    text('kicker', page.kicker, rect(54, 47, 438, 52), [19, 17, 15], 'FFE0A8', true);
+    text('title', page.title, rect(51, 106, 448, 184), [92, 70, 58, 50, 44, 38, 32], 'FFFFFF', true);
+    text('body', page.body, rect(55, 314, 432, 140), [25, 23, 21, 19], 'FFFFFF');
+    text('source', page.source, rect(55, 478, 432, 45), [14, 12], 'F5F2EA');
+    return output;
+  } else if (photo && 'items' in page) {
+    const image = assets.get(photo.asset);
+    if (!image) throw new Error('Supply the authorized local image for ' + photo.asset + '.');
+    const width = wide ? 488 : 380;
+    const x = reverse ? 48 : 912 - width;
+    const top = page.kicker ? 124 : 99;
+    const target = rect(reverse ? x + width + 36 : 48, 32, 828 - width, 432);
+    output.photo = { box: contained(image, target), image, alt: photo.alt };
+    text('kicker', page.kicker, rect(x, 18, width, 30), [18, 16], accent, true);
+    text('title', page.title, rect(x, top - 72, width, 64), [36, 32, 28, 24], ink, true);
+    const row = (475 - top) / page.items.length;
+    const ordered = page.kind === Kind.Timeline || page.kind === Kind.Process;
+    const inset = ordered ? 26 : 0;
+    if (ordered) output.marks = [{ shape: Mark.Square, color: accent, x: x + 5, y: top + 18, w: 2, h: row * (page.items.length - 1) }];
+    page.items.forEach((item, i) => {
+      const suffix = '-' + (i + 1), y = top + row * i;
+      if (ordered) output.marks!.push({ shape: Mark.Circle, color: accent, x, y: y + 12, w: 12, h: 12 });
+      text('item' + suffix, item.title, rect(x + inset, y, width - inset, 36), [23, 21, 18], accent, true);
+      text('detail' + suffix, item.body, rect(x + inset, y + 37, width - inset, row - 41), [normal, minimum], ink);
+    });
+  } else if (photo && !('items' in page)) {
     const image = assets.get(photo.asset);
     if (!image) throw new Error('Supply the authorized local image for ' + photo.asset + '.');
     if ('alongside' in page && page.alongside) {
@@ -340,7 +370,7 @@ function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, 
     } else if ('items' in page && editorial(page, plan.theme)) {
       composeEditorial(page, text, start, height, ink, accent, muted, minimum, stacked);
     } else if ('items' in page) {
-      const horizontal = !stacked && (page.kind === Kind.Process || (page.kind === Kind.Compare && page.items.length === 2));
+      const horizontal = timeline || (!stacked && (page.kind === Kind.Process || (page.kind === Kind.Compare && page.items.length === 2)));
       const count = page.items.length;
       const itemH = page.items.every(item => fits(plan.format(item.title), 26, 898 / count - 34, 42)) ? 42 : 78;
       const detailW = 898 / count - 34;
@@ -349,12 +379,17 @@ function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, 
         const width = lineUnits(value) * normal;
         return !value.includes('\n') && width > detailW && width <= detailW + normal * 2 && width * minimum / normal <= detailW;
       });
+      if (timeline) {
+        output.marks ??= [];
+        output.marks.push({ shape: Mark.Square, color: accent, x: 56, y: start + 78, w: 898 * (count - 1) / count, h: 3 });
+      }
       page.items.forEach((item, i) => {
         const suffix = '-' + (i + 1);
         if (horizontal) {
           const w = 898 / count, x = 48 + i * w;
           const order = (i + 1).toString().padStart(2, '0');
-          text('step' + suffix, order, rect(x, start + 27, w - 34, 70), [46, 34], accent, true);
+          if (timeline) output.marks!.push({ shape: Mark.Circle, color: accent, x, y: start + 71, w: 17, h: 17 });
+          else text('step' + suffix, order, rect(x, start + 27, w - 34, 70), [46, 34], accent, true);
           text('choice' + suffix, item.title, rect(x, start + 112, w - 34, itemH), [28, 26, 24, 22], ink, true);
           text('detail' + suffix, item.body, rect(x, start + 124 + itemH, detailW, height - 124 - itemH), compact ? [minimum] : [normal, minimum], muted);
         } else {
@@ -375,11 +410,17 @@ function compose(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, 
 }
 
 /** Only fitting alternatives enter the sequence. Explicit arrangements are locks. */
-export function layoutOptions(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, Illustration>) {
+export function layoutOptions(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, Illustration>, template = false) {
   const page = plan.pages[index];
   const { Side, Wide, Stack } = Arrangement;
+  // Existing templates use item/explanation slots. A track has a different set of text anchors.
+  const track = !template && page.kind === Kind.Timeline && (plan.theme === Theme.Story || plan.theme === Theme.Lesson)
+    && !plan.appearance && !page.role && !page.image;
   let choices: Arrangement[] = [Side];
-  if ('alongside' in page && page.alongside) choices = [Wide, Side];
+  if ('image' in page && page.image && 'bleed' in page.image && page.image.bleed) choices = [Side];
+  else if ('alongside' in page && page.alongside) choices = [Wide, Side];
+  else if ('items' in page && page.image) choices = [Side, Wide];
+  else if (track) choices.push(Stack);
   else if (('image' in page && page.image) || (page.kind === Kind.Table && !page.weights)) choices = [Side, Wide, Stack];
   else if (page.kind === Kind.Chart && (page.focus || page.caption)) choices.push(Wide);
   else if (editorial(page, plan.theme) || page.kind === Kind.Decision || (page.kind === Kind.Compare && page.items.length === 2)
@@ -392,7 +433,7 @@ export function layoutOptions(plan: PreparedPlan, index: number, assets: Readonl
   let failure: unknown;
   for (const variant of choices) {
     try {
-      const candidate = compose(plan, index, assets, variant);
+      const candidate = compose(plan, index, assets, variant, track && variant === Side);
       const picture = candidate.photo?.box;
       const title = candidate.text.find(t => t.name === 'title')!;
       const body = candidate.text.filter(t => t.name === 'body' || t.name.startsWith('detail-') || t.name.startsWith('explanation-'));
@@ -407,6 +448,7 @@ export function layoutOptions(plan: PreparedPlan, index: number, assets: Readonl
         if (variant === Stack && picture.w >= 640 && picture.w / picture.h >= 1.7) score += 58;
       }
       if (editorial(page, plan.theme) && variant === Side) score += 45;
+      if (track && variant === Side) score += 18;
       if (page.kind === Kind.Decision && plan.theme === Theme.Lesson && variant === Stack) score += 20;
       if (page.kind === Kind.Process && plan.mode === Mode.Read && variant === Stack) score += 6;
       if (page.kind === Kind.Chart && page.chart.labels.length > 6 && variant === Wide) score += 5;
@@ -431,8 +473,8 @@ export function transition(before: Contents, after: Contents, first: Page, secon
   return 0;
 }
 
-export function layoutPage(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, Illustration>, previous: Contents[] = []): Contents {
-  const options = layoutOptions(plan, index, assets);
+export function layoutPage(plan: PreparedPlan, index: number, assets: ReadonlyMap<string, Illustration>, previous: Contents[] = [], template = false): Contents {
+  const options = layoutOptions(plan, index, assets, template);
   if (index && previous.length) {
     for (const item of options) item.score += transition(previous.at(-1)!, item.candidate, plan.pages[index - 1], plan.pages[index]);
     options.sort((a, b) => b.score - a.score);

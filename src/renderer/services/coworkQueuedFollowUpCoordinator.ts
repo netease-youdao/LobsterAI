@@ -14,6 +14,7 @@ import {
   beginStopRequest,
   markStopUnconfirmed,
   removePendingSteer,
+  removeRejectedSteer,
   setDraftKitIds,
   setDraftSkillIds,
   setSteerDelivery,
@@ -111,16 +112,27 @@ export class CoworkQueuedFollowUpCoordinator {
     this.handleSessionIdle(sessionId);
   }
 
+  // A lost or late admission response can leave the old click in the FIFO.
+  // The durable draft now owns it. Do not touch unrelated queued messages.
+  handleRecoveredSteers(sessionId: string, ids: string[]): void {
+    const active = this.inFlightBySessionId.get(sessionId);
+    if (active?.steering && ids.includes(active.steerId)) active.cancelled = true;
+    for (const steerId of ids) {
+      this.dependencies.dispatch(removePendingSteer({ sessionId, steerId }));
+      this.dependencies.dispatch(removeRejectedSteer({ sessionId, steerId }));
+    }
+  }
+
   handleSessionIdle(sessionId: string): void {
     this.clearWaitingSteers(sessionId);
     this.startingQueuedTurnSessionIds.delete(sessionId);
     this.cancelPendingClick(sessionId);
   }
 
-  handleStopRequested(sessionId: string): number | undefined {
+  handleStopRequested(sessionId: string, runId?: string): number | undefined {
     if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) return;
     const id = ++this.stopSequence;
-    this.dependencies.dispatch(beginStopRequest({ sessionId, id }));
+    this.dependencies.dispatch(beginStopRequest({ sessionId, id, runId }));
     // Also protect messages queued after the click but before the engine replies.
     this.pausedAfterStop.add(sessionId);
     this.cancelPendingClick(sessionId);
@@ -329,6 +341,7 @@ export class CoworkQueuedFollowUpCoordinator {
       const sent = await this.dependencies.continueSession({
         sessionId,
         prompt: finalPrompt,
+        ...(queuedSteer.collaborationMode ? { collaborationMode: queuedSteer.collaborationMode } : {}),
         systemPrompt: buildCoworkContinuationSystemPrompt(
           queuedSteer.skillPrompt,
           this.dependencies.getState().cowork.config.systemPrompt,

@@ -17,6 +17,7 @@ class AppUpdateTest {
             "com.oppo.market" to "oppo", "com.heytap.market" to "oppo",
             "com.bbk.appstore" to "vivo", "com.hihonor.appmarket" to "honor",
             "com.tencent.android.qqdownloader" to "yingyongbao",
+            "com.lenovo.leos.appstore" to "lenovo",
         )) {
             assertEquals(channel, appUpdateChannel(installer, "official"))
             assertEquals(channel, appUpdateChannel(null, channel))

@@ -75,7 +75,8 @@ export class RemoteQuestionService {
   }
   register(input: QuestionRegistration): LocalQuestionState | null {
     const questions = parseRemoteQuestionItems(input.questions), binding = this.getBinding(input.sessionId);
-    if (!questions || !binding || !Number.isFinite(input.expiresAt) || input.expiresAt <= Date.now()) return null;
+    if (!questions || !binding || !Number.isFinite(input.expiresAt)) return null;
+    const expired = input.expiresAt <= Date.now();
     const customTitle = typeof input.title === 'string' ? input.title.trim() : '';
     const title = customTitle && new TextEncoder().encode(customTitle).length <= 512
       ? customTitle
@@ -95,14 +96,20 @@ export class RemoteQuestionService {
 
     if (previous) {
       if (previous.state.operationDigest !== operationDigest) return null;
+      const suspended = !previous.submission && previous.state.status === RemoteQuestionStatus.Pending
+        && previous.state.resolution.phase === 'unknown' && previous.state.resolution.source === null;
+      // A replay can restore desktop handling after the mobile deadline.
+      if (expired && !(suspended && input.remoteOnlyExpiry && input.kind === RemoteQuestionKind.Native && input.operation)) return null;
       this.adapters.set(id, input);
-      // A fresh, engine-owned pending registration can only reopen an unsubmitted transport suspension.
-      if (!previous.submission && previous.state.status === RemoteQuestionStatus.Pending && previous.state.resolution.phase === 'unknown'
-        && previous.state.resolution.source === null) this.transaction(() => {
-        previous.state.resolution.phase = 'idle'; previous.state.remoteAllowed = previous.binding.owner !== null; previous.state.requiresLocalAction = false; this.save(previous);
+      if (suspended) this.transaction(() => {
+        previous.state.resolution.phase = 'idle';
+        previous.state.remoteAllowed = !expired && previous.binding.owner !== null;
+        previous.state.requiresLocalAction = !previous.state.remoteAllowed;
+        this.save(previous);
       });
       return previous.state;
     }
+    if (expired) return null;
     const state: LocalQuestionState = { requestId: input.requestId, sessionId: input.sessionId, questionId: id, runId: binding.runId,
       questionVersion: '1', operationDigest, title, status: RemoteQuestionStatus.Pending, expiresAt: new Date(input.expiresAt).toISOString(),
       remoteAllowed: binding.owner !== null, requiresLocalAction: binding.owner === null, allowCancel: true, questions,

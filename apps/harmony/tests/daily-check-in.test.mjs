@@ -2,7 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {fixture} from './fixtures/business-forms.mjs';
-import {readGift,claimGift,GiftError} from '../entry/src/main/ets/model/DailyCheckIn.ts';
+import {readGift,claimGift,GiftError,showsHomeGift} from '../entry/src/main/ets/model/DailyCheckIn.ts';
+
+test('home gift dismissal lasts for one process and one account',()=>{
+  const eligible={claimed:false,claimable:true};
+  const dismissed=['account-a'];
+  assert.equal(showsHomeGift(eligible,false,false,'account-a',dismissed),false);
+  assert.equal(showsHomeGift(eligible,false,false,'account-b',dismissed),true);
+  assert.equal(showsHomeGift(eligible,false,false,'account-a',[]),true);
+  assert.equal(showsHomeGift(eligible,false,false,'',[]),false);
+});
+test('home gift stays hidden until loaded and after claiming, including failed refreshes',()=>{
+  assert.equal(showsHomeGift(undefined,false,false,'a',[]),false);
+  assert.equal(showsHomeGift({claimed:true},false,false,'a',[]),false);
+  assert.equal(showsHomeGift({claimed:true},true,false,'a',[]),false);
+  assert.equal(showsHomeGift(undefined,true,false,'a',[]),true);
+  assert.equal(showsHomeGift(undefined,false,true,'a',[]),true);
+});
 
 test('same claim key replays the receipt and an already claimed activity cannot be claimed again',async t=>{
   const server=fixture().listen(0,'127.0.0.1');

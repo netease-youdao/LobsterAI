@@ -1,8 +1,15 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 import type { GenerateSessionTitleRequest } from '../common/sessionTitle';
-import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
-import type { ScheduledRunSessionRequest } from '../scheduledTask/types';
+import {
+  IpcChannel as ScheduledTaskIpc,
+  type ScheduledTaskRetentionPolicy,
+} from '../scheduledTask/constants';
+import type {
+  DeleteScheduledTaskOptions,
+  RunFollowUpRequest,
+  ScheduledRunSessionRequest,
+} from '../scheduledTask/types';
 import { AccountMenuMoreIpc } from '../shared/accountMenuMore/constants';
 import {
   type ActivityHostExecuteActionInput,
@@ -105,9 +112,11 @@ import {
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
 import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
+import type { CoworkGoalActionRequest } from '../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
+import type { CoworkCollaborationMode, CoworkPlanState } from '../shared/cowork/planMode';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
-import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions, DelegatedRunSearchRequest } from '../shared/cowork/sessionFilter';
 import {
   type CoworkSideChatActionResponse,
   type CoworkSideChatCreateRequest,
@@ -131,6 +140,13 @@ import {
   type CoworkSideChatStreamStatusEvent,
 } from '../shared/cowork/sideChat';
 import type { CoworkSteerRequest } from '../shared/cowork/steer';
+import {
+  type DarklineExecuteRequest,
+  type DarklineExecuteResponse,
+  DarklineIpc,
+  type DarklineWebViewerRequest,
+  type DarklineWebViewerResponse,
+} from '../shared/darkline/constants';
 import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
@@ -231,6 +247,7 @@ import {
   type ProviderConnectionTestRequest,
   ProviderModelDiscoveryIpcChannel,
   type ProviderModelDiscoveryRequest,
+  type ProviderModelMetadataLookupRequest,
 } from '../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
@@ -341,6 +358,7 @@ contextBridge.exposeInMainWorld('electron', {
     panelReady: revision => ipcRenderer.invoke(DesktopCompanionIpc.PanelReady, revision),
     stageCommand: command => ipcRenderer.invoke(DesktopCompanionIpc.StageCommand, command),
     resizeSurface: size => ipcRenderer.send(DesktopCompanionIpc.ResizeSurface, size),
+    getSelection: () => ipcRenderer.invoke(DesktopCompanionIpc.GetSelection),
     selectionCommand: command => ipcRenderer.invoke(DesktopCompanionIpc.SelectionCommand, command),
     startQuickAnswer: request => ipcRenderer.invoke(DesktopCompanionIpc.QuickAnswerStart, request),
     abortQuickAnswer: requestId => ipcRenderer.invoke(DesktopCompanionIpc.QuickAnswerAbort, requestId),
@@ -658,6 +676,8 @@ contextBridge.exposeInMainWorld('electron', {
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.Discover, request),
+    lookupModelMetadata: (request: ProviderModelMetadataLookupRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.LookupModelMetadata, request),
     testConnection: (request: ProviderConnectionTestRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.TestConnection, request),
   },
@@ -948,6 +968,7 @@ contextBridge.exposeInMainWorld('electron', {
       prompt: string;
       cwd?: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       title?: string;
       activeSkillIds?: string[];
       exampleConnectorId?: string;
@@ -980,6 +1001,7 @@ contextBridge.exposeInMainWorld('electron', {
       sessionId: string;
       prompt: string;
       systemPrompt?: string;
+      collaborationMode?: CoworkCollaborationMode;
       activeSkillIds?: string[];
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
@@ -1062,27 +1084,45 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubmitSteer, options),
     runGoalCommand: (options: { sessionId: string; command: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GoalCommand, options),
+    runGoalAction: (options: CoworkGoalActionRequest) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GoalAction, options),
+    setPlanMode: (options: { sessionId: string; active: boolean }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SetPlanMode, options),
+    hydrateSessionModes: (options: { sessionId: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.HydrateSessionModes, options),
     refreshTurnUsage: (options: { sessionId: string; messageId: string }): Promise<CoworkTurnUsage | null> =>
       ipcRenderer.invoke(CoworkIpcChannel.RefreshTurnUsage, options),
-    stopSession: (sessionId: string) =>
-      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId),
+    stopSession: (sessionId: string, target?: import('../shared/cowork/desktopStop').DesktopStopTarget) =>
+      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId, target),
+    desktopStopControl: (input: import('../shared/cowork/desktopStop').DesktopStopControl) =>
+      ipcRenderer.invoke(CoworkIpcChannel.DesktopStopControl, input),
     deleteSession: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.DeleteSession, sessionId),
     deleteSessions: (sessionIds: string[]) =>
       ipcRenderer.invoke(CoworkIpcChannel.DeleteSessions, sessionIds),
     setSessionPinned: (options: { sessionId: string; pinned: boolean }) =>
-      ipcRenderer.invoke('cowork:session:pin', options),
+      ipcRenderer.invoke(CoworkIpcChannel.PinSession, options),
     reorderPinnedSessions: (options: { sessionIds: string[] }) =>
       ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.RenameSession, options),
     continueLegacySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.ContinueLegacySession, id, token),
+    listRecoveredSteers: (id: string) => ipcRenderer.invoke(CoworkIpcChannel.ListRecoveredSteers, id),
+    prepareRecoveredSteer: (sessionId: string, id: string) => ipcRenderer.invoke(CoworkIpcChannel.PrepareRecoveredSteer, sessionId, id),
+    deleteRecoveredSteer: (sessionId: string, id: string) => ipcRenderer.invoke(CoworkIpcChannel.DeleteRecoveredSteer, sessionId, id),
+    onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, id: string, clientIds: string[]) => callback(id, clientIds);
+      ipcRenderer.on(CoworkIpcChannel.RecoveredSteersChanged, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.RecoveredSteersChanged, handler);
+    },
     createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
+    restoreReadOnlySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.RestoreReadOnlySession, id, token),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
       title?: string;
     }) => ipcRenderer.invoke(CoworkIpcChannel.ForkSession, options),
-    getSession: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.GetSession, sessionId),
+    getSession: (sessionId: string, options?: { awaitRecovery?: boolean }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GetSession, sessionId, options),
     markSessionViewed: (sessionId: string) =>
       ipcRenderer.invoke(CoworkIpcChannel.MarkSessionViewed, sessionId),
     setActiveSession: (sessionId: string | null) =>
@@ -1139,10 +1179,38 @@ contextBridge.exposeInMainWorld('electron', {
     }) => ipcRenderer.invoke(CoworkIpcChannel.SubTaskHistory, options),
     listSubagentSessions: (parentSessionId: string) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentList, { parentSessionId }),
-    listSubagentSessionsByAgent: (options: { agentId: string; limit?: number; offset?: number }) =>
-      ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    listSubagentSessionsByAgent: (options: {
+      agentId: string;
+      limit?: number;
+      offset?: number;
+      crossAgentOnly?: boolean;
+    }) => ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    searchSubagentSessions: (options?: DelegatedRunSearchRequest) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentSearch, options ?? {}),
+    promoteSubagentRun: (options: { parentSessionId: string; runId: string; initialPrompt?: string }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentPromote, options),
     deleteSubagentSession: (options: { parentSessionId: string; runId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentDelete, options),
+    onSubagentsChanged: (
+      callback: (data: {
+        parentSessionId: string;
+        agentIds: string[];
+        runId?: string;
+        status?: 'running' | 'done' | 'error';
+      }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        data: {
+          parentSessionId: string;
+          agentIds: string[];
+          runId?: string;
+          status?: 'running' | 'done' | 'error';
+        },
+      ) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.SubagentsChanged, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.SubagentsChanged, handler);
+    },
 
     // Media task management
     cancelMediaTask: (taskId: string) =>
@@ -1270,6 +1338,11 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = (_event: any, data: { sessionId: string; goal: any }) => callback(data);
       ipcRenderer.on(CoworkIpcChannel.StreamGoal, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamGoal, handler);
+    },
+    onStreamPlan: (callback: (data: { sessionId: string; plan: CoworkPlanState }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; plan: CoworkPlanState }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamPlan, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPlan, handler);
     },
     onStreamTurnUsage: (
       callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
@@ -1645,6 +1718,12 @@ contextBridge.exposeInMainWorld('electron', {
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) =>
       ipcRenderer.invoke(ArtifactWorkspaceIpc.ListDirectory, request ?? {}) as Promise<ListWorkspaceDirectoryResponse>,
   },
+  darkline: {
+    execute: (request: DarklineExecuteRequest) =>
+      ipcRenderer.invoke(DarklineIpc.Execute, request) as Promise<DarklineExecuteResponse>,
+    openWebViewer: (request?: DarklineWebViewerRequest) =>
+      ipcRenderer.invoke(DarklineIpc.OpenWebViewer, request ?? {}) as Promise<DarklineWebViewerResponse>,
+  },
   autoLaunch: {
     get: () => ipcRenderer.invoke(AppSettingsIpc.GetAutoLaunch),
     set: (enabled: boolean) => ipcRenderer.invoke(AppSettingsIpc.SetAutoLaunch, enabled),
@@ -1856,7 +1935,8 @@ contextBridge.exposeInMainWorld('electron', {
     get: (id: string) => ipcRenderer.invoke(ScheduledTaskIpc.Get, id),
     create: (input: any) => ipcRenderer.invoke(ScheduledTaskIpc.Create, input),
     update: (id: string, input: any) => ipcRenderer.invoke(ScheduledTaskIpc.Update, id, input),
-    delete: (id: string) => ipcRenderer.invoke(ScheduledTaskIpc.Delete, id),
+    delete: (id: string, options?: DeleteScheduledTaskOptions) =>
+      ipcRenderer.invoke(ScheduledTaskIpc.Delete, id, options),
     toggle: (id: string, enabled: boolean) =>
       ipcRenderer.invoke(ScheduledTaskIpc.Toggle, id, enabled),
 
@@ -1870,6 +1950,13 @@ contextBridge.exposeInMainWorld('electron', {
     listRuns: (taskId: string, limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListRuns, taskId, limit, offset, filter),
     countRuns: (taskId: string) => ipcRenderer.invoke(ScheduledTaskIpc.CountRuns, taskId),
+    runFollowUp: (input: RunFollowUpRequest) => ipcRenderer.invoke(ScheduledTaskIpc.RunFollowUp, input),
+    runNotices: (readIds?: string[]) => ipcRenderer.invoke(ScheduledTaskIpc.RunNotices, readIds),
+    getStorageSummary: () => ipcRenderer.invoke(ScheduledTaskIpc.GetStorageSummary),
+    cleanStorage: () => ipcRenderer.invoke(ScheduledTaskIpc.CleanStorage),
+    getRetentionPolicy: () => ipcRenderer.invoke(ScheduledTaskIpc.GetRetentionPolicy),
+    setRetentionPolicy: (policy: ScheduledTaskRetentionPolicy) =>
+      ipcRenderer.invoke(ScheduledTaskIpc.SetRetentionPolicy, policy),
     listAllRuns: (limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListAllRuns, limit, offset, filter),
     resolveSession: (input: string | ScheduledRunSessionRequest) =>

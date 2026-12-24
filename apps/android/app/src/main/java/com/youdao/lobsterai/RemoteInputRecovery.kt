@@ -28,7 +28,7 @@ internal object RemoteInputPreparationFailure {
         "ASSET_UNAVAILABLE" -> "电脑端未能读取或验证附件，请确认电脑在线后重试。"
         "ATTACHMENT_INVALID" -> "附件格式或内容无法处理，请更换附件后重试。"
         "WORKSPACE_UNAVAILABLE" -> "电脑上的工作区当前不可用，请回电脑检查后重试。"
-        "INPUT_VERSION_CONFLICT" -> "会话内容已更新，请刷新后重新发送。"
+        RemoteInputConflict.REASON -> "会话内容已更新，请刷新后重新发送。"
         "PREPARATION_FAILED" -> "电脑端准备输入失败，请检查电脑状态后重试。"
         else -> "输入准备失败，请重试。"
     }
@@ -79,8 +79,8 @@ internal object RemoteInputRecoveryReducer {
         require(inputs.size == uploadIds.size && uploadIds.toSet().size == uploadIds.size)
         return RemoteInputRecoveryRecord(owner, deviceId, draftId, purpose, sessionId, text,
             inputs.zip(uploadIds).map { (input, id) ->
-                RemoteRecoverableAttachment(id, input.fileName, input.mimeType, input.bytes.size.toLong(),
-                    sha256(input.bytes), input.image)
+                RemoteRecoverableAttachment(id, input.fileName, input.mimeType, input.size.toLong(),
+                    input.sha256, input.image)
             })
     }
 
@@ -141,9 +141,6 @@ internal object RemoteInputRecoveryReducer {
         val count = record.attachments.getOrNull(index)?.partCount ?: return emptySet()
         return (1..count).toSet() - serverCompleted
     }
-
-    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
-        .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 }
 
 /** Encrypted metadata plus private, no-backup attachment copies for process-death recovery. */
@@ -158,10 +155,14 @@ internal class RemoteInputRecoveryStore(context: Context) {
         inputs.forEachIndexed { index, input ->
             val file = attachmentFile(record.owner, record.draftId, index)
             val temporary = File(file.parentFile, file.name + ".tmp")
-            temporary.outputStream().use { it.write(input.bytes) }
-            check(temporary.renameTo(file) || runCatching {
-                temporary.copyTo(file, overwrite = true); temporary.delete(); true
-            }.getOrDefault(false)) { "保存附件恢复副本失败" }
+            try {
+                temporary.outputStream().use(input::writeTo)
+                check(temporary.renameTo(file) || runCatching {
+                    temporary.copyTo(file, overwrite = true); true
+                }.getOrDefault(false)) { "保存附件恢复副本失败" }
+            } finally {
+                temporary.delete()
+            }
         }
         save(record)
     }
@@ -184,11 +185,15 @@ internal class RemoteInputRecoveryStore(context: Context) {
 
     fun restoredInputs(record: RemoteInputRecoveryRecord): List<RemoteUploadInput> =
         record.attachments.mapIndexed { index, metadata ->
-            val bytes = attachmentFile(record.owner, record.draftId, index).readBytes()
-            check(bytes.size.toLong() == metadata.sizeBytes && sha256(bytes) == metadata.sha256) {
+            val file = attachmentFile(record.owner, record.draftId, index)
+            check(file.length() == metadata.sizeBytes && metadata.sizeBytes in 1..Int.MAX_VALUE.toLong()) {
                 "附件恢复副本已损坏"
             }
-            RemoteUploadInput(metadata.fileName, metadata.mimeType, bytes, metadata.image)
+            val input = if (!metadata.image && metadata.fileName.endsWith(".zip", ignoreCase = true)) {
+                RemoteUploadInput(metadata.fileName, metadata.mimeType, file, metadata.sizeBytes.toInt())
+            } else RemoteUploadInput(metadata.fileName, metadata.mimeType, file.readBytes(), metadata.image)
+            check(input.sha256 == metadata.sha256) { "附件恢复副本已损坏" }
+            input
         }
 
     fun remove(owner: String, draftId: String) {

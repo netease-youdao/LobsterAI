@@ -33,7 +33,9 @@ import {
 import type { CoworkErrorDetail } from '../shared/cowork/errorDetail';
 import {
   type CoworkGoal,
+  CoworkGoalActivation,
   normalizeCoworkGoal,
+  stripCoworkGoalActivation,
 } from '../shared/cowork/goal';
 import {
   type CoworkLlmTrace,
@@ -85,7 +87,7 @@ import {
   type ModelThinkingLevel,
   parseModelThinkingLevel,
 } from '../shared/providers/modelThinking';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
 import { RemoteTelemetryEvent } from '../shared/remote/telemetry';
 import { AgentAccessError, AgentOwnerStore, scopedSessionVisibilitySql } from './agentOwnership';
 import { t } from './i18n';
@@ -109,17 +111,20 @@ import {
 } from './libs/sessionProjectionNotifications';
 import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
+import { withAutomationLocalEviction } from './remote/automationHistoryLedger';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
 import { DesktopDeliveryTool, observeDesktopTool } from './remote/desktopDeliveryEvidence';
 import { retryLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
 import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
+import { deleteDeliveryReceiptsForSessions } from './remote/remoteDeliveryLedger';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
 import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
 import { RemoteStore } from './remote/remoteStore';
 import { remoteDiagnosticLog } from './remote/remoteSyncLog';
 import { captureRemoteTelemetry } from './remote/remoteTelemetry';
 import { foldScheduledSessions, UNFOLDED_SCHEDULED_SESSION_SQL } from './scheduledTask/foldScheduledSessions';
+import { deleteSubagentHistoryForSessions } from './subagentHistoryCleanup';
 
 const VISIBLE_COWORK_SESSION_SQL = `${VISIBLE_SUBAGENT_SESSION_SQL} AND ${UNFOLDED_SCHEDULED_SESSION_SQL}`;
 
@@ -711,6 +716,7 @@ export interface CoworkSessionSummary {
   forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
   source?: CoworkSessionSource | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -921,6 +927,7 @@ interface CoworkSessionSummaryRow {
   fork_mode?: string | null;
   fork_git_branch?: string | null;
   goal_json?: string | null;
+  is_read_only_history?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -965,6 +972,7 @@ export interface CreateCoworkSessionOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private sessionExistsStmt?: Database.Statement;
   private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
@@ -1112,12 +1120,22 @@ export class CoworkStore {
     const sourceColumn = this.hasCoworkSessionColumn('source')
       ? `${sessionAlias}.source`
       : 'NULL AS source';
+    const readOnlyHistoryColumn = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_session_ownership'")
+      .get()
+      ? `(
+          SELECT CASE WHEN o.ownership_status = '${RemoteHistoryRestore.ReadOnly}' THEN 1 ELSE 0 END
+          FROM cowork_session_ownership o
+          WHERE o.session_id = ${sessionAlias}.id
+          LIMIT 1
+        ) AS is_read_only_history`
+      : '0 AS is_read_only_history';
 
     return `${sessionAlias}.id, ${sessionAlias}.title, ${sessionAlias}.scheduled_task_id,
       ${sessionAlias}.status, ${sessionAlias}.pinned, ${sessionAlias}.pin_order,
       ${sessionAlias}.cwd, ${sessionAlias}.agent_id, ${imPlatformColumn}, ${sourceColumn},
       ${sessionAlias}.parent_session_id, ${parentSessionTitleColumn}, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
-      ${forkGitBranchColumn}, ${sessionAlias}.goal_json,
+      ${forkGitBranchColumn}, ${sessionAlias}.goal_json, ${readOnlyHistoryColumn},
       ${sessionAlias}.created_at, ${sessionAlias}.updated_at`;
   }
 
@@ -1138,7 +1156,8 @@ export class CoworkStore {
   private parseGoalJson(value: string | null | undefined): CoworkGoal | null {
     if (!value) return null;
     try {
-      return normalizeCoworkGoal(JSON.parse(value));
+      const normalized = normalizeCoworkGoal(JSON.parse(value));
+      return normalized ? { ...normalized, activation: CoworkGoalActivation.Disarmed } : null;
     } catch (error) {
       console.warn('[CoworkStore] Failed to parse goal_json:', error);
       return null;
@@ -1146,7 +1165,7 @@ export class CoworkStore {
   }
 
   private serializeGoal(goal: CoworkGoal | null | undefined): string | null {
-    return goal ? JSON.stringify(goal) : null;
+    return goal ? JSON.stringify(stripCoworkGoalActivation(goal)) : null;
   }
 
   private mapSessionSummaryRow(row: CoworkSessionSummaryRow): CoworkSessionSummary {
@@ -1167,6 +1186,7 @@ export class CoworkStore {
       forkMode: (row.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
       forkGitBranch: row.fork_git_branch?.trim() || null,
       goal: this.parseGoalJson(row.goal_json),
+      ...(row.is_read_only_history ? { readOnlyHistory: true } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1308,7 +1328,8 @@ export class CoworkStore {
 
   /** Existence check for polling loops; getSession also loads a page of messages. */
   sessionExists(id: string): boolean {
-    return this.getOne<{ found: number }>('SELECT 1 AS found FROM cowork_sessions WHERE id = ?', [id]) !== undefined;
+    this.sessionExistsStmt ??= this.db.prepare('SELECT 1 AS found FROM cowork_sessions WHERE id = ?');
+    return this.sessionExistsStmt.get(id) !== undefined;
   }
 
   getSession(id: string, messageLimit = COWORK_MESSAGE_PAGE_SIZE): CoworkSession | null {
@@ -2015,6 +2036,7 @@ export class CoworkStore {
       `,
         )
         .run(...values);
+      if (updates.permissionPreset !== undefined) this.remote.permissionChanged(id);
     });
   }
 
@@ -2046,11 +2068,13 @@ export class CoworkStore {
     }));
   }
 
-  private deleteSessionRows(ids: string[]): string[] {
+  private deleteSessionRows(ids: string[], options?: { skipRemoteDeletion?: boolean }): string[] {
     if (ids.length === 0) return [];
     this.sessionProjectionNotifications.capture(ids);
     this.dshDeletions.record(ids);
-    for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
+    if (!options?.skipRemoteDeletion) {
+      for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
+    }
     const placeholders = ids.map(() => '?').join(',');
     const affectedArtifactRows = this.getAll<{ artifact_id: string }>(
       `SELECT DISTINCT artifact_id
@@ -2065,12 +2089,14 @@ export class CoworkStore {
       this.db.prepare(`DELETE FROM ${table} WHERE session_id IN (${placeholders})`).run(...ids);
     }
     this.db.prepare(`DELETE FROM cowork_messages WHERE session_id IN (${placeholders})`).run(...ids);
-    const hasSubagentBindingsTable = Boolean(
-      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dsh_subagent_agent_bindings'").get(),
+    deleteSubagentHistoryForSessions(this.db, ids);
+    const hasScheduledArchivesTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_scheduled_session_archives'").get(),
     );
-    if (hasSubagentBindingsTable) {
-      this.db.prepare(`DELETE FROM dsh_subagent_agent_bindings WHERE root_cowork_session_id IN (${placeholders})`).run(...ids);
+    if (hasScheduledArchivesTable) {
+      this.db.prepare(`DELETE FROM cowork_scheduled_session_archives WHERE session_id IN (${placeholders})`).run(...ids);
     }
+    deleteDeliveryReceiptsForSessions(this.db, ids);
     this.db.prepare(`DELETE FROM cowork_sessions WHERE id IN (${placeholders})`).run(...ids);
     const affectedArtifactIds = affectedArtifactRows.map(row => row.artifact_id);
     this.sessionProjectionNotifications.recordDeletion(ids, affectedArtifactIds);
@@ -2120,6 +2146,42 @@ export class CoworkStore {
     });
     this.markOrphanImplicitMemoriesStale();
     return affectedArtifactIds;
+  }
+
+  /**
+   * Removes local session records for storage eviction without emitting remote
+   * or automation-history deletion tombstones, and preserves extracted memories.
+   */
+  evictLocalSessions(ids: string[]): string[] {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    return this.runSessionTransaction(() =>
+      withAutomationLocalEviction(this.db, () =>
+        this.deleteSessionRows(uniqueIds, { skipRemoteDeletion: true }),
+      ),
+    );
+  }
+
+  /**
+   * Returns unpinned, non-running top-level sessions (including folded archives)
+   * bound to a scheduled task that have no child forks or subagent sessions.
+   */
+  listDeletableScheduledTaskSessionIds(taskId: string, actor?: RemoteOwner | null): string[] {
+    const normalized = taskId.trim();
+    if (!normalized) return [];
+    const access = scopedSessionVisibilitySql(this.db, actor, 's', true);
+    const rows = this.getAll<{ id: string }>(
+      `SELECT s.id
+       FROM cowork_sessions s
+       WHERE s.scheduled_task_id = ?
+         AND s.parent_session_id IS NULL
+         AND s.pinned = 0
+         AND s.status <> ?
+         AND ${access.sql}
+         AND NOT EXISTS (SELECT 1 FROM cowork_sessions c WHERE c.parent_session_id = s.id)`,
+      [normalized, CoworkSessionStatusValue.Running, ...access.parameters],
+    );
+    return rows.map(row => row.id);
   }
 
   setSessionPinned(id: string, pinned: boolean): number | null {
@@ -2210,7 +2272,7 @@ export class CoworkStore {
     // Keep in sync with isAgentSidebarSessionVisible for live renderer updates.
     if (agentSidebar) {
       clauses.push(`(NULLIF(TRIM(s.scheduled_task_id), '') IS NULL OR NULLIF(TRIM(s.parent_session_id), '') IS NOT NULL
-        OR s.pinned = 1 OR s.status = '${CoworkSessionStatusValue.Running}')`);
+        OR s.pinned = 1)`);
     }
     const parameters = [...access.parameters];
     if (agentId) {
@@ -2355,7 +2417,7 @@ export class CoworkStore {
     const limit = Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(COWORK_SESSION_FILTER_MAX_LIMIT, Math.floor(requestedLimit)))
       : COWORK_SESSION_FILTER_DEFAULT_LIMIT;
-    const filter = this.sessionListFilter(undefined, actor, undefined, true);
+    const filter = this.sessionListFilter(undefined, actor, undefined, query.showScheduled === false);
     const conditions: string[] = [filter.sql];
     const params: (string | number)[] = [...filter.parameters];
 
@@ -2984,6 +3046,7 @@ export class CoworkStore {
           sequence,
         );
 
+      this.remote.hintLiveSession(sessionId);
       this.remote.afterCommit(() => telemetry?.emit(message.metadata?.isFinal === true ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, {
         messageId: id, writeKind: 'insert', persistOutcome: 'committed', phase: 'local_commit',
       }));
@@ -3325,6 +3388,7 @@ export class CoworkStore {
     `,
       )
       .run(...values);
+    if (result.changes > 0) this.remote.hintLiveSession(sessionId);
     if (result.changes > 0 && telemetry) this.remote.afterCommit(() => telemetry?.emit(updates.metadata?.isFinal === true
       ? RemoteTelemetryEvent.FinalPersisted : RemoteTelemetryEvent.MessagePersisted, { writeKind: 'update', persistOutcome: 'committed', phase: 'local_commit' }));
     }); } catch (error) {

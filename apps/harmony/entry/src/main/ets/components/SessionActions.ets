@@ -34,7 +34,7 @@ export struct SessionDeleteConfirmation {
       .id(primary ? 'session-delete-confirm' : 'session-delete-cancel').layoutWeight(1).constraintSize({minHeight:52})
       .borderRadius(12).padding({left:6,right:6,top:4,bottom:4}).fontSize(15.5).fontWeight(600)
       .fontColor(primary ? Color.White : $r('app.color.ink'))
-      .backgroundColor(primary ? $r('app.color.login_error') : $r('app.color.session_secondary_surface'))
+      .backgroundColor(primary ? $r('app.color.session_delete_surface') : $r('app.color.session_secondary_surface'))
       .onClick(() => this.finish(primary))
   }
 

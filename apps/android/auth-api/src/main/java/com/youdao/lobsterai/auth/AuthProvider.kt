@@ -22,11 +22,12 @@ data class AuthSession(
     val loginCookie: String,
 )
 
-class BrowserAccountGrant(val identity: AuthIdentity, val accessToken: String, val refreshToken: String)
+class BrowserAccountGrant(val identity: AuthIdentity, val accessToken: String, val refreshToken: String, val enterpriseId: Long? = null)
 
 interface BrowserAccountLogin {
     val logoResource: Int
     fun entryUri(origin: String): android.net.Uri
+    fun portalBase(origin: String): String? = null
     fun callbackCode(uri: android.net.Uri): String?
     /** Blocking exchange and account verification, called on a worker thread. */
     fun exchange(origin: String, code: String): BrowserAccountGrant

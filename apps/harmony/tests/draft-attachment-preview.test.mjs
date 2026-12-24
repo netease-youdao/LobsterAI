@@ -46,7 +46,7 @@ test('a thumbnail error affects that card only, preserves the upload data and re
   assert.equal(show.call({item:item(3,false),failed:false}),false);
   assert.equal(first.item,image);
   assert.match(card,/Image\(this\.item\.uri\)\.width\(64\)\.height\(64\)/);
-  assert.match(card,/Text\(this\.item\.label\).*maxLines\(2\).*TextOverflow\.Ellipsis/);
+  assert.match(card,/Text\(this\.item\.label\)[\s\S]*?maxLines\(2\).*TextOverflow\.Ellipsis/);
   assert.match(card,/\.width\(132\)\.height\(64\)/);
   assert.doesNotMatch(card,/\.onClick\(/);
   assert.match(source,/DraftAttachmentPreview\(\{item:item\}\)[\s\S]{0,500}\.width\(34\)\.height\(34\)/);

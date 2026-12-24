@@ -1,4 +1,4 @@
-import { AgentId, DefaultAgentProfile, LegacyAgentName } from '@shared/agent';
+import { AgentId, isDefaultAgentProfileName } from '@shared/agent';
 
 export { usesManagedPresetAvatar } from '@shared/agent/presetAvatar';
 
@@ -14,13 +14,7 @@ export const isDefaultAgentId = (agentId?: string | null): boolean => {
   return agentId?.trim() === AgentId.Main;
 };
 
-export const isDefaultAgentProfileName = (agent: Pick<AgentDisplaySource, 'id' | 'name'>): boolean => {
-  if (!isDefaultAgentId(agent.id)) return false;
-  const normalizedName = agent.name?.trim() ?? '';
-  return !normalizedName
-    || normalizedName.toLowerCase() === LegacyAgentName.Main
-    || normalizedName === DefaultAgentProfile.Name;
-};
+export { isDefaultAgentProfileName };
 
 export const getAgentDisplayName = (agent: Pick<AgentDisplaySource, 'id' | 'name'>): string => {
   if (isDefaultAgentProfileName(agent)) {

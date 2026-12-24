@@ -28,7 +28,7 @@ export struct HomeAgentHeader {
   action(reload:boolean) {
     Row({space:5}) {
       if (reload && this.refreshing) {
-        Stack() { ActivityIndicator().scale({x:0.6,y:0.6}) }.width(12).height(12)
+        ActivityIndicator({diameter:12})
       } else if (reload) {
         Image($r('app.media.device_refresh')).width(11.5).height(11.5).colorFilter(iconTint($r('app.color.ink')))
       }

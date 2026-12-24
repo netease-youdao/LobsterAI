@@ -1,3 +1,15 @@
+import type { SubagentRunStatusValue } from './constants';
+
+export interface DelegatedRunFilter {
+  status?: SubagentRunStatusValue;
+  updatedSince?: number;
+}
+
+export interface DelegatedRunSearchRequest extends DelegatedRunFilter {
+  query?: string;
+  limit?: number;
+}
+
 export interface CoworkSessionListOptions {
   limit?: number;
   offset?: number;
@@ -18,6 +30,8 @@ export interface CoworkSessionFilterQuery {
   updatedSince?: number;
   /** Keep only pinned sessions, ordered newest-pinned first. */
   pinnedOnly?: boolean;
+  /** Include unpinned scheduled task sessions (defaults to true). */
+  showScheduled?: boolean;
   limit?: number;
 }
 

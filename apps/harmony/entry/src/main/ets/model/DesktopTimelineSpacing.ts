@@ -9,7 +9,7 @@ export interface DesktopPartInsets {
 
 function section(part:TimelinePart):string {
   if (part.processTitle !== undefined) return 'process';
-  if (part.call || part.thought !== undefined) return 'activity';
+  if (part.activityTitle !== undefined || part.call || part.thought !== undefined) return 'activity';
   if (part.artifacts) return 'artifacts';
   if (part.showActivity && part.text === '' && !part.pending?.length) return 'loading';
   if (part.desktopOnly || part.plainText !== undefined) return 'standalone';

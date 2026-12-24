@@ -16,11 +16,26 @@ import {
 } from '../utils/openclawModelRef';
 
 export function resolveModelThinkingLevel(
-  model: Pick<Model, 'presetId' | 'requestCapabilities' | 'thinkingConfig'> | null | undefined,
+  model: Pick<
+    Model,
+    'presetId' | 'isServerModel' | 'isDshPluginModel' | 'requestCapabilities' | 'thinkingConfig' | 'thinkingLevelMap'
+  > | null | undefined,
   persistedLevel: ModelThinkingLevel | '' | null | undefined,
 ): ModelThinkingLevel | undefined {
   const config = model?.thinkingConfig;
-  if (model?.presetId || !config || !supportsLobsterAIRequestOptionsV1(model.requestCapabilities)) return undefined;
+  const supportsThinkingLevels = Boolean(
+    config
+    && !model?.presetId
+    && (
+      model?.isDshPluginModel === true
+      || supportsLobsterAIRequestOptionsV1(model?.requestCapabilities)
+      || (
+        model?.isServerModel !== true
+        && Boolean(model?.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0)
+      )
+    ),
+  );
+  if (!config || !supportsThinkingLevels) return undefined;
   if (persistedLevel && getModelThinkingLevels(config).includes(persistedLevel)) {
     return persistedLevel;
   }

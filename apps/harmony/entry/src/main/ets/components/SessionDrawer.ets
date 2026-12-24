@@ -1,3 +1,5 @@
+import { workspaceProfilePath, workspaceTeamId } from '../model/Workspace';
+import json from '@ohos.util.json';
 import { glassMenu } from './GlassSurface';
 import { analytics } from '../model/AppAnalytics';
 import { localPreview } from '../auth/LocalPreview';
@@ -49,8 +51,10 @@ export struct SessionDrawer {
   @State nickname:string = '';
   @State avatar:string = '';
   @State plan?:AccountPlan = undefined;
+  @State teamName:string = '';
   private profileRevision:number = 0;
   private accountLabelChanged():void {
+    this.teamName = '';
     this.nickname = ''; this.avatar = ''; this.plan = undefined;
     this.loadAccount();
   }
@@ -65,7 +69,7 @@ export struct SessionDrawer {
       }
       return;
     }
-    this.nickname = ''; this.avatar = ''; this.plan = undefined;
+    this.nickname = ''; this.avatar = ''; this.plan = undefined; this.teamName = '';
     this.loadAccount();
     this.startCloud();
   }
@@ -88,9 +92,16 @@ export struct SessionDrawer {
     if (!this.nickname) this.nickname = native?.name || '';
     if (!this.avatar) this.avatar = profileAvatar(native?.avatarUrl);
     const request = historyRequest(conn);
+    const teamId = workspaceTeamId(conn.owner);
     try {
-      const summary = JSON.parse(await request('/api/user/profile-summary')) as AccountSummary;
+      const summary = json.parse(await request(workspaceProfilePath(teamId)),undefined,
+        {bigIntMode:json.BigIntMode.PARSE_AS_BIGINT}) as AccountSummary;
       if (!current()) return;
+      if (teamId) {
+        const team = summary.enterpriseContext;
+        if (!team || String(team.enterpriseId) !== teamId) return;
+        this.teamName = team.enterpriseName?.trim() || team.enterpriseCode || teamId;
+      }
       const nickname = summary.nickname || '';
       const display = await accountService.accountDisplay?.(conn.owner,conn.origin,nickname).catch(() => undefined);
       if (!current() || accountService.accountDisplay && !display) return;
@@ -99,11 +110,13 @@ export struct SessionDrawer {
     } catch (_) {}
     if (!current()) return;
     try {
+      if (teamId) return;
       const plan = JSON.parse(await request('/api/subscription')) as AccountPlan;
       if (current()) this.plan = plan;
     } catch (_) {}
   }
   private subtitle():string {
+    if (workspaceTeamId(this.connection?.owner)) return this.teamName;
     if (!this.accountLabel) return this.tr('登录后同步任务');
     if (!this.plan) return '';
     const label = planLabel(this.plan,this.language);
@@ -364,7 +377,9 @@ export struct SessionDrawer {
     if (choice && choice.label!==this.filter.label) this.filter = choice;
     this.rebuild();
   }
-  private selectFilter(choice:DrawerFilter):void {
+  private selectFilter(option:DrawerFilter):void {
+    const choice:DrawerFilter = !this.available && option.source === 'desktop' && !option.deviceId
+      ? {source:'all',deviceId:'',label:'全部'} : option;
     if (!this.browsingAgent && this.filter.source===choice.source && this.filter.deviceId===choice.deviceId) return;
     // Returning to all sources keeps the last computer's Agent directory.
     if (choice.deviceId) this.agentDeviceId = choice.deviceId;
@@ -475,15 +490,11 @@ export struct SessionDrawer {
             }.width(28).height(28).borderRadius(7)
               .backgroundColor(this.filter.source!=='all' || this.filterMenuOpen ? $r('app.color.drawer_selected') : Color.Transparent)
           }.id('drawer-source-filter').width(32).height(28).padding({left:4}).backgroundColor(Color.Transparent)
-            .accessibilityText(this.tr('筛选任务')).bindMenu(this.filterMenu(),{placement:Placement.BottomRight,targetSpace:LengthMetrics.vp(6),showInSubWindow:false})
+            .accessibilityText(this.tr('筛选任务'))
+            .accessibilityDescription(openDirectory && this.filter.source !== 'all' ? this.filterLabel(true) : '')
+            .bindMenu(this.filterMenu(),{placement:Placement.BottomRight,targetSpace:LengthMetrics.vp(6),showInSubWindow:false})
         }
       }.width('100%').padding({left:10,right:10})
-      if (openDirectory && this.filter.source!=='all') {
-        Row() {
-          Text(this.filterLabel(true)).layoutWeight(1).fontSize(12.5).lineHeight('17fp').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-          this.clearFilter()
-        }.width('100%').padding({left:10,right:10})
-      }
     }
   }
   @Builder
@@ -757,7 +768,7 @@ export struct SessionDrawer {
       .margin({right:4}).id('drawer-account').onClick(() => { playTapFeedback(); this.onAccount(); })
         if (this.accountLabel && this.giftAvailable) {
           Button({type:ButtonType.Circle,stateEffect:false}) {
-            if (this.giftClaiming) { LoadingProgress().width(20).height(20) }
+            if (this.giftClaiming) { ActivityIndicator() }
             else {
               Stack({alignContent:Alignment.Center}) {
                 Image($r('app.media.drawer_gift')).width(18).height(18).colorFilter(iconTint($r('app.color.supporting_icon')))

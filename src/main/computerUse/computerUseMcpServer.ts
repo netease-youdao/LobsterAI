@@ -8,6 +8,7 @@ import {
 } from '../../shared/computerUse/constants';
 import { getLanguage } from '../i18n';
 import { findSystemNodePath } from '../libs/resolveStdioCommand';
+import { resolveKoffiModulePath } from '../libs/win32AppStartingGuard';
 import type { ResolvedMcpServer } from '../mcp/types';
 import {
   ensureComputerUseLogDir,
@@ -29,6 +30,9 @@ export const ComputerUseMcpEnv = {
   ExePath: 'LOBSTER_COMPUTER_USE_EXE',
   HelperStateHome: 'LOBSTER_COMPUTER_USE_HOME',
   HostInfoUrl: 'LOBSTER_COMPUTER_USE_HOST_INFO_URL',
+  HostIpcSocket: 'LOBSTERAI_HOST_IPC_SOCKET',
+  HostPid: 'LOBSTER_COMPUTER_USE_HOST_PID',
+  KoffiPath: 'LOBSTER_COMPUTER_USE_KOFFI_PATH',
   Locale: 'LOBSTER_COMPUTER_USE_LOCALE',
   LogDir: 'LOBSTER_COMPUTER_USE_LOG_DIR',
   LogLevel: 'LOBSTER_COMPUTER_USE_LOG_LEVEL',
@@ -44,8 +48,12 @@ export type ComputerUseMcpEnv =
 type ResolveComputerUseMcpServerOptions = {
   askUserCallbackUrl: string | null;
   electronNodePath: string;
-  /** Bridge endpoint the server reads the app's process id from at startup. */
-  hostInfoUrl: string | null;
+  /** Optional OS-native IPC socket (Named Pipe / UDS) hosting `/dsh-bridge/ask-user`. */
+  hostIpcSocketPath?: string | null;
+  /** Main-process PID passed directly to skip a bridge roundtrip. */
+  hostPid?: number;
+  /** Legacy bridge endpoint the server reads the app's process id from at startup. */
+  hostInfoUrl?: string | null;
 };
 
 const SERVER_SCRIPT_NAME = 'computer-use-mcp-server.mjs';
@@ -152,14 +160,23 @@ export function resolveComputerUseMcpServer(
     [ComputerUseMcpEnv.SelfAppName]: app.getName(),
     [ComputerUseMcpEnv.ZodRoot]: zodRoot,
   };
-  // The app's process id changes every launch, so the server asks the bridge
-  // for it: a value that differs per launch in openclaw.json makes OpenClaw
-  // rerun its startup migrations on every gateway start.
+  if (options.hostIpcSocketPath?.trim()) {
+    env[ComputerUseMcpEnv.HostIpcSocket] = options.hostIpcSocketPath.trim();
+  }
+  if (typeof options.hostPid === 'number' && Number.isInteger(options.hostPid) && options.hostPid > 0) {
+    env[ComputerUseMcpEnv.HostPid] = String(options.hostPid);
+  }
   if (options.hostInfoUrl) {
     env[ComputerUseMcpEnv.HostInfoUrl] = options.hostInfoUrl;
   }
   if (!systemNodePath) {
     env.ELECTRON_RUN_AS_NODE = '1';
+    if (process.platform === 'win32') {
+      const koffiPath = resolveKoffiModulePath();
+      if (koffiPath) {
+        env[ComputerUseMcpEnv.KoffiPath] = koffiPath;
+      }
+    }
   }
 
   return {
@@ -179,11 +196,36 @@ export function resolveComputerUseMcpServer(
 // template literals (this file embeds it in a String.raw template).
 const COMPUTER_USE_MCP_SERVER_SCRIPT = String.raw`import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 const env = process.env;
+if (process.platform === 'win32' && env.ELECTRON_RUN_AS_NODE === '1' && process.versions.electron) {
+  const localRequire = createRequire(import.meta.url);
+  const koffiCandidates = env.LOBSTER_COMPUTER_USE_KOFFI_PATH
+    ? [env.LOBSTER_COMPUTER_USE_KOFFI_PATH, 'koffi']
+    : ['koffi'];
+  for (const candidate of koffiCandidates) {
+    try {
+      const koffi = localRequire(candidate);
+      const user32 = koffi.load('user32.dll');
+      const kernel32 = koffi.load('kernel32.dll');
+      const getCurrentThreadId = kernel32.func('uint32 __stdcall GetCurrentThreadId()');
+      const peekMessageW = user32.func('bool __stdcall PeekMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax, uint32 wRemoveMsg)');
+      const postThreadMessageW = user32.func('bool __stdcall PostThreadMessageW(uint32 idThread, uint32 Msg, uintptr_t wParam, intptr_t lParam)');
+      const getMessageW = user32.func('int __stdcall GetMessageW(void *lpMsg, void *hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax)');
+      const msgBuf = Buffer.alloc(64);
+      peekMessageW(msgBuf, null, 0, 0, 0);
+      if (postThreadMessageW(getCurrentThreadId(), 0x0012, 0, 0)) getMessageW(msgBuf, null, 0, 0);
+      break;
+    } catch {
+      // Fail silently; never block Computer Use MCP startup.
+    }
+  }
+}
 // LOBSTER_COMPUTER_USE_PLATFORM lets tests exercise the macOS bridge behavior elsewhere.
 const IS_MAC = (env.LOBSTER_COMPUTER_USE_PLATFORM || process.platform) === 'darwin';
 
@@ -208,12 +250,53 @@ const bridgeSecret = requireEnv('LOBSTER_MCP_BRIDGE_SECRET');
 const helperStateHome = requireEnv('LOBSTER_COMPUTER_USE_HOME');
 const locale = String(env.LOBSTER_COMPUTER_USE_LOCALE || 'zh').toLowerCase().startsWith('en') ? 'en' : 'zh';
 const selfAppName = String(env.LOBSTER_COMPUTER_USE_SELF_APP || 'LobsterAI').trim();
+const hostIpcSocket = String(env.LOBSTERAI_HOST_IPC_SOCKET || '').trim();
+const explicitHostPid = Number(env.LOBSTER_COMPUTER_USE_HOST_PID || '');
 const hostInfoUrl = String(env.LOBSTER_COMPUTER_USE_HOST_INFO_URL || '').trim();
 const HOST_INFO_TIMEOUT_MS = 3000;
 
-// LobsterAI's process id changes every launch, so it comes from the bridge instead
-// of openclaw.json. Without it, LobsterAI windows are still matched by app name.
+function postJsonOverHostIpc(socketPath, urlString, bodyString, secret, signal) {
+  const parsed = new URL(urlString, 'http://lobsterai.ipc');
+  const payload = Buffer.from(bodyString, 'utf8');
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'));
+      return;
+    }
+    const req = http.request({
+      socketPath,
+      method: 'POST',
+      path: parsed.pathname + parsed.search,
+      headers: {
+        host: 'lobsterai.ipc',
+        'content-type': 'application/json',
+        'content-length': String(payload.byteLength),
+        authorization: 'Bearer ' + secret,
+        'x-mcp-bridge-secret': secret,
+      },
+      signal,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          ok: (res.statusCode ?? 500) >= 200 && (res.statusCode ?? 500) < 300,
+          status: res.statusCode ?? 500,
+          json: async () => JSON.parse(raw),
+        });
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
 async function readSelfPid() {
+  if (Number.isInteger(explicitHostPid) && explicitHostPid > 0) {
+    return explicitHostPid;
+  }
   if (!hostInfoUrl) {
     return null;
   }
@@ -383,29 +466,32 @@ function withoutSelfWindows(windows) {
 
 async function promptForApp(displayName) {
   const signal = requestSignal.getStore();
+  const payload = JSON.stringify({
+    questions: [{
+      title: text.title,
+      subtitle: text.subtitle,
+      question: text.question(displayName),
+      options: [
+        { label: text.allow, description: text.allowDescription },
+        { label: text.deny, description: text.denyDescription },
+      ],
+    }],
+  });
   let response;
   try {
-    response = await fetch(askUserUrl, {
-      method: 'POST',
-      // A cancelled tool call drops this request, and LobsterAI then closes
-      // the approval dialog instead of leaving it up until its own timeout.
-      ...(signal ? { signal } : {}),
-      headers: {
-        'Content-Type': 'application/json',
-        'x-mcp-bridge-secret': bridgeSecret,
-      },
-      body: JSON.stringify({
-        questions: [{
-          title: text.title,
-          subtitle: text.subtitle,
-          question: text.question(displayName),
-          options: [
-            { label: text.allow, description: text.allowDescription },
-            { label: text.deny, description: text.denyDescription },
-          ],
-        }],
-      }),
-    });
+    response = hostIpcSocket
+      ? await postJsonOverHostIpc(hostIpcSocket, askUserUrl, payload, bridgeSecret, signal)
+      : await fetch(askUserUrl, {
+          method: 'POST',
+          // A cancelled tool call drops this request, and LobsterAI then closes
+          // the approval dialog instead of leaving it up until its own timeout.
+          ...(signal ? { signal } : {}),
+          headers: {
+            'Content-Type': 'application/json',
+            'x-mcp-bridge-secret': bridgeSecret,
+          },
+          body: payload,
+        });
   } catch (error) {
     if (signal?.aborted) {
       throw new Error('The approval prompt was withdrawn because the tool call was cancelled.');

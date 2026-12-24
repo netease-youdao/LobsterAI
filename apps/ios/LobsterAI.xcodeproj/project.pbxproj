@@ -58,7 +58,6 @@
 		A7000000000000000000000A /* RemoteRealtimeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001A /* RemoteRealtimeModels.swift */; };
 		A7000000000000000000000B /* RemoteRealtimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */; };
 		A7000000000000000000000C /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
-		B02612100000000000000001 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		A7000000000000000000000D /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001F /* RemoteSessionsViewModel.swift */; };
 		A7000000000000000000000F /* RemoteSessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000021 /* RemoteSessionsView.swift */; };
@@ -77,7 +76,20 @@
 		AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CF01 /* CloudWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF02 /* CloudWorkspace.swift */; };
+		BADC0FFEE000000000000000 /* CloudScheduleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000001 /* CloudScheduleModels.swift */; };
+		BADC0FFEE000000000000010 /* CloudScheduleDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */; };
+		BADC0FFEE000000000000020 /* CloudScheduleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000021 /* CloudScheduleStore.swift */; };
+		BADC0FFEE000000000000080 /* ScheduleChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000081 /* ScheduleChat.swift */; };
+		BADC0FFEE000000000000090 /* CloudScheduleAgentCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000091 /* CloudScheduleAgentCard.swift */; };
+		BADC0FFEE000000000000030 /* CloudScheduleViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000031 /* CloudScheduleViews.swift */; };
+		BADC0FFEE000000000000040 /* CloudScheduleEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000041 /* CloudScheduleEditor.swift */; };
+		BADC0FFEE000000000000050 /* CloudScheduleResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000051 /* CloudScheduleResultsView.swift */; };
 		AA000000000000000000CF03 /* CloudWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF02 /* CloudWorkspace.swift */; };
+		BADC0FFEE000000000000002 /* CloudScheduleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000001 /* CloudScheduleModels.swift */; };
+		BADC0FFEE000000000000012 /* CloudScheduleDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */; };
+		BADC0FFEE000000000000022 /* CloudScheduleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000021 /* CloudScheduleStore.swift */; };
+		BADC0FFEE000000000000082 /* ScheduleChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000081 /* ScheduleChat.swift */; };
+		BADC0FFEE000000000000092 /* CloudScheduleAgentCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000091 /* CloudScheduleAgentCard.swift */; };
 		AA000000000000000000CF11 /* CloudHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF12 /* CloudHistoryView.swift */; };
 		AA000000000000000000CF21 /* CloudInteractions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF22 /* CloudInteractions.swift */; };
 		AA000000000000000000CF23 /* CloudInteractions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF22 /* CloudInteractions.swift */; };
@@ -111,6 +123,8 @@
 		AD2710000000000000000002 /* AppDrawerShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000012 /* AppDrawerShell.swift */; };
 		AD2710000000000000000003 /* AppNavigationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000011 /* AppNavigationState.swift */; };
 		AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000013 /* AppNavigationStateTests.swift */; };
+		BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000064 /* CloudScheduleTests.swift */; };
+		BADC0FFEE000000000000065 /* CloudScheduleStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */; };
 		AE1711000000000000000001 /* RemoteSettingsConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1711000000000000000003 /* RemoteSettingsConversation.swift */; };
 		AE1711000000000000000002 /* RemoteSettingsConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1711000000000000000003 /* RemoteSettingsConversation.swift */; };
 		AF000000000000000000AD01 /* ConversationTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF000000000000000000AD02 /* ConversationTranscript.swift */; };
@@ -132,6 +146,8 @@
 		AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000003 /* RemoteSessionReadStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */; };
+		B02612100000000000000001 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
+		B02612100000000000000003 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		B07E9D53C88CDFA921F48EFD /* ExpertAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99A97C59D3E62D6752BBF063 /* ExpertAvatarView.swift */; };
 		B10000000000000000000001 /* RemoteTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* RemoteTestSupport.swift */; };
 		B10000000000000000000002 /* RemoteAPIClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* RemoteAPIClientTests.swift */; };
@@ -155,6 +171,9 @@
 		B8C389B77E484CC877642436 /* ExpertAvatarHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE30AD97E295377B72A3728 /* ExpertAvatarHTTPClient.swift */; };
 		B9E8C4FC01EA4DE9B4B93F83 /* VoiceHoldTouchSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFFF6F00F2674031B20958BA /* VoiceHoldTouchSurface.swift */; };
 		BC7D86A0542549EBB91AC575 /* ModelIconStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C698B94EB55C413C860DF844 /* ModelIconStore.swift */; };
+		BD7100000000000000000001 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
+		BD7100000000000000000002 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
+		BD7200000000000000000024 /* TeamLoginOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7200000000000000000014 /* TeamLoginOverlay.swift */; };
 		BD7C93894A1749338D5171DE /* RemoteCommandServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C21B09CEB3C40F7BB8E769F /* RemoteCommandServiceTests.swift */; };
 		BE2000000000000000000000 /* BillingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE2000000000000000000100 /* BillingService.swift */; };
 		BE2000000000000000000001 /* BillingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE2000000000000000000101 /* BillingView.swift */; };
@@ -162,7 +181,6 @@
 		C20000000000000000000010 /* RemoteRealtimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */; };
 		C20000000000000000000011 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001C /* libsqlite3.tbd */; };
 		C20000000000000000000012 /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
-		B02612100000000000000003 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		C20000000000000000000013 /* RemoteSessionModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* RemoteSessionModelsTests.swift */; };
 		C3B95A3599C5DFEC452B89CB /* RemoteAgentActivityAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4548421675696A9E119E58F /* RemoteAgentActivityAvatar.swift */; };
 		C5E1BEC63A850F1F216F7BC1 /* AccountClosureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030A5128F0229728ABD134B8 /* AccountClosureModel.swift */; };
@@ -184,12 +202,16 @@
 		EA1212000000000000000004 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EA1212000000000000000002 /* ZIPFoundation */; };
 		EA1212000000000000000005 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EA1212000000000000000003 /* ZIPFoundation */; };
 		EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
-		EA1214000000000000000006 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
-		EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
-		EA1214000000000000000007 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
-		EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA1212000000000000000009 /* AgentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51000000000000000000002 /* AgentSettingsView.swift */; };
+		EA1214000000000000000006 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1214000000000000000007 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
+		EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
+		EA1218000000000000000006 /* PPTXPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1218000000000000000008 /* PPTXPreview.swift */; };
+		EA1218000000000000000007 /* PPTXPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1218000000000000000008 /* PPTXPreview.swift */; };
+		EA1218010000000000000001 /* PPTXPreview in Resources */ = {isa = PBXBuildFile; fileRef = EA1218010000000000000011 /* PPTXPreview */; };
+		EA1218010000000000000002 /* PPTXPreview in Resources */ = {isa = PBXBuildFile; fileRef = EA1218010000000000000011 /* PPTXPreview */; };
 		EA945EE9441197C2234A6C2D /* ExpertAvatarHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE30AD97E295377B72A3728 /* ExpertAvatarHTTPClient.swift */; };
 		F10000000000000000000001 /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		F10000000000000000000201 /* AppleIAPModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000101 /* AppleIAPModels.swift */; };
@@ -286,7 +308,6 @@
 		A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRealtimeCoordinator.swift; sourceTree = "<group>"; };
 		A7000000000000000000001C /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		A7000000000000000000001D /* RemoteSessionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionModels.swift; sourceTree = "<group>"; };
-		B02612100000000000000002 /* WrappedVideoFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrappedVideoFile.swift; sourceTree = "<group>"; };
 		A7000000000000000000001E /* RemoteSessionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionService.swift; sourceTree = "<group>"; };
 		A7000000000000000000001F /* RemoteSessionsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsViewModel.swift; sourceTree = "<group>"; };
 		A70000000000000000000021 /* RemoteSessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsView.swift; sourceTree = "<group>"; };
@@ -303,6 +324,14 @@
 		A91213160000000000000002 /* RemoteSessionListMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionListMenu.swift; sourceTree = "<group>"; };
 		AA000000000000000000CE02 /* CloudTaskStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudTaskStream.swift; path = ../Cloud/CloudTaskStream.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF02 /* CloudWorkspace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudWorkspace.swift; path = ../Cloud/CloudWorkspace.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000001 /* CloudScheduleModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleModels.swift; path = ../Cloud/CloudScheduleModels.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleDraft.swift; path = ../Cloud/CloudScheduleDraft.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000021 /* CloudScheduleStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleStore.swift; path = ../Cloud/CloudScheduleStore.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000081 /* ScheduleChat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ScheduleChat.swift; path = ../Cloud/ScheduleChat.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000091 /* CloudScheduleAgentCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleAgentCard.swift; path = ../Cloud/CloudScheduleAgentCard.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000031 /* CloudScheduleViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleViews.swift; path = ../Cloud/CloudScheduleViews.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000041 /* CloudScheduleEditor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleEditor.swift; path = ../Cloud/CloudScheduleEditor.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000051 /* CloudScheduleResultsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleResultsView.swift; path = ../Cloud/CloudScheduleResultsView.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF12 /* CloudHistoryView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHistoryView.swift; path = ../Cloud/CloudHistoryView.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF22 /* CloudInteractions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudInteractions.swift; path = ../Cloud/CloudInteractions.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF32 /* CloudFiles.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudFiles.swift; path = ../Cloud/CloudFiles.swift; sourceTree = "<group>"; };
@@ -326,6 +355,8 @@
 		AD2710000000000000000011 /* AppNavigationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationState.swift; sourceTree = "<group>"; };
 		AD2710000000000000000012 /* AppDrawerShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDrawerShell.swift; sourceTree = "<group>"; };
 		AD2710000000000000000013 /* AppNavigationStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationStateTests.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000064 /* CloudScheduleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScheduleTests.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScheduleStoreTests.swift; sourceTree = "<group>"; };
 		AE1711000000000000000003 /* RemoteSettingsConversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Remote/RemoteSettingsConversation.swift; sourceTree = SOURCE_ROOT; };
 		AF000000000000000000AD02 /* ConversationTranscript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTranscript.swift; sourceTree = "<group>"; };
 		AF1311000000000000000100 /* ConversationShareModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationShareModels.swift; sourceTree = "<group>"; };
@@ -340,6 +371,7 @@
 		AF2610260000000000000103 /* RLogReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RLogReporterTests.swift; sourceTree = "<group>"; };
 		AF2710000000000000000011 /* RemoteSessionReadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadState.swift; sourceTree = "<group>"; };
 		AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadStateTests.swift; sourceTree = "<group>"; };
+		B02612100000000000000002 /* WrappedVideoFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrappedVideoFile.swift; sourceTree = "<group>"; };
 		B089975D20A7426C9FA89C5E /* ModelIconCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelIconCatalog.swift; sourceTree = "<group>"; };
 		B10000000000000000000010 /* LobsterAITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LobsterAITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000011 /* RemoteTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTestSupport.swift; sourceTree = "<group>"; };
@@ -352,6 +384,8 @@
 		B10000000000000000000018 /* RemoteRealtimeCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRealtimeCoordinatorTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000019 /* RemoteSessionModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionModelsTests.swift; sourceTree = "<group>"; };
 		B8A7C0010000000000000002 /* LobsterHaptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterHaptics.swift; sourceTree = "<group>"; };
+		BD7100000000000000000010 /* TeamLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLogin.swift; sourceTree = "<group>"; };
+		BD7200000000000000000014 /* TeamLoginOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLoginOverlay.swift; sourceTree = "<group>"; };
 		BE2000000000000000000100 /* BillingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillingService.swift; sourceTree = "<group>"; };
 		BE2000000000000000000101 /* BillingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillingView.swift; sourceTree = "<group>"; };
 		BE2000000000000000000102 /* InvoiceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InvoiceSheet.swift; sourceTree = "<group>"; };
@@ -374,6 +408,8 @@
 		EA1212000000000000000008 /* RemoteHTMLPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteHTMLPreview.swift; sourceTree = "<group>"; };
 		EA1214000000000000000008 /* TextPreviewPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextPreviewPage.swift; sourceTree = "<group>"; };
 		EA1215000000000000000008 /* SpreadsheetPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpreadsheetPreview.swift; sourceTree = "<group>"; };
+		EA1218000000000000000008 /* PPTXPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PPTXPreview.swift; sourceTree = "<group>"; };
+		EA1218010000000000000011 /* PPTXPreview */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/PPTXPreview; sourceTree = "<group>"; };
 		F10000000000000000000101 /* AppleIAPModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPModels.swift; sourceTree = SOURCE_ROOT; };
 		F10000000000000000000102 /* AppleIAPAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPAPI.swift; sourceTree = SOURCE_ROOT; };
 		F10000000000000000000103 /* AppleIAPStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPStore.swift; sourceTree = SOURCE_ROOT; };
@@ -486,6 +522,7 @@
 				A10000000000000000000015 /* Assets.xcassets */,
 				A10000000000000000000016 /* LaunchScreen.storyboard */,
 				A72000000000000000000011 /* MarkdownAssets */,
+				EA1218010000000000000011 /* PPTXPreview */,
 				A1000000000000000000001C /* Info.plist */,
 			);
 			path = LobsterAI;
@@ -496,6 +533,7 @@
 			children = (
 				A10000000000000000000013 /* LoginClient.swift */,
 				A10000000000000000000014 /* LoginIntegration.swift */,
+				BD7200000000000000000014 /* TeamLoginOverlay.swift */,
 			);
 			path = Login;
 			sourceTree = "<group>";
@@ -582,6 +620,7 @@
 				A70000000000000000000013 /* RemoteCredentials.swift */,
 				A70000000000000000000014 /* RemoteBootstrapCoordinator.swift */,
 				AB1500000000000000000010 /* RemoteAuthService.swift */,
+				BD7100000000000000000010 /* TeamLogin.swift */,
 				A70000000000000000000015 /* RemoteDeviceModels.swift */,
 				A70000000000000000000016 /* RemoteDeviceService.swift */,
 				A70000000000000000000017 /* RemoteDevicesView.swift */,
@@ -601,6 +640,7 @@
 				EA1212000000000000000008 /* RemoteHTMLPreview.swift */,
 				EA1214000000000000000008 /* TextPreviewPage.swift */,
 				EA1215000000000000000008 /* SpreadsheetPreview.swift */,
+				EA1218000000000000000008 /* PPTXPreview.swift */,
 				A7000000000000000000001E /* RemoteSessionService.swift */,
 				A7000000000000000000001F /* RemoteSessionsViewModel.swift */,
 				A70000000000000000000021 /* RemoteSessionsView.swift */,
@@ -620,6 +660,14 @@
 				F51000000000000000000002 /* AgentSettingsView.swift */,
 				2F543C264CBAAB1A0922134E /* RemoteDeviceSwitcher.swift */,
 				AA000000000000000000CF02 /* CloudWorkspace.swift */,
+				BADC0FFEE000000000000001 /* CloudScheduleModels.swift */,
+				BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */,
+				BADC0FFEE000000000000021 /* CloudScheduleStore.swift */,
+				BADC0FFEE000000000000081 /* ScheduleChat.swift */,
+				BADC0FFEE000000000000091 /* CloudScheduleAgentCard.swift */,
+				BADC0FFEE000000000000031 /* CloudScheduleViews.swift */,
+				BADC0FFEE000000000000041 /* CloudScheduleEditor.swift */,
+				BADC0FFEE000000000000051 /* CloudScheduleResultsView.swift */,
 				AA000000000000000000CE02 /* CloudTaskStream.swift */,
 				AA000000000000000000CF32 /* CloudFiles.swift */,
 				AA000000000000000000CF22 /* CloudInteractions.swift */,
@@ -691,6 +739,8 @@
 			isa = PBXGroup;
 			children = (
 				AD2710000000000000000013 /* AppNavigationStateTests.swift */,
+				BADC0FFEE000000000000064 /* CloudScheduleTests.swift */,
+				BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */,
 				AF2610260000000000000103 /* RLogReporterTests.swift */,
 				L20000000000000000000011 /* AppLanguageTests.swift */,
 				AD2300000000000000000202 /* UsageModelsTests.swift */,
@@ -821,7 +871,7 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 2660;
-				LastUpgradeCheck = 2660;
+				LastUpgradeCheck = 2730;
 				TargetAttributes = {
 					A10000000000000000000001 = {
 						CreatedOnToolsVersion = 26.6;
@@ -860,6 +910,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				01A7AB9E8477F0A85506E440 /* expert-default.webp in Resources */,
+				EA1218010000000000000002 /* PPTXPreview in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -870,6 +921,7 @@
 				A40000000000000000000001 /* Assets.xcassets in Resources */,
 				A40000000000000000000002 /* LaunchScreen.storyboard in Resources */,
 				A72000000000000000000001 /* MarkdownAssets in Resources */,
+				EA1218010000000000000001 /* PPTXPreview in Resources */,
 				L10000000000000000000004 /* Localizable.strings in Resources */,
 				L10000000000000000000005 /* InfoPlist.strings in Resources */,
 			);
@@ -982,6 +1034,7 @@
 				A70000000000000000000003 /* RemoteCredentials.swift in Sources */,
 				A70000000000000000000004 /* RemoteBootstrapCoordinator.swift in Sources */,
 				AB1500000000000000000001 /* RemoteAuthService.swift in Sources */,
+				BD7100000000000000000001 /* TeamLogin.swift in Sources */,
 				A70000000000000000000005 /* RemoteDeviceModels.swift in Sources */,
 				A70000000000000000000006 /* RemoteDeviceService.swift in Sources */,
 				A70000000000000000000007 /* RemoteDevicesView.swift in Sources */,
@@ -1001,6 +1054,7 @@
 				EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */,
 				EA1214000000000000000006 /* TextPreviewPage.swift in Sources */,
 				EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */,
+				EA1218000000000000000006 /* PPTXPreview.swift in Sources */,
 				A7000000000000000000000D /* RemoteSessionService.swift in Sources */,
 				A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */,
 				A7000000000000000000000F /* RemoteSessionsView.swift in Sources */,
@@ -1018,12 +1072,21 @@
 				D10000000000000000000001 /* RemoteMathPlaceholderProcessor.swift in Sources */,
 				A10000000000000000000023 /* LoginClient.swift in Sources */,
 				A10000000000000000000024 /* LoginIntegration.swift in Sources */,
+				BD7200000000000000000024 /* TeamLoginOverlay.swift in Sources */,
 				C5E1BEC63A850F1F216F7BC1 /* AccountClosureModel.swift in Sources */,
 				61B13AAD98F6727F34B51EF1 /* AccountClosureView.swift in Sources */,
 				53E0B61EBD57DD685191B443 /* RemoteTaskSearchView.swift in Sources */,
 				F51000000000000000000001 /* AgentSettingsView.swift in Sources */,
 				CDD3D2AE35407CDDB93C544C /* RemoteDeviceSwitcher.swift in Sources */,
 				AA000000000000000000CF01 /* CloudWorkspace.swift in Sources */,
+				BADC0FFEE000000000000000 /* CloudScheduleModels.swift in Sources */,
+				BADC0FFEE000000000000010 /* CloudScheduleDraft.swift in Sources */,
+				BADC0FFEE000000000000020 /* CloudScheduleStore.swift in Sources */,
+				BADC0FFEE000000000000080 /* ScheduleChat.swift in Sources */,
+				BADC0FFEE000000000000090 /* CloudScheduleAgentCard.swift in Sources */,
+				BADC0FFEE000000000000030 /* CloudScheduleViews.swift in Sources */,
+				BADC0FFEE000000000000040 /* CloudScheduleEditor.swift in Sources */,
+				BADC0FFEE000000000000050 /* CloudScheduleResultsView.swift in Sources */,
 				AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */,
 				AA000000000000000000CF31 /* CloudFiles.swift in Sources */,
 				AA000000000000000000CF21 /* CloudInteractions.swift in Sources */,
@@ -1050,6 +1113,8 @@
 				AF2612160000000000000302 /* AppleAdsAttribution.swift in Sources */,
 				AD2710000000000000000003 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */,
+				BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */,
+				BADC0FFEE000000000000065 /* CloudScheduleStoreTests.swift in Sources */,
 				AF2610260000000000000303 /* RLogReporterTests.swift in Sources */,
 				L20000000000000000000001 /* AppLanguageTests.swift in Sources */,
 				AD2300000000000000000200 /* UsageModels.swift in Sources */,
@@ -1080,7 +1145,13 @@
 				D1A600000000000000000002 /* DiagnosticLogStore.swift in Sources */,
 				D1A600000000000000000003 /* DiagnosticLogStoreTests.swift in Sources */,
 				AB1500000000000000000002 /* RemoteAuthService.swift in Sources */,
+				BD7100000000000000000002 /* TeamLogin.swift in Sources */,
 				AA000000000000000000CF03 /* CloudWorkspace.swift in Sources */,
+				BADC0FFEE000000000000002 /* CloudScheduleModels.swift in Sources */,
+				BADC0FFEE000000000000012 /* CloudScheduleDraft.swift in Sources */,
+				BADC0FFEE000000000000022 /* CloudScheduleStore.swift in Sources */,
+				BADC0FFEE000000000000082 /* ScheduleChat.swift in Sources */,
+				BADC0FFEE000000000000092 /* CloudScheduleAgentCard.swift in Sources */,
 				AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */,
 				AA000000000000000000CF33 /* CloudFiles.swift in Sources */,
 				AA000000000000000000CF23 /* CloudInteractions.swift in Sources */,
@@ -1130,6 +1201,7 @@
 				EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */,
 				EA1214000000000000000007 /* TextPreviewPage.swift in Sources */,
 				EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */,
+				EA1218000000000000000007 /* PPTXPreview.swift in Sources */,
 				F10000000000000000000001 /* RemoteSessionService.swift in Sources */,
 				D10000000000000000000002 /* RemoteMathPlaceholderProcessor.swift in Sources */,
 				D10000000000000000000003 /* RemoteMathPlaceholderProcessorTests.swift in Sources */,
@@ -1172,6 +1244,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
@@ -1204,6 +1277,7 @@
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -1223,6 +1297,7 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
@@ -1232,6 +1307,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
@@ -1264,6 +1340,7 @@
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -1276,6 +1353,7 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				VALIDATE_PRODUCT = YES;
@@ -1291,7 +1369,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1306,12 +1384,13 @@
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchStoryboardName = LaunchScreen;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1330,7 +1409,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1345,12 +1424,13 @@
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchStoryboardName = LaunchScreen;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1369,7 +1449,7 @@
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "";
 				GENERATE_INFOPLIST_FILE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1393,7 +1473,7 @@
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "";
 				GENERATE_INFOPLIST_FILE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

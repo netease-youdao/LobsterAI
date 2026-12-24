@@ -146,9 +146,7 @@ describe('Computer Use skills:setEnabled -> McpRuntime -> DSH sync policy', () =
       getStore: () => store,
       syncOpenClawConfig: vi.fn(async () => ({ success: true, changed: false })),
     });
-    (mcpRuntime as unknown as { bridgeServer: { askUserCallbackUrl: string } }).bridgeServer = {
-      askUserCallbackUrl: 'http://127.0.0.1:43210/askuser',
-    };
+    (mcpRuntime as unknown as { hostIpcSocketPath: string | null }).hostIpcSocketPath = '/tmp/lobster-cua-policy-test.sock';
 
     let syncedSpecs: DshHostMcpServerSpec[] = [];
     const runSync = async (): Promise<void> => {

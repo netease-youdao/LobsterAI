@@ -270,7 +270,7 @@ struct AccountClosure {
   @Builder
   statusIcon(success:boolean) {
     Stack() {
-      Image(success ? $r('app.media.device_check_circle_filled') : $r('app.media.reply_alert_circle')).width(42).height(42)
+      Image(success ? $r('app.media.feedback_check_circle') : $r('app.media.reply_alert_circle')).width(42).height(42)
         .colorFilter(iconTint(success ? $r('app.color.history_success') : $r('app.color.history_warning')))
     }.width(72).height(72).borderRadius(36).accessibilityLevel('no')
       .backgroundColor(success ? $r('app.color.history_success_fill') : $r('app.color.history_warning_fill'))

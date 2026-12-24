@@ -12,7 +12,8 @@ import { isPopoGroupDelivery } from '../../../shared/im/popoMentions';
 import { PlatformRegistry } from '../../../shared/platform';
 import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
-import { scheduledPopoInstruction, scheduledPopoMessage } from '../../im/popoScheduledDelivery';
+import { scheduledImDeliveryInstruction } from '../../im/imScheduledDelivery';
+import { scheduledPopoMessage } from '../../im/popoScheduledDelivery';
 import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn, scheduledAutomationSourceId } from '../../remote/automationOwnership';
 import type { LobsterSchedulerRunResult } from '../../scheduledTask/lobsterScheduler';
 import type { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
@@ -275,6 +276,7 @@ export async function executeDshScheduledTask(
   const { payload } = task;
   const promptText = payload.kind === PayloadKind.AgentTurn ? payload.message : payload.text;
   const popoGroup = task.delivery.mode === DeliveryMode.Announce && isPopoGroupDelivery(task.delivery.channel, task.delivery.to);
+  const imDeliveryInstruction = scheduledImDeliveryInstruction(task.delivery);
   const modelOverride =
     payload.kind === PayloadKind.AgentTurn
     && typeof payload.model === 'string'
@@ -332,8 +334,8 @@ export async function executeDshScheduledTask(
       agentId,
       promptText,
       signal,
-      { timeoutSeconds, requestId: runId, turnOptions: popoGroup
-        ? { ...turnOptions, imDeliveryInstruction: scheduledPopoInstruction(task.delivery) } : turnOptions },
+      { timeoutSeconds, requestId: runId, turnOptions: imDeliveryInstruction
+        ? { ...turnOptions, imDeliveryInstruction } : turnOptions },
     );
   } catch (error) {
     if (signal.aborted) {

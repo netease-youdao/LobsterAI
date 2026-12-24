@@ -11,6 +11,7 @@ export const DSH_OPS_ROUTE_PATH = '/api/lobsterai/ops';
 export const DSH_CHANNELS_READY_EVENT = 'channelsReady';
 export const DSH_POPO_PAIRING_EVENT = 'popoPairing';
 export const DSH_CHANNELS_ROUTE_PATH = '/api/lobsterai/channels';
+export const DSH_HOST_PID_FILENAME = 'dsh-host.pid.json';
 export const DSH_SESSION_ID_PREFIX = 'dsh:';
 export const DSH_QUESTION_REQUEST_ID_PREFIX = 'dsh-question:';
 // Remote approval IDs must match the v1 wire identifier alphabet.
@@ -51,9 +52,23 @@ export const HTML_RENDER_LIMITS = {
   DefaultTimeoutMs: 60_000,
 } as const;
 export const DSH_DELEGATE_AGENT_TOOL = 'delegate_agent';
+export const DSH_DELIVER_FILE_TOOL = 'lobster_deliver_file' as const;
+export const DSH_ARTIFACTS_DIR_ENV = 'DSH_ARTIFACTS_DIR' as const;
 export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
+export const DSH_BRIDGE_DELIVERY_WITNESS_PATH = '/dsh-bridge/delivery-witness';
+export const DSH_BRIDGE_ASK_USER_PATH = '/dsh-bridge/ask-user';
+
+export const LOBSTER_HOST_IPC_HOSTNAME = 'lobsterai.ipc' as const;
+export const LOBSTER_HOST_IPC_ORIGIN = `http://${LOBSTER_HOST_IPC_HOSTNAME}` as const;
+
+export const DshHostIpcRoutePrefix = {
+  Llm: '/llm',
+  DshBridge: '/dsh-bridge',
+} as const;
+export type DshHostIpcRoutePrefix = typeof DshHostIpcRoutePrefix[keyof typeof DshHostIpcRoutePrefix];
+export const LOBSTER_HOST_IPC_LLM_BASE_URL = `${LOBSTER_HOST_IPC_ORIGIN}${DshHostIpcRoutePrefix.Llm}` as const;
 
 export const RetainedImPlatform = {
   Feishu: 'feishu',
@@ -110,6 +125,8 @@ export type DshHostPhase = typeof DshHostPhase[keyof typeof DshHostPhase];
 export const DshHostBundleEnvVar = {
   BridgeUrl: 'LOBSTERAI_DSH_BRIDGE_URL',
   BridgeSecret: 'LOBSTERAI_DSH_BRIDGE_SECRET',
+  HostIpcSocket: 'LOBSTERAI_HOST_IPC_SOCKET',
+  HostIpcSecret: 'LOBSTERAI_HOST_IPC_SECRET',
   ProxyUrl: 'LOBSTERAI_DSH_PROXY_URL',
   WorkspacesDir: 'LOBSTERAI_WORKSPACES_DIR',
   SkillsDir: 'LOBSTERAI_SKILLS_DIR',
@@ -129,6 +146,7 @@ export const DshOpsAction = {
   Health: 'health',
   SyncProviders: 'syncProviders',
   ListCatalogModels: 'listCatalogModels',
+  ResolveCatalogModels: 'resolveCatalogModels',
   TestProviderConnection: 'testProviderConnection',
   SyncMcpServers: 'syncMcpServers',
   SyncSkillsPolicy: 'syncSkillsPolicy',
@@ -142,8 +160,10 @@ export const DshOpsAction = {
   InspectUserTerminal: 'inspectUserTerminal',
   InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
+  RecoverDesktopSteers: 'recoverDesktopSteers',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
+  DesktopCommands: 'desktopCommands',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',
@@ -207,6 +227,7 @@ export type DshRemoteTurnUnknownReason = typeof DshRemoteTurnUnknownReason[keyof
 export const DshChannelsAction = {
   ListStatus: 'listStatus',
   SyncInstances: 'syncInstances',
+  Shutdown: 'shutdown',
   Send: 'send',
   ReplyFeedback: 'replyFeedback',
   ReadFeishuHistory: 'readFeishuHistory',

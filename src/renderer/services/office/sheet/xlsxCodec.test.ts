@@ -84,6 +84,32 @@ const removeRows = (sheet: SheetData, index: number, count: number) => shiftRows
 const row = (xml: string, index: number) => xml.match(new RegExp(`<row r="${index}"[^>]*?(?:/>|>[\\s\\S]*?</row>)`))?.[0];
 
 describe('xlsx import', () => {
+  test('retains raw mixed-font strings across an unrelated edit and reads XML boolean flags', async () => {
+    const runs = '<r><t>𠀀 R </t></r><r><rPr><rFont val="Wingdings 2"/></rPr><t>R</t></r>';
+    const { bytes, imported } = await fixture({
+      [PARTS.strings]: '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si>' + runs + '</si></sst>',
+      [PARTS.summary]: '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + '<cols><col min="2" max="2" hidden="true"/><col min="3" max="3" hidden="false" width="12"/></cols>'
+        + '<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is>' + runs + '</is></c></row>'
+        + '<row r="2" hidden="true"><c r="A2"><v>42</v></c></row></sheetData></worksheet>',
+    });
+    expect(imported.needsExtensionB).toBe(true);
+    const sheet = imported.data.sheets[SUMMARY];
+    expect(sheet.rowData?.[1]?.hd).toBe(1);
+    expect(sheet.columnData?.[1]?.hd).toBe(1);
+    expect(sheet.columnData?.[2]?.hd).not.toBe(1);
+    for (const column of [0, 2]) {
+      const cell = sheet.cellData![0][column];
+      expect(cell.v).toBe('𠀀 R R');
+      expect(cell.custom?.excelFontRuns).toMatchObject({ text: cell.v, runs: [{ start: 0 }, { start: 5, font: 'Wingdings 2' }] });
+    }
+    const current = edited(imported, data => { data.sheets[SUMMARY].cellData![1][0].v = 43; });
+    const after = unpack(exportXlsx({ baseline: imported.baseline, current, resolveFormula: noFormula }, bytes).bytes);
+    expect(after[PARTS.summary]).toContain('<v>43</v>');
+    expect(after[PARTS.summary]).toContain(runs);
+    expect(after[PARTS.strings]).toContain(runs);
+  });
+
   test('maps sheets, values, formulas, styles and layout', async () => {
     const { imported } = await fixture();
     const { data, activeSheetId } = imported;

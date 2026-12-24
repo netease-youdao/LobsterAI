@@ -1,5 +1,5 @@
 import { analytics } from '../model/AppAnalytics';
-import { ActivityIndicator } from './ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { ProfileRetryAction } from './ProfileRetryAction';
 import { usageExpired,usageFailure } from './UsageFailure';
 import { SystemBarLayer } from '../model/AppTheme';
@@ -469,19 +469,21 @@ export struct ProfileUsage {
       }
       ForEach(this.turns.items,(turn:UsageRow,index:number) => {
         if (index > 0) { this.separator() }
-        Row({space:12}) {
-          Text(this.tr('第 %d 轮').replace('%d',String(index+1))).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.history_neutral'))
-          Text(this.recordTitle(turn,false)).fontSize(14).lineHeight('20fp').fontColor($r('app.color.ink'))
-            .layoutWeight(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).offset({y:this.hidden ? 3 : 0})
-        }.width('100%')
-        Text([(turn.models || []).join('、'),usageTime(turn.lastRequestAt),this.tr('%d 次调用').replace('%d',String(turn.requestCount))]
-          .filter((part:string)=>part.length>0).join(' · ')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.history_neutral'))
-        Text(this.tr('%@ 积分').replace('%@',credits(turn.displayCreditsUsed))).alignSelf(ItemAlign.End)
-          .fontSize(14).lineHeight('20fp').fontColor($r('app.color.ink'))
+        Column({space:7}) {
+          Row({space:12}) {
+            Text(this.tr('第 %d 轮').replace('%d',String(index+1))).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.history_neutral'))
+            Text(this.recordTitle(turn,false)).fontSize(14).lineHeight('20fp').fontColor($r('app.color.ink'))
+              .layoutWeight(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).offset({y:this.hidden ? 3 : 0})
+          }.width('100%')
+          Text([(turn.models || []).join('、'),usageTime(turn.lastRequestAt),this.tr('%d 次调用').replace('%d',String(turn.requestCount))]
+            .filter((part:string)=>part.length>0).join(' · ')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.history_neutral'))
+          Text(this.tr('%@ 积分').replace('%@',credits(turn.displayCreditsUsed))).alignSelf(ItemAlign.End)
+            .fontSize(14).lineHeight('20fp').fontColor($r('app.color.ink'))
+        }.width('100%').alignItems(HorizontalAlign.Start)
       },usageId)
       this.pageEnd('turns')
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(12).borderRadius(8)
-      .backgroundColor($r('app.color.profile_canvas')).margin({top:16})
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12).borderRadius(12)
+      .backgroundColor($r('app.color.device_secondary_surface')).margin({bottom:10})
   }
   @Builder
   legacyRecords() {
@@ -519,7 +521,7 @@ export struct ProfileUsage {
           Image($r('app.media.profile_disclosure')).width(13.65).height(13.65)
             .colorFilter(iconTint($r('app.color.supporting_icon'))).rotate({angle:this.expanded === row.sessionId ? 90 : 0})
             .animation({duration:240,curve:Curve.FastOutSlowIn})
-        }.width('100%').id('usage-session-'+row.sessionId).accessibilityGroup(true).constraintSize({minHeight:58})
+        }.width('100%').id('usage-session-'+row.sessionId).accessibilityGroup(true).constraintSize({minHeight:58}).padding({top:10,bottom:10})
           .accessibilityDescription(this.tr(this.expanded === row.sessionId ? '已展开' : '已收起'))
           .onClick(() => {
             this.getUIContext().animateTo({duration:240,curve:Curve.FastOutSlowIn},() => this.toggleSession(row.sessionId || ''));
@@ -537,7 +539,7 @@ export struct ProfileUsage {
       .backgroundColor($r('app.color.surface')).borderRadius(18)
   }
   build() {
-    Refresh({refreshing:$$this.refreshing}) {
+    Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
       Scroll() {
         Column({space:16}) {
           this.summaryCard()

@@ -61,7 +61,7 @@ internal data class RemoteDesktop(
     val isSyncOnly: Boolean get() = remoteEnabled && "session.read" in capabilities &&
         capabilities.none { it in remoteCommands }
     private companion object {
-        val remoteCommands = setOf("session.create", "session.continue", "run.cancel", "approval.respond", "question_response_v1")
+        val remoteCommands = setOf("session.create", "session.continue", "run.cancel", "approval.respond", "question_response_v1", "session.permission_preset")
     }
     val availableForHomeTask: Boolean get() = protocolVersion == 1 && isOnline && remoteEnabled &&
         blockReason == null && grantActive && hasReadAccess && hasControlAccess && "session.create" in capabilities
@@ -265,6 +265,7 @@ internal data class RemoteSessionSummary(
     val agentKind: String? = null,
     val isForked: Boolean = false,
     val lastReadRunId: String? = null,
+    val permissionPreset: String? = null,
 ) {
     val displayTitle: String
         get() = title.ifBlank { L10n.source("未命名会话") }
@@ -560,17 +561,12 @@ internal data class RemoteInputCapabilities(
     val models: List<RemoteModelCatalogItem>,
     val sendSupported: Boolean = false,
     val sendAvailable: Boolean = false,
+    val maxFileBytes: Int? = null,
 )
 internal data class RemoteHomeMetadata(
     val agents: RemoteAgentCatalog?,
     val input: RemoteInputCapabilities?,
     val models: List<RemoteModelCatalogItem>,
-)
-internal data class RemoteUploadInput(
-    val fileName: String,
-    val mimeType: String,
-    val bytes: ByteArray,
-    val image: Boolean,
 )
 internal data class RemoteUploadedInput(val assetId: String, val version: String, val image: Boolean)
 internal data class RemotePreparationReceipt(
@@ -587,6 +583,7 @@ internal data class RemoteCommandResult(
     val error: String?, val sessionId: String?, val runId: String? = null,
     val acceptedAt: String? = null, val updatedAt: String? = null,
     val executionTarget: RemoteExecutionTarget? = null,
+    val inputVersionConflict: Boolean = false,
 )
 internal data class RemoteExecutionTarget(
     val agentId: String?,
@@ -622,6 +619,9 @@ internal object RemoteCommandParser {
             status = data.requiredStringValue("status"),
             statusVersion = data.requiredStringValue("statusVersion"),
             error = data.optJSONObject("error")?.stringOrNull("message"),
+            inputVersionConflict = data.optJSONObject("error")?.let {
+                it.optInt("code") == RemoteInputConflict.CODE || it.optString("reason") == RemoteInputConflict.REASON
+            } == true,
             sessionId = data.stringOrNull("sessionId"),
             runId = data.stringOrNull("runId"),
             acceptedAt = data.stringOrNull("acceptedAt"),
@@ -1152,6 +1152,32 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         registeredName = item.nullableString("registeredName"),
     )
 
+    val historyReadable: Boolean get() = isReady && "automation_history_read_v1" in controlCapabilities?.capabilities.orEmpty()
+
+    val supportsRunQuestions: Boolean get() = historyReadable && controlCapabilities?.canSendText == true &&
+        "automation_follow_up_v1" in controlCapabilities?.capabilities.orEmpty()
+
+    fun askAboutRun(device: RemoteDesktop, item: AutomationHistoryEntry, draft: RunQuestionDraft): RunConversation {
+        val epoch = connectionEpoch
+        val expectedScope = cacheScope
+        check(supportsRunQuestions && device.availableForHomeTask && syncTarget != null && expectedScope != null)
+        val data = post("/api/remote/v1/automation-history/follow-up", item.request(device.id, draft),
+            checkNotNull(accessToken), checkNotNull(deviceCredential))
+        check(connectionEpoch == epoch && expectedScope == cacheScope && historyReadable)
+        return RunConversation(data.getString("sessionId"), data.getBoolean("submitted"))
+    }
+
+    fun automationHistory(device: String, kind: AutomationKind, cursor: String?): AutomationHistoryPage {
+        val epoch = connectionEpoch
+        val expectedScope = cacheScope
+        check(historyReadable && syncTarget != null)
+        val path = "/api/remote/v1/automation-history?actions=1&deviceId=${encode(device)}&kind=${kind.wire}" +
+            (cursor?.let { "&cursor=${encode(it)}" } ?: "")
+        val page = get(path, checkNotNull(accessToken), checkNotNull(deviceCredential))
+        check(connectionEpoch == epoch && expectedScope == cacheScope && historyReadable)
+        return AutomationHistoryPage.decode(page, kind)
+    }
+
     fun sessions(deviceId: String? = null, agentId: String? = null, cursor: String? = null): RemoteSessionPage =
         fetchSessionCatalog(deviceId, agentId, cursor, limit = 50, recent = false)
 
@@ -1638,16 +1664,24 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             }
         }
     } }
-    fun clearCachedProjection() { synchronized(cacheLock) {
+    fun clearCachedProjection() = synchronized(cacheLock) { detachCachedProjection().invoke() }
+
+    // Invalidate readers under the lock. Logout can then delete the captured scope on an IO thread.
+    fun detachCachedProjection(): () -> Unit = synchronized(cacheLock) {
         cacheGeneration++
-        cacheScope?.let { sessionReads.forget(it); runCatching { sessionCache.deleteScope(it) } }
+        val scope = cacheScope
+        scope?.let { sessionReads.forget(it) }
         backgroundActivity.forget()
         sessionReadScope = null
         sessionReads.configure(null)
-        cacheOwnerId?.let { cacheScopes.edit().remove("${baseUrl.host}|$it").commit() }
+        cacheOwnerId?.let { cacheScopes.edit().remove("${baseUrl.host}|$it").apply() }
         cacheOwnerId = null
         cacheScope = null
-    } }
+        return@synchronized {
+            if (scope != null) runCatching { sessionCache.deleteScope(scope) }
+            Unit
+        }
+    }
 
     fun connectionTicket(): String {
         val data = post("/api/remote/v1/connection-tickets", JSONObject()
@@ -1765,6 +1799,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 RemoteTaskCredits.task(item.optJSONObject("taskUsage"))),
             runErrorMessage = item.optJSONObject("run")?.optJSONObject("error")?.nullableString("message"),
             controlVersion = item.nullableString("controlVersion"),
+            permissionPreset = item.nullableString("permissionPreset"),
             deviceHostName = item.nullableString("deviceHostName"),
             agentId = item.optJSONObject("agent")?.nullableString("agentId"),
             agentName = item.optJSONObject("agent")?.nullableString("name"),
@@ -2113,22 +2148,35 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         check(maxCount > 0 && inputs.size <= maxCount) { "附件数量超过当前电脑允许的上限。" }
         val maxTotal = limits.requiredLongString("maxInputBytes")
         val remaining = policy.optJSONObject("usage")?.requiredLongString("uploadRemainingBytes") ?: 0L
-        val total = inputs.sumOf { it.bytes.size.toLong() }
+        val total = inputs.sumOf { it.size.toLong() }
         check(total <= maxTotal && total <= remaining) { "附件总大小或上传额度超过当前限制。" }
-        val imageBytes = inputs.filter { it.image }.sumOf { it.bytes.size.toLong() }
-        val imageFrameBytes = inputs.filter { it.image }.sumOf { 4L * ((it.bytes.size.toLong() + 2L) / 3L) }
+        val imageBytes = inputs.filter { it.image }.sumOf { it.size.toLong() }
+        val imageFrameBytes = inputs.filter { it.image }.sumOf { 4L * ((it.size.toLong() + 2L) / 3L) }
         check(imageBytes <= limits.requiredLongString("maxImageBytes") &&
             imageFrameBytes <= limits.requiredLongString("maxImageFrameBytes")) {
             "图片总大小超过当前电脑允许的上限。"
         }
         val types = policy.optJSONArray("types")
+        inputs.forEach { input ->
+            val extension = input.fileName.substringAfterLast('.', "").lowercase()
+            val rule = (0 until (types?.length() ?: 0)).mapNotNull { types?.optJSONObject(it) }
+                .firstOrNull { item -> item.optBoolean("inputAllowed") &&
+                    (0 until (item.optJSONArray("extensions")?.length() ?: 0)).any {
+                        item.optJSONArray("extensions")?.optString(it)?.lowercase() == extension
+                    }
+                } ?: error("所选附件类型暂不支持。")
+            check(input.size > 0 && input.size.toLong() <= rule.requiredLongString("maxFileBytes")) {
+                "单个附件大小超过当前电脑允许的上限。"
+            }
+            if (input.image) check(rule.optString("category") == "image") { "所选图片格式不受当前电脑支持。" }
+        }
         val uploaded = mutableListOf<RemoteUploadedInput>()
         val owner = checkNotNull(activeOwner) { "远程登录已失效，请刷新电脑列表" }
         val existingRecovery = inputRecoveryStore.load(owner, draftId)?.takeIf { existing ->
             existing.deviceId == deviceId && existing.purpose == purpose && existing.sessionId == sessionId &&
                 existing.fixedText == fixedText && existing.attachments.size == inputs.size &&
                 existing.attachments.zip(inputs).all { (saved, input) ->
-                    saved.sizeBytes == input.bytes.size.toLong() && saved.sha256 == sha256(input.bytes)
+                    saved.sizeBytes == input.size.toLong() && saved.sha256 == input.sha256
                 }
         }
         var recovery = existingRecovery ?: RemoteInputRecoveryReducer.staged(owner, deviceId, draftId, purpose, sessionId, fixedText, inputs).also {
@@ -2139,17 +2187,6 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             "resource_source" to "input_attachment", "attachment_count" to inputs.size) {
             var completedBefore = 0L
             inputs.forEachIndexed { inputIndex, input ->
-                val extension = input.fileName.substringAfterLast('.', "").lowercase()
-                val rule = (0 until (types?.length() ?: 0)).mapNotNull { types?.optJSONObject(it) }
-                    .firstOrNull { item -> item.optBoolean("inputAllowed") &&
-                        (0 until (item.optJSONArray("extensions")?.length() ?: 0)).any {
-                            item.optJSONArray("extensions")?.optString(it)?.lowercase() == extension
-                        }
-                    } ?: error("所选附件类型暂不支持。")
-                check(input.bytes.isNotEmpty() && input.bytes.size.toLong() <= rule.requiredLongString("maxFileBytes")) {
-                    "单个附件大小超过当前电脑允许的上限。"
-                }
-                if (input.image) check(rule.optString("category") == "image") { "所选图片格式不受当前电脑支持。" }
                 uploaded += uploadOneInput(
                     deviceId, draftId, input, policyVersion, token, credential,
                     completedBefore, total, recovery.attachments[inputIndex].uploadRequestId, progress,
@@ -2160,7 +2197,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                     }
                     inputRecoveryStore.save(recovery)
                 }
-                completedBefore += input.bytes.size
+                completedBefore += input.size
                 progress(completedBefore, total)
             }
             uploaded
@@ -2174,34 +2211,35 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         progress: (Long, Long) -> Unit,
         checkpoint: (assetId: String, version: String?, partCount: Int, completedPart: Int?) -> Unit,
     ): RemoteUploadedInput {
-        val fileHash = sha256(input.bytes)
+        val fileHash = input.sha256
         val create = post("/api/remote/v1/devices/${encode(deviceId)}/input-assets", JSONObject().apply {
             put("uploadRequestId", uploadRequestId)
             put("source", "mobile_draft")
             put("draftId", draftId)
             put("fileName", input.fileName)
             put("mimeType", input.mimeType)
-            put("sizeBytes", input.bytes.size.toString())
+            put("sizeBytes", input.size.toString())
             put("sha256", fileHash)
         }, token, credential, headers = mapOf("X-Remote-File-Policy-Version" to policyVersion))
         val assetId = create.requiredString("assetId")
         val partBytes = create.requiredLongString("partBytes").toInt()
         check(partBytes in 1..16 * 1024 * 1024) { "附件上传状态异常，请重新选择后重试。" }
         val partCount = create.optInt("partCount")
-        check(partCount == (input.bytes.size + partBytes - 1) / partBytes) { "附件上传状态异常，请重新选择后重试。" }
+        check(partCount == 1 + (input.size - 1) / partBytes) { "附件上传状态异常，请重新选择后重试。" }
         val completed = create.optJSONArray("completedParts")
         val completedParts = (0 until (completed?.length() ?: 0)).map { completed?.optInt(it) }.toSet()
         checkpoint(assetId, create.nullableString("version"), partCount, null)
         var uploadedForInput = 0L
         for (partNo in 1..partCount) {
             val start = (partNo - 1) * partBytes
-            val part = input.bytes.copyOfRange(start, minOf(input.bytes.size, start + partBytes))
+            val count = minOf(partBytes, input.size - start)
             if (partNo !in completedParts) {
+                val part = input.part(start, count)
                 putBytes("/api/remote/v1/input-assets/${encode(assetId)}/parts/$partNo", part, token, credential,
                     mapOf("X-Content-SHA256" to sha256(part), "X-Remote-File-Policy-Version" to policyVersion))
             }
             checkpoint(assetId, create.nullableString("version"), partCount, partNo)
-            uploadedForInput += part.size
+            uploadedForInput += count
             progress(completedBefore + uploadedForInput, totalBytes)
         }
         val ready = post("/api/remote/v1/input-assets/${encode(assetId)}/complete",
@@ -2400,6 +2438,20 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
     }
 
+    fun setPermissionPreset(session: RemoteSessionSummary, preset: String): RemoteCommandResult {
+        require(preset in sessionPermissionLabels)
+        val request = JSONObject().apply {
+            put("commandId", UUID.randomUUID().toString())
+            put("type", "set_permission_preset")
+            put("deviceId", session.deviceId)
+            put("sessionId", session.id)
+            put("expectedControlVersion", requireNotNull(session.controlVersion))
+            put("expiresAt", sendExpiration(30))
+            put("payload", JSONObject().put("permissionPreset", preset))
+        }
+        return sendMessageReconciled(request)
+    }
+
     fun respondToApproval(
         session: RemoteSessionSummary,
         approval: RemoteApproval,
@@ -2517,6 +2569,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             modelSelection = features?.optBoolean("modelSelection") == true,
             maxTextBytes = limits?.optInt("maxTextBytes") ?: 0,
             maxAttachments = limits?.optInt("maxAttachments") ?: 0,
+            maxFileBytes = limits?.optJSONObject("attachments")?.optString("maxFileBytes")
+                ?.toIntOrNull()?.takeIf { it > 0 },
             models = parseModelArray(data.optJSONArray("models")),
             sendSupported = send?.optBoolean("supported") == true,
             sendAvailable = send?.optBoolean("available") == true,
@@ -2969,6 +3023,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             headers.forEach(connection::setRequestProperty)
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (credential != null) connection.setRequestProperty("X-Remote-Device-Credential", credential)
+            if (path == "/api/remote/v1/capabilities") {
+                connection.setRequestProperty("X-Remote-Automation-History", "automation_history_v1")
+            }
             if (cookie != null) connection.setRequestProperty("Cookie", cookie)
             if (projectionVersion > 1 && credential != null) {
                 connection.setRequestProperty("X-Remote-Projection-Version", projectionVersion.toString())
@@ -3228,3 +3285,21 @@ internal fun reconcileDisconnectedDevices(
             remove(connection.deviceId)
     }
 }
+
+internal fun RemoteSessionSummary.reflectsPermissionChange(target: RemoteSessionSummary, preset: String): Boolean {
+    val before = target.controlVersion?.toLongOrNull() ?: return false
+    val after = controlVersion?.toLongOrNull() ?: return false
+    return id == target.id && deviceId == target.deviceId && after > before && permissionPreset == preset
+}
+
+internal fun desktopPermissionDefault(capabilities: Set<String>): String? {
+    val prefix = "permission.default."
+    return capabilities.singleOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
+        ?.takeIf { it in sessionPermissionLabels }
+}
+
+internal val sessionPermissionLabels = mapOf(
+    "read-only" to "仅可查看",
+    "workspace-write" to "工作区内修改",
+    "danger-full-access" to "完全权限",
+)

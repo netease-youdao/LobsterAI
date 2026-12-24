@@ -1,5 +1,4 @@
 import { glassMenu } from './GlassSurface';
-import { SheetIconButton, sheetHandle } from './SheetIconButton';
 import { discoveryRead } from '../model/RemoteDiscovery';
 import { moreHorizontalIcon } from './MoreHorizontalIcon';
 import { SystemBarLayer } from '../model/AppTheme';
@@ -154,7 +153,7 @@ export struct DrawerAgentDirectory {
       Column({space:6}) {
         if (section !== 'active' || this.sectionRows('pinned').length > 0) {
           Text(this.tr(section === 'active' ? '其他 Agent' : section === 'history' ? '仅历史记录' : '已置顶'))
-            .id('directory-title-'+section).width('100%').fontSize(12.5).lineHeight('17fp')
+            .id('directory-title-'+section).width('100%').fontSize(12).fontWeight(600).lineHeight('17fp')
             .fontColor($r('app.color.secondary')).padding({left:6})
         }
         Column() {
@@ -181,34 +180,38 @@ export struct DrawerAgentDirectory {
                 if (this.pins.includes(a.id)) {
                   Image($r('app.media.drawer_pushpin_filled')).width(15).height(15).rotate({angle:35})
                 } else {
-                  Image($r('app.media.drawer_pushpin')).width(15).height(15).colorFilter(iconTint($r('app.color.profile_tertiary')))
+                  Image($r('app.media.drawer_pushpin')).width(15).height(15).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
                 }
-              }.id('directory-pin-'+a.id).width(40).height(48).padding(0).backgroundColor(Color.Transparent)
+              }.id('directory-pin-'+a.id).width(38).height(44).padding(0).backgroundColor(Color.Transparent)
                 .accessibilityText(this.tr(this.pins.includes(a.id) ? '取消置顶' : '置顶 Agent')).onClick(() => this.pin(a))
               if (!a.history) {
                 Button({type:ButtonType.Circle,stateEffect:false}) {
-                  moreHorizontalIcon(16.8,$r('app.color.profile_tertiary'))
-                }.id('directory-settings-'+a.id).width(40).height(48).padding(0).backgroundColor(Color.Transparent)
+                  moreHorizontalIcon(16.8,$r('app.color.profile_menu_arrow'))
+                }.id('directory-settings-'+a.id).width(38).height(44).padding(0).backgroundColor(Color.Transparent)
                   .accessibilityText(this.tr('Agent 设置')).onClick(() => this.settings(a))
               }
-            }.width('100%').padding({right:6})
+            }.width('100%').padding({right:8})
           },(a:DrawerAgent,index:number) => JSON.stringify([a,index === 0]))
-        }.width('100%').borderRadius(18).backgroundColor($r('app.color.surface')).border({width:0.5,color:$r('app.color.profile_separator'),radius:18})
+        }.width('100%').borderRadius(18).backgroundColor($r('app.color.surface')).border({width:0.5,color:$r('app.color.border'),radius:18})
       }.width('100%')
     }
   }
   @Builder
   sheet() {
     Column() {
-      sheetHandle(12)
       Row() {
         Text(this.tr('我的 Agent')).layoutWeight(1).fontSize(17).lineHeight('24fp').fontWeight(600)
-        SheetIconButton({pickerStyle:true,controlId:'directory-close',label:this.tr('关闭'),action:() => { this.open = false; }})
-      }.width('100%').padding({left:20,right:10,bottom:6})
+        Button({type:ButtonType.Circle}) {
+          Stack() {
+            Image($r('app.media.close')).width(13).height(13).colorFilter(iconTint($r('app.color.secondary')))
+          }.width(30).height(30).borderRadius(15).backgroundColor($r('app.color.device_secondary_surface'))
+        }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).id('directory-close')
+          .accessibilityText(this.tr('关闭')).onClick(() => { this.open = false; })
+      }.width('100%').padding({left:20,right:10,bottom:this.rows.length>=6 ? 6 : 8})
         .parallelGesture(TapGesture().onAction(() => this.getUIContext().getFocusController().clearFocus()))
       if (this.rows.length>=6) {
         Row({space:8}) {
-          Image($r('app.media.drawer_search')).width(15.75).height(15.75).colorFilter(iconTint($r('app.color.profile_tertiary')))
+          Image($r('app.media.drawer_search')).width(15.75).height(15.75).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
           TextInput({text:this.query,placeholder:this.tr('搜索 Agent')}).id('directory-search').layoutWeight(1)
             .placeholderColor($r('app.color.profile_secondary')).fontColor($r('app.color.ink')).caretColor($r('app.color.ink'))
             .height(38).fontSize(14).padding(0).backgroundColor(Color.Transparent).onChange(v => { this.query = v; })
@@ -219,20 +222,20 @@ export struct DrawerAgentDirectory {
               .accessibilityText(this.tr('清除搜索')).onClick(() => { this.query = ''; })
           }
         }.width('calc(100% - 32vp)').padding({left:12,right:12}).margin({bottom:12}).borderRadius(11)
-          .backgroundColor($r('app.color.drawer_action'))
+          .backgroundColor($r('app.color.device_secondary_surface'))
       }
       Scroll() {
         Column({space:16}) {
           if (!this.matches().length) {
             Column({space:8}) {
-              Image($r('app.media.drawer_search')).width(25.2).height(25.2).colorFilter(iconTint($r('app.color.profile_tertiary')))
+              Image($r('app.media.drawer_search')).width(25.2).height(25.2).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
               Text(this.tr('没有匹配的 Agent')).fontSize(14).lineHeight('20fp').fontColor($r('app.color.secondary'))
             }.width('100%').padding({top:48})
           }
           this.group('pinned')
           this.group('active')
           this.group('history')
-        }.width('100%').padding({left:16,right:16,bottom:24})
+        }.width('100%').padding({left:16,right:16,top:this.rows.length>=6 ? 0 : 4,bottom:24})
       }.layoutWeight(1).width('100%').align(Alignment.Top)
         .parallelGesture(TapGesture().onAction(() => this.getUIContext().getFocusController().clearFocus()))
     }.width('100%').height('100%')
@@ -311,7 +314,9 @@ export struct DrawerAgentDirectory {
             },(a:DrawerAgent) => JSON.stringify([a,this.selected,this.pins.includes(a.id)]))
           }.padding({left:6,right:6})
         }.id('drawer-agent-strip').width('100%').align(Alignment.Start).margin({top:8,bottom:14}).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-          .bindSheet($$this.open,this.sheet(),{maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.directoryBars.sheet(this.getUIContext().getHostContext() as common.UIAbilityContext,$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.directoryBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false,backgroundColor:$r('app.color.session_modal_surface')})
+          .bindSheet($$this.open,this.sheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.directoryBars.sheet(this.getUIContext().getHostContext() as common.UIAbilityContext,$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.directoryBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:'50%',detents:['50%',SheetSize.LARGE],dragBar:true,radius:{topLeft:36,topRight:36},showClose:false,backgroundColor:$r('app.color.profile_canvas')})
       } else { this.header(undefined) }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }

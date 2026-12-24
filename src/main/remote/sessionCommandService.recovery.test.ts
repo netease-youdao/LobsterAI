@@ -6,7 +6,7 @@ import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshSes
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
-import type { CoworkModelOperationProof, CoworkRuntime, CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
+import { type CoworkModelOperationProof, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import type { RemoteModelCatalog } from './remoteModelCatalog';
@@ -476,6 +476,34 @@ it.each([false, true])('clears an implicit effort rejected by the selected model
   expect(f.remote.get('inputFence:task')).toBeNull();
 });
 
+it('requires a previous desktop process and exclusive journal evidence to release a missing model operation', async () => {
+  const f = fixture();
+  const proof = { nativeId: 'native', targetHash: 'a'.repeat(64) };
+  const inspect = vi.fn<NonNullable<CoworkRuntime['queryModelOperation']>>(async (_id, _operation, _proof, confirm) =>
+    confirm ? RemoteInputOperationPhase.KnownNotApplied : false);
+  Object.assign(f.runtime, {
+    queryModelOperation: inspect,
+    patchRemoteSession: async (_id: string, _patch: unknown, before: (evidence: CoworkModelOperationProof) => void) => {
+      before(proof);
+      throw new Error('session controller unavailable');
+    },
+  });
+  await expect(f.service.patchConfiguration('task', { model: 'provider/new' })).rejects.toThrow('session controller unavailable');
+  expect(await f.service.reconcileSession('task')).toBe(false);
+  const prior = { ...f.remote.get<Record<string, unknown>>('inputFence:task'), preparedProcessId: 'previous-process' };
+  f.remote.put('inputFence:task', { ...prior, syncTargetId: 'remote' });
+  expect(await f.service.reconcileSession('task')).toBe(false);
+  f.remote.put('inputFence:task', prior);
+  f.remote.beginRun('task', 'old-run');
+  f.remote.prepareLocalDispatch('task');
+  expect(f.remote.settleUndispatchedRun('task', 'old-run')).toBe(true);
+  const dispatch = vi.fn(async () => ({ success: true }));
+  expect(await f.createService().submit({ sessionId: 'task' }, false, dispatch)).toEqual({ success: true });
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(f.store.getSession('task')?.modelOverride).toBe('provider/old');
+  expect(f.remote.get('inputFence:task')).toBeNull();
+});
+
 it('settles only the original model refusal without changing the previous selection', async () => {
   const f = fixture();
   const proof: CoworkModelOperationProof = { nativeId: 'native', targetHash: 'b'.repeat(64) };
@@ -798,6 +826,24 @@ it('Tier 2 preserves fail-closed barriers for mobile commands, non-idle hosts, i
   expect(fSwitch.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
 });
 
+it('distinguishes a failed turn with pending work from model configuration recovery and reports only counts', async () => {
+  const f = fixture();
+  f.pendingRun();
+  const activity = { nextStep: 2, nextTurn: 1, children: 0, linkedSteps: 0 };
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'failed', hasActiveRun: true, activity }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const send = vi.fn();
+    const blocked = await f.service.submit({ sessionId: 'task' }, false, send);
+    expect(blocked.recoveryRequired).toBe(true);
+    expect(blocked.error).toMatch(/待处理|pending/i);
+    expect(blocked.error).not.toMatch(/模型|model/i);
+    expect(send).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('[SessionCommand] Blocked by pending recovery',
+      expect.objectContaining({ snapshotHasActiveRun: true, snapshotStatus: 'failed', snapshotActivity: activity }));
+  } finally { warn.mockRestore(); }
+});
+
 it('forwards unknownReason diagnostics through DshRemoteTurnEvidence into blocked recovery warnings and clears them on settlement', async () => {
   const f = fixture();
   const run = f.remote.beginRun('task', 'diag-run');
@@ -874,4 +920,32 @@ it('forwards unknownReason diagnostics through DshRemoteTurnEvidence into blocke
   } finally {
     warnSpy.mockRestore();
   }
+});
+
+it('bounds rapid running-reconciling observation loss loops until a real gateway readiness event arrives', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.pendingRun();
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'running', hasActiveRun: true }));
+  // Simulate an observation stream that opens and immediately loses connectivity on every attempt.
+  f.runtime.restoreSessionObservation.mockImplementation(async (sessionId: string) => {
+    setTimeout(() => {
+      f.runtime.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, 'gateway-run');
+    }, 50);
+    return true;
+  });
+
+  f.runtime.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, 'task', 'gateway-run');
+  await vi.advanceTimersByTimeAsync(180_000);
+
+  // Backoff stops after the 6 bounded attempts instead of oscillating 180 times in 3 minutes.
+  expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(6);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  // A genuine gatewayReady resets flap backoff and restores observation cleanly.
+  f.runtime.restoreSessionObservation.mockResolvedValue(true);
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(7);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Running);
 });

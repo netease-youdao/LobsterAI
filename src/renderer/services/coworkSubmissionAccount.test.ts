@@ -39,6 +39,92 @@ beforeEach(() => {
 afterEach(() => { coworkService.destroy(); vi.unstubAllGlobals(); });
 
 describe('account-bound task submissions', () => {
+  test('refreshes the open history after registration and ignores a stale initial state and repeated events', async () => {
+    const current = { ...session(), readOnlyHistory: true };
+    const initial = deferred<{ recoveryNewTasksOnly: boolean }>();
+    const unsubscribe = vi.fn();
+    const onChanged = vi.fn().mockReturnValue(unsubscribe);
+    const getSession = vi.fn().mockResolvedValue({
+      success: true, session: { ...current, readOnlyRestoreToken: 'verified' },
+    });
+    vi.stubGlobal('window', { electron: {
+      remote: { state: () => initial.promise, onChanged }, cowork: { getSession },
+    } });
+    store.dispatch(setCurrentSession(current));
+    const stop = coworkService.watchReadOnlyRecovery(current.id);
+    const changed = onChanged.mock.calls[0][0];
+    const registered = { deviceId: 'device', recoveryNewTasksOnly: true, connected: true };
+    changed(registered);
+    initial.resolve({ recoveryNewTasksOnly: true });
+    await vi.waitFor(() => expect(store.getState().cowork.currentSession?.readOnlyRestoreToken).toBe('verified'));
+    changed(registered);
+    stop();
+    changed({ ...registered, deviceId: 'other' });
+    expect(getSession).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
+  test.each([true, false])('refreshes the open session’s own read-only history flag after recovery (%s)', async readOnlyHistory => {
+    const current = session();
+    const readOnlyRestoreToken = readOnlyHistory ? 'restore-token-1' : undefined;
+    const getSession = vi.fn().mockResolvedValue({
+      success: true,
+      session: { ...current, readOnlyHistory, readOnlyRestoreToken },
+    });
+    vi.stubGlobal('window', { electron: { cowork: { getSession } } });
+    store.dispatch(setCurrentSession({ ...current, readOnlyHistory: !readOnlyHistory }));
+    expect(store.getState().cowork.sessions.find(item => item.id === current.id)?.readOnlyHistory).toBe(!readOnlyHistory);
+    await coworkService.refreshSessionRecoveryTokens(current.id);
+    expect(store.getState().cowork.sessions.find(item => item.id === current.id)?.readOnlyHistory).toBe(readOnlyHistory);
+    expect(store.getState().cowork.currentSession?.readOnlyHistory).toBe(readOnlyHistory);
+    expect(store.getState().cowork.currentSession?.readOnlyRestoreToken).toBe(readOnlyRestoreToken);
+  });
+
+  test('restoreReadOnlySession invokes IPC and reloads the current session out of read-only mode', async () => {
+    const current = { ...session(), readOnlyHistory: true, readOnlyRestoreToken: 'tok-1' };
+    const restoreReadOnlySession = vi.fn().mockResolvedValue({ success: true });
+    const getSession = vi.fn().mockResolvedValue({
+      success: true,
+      session: { ...session(), readOnlyHistory: false, readOnlyRestoreToken: undefined },
+    });
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('CustomEvent', class { constructor(public type: string, public detail?: unknown) {} });
+    vi.stubGlobal('window', {
+      dispatchEvent,
+      electron: {
+        cowork: {
+          restoreReadOnlySession,
+          getSession,
+          markSessionViewed: vi.fn().mockResolvedValue({ success: true }),
+          setActiveSession: vi.fn().mockResolvedValue({ success: true }),
+          remoteManaged: vi.fn().mockResolvedValue({ success: true, remoteManaged: false }),
+          getSessionMessageRailIndex: vi.fn().mockResolvedValue({ success: true, items: [] }),
+          listSubagentSessions: vi.fn().mockResolvedValue({ success: true, runs: [] }),
+          listRecoveredSteers: vi.fn().mockResolvedValue([]),
+          hydrateSessionModes: vi.fn().mockResolvedValue({ success: true }),
+        },
+      },
+    });
+    store.dispatch(setCurrentSession(current));
+    const ok = await coworkService.restoreReadOnlySession(current.id, 'tok-1');
+    expect(ok).toBe(true);
+    expect(restoreReadOnlySession).toHaveBeenCalledWith(current.id, 'tok-1');
+    expect(store.getState().cowork.currentSession?.readOnlyHistory).toBe(false);
+    expect(store.getState().cowork.sessions.find(item => item.id === current.id)?.readOnlyHistory).toBe(false);
+    expect(store.getState().cowork.currentSession?.readOnlyRestoreToken).toBeUndefined();
+  });
+
+  test('an old read-only check cannot lock a newly opened task', async () => {
+    const response = deferred<{ success: boolean; session: CoworkSession }>();
+    vi.stubGlobal('window', { electron: { cowork: { getSession: () => response.promise } } });
+    store.dispatch(setCurrentSession(session()));
+    const pending = coworkService.refreshSessionRecoveryTokens('session-1');
+    store.dispatch(setCurrentSession({ ...session(), id: 'new-task' }));
+    response.resolve({ success: true, session: { ...session(), readOnlyHistory: true } });
+    await pending;
+    expect(store.getState().cowork.currentSession?.readOnlyHistory).toBeUndefined();
+  });
+
   test('sends local picker information and usage context together', async () => {
     const startSession = vi.fn().mockResolvedValue({ success: true, session: session() });
     vi.stubGlobal('window', { electron: { cowork: { startSession } } });

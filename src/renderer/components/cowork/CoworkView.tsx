@@ -8,7 +8,7 @@ import { buildSessionTitleFromInput, buildSessionTitleInput } from '../../../com
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import { StagedAttachmentKind } from '../../../shared/attachments/constants';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
-import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
+import { COWORK_TEMP_SESSION_ID_PREFIX, CoworkSessionErrorCode } from '../../../shared/cowork/constants';
 import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPreview,
@@ -22,6 +22,7 @@ import {
   type HomeShowcasePrimaryEntryId,
 } from '../../../shared/homeShowcase/constants';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { isPptOutlineSystemPrompt } from '../../../shared/pptCreation/outline';
 import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.svg';
 import { EnterpriseQuotaPrompt } from '../../features/enterpriseAccount/components/EnterpriseQuotaPrompt';
 import { refreshEnterpriseAccountContext } from '../../features/enterpriseAccount/context';
@@ -51,11 +52,12 @@ import {
 import { quickActionService } from '../../services/quickAction';
 import { RootState, store } from '../../store';
 import {
+  selectActiveDelegatedRun,
   selectCurrentSession,
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, clearCurrentSession, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionPlanState, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import { clearSelection, selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -112,6 +114,7 @@ import {
   resolveCoworkStartBlock,
   shouldShowCoworkEngineNotice,
 } from './coworkStartRequest';
+import DelegatedRunDetailView from './DelegatedRunDetailView';
 import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
 import HomeArtifactPanelHeader from './HomeArtifactPanelHeader';
 import {
@@ -246,6 +249,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
 
   const currentSession = useSelector(selectCurrentSession);
+  const activeDelegatedRun = useSelector(selectActiveDelegatedRun);
   const isHomeView = !currentSession;
   const sessionNavigationTargetId = useSelector(selectSessionNavigationTargetId);
   const isStreaming = useSelector(selectIsStreaming);
@@ -296,7 +300,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [pptHomeDraft, setPptHomeDraft] = useState<PptHomeDraft | null>(null);
   const [pptAdvancedTrigger, setPptAdvancedTrigger] = useState(0);
   const startupCreditEntry = useStartupCreditCampaignEntry();
-  const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
+  const shouldPresentConversation = Boolean(currentSession || activeDelegatedRun || sessionNavigationTargetId);
   const homeDraftCollaborationMode = useSelector((state: RootState) => (
     state.cowork.draftCollaborationModes.__home__ || CoworkCollaborationMode.Default
   ));
@@ -563,6 +567,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       const capabilities = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
       const { kitReferences, resolvedKitCapabilities } = capabilities;
+      const inheritedSkillIds = store.getState().cowork.draftInheritedSkillIds.__home__;
       const startPlan = buildCoworkStartPlan({
         prompt: effectivePrompt,
         title: fallbackTitle,
@@ -570,7 +575,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         configSystemPrompt: config.systemPrompt,
         kitIds: sessionKitIds,
         capabilities,
-        inheritedSkillIds: store.getState().cowork.draftInheritedSkillIds.__home__,
+        inheritedSkillIds,
         collaborationMode,
         cwd: currentAgentWorkingDirectory,
         agentId: currentAgentId,
@@ -586,6 +591,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         browserAnnotations,
       });
       const isPlanMode = startPlan.isPlanMode;
+      const isPptOutlineStart = Boolean(skillPrompt && isPptOutlineSystemPrompt(skillPrompt));
       const goalSettingMetadata = buildGoalSettingMessageMetadata(effectivePrompt);
       const displayDirectSkillIds = startPlan.displaySkillIds;
       const exampleConnectorId = draftExampleConnectorId && displayDirectSkillIds.includes(draftExampleConnectorId)
@@ -671,10 +677,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setCurrentSession(tempSession));
       currentSessionIdRef.current = tempSessionId;
       if (isPlanMode) {
-        dispatch(setDraftCollaborationMode({
-          draftKey: tempSessionId,
-          mode: CoworkCollaborationMode.Plan,
-        }));
+        if (isPptOutlineStart) {
+          dispatch(setDraftCollaborationMode({
+            draftKey: tempSessionId,
+            mode: CoworkCollaborationMode.Plan,
+          }));
+        } else {
+          dispatch(updateSessionPlanState({
+            sessionId: tempSessionId,
+            plan: { active: true, pending: false },
+          }));
+        }
       }
       dispatch(setStreaming(true));
 
@@ -692,12 +705,27 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       logCoworkViewModel(
         `creating session with model ${currentAgentSelectedModelRef || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server quota model is ${homeModelUsesServerQuota}`,
       );
-      const { success, session: startedSession, error: startError } = await coworkService.startSession({
+      const { success, session: startedSession, error: startError, code } = await coworkService.startSession({
         ...startPlan.options,
         exampleConnectorId,
         ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
       });
 
+      // Only the home composer can change the folder. The service already showed the error.
+      if (!startedSession && code === CoworkSessionErrorCode.WorkingDirectoryUnavailable
+        && isHomeView && store.getState().cowork.currentSession?.id === tempSessionId) {
+        dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: sessionKitIds }));
+        dispatch(setDraftSkillIds({
+          draftKey: '__home__', skillIds: sessionSkillIds, inheritedSkillIds, exampleConnectorId: draftExampleConnectorId,
+        }));
+        dispatch(selectAction(selectedActionId));
+        setPptHomeDraft(activePptDraft);
+        setDraftDshAgentPresetOverride(draftDshAgentPresetOverride);
+        // Roll back the temporary view without cancelling a history load started by the user.
+        dispatch(clearCurrentSession());
+        currentSessionIdRef.current = null;
+        return false;
+      }
       if (!startedSession && startError) {
         // Show the error as a system message in the temp session
         dispatch(addMessage({
@@ -738,15 +766,22 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }
       }
       if (isPlanMode) {
-        dispatch(setDraftCollaborationMode({
-          draftKey: startedSession.id,
-          mode: CoworkCollaborationMode.Plan,
-        }));
+        if (isPptOutlineStart) {
+          dispatch(setDraftCollaborationMode({
+            draftKey: startedSession.id,
+            mode: CoworkCollaborationMode.Plan,
+          }));
+        } else {
+          dispatch(updateSessionPlanState({
+            sessionId: startedSession.id,
+            plan: { active: true, pending: false },
+          }));
+        }
       }
 
       // Stop immediately if user cancelled while startup request was in flight.
       if (isPendingStartCancelled() && startedSession) {
-        await coworkService.stopSession(startedSession.id);
+        await coworkService.stopSession(startedSession.id, startedSession);
         if (getPendingCancellationAction() === 'delete') {
           await coworkService.deleteSession(startedSession.id);
         }
@@ -816,12 +851,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         kitReferences,
         resolvedKitCapabilities,
       } = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
-      const isPlanMode = collaborationMode === CoworkCollaborationMode.Plan;
+      const isPptOutlineContinue = Boolean(skillPrompt && isPptOutlineSystemPrompt(skillPrompt));
+      const isNativePlanContinue = !isPptOutlineContinue && collaborationMode === CoworkCollaborationMode.Plan;
       const displayDirectSkillIds = directSkillIds;
       const displayKitIds = sessionKitIds;
-      const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
-      if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        logCoworkViewModel('suppressed selected capabilities for a plan-mode continue turn');
+      const effectiveRuntimeSkillIds = isPptOutlineContinue ? [] : runtimeSkillIds;
+      if (isPptOutlineContinue && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
+        logCoworkViewModel('suppressed selected capabilities for a PPT outline continue turn');
       }
 
       // Only send a continuation system prompt when this turn selects new skills.
@@ -833,9 +869,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         submissionId,
         prompt,
         systemPrompt: combinedSystemPrompt,
+        ...(isNativePlanContinue ? { collaborationMode: CoworkCollaborationMode.Plan } : {}),
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         inheritedSkillIds: store.getState().cowork.draftInheritedSkillIds[currentSession.id],
-        runtimeSkillIds: isPlanMode ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
+        runtimeSkillIds: isPptOutlineContinue ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -870,7 +907,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       pendingStartRef.current.cancelled = true;
       pendingStartRef.current.cancellationAction = 'stop';
     }
-    await coworkService.stopSession(currentSession.id);
+    await coworkService.stopSession(currentSession.id, currentSession);
   }, [currentSession]);
 
   const handleHomeCategorySelect = (entryId: HomeShowcasePrimaryEntryId | null) => {
@@ -1191,6 +1228,19 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             minimizedPermission={minimizedPermission}
             onRestorePermission={onRestorePermission}
             onRespondToPermission={onRespondToPermission}
+          />
+        </div>
+      ) : activeDelegatedRun ? (
+        <div className="relative z-10 flex-1 flex flex-col h-full">
+          {engineStatusBanner}
+          <DelegatedRunDetailView
+            run={activeDelegatedRun}
+            isSidebarCollapsed={isSidebarCollapsed}
+            onToggleSidebar={onToggleSidebar}
+            onNewChat={onNewChat}
+            onManageSkills={() => onShowSkills?.()}
+            onManageKits={() => onShowKits?.()}
+            updateBadge={updateBadge}
           />
         </div>
       ) : (

@@ -8,6 +8,8 @@ import { type DeletionClaim, type DeletionCompletion, type DeletionReceipt, Remo
 import { payloadHash, sameOwner, stableJson } from './canonical';
 import { type AvailabilityDeletionAck, type AvailabilityDeletionBinding, validAvailabilityDeletionAck } from './remoteAvailabilityDeletion';
 import { hasRemoteDeletionAdoption, isRemoteDeletionSettled, recordRemoteDeletionSyncIntent, remoteDeletionTombstoneForBinding, writeRemoteDeletionTombstone } from './remoteDeletionSyncState';
+import { deleteDeliveryReceiptsForSessions } from './remoteDeliveryLedger';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import { remoteDiagnostics } from './remoteDiagnostics';
 import { matchesRemoteDeletionTargetScope, samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { remoteFileCacheDirectory } from './remoteFileSnapshots';
@@ -303,7 +305,7 @@ export class RemoteLocalGc {
   }
   private trimJobs(tombstone: Tombstone): boolean {
     const store = this.deps.store;
-    const prefixes = ['desktopAsset:', DESKTOP_INPUT_RUN_PREFIX, 'fileOutput:', 'inputPreparation:'];
+    const prefixes = ['desktopAsset:', DESKTOP_INPUT_RUN_PREFIX, 'fileOutput:', FILE_DELIVERY_OUTCOME_PREFIX, 'inputPreparation:'];
     const cursor = tombstone.jobCursor || prefixes[0];
     const index = prefixes.findIndex(prefix => cursor.startsWith(prefix));
     if (index < 0) return true;
@@ -379,7 +381,7 @@ export class RemoteLocalGc {
             if (!page) { page = this.deleteBodyPage('remote_reply_contents', value.localSessionId); removed += page; }
             if (!page) { page = this.deleteBodyPage('remote_reply_chunks', value.localSessionId); removed += page; }
             if (!page) { page = this.deleteBodyPage('remote_outbox', value.localSessionId, `AND source_seq<=${value.completionReceipt || value.availabilityAck ? value.sourceHighWatermark : value.ackSourceSeq}`); removed += page; }
-            if (!page && this.trimJobs(value)) value.phase = Phase.Deleted;
+            if (!page && this.trimJobs(value)) { deleteDeliveryReceiptsForSessions(this.deps.store.db, [value.localSessionId]); value.phase = Phase.Deleted; }
             this.deps.store.put(key, value);
           })();
         } catch (error) { if (!this.localError(error, key)) throw error; skipped++; }

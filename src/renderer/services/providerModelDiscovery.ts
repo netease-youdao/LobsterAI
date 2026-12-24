@@ -15,10 +15,12 @@ import {
   ProviderDiscoveryProtocol,
   type ProviderModelDiscoveryRequest,
   type ProviderModelDiscoveryResult,
+  type ProviderModelMetadataLookupResult,
   ProviderName,
   ProviderRegistry,
   resolveCodingPlanBaseUrl,
   resolveModelRuntimeProfile,
+  sanitizeModelThinkingLevelMap,
   supportsGeminiApiFormatSelection,
 } from '../../shared/providers';
 import {
@@ -314,11 +316,16 @@ export function adoptDiscoveredModel(
     maxTokens: candidate.maxTokens ?? ProviderRegistry.resolveModelMaxTokens(provider, modelId),
   }, runtimeProfile);
 
+  const thinkingLevelMap = resolvedMetadata.supportsThinking
+    ? sanitizeModelThinkingLevelMap(candidate.thinkingLevelMap)
+    : undefined;
+
   return {
     id: modelId,
     name: modelName,
     supportsImage: resolvedMetadata.supportsImage ?? false,
     ...(resolvedMetadata.supportsThinking ? { supportsThinking: true } : {}),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     ...(resolvedMetadata.supportsVideo ? { supportsVideo: true } : {}),
     ...(resolvedMetadata.contextWindow !== undefined ? { contextWindow: resolvedMetadata.contextWindow } : {}),
     ...(resolvedMetadata.maxTokens !== undefined ? { maxTokens: resolvedMetadata.maxTokens } : {}),
@@ -328,8 +335,9 @@ export function adoptDiscoveredModel(
 /**
  * Difference-preserving merge modeled after DSH's ModelListEditor:
  * - Existing rows not present in `candidates` are kept untouched.
- * - Existing rows present in `candidates` and checked are kept untouched so
- *   user-edited names, context windows, and custom params survive.
+ * - Existing rows present in `candidates` and checked preserve user-edited
+ *   names, custom params, explicit limits, and `capabilityOverrides`, while
+ *   backfilling previously unset limits/capabilities from enriched candidates.
  * - Existing rows present in `candidates` and unchecked are removed.
  * - Newly checked candidates are appended with enriched metadata.
  */
@@ -341,13 +349,45 @@ export function mergeDiscoveredModels(params: {
   selectedIds: ReadonlySet<string>;
 }): Model[] {
   const { provider, effectiveApiFormat, currentModels, candidates, selectedIds } = params;
-  const listedIds = new Set(candidates.map((candidate) => candidate.id));
+  const candidateById = new Map(candidates.map((candidate) => [candidate.id, candidate]));
 
-  const keptRows = currentModels.filter((model) => {
-    const id = model.id.trim();
-    if (!listedIds.has(id)) return true;
-    return selectedIds.has(id);
-  });
+  const keptRows = currentModels
+    .filter((model) => {
+      const id = model.id.trim();
+      if (!candidateById.has(id)) return true;
+      return selectedIds.has(id);
+    })
+    .map((model) => {
+      const id = model.id.trim();
+      const candidate = candidateById.get(id);
+      if (!candidate) return model;
+      const adopted = adoptDiscoveredModel(provider, candidate, effectiveApiFormat);
+      const nextSupportsImage = model.capabilityOverrides?.image !== undefined
+        ? model.supportsImage
+        : (model.supportsImage || adopted.supportsImage);
+      const nextSupportsThinking = model.capabilityOverrides?.thinking !== undefined
+        ? model.supportsThinking
+        : (model.supportsThinking || adopted.supportsThinking);
+      const nextContextWindow = model.contextWindow ?? adopted.contextWindow;
+      const nextMaxTokens = model.maxTokens ?? adopted.maxTokens;
+      const nextThinkingLevelMap = nextSupportsThinking
+        ? (model.thinkingLevelMap ?? adopted.thinkingLevelMap)
+        : undefined;
+      const unchanged = nextSupportsImage === model.supportsImage
+        && nextSupportsThinking === model.supportsThinking
+        && nextContextWindow === model.contextWindow
+        && nextMaxTokens === model.maxTokens
+        && nextThinkingLevelMap === model.thinkingLevelMap;
+      if (unchanged) return model;
+      return {
+        ...model,
+        supportsImage: nextSupportsImage ?? false,
+        ...(nextSupportsThinking ? { supportsThinking: true } : {}),
+        ...(nextThinkingLevelMap ? { thinkingLevelMap: nextThinkingLevelMap } : {}),
+        ...(nextContextWindow !== undefined ? { contextWindow: nextContextWindow } : {}),
+        ...(nextMaxTokens !== undefined ? { maxTokens: nextMaxTokens } : {}),
+      };
+    });
 
   const keptIds = new Set(keptRows.map((model) => model.id.trim()));
   const addedRows = candidates
@@ -444,4 +484,35 @@ export async function testCatalogProviderConnection(
   request: ProviderConnectionTestRequest,
 ): Promise<ProviderConnectionTestResult> {
   return window.electron.providerModels.testConnection(request);
+}
+
+export async function lookupModelMetadataForProvider(params: {
+  provider: ProviderType;
+  config: ProviderConfig;
+  modelId: string;
+  authState?: ProviderDiscoveryAuthState;
+}): Promise<DiscoveredModel | null> {
+  const trimmedModelId = params.modelId.trim();
+  if (!trimmedModelId) return null;
+  const lookup = window.electron?.providerModels?.lookupModelMetadata;
+  if (typeof lookup !== 'function') return null;
+
+  const authState: ProviderDiscoveryAuthState = params.authState ?? {
+    minimaxIsOAuthMode: false,
+    openaiIsOAuthMode: false,
+    xaiIsOAuthMode: false,
+    copilotSignedIn: false,
+  };
+  const resolved = resolveEffectiveDiscoveryEndpoint(params.provider, params.config, authState);
+  try {
+    const result: ProviderModelMetadataLookupResult = await lookup({
+      provider: params.provider,
+      ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+      apiProtocol: resolved.apiProtocol,
+      modelId: trimmedModelId,
+    });
+    return result?.ok ? result.metadata : null;
+  } catch {
+    return null;
+  }
 }

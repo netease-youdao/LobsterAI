@@ -1,5 +1,37 @@
 // Product copy ported from the Android source-string catalog.
 const english:Record<string,string> = {
+  "用量概览": "Usage overview",
+  "团队管理后台": "Team console",
+  "我的额度": "My quota",
+  "所属团队": "Team",
+  "暂时无法进入空间": "Unable to open workspace",
+  "正在进入空间": "Opening workspace",
+  "正在加载空间": "Loading workspaces",
+  "成员": "Member",
+  "超级管理员": "Super admin",
+  "企业空间": "Team workspaces",
+  "个人空间": "Personal workspace",
+  "选择空间": "Choose a workspace",
+  "权限模式": "Permission mode",
+  "仅读取和分析内容，不直接修改文件；涉及写入或命令时需确认": "Read and analyze only; modifying files or running commands requires confirmation",
+  "工作区内自动读写和执行常规命令；越界或敏感操作时再确认": "Read, write, and run normal commands in workspace; confirm sensitive or external actions",
+  "自动执行所有操作，不再反复弹窗确认（仅建议在信任任务时开启）": "Run actions directly without approval popups (use when you trust the task)",
+  "确认启用完全权限？": "Enable Full Access?",
+  "启用完全权限后，智能体将在未经逐项确认的情况下，在此计算机上直接执行命令、访问网络以及创建和编辑文件。这包括但不限于：": "With Full Access enabled, the agent can run commands, access the internet, and create or edit files anywhere on this computer without asking first. This includes:",
+  "文件和文件夹": "Files and folders",
+  "读取、创建、修改、上传或删除此计算机上任意位置的文件": "Read, create, modify, upload, or delete files anywhere on this computer",
+  "终端命令": "Terminal commands",
+  "运行命令、安装软件和更改系统设置": "Run commands, install software, and change system settings",
+  "互联网和已连接的应用": "Internet and connected apps",
+  "访问网站、发送数据并使用已启用的技能或插件": "Visit websites, send data, and use enabled skills or plugins",
+  "这会带来敏感数据丢失或泄露、提示注入等风险。仅建议在你信任当前任务时使用，随时可在权限模式中切回。": "This carries risks such as loss or exposure of sensitive data and prompt injection. Only enable it when you trust the current task; you can switch back anytime.",
+  "启用完全权限": "Enable Full Access",
+  "权限切换超时，请重试": "Permission change timed out. Try again.",
+  "权限切换失败，请重试": "Couldn’t change permissions. Try again.",
+  "权限同步超时，请刷新会话": "Permission sync timed out. Refresh the session.",
+  "完全权限": "Full Access",
+  "工作区内修改": "Workspace Write",
+  "仅可查看": "Read Only",
   "当前 Agent 不可用，请在电脑端检查访问权限和启用状态后重试。": "This agent is unavailable. Check its access and enabled status on your computer and try again.",
   "所选模型当前不可用，请重新选择模型或在电脑端检查 Agent 配置。": "The selected model is unavailable. Select a different model or check the agent settings on your computer.",
   "当前模型或输入格式不受支持，请更换模型或移除附件后重试。": "This model or input format isn’t supported. Change the model or remove attachments and try again.",
@@ -8,6 +40,11 @@ const english:Record<string,string> = {
   "附件格式或内容无法处理，请更换附件后重试。": "The attachment format or content couldn’t be processed. Replace it and try again.",
   "电脑上的工作区当前不可用，请回电脑检查后重试。": "The workspace on your computer is unavailable. Check your computer and try again.",
   "会话内容已更新，请刷新后重新发送。": "The conversation has changed. Refresh and send again.",
+  "会话正在同步，可继续发送": "Syncing changes. You can still send.",
+  "正在同步，完成后发送…": "Syncing before sending…",
+  "消息未发送，草稿已保留，请稍后重试。": "Message not sent. Your draft is saved. Try again shortly.",
+  "会话暂未同步，可尝试发送": "Sync pending. You can try sending.",
+  "重新同步": "Retry sync",
   "电脑端准备输入失败，请检查电脑状态后重试。": "Your computer couldn’t prepare the input. Check its status and try again.",
   "输入准备失败，请重试。": "Couldn’t prepare the input. Try again.",
   "电脑准备输入超时，草稿已保留，请稍后重试。": "Input preparation timed out on your computer. Your draft has been kept. Try again later.",
@@ -357,6 +394,7 @@ const english:Record<string,string> = {
   "退出失败，请重试": "Could not log out. Try again.",
   "退出后需要重新登录才能同步任务和设备。": "You will need to sign in again to sync tasks and devices.",
   "退出登录": "Log Out",
+  "正在退出...": "Logging Out...",
   "分支会话": "Branched conversation",
   "当前版本": "Current Version",
   "消息未发送": "Message not sent",
@@ -364,6 +402,10 @@ const english:Record<string,string> = {
   "自定义": "Custom",
   "模型已从 %1$s 更改为 %2$s": "Model changed from %1$s to %2$s",
   "在对话中途切换模型可能影响回答效果，并增加积分消耗。": "Switching models during a conversation may affect response quality and increase credit usage.",
+  "切换模型？": "Switch model?",
+  "此会话已为 %1$s 缓存。切换到 %2$s 后，LobsterAI 会在您发送下一条消息时重新读取整个会话，这会消耗更多用量。": "This conversation is cached for %1$s. If you switch to %2$s, LobsterAI will reread the entire conversation when you send your next message. This will increase usage.",
+  "不再询问": "Don't ask again",
+  "切换模型": "Switch model",
   "切换模型可能使上下文缓存失效，增加积分消耗；上下文容量变化时，历史信息可能被压缩，影响回答效果。": "Switching models may invalidate the context cache and increase credit usage. A different context window may require compressing conversation history, which can affect response quality.",
   "Agent 选择保存失败": "Couldn't save your Agent selection.",
   "Agent 选择能力暂不可用，请刷新后重试。": "Agent selection is temporarily unavailable. Refresh and try again.",
@@ -478,6 +520,7 @@ const english:Record<string,string> = {
   "有效期%@天": "Valid for %@ days",
   "领取失败，请重试": "Unable to claim credits. Please try again.",
   "每日积分礼": "Daily credit gift",
+  "立即领取": "Claim now",
   "领取中…": "Claiming…",
   "最近": "Recent",
   "设置": "Settings",
@@ -667,10 +710,7 @@ const english:Record<string,string> = {
   "批量开票": "Batch invoice",
   "暂无账单记录": "No billing records yet",
   "开票说明": "About invoices",
-  "有道支付的订单可在本页开票。App Store 订阅的发票问题，请联系 Apple 支持。": "Request invoices here for orders paid through Youdao. For questions about App Store subscription invoices, contact Apple Support.",
-  "查看 Apple 购买记录": "View Apple purchase history",
-  "联系 Apple 支持": "Contact Apple Support",
-  "Apple 客服 %s": "Apple Support %s",
+  "有道支付的订单可在本页开票。": "Request invoices here for orders paid through Youdao.",
   "全选": "Select all",
   "订单号 %s": "Order %s",
   "选择前 50 笔": "Select first 50",
@@ -1071,6 +1111,8 @@ const english:Record<string,string> = {
   "正在梳理要点": "Sorting out the details",
   "正在分析": "Analyzing",
   "正在思考": "Thinking",
+  "正在处理": "Working",
+  "正在准备提问": "Preparing a question",
   "云端正忙，任务已排队": "Cloud service is busy. Your task is queued.",
   "正在等待其他任务结束": "Waiting for another task to finish",
   "正在等待云端服务恢复": "Waiting for the cloud service to recover",
@@ -1452,6 +1494,16 @@ const english:Record<string,string> = {
   "继续生成图片？": "Continue generating images?",
   "补丁内容": "Patch",
   "要运行的命令": "Command to run",
+  "正在停止，草稿会保留": "Stopping… Your draft will be kept.",
+  "停止本轮": "Stop this turn",
+  "已超时，可在电脑回答或停止本轮": "Time’s up. Answer on your computer or stop this turn.",
+  "已超时，请在电脑回答": "Time’s up. Answer on your computer.",
+  "仅限在电脑上回答": "Answer on your computer only.",
+  "手机已离线，请检查网络": "Phone offline. Check your connection.",
+  "电脑已离线，请检查连接": "Computer offline. Check its connection.",
+  "正在同步问题…": "Syncing question…",
+  "暂不支持手机回答，请在电脑处理": "Use your computer to respond.",
+  "正在核对回答，请勿重复提交": "Checking your response. Don’t resubmit.",
   "请在电脑处理": "Handle on Computer",
   "请求未执行，请刷新后重试": "The request didn’t run. Refresh and try again.",
   "请重新生成分享图后重试": "Generate the image again and retry.",
@@ -1469,9 +1521,16 @@ export function interfaceText(source:string,language:string):string {
   if (/^正在上传附件 [0-9]+%$/.test(source)) return source.replace(/^正在上传附件 /,'Uploading attachments… ');
   if (/^你还有 \d+ 个任务排在前面$/.test(source)) return source.replace(/^你还有 (\d+) 个任务排在前面$/,'$1 of your tasks are ahead in the queue');
   if (source === '执行过程') return 'Execution process';
-  if (/^显示更早的 \d+ 步$/.test(source)) return source.replace(/^显示更早的 (\d+) 步$/,'Show $1 earlier steps');
-  if (source.startsWith('耗时 ')) return source.replace(/^耗时 /,'Worked for ').replace('小时','h').replace('分钟','m').replace('秒','s');
-  if (/^(运行了|读取了|进行了|调用了) \d+ /.test(source)) return source.replace(/运行了 (\d+) 个命令/g,'Ran $1 commands')
-    .replace(/读取了 (\d+) 个文件/g,'Read $1 files').replace(/进行了 (\d+) 次编辑/g,'Made $1 edits').replace(/调用了 (\d+) 次工具/g,'Made $1 tool calls').replace(/、/g,', ');
+  const earlier = /^(显示|收起)更早的 (\d+) 步$/.exec(source);
+  if (earlier) return (earlier[1] === '显示' ? 'Show ' : 'Hide ') + earlier[2] + (earlier[2] === '1' ? ' earlier step' : ' earlier steps');
+  if (source.startsWith('耗时 ') || source.startsWith('执行过程 · ')) return source.replace(/^耗时 /,'Worked for ')
+    .replace(/^执行过程 · /,'Execution steps · ').replace('小时','h').replace('分钟','m').replace('秒','s');
+  if (/^(运行了|读取了|进行了|已修改|调用了|有) \d+ |^有文件修改未完成/.test(source)) {
+    return source.replace(/运行了 (\d+) 个命令/g,'Ran $1 commands').replace(/读取了 (\d+) 个文件/g,'Read $1 files')
+      .replace(/进行了 (\d+) 次编辑/g,'Made $1 edits').replace(/调用了 (\d+) 次工具/g,'Made $1 tool calls')
+      .replace(/已修改 (\d+) 个文件/g,'Modified $1 files').replace(/有 (\d+) 次修改失败/g,'$1 edits failed')
+      .replace('有文件修改未完成','File changes not completed').replace(/、/g,', ')
+      .replace(/\b1 (command|file|edit|tool call)s\b/g,'1 $1');
+  }
   return source;
 }

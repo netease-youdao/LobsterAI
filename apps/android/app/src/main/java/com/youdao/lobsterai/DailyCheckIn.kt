@@ -61,10 +61,8 @@ internal class DailyCheckInState(private val api: DailyCheckInApi, private val i
     var loadFailed by mutableStateOf(false); private set
     var needsLogin by mutableStateOf(false); private set
     var feedback by mutableStateOf<DailyCheckInFeedback?>(null); private set
-    // Home is opt-in only after a successful eligibility response. Retain that
-    // confirmed state during refresh/claim so the entry does not flicker.
     val showsHomeBanner: Boolean
-        get() = context?.claimable == true && !loadFailed && !needsLogin
+        get() = context?.claimed != true && (context?.visible == true || loadFailed || needsLogin)
     // Keep the gift visible while refreshing already confirmed eligibility.
     val showsLoadingIndicator: Boolean
         get() = claiming || (loading && context == null)
@@ -84,14 +82,14 @@ internal class DailyCheckInState(private val api: DailyCheckInApi, private val i
     suspend fun refresh() {
         if (loading || claiming || !isCurrent()) return
         val stamp = generation
-        loading = true; loadFailed = false
+        loading = true
         try {
             // Compatibility contract shared with iOS/macOS. Host still comes from AppConfiguration.
             val slot = api.request("/api/client-activities/slot", mapOf("placement" to "desktop_sidebar",
                 "clientVersion" to "2026.10.23", "containerApiVersion" to "2", "platform" to "darwin"))
             if (!valid(stamp)) return
             if (slot.getString("slotState") != "available" || slot.isNull("activity")) {
-                context = null; pendingKey = null; needsLogin = false
+                context = null; pendingKey = null; needsLogin = false; loadFailed = false
                 return
             }
             val descriptor = DailyCheckInDescriptor.parse(slot.getJSONObject("activity"))
@@ -100,11 +98,15 @@ internal class DailyCheckInState(private val api: DailyCheckInApi, private val i
             if (!valid(stamp)) return
             require(next.descriptor == descriptor)
             if (pendingContext?.descriptor != next.descriptor || pendingContext?.day != next.day || next.claimed) pendingKey = null
-            context = next; needsLogin = !next.authenticated
+            context = next; needsLogin = !next.authenticated; loadFailed = false
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
             checkInDiagnostic("failure type=${error.javaClass.simpleName}")
-            if (valid(stamp)) { context = null; loadFailed = true; needsLogin = checkInNeedsLogin(error) }
+            if (valid(stamp)) {
+                context = context?.takeIf { it.claimed }
+                loadFailed = true
+                needsLogin = checkInNeedsLogin(error)
+            }
         } finally { if (valid(stamp)) loading = false }
     }
     suspend fun claim(entry: String = "drawer"): CheckInOutcome {

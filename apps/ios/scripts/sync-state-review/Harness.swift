@@ -24,6 +24,7 @@ struct SyncReviewRoot: View {
     @StateObject private var model: RemoteSessionsViewModel
     @StateObject private var homeModel = HomeViewModel(provider: MockHomeContentProvider())
     @StateObject private var cloud = CloudWorkspace()
+    @State private var newTaskGeneration = 0
     @State private var drawerMotion = "pending"
     @State private var enteredConversation = false
     @State private var drawer = false
@@ -53,10 +54,18 @@ struct SyncReviewRoot: View {
                 .onAppear { cloud.seedCloudSharingReview(key: args[flag + 1]) }
             } else if args.contains("--home-banner") {
                 HomeView(viewModel: homeModel, remoteSessionsViewModel: model,
-                         newTaskGeneration: 0, openDrawer: {}, openDevices: {},
+                         newTaskGeneration: newTaskGeneration, openDrawer: {}, openDevices: {},
                          dailyCheckInBanner: HomeDailyCheckInBanner(
                             user: nil, isActive: true, isLoginInProgress: false,
                             onLoginRequired: {}, onBalanceChanged: {}))
+                .overlay(alignment: .topTrailing) {
+                    if args.contains("--permission-delayed") {
+                        Button("Sync") { model.seedSyncReview(failed: false, defaultArrived: true) }
+                            .accessibilityIdentifier("review.syncPermission")
+                    } else if args.contains("--permission-reset") {
+                        Button("New") { newTaskGeneration += 1 }.accessibilityIdentifier("review.newTask")
+                    }
+                }
             } else if args.contains("--agent-management") {
                 agentManagementFixture
             } else if args.contains("--drawer") {
@@ -138,6 +147,12 @@ struct SyncReviewRoot: View {
                 VStack(spacing: 0) {
                     if args.contains("--reply-footer") {
                         Button("完成测试任务") { model.setReplyFooterReview(completed: true) }
+                    }
+                    if args.contains("--permission-lag") {
+                        HStack {
+                            Button("回执") { model.applyPermissionReceiptForReview() }.accessibilityIdentifier("review.receipt")
+                            Button("新快照") { model.applyNewPermissionSnapshotForReview() }.accessibilityIdentifier("review.snapshot")
+                        }
                     }
                     if args.contains("--status-transition") {
                         HStack {

@@ -36,7 +36,7 @@ class DailyCheckInTest {
             return context()
         }
     }
-    @Test fun homeBannerWaitsForEligibilityAndStaysHiddenForClaimedAccounts() = runBlocking {
+    @Test fun homeBannerWaitsForInitialStatusAndStaysHiddenIfClaimed() = runBlocking {
         for (claimed in listOf(false, true)) {
             val api = Api().apply { this.claimed = claimed; readGate = CompletableDeferred() }
             val state = DailyCheckInState(api)
@@ -51,13 +51,21 @@ class DailyCheckInTest {
             assertEquals(!claimed, state.showsHomeBanner)
         }
     }
-    @Test fun homeBannerDoesNotShowOnLoadFailureOrInvalidation() = runBlocking {
+    @Test fun homeBannerAllowsRetryOnLoadFailureAndHidesOnInvalidation() = runBlocking {
         val api = Api().apply { failRead = true }
         val state = DailyCheckInState(api)
         state.refresh()
-        assertFalse(state.showsHomeBanner)
+        assertTrue(state.loadFailed)
+        assertTrue(state.showsHomeBanner)
         api.failRead = false
-        state.refresh()
+        api.readGate = CompletableDeferred()
+        val retry = launch { state.refresh() }
+        yield()
+        assertTrue(state.loading)
+        assertTrue(state.showsHomeBanner)
+        api.readGate!!.complete(Unit)
+        retry.join()
+        assertFalse(state.loadFailed)
         assertTrue(state.showsHomeBanner)
         state.invalidate()
         assertFalse(state.showsHomeBanner)
@@ -76,6 +84,22 @@ class DailyCheckInTest {
         request.join()
         assertEquals(CheckInOutcome.BALANCE_CHANGED, state.claim())
         assertFalse(state.showsHomeBanner)
+    }
+    @Test fun failedRefreshDoesNotResurfaceClaimedGiftOrBlockNextDay() = runBlocking {
+        val api = Api()
+        val state = DailyCheckInState(api)
+        state.refresh()
+        assertEquals(CheckInOutcome.BALANCE_CHANGED, state.claim("home"))
+        api.failRead = true
+        state.refresh()
+        assertFalse(state.showsHomeBanner)
+        assertEquals(CheckInOutcome.NONE, state.claim())
+        assertEquals(1, api.keys.size)
+        api.failRead = false
+        api.day = "2026-11-04"
+        api.claimed = false
+        state.refresh()
+        assertTrue(state.showsHomeBanner)
     }
     @Test fun successUsesDesktopParametersAndDisablesSecondClaim() = runBlocking {
         val api=Api(); val state=DailyCheckInState(api)

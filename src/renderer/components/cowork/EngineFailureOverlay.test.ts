@@ -141,7 +141,7 @@ describe('EngineFailureOverlay', () => {
     expect(renderToStaticMarkup(React.createElement(EngineFailureOverlay))).toBe('');
   });
 
-  test('guides reinstall instead of config repair when runtime workers are missing', () => {
+  test('offers Quick Repair for an unavailable host bundle', () => {
     snapshot.status = {
       phase: OpenClawEnginePhase.Error,
       version: '2026.8.1',
@@ -149,8 +149,8 @@ describe('EngineFailureOverlay', () => {
       canRetry: false,
     };
     const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
-    expect(html).toContain('coworkOpenClawRuntimeDamagedRepairHint');
-    expect(html).not.toContain('coworkOpenClawQuickRepair');
+    expect(html).toContain('dshBundleRepairHint');
+    expect(html).toContain('coworkOpenClawQuickRepair');
     expect(html).not.toContain('coworkOpenClawRestartGateway');
   });
 
@@ -167,6 +167,18 @@ describe('EngineFailureOverlay', () => {
     expect(html).toContain('openClawStartupMigrationRefusedHint');
     expect(html).toContain('openclaw-weixin-a74391227cd8-im-bot-allowFrom.json');
     expect(html).toContain('coworkOpenClawQuickRepair');
+  });
+
+  test.each([
+    [OpenClawEngineErrorCode.NetworkResourcesUnavailable, 'dshNetworkBusyHint', 'coworkOpenClawRestartGateway'],
+    [OpenClawEngineErrorCode.SessionServiceUnavailable, 'dshSessionUnavailableHint', 'coworkOpenClawRestartGateway'],
+  ] as const)('offers targeted recovery for %s', (errorCode, hint, action) => {
+    snapshot.status = { phase: OpenClawEnginePhase.Error, version: '', errorCode, canRetry: true };
+    const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+    expect(html).toContain(hint);
+    expect(html).toContain(action);
+    expect(html).toContain('coworkOpenClawQuickRepair');
+    expect(html).not.toContain('coworkOpenClawAllowLoopback');
   });
 
   test('offers the loopback firewall rule instead of config repair when local connections are dropped', () => {

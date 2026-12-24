@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import { net } from 'electron';
+import { EventEmitter } from 'events';
 import http from 'http';
+import { Readable } from 'stream';
 
 import { isLobsterAIQuotaExhaustedError } from '../../common/coworkErrorClassify';
 import {
@@ -18,6 +20,10 @@ import {
   parseLlmTraceparent,
 } from '../../shared/cowork/llmTurnUsage';
 import { DSH_INSTANCE_HEADER } from '../../shared/dshEngine/analytics';
+import {
+  DshHostIpcRoutePrefix,
+  LOBSTER_HOST_IPC_HOSTNAME,
+} from '../../shared/dshEngine/hostConstants';
 import { EnterpriseApiErrorCode } from '../../shared/enterpriseAccount/constants';
 import { OpenClawProviderId, ProviderName } from '../../shared/providers/constants';
 import {
@@ -29,6 +35,7 @@ import type { EnterpriseAuthSessionSnapshot } from '../enterpriseAccount/members
 import { createLlmSpanId, createLlmTraceId } from './llmTrace';
 import { clearLlmUsageContexts, getLlmUsageContext, getLlmUsageHeaders, LlmUsageHeader } from './llmUsageContext';
 import { listenOnLoopback } from './loopbackListen';
+import { type ModelNetworkRecovery, ModelNetworkRecoveryTimeout } from './modelNetworkRecovery';
 import {
   clearNativeRunTurnUsage,
   type NativeRunLlmTraceReport,
@@ -52,7 +59,7 @@ const LOBSTER_SESSION_HEADER = 'x-lobsterai-session';
 const EXTERNAL_USER_MESSAGE_HEADER = 'x-lobsterai-external-user-message';
 // Header names OpenAI-, Anthropic- and Google-style clients use for the provider key.
 const INBOUND_API_KEY_HEADERS = ['x-api-key', 'x-goog-api-key', 'api-key'] as const;
-const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', LOBSTER_HOST_IPC_HOSTNAME]);
 const UNAUTHORIZED_WARN_INTERVAL_MS = 60_000;
 const RECENT_QUOTA_ERROR_TTL_MS = 30_000;
 const MAX_PROXY_SSE_SCAN_BUFFER_CHARS = 1_048_576;
@@ -60,6 +67,8 @@ const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 const MAX_TRACE_STATS_ENTRIES = 500;
 const PROXY_UPSTREAM_ERROR_MESSAGE = 'Token proxy upstream error';
 const PROXY_UPSTREAM_NETWORK_ERROR_TYPE = 'upstream_network_error';
+// Reserved for the local IPC transport. Never accept this marker from an upstream.
+const PROXY_ERROR_HEADER = 'x-lobsterai-proxy-error';
 // Electron net.fetch rejects with Chromium's net error name, e.g. "net::ERR_HTTP2_PING_FAILED".
 const CHROMIUM_NET_ERROR_PATTERN = /\bnet::(ERR_[A-Z0-9_]+)\b/;
 // Chat-style model requests whose prompt prefix is compared for cache diagnostics.
@@ -72,12 +81,15 @@ const LOBSTER_SCOPED_PROVIDER_IDS: ReadonlySet<string> = new Set([
 ]);
 const OAUTH_SCOPED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ProviderName.Copilot,
+  'lobsterai-copilot',
+  'copilot',
   OpenClawProviderId.OpenAICodex,
   'xai-oauth',
 ]);
 
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
+let gatewayConfigured = false;
 let recentQuotaError: OpenClawTokenProxyQuotaError | null = null;
 const traceStatsById = new Map<string, OpenClawTokenProxyTraceStats>();
 const promptPrefixTracker = new PromptPrefixTracker();
@@ -90,19 +102,26 @@ let tokenRefresher: (
 let serverBaseUrlGetter: (() => string) | null = null;
 let accountContextHeadersGetter: (() => Record<string, string>) | null = null;
 let sessionKeyGetter: (() => string | null) | null = null;
+let networkRecovery: ModelNetworkRecovery | undefined;
 let clientVersionGetter: (() => string) | null = null;
 let enterpriseAuthSessionSnapshotGetter: (() => EnterpriseAuthSessionSnapshot | null) | null = null;
 let enterpriseMembershipRevokedHandler: (
   (event: OpenClawTokenProxyMembershipRevocationEvent) => void
 ) | null = null;
 let inboundAuthTokenGetter: (() => string | null) | null = null;
-let oauthProviderUpstreamResolver: ((providerId: string) => Promise<{
+export interface ResolvedOAuthUpstreamTarget {
   baseUrl: string;
   headers: Record<string, string>;
-} | null> | {
-  baseUrl: string;
-  headers: Record<string, string>;
-} | null) | null = null;
+  /**
+   * Optional single-retry auth refresher (e.g. GitHub Copilot short-lived token
+   * refresh on 401/403) so providers do not need a second loopback hop.
+   */
+  refreshOnAuthFailure?: () => Promise<Omit<ResolvedOAuthUpstreamTarget, 'refreshOnAuthFailure'> | null>;
+}
+
+let oauthProviderUpstreamResolver: ((
+  providerId: string,
+) => Promise<ResolvedOAuthUpstreamTarget | null> | ResolvedOAuthUpstreamTarget | null) | null = null;
 let lastUnauthorizedWarnAt = 0;
 let requestFinishedHandler: OpenClawTokenProxyConfig['onRequestFinished'];
 let serverRequestFinishedHandler: OpenClawTokenProxyConfig['onServerRequestFinished'];
@@ -135,6 +154,7 @@ export type OpenClawTokenProxyConfig = {
   getServerBaseUrl: () => string;
   getAccountContextHeaders?: () => Record<string, string>;
   getSessionKey?: () => string | null;
+  networkRecovery?: ModelNetworkRecovery;
   onRequestFinished?: (origin: { traceId: string; sessionId: string; owner: string }) => void;
   /** Lightweight notification whenever a LobsterAI server request finishes for the active account. */
   onServerRequestFinished?: (info: { owner: string; completed: boolean; status: number | null }) => void;
@@ -150,13 +170,9 @@ export type OpenClawTokenProxyConfig = {
   /** Shared secret that OpenClaw and dsh send as the provider API key. */
   getInboundAuthToken?: () => string | null;
   /** Optional upstream resolver for `/v1/<providerId>/*` OAuth providers (Codex, Copilot, xAI). */
-  resolveOAuthProviderUpstream?: (providerId: string) => Promise<{
-    baseUrl: string;
-    headers: Record<string, string>;
-  } | null> | {
-    baseUrl: string;
-    headers: Record<string, string>;
-  } | null;
+  resolveOAuthProviderUpstream?: (
+    providerId: string,
+  ) => Promise<ResolvedOAuthUpstreamTarget | null> | ResolvedOAuthUpstreamTarget | null;
 };
 
 type OpenClawTokenProxyQuotaError = {
@@ -220,12 +236,13 @@ type ProxyRequestOutcomeValue = typeof ProxyRequestOutcome[keyof typeof ProxyReq
 
 let proxyStartPromise: Promise<{ port: number }> | null = null;
 
-export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promise<{ port: number }> {
+function applyGatewayConfig(config: OpenClawTokenProxyConfig): void {
   tokenGetter = config.getAuthTokens;
   tokenRefresher = config.refreshToken;
   serverBaseUrlGetter = config.getServerBaseUrl;
   accountContextHeadersGetter = config.getAccountContextHeaders ?? null;
   sessionKeyGetter = config.getSessionKey ?? null;
+  networkRecovery = config.networkRecovery;
   requestFinishedHandler = config.onRequestFinished;
   serverRequestFinishedHandler = config.onServerRequestFinished;
   requestObserver = config.observeRequest;
@@ -234,6 +251,24 @@ export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promi
   enterpriseMembershipRevokedHandler = config.onEnterpriseMembershipRevoked ?? null;
   inboundAuthTokenGetter = config.getInboundAuthToken ?? null;
   oauthProviderUpstreamResolver = config.resolveOAuthProviderUpstream ?? null;
+  gatewayConfigured = true;
+}
+
+/**
+ * Configure the model gateway handlers without binding a dedicated TCP port.
+ * Used when mounted on `LobsterHostIpcServer` (`/llm/*`) and for in-process
+ * one-shot dispatch.
+ */
+export function configureModelGateway(config: OpenClawTokenProxyConfig): void {
+  applyGatewayConfig(config);
+}
+
+export function isModelGatewayConfigured(): boolean {
+  return gatewayConfigured;
+}
+
+export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promise<{ port: number }> {
+  applyGatewayConfig(config);
 
   if (proxyServer && proxyPort) return Promise.resolve({ port: proxyPort });
   if (proxyStartPromise) return proxyStartPromise;
@@ -266,6 +301,7 @@ export function stopOpenClawTokenProxy(): void {
   }
   proxyServer = null;
   proxyPort = null;
+  gatewayConfigured = false;
   recentQuotaError = null;
   traceStatsById.clear();
   promptPrefixTracker.clear();
@@ -276,6 +312,7 @@ export function stopOpenClawTokenProxy(): void {
   serverBaseUrlGetter = null;
   accountContextHeadersGetter = null;
   sessionKeyGetter = null;
+  networkRecovery = undefined;
   requestFinishedHandler = undefined;
   serverRequestFinishedHandler = undefined;
   requestObserver = undefined;
@@ -371,6 +408,11 @@ function isCompletedBilledRequest(trace: ProxyRequestTrace): boolean {
   return true;
 }
 
+function serverTraceForLog(id: string | null): string {
+  if (!id) return 'none';
+  return /^(?:[a-f\d]{8,64}|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})$/i.test(id) ? id : 'other';
+}
+
 function finishProxyRequest(
   trace: ProxyRequestTrace | undefined,
   outcome: ProxyRequestOutcomeValue,
@@ -396,7 +438,7 @@ function finishProxyRequest(
     stats.lastSeenAt = now;
   }
   const message = `[OpenClawTokenProxy] LLM request finished trace=${trace.traceId} span=${trace.spanId}`
-    + ` serverTrace=${trace.serverTraceId ?? 'none'} status=${trace.status ?? 'none'} outcome=${outcome}`
+    + ` serverTrace=${serverTraceForLog(trace.serverTraceId)} status=${trace.status ?? 'none'} outcome=${outcome}`
     + `${detail ? ` ${detail}` : ''} durationMs=${Math.max(0, now - trace.startedAt)}`;
   if (completed) {
     console.log(message);
@@ -672,6 +714,247 @@ function normalizeScopedLobsterPlanPath(restPath: string): string {
   return `/v1${restPath}`;
 }
 
+function stripLlmRoutePrefix(rawUrl: string): string {
+  const prefix = DshHostIpcRoutePrefix.Llm;
+  if (rawUrl === prefix) return '/';
+  if (rawUrl.startsWith(`${prefix}/`)) return rawUrl.slice(prefix.length);
+  if (rawUrl.startsWith(`${prefix}?`)) return `/${rawUrl.slice(prefix.length)}`;
+  return rawUrl;
+}
+
+/**
+ * HTTP request entrypoint mounted on `LobsterHostIpcServer` (`/llm/*`).
+ * Normalizes the `/llm` prefix so all existing `/v1/*` and `/v1beta/*` paths
+ * flow through the exact gateway pipeline.
+ */
+export async function handleModelGatewayHttpRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  if (req.url) {
+    req.url = stripLlmRoutePrefix(req.url);
+  }
+  await handleRequest(req, res);
+}
+
+/**
+ * Dispatch a gateway request directly inside the Electron main process without
+ * touching any TCP socket or OS IPC pipe. Used by in-process consumers such as
+ * Desktop Companion QuickAnswer and AgentDraftGenerator.
+ */
+export async function dispatchModelGatewayRequest(
+  rawUrl: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const signal = init.signal ?? undefined;
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+
+  const parsed = new URL(rawUrl, `http://${LOBSTER_HOST_IPC_HOSTNAME}`);
+  const normalizedUrl = stripLlmRoutePrefix(`${parsed.pathname}${parsed.search}`);
+  const headers: http.IncomingHttpHeaders = {
+    host: parsed.host || LOBSTER_HOST_IPC_HOSTNAME,
+  };
+  if (init.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key.toLowerCase()] = value;
+    });
+  }
+
+  let bodyBytes: Buffer = Buffer.alloc(0);
+  if (init.body !== undefined && init.body !== null) {
+    if (typeof init.body === 'string') {
+      bodyBytes = Buffer.from(init.body, 'utf8');
+    } else if (init.body instanceof Uint8Array) {
+      bodyBytes = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength);
+    } else if (init.body instanceof ArrayBuffer) {
+      bodyBytes = Buffer.from(init.body);
+    } else {
+      bodyBytes = Buffer.from(await new Response(init.body).arrayBuffer());
+    }
+  }
+
+  const syntheticReq = Readable.from(bodyBytes.length > 0 ? [bodyBytes] : []) as unknown as http.IncomingMessage;
+  syntheticReq.method = (init.method ?? 'POST').toUpperCase();
+  syntheticReq.url = normalizedUrl;
+  syntheticReq.headers = headers;
+
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    let responseResolved = false;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const pendingChunks: Uint8Array[] = [];
+    let streamEnded = false;
+    let streamErrored: Error | null = null;
+
+    const emitter = new EventEmitter();
+    const resHeaders = new Headers();
+    let statusCode = 200;
+    let headersSent = false;
+    let writableEnded = false;
+    let writableFinished = false;
+    let destroyed = false;
+
+    const enqueueChunk = (chunk: Buffer | Uint8Array | string) => {
+      const bytes = typeof chunk === 'string'
+        ? new TextEncoder().encode(chunk)
+        : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (bytes.byteLength === 0) return;
+      if (streamController) {
+        try {
+          streamController.enqueue(bytes);
+        } catch {
+          // Stream was cancelled by consumer.
+        }
+      } else {
+        pendingChunks.push(bytes);
+      }
+    };
+
+    const closeStream = () => {
+      if (streamEnded) return;
+      streamEnded = true;
+      if (streamController) {
+        try {
+          streamController.close();
+        } catch {
+          // Already closed or cancelled.
+        }
+      }
+    };
+
+    const errorStream = (err: Error) => {
+      if (streamEnded || streamErrored) return;
+      streamErrored = err;
+      if (streamController) {
+        try {
+          streamController.error(err);
+        } catch {
+          // Already errored or cancelled.
+        }
+      }
+    };
+
+    const publishResponse = () => {
+      if (responseResolved) return;
+      responseResolved = true;
+      headersSent = true;
+      const isNullBody = statusCode === 101 || statusCode === 204 || statusCode === 205 || statusCode === 304;
+      const body = isNullBody
+        ? null
+        : new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamController = controller;
+              for (const chunk of pendingChunks.splice(0)) {
+                controller.enqueue(chunk);
+              }
+              if (streamErrored) {
+                controller.error(streamErrored);
+              } else if (streamEnded) {
+                controller.close();
+              }
+            },
+            cancel() {
+              destroyed = true;
+              emitter.emit('close');
+            },
+          });
+      resolveResponse(new Response(body, { status: statusCode, headers: resHeaders }));
+    };
+
+    const onAbort = () => {
+      destroyed = true;
+      emitter.emit('close');
+      const abortErr = signal?.reason instanceof Error
+        ? signal.reason
+        : new DOMException('The operation was aborted.', 'AbortError');
+      if (!responseResolved) {
+        responseResolved = true;
+        rejectResponse(abortErr);
+      } else {
+        errorStream(abortErr);
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const syntheticRes = Object.assign(emitter, {
+      get headersSent() { return headersSent; },
+      get writableEnded() { return writableEnded; },
+      get writableFinished() { return writableFinished; },
+      get destroyed() { return destroyed; },
+      get statusCode() { return statusCode; },
+      set statusCode(code: number) { statusCode = code; },
+      setHeader(name: string, value: string | number | readonly string[]) {
+        if (Array.isArray(value)) {
+          resHeaders.delete(name);
+          for (const item of value) resHeaders.append(name, String(item));
+        } else {
+          resHeaders.set(name, String(value));
+        }
+      },
+      writeHead(code: number, maybeHeaders?: http.OutgoingHttpHeaders | string, maybeHeaders2?: http.OutgoingHttpHeaders) {
+        statusCode = code;
+        const headerMap = typeof maybeHeaders === 'object' && maybeHeaders !== null
+          ? maybeHeaders
+          : (typeof maybeHeaders2 === 'object' && maybeHeaders2 !== null ? maybeHeaders2 : undefined);
+        if (headerMap) {
+          for (const [k, v] of Object.entries(headerMap)) {
+            if (v === undefined) continue;
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, String(item));
+            } else {
+              resHeaders.set(k, String(v));
+            }
+          }
+        }
+        publishResponse();
+        return syntheticRes;
+      },
+      write(chunk: Buffer | Uint8Array | string) {
+        if (!headersSent) publishResponse();
+        enqueueChunk(chunk);
+        return true;
+      },
+      end(chunk?: Buffer | Uint8Array | string) {
+        if (!headersSent) publishResponse();
+        if (chunk !== undefined) enqueueChunk(chunk);
+        writableEnded = true;
+        writableFinished = true;
+        closeStream();
+        signal?.removeEventListener('abort', onAbort);
+        emitter.emit('finish');
+        emitter.emit('close');
+        return syntheticRes;
+      },
+      destroy(err?: Error) {
+        destroyed = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (!responseResolved) {
+          responseResolved = true;
+          rejectResponse(err ?? new Error('Model gateway response destroyed'));
+        } else if (err) {
+          errorStream(err);
+        } else {
+          closeStream();
+        }
+        emitter.emit('close');
+        return syntheticRes;
+      },
+    }) as unknown as http.ServerResponse;
+
+    void handleRequest(syntheticReq, syntheticRes).catch((error) => {
+      signal?.removeEventListener('abort', onAbort);
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (!responseResolved) {
+        responseResolved = true;
+        rejectResponse(err);
+      } else {
+        errorStream(err);
+      }
+    });
+  });
+}
+
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   if (!isLoopbackHostHeader(req.headers.host)) {
     rejectInboundRequest(req, res, 403, 'proxy_host_not_loopback');
@@ -692,6 +975,17 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   res.once('close', () => {
     if (!res.writableFinished) upstreamController.abort();
   });
+
+  let requestTrace: ProxyRequestTrace | undefined;
+  const requestSessionKey = sessionKeyGetter?.() ?? null;
+  const waitForDispatch = async (): Promise<boolean> => {
+    await networkRecovery?.waitUntilReady(signal);
+    signal.throwIfAborted();
+    if (gatewayConfigured && isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) return true;
+    writeAuthSessionChanged(res);
+    finishProxyRequest(requestTrace, ProxyRequestOutcome.AuthSessionChanged);
+    return false;
+  };
 
   // Handle provider-scoped proxy routes `/v1/<providerId>/*` used by DSH's
   // in-memory provider bridge and Quick Answer one-shot calls. LobsterAI Plan
@@ -719,28 +1013,46 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       if (upstream) {
         try {
           const body = await collectRequestBody(req);
-          const targetUrl = `${upstream.baseUrl.replace(/\/+$/, '')}${restPath}`;
-          const headers: Record<string, string> = {
+          const buildRequestHeaders = (upstreamHeaders: Record<string, string>): Record<string, string> => ({
             'content-type': typeof req.headers['content-type'] === 'string'
               ? req.headers['content-type']
               : 'application/json',
             ...(typeof req.headers.accept === 'string' ? { accept: req.headers.accept } : {}),
             ...(typeof req.headers['openai-beta'] === 'string' ? { 'openai-beta': req.headers['openai-beta'] } : {}),
             ...(typeof req.headers.originator === 'string' ? { originator: req.headers.originator } : {}),
-            ...upstream.headers,
-          };
-          signal.throwIfAborted();
-          const response = await net.fetch(targetUrl, {
-            redirect: 'error',
-            signal,
-            method: req.method || 'POST',
-            headers,
-            body: body.length > 0 ? new Uint8Array(body) : undefined,
+            ...upstreamHeaders,
           });
+          const sendOAuthUpstream = async (target: { baseUrl: string; headers: Record<string, string> }) => {
+            const targetUrl = `${target.baseUrl.replace(/\/+$/, '')}${restPath}`;
+            signal.throwIfAborted();
+            return net.fetch(targetUrl, {
+              redirect: 'error',
+              signal,
+              method: req.method || 'POST',
+              headers: buildRequestHeaders(target.headers),
+              body: body.length > 0 ? new Uint8Array(body) : undefined,
+            });
+          };
+          if (!await waitForDispatch()) return;
+          let response = await sendOAuthUpstream(upstream);
+          if ((response.status === 401 || response.status === 403) && upstream.refreshOnAuthFailure) {
+            let refreshed: ResolvedOAuthUpstreamTarget | null = null;
+            try {
+              refreshed = await upstream.refreshOnAuthFailure();
+            } catch (refreshError) {
+              console.warn('[OpenClawTokenProxy] OAuth token refresh retry failed:', refreshError);
+            }
+            if (signal.aborted) return;
+            if (refreshed) {
+              void response.body?.cancel().catch(() => {});
+              if (!await waitForDispatch()) return;
+              response = await sendOAuthUpstream(refreshed);
+            }
+          }
           const resHeaders: Record<string, string> = {};
           response.headers.forEach((value, key) => {
             const lower = key.toLowerCase();
-            if (lower !== 'content-encoding' && lower !== 'transfer-encoding' && lower !== 'content-length') {
+            if (lower !== PROXY_ERROR_HEADER && lower !== 'content-encoding' && lower !== 'transfer-encoding' && lower !== 'content-length') {
               resHeaders[key] = value;
             }
           });
@@ -767,13 +1079,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           }
         } catch (error) {
           if (signal.aborted) return;
-          console.warn('[OpenClawTokenProxy] OAuth upstream request failed for %s:', providerId, error);
-          if (!res.headersSent) {
-            res.writeHead(502, { 'Content-Type': 'application/json' });
-            res.end(buildUpstreamRequestFailureBody(error));
-          } else if (!res.destroyed && !res.writableEnded) {
-            res.destroy();
-          }
+          console.warn('[OpenClawTokenProxy] OAuth upstream request failed', proxyNetworkLogCode(error));
+          writeUpstreamRequestFailure(res, error);
         }
         return;
       }
@@ -791,11 +1098,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
   }
 
-  let requestTrace: ProxyRequestTrace | undefined;
   try {
     const tokens = tokenGetter?.();
     const serverBaseUrl = serverBaseUrlGetter?.();
-    const requestSessionKey = sessionKeyGetter?.() ?? null;
     const requestEnterpriseSession = enterpriseAuthSessionSnapshotGetter?.() ?? null;
     const inspectionContext = requestEnterpriseSession && enterpriseMembershipRevokedHandler
       ? {
@@ -862,6 +1167,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     const upstreamUrl = `${serverBaseUrl}${upstreamPath}`;
 
     const clientVersion = clientVersionGetter?.() ?? '';
+    if (!await waitForDispatch()) return;
     let result = await forwardRequest(
       upstreamUrl,
       req.method || 'POST',
@@ -883,6 +1189,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (shouldRefreshLobsterAIToken(result.status) && tokenRefresher) {
       const latestAccessToken = tokenGetter?.()?.accessToken;
       if (latestAccessToken && latestAccessToken !== tokens.accessToken) {
+        if (!await waitForDispatch()) return;
         result = await forwardRequest(
           upstreamUrl,
           req.method || 'POST',
@@ -915,6 +1222,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
       }
       if (refreshResult.accessToken) {
+        if (!await waitForDispatch()) return;
         const retryResult = await forwardRequest(
           upstreamUrl,
           req.method || 'POST',
@@ -948,13 +1256,37 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       finishProxyRequest(requestTrace, ProxyRequestOutcome.DownstreamClosed);
       return;
     }
-    console.error('[OpenClawTokenProxy] request handling error:', err);
+    console.error('[OpenClawTokenProxy] request handling error', proxyNetworkLogCode(err));
     finishProxyRequest(requestTrace, ProxyRequestOutcome.ProxyError);
-    if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(buildUpstreamRequestFailureBody(err));
-    }
+    writeUpstreamRequestFailure(res, err);
   }
+}
+
+function proxyNetworkErrorCode(error: unknown): string | undefined {
+  if (error instanceof ModelNetworkRecoveryTimeout) return error.code;
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return CHROMIUM_NET_ERROR_PATTERN.exec(message)?.[1];
+}
+
+function proxyNetworkLogCode(error: unknown): string {
+  if (error instanceof ModelNetworkRecoveryTimeout) return error.code;
+  const code = proxyNetworkErrorCode(error);
+  return code && /^ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|NAME_NOT_RESOLVED|TIMED_OUT|HTTP2_PING_FAILED|NETWORK_CHANGED|INTERNET_DISCONNECTED|NETWORK_IO_SUSPENDED)$/.test(code)
+    ? code : 'other';
+}
+
+function writeUpstreamRequestFailure(res: http.ServerResponse, error: unknown): void {
+  const networkError = proxyNetworkErrorCode(error);
+  networkRecovery?.observeError(networkError);
+  if (res.headersSent) {
+    abortProxyResponse(res);
+    return;
+  }
+  res.writeHead(502, {
+    'Content-Type': 'application/json',
+    ...(networkError ? { [PROXY_ERROR_HEADER]: PROXY_UPSTREAM_NETWORK_ERROR_TYPE } : {}),
+  });
+  res.end(buildUpstreamRequestFailureBody(error));
 }
 
 /**
@@ -963,14 +1295,15 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
  * broken connection apart from an error returned by the server.
  */
 function buildUpstreamRequestFailureBody(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  const netErrorName = CHROMIUM_NET_ERROR_PATTERN.exec(message)?.[1];
+  const netErrorName = proxyNetworkErrorCode(error);
   if (!netErrorName) {
     return JSON.stringify({ error: PROXY_UPSTREAM_ERROR_MESSAGE });
   }
   return JSON.stringify({
     error: {
-      message: `LobsterAI proxy upstream request failed: net::${netErrorName}`,
+      message: error instanceof ModelNetworkRecoveryTimeout
+        ? error.message
+        : `LobsterAI proxy upstream request failed: net::${netErrorName}`,
       type: PROXY_UPSTREAM_NETWORK_ERROR_TYPE,
       code: netErrorName,
     },
@@ -1212,6 +1545,8 @@ type ProxySSEStreamScanState = {
   eventCount: number;
   lastEventName: string | null;
   lastPayloadShape: string | null;
+  errorEventName: string | null;
+  errorPayloadShape: string | null;
   startedAt: number;
   downstreamClosedAt: number | null;
   downstreamCancellationRequested: boolean;
@@ -1232,6 +1567,8 @@ function createProxySSEStreamScanState(
     eventCount: 0,
     lastEventName: null,
     lastPayloadShape: null,
+    errorEventName: null,
+    errorPayloadShape: null,
     startedAt: now,
     downstreamClosedAt: null,
     downstreamCancellationRequested: false,
@@ -1239,6 +1576,24 @@ function createProxySSEStreamScanState(
     inspectionContext,
     membershipRevocationNotified: false,
   };
+}
+
+// Keys, event names and codes are provider-controlled too. A length/charset
+// check alone would still log tokens, account identifiers and arbitrary text.
+const SSE_DIAGNOSTIC_NAMES = new Set([
+  'id', 'object', 'created', 'model', 'choices', 'usage', 'system_fingerprint', 'error', 'type',
+  'code', 'message', 'data', 'index', 'delta', 'role', 'content', 'reasoning', 'reasoning_content',
+  'tool_calls', 'function_call', 'finish_reason', 'text', 'thinking', 'stop', 'length', 'end_turn',
+  'message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta',
+  'content_block_stop', 'response.failed', 'response.incomplete', 'response.completed', 'ping',
+  'server_error', 'proxy_error', 'incomplete_response', 'network_error', 'upstream_error',
+  'invalid_request_error', 'invalid_parameter', 'invalid_api_key', 'authentication_error',
+  'permission_error', 'access_denied', 'content_filter', 'content_policy_violation', 'insufficient_quota',
+  'context_length_exceeded', 'rate_limit_error', 'rate_limit_exceeded', 'overloaded_error', 'bad_gateway',
+]);
+
+function sseDiagnosticName(value: string): string {
+  return SSE_DIAGNOSTIC_NAMES.has(value) ? value : 'other';
 }
 
 function summarizeProxySSEPayloadShape(payload: string): string {
@@ -1254,25 +1609,30 @@ function summarizeProxySSEPayloadShape(payload: string): string {
     if (!isRecord(parsed)) {
       return Array.isArray(parsed) ? 'json-array' : typeof parsed;
     }
-    const keys = Object.keys(parsed).sort().slice(0, 8);
+    const keys = Object.keys(parsed).map(sseDiagnosticName).sort().slice(0, 8);
     const parts: string[] = [`keys=${keys.join(',') || 'none'}`];
-    if (typeof parsed.type === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(parsed.type)) {
-      parts.push(`type=${parsed.type}`);
+    if (typeof parsed.type === 'string') {
+      parts.push(`type=${sseDiagnosticName(parsed.type)}`);
+    }
+    const nestedError = toOptionalRecord(parsed.error);
+    if (typeof nestedError?.type === 'string') {
+      parts.push(`errorType=${sseDiagnosticName(nestedError.type)}`);
     }
     const code = getErrorCode(parsed);
-    if (code !== undefined && /^[a-zA-Z0-9_.:-]{1,40}$/.test(String(code))) {
-      parts.push(`code=${String(code)}`);
+    if (code !== undefined) {
+      const value = String(code);
+      parts.push(`code=${/^[45]\d{2}(?:\d{2})?$/.test(value) ? value : sseDiagnosticName(value)}`);
     }
     const choices = toArray(parsed.choices);
     if (choices.length > 0 && isRecord(choices[0])) {
       const firstChoice = choices[0];
       const delta = toOptionalRecord(firstChoice.delta);
       if (delta) {
-        const deltaKeys = Object.keys(delta).sort().slice(0, 6);
+        const deltaKeys = Object.keys(delta).map(sseDiagnosticName).sort().slice(0, 6);
         parts.push(`delta=${deltaKeys.join(',') || 'empty'}`);
       }
-      if (typeof firstChoice.finish_reason === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(firstChoice.finish_reason)) {
-        parts.push(`finish=${firstChoice.finish_reason}`);
+      if (typeof firstChoice.finish_reason === 'string') {
+        parts.push(`finish=${sseDiagnosticName(firstChoice.finish_reason)}`);
       }
     }
     return parts.join(';');
@@ -1474,12 +1834,16 @@ function inspectProxySSEPacket(
 
   if (parsed.event || parsed.payload) {
     scanState.eventCount += 1;
-    scanState.lastEventName = parsed.event || null;
+    scanState.lastEventName = parsed.event ? sseDiagnosticName(parsed.event) : null;
     scanState.lastPayloadShape = summarizeProxySSEPayloadShape(parsed.payload);
   }
   recordPromptUsageFromPayload(scanState.requestTrace, parsed.payload);
   const terminalKind = classifyTerminalProxySSEPacket(parsed);
   if (terminalKind) {
+    if (terminalKind === ProxySSETerminalKind.Error) {
+      scanState.errorEventName = scanState.lastEventName;
+      scanState.errorPayloadShape = scanState.lastPayloadShape;
+    }
     recordProxySSETerminalKind(scanState, terminalKind);
   }
 }
@@ -1581,7 +1945,7 @@ async function forwardRequest(
 
   const responseHeaders: Record<string, string> = {};
   resp.headers.forEach((value, key) => {
-    responseHeaders[key] = value;
+    if (key.toLowerCase() !== PROXY_ERROR_HEADER) responseHeaders[key] = value;
   });
 
   if (isStream && resp.body) {
@@ -1728,6 +2092,13 @@ function abortProxyResponse(res: http.ServerResponse): void {
   res.destroy();
 }
 
+function formatProxySSEErrorDetail(scanState: ProxySSEStreamScanState): string {
+  if (scanState.terminalKind !== ProxySSETerminalKind.Error) {
+    return '';
+  }
+  return ` errorEvent=${scanState.errorEventName ?? 'none'} errorShape=${scanState.errorPayloadShape ?? 'none'}`;
+}
+
 function formatProxySSEOutcome(
   outcome: string,
   scanState: ProxySSEStreamScanState,
@@ -1740,9 +2111,9 @@ function formatProxySSEOutcome(
   const trace = scanState.requestTrace;
   const diagnosticShape = !scanState.sawTerminalPacket
     ? ` lastEvent=${scanState.lastEventName ?? 'none'} lastShape=${scanState.lastPayloadShape ?? 'none'}`
-    : '';
+    : formatProxySSEErrorDetail(scanState);
   return `[OpenClawTokenProxy] upstream SSE outcome=${outcome}`
-    + (trace ? ` trace=${trace.traceId} span=${trace.spanId} serverTrace=${trace.serverTraceId ?? 'none'}` : '')
+    + (trace ? ` trace=${trace.traceId} span=${trace.spanId} serverTrace=${serverTraceForLog(trace.serverTraceId)}` : '')
     + ` terminal=${scanState.terminalKind ?? 'none'}`
     + ` events=${scanState.eventCount}`
     + ` durationMs=${durationMs}`
@@ -1778,7 +2149,7 @@ function observeProxyResponseClose(
       finishProxyRequest(
         scanState.requestTrace,
         resolveDownstreamClosedOutcome(scanState),
-        `events=${scanState.eventCount}`,
+        `events=${scanState.eventCount}${formatProxySSEErrorDetail(scanState)}`,
       );
     }
   });
@@ -1814,7 +2185,7 @@ function endProxyResponseAfterScan(
     finishProxyRequest(
       scanState.requestTrace,
       resolveDownstreamClosedOutcome(scanState),
-      `events=${scanState.eventCount}`,
+      `events=${scanState.eventCount}${formatProxySSEErrorDetail(scanState)}`,
     );
     return;
   }
@@ -1830,7 +2201,7 @@ function endProxyResponseAfterScan(
       scanState.terminalKind === ProxySSETerminalKind.Error
         ? ProxyRequestOutcome.UpstreamError
         : ProxyRequestOutcome.Completed,
-      `terminal=${scanState.terminalKind ?? 'none'} events=${scanState.eventCount}`,
+      `terminal=${scanState.terminalKind ?? 'none'} events=${scanState.eventCount}${formatProxySSEErrorDetail(scanState)}`,
     );
   }
   if (!res.destroyed && !res.writableEnded) {
@@ -1843,6 +2214,7 @@ function abortProxyResponseAfterReadError(
   error: unknown,
   scanState?: ProxySSEStreamScanState,
 ): void {
+  networkRecovery?.observeError(proxyNetworkErrorCode(error));
   if (scanState) {
     scanState.upstreamSettled = true;
     if (scanState.downstreamCancellationRequested) {
@@ -1851,10 +2223,10 @@ function abortProxyResponseAfterReadError(
     const outcome = scanState.downstreamClosedAt === null
       ? 'transport_error'
       : 'transport_error_after_downstream_close';
-    console.error(formatProxySSEOutcome(outcome, scanState), error);
+    console.error(formatProxySSEOutcome(outcome, scanState), proxyNetworkLogCode(error));
     finishProxyRequest(scanState.requestTrace, ProxyRequestOutcome.TransportError, `events=${scanState.eventCount}`);
   } else {
-    console.error('[OpenClawTokenProxy] upstream stream read error', error);
+    console.error('[OpenClawTokenProxy] upstream stream read error', proxyNetworkLogCode(error));
   }
   abortProxyResponse(res);
 }
@@ -1883,12 +2255,12 @@ function pipeNodeReadableResponseWithQuotaScan(
       destroyableStream.destroy();
       return true;
     } catch (error) {
-      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed:', error);
+      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed', proxyNetworkLogCode(error));
       return false;
     }
   }, scanState);
   res.on('error', (err) => {
-    console.debug('[OpenClawTokenProxy] response write error:', err);
+    console.debug('[OpenClawTokenProxy] response write error', proxyNetworkLogCode(err));
   });
 
   stream.on('data', (chunk: Buffer | Uint8Array | string) => {
@@ -1930,12 +2302,12 @@ function pipeWebReadableResponseWithQuotaScan(
       return false;
     }
     void reader.cancel('Downstream response closed').catch((error) => {
-      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed:', error);
+      console.debug('[OpenClawTokenProxy] upstream stream cancellation failed', proxyNetworkLogCode(error));
     });
     return true;
   }, scanState);
   res.on('error', (err) => {
-    console.debug('[OpenClawTokenProxy] response write error:', err);
+    console.debug('[OpenClawTokenProxy] response write error', proxyNetworkLogCode(err));
   });
 
   const pump = (): void => {

@@ -370,7 +370,9 @@ function verifyPackagedDshRuntimeAsar(resourcesDir, { isWindows = false } = {}) 
 
   const requiredDiskPaths = [
     path.join(resourcesDir, 'app.asar.unpacked', 'dsh-runtime', 'package-manager', 'pnpm', 'package.json'),
-    path.join(resourcesDir, 'dsh-bundles', 'lobsterai-host', 'package.json'),
+    ...['dsh-bundles', 'dsh-recovery'].flatMap(root =>
+      ['package.json', 'cordis.patch.yml', 'plugins/ops-rpc.mjs'].map(file =>
+        path.join(resourcesDir, root, 'lobsterai-host', file))),
     path.join(resourcesDir, 'dsh-bundles', 'lobsterai-channels', 'package.json'),
   ];
   if (isWindows) {

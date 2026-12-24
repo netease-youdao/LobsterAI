@@ -6,7 +6,7 @@ import { i18nService } from '../../../services/i18n';
 import { messageSpeechService } from '../../../services/messageSpeech';
 import type { RootState } from '../../../store';
 import { ModelAccessPromptKind, ModelAccessPromptModal } from '../../ModelSelector';
-import Toast from '../../Toast';
+import Toast, { ToastTone } from '../../Toast';
 
 const ERROR_KEYS: Record<number, string> = {
   [LanguageToolCode.TooLong]: 'coworkReadAloudTooLong',
@@ -51,7 +51,14 @@ export default function MessageSpeechSession({ sessionId }: { sessionId: string 
           onClose={() => setShowLogin(false)}
         />
       )}
-      {toast && <Toast message={toast} closeLabel={i18nService.t('close')} onClose={() => setToast('')} />}
+      {toast && (
+        <Toast
+          tone={ToastTone.Error}
+          message={toast}
+          closeLabel={i18nService.t('close')}
+          onClose={() => setToast('')}
+        />
+      )}
     </>
   );
 }

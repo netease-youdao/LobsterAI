@@ -78,10 +78,11 @@ class UnifiedTaskSourcesUiTest {
             assertRowHidden("Agent A")
             assertRowHidden(clear)
             inst.runOnMainSync { filter.value = DrawerSourceFilter(TaskSource.DESKTOP) }
+            inst.waitForIdleSync()
+            assertRowHidden(clear)
+            inst.runOnMainSync { showDock.value = false }
             click(clear)
             assertEquals(DrawerSourceFilter(), filter.value)
-            inst.runOnMainSync { agent.value = "Agent A"; showDock.value = false }
-            click(clear)
             assertNull(agent.value)
             assertRowHidden(clear)
         } finally {
@@ -95,12 +96,13 @@ class UnifiedTaskSourcesUiTest {
             capabilities = emptySet())
         val devices = listOf(desktop, desktop.copy(id = "home", name = "Home Mac"))
         val filter = mutableStateOf(DrawerSourceFilter())
+        val hasCloud = mutableStateOf(true)
         var openedDirectory = false
         try {
             inst.runOnMainSync {
                 activity.setContent { LobsterTheme {
                     Column(Modifier.fillMaxSize()) {
-                        DrawerFilterHeader(filter.value, devices, true, null, { openedDirectory = true }) {
+                        DrawerFilterHeader(filter.value, devices, hasCloud.value, null, { openedDirectory = true }) {
                             filter.value = it
                         }
                     }
@@ -110,12 +112,17 @@ class UnifiedTaskSourcesUiTest {
             assertTrue(openedDirectory)
             assertRowHidden("Office Mac")
             assertRowHidden("Home Mac")
-            click(L10n.source("筛选任务"))
-            click("Home Mac")
-            assertEquals(DrawerSourceFilter(TaskSource.DESKTOP, "home"), filter.value)
-            click(L10n.source("清除"))
-            assertEquals(DrawerSourceFilter(), filter.value)
-            assertRowHidden("Home Mac")
+            for (cloud in listOf(true, false)) {
+                inst.runOnMainSync { hasCloud.value = cloud }
+                click(L10n.source("筛选任务"))
+                click("Home Mac")
+                assertEquals(DrawerSourceFilter(TaskSource.DESKTOP, "home"), filter.value)
+                assertRowHidden("Home Mac")
+                assertRowHidden(L10n.source("清除"))
+                click(L10n.source("筛选任务"))
+                click(L10n.source(if (cloud) "全部" else "全部电脑"))
+                assertEquals(DrawerSourceFilter(), filter.value)
+            }
         } finally {
             inst.runOnMainSync { activity.finish() }
         }
@@ -274,6 +281,17 @@ class UnifiedTaskSourcesUiTest {
             click("Desktop fixture")
             assertEquals("cloud/same", routes.poll(5, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals("desktop/same", routes.poll(5, java.util.concurrent.TimeUnit.SECONDS))
+            val root = inst.uiAutomation.rootInActiveWindow
+            fun bounds(label: String) = android.graphics.Rect().also(requireNotNull(find(root, label)) { label }::getBoundsInScreen)
+            val firstFilter = bounds("Filter tasks · All")
+            val task = bounds("Desktop fixture")
+            val input = bounds("Search tasks")
+            val density = activity.resources.displayMetrics.density
+            val tablet = activity.resources.configuration.smallestScreenWidthDp >= 600
+            val filterOffset = if (tablet) 0f else 4f
+            assertEquals("Filter inset relative to task", filterOffset, (task.left - firstFilter.left) / density, 1f)
+            // The empty field ends with an 8 dp gap and a 12 dp spacer.
+            assertEquals("Search input end inset", 20f - filterOffset, (task.right - input.right) / density, 1f)
             click("Filter tasks · Cloud")
             click("Cloud fixture")
             assertRowHidden("Desktop fixture")

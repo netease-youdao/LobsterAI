@@ -96,9 +96,15 @@ function nextAction(state, edit) {
   }
 }
 
+const REVISE_PLAN = 'The user requested changes on the plan review card. Incorporate their feedback from the preceding tool result and present the full revised plan with exit_plan_mode. Wait for approval before execution.';
+const EXECUTE_PLAN = 'The user just clicked Approve and execute on the review card. The planning phase is over. Carry out the approved steps now, even if the prior planning request asked for a text-only proposal. Keep the approved scope and tool restrictions. Do not just restate the plan. If blocked, explain the specific blocker.';
+const VERIFY_PLAN = 'Before reporting success, perform the checks promised in the approved plan. If the plan calls for reading back a file, use read on the resulting file after the last write. A write receipt alone does not establish a read-back. Report any checks you could not perform.';
+
 export class EditProgress {
   constructor(turn) {
     this.turn = turn;
+    this.approvedPlan = false;
+    this.planReminder = undefined;
     this.step = null;
     this.history = [];
     this.count = 0;
@@ -106,9 +112,25 @@ export class EditProgress {
   }
 
   record(exec, result, decision) {
+    if (decision.kind === 'accept' && !('value' in decision) && !exec.parent) {
+      if (exec.name === 'exit_plan_mode') {
+        // Both buttons are new human input. Preserve that boundary even
+        // when a text-only proposal had no native reasoning to replay.
+        this.approvedPlan = !result.isError && result.value?.approved === true;
+        this.planReminder = this.approvedPlan ? EXECUTE_PLAN
+          : result.error?.info?.code === 'PLAN_REVISION_REQUESTED' ? REVISE_PLAN : undefined;
+      }
+      if (this.approvedPlan && !result.isError && (exec.name === 'write' || exec.name === 'edit')) this.planReminder = VERIFY_PLAN;
+    }
     // Independent actions in a parallel or mixed batch cannot prove a file-state loop.
     this.step = this.step === null && decision.kind === 'accept' && !('value' in decision)
       ? observeEdit(exec, result) ?? MULTIPLE : MULTIPLE;
+  }
+
+  takePlanReminder() {
+    const reminder = this.planReminder;
+    this.planReminder = undefined;
+    return reminder;
   }
 
   advance() {

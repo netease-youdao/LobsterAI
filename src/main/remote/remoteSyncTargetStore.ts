@@ -1,18 +1,19 @@
 import { createHash, randomUUID } from 'crypto';
 import { isAbsolute } from 'path';
 
-import type { RemoteAdmissionProgress, RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteAdmissionProgress, type RemoteOwner,RemoteSyncErrorCode, RemoteSyncErrorMessage } from '../../shared/remote/constants';
 import type { RetentionState } from '../../shared/remote/retention';
 import { parseRemoteSyncTarget, type RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { payloadHash, sameOwner, stableJson } from './canonical';
 import { prunePristineExcludedRemoteSyncRows } from './remoteCloudSyncPolicy';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { FILE_DELIVERY_PREFIX } from './remoteDeliveredFiles';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import { type AdmissionStateRow, hasPristineSyncRowHeader, stateIdentitySql } from './remoteDisplayHealthAdmission';
 import { migrateVerifiedRemoteTargetCatalogRouting, migrateVerifiedRemoteTargetFileRouting } from './remoteEnvironmentMigration';
 import { materializeRemotePreparedInputSources } from './remotePreparedInputSnapshots';
 import { remotePublicationAllowed,RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
-import { RemoteSyncStateError, retentionSequence } from './remoteRetention';
+import { isRemoteSyncArchiveDamagedError, RemoteSyncStateError, retentionSequence } from './remoteRetention';
 import type { RemoteStore, SyncRow } from './remoteStore';
 import { AdmissionJobPhase, RemoteSessionAdmission, RemoteSyncAdmissionBudgetError, RemoteSyncAdmissionStore } from './remoteSyncAdmission';
 
@@ -111,6 +112,9 @@ export class RemoteSyncTargetStore {
         PRIMARY KEY(target_id,table_name,row_key));
       CREATE TABLE IF NOT EXISTS remote_sync_target_archive_manifests(
         target_id TEXT PRIMARY KEY,row_count INTEGER NOT NULL,digest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS remote_sync_target_recovery_failures(
+        target_id TEXT PRIMARY KEY,owner_user_id TEXT NOT NULL,owner_scope_key TEXT NOT NULL,
+        reason TEXT NOT NULL,detected_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS remote_sync_target_aliases(
         target_id TEXT NOT NULL,environment TEXT NOT NULL,PRIMARY KEY(target_id,environment));`);
     this.admissions = new RemoteSyncAdmissionStore(store);
@@ -142,6 +146,20 @@ export class RemoteSyncTargetStore {
     const targetId = remoteSyncTargetId(target, input.owner, input.registrationScope);
     if (input.targetId && input.targetId !== targetId) throw new RemoteSyncStateError('Synchronization target identity mismatch');
     return this.activateInternal({ ...input, targetId, syncTarget: target });
+  }
+  clearArchiveRecoveryFailure(targetId: string): void {
+    this.store.db.prepare('DELETE FROM remote_sync_target_recovery_failures WHERE target_id=?').run(targetId);
+  }
+  private assertArchiveRecoveryAllowed(targetId: string, owner: RemoteOwner): void {
+    const failure = this.store.db.prepare('SELECT 1 FROM remote_sync_target_recovery_failures WHERE target_id=? AND owner_user_id=? AND owner_scope_key=?')
+      .get(targetId, owner.userId, owner.scopeKey);
+    if (failure) throw new RemoteSyncStateError(RemoteSyncErrorMessage.ArchiveDamaged, RemoteSyncErrorCode.ArchiveDamaged, 'previous_failure');
+  }
+  private rememberArchiveRecoveryFailure(targetId: string, owner: RemoteOwner, reason: string): void {
+    this.store.db.prepare(`INSERT OR IGNORE INTO remote_sync_target_recovery_failures
+      (target_id,owner_user_id,owner_scope_key,reason,detected_at) VALUES (?,?,?,?,?)`)
+      .run(targetId, owner.userId, owner.scopeKey, reason, Date.now());
+    console.warn('[RemoteSyncTargetStore] Recovery archive rejected', { targetId, owner: owner.userId, scope: owner.scopeKey, reason });
   }
   private rows(owner: RemoteOwner, selected?: ReadonlySet<string>): SyncRow[] {
     if (selected) {
@@ -237,7 +255,7 @@ export class RemoteSyncTargetStore {
   private transportState(row: StateRow, ids: Set<string>): boolean {
     if ([...ids].some(id => sessionKeys.some(prefix => row.key === `${prefix}:${id}`)
       || sessionPrefixes.some(prefix => row.key.startsWith(`${prefix}${id}:`)))) return true;
-    if (row.key.startsWith('desktopAsset:') || row.key.startsWith('fileOutput:')) {
+    if (row.key.startsWith('desktopAsset:') || row.key.startsWith('fileOutput:') || row.key.startsWith(FILE_DELIVERY_OUTCOME_PREFIX)) {
       const value = JSON.parse(row.value);
       return ids.has(value.localSessionId);
     }
@@ -276,8 +294,13 @@ export class RemoteSyncTargetStore {
   }
   private restore(targetId: string, owner: RemoteOwner): void {
     const expected = this.store.db.prepare('SELECT row_count,digest FROM remote_sync_target_archive_manifests WHERE target_id=?').get(targetId) as { row_count: number; digest: string } | undefined;
+    if (!expected) throw new RemoteSyncStateError(RemoteSyncErrorMessage.ArchiveDamaged, RemoteSyncErrorCode.ArchiveDamaged, 'manifest_missing');
+    const actualCount = this.store.db.prepare('SELECT COUNT(*) AS row_count FROM remote_sync_target_archives WHERE target_id=?').get(targetId) as { row_count: number };
+    if (Number(actualCount.row_count) !== Number(expected.row_count)) {
+      throw new RemoteSyncStateError(RemoteSyncErrorMessage.ArchiveDamaged, RemoteSyncErrorCode.ArchiveDamaged, 'row_count_mismatch');
+    }
     const actual = this.archiveManifest(targetId);
-    if (!expected || expected.row_count !== actual.row_count || expected.digest !== actual.digest) throw new RemoteSyncStateError('Synchronization recovery archive is missing or damaged');
+    if (expected.digest !== actual.digest) throw new RemoteSyncStateError(RemoteSyncErrorMessage.ArchiveDamaged, RemoteSyncErrorCode.ArchiveDamaged, 'digest_mismatch');
     const owned = new Set((this.store.db.prepare(ownSessions).all(owner.userId, owner.scopeKey) as Array<{ session_id: string }>).map(row => row.session_id));
     for (const row of this.store.db.prepare("SELECT row_json FROM remote_sync_target_archives WHERE target_id=? AND table_name='remote_sync'").iterate(targetId) as Iterable<{ row_json: string }>) {
       if (!owned.has((JSON.parse(row.row_json) as SyncRow).local_id)) throw new RemoteSyncStateError('Archived synchronization ownership changed');
@@ -606,7 +629,9 @@ export class RemoteSyncTargetStore {
     if (!input.deviceId || !input.owner.userId || !input.owner.scopeKey) throw new RemoteSyncStateError('Synchronization target requires an authenticated device and owner');
     const job = this.admissions.job(input.targetId);
     if (job && job.phase !== AdmissionJobPhase.Complete) throw new RemoteSyncAdmissionBudgetError(input.targetId);
-    return this.store.db.transaction(() => {
+    this.assertArchiveRecoveryAllowed(input.targetId, input.owner);
+    try {
+      return this.store.db.transaction(() => {
       this.origins.inferLegacy(input.owner);
       const active = this.active(input.owner);
       if (active?.targetId === input.targetId) {
@@ -653,7 +678,11 @@ export class RemoteSyncTargetStore {
       const epoch = (active?.epoch || 0) + 1;
       this.store.db.prepare('INSERT OR REPLACE INTO remote_sync_target_active VALUES (?,?,?,?)').run(input.owner.userId, input.owner.scopeKey, input.targetId, epoch);
       return { owner: { ...input.owner }, deviceId: input.deviceId, targetId: input.targetId, syncTarget: input.syncTarget, epoch, kind };
-    })();
+      })();
+    } catch (error) {
+      if (isRemoteSyncArchiveDamagedError(error)) this.rememberArchiveRecoveryFailure(input.targetId, input.owner, error.reason || 'unknown');
+      throw error;
+    }
   }
   private restoreScheduling(localId: string, context: { owner: RemoteOwner; targetId: string; deviceId: string }): void {
     if (this.store.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(localId)) {

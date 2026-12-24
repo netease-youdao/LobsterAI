@@ -3,7 +3,7 @@ import { orderedDevices } from '../model/DeviceListOrder';
 import { moreHorizontalIcon } from './MoreHorizontalIcon';
 import { SystemBarLayer } from '../model/AppTheme';
 import { deviceSetupContent, DeviceSetupContent, mobileSetupCode } from '../model/DeviceSetupGuide';
-import { ActivityIndicator } from './ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { ReadStateContent } from './ReadStateContent';
 import { NoticeDialog } from './NoticeDialog';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -492,7 +492,7 @@ export struct DeviceSetup {
         }.padding({left:10,right:10,top:5,bottom:5}).backgroundColor($r('app.color.surface'))
           .borderRadius(16).border({width:0.5,color:$r('app.color.border'),radius:16})
       }.width('100%').padding({left:2,right:2})
-      ForEach(orderedDevices(this.devices,this.displayConnection),(d: Desktop) => {
+      ForEach(orderedDevices(this.devices,this.displayConnection,this.selected),(d: Desktop) => {
         Column({space:12}) {
           Row({space:12}) {
             Stack({alignContent:Alignment.TopEnd}) {
@@ -596,14 +596,14 @@ export struct DeviceSetup {
           }.width(48).height(48).id('device-menu').backgroundColor(Color.Transparent).accessibilityText(this.tr('打开菜单')).onClick(this.menu)
           Blank()
           Button({type:ButtonType.Circle,stateEffect:false}) {
-            if (this.loading) { ActivityIndicator() }
+            if (this.loading && !this.pullRequested && this.content() !== 'loading') { ActivityIndicator() }
             else { this.glyph($r('app.media.device_refresh'),18) }
           }.id('device-refresh').width(44).height(44).padding(0).backgroundColor(Color.Transparent)
             .opacity(this.loading || this.canRefresh() ? 1 : 0.45).enabled(this.canRefresh())
             .accessibilityText(this.tr(this.loading ? '正在加载' : '刷新电脑列表')).onClick(() => this.refreshManually())
         }.width('100%').padding({left:12,right:4})
       }.width('100%').height(56)
-      Refresh({refreshing:this.pullRequested && this.loading}) {
+      Refresh({refreshing:this.pullRequested && this.loading,builder:refreshIndicator}) {
       Scroll() {
         Column({space:16}) {
           if (this.content() === 'error') {

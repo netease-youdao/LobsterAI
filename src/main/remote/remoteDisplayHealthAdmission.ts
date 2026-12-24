@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';
 import { isUnpublishedDesktopInputJob } from './remoteDesktopInputAdmission';
 import { remotePublicationAllowed, RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteSyncStateError } from './remoteRetention';
@@ -16,12 +17,11 @@ export const RemoteSessionAdmission = { Unverified: 'unverified', Verified: 'ver
 export const AdmissionJobPhase = { Archiving: 'archiving', Validating: 'validating', Complete: 'complete' } as const;
 export interface AdmissionJob { target_id: string; device_id: string; owner_user_id: string; owner_scope_key: string; phase: string; table_index: number; row_cursor: number; task_cursor: string; previous_target: string | null; epoch: number }
 export type RemoteSessionAdmission = typeof RemoteSessionAdmission[keyof typeof RemoteSessionAdmission];
-const owned = "SELECT session_id FROM cowork_session_ownership WHERE owner_user_id=? AND owner_scope_key=? AND ownership_status='confirmed'";
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const parse = (raw: string): unknown => { try { return JSON.parse(raw); } catch { return undefined; } };
 export const taskPrefixes = ['import', 'run', 'runHistory', 'inputFence', 'question', 'questionDecision', 'approval', 'deletionGuard', 'localGcDeleted', 'deletionClosed'];
 export const controlPrefixes = ['inbox:', 'syncRunTarget:', 'inputOperation:', 'sessionDeletion:', 'inputPreparation:', 'questionDecision:'];
-const sharedPrefixes = [...controlPrefixes, 'desktopAsset:', 'fileOutput:'];
+const sharedPrefixes = [...controlPrefixes, 'desktopAsset:', 'fileOutput:', FILE_DELIVERY_OUTCOME_PREFIX];
 export const stateIdentitySql = (field: string): string => `CASE WHEN json_valid(value) THEN CASE
   WHEN json_type(value,'$.${field}')='text' AND length(json_extract(value,'$.${field}'))<=256 THEN json_extract(value,'$.${field}') END END`;
 export const invalidInboxSql = "CASE WHEN json_valid(value) THEN json_type(value)<>'object' ELSE 1 END";
@@ -30,7 +30,9 @@ export function readRemoteSessionAdmission(db: Database.Database, owner: RemoteO
   if (!remotePublicationAllowed(db, RemotePublicationKind.Session, localSessionId, owner, targetId)) return false;
   const saved = db.prepare('SELECT * FROM remote_sync_session_admissions WHERE target_id=? AND local_session_id=?')
     .get(targetId, localSessionId) as { owner_user_id: string; owner_scope_key: string; device_id: string; remote_session_id: string; admission: string } | undefined;
-  const row = db.prepare(`SELECT * FROM remote_sync WHERE local_id=? AND local_id IN (${owned})`)
+  const row = db.prepare(`SELECT s.* FROM remote_sync s
+    JOIN cowork_session_ownership o ON o.session_id=s.local_id
+    WHERE s.local_id=? AND o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`)
     .get(localSessionId, owner.userId, owner.scopeKey) as SyncRow | undefined;
   if (!row) return false;
   if (saved) return saved.owner_user_id === owner.userId && saved.owner_scope_key === owner.scopeKey

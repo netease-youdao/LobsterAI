@@ -81,6 +81,9 @@ test('opens the hover card only for models that have details to show', () => {
   expect(hasModelHoverDetails({ costMultiplier: 0.05 })).toBe(true);
   expect(hasModelHoverDetails({ supportsImage: true })).toBe(true);
   expect(hasModelHoverDetails({ description: 'Fast model' })).toBe(true);
+  expect(hasModelHoverDetails({ provider: 'DeepSeek' })).toBe(true);
+  expect(hasModelHoverDetails({ providerHost: 'api.siliconflow.cn' })).toBe(true);
+  expect(hasModelHoverDetails({ isServerModel: true, provider: 'LobsterAI' })).toBe(false);
   expect(hasModelHoverDetails({
     isServerModel: true,
     runtimeProfile: 'moonshot-kimi-k3',
@@ -391,6 +394,24 @@ test('hides the thinking protocol entry when request-options support is absent',
     thinkingConfig,
     requestCapabilities: [LobsterAIRequestCapability.OptionsV1],
   })).toBe(true);
+  // Non-server BYOK/custom models with verified thinkingLevelMap support thinking controls.
+  expect(supportsConfigurableModelThinkingProtocol({
+    isServerModel: false,
+    thinkingConfig,
+    thinkingLevelMap: { off: 'off', high: 'high' },
+  })).toBe(true);
+  expect(canConfigureModelThinking({
+    accessible: true,
+    isServerModel: false,
+    thinkingConfig,
+    thinkingLevelMap: { off: 'off', high: 'high' },
+  })).toBe(true);
+  // Server models cannot bypass OptionsV1 even if a thinkingLevelMap were attached.
+  expect(supportsConfigurableModelThinkingProtocol({
+    isServerModel: true,
+    thinkingConfig,
+    thinkingLevelMap: { off: 'off', high: 'high' },
+  })).toBe(false);
 });
 
 test('prefers the live provider name for the custom-model badge', () => {

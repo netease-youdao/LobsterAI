@@ -85,6 +85,17 @@ final class RemoteCredentialStore: RemoteAuthSessionStoring {
     private let decoder = JSONDecoder()
 
     func authSession(for ownerKey: String) throws -> RemoteAuthSession? {
+        guard let session = try storedSession(), session.ownerKey == ownerKey else { return nil }
+        return session
+    }
+
+    // Inspect without deleting a different scope's credentials during restoration or a late request.
+    func restoredUser(_ account: LoginUser) throws -> LoginUser? {
+        guard let session = try storedSession() else { return nil }
+        return session.restoredUser(account)
+    }
+
+    private func storedSession() throws -> RemoteAuthSession? {
         guard let data = try keychain.data(for: Account.authSession) else { return nil }
         let session: RemoteAuthSession
         do {
@@ -92,10 +103,6 @@ final class RemoteCredentialStore: RemoteAuthSessionStoring {
         } catch {
             try keychain.delete(Account.authSession)
             os_log("Discarded invalid remote auth session", log: AppLog.remote, type: .error)
-            return nil
-        }
-        guard session.ownerKey == ownerKey else {
-            try keychain.delete(Account.authSession)
             return nil
         }
         return session

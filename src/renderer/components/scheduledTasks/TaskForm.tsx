@@ -141,6 +141,7 @@ interface FormState {
   cronTz: string;
   cronMode: 'builder' | 'raw';
   cronBuilder: CronBuilder;
+  deleteAfterRun: boolean;
   notifyAccountId: string | undefined;
   modelId: string;
 }
@@ -172,6 +173,7 @@ const DEFAULT_FORM_STATE: FormState = {
   cronTz: '',
   cronMode: 'builder',
   cronBuilder: { ...DEFAULT_CRON_BUILDER },
+  deleteAfterRun: false,
   notifyAccountId: undefined,
   modelId: '',
 };
@@ -249,6 +251,7 @@ export function createScheduledTaskFormState(
     cronTz: planInfo.cronTz ?? (task.schedule.kind === ScheduleKind.Cron ? (task.schedule.tz ?? '') : ''),
     cronMode,
     cronBuilder,
+    deleteAfterRun: task.schedule.kind === ScheduleKind.At ? Boolean(task.schedule.deleteAfterRun) : false,
     notifyAccountId: task.delivery.accountId,
     modelId: taskModelRef,
   };
@@ -269,6 +272,7 @@ export function serializeScheduleFormState(form: FormState): string {
     cronTz: form.cronTz,
     cronMode: form.cronMode,
     cronBuilder: form.cronBuilder,
+    deleteAfterRun: form.deleteAfterRun,
   });
 }
 
@@ -294,7 +298,11 @@ export function resolveSubmittedSchedule(
 function buildScheduleInput(form: FormState): ScheduledTaskInput['schedule'] {
   if (form.planType === 'once') {
     const date = new Date(form.year, form.month - 1, form.day, form.hour, form.minute, form.second);
-    return { kind: ScheduleKind.At, at: date.toISOString() };
+    return {
+      kind: ScheduleKind.At,
+      at: date.toISOString(),
+      ...(form.deleteAfterRun ? { deleteAfterRun: true } : {}),
+    };
   }
 
   if (form.planType === 'cron') {
@@ -1180,6 +1188,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
               className={`${inputClass} flex-1 min-w-0`}
             />
           </div>
+          <label className="mt-2 inline-flex cursor-pointer items-center gap-2 text-xs text-secondary">
+            <input
+              type="checkbox"
+              checked={form.deleteAfterRun}
+              onChange={e => updateForm({ deleteAfterRun: e.target.checked })}
+              className="h-3.5 w-3.5 accent-accent"
+            />
+            <span>{i18nService.t('scheduledTasksDeleteAfterRun')}</span>
+          </label>
         </div>
       );
     }

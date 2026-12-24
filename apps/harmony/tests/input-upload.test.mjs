@@ -14,6 +14,10 @@ test('upload policy checks extension, individual size, quota and actual base64 f
   assert.throws(()=>validateUpload(files,{...policy,usage:{uploadRemainingBytes:'16'}}),/额度/);
   assert.throws(()=>validateUpload(files,{...policy,limits:{...policy.limits,maxImageFrameBytes:'11'}}),/图片总大小/);
 });
+test('accepts archive inputs when advertised by the server policy',()=>{
+  const archivePolicy={...policy,types:[...policy.types,{extensions:['zip'],category:'archive',inputAllowed:true,maxFileBytes:'20'}]};
+  assert.equal(validateUpload([{name:'bundle.zip',image:false,size:12}],archivePolicy),12);
+});
 test('resumed uploads honor server chunk size and validate the saved part indexes',()=>{
   const asset={assetId:'x',partBytes:'5',partCount:3,completedParts:[1,3]};
   assert.equal(uploadPartSize(asset,12),5);

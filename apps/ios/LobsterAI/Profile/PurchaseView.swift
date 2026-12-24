@@ -1029,7 +1029,6 @@ import os.log
     private func checkoutActionLabel(_ action: String) -> String {
         model.pendingRefundConsentRevision == nil ? action : L10n.text("iap.refund.agree_action", action)
     }
-
     private var employeeTerms: String? {
         guard let plan = selectedOffer, plan.isEmployee, plan.purchasable, appleManagementNotice == nil,
               !checkoutChecksMembership, model.scheduledSource(for: plan.id) == nil else { return nil }

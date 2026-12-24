@@ -44,6 +44,21 @@ function fixture() {
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 describe('durable incremental admission', () => {
+  test('checks ownership by session ID without listing all confirmed sessions for the account', () => {
+    const f = fixture();
+    f.add();
+    const target = f.activate();
+    const prepare = vi.spyOn(f.db, 'prepare');
+    const admitted = () => f.targets.isAdmitted(owner, target.deviceId, target.targetId, 's');
+    expect(admitted()).toBe(true);
+    const query = prepare.mock.calls.find(([sql]) => sql.includes('cowork_session_ownership') && sql.includes('remote_sync'));
+    expect(query).toBeDefined();
+    const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${query![0]}`).all('s', owner.userId, owner.scopeKey) as Array<{ detail: string }>;
+    expect(plan.map(row => row.detail).join(' ')).not.toMatch(/LIST SUBQUERY|SCAN /u);
+    f.db.prepare("UPDATE cowork_session_ownership SET owner_scope_key='other' WHERE session_id='s'").run();
+    expect(admitted()).toBe(false);
+  });
+
   test('resumes after reconstruction and covers new task IDs before the saved cursor', () => {
     const f = fixture(); f.add('z');
     const target = remoteSyncTargetId(spaceA, owner);
@@ -382,6 +397,10 @@ describe('active synchronization target working sets', () => {
       if (damage === 'manifest') f.db.prepare('DELETE FROM remote_sync_target_archive_manifests WHERE target_id=?').run(first.targetId);
       else if (damage === 'row') f.db.prepare("DELETE FROM remote_sync_target_archives WHERE target_id=? AND table_name='remote_sync'").run(first.targetId);
       else f.db.prepare("UPDATE remote_sync_target_archives SET row_json='{}' WHERE target_id=? AND table_name='remote_sync'").run(first.targetId);
+      expect(() => f.activate(spaceA)).toThrow('archive is missing or damaged');
+      expect(f.db.prepare('SELECT reason FROM remote_sync_target_recovery_failures WHERE target_id=?').get(first.targetId)).toMatchObject({
+        reason: damage === 'manifest' ? 'manifest_missing' : damage === 'row' ? 'row_count_mismatch' : 'digest_mismatch',
+      });
       expect(() => f.activate(spaceA)).toThrow('archive is missing or damaged');
       expect(f.store.sync('s')).toEqual(active); expect(f.targets.active(owner)!.targetId).toBe(remoteSyncTargetId(spaceB, owner));
     }

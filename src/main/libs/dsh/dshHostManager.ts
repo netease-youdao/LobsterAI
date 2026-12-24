@@ -22,11 +22,15 @@ import { createInterface } from 'readline';
 import type { SubagentCollaborationMode } from '../../../shared/agent/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
+  DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
+  DSH_HOST_BUNDLE_NAME,
+  DSH_HOST_PID_FILENAME,
   DSH_PROFILE_DIR_NAME,
   DSH_PROFILE_NAME,
   DshHostBundleEnvVar,
+  DshHostIpcRoutePrefix,
   DshHostPhase,
   type DshMcpTransport,
   DshOpsAction,
@@ -37,6 +41,7 @@ import {
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
 import type { McpToolFilter } from '../../../shared/mcp/toolFilter';
+import { OpenClawEngineErrorCode } from '../../../shared/openclawEngine/constants';
 import type {
   DiscoveredModel,
   ProviderConnectionTestRequest,
@@ -49,9 +54,17 @@ import type {
   ModelThinkingLevel,
 } from '../../../shared/providers/modelThinking';
 import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
+import { clearDshHostPidRecord, writeDshHostPidRecord } from '../dshOrphanReaper';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
+import { LobsterHostIpcServer } from '../hostIpcServer';
+import { isUsableLoopbackPort, probeSafeLoopbackPort } from '../loopbackListen';
+import { isSocketBufferError, SOCKET_BUFFER_ERROR } from '../loopbackSelfTest';
+import { withReadOnlyGitKeychain } from '../macGitKeychain';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
+import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
+import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
@@ -69,8 +82,21 @@ import {
   writeDshCliShim,
 } from './dshProfileManager';
 import { DshExtensionBootError, DshProfileRecovery, ExtensionBootDiagnostics } from './dshProfileRecovery';
+import { checkHostBundle, checkHostHealth, DshProfileLinkLostError, DshStartupError, selectHostBundle } from './dshStartupChecks';
 import { DshTypertClient } from './dshTypertClient';
 import { PluginRecovery } from './pluginRecovery';
+
+const MAX_SAFE_DSH_PORT_RETRIES = 3;
+
+export function isSafeDshLaunchUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const port = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
+    return isUsableLoopbackPort(port);
+  } catch {
+    return false;
+  }
+}
 
 export const DshHostErrorCode = {
   HostStopping: 'host/stopping',
@@ -101,6 +127,8 @@ export interface DshHostProviderModelSpec {
   contextWindows?: Array<{ id: string; label?: string; contextWindow: number }>;
   contextWindowDefault?: string;
   maxTokens?: number;
+  /** A fallback for normal requests only, not a declared model capability. */
+  maxTokensIsDefault?: boolean;
   defaultMaxTokens?: number;
   /** Let DSH end the turn on truncation and fit the output budget to the available context. */
   nativeOutputLimit?: boolean;
@@ -173,6 +201,8 @@ export interface DshHostWebAccessPolicy {
   blockedHostnames: string[];
   allowedHostnames?: string[];
   searchPolicy?: DshSearchPolicy;
+  /** Whether LobsterAI's native browser tools are targeting the in-app isolated browser (safe for remote sessions). */
+  remoteBrowserInApp?: boolean;
   /** Optional DeepSeek Messages search endpoint override (used in local mock E2E tests). */
   deepseekSearchBaseUrl?: string | null;
 }
@@ -248,6 +278,7 @@ export interface DshHostSessionContext {
   goalToolsEnabled?: boolean;
   agentId?: string;
   coworkSessionId?: string;
+  activeRunId?: string | null;
   traceId?: string;
   requestId?: string;
   workspaceDir?: string;
@@ -297,6 +328,7 @@ export interface DshBridgeApprovalEvaluateRequest {
   sessionId?: string;
   agentId: string;
   coworkSessionId?: string;
+  effectiveWorkdir?: string;
   executionMode?: string;
   permissionPreset?: DshPermissionPreset;
 }
@@ -363,6 +395,25 @@ export type DshBridgeWebSearchHandler = (
   request: DshBridgeWebSearchRequest,
 ) => Promise<DshBridgeWebSearchResult> | DshBridgeWebSearchResult;
 
+export interface DshBridgeDeliveryWitnessPathEntry {
+  filePath: string;
+  existedBefore: boolean;
+}
+
+export interface DshBridgeDeliveryWitnessRequest {
+  remoteRequestId?: string;
+  coworkSessionId?: string;
+  sessionId?: string;
+  agentId: string;
+  callId?: string;
+  toolName: string;
+  paths: DshBridgeDeliveryWitnessPathEntry[];
+}
+
+export type DshBridgeDeliveryWitnessHandler = (
+  request: DshBridgeDeliveryWitnessRequest,
+) => Promise<unknown> | unknown;
+
 export interface DshHostStatus {
   phase: DshHostPhase;
   profileRecovery?: DshProfileRecoveryState;
@@ -374,11 +425,13 @@ export interface DshHostStatus {
   dshHomeDir: string;
   cliShimPath: string | null;
   lastError: string | null;
+  startupErrorCode?: OpenClawEngineErrorCode;
   startedAt: number | null;
   restartCount: number;
 }
 
 interface DshRestartOptions {
+  beforeStop?: () => Promise<() => Promise<void>>;
   restorePlugins?: boolean;
   repairProfile?: boolean;
 }
@@ -399,6 +452,7 @@ export interface DshHostManagerOptions {
   runtimeDir: string;
   /** Bundled `@lobsterai/dsh-bundle` directory. */
   hostBundleDir: string;
+  recoveryBundleDir?: string;
   /** Optional bundled `@lobsterai/dsh-channels` directory. */
   channelsBundleDir?: string | null;
   /** Path to LobsterAI's `SKILLs` directory. */
@@ -445,6 +499,8 @@ export interface DshHostManagerOptions {
   extraPathDirs?: string[];
   /** Additional non-DSH runtime environment variables merged into the DSH child env. */
   extraEnv?: Record<string, string>;
+  /** Optional shared main-process IPC server (Named Pipe / UDS) hosting `/dsh-bridge/*`. */
+  hostIpcServer?: LobsterHostIpcServer;
 }
 
 const DEFAULT_BOOT_TIMEOUT_MS = 45_000;
@@ -529,6 +585,7 @@ export function resolveBundledDshPaths(options: {
 }): {
   runtimeDir: string;
   hostBundleDir: string;
+  recoveryBundleDir?: string;
   channelsBundleDir: string | null;
 } {
   const baseDir = options.isPackaged && options.resourcesDir
@@ -542,7 +599,9 @@ export function resolveBundledDshPaths(options: {
   const channelsBundleDir = fs.existsSync(path.join(candidateChannels, 'package.json'))
     ? candidateChannels
     : null;
-  return { runtimeDir, hostBundleDir, channelsBundleDir };
+  const recoveryBundleDir = options.isPackaged && options.resourcesDir
+    ? path.join(options.resourcesDir, 'dsh-recovery', 'lobsterai-host') : undefined;
+  return { runtimeDir, hostBundleDir, recoveryBundleDir, channelsBundleDir };
 }
 
 /**
@@ -557,6 +616,7 @@ export function buildIsolatedDshChildEnv(params: {
   dshHomeDir: string;
   bridgeUrl: string;
   bridgeSecret: string;
+  hostIpcSocketPath?: string;
   workspacesDir: string;
   skillsDir: string;
   emailAccountsPath?: string;
@@ -598,6 +658,10 @@ export function buildIsolatedDshChildEnv(params: {
 
   env[DshHostBundleEnvVar.BridgeUrl] = params.bridgeUrl;
   env[DshHostBundleEnvVar.BridgeSecret] = params.bridgeSecret;
+  if (params.hostIpcSocketPath?.trim()) {
+    env[DshHostBundleEnvVar.HostIpcSocket] = params.hostIpcSocketPath.trim();
+    env[DshHostBundleEnvVar.HostIpcSecret] = params.bridgeSecret;
+  }
   env[DshHostBundleEnvVar.WorkspacesDir] = params.workspacesDir;
   env[DshHostBundleEnvVar.SkillsDir] = params.skillsDir;
   env.SKILLS_ROOT = normalizedSkillsRoot;
@@ -669,30 +733,41 @@ export function buildIsolatedDshChildEnv(params: {
 export class DshHostManager extends EventEmitter {
   private readonly options: DshHostManagerOptions;
   private readonly dshHomeDir: string;
+  private readonly hostPidFilePath: string;
   private readonly profileDir: string;
   private readonly workspacesDir: string;
   private readonly emailConfigDir: string;
-  private readonly bridgeSecret: string;
+  private bridgeSecret: string;
 
   private phase: DshHostPhase = DshHostPhase.Stopped;
   private child: SupervisedProcess | null = null;
   private client: DshTypertClient | null = null;
-  private bridgeServer: http.Server | null = null;
+  private ownedHostIpcServer: LobsterHostIpcServer | null = null;
+  private hostIpcSocketPath = '';
   private bridgeUrl = '';
   private authenticatedWebUrl: string | null = null;
   private origin: string | null = null;
   private cliShimPath: string | null = null;
   private runtimeVersion: string | null = null;
   private lastError: string | null = null;
+  private startupErrorCode?: OpenClawEngineErrorCode;
+  private activeHostBundleDir: string;
   private startedAt: number | null = null;
   private restartCount = 0;
   private stopping = false;
   private startPromise: Promise<void> | null = null;
   private restartPromise: Promise<void> | null = null;
+  private drainPreviousHost?: () => Promise<void>;
   private stopPromise: Promise<void> | null = null;
   private terminatingChild: SupervisedProcess | null = null;
+  private childExitDeadline = 0;
   private disconnectedAt: number | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private readonly bridgeCalls = new Map<string, AbortController>();
+  private readonly cancelledCalls = new Set<string>();
+
+  hasPendingBridgeCalls(): boolean { return this.bridgeCalls.size > 0; }
 
   private readonly bridgeTools = new Map<string, DshBridgeTool>();
   private fallbackBridgeTool: DshBridgeTool | null = null;
@@ -700,6 +775,7 @@ export class DshHostManager extends EventEmitter {
   private channelEventHandler: DshBridgeChannelEventHandler | null = null;
   private subagentBindingHandler: DshBridgeSubagentBindingHandler | null = null;
   private webSearchHandler: DshBridgeWebSearchHandler | null = null;
+  private deliveryWitnessHandler: DshBridgeDeliveryWitnessHandler | null = null;
 
   // Cached sync payloads replayed automatically after any restart.
   private lastProvidersPayload: {
@@ -734,7 +810,9 @@ export class DshHostManager extends EventEmitter {
   constructor(options: DshHostManagerOptions) {
     super();
     this.options = options;
+    this.activeHostBundleDir = options.hostBundleDir;
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
+    this.hostPidFilePath = path.join(this.dshHomeDir, DSH_HOST_PID_FILENAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
     this.pluginRecovery = new PluginRecovery(this.profileDir, () => isAutomaticBaseMode(this.profileRecovery));
     this.workspacesDir = path.join(options.userDataDir, WORKSPACES_DIR_NAME);
@@ -750,6 +828,7 @@ export class DshHostManager extends EventEmitter {
     const { runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode } = this.options;
     return new DshHostManager({
       userDataDir, runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode,
+      recoveryBundleDir: this.options.recoveryBundleDir,
       skillsDir: path.join(userDataDir, 'skills'), maxAutoRestarts: 0,
       baseEnv: {
         HOME: userDataDir, USERPROFILE: userDataDir, TMPDIR: userDataDir, TEMP: userDataDir, TMP: userDataDir,
@@ -771,6 +850,7 @@ export class DshHostManager extends EventEmitter {
       dshHomeDir: this.dshHomeDir,
       cliShimPath: this.cliShimPath,
       lastError: this.lastError,
+      startupErrorCode: this.startupErrorCode,
       startedAt: this.startedAt,
       restartCount: this.restartCount,
     };
@@ -799,6 +879,13 @@ export class DshHostManager extends EventEmitter {
     return this.stopping || this.stopPromise !== null;
   }
 
+  /** Only the bounded wait for a signalled child may borrow quit time. */
+  getPendingExitMs(): number {
+    return this.stopping && this.terminatingChild && !this.terminatingChild.closed
+      ? Math.max(0, this.childExitDeadline - performance.now())
+      : 0;
+  }
+
   getDisconnectedAt(): number | null {
     return this.disconnectedAt;
   }
@@ -817,7 +904,7 @@ export class DshHostManager extends EventEmitter {
   ensureProfileIntegrity(): EnsureAppOwnedProfileResult {
     return ensureAppOwnedProfile({
       profileDir: path.join(this.dshHomeDir, 'profiles', this.launchProfile),
-      hostBundleDir: this.options.hostBundleDir,
+      hostBundleDir: this.activeHostBundleDir,
       channelsBundleDir: this.options.channelsBundleDir,
     });
   }
@@ -862,6 +949,10 @@ export class DshHostManager extends EventEmitter {
     this.webSearchHandler = handler;
   }
 
+  setDeliveryWitnessHandler(handler: DshBridgeDeliveryWitnessHandler | null): void {
+    this.deliveryWitnessHandler = handler;
+  }
+
   /**
    * Ensure the DSH host is started, authenticated, and healthy. Concurrent
    * callers share a single in-flight boot promise.
@@ -895,8 +986,15 @@ export class DshHostManager extends EventEmitter {
     this.stopping = false;
     this.restartPromise = (async () => {
       await this.startPromise?.catch((): void => undefined);
+      const drain = options.beforeStop ? await options.beforeStop() : undefined;
+      if (drain && !this.drainPreviousHost) this.drainPreviousHost = drain;
       this.setPhase(DshHostPhase.Restarting);
-      await this.stopProcessOnly();
+      const retiring = this.child?.pid;
+      const start = performance.now();
+      await this.stopProcessOnly(drain ? 30_000 : undefined);
+      if (drain) console.info('[DshDesktopStop] Previous service exited', {
+        pid: retiring, elapsedMs: Math.round(performance.now() - start),
+      });
       this.restartCount = 0;
       if (!this.stopping) await this.doStart(options);
     })().finally(() => { this.restartPromise = null; });
@@ -1077,6 +1175,19 @@ export class DshHostManager extends EventEmitter {
     return { models: Array.isArray(result?.models) ? result.models : [] };
   }
 
+  async resolveCatalogModels(params: {
+    modelIds: string[];
+    provider?: string;
+    baseUrl?: string;
+  }): Promise<Record<string, DiscoveredModel>> {
+    if (params.modelIds.length === 0) return {};
+    const result = await this.getClient().callOps<{ models?: Record<string, DiscoveredModel> }>(
+      DshOpsAction.ResolveCatalogModels,
+      params,
+    );
+    return result?.models && typeof result.models === 'object' ? result.models : {};
+  }
+
   async testProviderConnection(
     request: ProviderConnectionTestRequest & { catalogProvider?: string },
   ): Promise<ProviderConnectionTestResult> {
@@ -1234,8 +1345,20 @@ export class DshHostManager extends EventEmitter {
     preset: DshPermissionPreset,
     sessionId?: string,
     checkAccess?: () => void,
+    remoteOnly = false,
   ): Promise<Record<string, unknown>> {
     checkAccess?.();
+    if (remoteOnly) {
+      if (!sessionId || !checkAccess || !this.isReady()) throw new Error('Remote permission update unavailable');
+      const receipt = await this.getClient().callOps(DshOpsAction.SetPermissionPreset,
+        { preset, sessionId }, AbortSignal.timeout(5000), checkAccess);
+      checkAccess();
+      if (receipt.preset === preset && (receipt.configuredForNextActivation === sessionId
+        || Array.isArray(receipt.appliedSessions) && receipt.appliedSessions.includes(sessionId))) {
+        this.lastSessionPermissionPresets.set(sessionId, preset);
+      }
+      return receipt;
+    }
     if (sessionId) {
       this.lastSessionPermissionPresets.set(sessionId, preset);
     } else {
@@ -1268,9 +1391,11 @@ export class DshHostManager extends EventEmitter {
 
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
-  private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState): Promise<void> {
+  private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState, retriedLink = false): Promise<void> {
     const startRequestedAt = performance.now();
+    const retryBundle = options.repairProfile && this.startupErrorCode === OpenClawEngineErrorCode.RuntimeFilesMissing;
     this.lastError = null;
+    this.startupErrorCode = undefined;
     this.profileRecovery = undefined;
     this.setPhase(DshHostPhase.Starting);
     let preparingProfile = false;
@@ -1282,6 +1407,10 @@ export class DshHostManager extends EventEmitter {
         throw new Error(`DSH runtime binary not found at ${runtimeBinPath}`);
       }
       this.runtimeVersion = this.readRuntimeVersion();
+      this.activeHostBundleDir = selectHostBundle(
+        this.options.hostBundleDir, this.options.recoveryBundleDir,
+        retryBundle ? this.activeHostBundleDir === this.options.hostBundleDir : this.activeHostBundleDir === this.options.recoveryBundleDir,
+      );
 
       assertProfileDirectory(this.dshHomeDir);
       assertProfileDirectory(path.dirname(this.profileDir));
@@ -1307,6 +1436,10 @@ export class DshHostManager extends EventEmitter {
         this.temporaryProfile = { dir, identity: fs.lstatSync(dir, { bigint: true }) };
       }
       const profile = this.ensureProfileIntegrity();
+      // DSH resolves the package through the profile junction. If only that
+      // lookup fails, the existing profile fallback creates a fresh junction.
+      const profileBundle = path.join(path.dirname(profile.manifestPath), 'node_modules', DSH_HOST_BUNDLE_NAME);
+      checkHostBundle(profileBundle, this.activeHostBundleDir);
       if (!base) {
         recovery.capture();
         canRetryBase = profile.preservedUserBundles.length > 0 || recovery.hasOverrides();
@@ -1314,8 +1447,8 @@ export class DshHostManager extends EventEmitter {
       preparingProfile = false;
 
       await this.ensureBridgeServer();
+      const childEnv = await withReadOnlyGitKeychain(this.buildChildEnv());
       if (this.stopping) throw new Error('DSH host stopped during startup');
-      const childEnv = this.buildChildEnv();
       const launchInfo = this.prepareLaunchEntry(childEnv);
 
       this.cliShimPath = writeDshCliShim({
@@ -1327,13 +1460,20 @@ export class DshHostManager extends EventEmitter {
         dshHomeDir: this.dshHomeDir,
       });
 
-      const launchUrl = await this.spawnAndWaitForLaunchUrl(launchInfo.entryPath, childEnv, startRequestedAt);
+      if (this.drainPreviousHost) {
+        await this.drainPreviousHost();
+        this.drainPreviousHost = undefined;
+      }
+      const launchUrl = await this.spawnAndWaitForSafeLaunchUrl(launchInfo.entryPath, childEnv, startRequestedAt);
       const owner = this.child;
       const readyUrlAt = performance.now();
 
       const client = this.options.clientFactory
         ? this.options.clientFactory()
-        : new DshTypertClient({ runtimePid: this.child?.pid });
+        : new DshTypertClient({
+          runtimePid: owner?.pid,
+          onSocketPressure: () => { void logSocketPressure(owner?.pid); },
+        });
       this.client = client;
       client.on?.('disconnected', () => {
         if (this.client === client && this.disconnectedAt === null) this.setDisconnectedAt(Date.now());
@@ -1380,11 +1520,7 @@ export class DshHostManager extends EventEmitter {
         this.emit('pluginsChanged', change && typeof change === 'object' ? change : {});
       });
       await client.connect(launchUrl);
-      const health = await client.callOps<{ ok?: boolean; pluginsReady?: Record<string, boolean> }>(DshOpsAction.Health);
-      if (health?.ok !== true) throw new Error('DSH host health check failed');
-      if (health.pluginsReady?.approvalGuard !== true) {
-        throw new DshExtensionBootError('DSH host health check failed: approval guard unavailable');
-      }
+      await checkHostHealth(client, this.activeHostBundleDir, profileBundle);
       await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();
       const startupTag = `[DshStartup] pid=${owner?.pid ?? 'unknown'}`;
@@ -1409,6 +1545,13 @@ export class DshHostManager extends EventEmitter {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.lastError = message;
+      if (isSocketBufferError(error)) {
+        void logSocketPressure(this.child?.pid);
+        this.startupErrorCode = OpenClawEngineErrorCode.NetworkResourcesUnavailable;
+        this.lastError = SOCKET_BUFFER_ERROR;
+      } else if (error instanceof DshStartupError) {
+        this.startupErrorCode = error.errorCode;
+      }
       await this.stopProcessOnly();
       const recovered = await this.pluginRecovery.recoverFailure().catch(() => {
         console.error('[DSH Host] Failed to verify the plugin restore point. Keeping recovery data');
@@ -1419,6 +1562,10 @@ export class DshHostManager extends EventEmitter {
         return this.doStart();
       }
       if (!fallback && !this.stopping && !this.pluginRecovery.switching) {
+        if (error instanceof DshProfileLinkLostError && !retriedLink) {
+          console.warn('[DSH Host] Host bundle link disappeared during startup, rebuilding it once');
+          return this.doStart({}, undefined, true);
+        }
         if (preparingProfile) {
           console.warn('[DSH Host] Could not prepare the normal profile, using built-in bundles');
           return this.doStart({}, DshProfileRecoveryState.BaseBlocked);
@@ -1437,24 +1584,39 @@ export class DshHostManager extends EventEmitter {
   private async replayCachedSyncs(clientArg?: DshTypertClient): Promise<void> {
     const client = clientArg ?? this.client;
     if (!client || !client.isConnected()) return;
+    const owner = this.child;
+    const retry = createConfigRetry(() => !this.stopping && this.child === owner
+      && this.client === client && client.isConnected() ? client : null);
+    // Only repeat the failed configuration write, never a turn or an earlier
+    // successful setting. Non-transport errors must still fail startup.
+    const replay = async (action: DshOpsAction, payload: unknown): Promise<Record<string, unknown>> => {
+      for (;;) {
+        try {
+          return await client.callOps(action, payload);
+        } catch (error) {
+          if (!isConfigConnectionReset(error) || !await retry()) throw error;
+          console.warn(`[DSH Host] Retrying cached configuration after a connection reset (${action})`);
+        }
+      }
+    };
     if (this.lastProvidersPayload) {
-      const result = await client.callOps(DshOpsAction.SyncProviders, this.lastProvidersPayload);
+      const result = await replay(DshOpsAction.SyncProviders, this.lastProvidersPayload);
       this.applySyncProvidersResult(result);
     }
     if (this.lastSkillsPolicy) {
-      await client.callOps(DshOpsAction.SyncSkillsPolicy, this.lastSkillsPolicy);
+      await replay(DshOpsAction.SyncSkillsPolicy, this.lastSkillsPolicy);
     }
     if (this.lastMemoryPolicy) {
-      await client.callOps(DshOpsAction.SyncMemoryPolicy, this.lastMemoryPolicy);
+      await replay(DshOpsAction.SyncMemoryPolicy, this.lastMemoryPolicy);
     }
     if (this.lastWebAccessPolicy) {
-      await client.callOps(DshOpsAction.SyncWebAccessPolicy, this.lastWebAccessPolicy);
+      await replay(DshOpsAction.SyncWebAccessPolicy, this.lastWebAccessPolicy);
     }
     if (this.lastHostTools) {
-      await client.callOps(DshOpsAction.SyncHostTools, { tools: this.lastHostTools });
+      await replay(DshOpsAction.SyncHostTools, { tools: this.lastHostTools });
     }
     if (this.lastMcpServers) {
-      const mcpResult = await client.callOps(DshOpsAction.SyncMcpServers, {
+      const mcpResult = await replay(DshOpsAction.SyncMcpServers, {
         servers: this.lastMcpServers,
         deferSseWait: true,
       });
@@ -1469,20 +1631,20 @@ export class DshHostManager extends EventEmitter {
       }
     }
     if (this.lastAgentSync) {
-      await client.callOps(DshOpsAction.SyncAgents, this.lastAgentSync);
+      await replay(DshOpsAction.SyncAgents, this.lastAgentSync);
     }
     if (this.lastSubagentBindings.size > 0) {
-      await client.callOps(DshOpsAction.SyncSubagentBindings, {
+      await replay(DshOpsAction.SyncSubagentBindings, {
         bindings: [...this.lastSubagentBindings.values()],
         replace: true,
       });
     }
     const preset = this.lastPermissionPreset;
     const verifyPermissions = this.isBaseProfile() || !!this.profileRecovery;
-    const applied = await client.callOps(DshOpsAction.SetPermissionPreset, { preset });
+    const applied = await replay(DshOpsAction.SetPermissionPreset, { preset });
     if (verifyPermissions && applied?.defaultPermissionPreset !== preset) throw new Error('DSH default permission replay failed');
     for (const [sessionId, sessionPreset] of this.lastSessionPermissionPresets.entries()) {
-      const result = await client.callOps(DshOpsAction.SetPermissionPreset, {
+      const result = await replay(DshOpsAction.SetPermissionPreset, {
         preset: sessionPreset,
         sessionId,
       });
@@ -1508,6 +1670,7 @@ export class DshHostManager extends EventEmitter {
       dshHomeDir: this.dshHomeDir,
       bridgeUrl: this.bridgeUrl,
       bridgeSecret: this.bridgeSecret,
+      hostIpcSocketPath: this.hostIpcSocketPath,
       workspacesDir: this.workspacesDir,
       skillsDir: this.options.skillsDir,
       emailAccountsPath: path.join(this.emailConfigDir, 'accounts.json'),
@@ -1559,11 +1722,72 @@ export class DshHostManager extends EventEmitter {
     return prepared;
   }
 
-  private spawnAndWaitForLaunchUrl(
-    launchEntryPath: string, childEnv: NodeJS.ProcessEnv, startRequestedAt: number,
+  private async terminateChildForRetry(child: SupervisedProcess): Promise<void> {
+    if (this.child === child) this.child = null;
+    if (child.closed || child.exitCode !== null || child.signalCode != null) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(escalate);
+        clearTimeout(deadline);
+        resolve();
+      };
+      const escalate = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode == null) child.kill('SIGKILL');
+      }, 2_000);
+      const deadline = setTimeout(() => {
+        child.off('exit', done);
+        resolve();
+      }, 5_000);
+      child.once('exit', done);
+      child.kill('SIGTERM');
+    });
+  }
+
+  private async spawnAndWaitForSafeLaunchUrl(
+    launchEntryPath: string,
+    childEnv: NodeJS.ProcessEnv,
+    startRequestedAt: number,
   ): Promise<string> {
+    let requestedPort = 0;
+    for (let attempt = 0; attempt <= MAX_SAFE_DSH_PORT_RETRIES; attempt += 1) {
+      const launchUrl = await this.spawnAndWaitForLaunchUrl(
+        launchEntryPath,
+        childEnv,
+        startRequestedAt,
+        requestedPort,
+      );
+      if (isSafeDshLaunchUrl(launchUrl)) {
+        return launchUrl;
+      }
+      console.warn(
+        `[DSH Host] launch URL used restricted HTTP port (${new URL(launchUrl).port || 'unknown'}); restarting on a safe port (attempt ${attempt + 1}/${MAX_SAFE_DSH_PORT_RETRIES})`,
+      );
+      const badChild = this.child;
+      if (badChild) {
+        await this.terminateChildForRetry(badChild);
+      }
+      if (this.stopping) {
+        throw new DshHostStoppingError();
+      }
+      if (attempt === MAX_SAFE_DSH_PORT_RETRIES) {
+        throw new Error(`DSH host repeatedly bound a restricted HTTP port (${new URL(launchUrl).port})`);
+      }
+      requestedPort = await probeSafeLoopbackPort('127.0.0.1');
+    }
+    throw new Error('DSH host failed to acquire a safe launch port');
+  }
+
+  private spawnAndWaitForLaunchUrl(
+    launchEntryPath: string,
+    childEnv: NodeJS.ProcessEnv,
+    startRequestedAt: number,
+    port = 0,
+  ): Promise<string> {
+    fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
+    const win32CursorGuard = ensureWin32AppStartingGuardScript(this.dshHomeDir);
     const args = [
       ...DSH_NODE_EXEC_ARGV,
+      ...(win32CursorGuard ? ['--require', win32CursorGuard] : []),
       launchEntryPath,
       '--profile',
       this.launchProfile,
@@ -1571,9 +1795,8 @@ export class DshHostManager extends EventEmitter {
       '--host',
       '127.0.0.1',
       '--port',
-      '0',
+      String(port),
     ];
-    fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
     if (this.child && !this.child.closed) throw new Error('Previous DSH host is still terminating');
     const requestedAt = performance.now();
     const child = new SupervisedProcess({
@@ -1610,6 +1833,15 @@ export class DshHostManager extends EventEmitter {
         launchUrl = undefined;
       };
       child.once('spawn', (createMs: number) => {
+        if (
+          typeof child.pid === 'number'
+          && !child.closed
+          && child.exitCode === null
+          && child.signalCode == null
+          && typeof writeDshHostPidRecord === 'function'
+        ) {
+          writeDshHostPidRecord(this.hostPidFilePath, child.pid, this.options.executablePath);
+        }
         if (settled) return;
         clearTimeout(timer);
         spawnStartedAt = performance.now();
@@ -1646,12 +1878,19 @@ export class DshHostManager extends EventEmitter {
       });
 
       child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        if (typeof child.pid === 'number' && typeof clearDshHostPidRecord === 'function') {
+          clearDshHostPidRecord(this.hostPidFilePath, child.pid);
+        }
         if (this.child !== child) return;
         this.child = null;
         this.releaseTemporaryProfile();
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          if (diagnostics.socketBufferFailure) {
+            reject(new DshStartupError(OpenClawEngineErrorCode.NetworkResourcesUnavailable, SOCKET_BUFFER_ERROR));
+            return;
+          }
           const Failure = code === 1 && !signal && diagnostics.canFallback ? DshExtensionBootError : Error;
           reject(new Failure(`DSH host exited before ready (code=${String(code)}, signal=${String(signal)}).\nSTDERR:\n${stderrBuf.slice(-2000)}`));
           return;
@@ -1707,7 +1946,7 @@ export class DshHostManager extends EventEmitter {
     }
   }
 
-  private async stopProcessOnly(): Promise<void> {
+  private async stopProcessOnly(exitTimeoutMs = 10_000): Promise<void> {
     const child = this.child;
     this.terminatingChild = child;
     const client = this.client;
@@ -1718,62 +1957,79 @@ export class DshHostManager extends EventEmitter {
       await client.close().catch((): void => undefined);
     }
 
-    if (!child || child.closed || child.exitCode !== null || child.signalCode != null) {
-      if (!child || child.closed) this.releaseTemporaryProfile();
+    if (!child || child.closed) {
+      this.releaseTemporaryProfile();
       this.terminatingChild = null;
       return;
     }
+    const requestedAt = performance.now();
+    this.childExitDeadline = requestedAt + exitTimeoutMs;
+    // A close notice can precede the supervisor's exit. The next service
+    // cannot start until the previous worker has actually released its slot.
+    const running = () => child.exitCode === null && child.signalCode == null;
     await new Promise<void>((resolve, reject) => {
       const exited = () => {
         clearTimeout(escalate);
         clearTimeout(deadline);
+        console.log(`[DSH Host] Child exit confirmed in ${Math.round(performance.now() - requestedAt)}ms`);
         resolve();
       };
       const escalate = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode == null) child.kill('SIGKILL');
+        if (running()) child.kill('SIGKILL');
       }, 5_000);
       const deadline = setTimeout(() => {
         child.off('exit', exited);
+        console.warn('[DshHostManager] Service exit unconfirmed', {
+          pid: child.pid, exitTimeoutMs, exitCode: child.exitCode, signal: child.signalCode,
+        });
         reject(new Error('Could not confirm the previous DSH host exited'));
-      }, 10_000);
+      }, exitTimeoutMs);
       child.once('exit', exited);
-      child.kill('SIGTERM');
+      if (running()) child.kill('SIGTERM');
+    }).finally(() => {
+      this.childExitDeadline = 0;
+      this.terminatingChild = null;
     });
-    this.terminatingChild = null;
   }
 
   // ── Authenticated Local Callback Bridge ────────────────────────────────────
 
   private async ensureBridgeServer(): Promise<void> {
-    if (this.bridgeServer && this.bridgeUrl) return;
-    const server = http.createServer((req, res) => {
-      void this.handleBridgeRequest(req, res);
-    });
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', reject);
-        const addr = server.address();
-        if (!addr || typeof addr === 'string') {
-          reject(new Error('Failed to bind DSH local callback bridge'));
-          return;
-        }
-        this.bridgeServer = server;
-        this.bridgeUrl = `http://127.0.0.1:${addr.port}`;
-        resolve();
-      });
-    });
+    if (this.hostIpcSocketPath && this.bridgeUrl) return;
+    if (this.options.hostIpcServer) {
+      this.options.hostIpcServer.registerRoute(
+        DshHostIpcRoutePrefix.DshBridge,
+        (req, res) => this.handleBridgeRequest(req, res),
+      );
+      const endpoint = await this.options.hostIpcServer.start();
+      this.hostIpcSocketPath = endpoint.socketPath;
+      this.bridgeSecret = endpoint.secret;
+      this.bridgeUrl = endpoint.origin;
+      return;
+    }
+    const owned = new LobsterHostIpcServer({ secret: this.bridgeSecret });
+    owned.registerRoute(
+      DshHostIpcRoutePrefix.DshBridge,
+      (req, res) => this.handleBridgeRequest(req, res),
+    );
+    const endpoint = await owned.start();
+    this.ownedHostIpcServer = owned;
+    this.hostIpcSocketPath = endpoint.socketPath;
+    this.bridgeSecret = endpoint.secret;
+    this.bridgeUrl = endpoint.origin;
   }
 
   private async stopBridgeServer(): Promise<void> {
-    const server = this.bridgeServer;
-    this.bridgeServer = null;
+    this.hostIpcSocketPath = '';
     this.bridgeUrl = '';
-    if (!server) return;
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      server.closeAllConnections?.();
-    });
+    if (this.options.hostIpcServer) {
+      this.options.hostIpcServer.unregisterRoute(DshHostIpcRoutePrefix.DshBridge);
+    }
+    const owned = this.ownedHostIpcServer;
+    this.ownedHostIpcServer = null;
+    if (owned) {
+      await owned.stop();
+    }
   }
 
   private isAuthorizedBridgeRequest(req: http.IncomingMessage): boolean {
@@ -1808,9 +2064,24 @@ export class DshHostManager extends EventEmitter {
 
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     try {
-      if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute' || pathname === '/dsh-bridge/approval-evaluate')) {
+      if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute'
+        || pathname === '/dsh-bridge/approval-evaluate'
+        || pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH)) {
         if (!this.remoteToolGuard || !body.coworkSessionId || !body.agentId) throw new Error('Remote tool authorization unavailable');
         this.remoteToolGuard(String(body.coworkSessionId), body.remoteRequestId, String(body.agentId), typeof body.sessionId === 'string' ? body.sessionId : undefined);
+      }
+      if (pathname === '/dsh-bridge/tool-cancel') {
+        const invocation = body.invocation;
+        if (typeof invocation !== 'string' || !invocation || invocation.length > 64) throw new Error('Invalid invocation');
+        const active = this.bridgeCalls.get(invocation);
+        if (active) active.abort();
+        else {
+          // Cancellation can beat a large request body on another connection.
+          this.cancelledCalls.add(invocation);
+          setTimeout(() => this.cancelledCalls.delete(invocation), 60_000).unref();
+        }
+        res.end(JSON.stringify({ ok: true }));
+        return;
       }
       if (pathname === '/dsh-bridge/tool-execute') {
         if (typeof body?.toolName !== 'string' || !body.toolName.trim()) {
@@ -1837,6 +2108,11 @@ export class DshHostManager extends EventEmitter {
           return;
         }
         const controller = new AbortController();
+        const invocation = typeof body.invocation === 'string' ? body.invocation : undefined;
+        if (invocation) {
+          if (this.cancelledCalls.delete(invocation) || this.bridgeCalls.has(invocation)) throw new Error('Inactive invocation');
+          this.bridgeCalls.set(invocation, controller);
+        }
         const onDisconnect = () => controller.abort();
         res.once('close', onDisconnect);
         // A desktop approval or a media render can outlast fetch's five-minute
@@ -1854,6 +2130,7 @@ export class DshHostManager extends EventEmitter {
           }
         } finally {
           clearInterval(keepalive);
+          if (invocation) this.bridgeCalls.delete(invocation);
           res.off('close', onDisconnect);
         }
         return;
@@ -1915,6 +2192,7 @@ export class DshHostManager extends EventEmitter {
           sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
           agentId: typeof body.agentId === 'string' && body.agentId ? body.agentId : 'main',
           coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,
+          effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
           executionMode: typeof body.executionMode === 'string' ? body.executionMode : undefined,
           permissionPreset,
         });
@@ -1967,6 +2245,36 @@ export class DshHostManager extends EventEmitter {
         this.lastSubagentBindings.set(childSessionId, binding);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH) {
+        if (!this.deliveryWitnessHandler) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, skipped: true }));
+          return;
+        }
+        const rawPaths = Array.isArray(body.paths) ? body.paths : [];
+        const paths: DshBridgeDeliveryWitnessPathEntry[] = [];
+        for (const item of rawPaths.slice(0, 16)) {
+          if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).filePath === 'string') {
+            paths.push({
+              filePath: String((item as Record<string, unknown>).filePath),
+              existedBefore: (item as Record<string, unknown>).existedBefore === true,
+            });
+          }
+        }
+        const result = await this.deliveryWitnessHandler({
+          remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
+          coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+          agentId: typeof body.agentId === 'string' && body.agentId ? body.agentId : 'main',
+          callId: typeof body.callId === 'string' ? body.callId : undefined,
+          toolName: typeof body.toolName === 'string' ? body.toolName : '',
+          paths,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result ?? { ok: true }));
         return;
       }
 

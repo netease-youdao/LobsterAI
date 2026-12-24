@@ -188,12 +188,17 @@ describe('sessionTelemetry', () => {
       showTelemetry: true,
       telemetryDensity: SessionTelemetryDensity.Detailed,
     });
-    expect(resolveCenteredFooterLayout(580, true)).toEqual({
+    expect(resolveCenteredFooterLayout(620, true)).toEqual({
       mode: CenteredFooterLayoutMode.Detailed,
       showTelemetry: true,
       telemetryDensity: SessionTelemetryDensity.Detailed,
     });
-    expect(resolveCenteredFooterLayout(432, true)).toEqual({
+    expect(resolveCenteredFooterLayout(580, true)).toEqual({
+      mode: CenteredFooterLayoutMode.Full,
+      showTelemetry: true,
+      telemetryDensity: SessionTelemetryDensity.Full,
+    });
+    expect(resolveCenteredFooterLayout(440, true)).toEqual({
       mode: CenteredFooterLayoutMode.Full,
       showTelemetry: true,
       telemetryDensity: SessionTelemetryDensity.Full,

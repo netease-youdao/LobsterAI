@@ -110,9 +110,10 @@ if (parentPort) {
 }
 
 // Retain worker-thread entry compatibility for existing packaged-worker diagnostics.
-// Production uses one bounded IPC job in an independently terminable child process.
+// Production runs bounded IPC jobs in an independently terminable child process
+// that may be briefly reused across consecutive snapshot operations and SIGKILLed on idle/error.
 if (!parentPort && process.send) {
-  process.once('message', (request: { type?: string; jobId?: string; input?: unknown }) => {
+  process.on('message', (request: { type?: string; jobId?: string; input?: unknown }) => {
     if (request.type !== 'remote.history.job' || typeof request.jobId !== 'string' || !/^[a-f0-9-]{36}$/u.test(request.jobId)) {
       process.disconnect(); return;
     }

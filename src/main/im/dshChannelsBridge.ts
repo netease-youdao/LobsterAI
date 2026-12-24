@@ -6,6 +6,7 @@
 import {
   DSH_CHANNELS_ROUTE_PATH,
   DshChannelsAction,
+  DshHostPhase,
   RETAINED_IM_PLATFORM_LIST,
   RetainedImPlatform,
 } from '../../shared/dshEngine/hostConstants';
@@ -102,20 +103,65 @@ export function filterRetainedChannelInstances(
   return { retained, skippedRetiredPlatforms };
 }
 
+const DEFAULT_READY_WAIT_TIMEOUT_MS = 10_000;
+const READY_EVENTS = ['phaseChange', 'connectionChange'] as const;
+
+type DshChannelsHostManagerPort = Pick<DshHostManager, 'isReady' | 'getClient' | 'getStatus'> &
+  Partial<Pick<DshHostManager, 'hasLiveHost' | 'isStopping'>> & {
+  on?: (event: typeof READY_EVENTS[number], listener: () => void) => unknown;
+  off?: (event: typeof READY_EVENTS[number], listener: () => void) => unknown;
+};
+
 export class DshChannelsBridge {
-  private readonly hostManager: Pick<DshHostManager, 'isReady' | 'getClient' | 'getStatus'>;
+  private readonly hostManager: DshChannelsHostManagerPort;
   private readonly requester: DshHttpRequester;
+  private readonly hasCustomRequester: boolean;
+  private readonly readyWaitTimeoutMs: number;
 
   constructor(options: {
-    hostManager: Pick<DshHostManager, 'isReady' | 'getClient' | 'getStatus'>;
+    hostManager: DshChannelsHostManagerPort;
     requester?: DshHttpRequester;
+    readyWaitTimeoutMs?: number;
   }) {
     this.hostManager = options.hostManager;
     this.requester = options.requester ?? defaultHttpRequester;
+    this.hasCustomRequester = Boolean(options.requester);
+    this.readyWaitTimeoutMs = options.readyWaitTimeoutMs ?? DEFAULT_READY_WAIT_TIMEOUT_MS;
   }
 
   isReady(): boolean {
     return this.hostManager.isReady();
+  }
+
+  private canWaitForHost(): boolean {
+    if (this.hostManager.isStopping?.()) return false;
+    const phase = this.hostManager.getStatus?.()?.phase;
+    // A 401 renews the peer and reopens the mux without changing the host phase.
+    return phase === DshHostPhase.Starting || phase === DshHostPhase.Restarting
+      || (phase === DshHostPhase.Ready && this.hostManager.hasLiveHost?.() !== false);
+  }
+
+  private async waitUntilReady(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || !this.canWaitForHost() || !this.hostManager.on || !this.hostManager.off) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        for (const event of READY_EVENTS) this.hostManager.off?.(event, onChange);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const onChange = () => {
+        if (this.hostManager.isReady() || !this.canWaitForHost()) finish();
+      };
+      const timer = setTimeout(finish, this.readyWaitTimeoutMs);
+      timer.unref?.();
+      for (const event of READY_EVENTS) this.hostManager.on?.(event, onChange);
+      signal?.addEventListener('abort', finish, { once: true });
+      onChange();
+    });
   }
 
   async callChannels<TResult = Record<string, unknown>>(
@@ -123,25 +169,29 @@ export class DshChannelsBridge {
     payload?: unknown,
     signal?: AbortSignal,
   ): Promise<TResult> {
+    if (action !== DshChannelsAction.Shutdown && !this.hostManager.isReady()) {
+      await this.waitUntilReady(signal);
+    }
+    signal?.throwIfAborted();
     if (!this.hostManager.isReady()) {
       throw new Error('DSH host is not ready for IM channels operation');
     }
     const client = this.hostManager.getClient();
-    const origin = client.getOrigin();
-    // Reuse DSH's authenticated session cookie via a thin call on /api/lobsterai/channels.
-    // DshTypertClient stores cookie privately, so we expose a helper call on client or use
-    // authenticated fetch; fall back cleanly if using a custom requester in tests.
-    const rawCookie = (client as unknown as { cookieHeader?: string }).cookieHeader ?? '';
-    const res = await this.requester(`${origin}${DSH_CHANNELS_ROUTE_PATH}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        ...(rawCookie ? { cookie: rawCookie } : {}),
-      },
-      body: JSON.stringify({ action, payload }),
-      signal,
-    });
+    const body = JSON.stringify({ action, payload });
+    const res = !this.hasCustomRequester && typeof client.postAuthenticatedRoute === 'function'
+      ? await client.postAuthenticatedRoute(DSH_CHANNELS_ROUTE_PATH, body, signal)
+      : await this.requester(`${client.getOrigin()}${DSH_CHANNELS_ROUTE_PATH}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+            ...((client as unknown as { cookieHeader?: string }).cookieHeader
+              ? { cookie: (client as unknown as { cookieHeader?: string }).cookieHeader as string }
+              : {}),
+          },
+          body,
+          signal,
+        });
     let parsed: { ok?: boolean; result?: TResult; error?: string } | null = null;
     try {
       parsed = JSON.parse(res.body) as { ok?: boolean; result?: TResult; error?: string };
@@ -152,6 +202,11 @@ export class DshChannelsBridge {
       throw new Error(parsed?.error || `DSH channels "${action}" failed with HTTP ${res.status}`);
     }
     return parsed.result as TResult;
+  }
+
+  async shutdown(timeoutMs = 2_000): Promise<void> {
+    if (!this.hostManager.isReady()) return;
+    await this.callChannels(DshChannelsAction.Shutdown, undefined, AbortSignal.timeout(timeoutMs));
   }
 
   async listStatus(): Promise<{ supportedPlatforms: RetainedImPlatform[]; statuses: DshChannelStatusItem[] }> {

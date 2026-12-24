@@ -269,8 +269,8 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     const footerStart = html.indexOf('data-session-footer-row="true"');
     expect(footerStart).toBeGreaterThan(-1);
     const footerHtml = html.slice(footerStart);
-    expect(footerHtml).toContain('mt-1.5 flex min-h-4 items-center justify-center px-4');
-    expect(footerHtml).toContain(`text-[11px] leading-4 text-muted opacity-85">${disclaimer}</span>`);
+    expect(footerHtml).toContain('mt-1.5 flex min-h-[22px] items-center justify-center px-4');
+    expect(footerHtml).toContain(`text-[length:var(--lobster-text-sidebarMeta)] leading-5 text-secondary/85">${disclaimer}</span>`);
     expect(footerHtml).not.toContain('ai-toolbox');
     expect(footerHtml).not.toContain('网站开发');
     expect(footerHtml).not.toContain('data-session-telemetry-bar="true"');
@@ -374,8 +374,11 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     expect(composerHtml).toContain('24%');
     expect(footerHtml).toContain(disclaimer);
     expect(footerHtml).toContain('data-session-footer-divider="true"');
-    expect(footerHtml).toContain('2 轮 107 步 · 300 tok/s');
-    expect(footerHtml).toContain('14M tok · 缓存命中 99%');
+    expect(footerHtml).toContain('data-telemetry-separator="true"');
+    expect(footerHtml).toContain('<span>2 轮 107 步</span>');
+    expect(footerHtml).toContain('<span>300 tok/s</span>');
+    expect(footerHtml).toContain('<span>14M tok</span>');
+    expect(footerHtml).toContain('<span>缓存命中 99%</span>');
     expect(footerHtml).not.toContain('data-telemetry-metric="context"');
   });
 });

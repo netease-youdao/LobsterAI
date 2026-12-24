@@ -19,6 +19,7 @@ import {
   resolveCompanionContextActions,
 } from '../../../shared/desktopCompanion/contextActions';
 import { buildSelectionTaskPrompt } from '../../../shared/desktopCompanion/selectionTaskContext';
+import { agentService } from '../../services/agent';
 import { authService } from '../../services/auth';
 import { coworkService } from '../../services/cowork';
 import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
@@ -32,7 +33,8 @@ import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import CoworkPromptInput, { type CoworkPromptInputRef } from '../cowork/CoworkPromptInput';
 import { buildCoworkStartPlan, COWORK_START_BLOCK_MESSAGE_KEYS, resolveCoworkStartBlock } from '../cowork/coworkStartRequest';
 import { useHomeStartContext } from '../cowork/useHomeStartContext';
-import Toast, { type ToastEventDetail } from '../Toast';
+import { type ToastEventDetail, ToastStack } from '../Toast';
+import { useToastQueue } from '../useToastQueue';
 import { beginCompanionTask, companionPreflightFailure } from './analytics';
 import { bootstrapCompanionComposer, refreshCompanionComposer } from './companionComposerBootstrap';
 import CompanionContextBar from './CompanionContextBar';
@@ -44,8 +46,6 @@ import { useMeasuredSurface } from './useMeasuredSurface';
 const t = (key: string) => i18nService.t(key);
 /** The composer here starts new tasks, so it shares the home page's draft key. */
 const HOME_DRAFT_KEY = '__home__';
-const TOAST_MS = 2_200;
-const ACTION_TOAST_MS = 6_000;
 
 function isComposerRoom(target: Element | null): boolean {
   return !target || target === document.documentElement || target === document.body
@@ -73,8 +73,13 @@ export default function CompanionComposer() {
   const dispatch = useDispatch();
   const [ready, setReady] = useState(false);
   const { state: companion } = useDesktopCompanionState();
-  const [toast, setToast] = useState<ToastEventDetail | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout>>();
+  const {
+    toasts,
+    showToast,
+    dismissToast,
+    pauseToast,
+    resumeToast,
+  } = useToastQueue();
   const cardRef = useRef<HTMLDivElement>(null);
   const motionRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<CoworkPromptInputRef>(null);
@@ -82,6 +87,8 @@ export default function CompanionComposer() {
   const runningContextActionRef = useRef(false);
   const passThroughRef = useRef<boolean | null>(null);
   const start = useHomeStartContext();
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const loadedAccountGenerationRef = useRef<number | null>(null);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -96,17 +103,14 @@ export default function CompanionComposer() {
   useMeasuredSurface(cardRef, visible);
   const playExit = useComposerMotion(motionRef, ready && visible, placement, companion?.panelOpenRevision ?? 0);
 
-  const showToast = useCallback((value: string | ToastEventDetail) => {
-    const detail = typeof value === 'string' ? { message: value } : value;
-    if (!detail.message) return;
-    setToast(detail);
-    clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), detail.actionLabel && detail.onAction ? ACTION_TOAST_MS : TOAST_MS);
-  }, []);
-
   useEffect(() => {
     let active = true;
     void bootstrapCompanionComposer()
+      .then(generation => {
+        if (active && (loadedAccountGenerationRef.current === null || generation > loadedAccountGenerationRef.current)) {
+          loadedAccountGenerationRef.current = generation;
+        }
+      })
       .catch(error => console.error('[CompanionComposer] failed to load the composer state', error))
       .finally(() => { if (active) setReady(true); });
     const onToast = (event: Event) => showToast((event as CustomEvent<string | ToastEventDetail>).detail);
@@ -118,7 +122,6 @@ export default function CompanionComposer() {
       active = false;
       window.removeEventListener('app:showToast', onToast);
       stops.forEach(stop => stop());
-      clearTimeout(toastTimer.current);
     };
   }, [api, showToast]);
 
@@ -128,12 +131,27 @@ export default function CompanionComposer() {
     if (visible && !wasVisible.current) {
       passThroughRef.current = null;
       if (ready) {
-        void refreshCompanionComposer().catch(error => console.error('[CompanionComposer] failed to refresh settings', error));
+        void refreshCompanionComposer()
+          .then(generation => {
+            if (loadedAccountGenerationRef.current === null || generation > loadedAccountGenerationRef.current) {
+              loadedAccountGenerationRef.current = generation;
+            }
+          })
+          .catch(error => console.error('[CompanionComposer] failed to refresh settings', error));
         inputRef.current?.focus();
       }
     }
     wasVisible.current = visible;
   }, [ready, visible]);
+
+  // `accountSessionBoundary` resets `state.agent.agents` whenever the account
+  // generation advances (e.g. cold auth restore without a cached snapshot or a
+  // session switch). Reload agents once ready, matching the main window.
+  useEffect(() => {
+    if (!ready || loadedAccountGenerationRef.current === accountGeneration) return;
+    loadedAccountGenerationRef.current = accountGeneration;
+    void agentService.loadAgents().catch(error => console.error('[CompanionComposer] failed to reload agents after account change', error));
+  }, [accountGeneration, ready]);
   useEffect(() => { if (ready && visible) inputRef.current?.focus(); }, [ready, visible]);
 
   // A hint or a drop on the orb hands over a prompt or files; take them, then clear the hand-off.
@@ -407,16 +425,14 @@ export default function CompanionComposer() {
             onGoalCommand={command => submit(command)}
           />
         </div>
-        {toast && (
-          <Toast
-            contained
-            message={toast.message}
-            actionLabel={toast.actionLabel}
-            onAction={toast.onAction}
-            closeLabel={t('close')}
-            onClose={() => setToast(null)}
-          />
-        )}
+        <ToastStack
+          contained
+          toasts={toasts}
+          closeLabel={t('close')}
+          onDismiss={dismissToast}
+          onPause={pauseToast}
+          onResume={resumeToast}
+        />
       </div>
     </div>
   );

@@ -12,5 +12,6 @@ export function historyChildOptions(guardPath: string, memoryMb: number): ForkOp
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     execArgv: [`--max-old-space-size=${memoryMb}`, '--require', guardPath],
     stdio: ['ignore', 'ignore', 'ignore', 'ipc', 'overlapped'], serialization: 'json',
+    windowsHide: true,
   };
 }

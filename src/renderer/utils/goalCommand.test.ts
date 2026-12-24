@@ -48,7 +48,7 @@ describe('applyOptimisticGoalCommand', () => {
     expect(applyOptimisticGoalCommand('/goal clear', null, 'session-1', 1000)).toBeNull();
   });
 
-  test('supports done alias and ignores status command', () => {
+  test('treats non-DSH done/complete/block tokens as objective text and ignores status', () => {
     const currentGoal: CoworkGoal = {
       id: 'goal-1',
       objective: 'Ship',
@@ -58,10 +58,19 @@ describe('applyOptimisticGoalCommand', () => {
       tokensUsed: 42,
     };
     expect(applyOptimisticGoalCommand('/goal done', currentGoal, 'session-1', 2000)).toMatchObject({
-      status: CoworkGoalStatus.Complete,
-      completedAt: 2000,
+      status: CoworkGoalStatus.Active,
+      objective: 'done',
+    });
+    expect(applyOptimisticGoalCommand('/goal complete', null, 'session-1', 2000)).toMatchObject({
+      status: CoworkGoalStatus.Active,
+      objective: 'complete',
+    });
+    expect(applyOptimisticGoalCommand('/goal blocked', currentGoal, 'session-1', 2000)).toMatchObject({
+      status: CoworkGoalStatus.Active,
+      objective: 'blocked',
     });
     expect(applyOptimisticGoalCommand('/goal status', currentGoal, 'session-1', 3000)).toBeUndefined();
+    expect(applyOptimisticGoalCommand('/goal', currentGoal, 'session-1', 3000)).toBeUndefined();
   });
 
   test('ignores non-goal commands', () => {

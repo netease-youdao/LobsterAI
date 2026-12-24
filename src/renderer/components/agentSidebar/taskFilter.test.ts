@@ -1,8 +1,10 @@
+import { SubagentRunStatusValue } from '@shared/cowork/constants';
 import { describe, expect, test } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
 import { CoworkSessionStatusValue, type CoworkSessionSummary } from '../../types/cowork';
 import {
+  buildDelegatedRunFilter,
   buildSidebarTaskFilterQuery,
   computeSidebarTaskStatusCounts,
   DEFAULT_SIDEBAR_TASK_FILTER,
@@ -74,7 +76,47 @@ describe('getSidebarTaskFilterUpdatedSince', () => {
   });
 });
 
+describe('buildDelegatedRunFilter', () => {
+  test('uses local midnight for date filters and combines the selected run status', () => {
+    const today = filterOf(SidebarTaskStatusFilter.All, SidebarTaskTimeFilter.Today);
+    const updatedSince = new Date(2026, 10, 10).getTime();
+    expect(buildDelegatedRunFilter(today, NOW)).toEqual({ updatedSince });
+    expect(buildDelegatedRunFilter({ ...today, showScheduled: false, status: SidebarTaskStatusFilter.Running }, NOW))
+      .toEqual({ updatedSince, status: SubagentRunStatusValue.Running });
+    expect(buildDelegatedRunFilter(filterOf(SidebarTaskStatusFilter.Error), NOW))
+      .toMatchObject({ status: SubagentRunStatusValue.Error });
+  });
+
+  test('skips hidden delegations, inactive filters and session-only attention states', () => {
+    const today = filterOf(SidebarTaskStatusFilter.All, SidebarTaskTimeFilter.Today);
+    expect(buildDelegatedRunFilter({ ...today, showDelegated: false }, NOW)).toBeNull();
+    expect(buildDelegatedRunFilter(DEFAULT_SIDEBAR_TASK_FILTER, NOW)).toBeNull();
+    expect(buildDelegatedRunFilter({ ...today, status: SidebarTaskStatusFilter.PendingPermission }, NOW)).toBeNull();
+    expect(buildDelegatedRunFilter({ ...today, status: SidebarTaskStatusFilter.CompletedUnread }, NOW)).toBeNull();
+  });
+});
+
 describe('buildSidebarTaskFilterQuery', () => {
+  test('applies the same scheduled scope to pagination, runtime updates and status changes', () => {
+    const filter = filterOf(SidebarTaskStatusFilter.Running, SidebarTaskTimeFilter.Last7Days);
+    const hiddenFilter: SidebarTaskFilter = { ...filter, showScheduled: false };
+    const running = { ...makeSession('job', CoworkSessionStatusValue.Running, NOW), scheduledTaskId: 'daily' };
+    const finished = { ...running, status: CoworkSessionStatusValue.Completed };
+    expect(buildSidebarTaskFilterQuery(filter, emptyRuntime, NOW)).toMatchObject({
+      statuses: [CoworkSessionStatusValue.Running], updatedSince: expect.any(Number),
+    });
+    expect(buildSidebarTaskFilterQuery(filter, emptyRuntime, NOW)?.showScheduled).toBeUndefined();
+    expect(buildSidebarTaskFilterQuery(hiddenFilter, emptyRuntime, NOW)).toMatchObject({
+      showScheduled: false, statuses: [CoworkSessionStatusValue.Running], updatedSince: expect.any(Number),
+    });
+    expect(reconcileSidebarTaskFilterResults([running], [], filter, emptyRuntime, NOW)).toEqual([running]);
+    expect(reconcileSidebarTaskFilterResults([running], [finished], filter, emptyRuntime, NOW)).toEqual([]);
+    expect(reconcileSidebarTaskFilterResults([running], [finished],
+      { ...filter, status: SidebarTaskStatusFilter.All }, emptyRuntime, NOW)).toEqual([finished]);
+    expect(reconcileSidebarTaskFilterResults([running], [], DEFAULT_SIDEBAR_TASK_FILTER, emptyRuntime, NOW)).toEqual([running]);
+    expect(reconcileSidebarTaskFilterResults([running], [], { ...DEFAULT_SIDEBAR_TASK_FILTER, showScheduled: false }, emptyRuntime, NOW)).toEqual([]);
+  });
+
   test('maps stored statuses to a status condition', () => {
     expect(buildSidebarTaskFilterQuery(filterOf(SidebarTaskStatusFilter.Running), emptyRuntime, NOW))
       .toEqual({ statuses: [CoworkSessionStatusValue.Running] });

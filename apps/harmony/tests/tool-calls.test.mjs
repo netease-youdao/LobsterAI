@@ -72,6 +72,17 @@ test('input attachments remain in transcript order and outside the generated fil
   assert.ok(rows.every(row => !row.artifacts));
 });
 
+test('tool previews stay out of the reply when structured output is missing', () => {
+  const tool = { ...message('output', []), contentState:'desktop_only', preview:'<path>filler.txt</path>' };
+  const rows = timelineParts([
+    message('read', [input]), tool, { ...tool, messageId:'empty', contentState:'complete' },
+    { messageId:'answer', role:'assistant', contentState:'desktop_only', preview:'Final answer' }
+  ], []);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].call.input, input);
+  assert.equal(rows[1].plainText, 'Final answer');
+});
+
 test('desktop-only replies, incomplete projections and streaming placeholders follow Android display precedence', () => {
   const row = extra => timelineParts([{messageId:'a',role:'assistant',...extra}],[])[0];
   assert.equal(row({contentState:'desktop_only',blocks:[input],text:'摘要'}).plainText,'摘要');
@@ -174,4 +185,84 @@ test('timeline localizes generated labels while preserving a preview and operato
   assert.equal(rows[1].plainText,'暂无可显示的内容');
   assert.equal(rows[1].desktopHint,'[完整内容请在电脑查看]');
   assert.deepEqual(rows.slice(2).map(row=>row.notice),['[上下文已整理]','上下文已整理']);
+});
+
+const thought = text => ({type:'thinking',text});
+const invoke = (toolCallId,toolName,text='') => ({type:'tool_input',toolCallId,toolName,text});
+const finalAnswer = {role:'assistant',messageId:'final',runId:'r',blocks:[{type:'text',text:'done'}]};
+
+test('completed steps pair across pages and keep both disclosures open when earlier activity arrives',()=>{
+  const current = [
+    message('a',[thought('plan'),invoke('one','bash'),thought('check')]),
+    {...message('b',[output]),text:output.text},
+    message('c',[invoke('read','read_file'),invoke('wait','process','{"action":"poll"}')]),
+    finalAnswer
+  ];
+  const closed = timelineParts(current,[],[]);
+  assert.equal(closed.length,2);
+  assert.equal(closed[1].footerSource,3);
+  const process = closed[0].key;
+  const summary = timelineParts(current,[],[process]);
+  assert.equal(summary[1].activityTitle,'运行了 1 个命令、读取了 1 个文件');
+  const group = summary[1].key;
+  const previous = message('previous',[invoke('search','web_search')]);
+  const open = timelineParts([previous,...current],[],[process,group]);
+  assert.equal(open[1].activityTitle,'运行了 1 个命令、读取了 1 个文件、调用了 1 次工具');
+  assert.deepEqual(open.slice(2,-1).map(row=>row.thought ?? row.call.input.toolCallId),
+    ['search','plan','one','check','read','wait']);
+  assert.equal(open[4].call.output,output);
+  assert.equal(open.at(-1).footerSource,4);
+  assert.deepEqual(timelineParts(current,[],[group]),closed);
+});
+
+test('thoughts, a single tool and separate sections do not get a second disclosure',()=>{
+  for (const blocks of [[thought('a'),thought('b')],[thought('a'),input,output],
+    [input,{type:'text',text:'progress'},invoke('two','read')]]) {
+    const source=[message('t',blocks),finalAnswer];
+    const [process]=timelineParts(source,[],[]);
+    const open=timelineParts(source,[],[process.key]);
+    assert.ok(open.every(row=>!row.activityTitle));
+    assert.equal(open.length,blocks.filter(b=>b!==output).length+2);
+  }
+});
+
+test('failed edits are marked and successful edits to a single file count once',()=>{
+  const calls=['a','b','c','d'].map(id=>invoke(id,'Edit','{"path":"src/app.ts"}'));
+  const rows=timelineParts([message('m',calls)],[
+    {toolCallId:'c',status:'failed'},{toolCallId:'d',status:'running'}
+  ],[]);
+  assert.equal(rows[0].activityError,true);
+  assert.equal(rows[0].activityTitle,'已修改 1 个文件、有 1 次修改失败、有文件修改未完成');
+});
+
+test('live activity keeps approvals and five recent calls with their preceding thoughts',()=>{
+  const blocks=[invoke('approval','bash'),invoke('early','read'),thought('first'),thought('second'),
+    ...Array.from({length:5},(_,i)=>invoke(String(i),'exec')),invoke('plan','update_plan'),thought('next')];
+  const source=[{...message('m',blocks,'streaming'),role:'assistant',runId:'r'}];
+  const project=expanded=>timelineParts(source,[{toolCallId:'approval',status:'waiting_user'}],
+    expanded,undefined,{id:'r',status:'running'});
+  const recent=project([]);
+  assert.equal(recent[0].activityTitle,'显示更早的 1 步');
+  assert.deepEqual(recent.slice(1).map(row=>row.thought ?? row.call.input.toolCallId),
+    ['approval','first','second','0','1','2','3','4','next']);
+  assert.deepEqual(recent.filter(r=>r.thinkingLive).map(r=>r.thought),['next']);
+  const open=project([recent[0].key]);
+  assert.equal(open[0].activityTitle,'收起更早的 1 步');
+  assert.equal(open[2].call.input.toolCallId,'early');
+});
+
+test('terminal run overrides stale streaming, keeps answer footer and folds steps before failure notice',()=>{
+  const source=[{...message('a',[thought('plan'),input],'streaming'),role:'assistant',runId:'r'}];
+  const done=timelineParts([...source,finalAnswer],[],[],undefined,{id:'r',status:'succeeded'});
+  assert.equal(done[0].processTitle,'执行过程');
+  assert.equal(done[1].footerSource,1);
+  const failed=timelineParts(source,[],[],undefined,{id:'r',status:'failed'},'zh-Hans',true);
+  assert.equal(failed.length,1);
+  assert.equal(failed[0].processTitle,'执行过程');
+});
+
+test('multi-query search previews use the same compact label as a single search',()=>{
+  const label=queries=>callTitle({input:invoke('search','web_search',JSON.stringify({queries})),active:false});
+  assert.equal(label(['  Notion   AI ',null,'','飞书']),'搜索了「Notion AI / 飞书」');
+  assert.equal(label(['x'.repeat(41)]),'搜索了「'+'x'.repeat(37)+'...」');
 });

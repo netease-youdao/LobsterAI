@@ -1,6 +1,149 @@
 import XCTest
 
 final class SyncStateUITests: XCTestCase {
+    func testNewTaskDesktopPermission() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--home-banner", "--permissions", "--desktop-read-only", "--permission-reset", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let button = app.buttons["home.permission"]
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        XCTAssertEqual(button.value as? String, "仅可查看")
+        capture(app, name: "desktop-read-only")
+        button.tap()
+        let write = app.buttons["permission.workspace-write"]
+        XCTAssertTrue(write.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts["跟随桌面"].exists)
+        XCTAssertTrue(app.buttons["permission.read-only"].isSelected)
+        capture(app, name: "desktop-read-only-options")
+        write.tap()
+        XCTAssertTrue(button.waitForExistence(timeout: 4))
+        XCTAssertEqual(button.value as? String, "工作区内修改")
+        app.buttons["review.newTask"].tap()
+        XCTAssertEqual(button.value as? String, "仅可查看")
+    }
+
+    func testNewTaskPermission() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--home-banner", "--permissions", "--permission-delayed", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let button = app.buttons["home.permission"]
+        let sync = app.buttons["review.syncPermission"]
+        XCTAssertTrue(sync.waitForExistence(timeout: 8))
+        XCTAssertFalse(button.exists)
+        capture(app, name: "before-default-sync")
+        sync.tap()
+        XCTAssertTrue(button.waitForExistence(timeout: 4))
+        XCTAssertEqual(button.value as? String, "仅可查看")
+        capture(app, name: "after-default-sync")
+    }
+
+    func testAppliedPermissionWaitsForSnapshot() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--permissions", "--permission-loading", "--permission-lag", "--body-status=succeeded"]
+        app.launch()
+        let button = app.buttons["conversation.permission"]
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        app.buttons["review.receipt"].tap()
+        XCTAssertFalse(button.isEnabled)
+        XCTAssertEqual(button.value as? String, "正在加载")
+        app.buttons["review.snapshot"].tap()
+        XCTAssertTrue(button.isEnabled)
+        XCTAssertEqual(button.value as? String, "仅可查看")
+    }
+
+    func testPermissionSyncTimeoutOnlyShowsToast() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--permissions", "--permission-loading", "--permission-lag", "--body-status=succeeded"]
+        app.launch()
+        let button = app.buttons["conversation.permission"]
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        app.buttons["review.receipt"].tap()
+        let toast = app.staticTexts["权限同步超时，请刷新会话"]
+        XCTAssertTrue(toast.waitForExistence(timeout: 14))
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(button.isEnabled)
+        XCTAssertEqual(button.value as? String, "工作区内修改")
+        XCTAssertTrue(toast.waitForNonExistence(timeout: 5))
+    }
+
+    func testPermissionLoadingKeepsSlot() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--permissions", "--permission-loading", "--body-status=succeeded", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let button = app.buttons["conversation.permission"]
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        XCTAssertFalse(button.isEnabled)
+        XCTAssertEqual(button.value as? String, "正在加载")
+        XCTAssertEqual(button.frame.width, 40, accuracy: 1)
+        XCTAssertLessThanOrEqual(button.frame.maxX, app.buttons["composer.voiceButton"].frame.minX + 1)
+        capture(app, name: "permission-loading")
+    }
+
+    func testPermissionConfirmation() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--permissions", "--body-status=succeeded", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let chip = app.buttons["conversation.permission"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 8))
+        let voice = app.buttons["composer.voiceButton"]
+        XCTAssertTrue(voice.exists)
+        XCTAssertLessThanOrEqual(chip.frame.maxX, voice.frame.minX + 1)
+        XCTAssertLessThan(voice.frame.maxX, app.frame.maxX)
+        capture(app, name: "permission-toolbar")
+        chip.tap()
+        let full = app.buttons["permission.danger-full-access"]
+        XCTAssertTrue(full.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["permission.read-only"].exists)
+        XCTAssertTrue(app.buttons["permission.workspace-write"].exists)
+        capture(app, name: "permission-options")
+        full.tap()
+        let cancel = app.buttons["permission.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["permission.enable"].exists)
+        capture(app, name: "permission-confirm")
+        cancel.tap()
+        XCTAssertTrue(full.waitForExistence(timeout: 4))
+    }
+
+    func testPermissionCompactAndLegacy() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--compact", "--body-status=succeeded", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let voice = app.buttons["composer.voiceButton"]
+        XCTAssertTrue(voice.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["conversation.permission"].exists)
+        app.terminate()
+        app.launchArguments.append("--permissions")
+        app.launch()
+        let permission = app.buttons["conversation.permission"]
+        XCTAssertTrue(permission.waitForExistence(timeout: 8))
+        XCTAssertTrue(voice.isHittable && permission.isHittable)
+        XCTAssertLessThanOrEqual(permission.frame.maxX, voice.frame.minX + 1)
+        capture(app, name: "compact-toolbar")
+        permission.tap()
+        let active = app.buttons["permission.workspace-write"]
+        XCTAssertTrue(active.waitForExistence(timeout: 4))
+        XCTAssertTrue(active.isSelected)
+        active.tap()
+        XCTAssertTrue(permission.waitForExistence(timeout: 4))
+    }
+
+    func testPermissionDark() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--permissions", "--dark", "--body-status=succeeded", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let chip = app.buttons["conversation.permission"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 8))
+        capture(app, name: "dark-toolbar")
+        chip.tap()
+        let full = app.buttons["permission.danger-full-access"]
+        XCTAssertTrue(full.waitForExistence(timeout: 4))
+        capture(app, name: "dark-options")
+        full.tap()
+        XCTAssertTrue(app.buttons["permission.cancel"].waitForExistence(timeout: 4))
+        capture(app, name: "dark-confirm")
+    }
+
     private let notice = "任务状态暂未更新，请稍后查看。"
 
     func testCloudSharingRefusalRetryAndRememberedChoice() {
@@ -14,6 +157,7 @@ final class SyncStateUITests: XCTestCase {
         app.launch()
         let draft = app.textViews.firstMatch
         XCTAssertTrue(draft.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["conversation.permission"].exists)
         draft.tap()
         draft.typeText("Hello LobsterAI")
         app.buttons["发送"].tap()
@@ -287,13 +431,32 @@ final class SyncStateUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--home-banner", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
-        XCTAssertTrue(app.buttons["home.dailyCheckIn"].waitForExistence(timeout: 10))
+        let banner = app.buttons["home.dailyCheckIn"]
+        let close = app.buttons["home.dailyCheckIn.close"]
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'home.capability.'"))
+        XCTAssertTrue(banner.waitForExistence(timeout: 10))
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let denyNotifications = springboard.buttons["不允许"]
         if denyNotifications.waitForExistence(timeout: 3) { denyNotifications.tap() }
-        XCTAssertTrue(app.staticTexts["为你推荐"].exists)
-        XCTAssertTrue(app.buttons["home.dailyCheckIn"].isHittable)
+        XCTAssertTrue(cards.firstMatch.exists)
+        for card in cards.allElementsBoundByIndex {
+            XCTAssertLessThanOrEqual(card.frame.maxY, banner.frame.minY)
+        }
+        XCTAssertTrue(banner.isHittable)
+        XCTAssertTrue(close.isHittable)
         capture(app, name: "home-warm-banner-composition")
+        close.tap()
+        XCTAssertFalse(banner.exists)
+        XCTAssertFalse(close.exists)
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(banner.exists)
+        XCTAssertFalse(close.exists)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(banner.waitForExistence(timeout: 10))
+        XCTAssertTrue(close.isHittable)
         app.terminate()
     }
 

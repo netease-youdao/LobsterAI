@@ -17,6 +17,7 @@ export interface EditorImport {
   data: IWorkbookData;
   activeSheetId?: string;
   cellCount: number;
+  needsExtensionB: boolean;
   tables: ImportedTable[];
   autoFitRows: Record<string, number[]>;
   hiddenDrawings: number;
@@ -49,6 +50,7 @@ export function editorImport(imported: ImportedWorkbook): EditorImport {
     data: imported.data,
     activeSheetId: imported.activeSheetId,
     cellCount: imported.cellCount,
+    needsExtensionB: imported.needsExtensionB,
     tables: imported.tables,
     autoFitRows: imported.autoFitRows,
     hiddenDrawings: imported.hiddenDrawings,

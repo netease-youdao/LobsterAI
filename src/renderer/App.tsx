@@ -15,6 +15,7 @@ import {
 } from '../shared/appUpdate/constants';
 import { AuthAccessPolicy } from '../shared/auth/constants';
 import { BrowserPasskeyUiEvent } from '../shared/browserWebAccess/passkeys';
+import { getPersistedCoworkSessionId } from '../shared/cowork/constants';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
 import { DesktopCompanionMainPage } from '../shared/desktopCompanion/constants';
 import { ENABLE_EXPERT_PLAZA_UI, ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
@@ -27,9 +28,21 @@ import {
 import type { LibrarySessionRef } from '../shared/library/types';
 import { isCliConnectorId } from '../shared/mcp/cliConnector';
 import { NetworkStatus } from '../shared/network/constants';
-import { ProviderName, ProviderRegistry } from '../shared/providers';
+import {
+  buildThinkingConfigFromLevelMap,
+  type ModelThinkingConfig,
+  type ModelThinkingLevelMap,
+  ProviderName,
+  ProviderRegistry,
+  sanitizeModelThinkingLevelMap,
+} from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
-import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
+import {
+  DEFAULT_SIDEBAR_TASK_FILTER,
+  DelegatedVisibilityKey,
+  ScheduledVisibilityKey,
+  type SidebarTaskFilter,
+} from './components/agentSidebar/taskFilter';
 import { CoworkView } from './components/cowork';
 import {
   CoworkShortcutDirection,
@@ -57,6 +70,7 @@ import { MigrationReportModal } from './components/migration/MigrationReportModa
 import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModal';
 import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
+import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
 import { SettingsTabId } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
@@ -64,10 +78,11 @@ import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/s
 import SkinBackdrop, { SkinBackdropVariant } from './components/skin/SkinBackdrop';
 import SkinPresentationScope from './components/skin/SkinPresentationScope';
 import StartupCreditCampaign from './components/StartupCreditCampaign';
-import Toast, {
+import {
   APP_SHOW_TOAST_EVENT,
-  resolveToastDurationMs,
   type ToastEventDetail,
+  ToastStack,
+  ToastTone,
 } from './components/Toast';
 import AppUpdateBadge from './components/update/AppUpdateBadge';
 import AppUpdateBlockingPanel from './components/update/AppUpdateBlockingPanel';
@@ -83,8 +98,15 @@ import AppUpdateModal from './components/update/AppUpdateModal';
 import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeState';
 import { resolveWhatsNewInfo } from './components/update/appUpdateStageModel';
 import AppUpdateWhatsNewDialog from './components/update/AppUpdateWhatsNewDialog';
+import { useToastQueue } from './components/useToastQueue';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
-import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
+import {
+  defaultConfig,
+  extractProviderHost,
+  getProviderDisplayName,
+  isUnnamedCustomProvider,
+  ShortcutAction,
+} from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
@@ -98,6 +120,7 @@ import {
 } from './services/authGate';
 import { configService } from './services/config';
 import { coworkService } from './services/cowork';
+import { cancelPendingCoworkDeepLink, executeCoworkDeepLink } from './services/coworkDeepLink';
 import {
   DSH_OPEN_EMBEDDED_PLUGIN_EVENT,
   DSH_PLUGINS_CHANGED_EVENT,
@@ -252,10 +275,20 @@ const App: React.FC = () => {
   });
   const [isInitialized, setIsInitialized] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<ToastEventDetail | null>(null);
+  const {
+    toasts,
+    showToast,
+    dismissToast,
+    pauseToast,
+    resumeToast,
+  } = useToastQueue();
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(DEFAULT_SIDEBAR_TASK_FILTER);
+  const [taskFilter, setTaskFilter] = useState<SidebarTaskFilter>(() => ({
+    ...DEFAULT_SIDEBAR_TASK_FILTER,
+    showScheduled: localStorage.getItem(ScheduledVisibilityKey) !== String(false),
+    showDelegated: localStorage.getItem(DelegatedVisibilityKey) !== String(false),
+  }));
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
@@ -282,7 +315,6 @@ const App: React.FC = () => {
     disableUpdate?: boolean;
   } | null>(null);
   const [enterpriseConfigLoaded, setEnterpriseConfigLoaded] = useState(false);
-  const toastTimerRef = useRef<number | null>(null);
   const askAiFocusTimerRef = useRef<number | null>(null);
   const hasInitialized = useRef(false);
   const hasReportedAppStartedRef = useRef(false);
@@ -341,6 +373,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!isInitialized || isAuthGateRestricted || loadedAccountGeneration.current === accountGeneration) return;
     loadedAccountGeneration.current = accountGeneration;
+    void scheduledTaskService.refreshNotices();
     void Promise.all([agentService.loadAgents(), coworkService.loadSessions()]).catch(error => {
       console.warn('[App] Failed to load tasks after account change', error);
     });
@@ -776,9 +809,16 @@ const App: React.FC = () => {
     setMainView(MainView.Cowork);
   }, []);
 
-  const handleShowScheduledTasks = useCallback(() => {
+  useEffect(() => {
+    window.addEventListener(OpenRunConversation, handleShowCowork);
+    return () => window.removeEventListener(OpenRunConversation, handleShowCowork);
+  }, [handleShowCowork]);
+
+  const [runTarget, setRunTarget] = useState<{ generation: number; ids?: string[]; nonce: number }>();
+  const handleShowScheduledTasks = useCallback((ids?: string[]) => {
+    setRunTarget(previous => ({ generation: accountGeneration, ids, nonce: (previous?.nonce ?? 0) + 1 }));
     setMainView(MainView.ScheduledTasks);
-  }, []);
+  }, [accountGeneration]);
 
   const handleShowMcp = useCallback(() => {
     setMainView(MainView.Connectors);
@@ -1023,7 +1063,11 @@ const App: React.FC = () => {
   }, [isSidebarCollapsed, mainView]);
 
   const handleTaskFilterChange = useCallback((nextFilter: SidebarTaskFilter) => {
-    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time) return;
+    if (nextFilter.status === taskFilter.status && nextFilter.time === taskFilter.time
+      && (nextFilter.showScheduled !== false) === (taskFilter.showScheduled !== false)
+      && (nextFilter.showDelegated !== false) === (taskFilter.showDelegated !== false)) return;
+    localStorage.setItem(ScheduledVisibilityKey, String(nextFilter.showScheduled !== false));
+    localStorage.setItem(DelegatedVisibilityKey, String(nextFilter.showDelegated !== false));
     const message = `task filter change requested activeView=${mainView} status=${nextFilter.status} time=${nextFilter.time} platform=${window.electron.platform}`;
     console.debug(`[TaskFilter] ${message}`);
     try {
@@ -1080,6 +1124,7 @@ const App: React.FC = () => {
       if (isAuthGateRestricted) return;
       const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
       if (!target) return;
+      cancelPendingCoworkDeepLink();
       if (target.kind === RemoteControlDeepLink) {
         if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
         return;
@@ -1091,14 +1136,25 @@ const App: React.FC = () => {
         return;
       }
       setShowSettings(false);
-      if (target.view === MainView.Cowork) handleNewChat();
-      else if (target.view === MainView.Experts) handleShowExperts();
+      if (target.view === MainView.Cowork) {
+        if (target.modelId || target.prefillPrompt) {
+          const shouldClearInput = mainView === MainView.Cowork && !currentSessionId;
+          void executeCoworkDeepLink({
+            modelId: target.modelId,
+            prefillPrompt: target.prefillPrompt,
+            shouldClearInput,
+            onOpenCowork: () => setMainView(MainView.Cowork),
+          });
+        } else {
+          handleNewChat();
+        }
+      } else if (target.view === MainView.Experts) handleShowExperts();
       else if (target.view === MainView.Library) handleShowLibrary();
       else setMainView(target.view);
     };
     window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
     return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [accountGeneration, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
+  }, [accountGeneration, currentSessionId, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted, mainView]);
 
   const handleCreateSkillByChat = useCallback(() => {
     dispatch(setDraftPrompt({ sessionId: '__home__', draft: i18nService.t('skillCreatorPrompt') }));
@@ -1115,28 +1171,6 @@ const App: React.FC = () => {
     }));
     setMainView(MainView.Cowork);
   }, [dispatch]);
-
-  const dismissToast = useCallback(() => {
-    if (toastTimerRef.current) {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    setToastMessage(null);
-  }, []);
-
-  const showToast = useCallback((toast: string | ToastEventDetail) => {
-    const detail = typeof toast === 'string' ? { message: toast } : toast;
-    if (!detail.message) return;
-    setToastMessage(detail);
-    if (toastTimerRef.current) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    // Toasts carrying an action button stay longer so the user can reach it.
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastMessage(null);
-      toastTimerRef.current = null;
-    }, resolveToastDurationMs(detail));
-  }, []);
 
   const startUserInitiatedUpdateFlow = useCallback((reason: string) => {
     if (!isUserInitiatedUpdateFlowActiveRef.current) {
@@ -1186,7 +1220,10 @@ const App: React.FC = () => {
           if (notesInfo) {
             setWhatsNewInfo(notesInfo);
           } else {
-            showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+            showToast({
+              message: `${i18nService.t('updateInstalledToast')} v${completed.version}`,
+              tone: ToastTone.Success,
+            });
           }
         }
       } catch (error) {
@@ -1215,12 +1252,20 @@ const App: React.FC = () => {
   const handleShowLogin = useCallback(() => {
     setRemoteControlGeneration(null);
     if (enterpriseConfig?.ui?.login === 'hide') {
-      showToast(i18nService.t('remoteLoginUnavailable'));
+      showToast({
+        message: i18nService.t('remoteLoginUnavailable'),
+        tone: ToastTone.Warning,
+      });
       return;
     }
     const generation = store.getState().auth.accountGeneration;
     const reportFailure = () => {
-      if (generation === store.getState().auth.accountGeneration) showToast(i18nService.t('remoteLoginFailed'));
+      if (generation === store.getState().auth.accountGeneration) {
+        showToast({
+          message: i18nService.t('remoteLoginFailed'),
+          tone: ToastTone.Error,
+        });
+      }
     };
     void authService.login().then(result => { if (!result.success) reportFailure(); }).catch(reportFailure);
   }, [enterpriseConfig, showToast]);
@@ -1286,16 +1331,20 @@ const App: React.FC = () => {
       const installResult = await window.electron.appUpdate.installReady();
       if (!installResult.success) {
         stopUserInitiatedUpdateFlow('install-result-failed');
-        showToast(
-          installResult.error
+        showToast({
+          message: installResult.error
             ? formatAppUpdateError(installResult.error)
             : i18nService.t('updateInstallFailed'),
-        );
+          tone: ToastTone.Error,
+        });
       }
     } catch (error) {
       stopUserInitiatedUpdateFlow('install-ipc-failed');
       console.error('[AppUpdate] failed to install ready update:', error);
-      showToast(i18nService.t('updateInstallFailed'));
+      showToast({
+        message: i18nService.t('updateInstallFailed'),
+        tone: ToastTone.Error,
+      });
     }
   }, [showToast, startUserInitiatedUpdateFlow, stopUserInitiatedUpdateFlow, updateInfo]);
 
@@ -1334,11 +1383,17 @@ const App: React.FC = () => {
       try {
         const result = await window.electron.shell.openExternal(updateInfo.url);
         if (!result.success) {
-          showToast(i18nService.t('updateOpenFailed'));
+          showToast({
+            message: i18nService.t('updateOpenFailed'),
+            tone: ToastTone.Error,
+          });
         }
       } catch (error) {
         console.error('Failed to open update url:', error);
-        showToast(i18nService.t('updateOpenFailed'));
+        showToast({
+          message: i18nService.t('updateOpenFailed'),
+          tone: ToastTone.Error,
+        });
       }
       return;
     }
@@ -1357,13 +1412,19 @@ const App: React.FC = () => {
             `background download did not start state=${retryResult.state.status}`,
             'warn',
           );
-          showToast(i18nService.t('updateDownloadFailed'));
+          showToast({
+            message: i18nService.t('updateDownloadFailed'),
+            tone: ToastTone.Error,
+          });
           return;
         }
         showToast(i18nService.t('updateDownloadStartedToast'));
       } catch (error) {
         console.error('[AppUpdate] failed to start update download:', error);
-        showToast(i18nService.t('updateDownloadFailed'));
+        showToast({
+          message: i18nService.t('updateDownloadFailed'),
+          tone: ToastTone.Error,
+        });
       }
     }
   }, [
@@ -1447,18 +1508,47 @@ const App: React.FC = () => {
     });
 
     if (config.providers) {
-      const allModels: { id: string; name: string; provider?: string; providerKey?: string; openClawProviderId?: string; supportsImage?: boolean }[] = [];
+      const allModels: {
+        id: string;
+        name: string;
+        provider?: string;
+        providerKey?: string;
+        providerHost?: string;
+        isUnnamedCustomProvider?: boolean;
+        openClawProviderId?: string;
+        supportsImage?: boolean;
+        supportsThinking?: boolean;
+        thinkingLevelMap?: ModelThinkingLevelMap;
+        thinkingConfig?: ModelThinkingConfig;
+        contextWindow?: number;
+        maxTokens?: number;
+      }[] = [];
       Object.entries(config.providers).forEach(([providerName, providerConfig]) => {
         if (providerConfig.enabled && providerConfig.models) {
           const openClawProviderId = ProviderRegistry.getOpenClawProviderIdForConfig(providerName, providerConfig);
-          providerConfig.models.forEach((model: { id: string; name: string; supportsImage?: boolean }) => {
+          const providerHost = extractProviderHost(providerConfig.oauthBaseUrl || providerConfig.baseUrl);
+          const unnamedCustomProvider = isUnnamedCustomProvider(providerName, providerConfig);
+          providerConfig.models.forEach((model) => {
+            const thinkingLevelMap = model.supportsThinking
+              ? sanitizeModelThinkingLevelMap(model.thinkingLevelMap)
+              : undefined;
+            const thinkingConfig = thinkingLevelMap
+              ? buildThinkingConfigFromLevelMap(thinkingLevelMap)
+              : undefined;
             allModels.push({
               id: model.id,
               name: model.name,
               provider: getProviderDisplayName(providerName, providerConfig),
               providerKey: providerName,
+              ...(providerHost ? { providerHost } : {}),
+              ...(unnamedCustomProvider ? { isUnnamedCustomProvider: true } : {}),
               openClawProviderId,
               supportsImage: model.supportsImage ?? false,
+              ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+              ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+              ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+              ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
             });
           });
         }
@@ -1736,14 +1826,6 @@ const App: React.FC = () => {
     return () => window.removeEventListener('mouseup', handleMouseUp);
   }, [isAuthGateRestricted, isPermissionModalOpen, isUpdateInteractionBlocked, mainView, showFeedback, showSettings, showUpdateModal]);
 
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) {
-        window.clearTimeout(toastTimerRef.current);
-      }
-    };
-  }, []);
-
   // Listen for toast events from child components
   useEffect(() => {
     const handler = (e: Event) => {
@@ -1942,7 +2024,9 @@ const App: React.FC = () => {
   // Tell the main process which session is currently visible so desktop
   // notifications for that session can be suppressed and cleared.
   useEffect(() => {
-    const visibleSessionId = mainView === MainView.Cowork && !showSettings ? currentSessionId ?? null : null;
+    const visibleSessionId = mainView === MainView.Cowork && !showSettings
+      ? getPersistedCoworkSessionId(currentSessionId)
+      : null;
     void window.electron.cowork.setActiveSession?.(visibleSessionId)?.catch?.((error: unknown) => {
       console.debug('[App] failed to report active session:', error);
     });
@@ -2247,16 +2331,13 @@ const App: React.FC = () => {
   if (isForcedLoginBlocked) {
     return (
       <div className="h-screen overflow-hidden flex flex-col bg-background">
-        {toastMessage && (
-          <Toast
-            placement={toastMessage.placement}
-            message={toastMessage.message}
-            actionLabel={toastMessage.actionLabel}
-            onAction={toastMessage.onAction}
-            closeLabel={i18nService.t('close')}
-            onClose={dismissToast}
-          />
-        )}
+        <ToastStack
+          toasts={toasts}
+          closeLabel={i18nService.t('close')}
+          onDismiss={dismissToast}
+          onPause={pauseToast}
+          onResume={resumeToast}
+        />
         {windowsStandaloneTitleBar}
         <div
           className="relative flex flex-1 min-h-0 overflow-hidden"
@@ -2302,16 +2383,13 @@ const App: React.FC = () => {
         enabled
         className="h-screen overflow-hidden flex flex-col bg-[var(--lobster-sidebar-bg)]"
       >
-      {toastMessage && (
-        <Toast
-          placement={toastMessage.placement}
-          message={toastMessage.message}
-          actionLabel={toastMessage.actionLabel}
-          onAction={toastMessage.onAction}
-          closeLabel={i18nService.t('close')}
-          onClose={dismissToast}
-        />
-      )}
+      <ToastStack
+        toasts={toasts}
+        closeLabel={i18nService.t('close')}
+        onDismiss={dismissToast}
+        onPause={pauseToast}
+        onResume={resumeToast}
+      />
       {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <>
         <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
         <LegacyHistorySyncModal onOpenTask={handleOpenLegacyTask} />
@@ -2387,6 +2465,8 @@ const App: React.FC = () => {
               />
             ) : mainView === MainView.ScheduledTasks ? (
               <ScheduledTasksView
+                key={accountGeneration}
+                navigation={runTarget?.generation === accountGeneration ? runTarget : undefined}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}

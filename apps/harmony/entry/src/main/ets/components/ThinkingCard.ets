@@ -10,6 +10,7 @@ export struct ThinkingCard {
   private tr(value:string):string { return interfaceText(value,this.language); }
   @Prop @Watch('updatePreview') body: string = '';
   @Prop @Watch('updatePreview') active: boolean = false;
+  minRowHeight:number = 44;
   initiallyExpanded:boolean = false;
   @State expanded: boolean = false;
   @State preview: string = '';
@@ -57,22 +58,23 @@ export struct ThinkingCard {
     }, 32);
   }
 
-  private title():string { return this.tr(this.active ? '思考中' : '深度思考'); }
+  private title():string { return this.tr('深度思考'); }
 
   build() {
     Column({ space: 4 }) {
       Button({ type: ButtonType.Normal, stateEffect: false }) {
         Row({ space: 6 }) {
-          Image($r('app.media.activity_thinking')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-          Text(this.title()).fontSize(14).fontColor($r('app.color.secondary'))
+          Image($r('app.media.activity_thinking')).width('14fp').height('14fp').colorFilter(iconTint($r('app.color.process_text')))
+          Text(this.title()).fontSize(14).lineHeight('20fp').fontColor($r('app.color.process_text'))
           if (this.summary) {
             Circle().width(2.5).height(2.5).foregroundColor($r('app.color.secondary'))
             Text(this.summary).fontSize(14).fontColor($r('app.color.secondary')).opacity(0.75)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           }
-          Image($r('app.media.next')).width(10).height(10).rotate({ angle: this.expanded ? 90 : 0 })
+          Image($r('app.media.reply_chevron_right')).width('12fp').height('12fp')
+            .rotate({ angle: this.expanded ? 90 : 0 }).colorFilter(iconTint($r('app.color.process_text')))
         }.width('100%')
-      }.width('100%').constraintSize({ minHeight: 32 }).padding(0).backgroundColor(Color.Transparent)
+      }.width('100%').constraintSize({ minHeight: this.minRowHeight }).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText([this.title(),this.tr(this.expanded ? '已展开' : '已收起'),this.summary].filter((s:string) => !!s).join(this.language === 'en' ? ', ' : '，'))
         .onClick(() => {
           playTapFeedback();

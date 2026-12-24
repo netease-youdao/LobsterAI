@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import { CoworkCollaborationMode } from '../../shared/cowork/planMode';
 import {
   type CoworkPendingSteer,
   CoworkSteerDelivery,
@@ -112,6 +113,15 @@ const createHarness = (
 };
 
 describe('CoworkQueuedFollowUpCoordinator', () => {
+  test('keeps the mode of a queued plan request without restoring the slash prefix', async () => {
+    const harness = createHarness();
+    harness.enqueue({ ...makeSteer('plan-1'), text: 'review deployment', collaborationMode: CoworkCollaborationMode.Plan });
+    harness.coordinator.handleSessionCompleted('session-a');
+    await vi.waitFor(() => expect(harness.continueSession).toHaveBeenCalledWith(expect.objectContaining({
+      prompt: 'review deployment', collaborationMode: CoworkCollaborationMode.Plan,
+    })));
+  });
+
   test('submits a non-current session queue when that session completes', async () => {
     const harness = createHarness();
     harness.openSession('session-b');
@@ -287,6 +297,23 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
     await h.coordinator.submitSelected('session-a', 'b');
     h.coordinator.handleSessionIdle('session-a');
     expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.id)).toEqual(['a']);
+    expect(h.continueSession).not.toHaveBeenCalled();
+  });
+
+  test('draft recovery wins a lost admission reply without sending or removing the other queued click', async () => {
+    const h = createHarness();
+    h.openSession('session-a', CoworkSessionStatusValue.Running);
+    h.enqueue(makeSteer('a'));
+    h.enqueue(makeSteer('b'));
+    h.submitSteer.mockImplementationOnce(async () => {
+      h.coordinator.handleSessionError('session-a');
+      h.coordinator.handleRecoveredSteers('session-a', ['b']);
+      throw new Error('admission reply lost');
+    });
+    await h.coordinator.submitSelected('session-a', 'b');
+    h.coordinator.handleRecoveredSteers('session-a', ['b']);
+    expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.id)).toEqual(['a']);
+    expect(h.getCoworkState().rejectedSteers['session-a']).toBeUndefined();
     expect(h.continueSession).not.toHaveBeenCalled();
   });
 

@@ -482,6 +482,7 @@ struct AppDrawer: View {
     @Namespace private var agentDockSelectionNamespace
     @ObservedObject private var subscription = AppleIAPCoordinator.shared
     let content: HomeContent
+    var openSchedules: (() -> Void)?
     let device: RemoteDesktopDevice?
     let openDevices: () -> Void
     let currentUser: LoginUser?
@@ -511,6 +512,7 @@ struct AppDrawer: View {
     var dailyCheckInStore: DailyCheckInStore? = nil
     var profileDisplayName: String? = nil
     var profileAvatarURL: URL? = nil
+    var profileTeam: TeamIdentity? = nil
     /// Opens the Credits & Usage page. When nil, the account row falls back to `accountAction`.
     var openCredits: (() -> Void)? = nil
     var pinnedAgentIDs: [String] = []
@@ -723,6 +725,11 @@ struct AppDrawer: View {
         return VStack(alignment: .leading, spacing: 2) {
             ForEach(navItems) { item in
                 if item.id == "devices" {
+                    if let openSchedules {
+                        DrawerPrimaryNavRow(icon: .activitySchedule, title: L10n.text("cloud.schedule.title"),
+                                            isSelected: selectedMenuID == "schedules", action: openSchedules)
+                            .accessibilityIdentifier("drawer.menu.schedules")
+                    }
                     connectComputerNavRow(item)
                 } else {
                     // "New Task" is a quick action trigger rather than a persistent destination highlight,
@@ -912,11 +919,8 @@ struct AppDrawer: View {
             } else if showsStandaloneHeader {
                 standaloneFilterHeaderRow
             }
-            timelineSection(
-                minHeight: (!showsAgents && !showsStandaloneHeader) ? minHeight : 0,
-                showsInlineFilterSummary: showsAgents && activeFilterDisplayName != nil
-            )
-            .padding(.horizontal, 10)
+            timelineSection(minHeight: showsAgents || showsStandaloneHeader ? 0 : minHeight)
+                .padding(.horizontal, 10)
         }
     }
 
@@ -1137,7 +1141,7 @@ struct AppDrawer: View {
                     },
                     action: {
                         dismissFilterMenu()
-                        selectDrawerFilter(.allDesktops)
+                        selectDrawerFilter(.all)
                     }
                 )
             }
@@ -1623,17 +1627,13 @@ struct AppDrawer: View {
         effectiveFilter.showsSourceIconInTimeline && hasCloud && !readableDevices.isEmpty
     }
 
-    @ViewBuilder private func timelineSection(minHeight: CGFloat, showsInlineFilterSummary: Bool) -> some View {
+    @ViewBuilder private func timelineSection(minHeight: CGFloat) -> some View {
         let items = unifiedTimelineItems
         let scoped = activeScopedGroup
         let hasMore = activeHasMore
         let showSourceIcon = showsSourceIconInTimeline
 
         VStack(alignment: .leading, spacing: 6) {
-            if showsInlineFilterSummary, let summary = activeFilterDisplayName {
-                activeFilterSummaryBanner(summary)
-            }
-
             if effectiveFilter == .all && !items.isEmpty {
                 if hasCloud, cloudTasksError != nil {
                     partialSyncErrorBanner(
@@ -1770,41 +1770,6 @@ struct AppDrawer: View {
         }
     }
 
-    /// Desktop-aligned active filter summary bar (`AgentSidebarFilteredView.tsx`):
-    /// `已筛选：<summary>` on the left, lightweight `清除` action on the right.
-    private func activeFilterSummaryBanner(_ summary: String) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 0) {
-                Text(L10n.text("drawer.filter.activePrefix"))
-                    .lobsterFont(size: 12, weight: .regular)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                Text(verbatim: summary)
-                    .lobsterFont(size: 12, weight: .medium)
-                    .foregroundColor(LobsterTheme.Colors.titleText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("drawer.filter.activeSummary")
-
-            Spacer(minLength: 4)
-
-            Button {
-                clearDrawerFilter()
-            } label: {
-                Text(L10n.text("drawer.filter.clearShort"))
-                    .lobsterFont(size: 12, weight: .medium)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(HomeRecentTaskButtonStyle())
-            .accessibilityIdentifier("drawer.filter.clear")
-        }
-        .padding(.horizontal, 10)
-    }
-
     private func partialSyncErrorBanner(
         message: String,
         isLoading: Bool,
@@ -1928,7 +1893,8 @@ struct AppDrawer: View {
             let row = DrawerTimelineRowLabel(
                 title: task.title,
                 selected: selected,
-                sourceIsCloud: showsSourceIcon ? true : nil
+                sourceIsCloud: showsSourceIcon ? true : nil,
+                isScheduledTask: task.isScheduledTask
             ) {
                 DrawerTaskStatusIcon(
                     loading: loading, needsAttention: needsAttention, unread: false, isActive: isActive,
@@ -2000,8 +1966,11 @@ struct AppDrawer: View {
         HStack(spacing: 4) {
             Button {
                 LobsterHaptics.play(.selectionChanged)
-                // Signed-in account row opens Credits & Usage; Settings has its own gear entry.
-                if currentUser != nil, let openCredits { openCredits() } else { accountAction() }
+                if let currentUser, currentUser.enterpriseID == nil, let openCredits {
+                    openCredits()
+                } else {
+                    accountAction()
+                }
             } label: {
                 HStack(spacing: 10) {
                     accountAvatar
@@ -2046,20 +2015,22 @@ struct AppDrawer: View {
                 ? accountTitle : (accountSubtitle.map { "\(accountTitle)，\($0)" } ?? accountTitle)))
             .accessibilityHint(Text(currentUser == nil
                 ? L10n.source("登录后同步任务")
-                : (openCredits != nil ? L10n.text("drawer.account.credits_hint") : L10n.source("打开个人中心"))))
+                : (currentUser?.enterpriseID == nil && openCredits != nil ? L10n.text("drawer.account.credits_hint") : L10n.source("打开个人中心"))))
             .accessibilityIdentifier("drawer.account")
 
             if let user = currentUser {
                 HStack(spacing: 0) {
-                    DailyCheckInView(
-                        user: user,
-                        isActive: isActive,
-                        onLoginRequired: onCheckInLogin,
-                        onBalanceChanged: onCheckInBalanceChanged,
-                        sharedStore: dailyCheckInStore,
-                        hidesWhenClaimed: true
-                    )
-                    .id(RemoteAuthService.ownerKey(for: user))
+                    if user.supportsDailyCheckIn {
+                        DailyCheckInView(
+                            user: user,
+                            isActive: isActive,
+                            onLoginRequired: onCheckInLogin,
+                            onBalanceChanged: onCheckInBalanceChanged,
+                            sharedStore: dailyCheckInStore,
+                            hidesWhenClaimed: true
+                        )
+                        .id(RemoteAuthService.ownerKey(for: user))
+                    }
 
                     Button {
                         LobsterHaptics.play(.selectionChanged)
@@ -2190,6 +2161,9 @@ struct AppDrawer: View {
             return L10n.source("登录未完成，请重试")
         }
         guard currentUser != nil else { return L10n.source("登录后同步任务") }
+        if let id = currentUser?.enterpriseID {
+            return profileTeam?.id == id ? profileTeam?.name : nil
+        }
         guard let membership = subscription.entitlements?.membership else {
             return nil
         }
@@ -2783,21 +2757,45 @@ private struct DrawerAgentDockCard: View {
 }
 
 /// Clean single-line recent task row aligned with the desktop sidebar (`AgentTaskRow`):
-/// pure typography on the left (with an optional muted source glyph in unified "All" mode),
+/// optional source and schedule glyphs share a leading slot,
 /// compact inline status indicator on the trailing edge.
 struct DrawerTimelineRowLabel<StatusIcon: View>: View {
     let title: String
     var isForked = false
     let selected: Bool
     var sourceIsCloud: Bool? = nil
+    var isScheduledTask = false
     @ViewBuilder let statusIcon: () -> StatusIcon
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.isSessionListMenuPreview) private var isPreview
 
+    @ViewBuilder private var scheduleIcon: some View {
+        if sourceIsCloud == true {
+            // Cut out the cloud behind the clock, including on selected and menu preview surfaces.
+            ZStack(alignment: .bottomTrailing) {
+                ExecutionLocationIcon(isCloud: true, size: 12.5)
+                    .frame(width: 22, height: 18, alignment: .topLeading)
+                Image(systemName: "clock.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .background(Circle().inset(by: -1).blendMode(.destinationOut))
+            }
+            .compositingGroup()
+        } else {
+            LobsterIcon(.activitySchedule, size: 16)
+        }
+    }
+
     var body: some View {
         let iconTint = selected || sourceIsCloud == nil ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.tertiaryText
         HStack(alignment: .center, spacing: 0) {
-            if let sourceIsCloud {
+            if isScheduledTask {
+                scheduleIcon
+                    .foregroundColor(selected ? LobsterTheme.Colors.titleText : LobsterTheme.Colors.secondaryText)
+                    .frame(width: 16)
+                    .padding(.trailing, 8)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(L10n.text("cloud.schedule.title")))
+            } else if let sourceIsCloud {
                 ExecutionLocationIcon(isCloud: sourceIsCloud, size: 12.5)
                     .foregroundColor(iconTint)
                     .frame(width: 16, alignment: .center)

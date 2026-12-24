@@ -1,8 +1,12 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
+import { hasExtensionB } from '@/services/office/sheet/excelText';
+import { columnLabel } from '@/services/office/sheet/sheetAddress';
+import { EXTENSION_B_FONT, prepareExtensionBFont } from '@/services/office/sheet/sheetFonts';
 import { readSheetPreview } from '@/services/office/sheet/sheetPreview';
+import { type PreviewGrid, previewGrids, type PreviewRow } from '@/services/office/sheet/sheetPreviewGrid';
 
 import {
   type OfficePreviewZoomControlsConfig,
@@ -12,26 +16,7 @@ import { useOfficePreviewZoom } from '../common/OfficeZoomControls';
 
 const t = (key: string) => i18nService.t(key);
 
-interface CellData {
-  v: string;
-  bgColor?: string;
-  fontColor?: string;
-  bold?: boolean;
-  colSpan?: number;
-  rowSpan?: number;
-  hidden?: boolean;
-}
-
-interface MergeRange {
-  sr: number;
-  sc: number;
-  er: number;
-  ec: number;
-}
-
-interface SheetData {
-  name: string;
-  rows: CellData[][];
+interface SheetData extends PreviewGrid {
   colWidths: number[];
 }
 
@@ -95,41 +80,14 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
         const XLSX = await import('xlsx');
         const workbook = readSheetPreview(XLSX, data, fileName);
 
-        const parsed: SheetData[] = workbook.SheetNames.map(name => {
-          const sheet = workbook.Sheets[name];
-          const range = XLSX.utils.decode_range(sheet['!ref'] || 'A1');
-          const colCount = range.e.c - range.s.c + 1;
-          const colWidths = getColumnWidths(sheet as Record<string, unknown>, range, colCount);
-          const rows: CellData[][] = [];
+        const parsed = previewGrids(workbook, XLSX.utils).map(grid => ({
+          ...grid,
+          colWidths: getColumnWidths(workbook.Sheets[grid.name], grid.columns),
+        }));
 
-          for (let r = range.s.r; r <= range.e.r; r++) {
-            const row: CellData[] = [];
-            for (let c = range.s.c; c <= range.e.c; c++) {
-              const addr = XLSX.utils.encode_cell({ r, c });
-              const cell = sheet[addr];
-              const cellData: CellData = { v: cell ? cell.w ?? String(cell.v ?? '') : '' };
-              const style = cell?.s;
-              if (style) {
-                if (style.fgColor?.rgb) cellData.bgColor = `#${style.fgColor.rgb}`;
-                if (style.color?.rgb) cellData.fontColor = `#${style.color.rgb}`;
-                if (style.bold) cellData.bold = true;
-              }
-              row.push(cellData);
-            }
-            rows.push(row);
-          }
-
-          const merges: MergeRange[] = (sheet['!merges'] || []).map((m: { s: { r: number; c: number }; e: { r: number; c: number } }) => ({
-            sr: m.s.r - range.s.r,
-            sc: m.s.c - range.s.c,
-            er: m.e.r - range.s.r,
-            ec: m.e.c - range.s.c,
-          }));
-          applyMerges(rows, merges);
-
-          return { name, rows, colWidths };
-        });
-
+        if (parsed.some(grid => grid.rows.some(row => row.cells.some(cell => cell && hasExtensionB(cell.v))))) {
+          await prepareExtensionBFont();
+        }
         if (!cancelled) {
           setError(null);
           setSheets(parsed);
@@ -150,12 +108,8 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
 
   const activeSheetData = isCurrent ? sheets[activeSheet] || sheets[0] || null : null;
   const autoFitColWidths = useMemo(
-    () => activeSheetData ? getAutoFitColumnWidths(activeSheetData.rows, activeSheetData.colWidths) : [],
+    () => activeSheetData ? getAutoFitColumnWidths(activeSheetData) : [],
     [activeSheetData],
-  );
-  const rowHeights = useMemo(
-    () => activeSheetData ? getWrappedRowHeights(activeSheetData.rows, activeSheetData.colWidths, zoomFactor) : [],
-    [activeSheetData, zoomFactor],
   );
 
   if (isCurrent && error) {
@@ -169,7 +123,7 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
   if (!isCurrent || sheets.length === 0) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted">
-        {t('artifactDocumentLoading')}
+        {t(isCurrent ? 'artifactNoPreview' : 'artifactDocumentLoading')}
       </div>
     );
   }
@@ -178,13 +132,14 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
   const defaultRowHeight = scaleSheetSize(ROW_HEIGHT, zoomFactor);
   const colHeaderHeight = scaleSheetSize(COL_HEADER_HEIGHT, zoomFactor);
   const rowHeaderWidth = scaleSheetSize(ROW_HEADER_WIDTH, zoomFactor);
-  const totalWidth = rowHeaderWidth + currentSheet.colWidths.reduce((sum, width) => sum + width * zoomFactor, 0);
+  const totalWidth = rowHeaderWidth + currentSheet.colWidths.reduce((sum, width) => sum + scaleSheetSize(width, zoomFactor), 0);
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-white text-[#383a42]">
       <div ref={parentRef} className="flex-1 overflow-auto" onWheel={handleWheelZoom}>
         <div style={{ width: totalWidth, minWidth: '100%' }}>
           <ColumnHeaders
+            columns={currentSheet.columns}
             colWidths={currentSheet.colWidths}
             colHeaderHeight={colHeaderHeight}
             rowHeaderWidth={rowHeaderWidth}
@@ -194,10 +149,10 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
             autoFitColWidths={autoFitColWidths}
           />
           <VirtualRows
+            key={currentSheet.name}
             rows={currentSheet.rows}
             parentRef={parentRef}
             colWidths={currentSheet.colWidths}
-            rowHeights={rowHeights}
             defaultRowHeight={defaultRowHeight}
             rowHeaderWidth={rowHeaderWidth}
             zoomFactor={zoomFactor}
@@ -216,7 +171,10 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
                 type="button"
                 role="tab"
                 aria-selected={isActive}
-                onClick={() => setActiveSheet(i)}
+                onClick={() => {
+                  if (activeSheet !== i) parentRef.current?.scrollTo(0, 0);
+                  setActiveSheet(i);
+                }}
                 className={`h-7 shrink-0 whitespace-nowrap rounded-t px-2.5 text-xs transition-colors ${
                   isActive
                     ? 'border-x border-b-2 border-x-[#e0e0e0] border-b-[#217346] bg-white font-semibold text-[#217346]'
@@ -237,6 +195,7 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
 };
 
 function ColumnHeaders({
+  columns,
   colWidths,
   colHeaderHeight,
   rowHeaderWidth,
@@ -245,6 +204,7 @@ function ColumnHeaders({
   onColumnAutoFit,
   autoFitColWidths,
 }: {
+  columns: number[];
   colWidths: number[];
   colHeaderHeight: number;
   rowHeaderWidth: number;
@@ -260,12 +220,12 @@ function ColumnHeaders({
         <div
           key={i}
           className="relative flex shrink-0 items-center justify-center border-r border-[#d8d8d8] text-[11px] font-medium text-[#666]"
-          style={{ width: colWidth * zoomFactor, fontSize: 11 * zoomFactor, lineHeight: `${colHeaderHeight}px` }}
+          style={{ width: scaleSheetSize(colWidth, zoomFactor), fontSize: 11 * zoomFactor, lineHeight: `${colHeaderHeight}px` }}
         >
-          {columnName(i)}
+          {columnLabel(columns[i])}
           <div
             role="separator"
-            aria-label={`${t('artifactResizeColumn')} ${columnName(i)}`}
+            aria-label={`${t('artifactResizeColumn')} ${columnLabel(columns[i])}`}
             aria-orientation="vertical"
             aria-valuemin={MIN_COL_WIDTH}
             aria-valuemax={MAX_COL_WIDTH}
@@ -288,64 +248,69 @@ function ColumnHeaders({
 }
 
 const VirtualRows: React.FC<{
-  rows: CellData[][];
+  rows: PreviewRow[];
   parentRef: React.RefObject<HTMLDivElement | null>;
   colWidths: number[];
-  rowHeights: number[];
   defaultRowHeight: number;
   rowHeaderWidth: number;
   zoomFactor: number;
-}> = ({ rows, parentRef, colWidths, rowHeights, defaultRowHeight, rowHeaderWidth, zoomFactor }) => {
+}> = ({ rows, parentRef, colWidths, defaultRowHeight, rowHeaderWidth, zoomFactor }) => {
+  const container = useRef<HTMLDivElement>(null);
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: index => rowHeights[index] ?? defaultRowHeight,
+    estimateSize: () => defaultRowHeight,
     overscan: 20,
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // Reset off-screen measurements too. A mounted row whose height stays the same
+    // won't trigger ResizeObserver again after its cached measurement is cleared.
     rowVirtualizer.measure();
-  }, [defaultRowHeight, rowHeights, rowVirtualizer]);
+    container.current?.querySelectorAll<HTMLDivElement>('[data-index]').forEach(row => rowVirtualizer.measureElement?.(row));
+  }, [colWidths, zoomFactor, rowVirtualizer]);
 
   return (
-    <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+    <div ref={container} style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
       {rowVirtualizer.getVirtualItems().map(virtualRow => {
         const row = rows[virtualRow.index];
-        const rowHeight = rowHeights[virtualRow.index] ?? defaultRowHeight;
         return (
           <div
-            key={virtualRow.index}
-            className="absolute left-0 top-0 flex border-b border-[#e0e0e0]/70 text-xs"
+            key={row.number}
+            ref={rowVirtualizer.measureElement}
+            data-index={virtualRow.index}
+            className="absolute left-0 top-0 flex text-xs"
             style={{
               transform: `translateY(${virtualRow.start}px)`,
-              height: rowHeight,
+              minHeight: defaultRowHeight,
               fontSize: 12 * zoomFactor,
             }}
           >
             <div
-              className="sticky left-0 z-[1] flex shrink-0 items-center justify-center border-r border-[#d8d8d8] bg-[#f7f7f7] text-[11px] text-[#777]"
-              style={{ width: rowHeaderWidth, fontSize: 11 * zoomFactor, lineHeight: `${rowHeight}px` }}
+              className="sticky left-0 z-[1] flex shrink-0 items-center justify-center border-b border-r border-[#d8d8d8] bg-[#f7f7f7] text-[11px] text-[#777]"
+              style={{ width: rowHeaderWidth, fontSize: 11 * zoomFactor, lineHeight: 1 }}
             >
-              {virtualRow.index + 1}
+              {row.number}
             </div>
-            {row.map((cell, ci) => {
-              if (cell.hidden) return null;
+            {row.cells.map((cell, ci) => {
+              if (!cell) return null;
               const colSpan = cell.colSpan || 1;
-              const rowSpan = cell.rowSpan || 1;
               return (
                 <div
                   key={ci}
-                  className="flex shrink-0 items-start overflow-hidden whitespace-normal break-words border-r border-[#e0e0e0]/50 px-2 py-1"
+                  className="min-w-0 shrink-0 whitespace-pre-wrap border-r border-[#e0e0e0]/70"
                   style={{
                     width: getSpanWidth(colWidths, ci, colSpan, zoomFactor),
-                    height: getSpanHeight(rowHeights, virtualRow.index, rowSpan, defaultRowHeight),
+                    borderBottomWidth: cell.continues ? 0 : 1,
+                    fontFamily: cell.font || hasExtensionB(cell.v)
+                      ? [JSON.stringify(cell.font ?? 'Arial'), '"PingFang SC"', '"Arial Unicode MS"', EXTENSION_B_FONT, 'sans-serif'].join(', ')
+                      : undefined,
                     lineHeight: `${scaleSheetSize(CELL_LINE_HEIGHT, zoomFactor)}px`,
                     paddingLeft: CELL_HORIZONTAL_PADDING * zoomFactor,
                     paddingRight: CELL_HORIZONTAL_PADDING * zoomFactor,
                     paddingTop: CELL_VERTICAL_PADDING * zoomFactor,
                     paddingBottom: CELL_VERTICAL_PADDING * zoomFactor,
                     overflowWrap: 'anywhere',
-                    wordBreak: 'break-word',
                     backgroundColor: cell.bgColor || undefined,
                     color: cell.fontColor || (cell.bgColor ? contrastingTextColor(cell.bgColor) : undefined),
                     fontWeight: cell.bold ? 700 : undefined,
@@ -410,11 +375,11 @@ function handleColumnResizeKeyDown(
   onColumnResize(columnIndex, currentWidth + direction * step);
 }
 
-function getColumnWidths(sheet: Record<string, unknown>, range: { s: { c: number } }, colCount: number): number[] {
-  const defaultWidth = getDefaultColumnWidth(colCount);
-  const columns = Array.isArray(sheet['!cols']) ? sheet['!cols'] as Array<XlsxColumnInfo | undefined> : [];
-  return Array.from({ length: colCount }, (_, index) => {
-    const column = columns[range.s.c + index];
+function getColumnWidths(sheet: Record<string, unknown>, indices: number[]): number[] {
+  const defaultWidth = getDefaultColumnWidth(indices.length);
+  const columns = sheet['!cols'] as Array<XlsxColumnInfo | undefined> | undefined;
+  return indices.map(index => {
+    const column = columns?.[index];
     return column ? getColumnWidth(column, defaultWidth) : defaultWidth;
   });
 }
@@ -438,44 +403,17 @@ function getDefaultColumnWidth(colCount: number): number {
   return Math.max(90, Math.min(180, Math.floor(900 / Math.max(colCount, 1))));
 }
 
-function getAutoFitColumnWidths(rows: CellData[][], currentWidths: number[]): number[] {
-  return currentWidths.map((currentWidth, columnIndex) => {
-    const headerWidth = estimateTextWidth(columnName(columnIndex), AUTO_FIT_HEADER_CHAR_WIDTH);
+function getAutoFitColumnWidths({ rows, columns, colWidths }: SheetData): number[] {
+  return colWidths.map((currentWidth, columnIndex) => {
+    const headerWidth = estimateTextWidth(columnLabel(columns[columnIndex]), AUTO_FIT_HEADER_CHAR_WIDTH);
     const contentWidth = rows.reduce((maxWidth, row) => {
-      const cell = row[columnIndex];
-      if (!cell || cell.hidden) return maxWidth;
+      const cell = row.cells[columnIndex];
+      if (!cell || (cell.colSpan ?? 1) > 1) return maxWidth;
       return Math.max(maxWidth, estimateTextWidth(cell.v));
     }, headerWidth);
 
     return clampColumnWidth(Math.max(currentWidth, contentWidth + AUTO_FIT_PADDING));
   });
-}
-
-function getWrappedRowHeights(rows: CellData[][], colWidths: number[], zoomFactor: number): number[] {
-  const defaultRowHeight = scaleSheetSize(ROW_HEIGHT, zoomFactor);
-  const lineHeight = scaleSheetSize(CELL_LINE_HEIGHT, zoomFactor);
-  const verticalPadding = Math.round(CELL_VERTICAL_PADDING * 2 * zoomFactor);
-
-  return rows.map(row => {
-    const maxLineCount = row.reduce((lineCount, cell, columnIndex) => {
-      if (!cell || cell.hidden || !cell.v) return lineCount;
-      const colSpan = cell.colSpan || 1;
-      const availableWidth = Math.max(
-        1,
-        getSpanWidth(colWidths, columnIndex, colSpan, 1) - CELL_HORIZONTAL_PADDING * 2,
-      );
-      return Math.max(lineCount, estimateWrappedLineCount(cell.v, availableWidth));
-    }, 1);
-
-    return Math.max(defaultRowHeight, verticalPadding + lineHeight * maxLineCount);
-  });
-}
-
-function estimateWrappedLineCount(text: string, availableWidth: number): number {
-  return text.split(/\r\n|\r|\n/u).reduce((lineCount, line) => {
-    if (line.length === 0) return lineCount + 1;
-    return lineCount + Math.max(1, Math.ceil(estimateTextWidth(line) / availableWidth));
-  }, 0);
 }
 
 function estimateTextWidth(text: string, fallbackCharWidth = 7): number {
@@ -500,32 +438,11 @@ function clampColumnWidth(width: number): number {
 }
 
 function getSpanWidth(colWidths: number[], startColumn: number, colSpan: number, zoomFactor: number): number {
-  return colWidths.slice(startColumn, startColumn + colSpan).reduce((sum, width) => sum + width * zoomFactor, 0);
-}
-
-function getSpanHeight(rowHeights: number[], startRow: number, rowSpan: number, defaultRowHeight: number): number {
-  return rowHeights
-    .slice(startRow, startRow + rowSpan)
-    .reduce((sum, height) => sum + (height ?? defaultRowHeight), 0);
+  return colWidths.slice(startColumn, startColumn + colSpan).reduce((sum, width) => sum + scaleSheetSize(width, zoomFactor), 0);
 }
 
 function scaleSheetSize(value: number, zoomFactor: number): number {
   return Math.max(1, Math.round(value * zoomFactor));
-}
-
-function applyMerges(rows: CellData[][], merges: MergeRange[]) {
-  for (const m of merges) {
-    if (rows[m.sr]?.[m.sc]) {
-      rows[m.sr][m.sc].colSpan = m.ec - m.sc + 1;
-      rows[m.sr][m.sc].rowSpan = m.er - m.sr + 1;
-    }
-    for (let r = m.sr; r <= m.er; r++) {
-      for (let c = m.sc; c <= m.ec; c++) {
-        if (r === m.sr && c === m.sc) continue;
-        if (rows[r]?.[c]) rows[r][c].hidden = true;
-      }
-    }
-  }
 }
 
 function contrastingTextColor(bgHex: string): string {
@@ -535,15 +452,4 @@ function contrastingTextColor(bgHex: string): string {
   const b = parseInt(hex.substring(4, 6), 16);
   const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
   return luminance > 0.5 ? '#383a42' : '#ffffff';
-}
-
-function columnName(index: number): string {
-  let name = '';
-  let n = index + 1;
-  while (n > 0) {
-    const mod = (n - 1) % 26;
-    name = String.fromCharCode(65 + mod) + name;
-    n = Math.floor((n - mod) / 26);
-  }
-  return name;
 }

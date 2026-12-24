@@ -1,5 +1,6 @@
 import {analytics,recordingAnalytics} from './fixtures/analytics.mjs';
 import test from 'node:test';
+import { teamCredits, teamQuotaFraction, workspaceProfilePath, workspaceTeamId } from '../entry/src/main/ets/model/Workspace.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -20,9 +21,45 @@ function handlers(file,names,globals={}) {
     return lines.slice(start,end+1);
   });
   return runInNewContext(stripTypeScriptTypes(errors+'\nnew class {\n'+methods.join('\n')+'\n}'),{
-    analytics,BusinessReadUnauthorized,$r:value=>value,localPreview:false,...globals
+    workspaceProfilePath,workspaceTeamId,json:{parse:JSON.parse,BigIntMode:{PARSE_AS_BIGINT:1}},analytics,BusinessReadUnauthorized,$r:value=>value,localPreview:false,...globals
   });
 }
+
+test('team quota bar shows the remaining share and handles zero and excess balances',()=>{
+  assert.equal(teamQuotaFraction('25','100'),.25);
+  assert.equal(teamQuotaFraction(25,0),0);
+  assert.equal(teamQuotaFraction(-1,100),0);
+  assert.equal(teamQuotaFraction(105,100),1);
+});
+
+test('team profile and drawer use matching workspace data and skip personal subscriptions',async()=>{
+  const connection={owner:'user:enterprise:42'}, requests=[];
+  const team={enterpriseId:42,enterpriseName:'Studio',role:'member',
+    permissions:{manageEnterprise:false},memberQuota:{remaining:7974.59,limit:8000}};
+  const globals={
+    AppStorage:{get:()=>connection},accountService:{},profileName:v=>v,profileAvatar:v=>v,teamCredits,
+    historyRequest:()=>async path=>{
+      requests.push(path);
+      return JSON.stringify({enterpriseContext:team});
+    }
+  };
+  const page=handlers('pages/Profile',['loadSummary'],globals);
+  Object.assign(page,{generation:0,balanceRevision:0});
+  await page.loadSummary();
+  assert.equal(page.team.enterpriseName,'Studio');
+  assert.equal(page.balance,'7,974.59 / 8,000');
+  const drawer=handlers('components/SessionDrawer',['loadAccount','subtitle'],globals);
+  Object.assign(drawer,{connection,active:true,profileRevision:0});
+  await drawer.loadAccount();
+  assert.equal(drawer.subtitle(),'Studio');
+  assert.deepEqual(requests,['/api/user/profile','/api/user/profile']);
+
+  team.enterpriseId=43;
+  page.team=undefined;
+  await page.loadSummary();
+  assert.equal(page.summaryFailed,true);
+  assert.equal(page.team,undefined);
+});
 
 test('profile resumes refresh once, internal returns refresh balance and hidden usage skips background reads',async()=>{
   const connection={}, requests=[];

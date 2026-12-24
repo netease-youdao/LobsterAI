@@ -343,7 +343,7 @@ struct Feedback {
                   Button({type:ButtonType.Normal,stateEffect:false}) {
                     Stack({alignContent:Alignment.TopEnd}) {
                       Image($r('app.media.attachment_close_circle_filled')).width(18.9).height(18.9)
-                        .colorFilter(iconTint('#8E8E93')).backgroundColor(Color.White).borderRadius(9)
+                        .backgroundColor(Color.White).borderRadius(9)
                     }.width(48).height(48)
                   }.width(48).height(48).backgroundColor(Color.Transparent).padding(0)
                     .id('feedback-remove-' + index).accessibilityText(this.tr('移除第 %@ 张图片').replace('%@',String(index+1))).onClick(() => this.removePhoto(photo))
@@ -442,7 +442,7 @@ struct Feedback {
       if (this.receipt) {
         Scroll() {
           Column({space:18}) {
-            Image($r('app.media.feedback_check_circle')).width(54.6).height(54.6).colorFilter(iconTint($r('app.color.history_success')))
+            Image($r('app.media.feedback_check_circle')).width(54.6).height(54.6)
             Text(this.tr('反馈已提交')).id('feedback-success').fontSize(22).lineHeight('29fp').fontWeight(600)
               .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
             Text(this.tr('感谢你的反馈，我们会认真查看。')).fontSize(16).lineHeight('24fp')

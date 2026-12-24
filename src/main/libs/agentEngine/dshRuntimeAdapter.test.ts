@@ -980,7 +980,7 @@ describe('DshRuntimeAdapter', () => {
     expect(JSON.stringify(messages)).not.toContain('internal gateway body');
   });
 
-  test('tracks transport llm/retry progress and persists stream-interrupted error when retries exhaust', async () => {
+  test.each([undefined, 'text-delta', 'reasoning-delta', 'thinking-delta'])('keeps continuation after failed %s retries', async (deltaType) => {
     const { store, messages } = createInMemoryStore({
       id: 'cw-reconnect-fail',
       cwd: '/tmp/work',
@@ -993,56 +993,26 @@ describe('DshRuntimeAdapter', () => {
       promptSession: vi.fn(async () => ({ accepted: true })),
       onWaterfall: vi.fn(() => () => undefined),
       followSession: vi.fn(async function* () {
-        yield {
-          type: 'event',
-          event: {
-            type: 'llm/retry',
-            seq: 20,
-            data: {
-              retry: 1,
-              maxRetries: 3,
-              delayMs: 500,
-              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-            },
-          },
-        };
-        yield {
-          type: 'event',
-          event: {
-            type: 'llm/retry',
-            seq: 21,
-            data: {
-              retry: 2,
-              maxRetries: 3,
-              delayMs: 1000,
-              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-            },
-          },
-        };
-        yield {
-          type: 'event',
-          event: {
-            type: 'llm/retry',
-            seq: 22,
-            data: {
-              retry: 3,
-              maxRetries: 3,
-              delayMs: 2000,
-              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-            },
-          },
-        };
+        const failure = { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET) QA-LOG-CANARY' };
+        let seq = 20;
+        for (let retry = 1; retry <= 3; retry++) {
+          const data = { retry, maxRetries: 3, delayMs: 500 * 2 ** (retry - 1), failure };
+          yield { type: 'event', event: { type: 'llm/retry', seq: seq++, data } };
+          if (deltaType) {
+            yield { type: 'assistant-stream', frame: { type: 'start' } };
+            const chunk = { type: deltaType, index: 0, text: 'provisional content' };
+            yield { type: 'assistant-stream', frame: { type: 'chunk', chunk } };
+            const outcome = { kind: 'committed', eventType: 'assistant/attempt', seq };
+            yield { type: 'assistant-stream', frame: { type: 'end', outcome } };
+            yield { type: 'event', event: { type: 'assistant/attempt', seq: seq++, data: {} } };
+          }
+        }
         yield {
           type: 'event',
           event: {
             type: 'turn/end',
-            seq: 23,
-            data: {
-              reason: {
-                kind: 'error',
-                error: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
-              },
-            },
+            seq,
+            data: { reason: { kind: 'error', error: failure } },
           },
         };
       }),
@@ -1064,7 +1034,15 @@ describe('DshRuntimeAdapter', () => {
     adapter.on('error', (_sid, err) => errors.push(err));
     adapter.on('messageUpdate', (_sid, messageId, _content, metadata) => updates.push({ messageId, metadata }));
 
-    await adapter.continueSession('cw-reconnect-fail', '科普一下');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await adapter.continueSession('cw-reconnect-fail', '科普一下');
+      expect(JSON.stringify(log.mock.calls)).not.toContain('QA-LOG-CANARY');
+    } finally {
+      log.mockRestore();
+    }
+    expect(messages.some((m) => m.type === 'assistant')).toBe(false);
+    expect(updates.some((u) => u.metadata?.status === ModelReconnectStatus.Recovered)).toBe(false);
 
     const reconnectMessages = messages.filter(
       (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
@@ -1095,7 +1073,7 @@ describe('DshRuntimeAdapter', () => {
       .toContain('reconnectAttempts=3/3');
   });
 
-  test('settles transport reconnect row to recovered when a later attempt streams output', async () => {
+  test('settles a single reconnect only after a later attempt commits', async () => {
     const { store, messages } = createInMemoryStore({
       id: 'cw-reconnect-ok',
       cwd: '/tmp/work',
@@ -1121,17 +1099,22 @@ describe('DshRuntimeAdapter', () => {
           },
         };
         yield { type: 'assistant-stream', frame: { type: 'start' } };
+        yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'partial' } } };
+        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'abandoned' } } };
+        const failure = { code: 'TRANSPORT', message: 'terminated' };
+        yield { type: 'event', event: { type: 'llm/retry', seq: 31, data: { retry: 2, maxRetries: 3, failure } } };
+        yield { type: 'assistant-stream', frame: { type: 'start' } };
         yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: '恢复成功' } } };
-        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 31 } } };
+        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 32 } } };
         yield {
           type: 'event',
           event: {
             type: 'assistant/message',
-            seq: 31,
+            seq: 32,
             data: { message: { role: 'assistant', content: [{ type: 'text', text: '恢复成功' }] } },
           },
         };
-        yield { type: 'event', event: { type: 'turn/end', seq: 32, data: { reason: { kind: 'completed' } } } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 33, data: { reason: { kind: 'completed' } } } };
       }),
     } as unknown as DshTypertClient;
 
@@ -1148,13 +1131,14 @@ describe('DshRuntimeAdapter', () => {
 
     await adapter.continueSession('cw-reconnect-ok', 'hello');
 
-    const reconnectMsg = messages.find(
+    const reconnectMessages = messages.filter(
       (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
     );
-    expect(reconnectMsg?.metadata).toMatchObject({
+    expect(reconnectMessages).toHaveLength(1);
+    expect(reconnectMessages[0].metadata).toMatchObject({
       kind: CoworkSystemMessageKind.ModelReconnect,
-      status: 'recovered',
-      attempt: 1,
+      status: ModelReconnectStatus.Recovered,
+      attempt: 2,
       maxAttempts: 3,
     });
     expect(messages.some((m) => m.type === 'assistant' && m.content === '恢复成功')).toBe(true);
@@ -1391,7 +1375,7 @@ describe('DshRuntimeAdapter', () => {
     expect(emitted[2].metadata?.imageEdits).toEqual(messages[2].metadata?.imageEdits);
   });
 
-  test('forwards the transport error from the DSH stream with the confirmed failed request ID', async () => {
+  test.each([false, true, undefined])('only forwards a stream error with a confirmed inactive request (hasActiveRun=%s)', async hasActiveRun => {
     const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
     const message = 'terminated: other side closed (UND_ERR_SOCKET)';
     const client = {
@@ -1409,16 +1393,24 @@ describe('DshRuntimeAdapter', () => {
         bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
     });
     const evidence = vi.spyOn(DshRemoteTurnEvidence.prototype, 'query').mockResolvedValueOnce({
-      status: 'failed', runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+      status: DshRemoteTurnStatus.Failed, runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION, hasActiveRun,
     });
     const terminal = vi.fn();
+    const reconcile = vi.fn();
+    adapter.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, reconcile);
     adapter.on('error', vi.fn());
     adapter.on('runTermination', terminal);
     try {
       await adapter.continueSession('local', 'hello', { requestId: 'request',
         localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
-      expect(evidence).toHaveBeenCalledWith('local', 'request');
-      expect(terminal).toHaveBeenCalledWith('local', 'request', 'failed', message);
+      expect(evidence).toHaveBeenCalledWith('local', 'request', undefined, false, expect.any(Function));
+      if (hasActiveRun === false) {
+        expect(terminal).toHaveBeenCalledWith('local', 'request', DshRemoteTurnStatus.Failed, message);
+        expect(reconcile).not.toHaveBeenCalled();
+      } else {
+        expect(terminal).not.toHaveBeenCalled();
+        expect(reconcile).toHaveBeenCalledWith('local', 'request');
+      }
     } finally {
       evidence.mockRestore();
     }
@@ -1879,8 +1871,11 @@ describe('DshRuntimeAdapter', () => {
     };
     expect(extractGoalFromProjections(realDshProjection)).toEqual({
       id: 'goal-uuid-1',
+      revision: 3,
       objective: 'Build a release checklist',
       status: CoworkGoalStatus.Blocked,
+      maxGoalRounds: 256,
+      blockedCode: 'missing-credentials',
       createdAt: 1700000000000,
       updatedAt: 1700000005000,
       blockedAt: 1700000005000,
@@ -2149,7 +2144,7 @@ describe('DshRuntimeAdapter', () => {
     adapter.on('sessionStatus', (_sid, st) => statuses.push(st));
 
     const resumed = await adapter.runGoalCommand('cw-goal-legacy', '/goal resume');
-    expect(resumed?.objective).toBe('Legacy objective');
+    expect(resumed.goal?.objective).toBe('Legacy objective');
     expect(executeCommand).toHaveBeenCalledWith({
       agentId: 'dsh-goal-1',
       line: '/goal Legacy objective',
@@ -2214,6 +2209,191 @@ describe('DshRuntimeAdapter', () => {
     expect(bindSessionContext).toHaveBeenNthCalledWith(2, expect.objectContaining({
       customSystemPrompt: '',
     }));
+  });
+
+  test('syncs native /plan before prompt, distinguishes ASK_CANCELLED vs ASK_ABORTED, hydrates cold sessions without getGoal, and broadcasts projection/activation updates', async () => {
+    const { store } = createInMemoryStore({
+      id: 'cw-native-plan',
+      cwd: '/tmp/work',
+      systemPrompt: '',
+    });
+
+    const emitter = new EventEmitter();
+    const waterfallMap = new Map<string, (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>>();
+    let pushControlFrame!: (frame: Record<string, unknown>) => void;
+    let endControlStream!: () => void;
+    const controlQueue: Array<Record<string, unknown>> = [];
+    let controlWake: (() => void) | null = null;
+    let controlDone = false;
+    pushControlFrame = (frame) => {
+      controlQueue.push(frame);
+      controlWake?.();
+      controlWake = null;
+    };
+    endControlStream = () => {
+      controlDone = true;
+      controlWake?.();
+      controlWake = null;
+    };
+
+    const callOrder: string[] = [];
+    const executeCommand = vi.fn(async (params: { line: string }) => {
+      callOrder.push(`cmd:${params.line}`);
+      return { commandId: 'cmd-p1', result: { kind: 'success' as const, text: 'Plan mode on.' } };
+    });
+    const promptSession = vi.fn(async () => {
+      callOrder.push('prompt');
+      return { accepted: true };
+    });
+    const getGoal = vi.fn(async () => ({
+      id: 'goal-live',
+      revision: 1,
+      objective: 'Live goal',
+      phase: 'active' as const,
+      maxGoalRounds: 10,
+      roundsStarted: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      activation: 'armed' as const,
+    }));
+    const getSessionProjections = vi.fn(async () => ({
+      values: {
+        plan: { active: true, pending: false },
+        goal: {
+          goal: { id: 'goal-cold', revision: 2, objective: 'Cold goal', phase: 'active', maxGoalRounds: 10 },
+          roundsStarted: 2,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      },
+    }));
+
+    const fakeClient = Object.assign(emitter, {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-native-plan-1' })),
+      executeCommand,
+      promptSession,
+      getGoal,
+      getSessionProjections,
+      isConnected: () => true,
+      observeSessionControl: vi.fn(async function* () {
+        while (!controlDone || controlQueue.length > 0) {
+          const next = controlQueue.shift();
+          if (next) {
+            yield next;
+            continue;
+          }
+          await new Promise<void>((resolve) => { controlWake = resolve; });
+        }
+      }),
+      onWaterfall: vi.fn((event: string, handler: (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>) => {
+        waterfallMap.set(event, handler);
+        return () => { waterfallMap.delete(event); };
+      }),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: {} } };
+      }),
+    }) as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    const planEvents: Array<{ active: boolean; pending: boolean }> = [];
+    const goalEvents: Array<CoworkGoal | null> = [];
+    adapter.on('planUpdate', (_sid, p) => planEvents.push(p));
+    adapter.on('goalUpdate', (_sid, g) => goalEvents.push(g));
+
+    // Start session in native Plan Mode -> calls `/plan` before `promptSession`.
+    await adapter.startSession('cw-native-plan', 'Design auth', {
+      collaborationMode: 'plan',
+    });
+    expect(callOrder).toEqual(['cmd:/plan', 'prompt']);
+    expect(planEvents.at(-1)).toEqual({ active: true, pending: false });
+
+    // Cold session hydration does NOT call `getGoal` and marks activation `disarmed`.
+    const hydrated = await adapter.hydrateSessionModes('cw-native-plan');
+    expect(getGoal).not.toHaveBeenCalled();
+    expect(hydrated.live).toBe(false);
+    expect(hydrated.plan).toEqual({ active: true, pending: false });
+    expect(hydrated.goal?.activation).toBe('disarmed');
+
+    // Control stream projection updates plan & goal and marks session live; activation event updates outside active turn.
+    pushControlFrame({
+      type: 'projection',
+      sessionId: 'dsh-native-plan-1',
+      seq: 5,
+      changes: [
+        { key: 'plan', val: { active: true, pending: true } },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(planEvents.at(-1)).toEqual({ active: true, pending: true });
+    });
+    emitter.emit('remote:goal/activation-changed', {
+      sessionId: 'dsh-native-plan-1',
+      goal: { id: 'goal-cold', revision: 2, activation: 'armed' },
+    });
+    expect(goalEvents.at(-1)?.activation).toBe('armed');
+
+    // User dismissing a local-only question returns ASK_CANCELLED; abort returns ASK_ABORTED.
+    const questionHandler = waterfallMap.get('user-questions/request')!;
+    const reqIds: string[] = [];
+    adapter.on('permissionRequest', (_sid, req) => reqIds.push(req.requestId));
+
+    const dismissPromise = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-dismiss',
+      agentId: 'dsh-native-plan-1',
+      request: {
+        callId: 'call-dismiss',
+        questions: [{ id: 'plan-review', question: 'Approve?', options: [{ label: 'Approve' }], intent: { kind: 'plan-review', approve: 'Approve' } }],
+      },
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() => expect(reqIds.length).toBe(1));
+    await adapter.respondToPermission(reqIds[0], { behavior: 'deny', message: 'User dismissed' });
+    expect(await dismissPromise).toEqual({
+      kind: 'rejected',
+      error: expect.objectContaining({ name: 'UserQuestionError', code: 'ASK_CANCELLED' }),
+    });
+
+    const abortCtrl = new AbortController();
+    const abortPromise = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-abort',
+      agentId: 'dsh-native-plan-1',
+      request: {
+        callId: 'call-abort',
+        questions: [{ id: 'plan-review', question: 'Approve?', options: [{ label: 'Approve' }] }],
+      },
+      signal: abortCtrl.signal,
+    });
+    await vi.waitFor(() => expect(reqIds.length).toBe(2));
+    abortCtrl.abort();
+    expect(await abortPromise).toEqual({
+      kind: 'rejected',
+      error: expect.objectContaining({ name: 'UserQuestionError', code: 'ASK_ABORTED' }),
+    });
+
+    // Remote turn rejects `/plan` prompts.
+    await expect(adapter.continueSession('cw-native-plan', '/plan refactor', {
+      requestId: 'req-remote-1',
+      remoteTurn: {
+        beforeDispatch: () => undefined,
+        onAccepted: () => undefined,
+        assertDelegate: () => undefined,
+        allowedAgentIds: [],
+      },
+    })).rejects.toThrow('This command cannot be admitted as a remote prompt.');
+
+    endControlStream();
   });
 
   test('submitSteer waits for user/message without splitting in-flight output and handles natural completion', async () => {
@@ -2934,6 +3114,12 @@ describe('DshRuntimeAdapter', () => {
       store: multiStore,
       resolveDefaultPermissionPreset: () => defaultPreset,
     });
+
+    sessions.set('unbound', { id: 'unbound', cwd: '/tmp/unbound', claudeSessionId: null, permissionPreset: null });
+    await expect(adapter.setSessionPermissionPreset(DshPermissionPreset.FullAccess, 'unbound', () => {}, true))
+      .rejects.toThrow();
+    expect(sessions.get('unbound')?.permissionPreset).toBeNull();
+    expect(setPermissionPreset).not.toHaveBeenCalled();
 
     // Switch Session A to FullAccess — must ONLY update Session A and NOT bleed to Session B or global default.
     await adapter.setSessionPermissionPreset(DshPermissionPreset.FullAccess, 'sess-a');

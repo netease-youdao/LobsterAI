@@ -286,12 +286,15 @@ export function cloudHeader(run:Run|undefined,messages:CloudMessage[],tools:Clou
   const tool = activeTools.filter(t => t.status==='running').pop();
   return {kind:'moving',label:tool ? toolNames[tool.name || '']?.[1] || '正在调用工具' : '执行中…'};
 }
+export function cloudToolStatus(t:CloudTool,ownerStatus:string):string {
+  const ended = ['succeeded','failed','cancelled'].includes(ownerStatus);
+  return t.outcome === 'not_started' ? '未开始' : t.outcome === 'unknown' ? '结果待核对' : cloudStatus(t.outcome) ||
+    (ended && ['queued','running','waiting_user'].includes(t.status || '') ? '任务已结束，工具结果未确认' : cloudStatus(t.status));
+}
 export function cloudToolTitle(t:CloudTool,ownerStatus:string,tr:(s:string)=>string):string {
   const names = toolNames[t.name || ''];
   if (names && !t.outcome && t.status === 'running' && ownerStatus === 'running') return tr(names[1]);
-  const ended = ['succeeded','failed','cancelled'].includes(ownerStatus);
-  const state = t.outcome === 'not_started' ? '未开始' : t.outcome === 'unknown' ? '结果待核对' : cloudStatus(t.outcome) ||
-    (ended && ['queued','running','waiting_user'].includes(t.status || '') ? '任务已结束，工具结果未确认' : cloudStatus(t.status));
+  const state = cloudToolStatus(t,ownerStatus);
   const title = names ? tr(names[0]) : t.name || tr('工具调用');
   return state && state !== '已完成' ? title+' · '+tr(state) : title;
 }

@@ -12,7 +12,16 @@
  * bridge with the DSH `AbortSignal` so user cancellation aborts host work.
  */
 
+import { randomUUID } from 'node:crypto';
+import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+
+import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
+import {
+  assertScheduleToolAllowedForCaller,
+  SCHEDULE_DELIVERY_TARGET_ENUM,
+  SCHEDULE_TOOL_NAME,
+} from './host-tools-helpers.mjs';
 import {
   callLobsterBridge,
   getHostState,
@@ -23,6 +32,23 @@ import {
 
 export const name = 'lobster-host-tools';
 export const inject = ['tools'];
+
+// Aborting fetch alone loses the completion witness while the Electron
+// provider may still be writing. Cancel its invocation, keep reading the reply.
+async function executeOnDesktop(state, payload, signal) {
+  signal.throwIfAborted();
+  const invocation = randomUUID();
+  const cancel = () => {
+    void callLobsterBridge(state, '/dsh-bridge/tool-cancel', { invocation }, AbortSignal.timeout(3000))
+      .catch(() => { /* The original invocation remains authoritative. */ });
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await callLobsterBridge(state, '/dsh-bridge/tool-execute', { ...payload, invocation });
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
 
 const MEMORY_TOOL_NAMES = new Set([
   'lobster_memory_search',
@@ -92,13 +118,87 @@ function toDshParameterMap(jsonSchema) {
   return map;
 }
 
+const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
 function renderHostToolOutput(_args, value) {
-  if (Array.isArray(value?.content) && value.content.every(block => block?.type === 'text' && typeof block.text === 'string')) {
-    return value.content;
+  if (Array.isArray(value?.content)) {
+    const textBlocks = value.content
+      .filter(block => block?.type === 'text' && typeof block.text === 'string')
+      .map(block => ({ type: 'text', text: block.text }));
+    if (textBlocks.length > 0 && textBlocks.length === value.content.length) {
+      return textBlocks;
+    }
+    if (value.content.some(block => block?.type === 'image')) {
+      const parts = value.content.map((block) => {
+        if (block?.type === 'text' && typeof block.text === 'string') return block.text;
+        if (block?.type === 'image') {
+          const mediaType = typeof block.mimeType === 'string' ? block.mimeType : 'unknown media type';
+          return `[image captured: ${mediaType}]`;
+        }
+        return JSON.stringify(block ?? null);
+      });
+      return [{ type: 'text', text: parts.join('\n') }];
+    }
   }
   const text = typeof value === 'string' ? value
     : typeof value?.text === 'string' ? value.text : JSON.stringify(value ?? null);
   return [{ type: 'text', text }];
+}
+
+async function prepareHostToolImageProjection(ctx, exec, content) {
+  const imageIndexes = [];
+  const decoded = [];
+  for (let i = 0; i < content.length; i += 1) {
+    const block = content[i];
+    if (!block || typeof block !== 'object' || block.type !== 'image') continue;
+    imageIndexes.push(i);
+    if (typeof block.mimeType !== 'string' || !ALLOWED_IMAGE_MEDIA_TYPES.has(block.mimeType) || typeof block.data !== 'string' || !block.data) {
+      return null;
+    }
+    decoded.push({ data: Buffer.from(block.data, 'base64'), mediaType: block.mimeType });
+  }
+  if (decoded.length === 0) return null;
+
+  const attachments = ctx.get?.('attachments');
+  if (!attachments || typeof attachments.saveImages !== 'function') return null;
+
+  const routed = exec.agent?.session?.requestHeader?.()?.config;
+  const provider = routed?.provider ?? exec.agent?.options?.provider;
+  const model = routed?.model ?? exec.agent?.options?.model;
+  const llm = ctx.get?.('llm');
+  if (provider && model && llm && typeof llm.resolveModelInfo === 'function') {
+    try {
+      const info = await llm.resolveModelInfo(provider, model, exec.signal);
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
+        return content.map((block) => {
+          if (block?.type === 'text' && typeof block.text === 'string') return { type: 'text', text: block.text };
+          if (block?.type === 'image') {
+            return { type: 'text', text: `[image unavailable: model "${model}" does not accept image input]` };
+          }
+          return { type: 'text', text: JSON.stringify(block ?? null) };
+        });
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const refs = await attachments.saveImages(decoded);
+    const refByIndex = new Map(imageIndexes.map((idx, offset) => [idx, refs[offset]]));
+    const projected = [];
+    for (let i = 0; i < content.length; i += 1) {
+      const block = content[i];
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        projected.push({ type: 'text', text: block.text });
+      } else if (block?.type === 'image' && refByIndex.has(i)) {
+        projected.push({ type: 'image', attachment: refByIndex.get(i) });
+      }
+    }
+    return projected.length > 0 ? projected : null;
+  } catch {
+    return null;
+  }
 }
 
 const BUILTIN_HOST_TOOL_SPECS = [
@@ -166,6 +266,11 @@ const BUILTIN_HOST_TOOL_SPECS = [
         taskId: { type: 'string', description: '任务 ID（update/toggle/delete 必填）。' },
         name: { type: 'string', description: '任务名称（create 必填）。' },
         prompt: { type: 'string', description: '触发时执行的指令（create 必填）。' },
+        deliveryTarget: {
+          type: 'string',
+          enum: [...SCHEDULE_DELIVERY_TARGET_ENUM],
+          description: '结果投递位置（可选）。在 IM 对话中创建任务省略时默认 current_chat（自动推送回当前 IM 对话/群）；若用户要求仅留在客户端不推送 IM，传 desktop。修改任务省略时保留原投递设置。',
+        },
         popoGroup: { type: 'string', description: '泡泡群定时消息的投递目标（create/update）。在该群中填 current，私聊中填用户指定的该机器人已知群号。' },
         popoAtUids: { type: 'array', items: { type: 'string' }, description: '定时消息要在泡泡群内真正 @ 的成员账号或数字 AppID。使用用户明确指定的对象，姓名不明确时请用户在群里 @ 对方。' },
         scheduleKind: {
@@ -190,6 +295,8 @@ function createBridgeTool(ctx, state, spec) {
   if (!toolName || toolName === 'run_code') {
     throw new Error(`lobster-host-tools: invalid tool name "${toolName}"`);
   }
+  /** @type {WeakMap<object, unknown[]>} */
+  const imageProjections = new WeakMap();
   return defineTool({
     name: toolName,
     description: String(spec.description || `LobsterAI host tool: ${toolName}`),
@@ -201,10 +308,19 @@ function createBridgeTool(ctx, state, spec) {
         ? { lobsterToolResult: { details: value.details ?? null, isError: value.isError === true } }
         : null,
     },
+    projectContent(exec) {
+      return imageProjections.get(exec);
+    },
     ...(typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0 ? { timeoutMs: spec.timeoutMs } : {}),
     ...(spec.deferLoading === true ? { deferLoading: true } : {}),
     ...(spec.isConcurrencySafe === true ? { isConcurrencySafe: () => true } : {}),
     async execute(args, exec) {
+      if (toolName === SCHEDULE_TOOL_NAME) {
+        assertScheduleToolAllowedForCaller(exec.agent, delegationDepthOf);
+      }
+      if (exec.host !== undefined && toolName === DELIVER_FILE_TOOL) {
+        throw new Error('lobster_deliver_file only operates on files on this desktop machine.');
+      }
       const sessionId = resolveSessionId(exec);
       const bound = resolveSessionContext(ctx, state, sessionId);
       const workspaceDir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);
@@ -235,9 +351,8 @@ function createBridgeTool(ctx, state, spec) {
           };
         }
       }
-      const result = await callLobsterBridge(
+      const result = await executeOnDesktop(
         state,
-        '/dsh-bridge/tool-execute',
         {
           toolName,
           ...(Array.isArray(bound?.remoteAllowedAgentIds) ? { remoteRequestId: bound.remoteRequestId } : {}),
@@ -258,13 +373,33 @@ function createBridgeTool(ctx, state, spec) {
       if (!result.ok) {
         throw new Error(result.error || `Host tool "${toolName}" failed`);
       }
-      return result.data ?? { ok: true };
+      const data = result.data ?? { ok: true };
+      if (Array.isArray(data?.content) && data.content.some(block => block?.type === 'image')) {
+        const projected = await prepareHostToolImageProjection(ctx, exec, data.content);
+        if (projected) {
+          imageProjections.set(exec, projected);
+        }
+      }
+      return data;
     },
   });
 }
 
 export function apply(ctx) {
   const state = getHostState(ctx);
+  ctx.on('tools/execute', async (exec, next) => {
+    const started = Date.now();
+    const fields = { session: exec.agent?.id, name: exec.name, call: exec.callId, host: process.pid };
+    const cancel = () => ctx.logger.info('[DesktopTool] cancel', fields, Date.now() - started);
+    exec.signal.addEventListener('abort', cancel, { once: true });
+    try {
+      ctx.logger.debug('[DesktopTool] dispatch', fields);
+      return await next();
+    } finally {
+      exec.signal.removeEventListener('abort', cancel);
+      if (exec.signal.aborted || Date.now() - started >= 5000) ctx.logger.info('[DesktopTool] settled', fields, Date.now() - started);
+    }
+  });
   /** @type {Map<string, () => void>} */
   const builtinDisposers = new Map();
   /** @type {Map<string, () => void>} */

@@ -45,17 +45,23 @@ import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
-import { readGift, claimGift, Gift, GiftError } from '../model/DailyCheckIn';
+import { workspaceTeamId } from '../model/Workspace';
+import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
+import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
 import { artifactDetailPath, resolveRemoteArtifact, remoteArtifactFile } from '../model/Artifacts';
 import { uploadInputs } from '../model/RemoteInputUpload';
-import { effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
+import { cachedModelRequiringConfirmation, effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
+import { InputBaseline,InputVersionConflict,inputAdvanced,inputRetryDelays,inputSendTimeout,inputVersionCode,
+  inputVersionReason,submittedInput } from '../model/RemoteContinue';
 import { InputCaps,InputServerCaps,detailModelNotice,supportsInputAttachments,ModelSelectionUnavailable,PendingText,HomeSelection,ModelChoice,restoreHomeModel,AttachmentSubmission,confirmedDraftIds,canCreate,canContinue,commandErrorMessage,parseSend,prepareText } from '../model/RemoteContinue';
 import { recoverDesktopSend, UnsentCommand } from '../model/DesktopSendRecovery';
 import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
 import { SettingsRejected,SettingsModel,settingsModels,selectableModels } from '../model/AgentSettings';
 import { systemDateTime } from '@kit.BasicServicesKit';
+import { PermissionSheet } from '../components/PermissionSheet';
+import { desktopPermissionDefault,permissionAvailable,permissionNames,permissionValues,changePermission,reflectsPermissionChange } from '../model/SessionPermission';
 import { StopTarget,canStop,stopRun,stopReceipt } from '../model/RemoteStop';
 import { ConversationTitle } from '../components/ConversationTitle';
 import { preferences } from '@kit.ArkData';
@@ -66,7 +72,7 @@ import { HomeAgentHeader } from '../components/HomeAgentHeader';
 import { customHomeAgent, homeAgentRestriction, composerAgent,ComposerAgent,conversationAvatar } from '../model/DrawerAgents';
 import { AgentDirectory, CatalogAgent, canSelectAgent, catalogLabel, loadAgentDirectory, usableAgent } from '../model/AgentCatalog';
 import { ConversationCache, cacheGeneration } from '../model/ConversationCache';
-import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, prependHistory } from '../model/RemoteHistory';
+import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
 import { historyRequest, readDesktopHistory, SessionReadUnavailable, HistoryReadFailure, BusinessReadUnauthorized } from '../model/RemoteHistoryRequest';
 import { SnapshotRateLimit, SnapshotReadRetry } from '../model/RemoteReadRetry';
 import { downloadInputFile, InputConnection } from '../model/RemoteInputFile';
@@ -102,7 +108,7 @@ import { shouldOpenDrawer } from '../model/DrawerGesture';
 import { SessionDrawer } from '../components/SessionDrawer';
 import { KeyboardAvoidMode, router } from '@kit.ArkUI';
 import { capabilities, HomeCapability, HomeCase } from '../model/HomeCatalog';
-import { caseInset, caseLargeOnly, caseSheetWidth, caseTabsFit, largeCaseText, narrowCases } from '../model/HomeCaseLayout';
+import { caseInset, caseLargeOnly, caseSheetWidth, caseTabsFit, largeCaseText } from '../model/HomeCaseLayout';
 
 interface BackgroundReadTarget { id:string; deviceId:string; previousRun?:string; expectedRun?:string }
 
@@ -127,6 +133,7 @@ struct Index {
     return this.devicesOpen ? $r('app.color.profile_canvas') : $r('app.color.home_canvas');
   }
   private syncShellBars():void {
+    if (this.drawerOpen || this.devicesOpen || this.historyOpen && !this.historyDetail || this.searchOpen && !this.searchDetail) this.cancelResend();
     if (!this.pageVisible) return;
     const surface = this.drawerOpen ? $r('app.color.drawer_canvas') : this.pageCanvas();
     this.shellBars.rootPage(this.host(),surface,this.drawingDrawer);
@@ -153,6 +160,7 @@ struct Index {
     this.syncCameraDrafts();
   }
   private syncCameraDrafts():void {
+    if (this.resendPending && this.resendFiles !== this.attachmentKey()) this.cancelResend();
     const items = this.attachments.concat(this.cloudAttachments);
     // Saved copies of the active editor become stale until the next switch.
     if (this.currentId) items.push(...this.homeAttachments);
@@ -208,11 +216,16 @@ struct Index {
     return downloadInputFile(this.getUIContext().getHostContext()!,connection,session,message,block);
   }
 
+  private artifactSessionReady(session:string):boolean {
+    return this.liveControl?.session === session && !this.liveStale && !this.messageReadFailed &&
+      this.currentId === session && this.pageVisible;
+  }
+
   private async resolveArtifact(file:Artifact,session:string):Promise<Artifact> {
     if (!this.remoteIds.has(session) && localPreview) return file;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
     const generation = cacheGeneration();
-    const current = ():boolean => this.liveControl?.session === session && !this.liveStale && !this.messageReadFailed && this.currentId === session && this.pageVisible && generation === cacheGeneration() &&
+    const current = ():boolean => this.artifactSessionReady(session) && generation === cacheGeneration() &&
       this.remoteIds.has(session) && conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
       !!conn && this.historyScope === JSON.stringify([conn.origin,conn.owner]);
     if (!conn || !current()) throw new Error('会话已切换，请重试');
@@ -380,6 +393,14 @@ struct Index {
     const model = explicit || this.detailIdentity({ref:'',version:'',thinking:''});
     return model ? [model.name,explicit ? this.detailChoice.thinking : this.liveControl?.modelThinking].filter(s => !!s).join(' · ') : this.tr('选择模型');
   }
+  private cachedModelForSwitch(value:ModelChoice):string {
+    if (!this.detailChoice.ref && !this.sessionDefault()) return '';
+    const previous = this.detailIdentity(this.detailChoice);
+    const next = this.detailIdentity(value);
+    if (!previous || !next) return '';
+    return cachedModelRequiringConfirmation(this.detailChanges,previous,next,
+      this.current()?.messages || [],!!this.beforeMessage)?.name || '';
+  }
   private chooseDetail(value:ModelChoice):void {
     if (!this.liveControl || this.liveControl.session !== this.currentId || this.sendingText && !this.pendingText) { return; }
     const previous = this.detailIdentity(this.detailChoice), next = this.detailIdentity(value);
@@ -428,10 +449,13 @@ struct Index {
     return row.runId;
   }
   private stopAllowed():boolean {
+    return this.canStopTarget();
+  }
+  private canStopTarget(expiredQuestionRun?:string):boolean {
     const target = this.liveControl;
     return this.pickerOnline && !!target && target.session === this.currentId && !this.liveStale && !this.readingMessages && !this.messageReadFailed &&
       !this.catalogError && !this.catalogBusy && !this.stopRecords.has(this.stopKey(target)) &&
-      canStop(target,this.findDesktop(target.device));
+      canStop(target,this.findDesktop(target.device),expiredQuestionRun);
   }
   private pollStoppedRun(target:StopTarget):void {
     clearTimeout(this.stopPoll);
@@ -475,10 +499,11 @@ struct Index {
     } catch (_) { /* Keep the original command while its outcome is unknown. */ }
     if (current() && id && this.stopIds.get(key) === id) { this.pollStoppedRun(target); }
   }
-  private async stopRemote():Promise<void> {
+  private async stopRemote(expiredQuestionRun?:string):Promise<void> {
     const target = this.liveControl;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
-    if (!conn || !target || !this.stopAllowed()) { return; }
+    if (!conn || !target || !this.canStopTarget(expiredQuestionRun)) { return; }
+    if (expiredQuestionRun && target.run !== expiredQuestionRun) { return; }
     const key = this.stopKey(target);
     const id = util.generateRandomUUID();
     const stop = analytics.begin('remote_command',{'operation':'stop','command_id':id,'command_type':'cancel_run'});
@@ -996,11 +1021,13 @@ struct Index {
     this.startRealtime(); this.syncPickerMonitor();
     this.refreshUnread();
     if (this.pageVisible) {
+      this.refreshVisibleGift();
       this.syncHistory(); this.scheduleLive();
       if (this.pendingText && !this.sendingText) this.queueTextCheck();
     }
   };
   private appBackground = ():void => {
+    this.pauseInputSync();
     this.flushDraft();
     if (this.inForeground === false) return;
     settingsConversation.setForeground(false);
@@ -1143,6 +1170,7 @@ struct Index {
       this.deleteDialog?.close(); this.deletionAttempt++; this.deletedRemote.clear(); this.deletionIds.clear(); this.deletionCaps = undefined; this.deleting = '';
       this.remoteIds.clear(); this.catalogRead = undefined; this.catalogMore = false; this.catalogCount = 0;
       this.agentDirectories = new Map(); this.readyAgentIds.clear();
+      this.initialPermission = ''; this.permissionOpen = false; this.permissionTarget = undefined;
       this.resetHomeMetadata(); this.desktopEpoch++; this.statusRetryDevice = undefined;
       this.catalogLoaded = false; this.catalogBusy = false; this.catalogError = ''; this.catalog = {items:[]}; this.selectedDesktop = '';
       if (connection && !localPreview) {
@@ -1197,6 +1225,11 @@ struct Index {
           try { this.snapshotStore?.forgetSessions(scope,absent); } catch (_) {}
           this.removeCachedRows(absent);
         }
+      }
+      const active = this.liveControl;
+      if (active && read.facts.some(f => inputAdvanced(active,{session:f.sessionId,device:f.deviceId,
+        version:f.controlVersion,inputVersion:f.inputVersion}))) {
+        this.readLive(active,this.historyEpoch,1000);
       }
       this.recordFacts(read.facts.filter(f => !this.deletedRemote.has(f.sessionId)),read.serverTime,catalogVersion);
       try {
@@ -1388,10 +1421,12 @@ struct Index {
           this.showHistory(target.session,merged,false); this.beforeMessage = merged.before;
           this.refreshManifests();
           if (merged.before) { this.olderCursors.add(merged.before); }
+          if (merged === page) this.continueActivityHistory(target.session,this.activityPageLimit);
           try { this.snapshotStore?.save(this.historyScope,target.device,target.session,page,generation); } catch (_) {}
         }
         if (page.fact) this.recordFacts([page.fact],page.serverTime);
         this.liveSequence = page.sequence; this.liveViewVersion = page.viewVersion; this.realtime.watchSession(target.session,page.sequence,baseline); this.liveControl = page.control; this.liveStale = false; this.reconcileModel();
+        this.resolveInputSync(page.control);
       }
       if (systemDateTime.getUptime(systemDateTime.TimeType.STARTUP)-this.lastManifestRead >= 30000) this.refreshManifests();
       this.scheduleLive();
@@ -1418,14 +1453,31 @@ struct Index {
     return true;
   }
 
-  private async loadEarlier(id:string):Promise<void> {
+  // Limit background reads for unusually long responses. Manual paging is still available.
+  private readonly activityPageLimit:number = 8;
+
+  private continueActivityHistory(id:string,remaining:number):void {
+    const cursor = this.beforeMessage;
+    if (!cursor || remaining <= 0 || !needsActivityHistory(this.current()?.messages ?? [])) return;
+    const epoch = this.historyEpoch;
+    const generation = cacheGeneration();
+    const connection = AppStorage.get<InputConnection>('remoteInputConnection');
+    // Yield the shared read slot to realtime updates and manual pulls between pages.
+    setTimeout(() => {
+      if (epoch !== this.historyEpoch || cursor !== this.beforeMessage || generation !== cacheGeneration() ||
+          connection !== AppStorage.get<InputConnection>('remoteInputConnection')) return;
+      this.loadEarlier(id,remaining-1);
+    },100);
+  }
+
+  private async loadEarlier(id:string,remaining:number = 0):Promise<void> {
     if (!this.pageVisible || !this.inForeground || !this.pickerOnline || this.currentId !== id ||
         this.liveRequestEpoch === this.historyEpoch || !this.beforeMessage || !this.liveControl ||
         this.snapshotUnverified || this.partialHistory || this.snapshotError) return;
-    await this.restoreHistory(id,this.beforeMessage);
+    await this.restoreHistory(id,this.beforeMessage,remaining);
   }
 
-  private async restoreHistory(id:string, before:string = ''): Promise<void> {
+  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit): Promise<void> {
     const session = this.current();
     const connection = AppStorage.get<InputConnection>('remoteInputConnection');
     if (!connection || !session?.deviceId || !this.remoteIds.has(id) || this.readingMessages) { return; }
@@ -1472,6 +1524,7 @@ struct Index {
       if (!before && page.control) {
         const control = page.control;
         this.liveControl = control; this.liveSequence = page.sequence || ''; this.liveViewVersion = page.viewVersion; this.realtime.watchSession(id,this.liveSequence,baseline); this.liveStale = false;
+        this.resolveInputSync(control);
         const key = this.stopKey(control);
         const recorded = this.stopRecords.get(key);
         if (recorded && (!['queued','running','reconciling','cancelling'].includes(control.status) ||
@@ -1483,6 +1536,9 @@ struct Index {
       if (!before && page.fact) this.recordFacts([page.fact],page.serverTime);
       this.beforeMessage = page.before;
       if (!before) { this.recoverText(); }
+      if (!before || (this.current()?.messages.length ?? 0) > session.messages.length) {
+        this.continueActivityHistory(id,remaining);
+      }
     } catch (e) {
       if (epoch === this.historyEpoch && generation === cacheGeneration() && this.currentId === id &&
         this.current()?.deviceId === session.deviceId && connection === AppStorage.get<InputConnection>('remoteInputConnection')) {
@@ -1500,7 +1556,7 @@ struct Index {
           this.historyRoute = undefined; this.beforeMessage = ''; this.liveControl = undefined;
           this.olderCursors.clear();
           this.readingMessages = false;
-          await this.restoreHistory(id);
+          await this.restoreHistory(id,'',0);
         } else {
           this.messageReadFailed = true;
           if (!before) {
@@ -1514,6 +1570,7 @@ struct Index {
   }
 
   private selectSession(id: string, fresh: boolean = false, keepCloud:boolean = false): void {
+    if (fresh || id !== this.currentId) { this.initialPermission = ''; this.permissionOpen = false; }
     if (id) analytics.page('conversation',this.searchOpen ? 'search' : this.historyOpen ? 'history' : 'drawer');
     else if (fresh) analytics.page('new_task','drawer');
     if (!keepCloud) this.closeHomeCloud();
@@ -1585,15 +1642,99 @@ struct Index {
 
   private leaveTextSend():void {
     this.checkBackoff = 0;
+    this.clearInputSync();
     this.sendEpoch++; clearTimeout(this.sendPoll); this.cancelLive(); this.liveStale = false;
     this.clearSnapshotRetry();
     if (!this.outgoingTurn?.commandId) this.outgoingTurn = undefined;
     this.pendingText = undefined; this.sendingText = false; this.textStatus = '';
   }
 
+  private inputConflict?:InputBaseline;
+  @State private inputSyncing:boolean = false;
+  @State private inputSyncPaused:boolean = false;
+  @State private resendPending:boolean = false;
+  private syncTimer:number = -1;
+  private resendTimer:number = -1;
+  private resendFiles:string = '';
+  private resendAction?:()=>void;
+
+  private attachmentKey():string {
+    return JSON.stringify(this.attachments.map(item => item.id));
+  }
+
+  private cancelResend():void {
+    clearTimeout(this.resendTimer);
+    this.resendPending = false;
+    this.resendAction = undefined;
+  }
+
+  private pauseInputSync():void {
+    this.cancelResend();
+    clearTimeout(this.syncTimer);
+    this.inputSyncPaused = this.inputSyncing;
+  }
+
+  private clearInputSync():void {
+    this.pauseInputSync();
+    this.inputSyncing = false;
+    this.inputSyncPaused = false;
+    this.inputConflict = undefined;
+  }
+
+  private resolveInputSync(control:StopTarget):void {
+    if (!this.inputConflict || !inputAdvanced(this.inputConflict,control)) return;
+    const send = this.resendAction;
+    this.clearInputSync();
+    // Finish applying the new control and release the read lock before submission.
+    if (send) Promise.resolve().then(send);
+  }
+
+  private syncRejectedInput(base:InputBaseline):void {
+    if (base.session !== this.currentId || base.device !== this.current()?.deviceId) return;
+    this.clearInputSync();
+    if (inputAdvanced(base,this.liveControl)) return;
+    this.inputConflict = base;
+    this.inputSyncing = true;
+    this.retryInputSync(0);
+  }
+
+  private retryInputSync(attempt:number):void {
+    clearTimeout(this.syncTimer);
+    const base = this.inputConflict;
+    if (!base) return;
+    if (!this.pageVisible || !this.inForeground) { this.pauseInputSync(); return; }
+    this.inputSyncPaused = false;
+    const target = this.liveControl;
+    if (target && target.session === base.session && target.device === base.device && this.pickerOnline) {
+      this.readLive(target,this.historyEpoch,1000);
+    }
+    if (attempt < inputRetryDelays.length) {
+      this.syncTimer = setTimeout(() => this.retryInputSync(attempt+1),inputRetryDelays[attempt]);
+    } else this.inputSyncPaused = true;
+  }
+
+  private refreshBeforeResend(base:InputBaseline,dictated:boolean):void {
+    const epoch = this.sendEpoch, scope = this.historyScope, draft = this.draft;
+    const conn = AppStorage.get<InputConnection>('remoteInputConnection');
+    const files = this.attachmentKey();
+    this.resendFiles = files;
+    this.resendPending = true;
+    this.resendAction = ():void => {
+      if (epoch !== this.sendEpoch || scope !== this.historyScope || !this.pageVisible || !this.inForeground ||
+          conn !== AppStorage.get<InputConnection>('remoteInputConnection') || this.currentId !== base.session ||
+          this.draft !== draft || files !== this.attachmentKey() || !inputAdvanced(base,this.liveControl)) return;
+      this.submitText(false,false,dictated);
+    };
+    this.resendTimer = setTimeout(() => {
+      this.cancelResend();
+      this.getUIContext().getPromptAction().showToast({message:this.tr('消息未发送，草稿已保留，请稍后重试。')});
+    },inputSendTimeout);
+    this.retryInputSync(0);
+  }
+
   private remoteTextEnabled():boolean {
     const target = this.liveControl;
-    return this.pickerOnline && !this.desktopLock() && !!target && target.session === this.currentId && !this.pendingText && !this.sendingText &&
+    return this.pickerOnline && !this.desktopLock() && !this.resendPending && !!target && target.session === this.currentId && !this.pendingText && !this.sendingText &&
       !this.liveStale && !this.messageReadFailed && !this.readingMessages && !this.catalogError && !this.catalogBusy &&
       canContinue(target,this.findDesktop(target.device));
   }
@@ -1677,7 +1818,11 @@ struct Index {
     if (checkOnly && home && (this.cloudLocation || this.homeCloud.length || this.selectedDesktop!==target?.device)) return;
     if (!conn || !target || (!checkOnly && !device) || this.sendingText ||
       (checkOnly ? !this.pendingText : !(home ? this.homeRemoteEnabled() : this.remoteTextEnabled()))) { return; }
-    const selection:HomeSelection | undefined = home ? {selected:this.chosenAgent,catalog:this.agentCatalog,model:this.homeModel} : undefined;
+    if (!home && !checkOnly && this.inputConflict) {
+      this.refreshBeforeResend(this.inputConflict,dictated);
+      return;
+    }
+    const selection:HomeSelection | undefined = home ? {selected:this.chosenAgent,catalog:this.agentCatalog,model:this.homeModel,initialPermissionPreset:this.initialPermission} : undefined;
     const detail = home ? undefined : this.detailChoice;
     const selectedFiles = this.attachments.slice();
     clearTimeout(this.sendPoll);
@@ -1708,7 +1853,7 @@ struct Index {
     try {
       if (!checkOnly) {
         const ready = ():boolean => current() && this.pickerOnline !== false && (home ? this.selectedDesktop === target.device &&
-          this.homeModel === selection?.model && this.chosenAgent === selection?.selected && this.agentCatalog === selection?.catalog && canCreate(this.findDesktop(target.device)) :
+          this.initialPermission === selection?.initialPermissionPreset && this.homeModel === selection?.model && this.chosenAgent === selection?.selected && this.agentCatalog === selection?.catalog && canCreate(this.findDesktop(target.device)) :
           !this.liveStale && !this.messageReadFailed && this.detailChoice === detail && !!this.liveControl && this.liveControl.version === target.version && this.liveControl.inputVersion === target.inputVersion &&
           canContinue(this.liveControl,this.findDesktop(target.device))) && selectedFiles.length === this.attachments.length &&
           selectedFiles.every((f,i) => f.id === this.attachments[i].id);
@@ -1729,6 +1874,7 @@ struct Index {
         pending.baselineOrdinal = this.outgoingTurn?.baselineOrdinal;
         pending.previousRun = target.run;
         this.draftDatabase().savePending(scope,pending);
+        if (home) this.initialPermission = '';
         this.pendingText = pending;
         submit?.record('local_result','accepted',{'command_id':pending.id});
         this.textStatus = '正在提交';
@@ -1782,6 +1928,9 @@ struct Index {
       if (receipt.runId && this.outgoingTurn) this.outgoingTurn.runId = receipt.runId;
       if (receipt.status === 'rejected' || receipt.status === 'expired') {
         this.draftDatabase().finishPending(scope,pending); this.pendingText = undefined;
+        if (!home && (receipt.error?.code === inputVersionCode || receipt.error?.reason === inputVersionReason)) {
+          throw new InputVersionConflict();
+        }
         throw new Error(commandErrorMessage(receipt.error?.code,receipt.error?.message || '消息未发送，草稿已保留。'));
       }
       this.textStatus = receipt.status === 'received' ? '电脑已接收' : receipt.status === 'accepted' ? '等待电脑接收' :
@@ -1818,6 +1967,12 @@ struct Index {
       if (pending && this.pendingText?.id===pending.id && (posting && e instanceof SettingsRejected && e.code!==47011 ||
           checkOnly && e instanceof UnsentCommand)) {
         this.draftDatabase().finishPending(scope,pending); this.pendingText = undefined;
+      }
+      if (!home && !this.pendingText && (e instanceof InputVersionConflict ||
+          e instanceof SettingsRejected && (e.code === inputVersionCode || e.message === inputVersionReason))) {
+        this.textStatus = '';
+        this.syncRejectedInput(pending ? submittedInput(pending) : target);
+        return;
       }
       if (this.pendingText) {
         if (!checkOnly) this.queueTextCheck();
@@ -1958,11 +2113,13 @@ struct Index {
     this.savedDraft = this.draft;
   }
   private scheduleDraftSave(): void {
+    this.cancelResend();
     this.cancelDraftSave();
     if (this.draft === this.savedDraft) { return; }
     this.draftTimer = setTimeout(() => this.flushDraft(),250);
   }
   onPageHide(): void {
+    this.pauseInputSync();
     this.stores.hide();
     this.host().getApplicationContext().eventHub.emit('lobsterIndexHidden');
     this.pageVisible = false; this.shellBars.hide();
@@ -2132,10 +2289,6 @@ struct Index {
   private readonly caseTabScroller:Scroller = new Scroller();
   private readonly caseContentScroller:Scroller = new Scroller();
 
-  private caseNarrow():boolean {
-    return narrowCases(this.overlayWindowWidth,this.caseFontScale);
-  }
-
   private caseTabsSegmented():boolean {
     if (largeCaseText(this.caseFontScale)) return false;
     const ui = this.getUIContext();
@@ -2187,52 +2340,134 @@ struct Index {
 
   @Builder
   caseTag(item:HomeCase) {
-    Text(this.tr(item.tag)).maxLines(1).fontSize(12).fontColor($r('app.color.secondary'))
-      .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.context'))
+    Text(this.tr(item.tag)).maxLines(1).fontSize(11.5).fontWeight(500).fontColor($r('app.color.secondary'))
+      .padding({left:8.5,right:8.5,top:3.5,bottom:3.5}).borderRadius(24).backgroundColor($r('app.color.purchase_badge_neutral'))
+  }
+
+  @State private permissionBusy:string = '';
+
+  private showPermissions(target:StopTarget):boolean {
+    return this.pickerOnline && !this.snapshotUnverified && !this.liveStale && !this.messageReadFailed &&
+      this.capsLoadedFor === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      permissionAvailable(target,this.findDesktop(target.device),this.deletionCaps);
+  }
+
+  @State private initialPermission:string = '';
+  @State private permissionOpen:boolean = false;
+  @State private permissionTarget?:StopTarget = undefined;
+  private permissionBars = new SystemBarLayer();
+
+  private desktopPermission():string {
+    return desktopPermissionDefault(this.findDesktop(this.selectedDesktop)?.capabilities || []);
+  }
+
+  private permissionLabel():string {
+    if (!this.currentId) {
+      const device = this.findDesktop(this.selectedDesktop);
+      if (this.cloudLocation || !this.pickerOnline || !canCreate(device) || !this.deletionCaps?.features?.sessionControl ||
+        !this.deletionCaps?.capabilities?.includes('session.create_permission_preset') ||
+        !device?.capabilities.includes('session.create_permission_preset')) return '';
+      const desktopDefault = this.desktopPermission();
+      if (!desktopDefault) return '';
+      return permissionNames[permissionValues.indexOf(this.initialPermission || desktopDefault)] || '';
+    }
+    const target = this.liveControl;
+    if (!target || !this.remoteIds.has(this.currentId) || this.questionReplyFocused || (this.permissionBusy !== target.session && !this.showPermissions(target))) return '';
+    return permissionNames[permissionValues.indexOf(target.permissionPreset || '')] || '';
+  }
+
+  @Builder
+  private permissionSheet() {
+    if (this.permissionTarget) {
+      PermissionSheet({viewport:this.visibleHeight,
+        selected:this.permissionTarget.session ? this.permissionTarget.permissionPreset || '' : this.initialPermission || this.desktopPermission(),
+        close:() => { this.permissionOpen = false; },
+        choose:(preset:string) => {
+          const target = this.permissionTarget;
+          this.permissionOpen = false;
+          if (target?.session) this.submitPermission(target,preset);
+          else if (target && !this.currentId && target.device === this.selectedDesktop && this.permissionLabel()) {
+            this.initialPermission = preset;
+          }
+        }})
+    }
+  }
+
+  private async submitPermission(target:StopTarget,preset:string):Promise<void> {
+    const conn = AppStorage.get<InputConnection>('remoteInputConnection');
+    const device = this.findDesktop(target.device);
+    if (!conn || !device || this.permissionBusy || preset === target.permissionPreset) return;
+    const epoch = this.historyEpoch;
+    const same = ():boolean => conn === AppStorage.get<InputConnection>('remoteInputConnection') &&
+      this.historyEpoch === epoch && this.pageVisible && this.currentId === target.session && this.liveControl?.device === target.device;
+    const reflected = ():boolean => reflectsPermissionChange(this.liveControl,target,preset);
+    const valid = ():boolean => same() && this.liveControl?.version === target.version && this.showPermissions(target);
+    if (!valid()) return;
+    this.permissionBusy = target.session;
+    let expired = false;
+    try {
+      const applied = await changePermission(settingsRequest(conn,same),target,device,preset,util.generateRandomUUID(),
+        valid,ms=>new Promise<void>(resolve=>setTimeout(resolve,ms)),() => { expired = true; });
+      if (!same() || reflected()) return;
+      if (!applied) throw new Error('Permission change unconfirmed');
+      // Keep the toolbar slot while the read model catches up. Never retry the write.
+      for (let tick = 0; tick < 100; tick++) {
+        if (!same() || reflected()) return;
+        if (tick === 0 || tick === 10 || tick === 20 || tick === 50) this.readLive(target,epoch,1000);
+        await new Promise<void>(resolve=>setTimeout(resolve,100));
+      }
+      if (same() && !reflected()) this.getUIContext().getPromptAction().showToast({message:this.tr('权限同步超时，请刷新会话')});
+    } catch (_) {
+      if (same() && !reflected()) {
+        this.getUIContext().getPromptAction().showToast({message:this.tr(expired ? '权限切换超时，请重试' : '权限切换失败，请重试')});
+        this.readLive(target,epoch,1000);
+      }
+    } finally {
+      this.permissionBusy = '';
+    }
   }
 
   @Builder
   caseSheet() {
     Column() {
-      if (caseLargeOnly(this.overlayLandscape,this.caseFontScale)) { sheetHandle(18) }
+      if (caseLargeOnly(this.overlayLandscape,this.caseFontScale)) { sheetHandle(16) }
       Stack() {
-        Text(this.tr('场景案例')).fontSize(17).fontWeight(600)
+        Text(this.tr('场景案例')).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+          .padding({left:48,right:48}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Row() {
           SheetIconButton({label:this.tr('关闭推荐示例'),controlId:'cases-close',action:() => { this.showCases = false; }})
         }.width('100%')
-      }.width('100%').constraintSize({minHeight:48})
-      Column() { this.caseTabs() }.width('100%').padding({top:6,bottom:6})
+      }.width('100%').constraintSize({minHeight:44})
+      Column() { this.caseTabs() }.width('100%').padding({top:12,bottom:14})
       Scroll(this.caseContentScroller) {
-        Column({ space: this.caseNarrow() ? 8 : 10 }) {
+        Column({ space: 10 }) {
           Row({space:8}) {
             Text(this.tr(capabilities[this.category].subtitle)).fontSize(13).fontWeight(500)
               .fontColor($r('app.color.secondary')).layoutWeight(1)
             if (!largeCaseText(this.caseFontScale)) {
-              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.history_neutral'))
+              Text(this.tr('轻点填入')).fontSize(12).maxLines(1).fontColor($r('app.color.secondary'))
             }
           }.width('100%').padding({left:4,right:4})
           ForEach(capabilities[this.category].cases, (item: HomeCase) => {
             Button({ type: ButtonType.Normal, stateEffect: false }) {
-              Column({ space: this.caseNarrow() ? 6 : 8 }) {
+              Column({ space: 8 }) {
                 if (largeCaseText(this.caseFontScale)) {
                   Text(this.tr(item.title)).fontSize(15).fontWeight(600).fontColor($r('app.color.ink'))
                   this.caseTag(item)
                 } else {
-                  Row({ space: 8 }) {
+                  Row({ space: 10 }) {
                     Text(this.tr(item.title)).fontSize(15).layoutWeight(1).fontWeight(600).fontColor($r('app.color.ink'))
                     this.caseTag(item)
                   }.width('100%')
                 }
-                Text(this.tr(item.prompt)).fontSize(13.5).fontColor($r('app.color.secondary'))
-              }.alignItems(HorizontalAlign.Start).width('100%').padding({left:this.caseNarrow() ? 12 : 16,
-                right:this.caseNarrow() ? 12 : 16,top:this.caseNarrow() ? 11 : 14,bottom:this.caseNarrow() ? 11 : 14})
+                Text(this.tr(item.prompt)).fontSize(13.5).lineHeight('20fp').fontColor($r('app.color.secondary'))
+              }.alignItems(HorizontalAlign.Start).width('100%').padding({left:16,right:16,top:14,bottom:14})
             }.width('100%').padding(0).backgroundColor($r('app.color.surface')).border({ width: 0.5, radius: 18, color: $r('app.color.border') }).borderRadius(18)
             .onClick(() => this.chooseHomeCase(item))
           }, (item: HomeCase) => item.title)
-        }.width('100%').padding({top:this.caseNarrow() ? 6 : 12,bottom:12})
+        }.width('100%').padding({bottom:28})
       }.width('100%').layoutWeight(1).align(Alignment.Top)
-    }.height('100%').width('100%').padding({left:caseInset(this.overlayWindowWidth,this.caseFontScale),
-      right:caseInset(this.overlayWindowWidth,this.caseFontScale)})
+    }.height('100%').width('100%').padding({left:caseInset,right:caseInset})
   }
 
   @Builder
@@ -2522,7 +2757,7 @@ struct Index {
       store.flush().catch(() => {});
     }
     const changed = this.selectedDesktop !== id;
-    if (changed) settingsConversation.clear();
+    if (changed) { settingsConversation.clear(); this.initialPermission = ''; this.permissionOpen = false; }
     this.selectedDesktop = id;
     if (changed) this.recoverHome();
     const selected = this.findDesktop(id);
@@ -3046,6 +3281,7 @@ struct Index {
     if (this.cloudCreating || this.sendingText) return;
     if (this.cloudLocation && !cloud) this.discardHomeUploads();
     if (cloud) settingsConversation.clear();
+    if (cloud) this.initialPermission = '';
     this.cloudLocation = cloud; this.locationOpen = false; this.editorGeneration++;
     if (cloud) this.recoverHome();
     this.homeLocation.pick(this.locationKey,cloud);
@@ -3171,12 +3407,16 @@ struct Index {
     if (!readable(d)) return 3;
     return d.connectionStatus === 'online' ? 1 : 2;
   }
+  private pickerSyncError(d:Desktop):boolean {
+    return d.connectionStatus === 'online' && readable(d) && d.remoteEnabled && !d.connectionBlockReason &&
+      d.connection?.connectionState !== 'removed' && d.syncStatus === 'error';
+  }
   private pickerStatus(d:Desktop):string {
     const removed = d.connection?.connectionState === 'removed';
     const displayed = this.pickerConnections.get(d.deviceId) ?? d.connectionStatus;
     if (!readable(d)) return removed ? '连接已断开，需在电脑端恢复' : deviceStatus(d,d.syncStatus,displayed);
     const online = d.connectionStatus === 'online';
-    if (online && d.remoteEnabled && !d.connectionBlockReason && !removed && d.syncStatus === 'error') return '在线 · 记录同步异常';
+    if (this.pickerSyncError(d)) return '在线 · 记录同步异常';
     if (canCreate(d)) return '在线';
     if (online && syncOnly(d)) return '仅云端同步 · 可查看历史';
     if (!removed && (!d.remoteEnabled || d.connectionBlockReason === 'REMOTE_DISABLED')) return '远控已关闭 · 可查看历史';
@@ -3215,7 +3455,7 @@ struct Index {
       if (!this.pickerLargeText()) {
         Stack() {
           Image($r('app.media.drawer_computer')).width(18).height(18)
-            .colorFilter(iconTint(d.connectionStatus === 'online' && readable(d) ? $r('app.color.ink') : $r('app.color.supporting_icon')))
+            .colorFilter(iconTint(canCreate(d) && !this.pickerSyncError(d) ? $r('app.color.ink') : $r('app.color.supporting_icon')))
         }.width(36).height(36).borderRadius(10).backgroundColor(selected ? $r('app.color.location_selected_icon') : $r('app.color.device_secondary_surface'))
           .border({width:0.5,color:$r('app.color.border'),radius:10})
       }
@@ -3223,9 +3463,11 @@ struct Index {
         Text(d.name?.trim() ? d.name : d.hostName || this.tr('未命名电脑')).fontSize(15).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
           .maxLines(this.pickerLargeText() ? 100 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
         Row({space:6}) {
-          Circle().width(6).height(6).foregroundColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
+          Circle().width(6).height(6).foregroundColor(this.pickerSyncError(d) ? $r('app.color.history_warning') :
+            canCreate(d) ? $r('app.color.cloud_online') : $r('app.color.profile_menu_arrow'))
           Text(this.tr(this.pickerStatus(d))).fontSize(12.5).lineHeight('17fp')
-            .fontColor(d.connectionStatus === 'online' && readable(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
+            .fontColor(this.pickerSyncError(d) ? $r('app.color.history_warning') :
+              canCreate(d) ? $r('app.color.history_success') : $r('app.color.secondary'))
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       this.pickerSelection(selected)
@@ -3319,14 +3561,16 @@ struct Index {
                   if (!this.catalog.items.length) { Text(this.tr('用手机远程指挥电脑操作本地文件与工具')).fontSize(12.5).fontColor($r('app.color.secondary')) }
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 Image($r('app.media.reply_chevron_right')).width(11.5).height(11.5).colorFilter(iconTint($r('app.color.profile_menu_arrow')))
-              }.id('location-manage').width('100%').constraintSize({minHeight:this.catalog.items.length ? 50 : 62}).padding(14)
+              }.id('location-manage').width('100%').constraintSize({minHeight:this.catalog.items.length ? 50 : 62})
+                .margin({top:this.catalog.items.length ? 2 : 0})
+                .padding({left:14,right:14,top:this.catalog.items.length ? 13 : 12,bottom:this.catalog.items.length ? 13 : 12})
                 .backgroundColor($r('app.color.surface')).border({width:0.5,color:$r('app.color.border'),radius:18})
                 .onClick(() => { this.locationOpen = false; this.openDevices(); })
             }
           }.width('100%')
         }.width('100%').padding({left:16,right:16,top:6,bottom:24})
       }.id('location-list').width('100%').layoutWeight(1).align(Alignment.Top)
-    }.width('100%').height('100%').backgroundColor($r('app.color.session_modal_surface'))
+    }.width('100%').height('100%').backgroundColor($r('app.color.profile_canvas'))
   }
   @Builder
   creationModelSheet() {
@@ -3580,17 +3824,30 @@ struct Index {
 
   @State accountLabel: string = '';
   @State gift?:Gift = undefined;
+  @State giftLoadFailed:boolean = false;
+  @StorageLink('homeGiftDismissals') homeGiftDismissals:string[] = [];
+
+  private homeGiftOwner():string {
+    const conn = businessFormsConnection();
+    return conn && !this.loginRequired ? JSON.stringify([conn.origin,conn.owner]) : '';
+  }
+
+  private refreshVisibleGift():void {
+    const owner = this.homeGiftOwner();
+    if (this.pageVisible && this.inForeground && (this.drawerOpen || (!this.currentId && !this.homeCloud.length &&
+      !this.editing && !this.customHeader() &&
+      !this.homeGiftDismissals.includes(owner)))) this.refreshGift();
+  }
   @State awardCredits:string = '';
   @State awardFailed:boolean = false;
   private openingGiftLogin:boolean = false;
   @State awardDays:number = 0;
   @State giftLogin:boolean = false;
   private awardTimer:number = -1;
-  private loginForGift():void {
-    if (this.openingGiftLogin || !this.pageVisible || !this.drawerOpen) return;
+  private loginForGift(entry:string):void {
+    if (this.openingGiftLogin || !this.pageVisible || (entry === 'drawer' ? !this.drawerOpen : this.drawerOpen || !!this.currentId || !!this.homeCloud.length)) return;
     if (localPreview) { this.openLogin(); return; }
-    analytics.record('check_in_action',{'operation':'login','entry':'drawer'});
-    // Keep the drawer underneath sign-in so returning refreshes the gift.
+    analytics.record('check_in_action',{'operation':'login','entry':entry});
     this.openingGiftLogin = true;
     router.pushUrl({url:'pages/LoginMethod'}).catch(() => {
       this.openingGiftLogin = false;
@@ -3614,10 +3871,11 @@ struct Index {
   private async refreshGift():Promise<void> {
     const conn = businessFormsConnection();
     if (conn !== this.giftOwner && !(this.giftOwner && currentGiftLogin(this.giftOwner))) {
+      this.giftLoadFailed = false;
       this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
       this.giftLogin = false; this.awardCredits = ''; this.awardFailed = false; this.giftOwner = conn; this.giftKey = ''; this.giftScope = '';
     }
-    if (!conn || this.giftBusy || !this.pageVisible) { return; }
+    if (!conn || workspaceTeamId(conn.owner) || this.giftBusy || !this.pageVisible) { return; }
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
     this.giftBusy = true;
@@ -3627,21 +3885,28 @@ struct Index {
         const scope = next ? JSON.stringify([next.code,next.revision,next.day]) : '';
         if (this.giftScope !== scope || next?.claimed) { this.giftKey = ''; }
         this.giftScope = scope; this.gift = next; this.giftLogin = !!next && !next.authenticated;
+        this.giftLoadFailed = false;
       }
     } catch (e) {
-      if (current()) { this.gift = undefined; this.giftLogin = e instanceof GiftError && [401,40100,40101,51102].includes(e.code); }
+      if (current()) {
+        if (!this.gift?.claimed) this.gift = undefined;
+        this.giftLogin = e instanceof GiftError && [401,40100,40101,51102].includes(e.code);
+        this.giftLoadFailed = !this.giftLogin;
+      }
     }
     finally { if (current()) { this.giftBusy = false; } }
   }
-  private async receiveGift():Promise<void> {
+  private async receiveGift(entry:string = 'drawer'):Promise<void> {
     const conn = businessFormsConnection();
+    if (workspaceTeamId(this.businessAccount?.owner)) return;
     if (!this.giftOwner || !currentGiftLogin(this.giftOwner)) { await this.refreshGift(); return; }
-    if (!conn || !this.gift?.authenticated) { this.loginForGift(); return; }
+    if (this.giftLoadFailed) { this.showAward('',0); await this.refreshGift(); return; }
+    if (!conn || !this.gift?.authenticated) { this.loginForGift(entry); return; }
     if (!this.gift.claimable || this.giftBusy) { return; }
     const previous = this.gift;
     const epoch = this.giftEpoch;
     const current = ():boolean => this.pageVisible && epoch === this.giftEpoch && !!currentGiftLogin(conn);
-    const claim = analytics.begin('check_in_action',{'operation':'claim','entry':'drawer'});
+    const claim = analytics.begin('check_in_action',{'operation':'claim','entry':entry});
     this.giftBusy = true; this.giftClaiming = true;
     if (!this.giftKey) { this.giftKey = util.generateRandomUUID(); }
     try {
@@ -3650,12 +3915,13 @@ struct Index {
       claim.success();
       this.gift = award.next; this.giftKey = '';
       this.showAward(award.credits,award.days);
+      return;
     } catch (e) {
       if (!current()) { return; }
       const code = e instanceof GiftError ? e.code : 0;
       const login = [401,40100,40101,51102].includes(code);
       claim.finish(login ? 'login_required' : code === 51104 ? 'already_claimed' : [51100,51101].includes(code) ? 'unavailable' : 'failed');
-      if (login) { this.gift = undefined; this.giftKey = ''; this.giftLogin = true; this.loginForGift(); return; }
+      if (login) { this.gift = undefined; this.giftKey = ''; this.giftLogin = true; this.loginForGift(entry); return; }
       else {
         if ([51100,51101,51104,51106].includes(code)) { this.gift = undefined; this.giftKey = ''; }
         if (code === 51104) { this.showAward(previous.reward,0); }
@@ -3676,7 +3942,7 @@ struct Index {
     if (this.homeCloud.some(task => task.origin !== connection?.origin || task.owner !== connection?.owner)) this.closeHomeCloud();
     if (!this.pageVisible) return;
     this.discoverLocation();
-    if (this.drawerOpen) this.refreshGift();
+    this.refreshVisibleGift();
     this.recoverHome();
   }
   private desktopReady():void {
@@ -3717,8 +3983,8 @@ struct Index {
     }
     this.host().getApplicationContext().eventHub.emit('lobsterIndexVisible');
     this.pageVisible = true; this.syncShellBars(); this.startRealtime(); this.syncPickerMonitor(); this.discoverLocation(); this.restoreAgentPicker();
-    clearInterval(this.giftTimer); if (this.drawerOpen) { this.refreshGift(); }
-    this.giftTimer = setInterval(() => { if (this.drawerOpen) { this.refreshGift(); } },60000);
+    clearInterval(this.giftTimer); this.refreshVisibleGift();
+    this.giftTimer = setInterval(() => this.refreshVisibleGift(),60000);
     if (this.displayedGeneration !== cacheGeneration()) {
       this.displayedGeneration = cacheGeneration(); this.historyEpoch++; this.clearManifests();
       this.cancelLive(); this.clearSnapshotRetry(); this.liveControl = undefined; this.liveSequence = ''; this.liveViewVersion = undefined; this.partialHistory = undefined; this.historyRoute = undefined; this.liveStale = false;
@@ -3790,7 +4056,9 @@ struct Index {
           }})
       }
     }.width(this.historyDetail || this.searchDetail ? 'calc(100% + 8vp)' : '100%').height(navigationHeight)
-      .bindSheet(this.filesOpen, this.fileSheet(), {height:Math.min(680,Math.max(120,(this.visibleHeight-54)*0.68)),
+      .bindSheet(this.filesOpen, this.fileSheet(), {
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        height:Math.min(680,Math.max(120,(this.visibleHeight-54)*0.68)),
         width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM, showClose:false, dragBar:false, backgroundColor:$r('app.color.drawer_canvas'), maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.filesBars.sheet(this.host(),$r('app.color.drawer_canvas')),
         shouldDismiss:(sheet:SheetDismiss) => { this.closeFiles(); sheet.dismiss(); },
         onWillDisappear:() => this.filesBars.hide(),onDisappear:() => { if (!this.filesOpen) this.fileSheets = []; }})
@@ -3815,7 +4083,8 @@ struct Index {
               Text(this.tr('正在同步会话…')).margin({top:this.currentId ? navigationHeight : 0}).id('session-partial-status').fontSize(14).fontColor($r('app.color.secondary'))
             }
             ForEach([this.currentId], (session: string) => {
-              ConversationTimeline({ navigationInset:this.currentId && !this.showPartialStatus() ? navigationHeight : 0,
+              ConversationTimeline({ optimisticCreate:!session || this.awaitingCreatedSnapshot === session,
+                navigationInset:this.currentId && !this.showPartialStatus() ? navigationHeight : 0,
                 onScrollTouch:active => { this.replyScrolling = active; }, manifests:this.manifestRows,resolveFile:(file:Artifact) => this.resolveArtifact(file,session),readReference:(message:ConversationMessage) => this.expandReference(session,message),onOverlay:(open:boolean) => {
                 if (open) this.overlaySession = session;
                 else if (this.overlaySession === session) this.overlaySession = '';
@@ -3823,6 +4092,7 @@ struct Index {
                 readSerial:this.visibleRead(session),
                 onDisplayed:(serial:number,messages:ConversationMessage[],loaded:LoadedBlock) => this.acknowledgeRead(session,serial,messages,loaded),
                 readOffline:!this.pickerOnline && this.remoteIds.has(session),
+                thumbnailsEnabled:this.remoteIds.has(session) ? this.artifactSessionReady(session) && this.pickerOnline : localPreview,
                 readPlaceholder:this.detailPlaceholder(),recheck:()=>this.recheckDetail(session),
                 controlNotice:this.detailControlState(),refreshingDevice:this.catalogBusy,
                 refreshDevice:()=>{ if (this.currentId===session && !this.catalogBusy) this.refreshCatalog(); },
@@ -3867,11 +4137,22 @@ struct Index {
               .fontColor($r('app.color.ink')).lineHeight('34fp').letterSpacing(-0.3).textAlign(TextAlign.Center)
           }
           if (!this.editing && !this.customHeader()) {
-            GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
-              ForEach(capabilities, (item: HomeCapability, index: number) => {
-                GridCol() { this.card(item, index) }
-              }, (item: HomeCapability) => item.title)
-            }.width('100%')
+            Column({space:12}) {
+              GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
+                ForEach(capabilities, (item: HomeCapability, index: number) => {
+                  GridCol() { this.card(item, index) }
+                }, (item: HomeCapability) => item.title)
+              }.width('100%')
+              if (!workspaceTeamId(this.businessAccount?.owner) && showsHomeGift(this.gift,this.giftLoadFailed,this.giftLogin,this.homeGiftOwner(),this.homeGiftDismissals)) {
+                HomeGiftBanner({
+                  title:this.tr('每日积分礼'),action:this.tr(this.giftClaiming ? '领取中…' : '立即领取'),closeLabel:this.tr('关闭'),
+                  large:largeCaseText(this.caseFontScale),loading:this.giftClaiming || (this.giftBusy && !this.gift),
+                  available:!this.giftBusy && (this.giftLogin || this.giftLoadFailed || this.gift?.claimable === true),
+                  claim:() => { this.receiveGift('home'); },
+                  dismiss:() => { this.homeGiftDismissals.push(this.homeGiftOwner()); }
+                })
+              }
+            }.width('100%').onAppear(() => this.refreshVisibleGift())
           }
         }.constraintSize({ maxWidth: 688 }).width('100%').padding({ top: this.customHeader() ? 0 : 20, bottom: this.customHeader() ? 0 : 20 })
       }.layoutWeight(1).width('100%').align(Alignment.Center).scrollBar(BarState.Off)
@@ -3879,14 +4160,29 @@ struct Index {
       }
       if (this.liveControl && this.remoteIds.has(this.currentId) && this.pageVisible) {
         ForEach([this.historyScope+'|'+this.currentId],(key:string) => {
-          ConversationDecisions({session:this.currentId,contextVersion:this.liveSequence,conversation:() => this.current(),deviceId:this.liveControl!.device,device:this.findDesktop(this.liveControl!.device),
+          ConversationDecisions({session:this.currentId,networkAvailable:this.pickerOnline,contextVersion:this.liveSequence,conversation:() => this.current(),deviceId:this.liveControl!.device,device:this.findDesktop(this.liveControl!.device),
+            canStopExpired:this.canStopTarget(this.liveControl!.run),
+            stopping:this.liveControl!.status === 'cancelling' || this.stopRecords.has(this.stopKey(this.liveControl!)),
+            stopExpired:(run:string) => { if (key === this.historyScope+'|'+this.currentId) this.stopRemote(run); },
             run:this.liveControl!.run,status:this.liveControl!.status,baseline:!this.snapshotUnverified && !this.liveStale && !this.messageReadFailed && !this.catalogBusy && !this.catalogError,
             maxPanelHeight:Math.max(96,Math.min(360,this.visibleHeight*0.4)),
             approvalHeight:Math.max(96,this.visibleHeight-(this.questionReplyFocused ? 0 : this.composerHeight)-112),
             onReplyFocus:(focused:boolean) => { this.questionReplyFocused = focused; }})
         },(key:string) => key)
       }
-      if (this.sendingText || this.pendingText) {
+      if (this.inputSyncing && this.currentId && !this.desktopLock()) {
+        Row({space:8}) {
+          if (this.inputSyncPaused) {
+            Text(this.tr('会话暂未同步，可尝试发送')).fontSize(13).fontColor($r('app.color.secondary')).layoutWeight(1)
+            Text(this.tr('重新同步')).fontSize(13).fontColor($r('app.color.secondary'))
+              .id('conversation.inputConflict.retry').onClick(() => this.retryInputSync(0))
+          } else {
+            ActivityIndicator()
+            Text(this.tr(this.resendPending ? '正在同步，完成后发送…' : '会话正在同步，可继续发送'))
+              .fontSize(13).fontColor($r('app.color.secondary')).id('conversation.inputConflict.syncing')
+          }
+        }.width('100%').padding({left:20,right:20,bottom:4})
+      } else if (this.sendingText || this.pendingText) {
         Row({space:8}) {
           Text(this.tr(this.textStatus || (this.sendingText && !this.pendingText ? '正在准备输入' : '正在确认发送结果'))).fontSize(13)
           if (this.pendingText && !this.sendingText) { Button(this.tr('查询状态'),{type:ButtonType.Normal,stateEffect:false}).id('desktop-command-check').fontSize(14).fontWeight(500)
@@ -3907,7 +4203,9 @@ struct Index {
           allowSend:!!this.cloudOptions?.mode?.models?.length && cloudPermitted(this.locationAccess?.admission) &&
             (!this.cloudOptions?.mode?.availability || cloudPermitted(this.cloudOptions.mode.availability)) &&
             !this.locationLoading && !this.locationError && !this.cloudCreating,onSend:(dictated:boolean) => this.sendCloudHome(dictated)})
-          .bindSheet($$this.createModelOpen,this.creationModelSheet(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.createModelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.createModelBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false})
+          .bindSheet($$this.createModelOpen,this.creationModelSheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.createModelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.createModelBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false})
       } else {
       if (this.offlineDetail()) {
         DesktopOfflineStatus({name:this.current()?.deviceName || this.findDesktop(this.current()?.deviceId || '')?.name || '',
@@ -3921,6 +4219,16 @@ struct Index {
           .onClick(() => this.refreshDetailInput())
       }
       HomeComposer({voiceEnabled:!this.sendingText && (this.currentId ? !this.desktopEditorLocked() : !this.desktopLock() && !this.agentBlocked()),allowUpdatePrompt:this.canPromptForUpdate(),targetConnectionStatus:this.findDesktop(this.selectedDesktop)?.connectionStatus || '',
+        permissionLabel:this.permissionLabel(),permissionPreset:this.currentId ? this.liveControl?.permissionPreset || '' : this.initialPermission || this.desktopPermission(),
+        changingPermission:!!this.currentId && this.permissionBusy === this.currentId,onPermission:() => {
+          if (!this.currentId && this.permissionLabel() && !this.sendingText) {
+            this.permissionTarget = {session:'',device:this.selectedDesktop,run:'',status:'',permissionPreset:this.initialPermission};
+            this.permissionOpen = true;
+          } else if (this.currentId && this.liveControl && this.permissionLabel()) {
+            this.permissionTarget = this.liveControl;
+            this.permissionOpen = true;
+          }
+        },
         agent:this.composerAgentInfo(),desktopDrafts:this.desktopDrafts,checkDetailAttachments:() => this.checkDetailAttachments(),
         inputLocked:this.desktopEditorLocked(),placeholder:this.desktopPlaceholder(),
         onReadBlocked:(blocked:boolean) => { this.composerReadBlocked = blocked; },
@@ -3929,17 +4237,33 @@ struct Index {
         inheritedRef:this.currentId ? this.sessionDefault()?.modelRef || '' : this.activeAgent()?.defaultInput?.modelRef || '',
         inheritedVersion:this.currentId ? this.sessionDefault()?.version || '' : this.activeAgent()?.defaultInput?.modelVersion || '',
         inheritedThinking:this.currentId ? this.liveControl?.modelThinking || '' : this.activeAgent()?.defaultInput?.thinkingLevel || '',
+        cachedModelForSwitch:(value:ModelChoice) => this.cachedModelForSwitch(value),
         onModel:(v:ModelChoice) => { if (this.currentId) { this.chooseDetail(v); } else { this.storeHomeModel(v); } },openAgent:() => this.showAgentPicker(),generation:this.editorGeneration, deviceLabel:this.current()?.deviceName || this.selectedDesktopName() || '', openDevices:() => this.openLocation(), generating:this.remoteIds.has(this.currentId) ? this.showRemoteStop() : this.streaming(),stopEnabled:!this.remoteIds.has(this.currentId) || this.stopAllowed(), onStop: () => { this.stopReply(); }, allowSend:this.remoteIds.has(this.currentId) ? this.remoteTextEnabled() : !this.currentId && this.selectedDesktop && this.historyScope ? this.homeRemoteEnabled() : localPreview && !this.desktopLock() && !this.streaming() && !this.sessionReadOnly() && (!!this.currentId || !this.agentCatalog || this.agentCatalog.syncStatus !== 'ready' || !!this.activeAgent() && usableAgent(this.activeAgent()!)), onSend: (dictated:boolean) => { if (this.remoteIds.has(this.currentId) || !this.currentId && this.selectedDesktop && this.historyScope) { this.submitText(false,false,dictated); } else { this.sendLocal(); } }, visibleHeight: this.visibleHeight, draft: $draft, editing: $editing, attachments: $attachments, openLogin: () => { this.openLogin(); } })
         .visibility(this.hideDesktopComposer() ? Visibility.None : Visibility.Visible)
         .onAreaChange((_,area) => { if (Number(area.height)>0) this.composerHeight = Number(area.height); })
-        .bindSheet($$this.agentSheet,this.agentPicker(),{backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
+        .bindSheet($$this.agentSheet,this.agentPicker(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),onWillAppear:() => this.agentBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.agentBars.hide(),showClose:false,height:SheetSize.LARGE,dragBar:false,width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM})
+      // ArkUI replaces an earlier bindSheet on the same node. Keep the agent picker independent.
+      Blank().width(0).height(0).hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.permissionOpen,this.permissionSheet(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          preferType:SheetType.BOTTOM,backgroundColor:$r('app.color.session_modal_surface'),
+          maskColor:$r('app.color.home_model_sheet_scrim'),onWillAppear:() => this.permissionBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.home_model_sheet_scrim')),
+          onWillDisappear:() => this.permissionBars.hide(),onDisappear:() => { this.permissionTarget = undefined; },
+          showClose:false,height:SheetSize.FIT_CONTENT,dragBar:false,width:Math.min(this.overlayWindowWidth,640)})
       if (this.currentId && !this.keyboardVisible && !this.hideDesktopComposer()) {
         conversationDisclaimer(this.language,12)
       }
       }
-    }.id('home-reading-column').padding({ left: 16, right: 16, bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12 })
+    }.id('home-reading-column').padding({
+      left: ConversationMessageSpacing.desktopSideInset, right: ConversationMessageSpacing.desktopSideInset,
+      bottom: this.currentId && !this.keyboardVisible && !this.hideDesktopComposer() ? 0 : 12
+    })
       .width('100%').constraintSize({maxWidth:conversationPageMaxWidth}).height('100%')
-      .bindSheet($$this.locationOpen,this.locationSheet(),{backgroundColor:$r('app.color.session_modal_surface'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.session_modal_surface'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
+      .bindSheet($$this.locationOpen,this.locationSheet(),{
+        borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+        backgroundColor:$r('app.color.profile_canvas'),maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.locationBars.sheet(this.host(),$r('app.color.profile_canvas'),$r('app.color.profile_sheet_scrim')),onWillDisappear:() => this.locationBars.hide(),width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},height:this.locationCanHalfExpand() ? '50%' : SheetSize.LARGE,detents:this.locationCanHalfExpand() ? ['50%',SheetSize.LARGE] : [SheetSize.LARGE],dragBar:true,showClose:false})
   }
 
   build() {
@@ -3951,15 +4275,16 @@ struct Index {
             const main = this.agentCatalog?.items.find(a => a.agentId===this.agentCatalog?.defaultAgentId);
             if (main) this.selectAgent(main);
             this.selectSession('');
-          },homeDevice:this.selectedDesktop,devices:this.catalog.items,desktopBusy:this.syncingHistory,desktopFailed:this.historySyncFailed,desktopMore:this.catalogMore,desktopCount:this.catalogCount,loadMoreDesktop:() => this.loadMoreHistory(),retryDesktop:() => this.syncHistory(true),onCloudOpen:(task:CloudTaskParams) => this.openHomeCloud(task), unreadDone:this.unreadDone,unreadFailed:this.unreadFailed,giftAvailable:this.giftLogin || this.gift?.claimable === true,giftBusy:this.giftBusy,giftClaiming:this.giftClaiming,onGift:() => this.receiveGift(),devicesSelected:this.devicesOpen, deleteReason:(item:LocalConversation) => this.deletionReason(item),onDelete:(item:LocalConversation) => this.confirmDelete(item),selectedCloudId:this.devicesOpen || this.searchOpen ? '' : this.homeCloud[0]?.id || '',selectedId:this.devicesOpen || this.searchOpen || this.homeCloud.length ? '' : this.currentId, active:this.drawerOpen, onDevices:() => this.openDevices(),
+          },homeDevice:this.selectedDesktop,devices:this.catalog.items,desktopBusy:this.syncingHistory,desktopFailed:this.historySyncFailed,desktopMore:this.catalogMore,desktopCount:this.catalogCount,loadMoreDesktop:() => this.loadMoreHistory(),retryDesktop:() => this.syncHistory(true),onCloudOpen:(task:CloudTaskParams) => this.openHomeCloud(task), unreadDone:this.unreadDone,unreadFailed:this.unreadFailed,giftAvailable:!workspaceTeamId(this.businessAccount?.owner) && (this.giftLogin || this.gift?.claimable === true),giftBusy:this.giftBusy,giftClaiming:this.giftClaiming,onGift:() => this.receiveGift(),devicesSelected:this.devicesOpen, deleteReason:(item:LocalConversation) => this.deletionReason(item),onDelete:(item:LocalConversation) => this.confirmDelete(item),selectedCloudId:this.devicesOpen || this.searchOpen ? '' : this.homeCloud[0]?.id || '',selectedId:this.devicesOpen || this.searchOpen || this.homeCloud.length ? '' : this.currentId, active:this.drawerOpen, onDevices:() => this.openDevices(),
           onSearch:() => { analytics.page('search','drawer'); this.searchEntry++; this.searchFromDevices = this.devicesOpen; this.devicesOpen = false; this.searchOrigin = this.currentId; this.settle(false); this.searchOpen = true; this.searchDetail = false; }, accountLabel: this.accountLabel,
           sessions: this.sessions, onSelect: (id: string) => { this.selectSession(id); },
           onNewTask: () => { this.selectSession('',true); },
           onAccount: () => {
             if (!this.accountLabel) { this.openLogin(); return; }
             this.settle(false);
-            analytics.page('usage','drawer_account');
-            router.pushUrl({url:'pages/Profile',params:{account:this.accountLabel,showUsage:true}});
+            const showUsage = !workspaceTeamId(this.businessAccount?.owner);
+            analytics.page(showUsage ? 'usage' : 'profile','drawer_account');
+            router.pushUrl({url:'pages/Profile',params:{account:this.accountLabel,showUsage}});
           }, onSettings:() => {
             analytics.page('profile','drawer');
             this.settle(false);
@@ -4086,11 +4411,13 @@ struct Index {
       .onActionCancel(() => { if (this.dragging) { this.settle(this.drawerOpen); } }))
     // The inset sheet paints its own bottom. Its exposed sides need the same
     // underlying canvas as the rest of the native mask.
-    .bindSheet($$this.showCases, this.caseSheet(), { maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
-      width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,
+    .bindSheet($$this.showCases, this.caseSheet(), {
+      borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+      maskColor:$r('app.color.profile_sheet_scrim'),onWillAppear:() => this.casesBars.sheet(this.host(),$r('app.color.home_canvas'),$r('app.color.profile_sheet_scrim')),
+      width:caseSheetWidth(this.overlayWindowWidth),preferType:SheetType.BOTTOM,radius:{topLeft:36,topRight:36},
       height:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? SheetSize.LARGE : '70%',
       detents:caseLargeOnly(this.overlayLandscape,this.caseFontScale) ? [SheetSize.LARGE] : ['70%',SheetSize.LARGE],
-      backgroundColor:$r('app.color.session_modal_surface'),showClose:false,onWillDisappear:() => this.casesBars.hide(),
+      backgroundColor:$r('app.color.profile_canvas'),showClose:false,onWillDisappear:() => this.casesBars.hide(),
       onDisappear:() => { if (this.focusAfterCase) { this.focusAfterCase = false; focusControl.requestFocus('home-editor'); } } })
   }
 }

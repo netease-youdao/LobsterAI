@@ -15,7 +15,6 @@ import {
 import {
   COWORK_MESSAGE_PAGE_SIZE,
   COWORK_SESSION_PAGE_SIZE,
-  COWORK_TEMP_SESSION_ID_PREFIX,
   CoworkContextUsageRefreshMode,
   type CoworkContextUsageRefreshMode as CoworkContextUsageRefreshModeType,
   CoworkContextUsageSource,
@@ -24,8 +23,15 @@ import {
   CoworkSessionErrorCode,
   CoworkSubmissionReceiptState,
   desktopSubmissionMessageId,
+  getPersistedCoworkSessionId,
 } from '../../shared/cowork/constants';
-import { CoworkGoalStatus, normalizeCoworkGoal } from '../../shared/cowork/goal';
+import { DesktopStopTiming } from '../../shared/cowork/desktopStop';
+import {
+  type CoworkGoalActionRequest,
+  CoworkGoalErrorCode,
+  CoworkGoalStatus,
+  normalizeCoworkGoal,
+} from '../../shared/cowork/goal';
 import type { CoworkTurnUsage } from '../../shared/cowork/llmTurnUsage';
 import type {
   CoworkMessageEditRequest,
@@ -34,7 +40,7 @@ import type {
 } from '../../shared/cowork/messageEdit';
 import type { CoworkMessageRailIndexItem } from '../../shared/cowork/rail';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
-import type { CoworkSessionFilterQuery } from '../../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, DelegatedRunFilter } from '../../shared/cowork/sessionFilter';
 import {
   type CoworkSteerRequest,
   CoworkSteerStatus,
@@ -47,6 +53,8 @@ import {
   OpenClawLoopbackRepairOutcome,
 } from '../../shared/openclawEngine/constants';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
+import type { RemoteSettingsState } from '../../shared/remote/constants';
+import { CoworkUiEvent } from '../components/cowork/constants';
 import {
   getSessionRestoreWindow,
   sessionViewportStore,
@@ -58,6 +66,11 @@ import {
   resolveSessionRecoveryPresentation,
   SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT,
 } from '../components/cowork/sessionRecoveryPresentation';
+import {
+  APP_SHOW_TOAST_EVENT,
+  type ToastEventDetail,
+  ToastTone,
+} from '../components/Toast';
 import { store } from '../store';
 import { sameAccountContext } from '../store/accountSessionBoundary';
 import { clearSessionArtifacts } from '../store/slices/artifactSlice';
@@ -74,6 +87,7 @@ import {
   deleteSession as deleteSessionAction,
   deleteSessions as deleteSessionsAction,
   dequeuePendingPermission,
+  endStopRequest,
   enqueuePendingPermission,
   finishSessionNavigation as finishSessionNavigationAction,
   invalidateEditedHistory,
@@ -103,6 +117,7 @@ import {
   updatePendingPermissionState,
   updateSessionGoal,
   updateSessionPinned,
+  updateSessionPlanState,
   updateSessionStatus,
   updateSessionTitle,
   updateToolUseMediaStatus,
@@ -126,15 +141,19 @@ import type {
   OpenClawGatewayRepairResult,
   OpenClawLoopbackRepairResult,
   OpenClawSessionPolicyConfig,
+  SubagentSessionSummary,
 } from '../types/cowork';
 import { CoworkSessionStatusValue } from '../types/cowork';
+import { getGoalStatusToast } from '../utils/goalSummary';
 import { clearSettledMessageMarkdown } from '../utils/settledMessageMarkdown';
 import { accountBoundRequest } from './accountBoundRequest';
+import { agentService } from './agent';
 import { CoworkQueuedFollowUpCoordinator } from './coworkQueuedFollowUpCoordinator';
 import {
   getPreservedMessageWindow,
   shouldReloadCurrentSessionForChange,
 } from './coworkSessionRefreshPolicy';
+import { displayedStopTarget } from './desktopStop';
 import { i18nService } from './i18n';
 import { restoreNativeQuestionPermissions } from './nativeQuestionRecovery';
 import { reportOnboardingAction } from './onboardingAnalytics';
@@ -227,6 +246,7 @@ class CoworkService {
   private openClawEngineListenerAttached = false;
   private latestLoadSessionsRequestId = 0;
   private latestLoadSessionRequestId = 0;
+  private readonly promotingRunIds = new Set<string>();
   // Only the current session can request a history window, so one monotonic
   // generation invalidates stale responses without retaining session ids.
   private messageWindowRequestGeneration = 0;
@@ -510,6 +530,9 @@ class CoworkService {
       if (submissionId) store.dispatch(setFollowUpPhase({ sessionId, submissionId, phase: FollowUpPhase.Accepted }));
     });
     if (acceptedCleanup) this.streamListenerCleanups.push(acceptedCleanup);
+    const recoveredCleanup = cowork.onRecoveredSteersChanged?.((sessionId, ids = []) =>
+      this.queuedFollowUpCoordinator.handleRecoveredSteers(sessionId, ids));
+    if (recoveredCleanup) this.streamListenerCleanups.push(recoveredCleanup);
 
     // Message update listener (for streaming content updates)
     const messageUpdateCleanup = cowork.onStreamMessageUpdate(({ sessionId, messageId, content, metadata }) => {
@@ -554,6 +577,8 @@ class CoworkService {
       }
       store.dispatch(updateSessionStatus({ sessionId, status }));
       this.setCurrentSessionStreaming(sessionId, status === 'running', `stream_status_${status}`);
+      if (status !== CoworkSessionStatusValue.Running && coworkState.currentSession?.id === sessionId
+        && coworkState.currentSession.historyRecoveryToken) void this.refreshSessionRecoveryTokens(sessionId);
       if (status === CoworkSessionStatusValue.Running) {
         this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, previousStatus !== CoworkSessionStatusValue.Running);
       } else if (status === CoworkSessionStatusValue.Completed) {
@@ -586,6 +611,13 @@ class CoworkService {
     });
     if (goalCleanup) {
       this.streamListenerCleanups.push(goalCleanup);
+    }
+
+    const planCleanup = cowork.onStreamPlan?.(({ sessionId, plan }) => {
+      store.dispatch(updateSessionPlanState({ sessionId, plan }));
+    });
+    if (planCleanup) {
+      this.streamListenerCleanups.push(planCleanup);
     }
 
     const turnUsageCleanup = cowork.onStreamTurnUsage?.(({ sessionId, messageId, turnUsage }) => {
@@ -916,7 +948,7 @@ class CoworkService {
   }
 
   refreshContextUsageForSessionEntry(sessionId: string): void {
-    if (!sessionId || sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) return;
+    if (!getPersistedCoworkSessionId(sessionId)) return;
     if (this.openClawStatus && this.openClawStatus.phase !== OpenClawEnginePhase.Running) {
       return;
     }
@@ -1028,6 +1060,10 @@ class CoworkService {
     // Describes one refused request while the gateway keeps running; broadcasting
     // it as "starting" would pin the global startup overlay until a later event.
     if (isConfigApplyPendingStatus(status)) return;
+    if (status.phase === OpenClawEnginePhase.Error &&
+      (this.openClawStatus?.phase !== status.phase || this.openClawStatus.errorCode !== status.errorCode)) {
+      this.logDiagnostic('warn', `[Engine] startup failed code=${status.errorCode ?? 'unknown'}`);
+    }
     const wasRunning = this.openClawStatus?.phase === OpenClawEnginePhase.Running;
     this.openClawStatus = status;
     this.openClawStatusListeners.forEach((listener) => {
@@ -1037,8 +1073,8 @@ class CoworkService {
       this.contextUsageAutoSuppressedUntilBySessionId.clear();
       this.contextUsageBackoffUntil.clear();
       this.sessionEntryContextUsageRefreshAt.clear();
-      const activeSessionId = store.getState().cowork.currentSession?.id;
-      if (activeSessionId && !activeSessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
+      const activeSessionId = getPersistedCoworkSessionId(store.getState().cowork.currentSession?.id);
+      if (activeSessionId) {
         this.refreshContextUsageForSessionEntry(activeSessionId);
       }
     }
@@ -1214,6 +1250,7 @@ class CoworkService {
     agentId: string,
     limit: number,
     offset: number,
+    showScheduled = true,
   ): Promise<CoworkSessionListResult> {
     try {
       const result = await accountBoundRequest(async () => window.electron?.cowork?.listSessions({
@@ -1221,7 +1258,7 @@ class CoworkService {
         offset,
         agentId,
         pinnedFirst: false,
-        agentSidebar: true,
+        agentSidebar: !showScheduled,
       }));
       const resolved = result ?? { success: false, error: 'Cowork IPC is unavailable' };
       if (!resolved.success) {
@@ -1467,6 +1504,7 @@ class CoworkService {
       sessionId: options.sessionId,
       prompt: options.prompt,
       systemPrompt: options.systemPrompt,
+      collaborationMode: options.collaborationMode,
       activeSkillIds: options.activeSkillIds,
       inheritedSkillIds: options.inheritedSkillIds,
       runtimeSkillIds: options.runtimeSkillIds,
@@ -1869,13 +1907,20 @@ class CoworkService {
       }
       const errorContent = result.code === 'ENGINE_NOT_READY'
         ? resolveEngineNotReadyMessage(result.engineStatus)
-        : classifyError(result.error || 'Failed to run goal command');
+        : result.code === CoworkGoalErrorCode.NotFound
+          ? i18nService.t('coworkGoalNotSet')
+          : classifyError(result.error || 'Failed to run goal command');
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: errorContent }));
       console.error('[CoworkGoal] goal command failed:', result.error);
       return false;
     }
 
-    store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal: result.goal ?? null }));
+    const goal = normalizeCoworkGoal(result.goal);
+    store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal }));
+    if (normalizedAction === 'status' || command.toLowerCase() === '/goal') {
+      const detail = goal ? getGoalStatusToast(goal) : i18nService.t('coworkGoalNotSet');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+    }
     if (mayStartRun && result.isRunning === false) {
       const latestCoworkState = store.getState().cowork;
       const latestStatus = latestCoworkState.currentSession?.id === options.sessionId
@@ -1892,25 +1937,116 @@ class CoworkService {
     return true;
   }
 
-  async stopSession(sessionId: string): Promise<boolean> {
-    return this.stopSessionRuntime(sessionId);
+  hasGoalActionApi(): boolean {
+    return typeof window.electron?.cowork?.runGoalAction === 'function';
+  }
+
+  async runGoalAction(options: CoworkGoalActionRequest): Promise<{ success: boolean; stale?: boolean; code?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.runGoalAction) {
+      return { success: false };
+    }
+    const result = await accountBoundRequest(async () => cowork.runGoalAction!(options));
+    if (result.goal !== undefined) {
+      store.dispatch(updateSessionGoal({ sessionId: options.sessionId, goal: normalizeCoworkGoal(result.goal) }));
+    }
+    if (!result.success) {
+      if (result.engineStatus) {
+        this.notifyOpenClawStatus(result.engineStatus);
+      }
+      const detail = result.stale
+        ? i18nService.t('coworkGoalStaleConflict')
+        : result.code === CoworkGoalErrorCode.InvalidTransition
+          ? (result.error || i18nService.t('coworkGoalRoundLimitReached'))
+          : result.code === 'ENGINE_NOT_READY'
+            ? resolveEngineNotReadyMessage(result.engineStatus)
+            : classifyError(result.error || 'Failed to run goal action');
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail }));
+      return { success: false, stale: result.stale, code: result.code };
+    }
+    return { success: true };
+  }
+
+  async setPlanMode(options: { sessionId: string; active: boolean; silent?: boolean }): Promise<boolean> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.setPlanMode) return false;
+    const result = await accountBoundRequest(async () => cowork.setPlanMode!({
+      sessionId: options.sessionId,
+      active: options.active,
+    }));
+    if (!result.success) {
+      if (result.engineStatus) {
+        this.notifyOpenClawStatus(result.engineStatus);
+      }
+      const message = result.code === 'ENGINE_NOT_READY'
+        ? resolveEngineNotReadyMessage(result.engineStatus)
+        : (result.error || 'Failed to update plan mode');
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: { message, tone: ToastTone.Error },
+      }));
+      return false;
+    }
+    if (result.plan) {
+      store.dispatch(updateSessionPlanState({ sessionId: options.sessionId, plan: result.plan }));
+    }
+    return true;
+  }
+
+  async hydrateSessionModes(sessionId: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.hydrateSessionModes) return;
+    try {
+      const result = await accountBoundRequest(async () => cowork.hydrateSessionModes!({ sessionId }));
+      if (!result?.success) return;
+      store.dispatch(updateSessionPlanState({ sessionId, plan: result.plan }));
+      const current = store.getState().cowork.currentSession;
+      const normalized = normalizeCoworkGoal(result.goal);
+      if (current?.id === sessionId || normalized !== null) {
+        store.dispatch(updateSessionGoal({ sessionId, goal: normalized }));
+      }
+    } catch {
+      // Non-fatal; projection control stream will refresh once DSH connects.
+    }
+  }
+
+  restoreStop(sessionId: string, runId?: string): void {
+    const state = store.getState().cowork;
+    if (state.stopRequests[sessionId] || state.currentSession?.id !== sessionId
+      || displayedStopTarget(state.currentSession).runId !== runId) return;
+    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId, runId);
+    if (id !== undefined) this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
+  }
+
+  async stopSession(sessionId: string, displayed?: CoworkSession): Promise<boolean> {
+    return this.stopSessionRuntime(sessionId, displayed);
   }
 
   async submitQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
     return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
   }
 
-  private async stopSessionRuntime(sessionId: string): Promise<boolean> {
+  private async stopSessionRuntime(sessionId: string, displayed?: CoworkSession): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
-    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
+    const state = store.getState().cowork;
+    const existing = state.stopRequests[sessionId];
+    if (existing && !existing.failed) return false;
+    const session = displayed ?? state.currentSession;
+    const target = displayedStopTarget(session?.id === sessionId ? session : undefined);
+    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
     if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
-    const result = await accountBoundRequest(() => cowork.stopSession(sessionId)).catch((error: unknown) => ({
-      success: false, pending: false, error: String(error),
-    }));
+    const timer = setTimeout(() => this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id), DesktopStopTiming.Details);
+    const result = await accountBoundRequest(() => cowork.stopSession(sessionId, target)).catch((error: unknown) => ({
+      success: false, pending: false, stale: false, error: String(error),
+    })).finally(() => clearTimeout(timer));
+    if (result.stale) {
+      store.dispatch(endStopRequest({ sessionId, id }));
+      return false;
+    }
     if (!result.success || result.pending) {
+      if (!result.success) store.dispatch(endStopRequest({ sessionId, id, failed: true }));
       this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
       if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
       return false;
@@ -2093,15 +2229,39 @@ class CoworkService {
     return result;
   }
 
-  private async refreshSessionRecoveryTokens(sessionId: string): Promise<void> {
+  // The reset notification precedes device registration. A session bound to a
+  // known data space only becomes eligible once the bridge verifies that space.
+  watchReadOnlyRecovery(sessionId: string): () => void {
+    const remote = window.electron.remote;
+    let active = true;
+    let registration: string | undefined;
+    const update = (state: RemoteSettingsState) => {
+      if (!active || !state.recoveryNewTasksOnly || state.accountTransitionPending) return;
+      const next = JSON.stringify([state.accountEpoch, state.deviceId, state.connected]);
+      if (next === registration) return;
+      const refresh = registration !== undefined || !!state.deviceId;
+      registration = next;
+      if (refresh) void this.refreshSessionRecoveryTokens(sessionId);
+    };
+    const unsubscribe = remote.onChanged(update);
+    void remote.state(false).then(state => {
+      if (registration === undefined) update(state);
+    }).catch(() => { /* A later registration notification can still refresh the session. */ });
+    return () => { active = false; unsubscribe(); };
+  }
+
+  async refreshSessionRecoveryTokens(sessionId: string, awaitRecovery = false): Promise<void> {
     const cowork = window.electron?.cowork;
     if (!cowork?.getSession) return;
     try {
-      const result = await accountBoundRequest(() => cowork.getSession(sessionId));
+      const result = await accountBoundRequest(() => awaitRecovery
+        ? cowork.getSession(sessionId, { awaitRecovery: true }) : cowork.getSession(sessionId));
       if (!result.success || !result.session) return;
       if (store.getState().cowork.currentSession?.id !== sessionId) return;
       store.dispatch(updateCurrentSessionRecoveryTokens({
         sessionId,
+        readOnlyHistory: result.session.readOnlyHistory,
+        readOnlyRestoreToken: result.session.readOnlyRestoreToken,
         legacyContinuationToken: result.session.legacyContinuationToken,
         historyRecoveryToken: result.session.historyRecoveryToken,
       }));
@@ -2140,6 +2300,31 @@ class CoworkService {
     }
   }
 
+  async restoreReadOnlySession(id: string, token: string): Promise<boolean> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.restoreReadOnlySession(id, token));
+      if (!result.success) throw new Error(result.error || i18nService.t('coworkRestoreReadOnlySessionFailed'));
+      if (store.getState().cowork.currentSession?.id === id) {
+        await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
+      }
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('coworkRestoreReadOnlySessionSuccess'),
+      }));
+      return true;
+    } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: {
+          message: error instanceof Error ? error.message : i18nService.t('coworkRestoreReadOnlySessionFailed'),
+          tone: ToastTone.Error,
+        },
+      }));
+      return false;
+    }
+  }
+
   async forkSession(options: CoworkForkSessionOptions): Promise<{ session: CoworkSession | null; error?: string }> {
     const cowork = window.electron?.cowork;
     if (!cowork?.forkSession) {
@@ -2153,22 +2338,156 @@ class CoworkService {
       if (result.success && result.session) {
         store.dispatch(addSession(result.session));
         this.setCurrentSessionStreaming(result.session.id, false, 'fork_session_created');
+        await this.hydrateSessionModes(result.session.id);
         console.log(`[CoworkFork] renderer received forked session ${result.session.id} successfully`);
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkForkCreated'),
-        }));
         return { session: result.session };
       }
 
       const error = result.error || i18nService.t('coworkForkFailed');
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error }));
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: { message: error, tone: ToastTone.Error },
+      }));
       console.warn(`[CoworkFork] renderer fork request for session ${options.sessionId} was rejected`);
       return { session: null, error };
     } catch (error) {
       const message = error instanceof Error ? error.message : i18nService.t('coworkForkFailed');
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: { message, tone: ToastTone.Error },
+      }));
       console.error('[CoworkFork] renderer fork request failed:', error);
       return { session: null, error: message };
+    }
+  }
+
+  async listDelegatedRunsForAgent(
+    agentId: string,
+    limit: number,
+    offset = 0,
+  ): Promise<{ success: boolean; runs?: SubagentSessionSummary[]; hasMore?: boolean; error?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.listSubagentSessionsByAgent) {
+      return { success: false, error: 'Subagent listing API is unavailable' };
+    }
+    try {
+      const result = await accountBoundRequest(async () => (
+        cowork.listSubagentSessionsByAgent({
+          agentId,
+          limit,
+          offset,
+          crossAgentOnly: true,
+        })
+      ));
+      return {
+        success: Boolean(result?.success),
+        runs: (result?.runs as SubagentSessionSummary[] | undefined) ?? [],
+        hasMore: Boolean(result?.hasMore),
+        error: result?.error,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to list delegated runs',
+      };
+    }
+  }
+
+  async searchDelegatedRuns(
+    query: string,
+    limit = 30,
+    filter?: DelegatedRunFilter,
+  ): Promise<{ success: boolean; runs?: SubagentSessionSummary[]; error?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.searchSubagentSessions) {
+      return { success: true, runs: [] };
+    }
+    try {
+      const result = await accountBoundRequest(async () => (
+        cowork.searchSubagentSessions!({ query, limit, ...filter })
+      ));
+      return {
+        success: Boolean(result?.success),
+        runs: (result?.runs as SubagentSessionSummary[] | undefined) ?? [],
+        error: result?.error,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to search delegated runs',
+      };
+    }
+  }
+
+  async promoteDelegatedRun(options: {
+    parentSessionId: string;
+    runId: string;
+    initialPrompt?: string;
+  }): Promise<{ session: CoworkSession | null; error?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.promoteSubagentRun) {
+      return { session: null, error: 'Promote delegated run API is unavailable' };
+    }
+    // The header, sidebar and follow-up composer can all target the same run.
+    if (this.promotingRunIds.has(options.runId)) return { session: null };
+    this.promotingRunIds.add(options.runId);
+    try {
+      const result = await accountBoundRequest(async () => (
+        cowork.promoteSubagentRun!({
+          parentSessionId: options.parentSessionId,
+          runId: options.runId,
+          initialPrompt: options.initialPrompt,
+        })
+      ));
+      if (result.success && result.session) {
+        const { session } = result;
+        if (session.agentId && session.agentId !== store.getState().agent.currentAgentId) {
+          agentService.switchAgent(session.agentId);
+          void this.loadSessions(session.agentId);
+        }
+        this.showSession(session);
+        this.setCurrentSessionStreaming(session.id, false, 'delegated_run_promoted');
+        await this.hydrateSessionModes(session.id);
+        if (options.initialPrompt === undefined) {
+          requestAnimationFrame(() => {
+            if (store.getState().cowork.currentSession?.id !== session.id) return;
+            window.dispatchEvent(new CustomEvent(CoworkUiEvent.FocusInput, { detail: { clear: false } }));
+          });
+        }
+        return { session };
+      }
+      const error = result.error || i18nService.t('delegatedRunPromoteFailed');
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: { message: error, tone: ToastTone.Error },
+      }));
+      return { session: null, error };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : i18nService.t('delegatedRunPromoteFailed');
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: { message, tone: ToastTone.Error },
+      }));
+      return { session: null, error: message };
+    } finally {
+      this.promotingRunIds.delete(options.runId);
+    }
+  }
+
+  async deleteDelegatedRun(
+    parentSessionId: string,
+    runId: string,
+  ): Promise<{ success: boolean; deleted?: boolean; error?: string }> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.deleteSubagentSession) {
+      return { success: false, error: 'Subagent delete API is unavailable' };
+    }
+    try {
+      const result = await accountBoundRequest(async () => (
+        cowork.deleteSubagentSession({ parentSessionId, runId })
+      ));
+      return result ?? { success: false, error: 'Failed to delete delegated run' };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to delete delegated run',
+      };
     }
   }
 
@@ -2434,6 +2753,7 @@ class CoworkService {
         store.dispatch(setCurrentSession(session));
         this.setCurrentSessionStreaming(sessionId, session.status === 'running', 'load_session_completed');
         this.refreshContextUsageForSessionEntry(sessionId);
+        void this.hydrateSessionModes(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
         void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);
@@ -2455,6 +2775,7 @@ class CoworkService {
   }
 
   async loadSessionMessageRailIndex(sessionId: string): Promise<CoworkMessageRailIndexItem[]> {
+    if (!getPersistedCoworkSessionId(sessionId)) return [];
     const getSessionMessageRailIndex = window.electron?.cowork?.getSessionMessageRailIndex;
     if (!getSessionMessageRailIndex) return [];
 
@@ -3099,9 +3420,20 @@ class CoworkService {
   async restartOpenClawGateway(): Promise<OpenClawEngineStatus | null> {
     const engineApi = window.electron?.openclaw?.engine;
     if (!engineApi?.restartGateway) {
+      this.logDiagnostic('warn', '[Engine] Restart IPC unavailable');
       return null;
     }
-    const result = await engineApi.restartGateway();
+    const started = performance.now();
+    this.logDiagnostic('info', `[Engine] Restart requested phase=${this.openClawStatus?.phase ?? 'unknown'}`);
+    let result;
+    try {
+      result = await engineApi.restartGateway();
+    } catch (error) {
+      this.logDiagnostic('warn', `[Engine] Restart IPC failed elapsedMs=${Math.round(performance.now() - started)}`);
+      throw error;
+    }
+    this.logDiagnostic(result?.success ? 'info' : 'warn',
+      `[Engine] Restart completed success=${result?.success === true} phase=${result?.status?.phase ?? 'unknown'} elapsedMs=${Math.round(performance.now() - started)}`);
     if (result?.status) {
       this.notifyOpenClawStatus(result.status);
       return result.status;
@@ -3127,6 +3459,7 @@ class CoworkService {
 
     const engineApi = window.electron?.openclaw?.engine;
     if (!engineApi?.repairGatewayState) {
+      this.logDiagnostic('warn', '[Engine] Quick Repair IPC unavailable');
       return {
         success: false,
         error: i18nService.t('openClawRepairApiUnavailable'),
@@ -3135,7 +3468,18 @@ class CoworkService {
     // Own the loading state here so it survives Settings closing and also
     // covers Quick Repair. Gateway phase changes are not repair completion.
     const repairPromise = Promise.resolve().then(async () => {
-      const result = await engineApi.repairGatewayState();
+      const started = performance.now();
+      this.logDiagnostic('info', `[Engine] Quick Repair requested phase=${this.openClawStatus?.phase ?? 'unknown'} code=${this.openClawStatus?.errorCode ?? 'none'}`);
+      let result;
+      try {
+        result = await engineApi.repairGatewayState();
+      } catch (error) {
+        this.logDiagnostic('warn', `[Engine] Quick Repair IPC failed elapsedMs=${Math.round(performance.now() - started)}`);
+        throw error;
+      }
+      this.logDiagnostic(result?.success ? 'info' : 'warn',
+        `[Engine] Quick Repair completed success=${result?.success === true} phase=${result?.status?.phase ?? 'unknown'}`
+        + ` code=${result?.errorCode ?? result?.status?.errorCode ?? 'none'} elapsedMs=${Math.round(performance.now() - started)}`);
       const historyWarning = result && resolveOpenClawRepairHistoryWarning(result);
       if (historyWarning) {
         window.dispatchEvent(new CustomEvent('app:showToast', {

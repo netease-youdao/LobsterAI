@@ -15,9 +15,22 @@ export interface IdentityCipher {
 }
 type InitializationFailure = typeof RemoteInitializationFailure[keyof typeof RemoteInitializationFailure];
 
+export const RemoteIdentityErrorReason = {
+  IdentityMissing: 'identity_missing',
+  DirectoryNotEmpty: 'directory_not_empty',
+  DecryptFailed: 'decrypt_failed',
+  PendingDetachPresent: 'pending_detach_present',
+  ProbeNoCandidate: 'probe_no_candidate',
+  ProbeNoMatch: 'probe_no_match',
+  ProbeIncomplete: 'probe_incomplete',
+  BlockedByEvidence: 'blocked_by_evidence',
+  ActiveWorkloads: 'active_workloads',
+} as const;
+export type RemoteIdentityErrorReason = typeof RemoteIdentityErrorReason[keyof typeof RemoteIdentityErrorReason];
+
 /** Only a fixed classification may cross the IPC/logging boundary. */
 export class RemoteIdentityError extends Error {
-  constructor(readonly failure: InitializationFailure) {
+  constructor(readonly failure: InitializationFailure, readonly diagnosticReason?: RemoteIdentityErrorReason) {
     super(`Remote initialization failed: ${failure}`);
     this.name = 'RemoteIdentityError';
   }
@@ -64,7 +77,7 @@ function readFile(filename: string): Buffer | null {
 
 function decrypt(cipher: Pick<IdentityCipher, 'decryptString'>, bytes: Buffer): string {
   try { return cipher.decryptString(bytes); }
-  catch { throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable); }
+  catch { throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable, RemoteIdentityErrorReason.DecryptFailed); }
 }
 
 function encrypt(cipher: IdentityCipher, value: string): Buffer {
@@ -94,7 +107,7 @@ export function identityDirectory(appData: string, userData: string): string {
 }
 
 function assertFirstUse(directory: string, allowCreate: boolean): void {
-  if (!allowCreate) throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable);
+  if (!allowCreate) throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable, RemoteIdentityErrorReason.IdentityMissing);
   let entries: string[];
   try { entries = fs.readdirSync(directory); }
   catch (error) {
@@ -102,7 +115,7 @@ function assertFirstUse(directory: string, allowCreate: boolean): void {
     throw new RemoteIdentityError(RemoteInitializationFailure.LocalStorageUnavailable);
   }
   // Even an incomplete prior write is evidence that this may be an existing installation.
-  if (entries.length) throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable);
+  if (entries.length) throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable, RemoteIdentityErrorReason.DirectoryNotEmpty);
 }
 
 function syncDirectory(directory: string): void {

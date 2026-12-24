@@ -3,6 +3,23 @@ import WebKit
 import ZIPFoundation
 
 final class RemoteAPIClientTests: XCTestCase {
+    func testScheduleRateLimitKeepsFieldAndVersion() {
+        let completed = expectation(description: "retry metadata")
+        RemoteURLProtocolStub.install { _ in
+            let body = #"{"code":48018,"message":"busy","data":{"field":"rule.date","currentVersion":"9","retryAfterMs":200}}"#
+            return .init(statusCode: 429, data: Data(body.utf8), headers: ["Retry-After":"2"])
+        }
+        makeClient().get(path: "/api/cloud/v1/schedules", accessToken: "token") {
+            (result: Result<ScheduleList, RemoteAPIError>) in
+            defer { completed.fulfill() }
+            guard case .failure(.server(_,_,_,let details)) = result else { XCTFail("Expected 429"); return }
+            XCTAssertEqual(details?.field, "rule.date")
+            XCTAssertEqual(details?.currentVersion, "9")
+            XCTAssertEqual(details?.retryAfterMs, 2000)
+        }
+        wait(for: [completed], timeout: 2)
+    }
+
     func testRateLimitPreservesLongerHeaderOrBodyWaitIncludingNonJSONResponses() {
         for (body, expected) in [
             (#"{"code":47011,"message":"busy","data":{"retryAfterMs":1000}}"#, 7_000),
@@ -1326,12 +1343,20 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [loaded], timeout: 15)
         observer.invalidate()
         let interaction = expectation(description: "relative CSS and JS, CSP and DOM interaction")
-        web.evaluateJavaScript("""
-            (()=>{let b=document.querySelector('button');let before=document.title;b.click();
-            return [before,document.title,getComputedStyle(b).color,document.body.dataset.blocked || ''];})()
-            """) { value, error in
-                XCTAssertNil(error)
-                XCTAssertEqual(value as? [String], ["周报", "已展开", "rgb(12, 34, 56)", "yes"])
+        web.callAsyncJavaScript("""
+            // WebKit can deliver the CSP event after the page finishes loading.
+            if (!document.body.dataset.blocked) {
+                await new Promise(resolve => document.addEventListener('securitypolicyviolation', resolve, {once:true}));
+            }
+            const button = document.querySelector('button');
+            const before = document.title;
+            button.click();
+            return [before, document.title, getComputedStyle(button).color, document.body.dataset.blocked];
+            """, arguments: [:], in: nil, in: .page) { result in
+                switch result {
+                case .success(let value): XCTAssertEqual(value as? [String], ["周报", "已展开", "rgb(12, 34, 56)", "yes"])
+                case .failure(let error): XCTFail(error.localizedDescription)
+                }
                 interaction.fulfill()
             }
         wait(for: [interaction], timeout: 5)
@@ -1357,6 +1382,42 @@ final class RemoteAPIClientTests: XCTestCase {
             json.fulfill()
         }
         wait(for: [json], timeout: 5)
+    }
+
+    func testHTMLPreviewResolvesLocalBaseAndRejectsRemoteBase() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (base, local) in [("./assets/", true), ("https://invalid.invalid/", false), ("//invalid.invalid/", false)] {
+            let html = Data("<base href='\(base)'><link rel='stylesheet' href='theme.css'><p>Preview</p>".utf8)
+            let zip = try makePreviewZip(in: root, files: [
+                ("index.html", html), ("assets/theme.css", Data("p{color:rgb(12,34,56)}".utf8)),
+                ("theme.css", Data("p{color:rgb(65,43,21)}".utf8))
+            ])
+            let entry = try RemoteHTMLPreview.unpack(zip, entryName: "index.html", size: Int64(html.count),
+                                                     sha256: RemoteCommandCodec.hash(html))
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let origin = RemoteHTMLPreviewOrigin(entry: entry)
+            origin.register(in: config)
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            let loaded = expectation(description: "WebKit resolved the base URL")
+            let observer = web.observe(\.isLoading, options: [.new]) { _, change in
+                if change.newValue == false { loaded.fulfill() }
+            }
+            web.load(URLRequest(url: origin.entryURL))
+            wait(for: [loaded], timeout: 15)
+            observer.invalidate()
+            guard !web.isLoading else { return }
+            let checked = expectation(description: "only local stylesheets resolve")
+            web.evaluateJavaScript("[document.baseURI, getComputedStyle(document.querySelector('p')).color]") { value, error in
+                XCTAssertNil(error)
+                XCTAssertEqual(value as? [String], [local ? "lobster-preview://artifact/assets/" : origin.entryURL.absoluteString,
+                                                    local ? "rgb(12, 34, 56)" : "rgb(65, 43, 21)"])
+                checked.fulfill()
+            }
+            wait(for: [checked], timeout: 5)
+        }
     }
 
     func testHTMLPreviewCachesResourceOnlyUpdatesPerVersionAndOwner() throws {
@@ -3373,6 +3434,48 @@ final class RemoteAPIClientTests: XCTestCase {
         until { !cloud.detailLoading }
         XCTAssertEqual(cloud.tasks.map { $0.run?.status }, ["running", "succeeded"])
         XCTAssertEqual(cloud.tasks.first?.run?.runId, "next")
+    }
+
+    func testCloudDrawerIdentifiesScheduleLaunchesByRunAndKeepsOriginAcrossFollowups() throws {
+        func row(_ fields: String, id: String = "a", version: String = "1") throws -> CloudTaskSummary {
+            let json = #"{"id":"\#(id)","title":"Weather · 12/16 09:00 手动","version":"\#(version)","canContinue":true,\#(fields)}"#
+            return try JSONDecoder().decode(CloudTaskSummary.self, from: Data(json.utf8))
+        }
+        let automatic = try row(#""latestRunId":"run_sch_auto""#)
+        let manual = try row(#""run":{"runId":"run_sch_manual","status":"running"}"#)
+        let followup = try row(#""latestRunId":"run_next""#, version: "2")
+        XCTAssertTrue(automatic.isScheduledTask)
+        XCTAssertTrue(manual.isScheduledTask)
+        XCTAssertFalse(followup.isScheduledTask)
+        XCTAssertFalse(try row(#""run":null"#, id: "b").reconciled(with: automatic).isScheduledTask)
+        let merged = followup.reconciled(with: automatic)
+        XCTAssertTrue(merged.isScheduledTask)
+        XCTAssertEqual(merged.latestRunId, "run_next")
+        XCTAssertTrue(automatic.reconciled(with: followup).isScheduledTask)
+        let data = try JSONEncoder().encode(merged)
+        XCTAssertTrue(try JSONDecoder().decode(CloudTaskSummary.self, from: data).isScheduledTask)
+    }
+
+    func testCloudDrawerRecoversScheduleOriginFromLoadedMessages() throws {
+        let task = #"{"id":"a","title":"Renamed","version":"3","canContinue":true,"latestRunId":"run_next"}"#
+        let empty = #"{"snapshotId":"s","snapshotSeq":"3","items":[]}"#
+        let messages = #"{"snapshotId":"s","snapshotSeq":"3","items":[{"runId":"run_sch_first"},{"runId":"run_next"}]}"#
+        let json = #"{"task":\#(task),"snapshotId":"s","snapshotSeq":"3","messages":\#(messages),"tools":\#(empty),"questions":\#(empty),"artifacts":\#(empty)}"#
+        var snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data(json.utf8))
+        let known = snapshot.listSummary(keeping: nil)
+        XCTAssertTrue(known.isScheduledTask)
+        snapshot.messages.items.removeFirst()
+        XCTAssertFalse(snapshot.listSummary(keeping: nil).isScheduledTask)
+        XCTAssertTrue(snapshot.listSummary(keeping: known).isScheduledTask)
+    }
+
+    func testCloudDrawerHonorsListOriginWithoutHavingSeenFirstRun() throws {
+        let items = #"[{"id":"a","title":"Report","version":"4","canContinue":true,"isScheduledTask":true,"latestRunId":"run_followup"},{"id":"b","title":"Report","version":"2","canContinue":true,"isScheduledTask":false}]"#
+        let page = try JSONDecoder().decode(CloudTaskList.self, from: Data(#"{"items":\#(items)}"#.utf8))
+        XCTAssertEqual(page.items.map(\.isScheduledTask), [true, false])
+        let update = CloudTaskSummary(id: "a", title: "Renamed", version: "5", canContinue: true, latestRunId: "run_next")
+        XCTAssertTrue(update.reconciled(with: page.items[0]).isScheduledTask)
+        XCTAssertTrue(page.items[0].reconciled(with: update).isScheduledTask)
     }
 
     func testCloudLegacyListDistinguishesMissingRunFromExplicitNull() throws {

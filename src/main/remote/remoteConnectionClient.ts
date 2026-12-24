@@ -2,7 +2,9 @@ import {
   REMOTE_DEVICE_CONNECTIONS_PATH, RemoteConnectionAction, type RemoteConnectionOperation, RemoteConnectionReleaseState, type RemoteConnectionRemoveRequest,
   type RemoteConnectionResumeRequest, type RemoteConnectionsSnapshot, type RemoteDeviceConnection,
 } from '../../shared/remote/connections';
+import { RemoteSyncErrorCode, RemoteSyncErrorMessage } from '../../shared/remote/constants';
 import { checkDeviceAdmission, DeviceCheckAction, type RemoteDeviceCheck } from './remoteConnectionRecovery';
+import { isRemoteSyncArchiveDamagedError, RemoteSyncStateError } from './remoteRetention';
 
 interface ConnectionClientDependencies {
   guard(): () => void;
@@ -18,12 +20,21 @@ const validId = (value: unknown): value is string => typeof value === 'string' &
 /** HTTP management deliberately does not require an online socket or enabled preference. */
 export class RemoteConnectionClient {
   private readonly completedOperations = new Set<string>();
+  private archiveRecoveryPaused = false;
   constructor(private readonly deps: ConnectionClientDependencies) {}
-  reset(): void { this.completedOperations.clear(); }
+  reset(): void { this.completedOperations.clear(); this.archiveRecoveryPaused = false; }
 
   async query(): Promise<RemoteConnectionsSnapshot> {
+    if (this.archiveRecoveryPaused) throw new RemoteSyncStateError(RemoteSyncErrorMessage.ArchiveDamaged, RemoteSyncErrorCode.ArchiveDamaged, 'paused');
     const assertCurrent = this.deps.guard();
-    const supported = await this.deps.ensure(); assertCurrent();
+    let supported: boolean;
+    try {
+      supported = await this.deps.ensure();
+    } catch (error) {
+      if (isRemoteSyncArchiveDamagedError(error)) this.archiveRecoveryPaused = true;
+      throw error;
+    }
+    assertCurrent();
     if (!supported) return { supported: false, observedAt: new Date().toISOString(), presenceAvailable: false,
       quota: { maxOnlineDesktops: 5, onlineSlotsUsed: null, scope: 'account_scope' }, currentDevice: null, connections: [] };
     const result = await this.readSnapshot();

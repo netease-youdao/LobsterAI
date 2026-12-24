@@ -85,6 +85,11 @@ struct DailyCheckInFeedback: Equatable {
 }
 
 final class DailyCheckInStore: ObservableObject {
+    static func makeIfEligible(for user: LoginUser?) -> DailyCheckInStore? {
+        guard let user, user.supportsDailyCheckIn else { return nil }
+        return DailyCheckInStore(user: user)
+    }
+
     @Published private(set) var context: DailyCheckInContext?
     @Published private(set) var claiming = false
     @Published private(set) var loadError: String?
@@ -92,6 +97,9 @@ final class DailyCheckInStore: ObservableObject {
     @Published private(set) var needsLogin = false
     @Published private(set) var loginRequest = 0
     @Published private(set) var loading = false
+    var showsHomeBanner: Bool {
+        context?.state.claimedToday != true && (context?.visible == true || loadError != nil || needsLogin)
+    }
     // Background eligibility refreshes must not replace an already loaded gift.
     var showsLoadingIndicator: Bool { claiming || (loading && context == nil) }
     private var generation = 0
@@ -160,9 +168,8 @@ final class DailyCheckInStore: ObservableObject {
     }
 
     func reload() {
-        guard !loading, !claiming else { return }
+        guard user.supportsDailyCheckIn, !loading, !claiming else { return }
         loading = true
-        loadError = nil
         // This native container implements the existing desktop activity contract.
         // These are campaign compatibility parameters, not the iOS app version.
         // Match LobsterAI desktop 2026.10.23; host/auth still use RemoteAPIClient.
@@ -178,7 +185,7 @@ final class DailyCheckInStore: ObservableObject {
         }) { (result: Result<DailyCheckInSlot, Error>) in
             if case .failure(let error) = result {
                 self.loading = false
-                self.context = nil
+                if self.context?.state.claimedToday != true { self.context = nil }
                 self.loadError = ProfileLoadErrorPresentation.localizedMessage(for: error)
                 self.needsLogin = self.requiresLogin(error)
                 return
@@ -186,6 +193,7 @@ final class DailyCheckInStore: ObservableObject {
             guard case .success(let slot) = result, slot.slotState == "available",
                   let descriptor = slot.activity, descriptor.supported else {
                 self.loading = false
+                self.loadError = nil
                 self.context = nil
                 self.needsLogin = false
                 self.pendingKey = nil
@@ -198,7 +206,7 @@ final class DailyCheckInStore: ObservableObject {
             }) { (result: Result<DailyCheckInContext, Error>) in
                 self.loading = false
                 if case .failure(let error) = result {
-                    self.context = nil
+                    if self.context?.state.claimedToday != true { self.context = nil }
                     self.loadError = ProfileLoadErrorPresentation.localizedMessage(for: error)
                     self.needsLogin = self.requiresLogin(error)
                     return
@@ -206,7 +214,7 @@ final class DailyCheckInStore: ObservableObject {
                 guard case .success(let context) = result,
                       context.activityCode == descriptor.activityCode,
                       context.configRevision == descriptor.configRevision else {
-                    self.context = nil
+                    if self.context?.state.claimedToday != true { self.context = nil }
                     self.loadError = L10n.text("checkin.changed")
                     return
                 }
@@ -215,12 +223,13 @@ final class DailyCheckInStore: ObservableObject {
                     || context.state.claimedToday { self.pendingKey = nil }
                 self.needsLogin = !context.authenticated
                 self.context = context
+                self.loadError = nil
             }
         }
     }
 
     func claim(entry: String = "drawer", onFeedback: ((DailyCheckInFeedback) -> Void)? = nil, onBalanceChanged: @escaping () -> Void) {
-        guard !claiming, !loading, let context, context.claimable else { return }
+        guard user.supportsDailyCheckIn, !claiming, !loading, let context, context.claimable else { return }
         let analytics = AppAnalytics.beginUserAction(.checkIn, [.operation: "claim", .entry: entry])
         claiming = true
         feedback = nil
@@ -291,7 +300,8 @@ struct DailyCheckInView: View {
     let onBalanceChanged: () -> Void
     let onLoginRequired: () -> Void
     let isActive: Bool
-    let usesBanner: Bool
+    private let bannerOwner: String?
+    private var usesBanner: Bool { bannerOwner != nil }
     let hidesWhenClaimed: Bool
     private let ownsStore: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -308,7 +318,7 @@ struct DailyCheckInView: View {
         _store = StateObject(wrappedValue: sharedStore ?? DailyCheckInStore(user: user))
         self.ownsStore = sharedStore == nil
         self.isActive = isActive
-        self.usesBanner = usesBanner
+        self.bannerOwner = usesBanner ? RemoteAuthService.ownerKey(for: user) : nil
         self.hidesWhenClaimed = hidesWhenClaimed
         self.onLoginRequired = onLoginRequired
         self.onBalanceChanged = onBalanceChanged
@@ -322,13 +332,13 @@ struct DailyCheckInView: View {
 
     var body: some View {
         let showsEntry: Bool = {
+            if usesBanner { return store.showsHomeBanner }
             if hidesWhenClaimed {
                 // In compact drawer footer mode, surface the icon only while a reward can
                 // be claimed (or during an active claim), avoiding load flicker and hiding once claimed.
                 return !claimed && (store.claiming || store.context?.claimable == true || store.needsLogin)
             }
-            return !(usesBanner && claimed)
-                && (store.context?.visible == true || busy || store.loadError != nil || feedback != nil || store.needsLogin)
+            return store.context?.visible == true || busy || store.loadError != nil || feedback != nil || store.needsLogin
         }()
         // Use a concrete ZStack + zero-size anchor rather than Group so lifecycle observers,
         // timers, and preference publishers remain attached even when `showsEntry` becomes false.
@@ -337,7 +347,7 @@ struct DailyCheckInView: View {
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
             if showsEntry {
-                Button {
+                let entry = Button {
                     if store.needsLogin { onLoginRequired() }
                     else if claimed {
                         showFeedback(DailyCheckInFeedback(title: L10n.text("checkin.already_claimed")))
@@ -367,6 +377,14 @@ struct DailyCheckInView: View {
                 .accessibilityIdentifier(usesBanner ? "home.dailyCheckIn" : "drawer.dailyCheckIn")
                 .accessibilityLabel(Text(usesBanner ? L10n.text("checkin.title") + ", " + L10n.text(store.claiming ? "checkin.claiming" : claimed ? "checkin.claimed" : "checkin.claim") : label))
                 .accessibilityHint(Text(L10n.text(store.needsLogin ? "checkin.login" : "checkin.title")))
+
+                Group {
+                    if let bannerOwner {
+                        entry.modifier(DailyCheckInBannerRow(owner: bannerOwner))
+                    } else {
+                        entry
+                    }
+                }
                 .transition(usesBanner
                     ? (reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                     : (hidesWhenClaimed
@@ -1014,7 +1032,42 @@ struct HomeDailyCheckInBanner: View {
                 .accessibilityLabel(Text(L10n.text("checkin.title") + ", " + L10n.text("checkin.claim")))
                 .accessibilityHint(Text(L10n.text("checkin.login")))
                 .accessibilityIdentifier("home.dailyCheckIn")
+                .modifier(DailyCheckInBannerRow(owner: "guest"))
             }
+        }
+    }
+}
+
+private struct DailyCheckInBannerRow: ViewModifier {
+    @MainActor private final class Dismissals: ObservableObject {
+        static let shared = Dismissals()
+        @Published var owners: Set<String> = []
+    }
+
+    @ObservedObject private var dismissals = Dismissals.shared
+    let owner: String
+
+    func body(content: Content) -> some View {
+        if !dismissals.owners.contains(owner) {
+            HStack(spacing: 0) {
+                content
+                Button {
+                    dismissals.owners.insert(owner)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(LobsterTheme.Colors.dailyGiftSecondaryText)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(L10n.text("common.close")))
+                .accessibilityIdentifier("home.dailyCheckIn.close")
+            }
+            .background(LobsterTheme.Colors.dailyGiftSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(LobsterTheme.Colors.dailyGiftBannerBorder, lineWidth: 0.5))
+            .padding(.top, 12)
         }
     }
 }
@@ -1041,12 +1094,9 @@ private struct DailyCheckInBannerLabel: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 16)
         .padding(.vertical, 8)
         .frame(minHeight: 52)
-        .background(LobsterTheme.Colors.dailyGiftSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(LobsterTheme.Colors.dailyGiftBannerBorder, lineWidth: 0.5))
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .ignore)
     }

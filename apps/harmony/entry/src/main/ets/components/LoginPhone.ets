@@ -1,3 +1,4 @@
+import { ActivityIndicator } from './ActivityIndicator';
 import { tapOutsideEditors } from '../model/KeyboardDismiss';
 import { iconTint } from './IconTint';
 import { ProfileNavigationButton } from './ProfileNavigationButton';
@@ -86,6 +87,7 @@ export struct LoginPhone {
       }.width('100%')
     }.id('login-region-menu').width(this.menuWidth()).constraintSize({maxHeight:this.available()})
       .backgroundColor($r('app.color.login_focused')).borderRadius(14).clip(true)
+      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:14})
       .shadow({radius:10,offsetY:3,color:'#30000000'}).scrollBar(BarState.Off)
       .markAnchor({x:0,y:this.down() ? 0 : '100%'}).position({x:this.menuX(),y:this.menuY()})
       .onAreaChange((_,area) => {
@@ -161,19 +163,23 @@ export struct LoginPhone {
           .border({ width: this.focused ? 1.5 : 1, radius: 16,
             color: this.focused ? $r('app.color.login_ink') : $r('app.color.login_divider') })
           .onClick(() => { if (!this.busy && !this.menuOpen) { focusControl.requestFocus('login-phone-number'); } })
-          Button({ type: ButtonType.Capsule, stateEffect: false }) {
-            if (this.busy) {
-              LoadingProgress().width(22).height(22).color($r('app.color.home_canvas'))
-            } else {
+          if (this.busy) {
+            Row() {
+              ActivityIndicator({onPrimary:true})
+            }.id('login-send').width('100%').height(54).borderRadius(27).margin({ top: 20 })
+              .justifyContent(FlexAlign.Center).backgroundColor($r('app.color.login_ink'))
+              .accessibilityGroup(true).accessibilityText(this.tr('正在获取验证码'))
+          } else {
+            Button({ type: ButtonType.Capsule, stateEffect: false }) {
               Text(this.tr('获取验证码')).fontSize(16).fontWeight(600)
                 .fontColor(canRequestCode(this.phone, false, this.prefix) ? $r('app.color.home_canvas') : $r('app.color.login_send_label_disabled'))
-            }
-          }.id('login-send').width('100%').height(54).margin({ top: 20 }).accessibilityText(this.tr('获取验证码'))
-          .backgroundColor(this.busy || canRequestCode(this.phone, false, this.prefix) ? $r('app.color.login_ink') : $r('app.color.login_send_disabled'))
-          .enabled(canRequestCode(this.phone, this.busy, this.prefix)).onClick(() => {
-            this.field.stopEditing();
-            this.onSend();
-          })
+            }.id('login-send').width('100%').height(54).margin({ top: 20 }).accessibilityText(this.tr('获取验证码'))
+              .backgroundColor(canRequestCode(this.phone, false, this.prefix) ? $r('app.color.login_ink') : $r('app.color.login_send_disabled'))
+              .enabled(canRequestCode(this.phone, this.busy, this.prefix)).onClick(() => {
+                this.field.stopEditing();
+                this.onSend();
+              })
+          }
           if (this.error.length > 0) {
             Text(this.tr(this.error)).fontSize(14).fontColor($r('app.color.login_error')).margin({ top: 18 })
           }

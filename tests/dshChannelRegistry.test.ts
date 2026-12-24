@@ -66,6 +66,177 @@ test('an explicit channel sync proceeds while the mount snapshot is pending and 
   }
 });
 
+test('shutdown action disposes active drivers and suppresses late channelsReady restore', async () => {
+  const servicePath = '../dsh-bundles/lobsterai-channels/plugins/channels-service.mjs';
+  const { apply } = await import(servicePath);
+  const register = vi.fn();
+  const effect = vi.fn();
+  const snapshot = Promise.withResolvers<Response>();
+  vi.stubEnv('LOBSTERAI_DSH_BRIDGE_URL', 'http://localhost');
+  vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (body.type === 'channelsReady') return snapshot.promise;
+    return Promise.resolve(Response.json({ ok: true }));
+  });
+  try {
+    apply({ connection: { fetch: { register } }, effect });
+    const route = register.mock.calls[0][0];
+    const call = (action: string, payload?: unknown) => route.fetch(new Request('http://localhost', {
+      method: 'POST', body: JSON.stringify({ action, payload }),
+    }));
+    const syncRes = await call('syncInstances', {
+      instances: [{ platform: 'wecom', config: { webhookUrl: 'https://test.invalid/' } }],
+    });
+    expect((await syncRes.json()).result.statuses).toMatchObject([{ platform: 'wecom', state: 'connected' }]);
+
+    const shutdownRes = await call('shutdown');
+    expect(await shutdownRes.json()).toEqual({ ok: true, result: { disposed: true } });
+
+    snapshot.resolve(Response.json({ instances: [{ platform: 'wecom', config: { webhookUrl: 'https://test.invalid/' } }] }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    const statusRes = await call('listStatus');
+    expect((await statusRes.json()).result.statuses).toEqual([]);
+  } finally {
+    await effect.mock.lastCall?.[0]()();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+test('dispose stops all bots concurrently, joins concurrent cleanup and never restarts a disposed registry', async () => {
+  const { ChannelManager } = await import(REGISTRY_PATH);
+  const manager = new ChannelManager({ ctx: {} });
+  const gate = Promise.withResolvers<void>();
+  const stop = vi.fn(() => gate.promise);
+  for (let i = 0; i < 20; i++) manager.instances.set(`popo:${i}`, { driver: { stop } });
+  const first = manager.dispose();
+  const second = manager.dispose();
+  try {
+    await Promise.resolve();
+    expect(stop).toHaveBeenCalledTimes(20);
+    expect(manager.instances.size).toBe(0);
+  } finally {
+    gate.resolve();
+    await Promise.all([first, second]);
+  }
+  await expect(manager.syncInstances([{ platform: 'popo' }])).resolves.toMatchObject({
+    disposed: true, statuses: [], errors: [], started: [],
+  });
+  expect(manager.instances.size).toBe(0);
+});
+
+test('shutdown lets accepted sends finish once, bounds stalled sends and stops idle bots immediately', async () => {
+  const { ChannelManager } = await import(REGISTRY_PATH);
+  const manager = new ChannelManager({ ctx: {} });
+  const sent = Promise.withResolvers<string>();
+  const stalled = Promise.withResolvers<string>();
+  const active = { stop: vi.fn(), markOutbound: vi.fn(), sendMessage: vi.fn(() => sent.promise) };
+  const slow = { stop: vi.fn(), markOutbound: vi.fn(), sendMessage: vi.fn(() => stalled.promise) };
+  const idle = { stop: vi.fn() };
+  manager.instances.set('popo:active', { driver: active });
+  manager.instances.set('popo:slow', { driver: slow });
+  manager.instances.set('popo:idle', { driver: idle });
+  const send = (instanceId: string) => manager.send({ platform: 'popo', instanceId, chatId: 'chat', text: 'hi' });
+  vi.useFakeTimers();
+  try {
+    const reply = send('active');
+    const blocked = send('slow');
+    const cleanup = manager.dispose();
+    await expect(send('active')).rejects.toThrow();
+    expect(idle.stop).toHaveBeenCalledOnce();
+    expect(active.stop).not.toHaveBeenCalled();
+    sent.resolve('receipt');
+    await expect(reply).resolves.toBe('receipt');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(active.stop).toHaveBeenCalledOnce();
+    expect(active.sendMessage).toHaveBeenCalledOnce();
+    expect(active.markOutbound).toHaveBeenCalledOnce();
+    expect(slow.stop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(slow.stop).toHaveBeenCalledOnce();
+    await cleanup;
+    stalled.resolve('late');
+    await blocked;
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('disposal joins an in-flight replacement and suppresses its new driver', async () => {
+  const { ChannelManager } = await import(REGISTRY_PATH);
+  const manager = new ChannelManager({ ctx: {} });
+  const replacement = Promise.withResolvers<void>();
+  const stop = vi.fn(() => replacement.promise);
+  manager.instances.set('wecom:bot', { driver: { stop }, configHash: 'old' });
+  const sync = manager.syncInstances([{ platform: 'wecom', instanceId: 'bot', config: {} }]);
+  const finished = vi.fn();
+  const cleanup = manager.dispose().then(finished);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(finished).not.toHaveBeenCalled();
+  replacement.resolve();
+  await cleanup;
+  await expect(sync).resolves.toMatchObject({ disposed: true, statuses: [], started: [] });
+  expect(stop).toHaveBeenCalledTimes(1);
+  expect(manager.instances.size).toBe(0);
+});
+
+test('shutdown interrupts a pending handshake and does not block a connected bot on the same mount', async () => {
+  const servicePath = '../dsh-bundles/lobsterai-channels/plugins/channels-service.mjs';
+  const driverPath = '../dsh-bundles/lobsterai-channels/plugins/drivers/popo.mjs';
+  const { apply } = await import(servicePath);
+  const { PopoChannelDriver } = await import(driverPath);
+  const register = vi.fn();
+  const effect = vi.fn();
+  const pending = Promise.withResolvers<void>();
+  const starting = Promise.withResolvers<AbortSignal>();
+  const states: string[] = [];
+  const connect = vi.spyOn(PopoChannelDriver.prototype, 'connect').mockImplementation(async signal => {
+    const attempt = signal as AbortSignal;
+    starting.resolve(attempt);
+    attempt.addEventListener('abort', () => pending.reject(attempt.reason), { once: true });
+    await pending.promise;
+  });
+  const instances = [
+    { platform: 'wecom', instanceId: 'online', config: { webhookUrl: 'https://test.invalid/' } },
+    { platform: 'popo', instanceId: 'slow', config: {} },
+  ];
+  vi.stubEnv('LOBSTERAI_DSH_BRIDGE_URL', 'http://localhost');
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url === 'https://test.invalid/') return Response.json({ errcode: 0 });
+    const event = JSON.parse(String(init.body));
+    if (event.type === 'status' && event.instanceId === 'slow') states.push(event.status.state);
+    return Response.json(event.type === 'channelsReady' ? { instances } : {});
+  });
+  try {
+    apply({ connection: { fetch: { register } }, effect });
+    const call = (action: string, payload?: unknown) => register.mock.calls[0][0].fetch(new Request('http://localhost', {
+      method: 'POST', body: JSON.stringify({ action, payload }),
+    }));
+    const signal = await starting.promise;
+    const send = call('send', { platform: 'wecom', instanceId: 'online', chatId: 'test', text: 'hello' });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const result = await Promise.race([send, Promise.resolve(null)]);
+    expect.soft(result?.status).toBe(200);
+    const queued = call('syncInstances', { instances });
+    const shutdown = call('shutdown');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(signal.aborted).toBe(true);
+    expect((await shutdown).status).toBe(200);
+    expect((await (await queued).json()).result).toMatchObject({ disposed: true, started: [], errors: [] });
+    expect((await (await call('listStatus')).json()).result.statuses).toEqual([]);
+    expect(states).toEqual(['connecting', 'stopped']);
+    expect(connect).toHaveBeenCalledTimes(1);
+  } finally {
+    pending.resolve();
+    await effect.mock.lastCall?.[0]()();
+    connect.mockRestore();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 test('logs one first-connect timeline per driver without account details', async () => {
   const { ChannelManager } = await import(REGISTRY_PATH);
   const info = vi.fn<(line: string) => void>();

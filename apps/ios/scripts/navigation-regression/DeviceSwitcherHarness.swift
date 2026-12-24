@@ -126,7 +126,7 @@ struct ModelPickerHarness: View {
     @State private var selected = ProcessInfo.processInfo.arguments.contains("--locked-models") ? "glm-5.3@1" : ""
     @State private var thinking = "off"
     @State private var finished = false
-    @State private var pickerPresented = true
+    @State private var pickerPresented = !ProcessInfo.processInfo.arguments.contains("--sheet-model-picker")
     @State private var purchaseOpened = false
     private var models: [RemoteModelCatalogItem] {
         let entries = ProcessInfo.processInfo.arguments.contains("--presets") ? [("yd-fast", "快速"), ("yd-ultra", "旗舰")] : [("glm-5.3", "GLM-5.3"), ("kimi-k3", "Kimi-K3"), ("kimi-k3.1-pro", "kimi-k3.1-pro"), ("MiniMax-M3", "MiniMax-M3")]
@@ -151,7 +151,10 @@ struct ModelPickerHarness: View {
     }
     var body: some View {
         Group {
-            if ProcessInfo.processInfo.arguments.contains("--locked-models") {
+            if ProcessInfo.processInfo.arguments.contains("--sheet-model-picker") {
+                Button("模型") { pickerPresented = true }
+                    .sheet(isPresented: $pickerPresented) { picker }
+            } else if ProcessInfo.processInfo.arguments.contains("--locked-models") {
                 VStack {
                     Text(purchaseOpened ? "订阅页已打开" : "首页")
                     Text(finished ? "草稿已提交" : "草稿未提交")

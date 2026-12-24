@@ -88,6 +88,50 @@ test('an older request cannot cancel its successor even while the next turn is o
   expect(cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true });
 });
 
+test('live stop receipts are bound to the original request and turn, including after a lost response', async () => {
+  const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1)];
+  const cancel = vi.fn();
+  const agent = { session: { snapshotEvents: () => events, inheritedEventCount: 0 }, cancel };
+  const context = { get: (key: string) => key === 'agents' ? { get: () => agent } : undefined };
+  const target = { sessionId: 's', requestId: 'a', stopId: 'op' };
+  const inspect = (stop: boolean) => remoteTurnOperation(context, target, stop, true);
+  expect(await inspect(true)).toMatchObject({ stopId: 'op', cancelRequested: true, hasActiveRun: true });
+  expect(await inspect(false)).toMatchObject({ stopId: 'op', cancelRequested: true });
+  await inspect(true);
+  expect(cancel).toHaveBeenCalledOnce();
+  events.push(end(3, 1), inbox(4, [input('b')]), start(5, 2), inbox(6, [], 1));
+  expect(await inspect(true)).toMatchObject({ status: 'succeeded', hasActiveRun: true });
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+test.each(['bash', 'pwsh'])('%s foreground, promoted, detached and unrelated commands retain distinct ownership', async shell => {
+  const { foregroundCommands, desktopCommands } = await import(
+    pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/desktop-commands.mjs')).href
+  );
+  const jobs = ['fg', 'bg', 'other'].map((id, startedAt) => ({
+    id, startedAt, owner: id === 'other' ? 'another' : 's', kind: shell, status: 'running', label: id,
+  }));
+  const events = [start(0, 2), ...jobs.flatMap((job, i) => [
+    row(i * 2 + 1, 'tool/call', { name: shell, callId: job.id, arguments: JSON.stringify({
+      command: job.label, run_in_background: job.id === 'bg',
+    }) }),
+    row(i * 2 + 2, 'job/registered', { ...job, jobId: job.id, toolCall: { callId: job.id, rootCallId: job.id } }),
+  ])];
+  const agent = { session: { snapshotEvents: () => events, inheritedEventCount: 0 } };
+  const kill = vi.fn();
+  const context = { get: (key: string) => key === 'agents' ? { get: () => agent } : { list: () => jobs, kill } };
+  expect(foregroundCommands(context, 's', agent, 1, true)).toBe(0);
+  expect(foregroundCommands(context, 's', agent, 2, true)).toBe(1);
+  expect(kill.mock.calls.map(args => args[0])).toEqual(['fg']);
+  expect(desktopCommands(context, { sessionId: 's' })).toMatchObject([{ id: 'bg', startedAt: 1 }]);
+  expect(() => desktopCommands(context, { sessionId: 's', command: { id: 'bg', startedAt: 2 } })).toThrow();
+  desktopCommands(context, { sessionId: 's', command: { id: 'bg', startedAt: 1 } });
+  expect(kill.mock.calls.map(args => args[0])).toEqual(['fg', 'bg']);
+  jobs[0].kind = shell === 'pwsh' ? 'bash' : 'pwsh';
+  expect(foregroundCommands(context, 's', agent, 2, true)).toBe(0);
+  expect(kill).toHaveBeenCalledTimes(2);
+});
+
 test('a replayed inherited identity and a batch of different users inputs cannot authorize cancellation', () => {
   const replay = [inbox(0, [input('a')]), row(1, 'agent/inbox/spliced',
     { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' }),
@@ -317,6 +361,51 @@ test('an absent cold native history yields unknown while I/O errors remain visib
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false))
     .resolves.toEqual({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.SessionMissing });
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).rejects.toThrow('read failed');
+});
+
+const PlanEvent = { Mode: 'plan/mode', Notice: 'plan-mode', Step: 'step/start' } as const;
+const planNotice = (active: boolean) => {
+  const text = active ? 'The user switched this session to plan mode.'
+    : 'The user switched this session back to the default mode.';
+  return { id: 'mode-' + active, role: 'user', source: { kind: PlanEvent.Notice, form: 'notice', summary: text },
+    content: [{ type: 'text', text }] };
+};
+
+test.each([true, false])('a verified idle plan switch (%s) preserves cancellation, replay and completion', active => {
+  const notice = planNotice(active);
+  const prefix = [row(0, PlanEvent.Mode, { active }),
+    row(1, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [notice] }),
+    inbox(2, [input('a')]), start(3, 1),
+    row(4, 'agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [], removedCount: 1 }),
+    inbox(5, [], 1), row(6, PlanEvent.Step, { turn: 1, step: 1 })];
+  const running = [...prefix, row(7, 'user/message', notice), row(8, 'user/message', input('a'))];
+  expect(inspectRemoteTurn(running, 0, 'a')).toMatchObject({ status: 'running', canCancel: true });
+  expect(inspectRemoteTurn([...running, end(9, 1)], 0, 'a').status).toBe('succeeded');
+  for (const events of [
+    running.slice(1),
+    [row(0, PlanEvent.Mode, { active: !active }), ...running.slice(1)],
+    [...prefix, row(7, 'user/message', { ...notice, content: [] }), running[8]],
+    [...running, row(9, 'user/message', notice)],
+    [...running, row(9, 'user/message', input('b'))],
+  ]) {
+    expect(inspectRemoteTurn(events, 0, 'a').canCancel).toBe(false);
+    expect(inspectRemoteTurn([...events, end(10, 1)], 0, 'a').unknownReason).toBe(DshRemoteTurnUnknownReason.ForeignInput);
+  }
+  expect(inspectRemoteTurn(running, 2, 'a').canCancel).toBe(false);
+});
+
+test('a queued plan switch can narrate once at its accepted step, never authorize another input', () => {
+  const prefix = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('a')),
+    row(4, PlanEvent.Mode, { active: true }), row(5, PlanEvent.Step, { turn: 1, step: 2 }),
+    row(6, 'system/message', {})];
+  const notice = planNotice(true);
+  const message = row(7, 'user/message', notice);
+  expect(inspectRemoteTurn([...prefix, message], 0, 'a').canCancel).toBe(true);
+  for (const bad of [planNotice(false), { ...notice, source: { ...notice.source, rpcId: 'b' } },
+    { ...notice, source: { ...notice.source, form: 'instructions' } }]) {
+    expect(inspectRemoteTurn([...prefix, row(7, 'user/message', bad)], 0, 'a').canCancel).toBe(false);
+  }
+  expect(inspectRemoteTurn([...prefix, message, row(8, 'user/message', notice)], 0, 'a').canCancel).toBe(false);
 });
 
 test('native step context preserves call ownership while other admitted messages invalidate it', () => {
@@ -695,6 +784,17 @@ test('a verified approval policy notice preserves the request outcome and allows
   expect(inspectRemoteTurn(events, 0, 'scheduled')).toMatchObject({ canCancel: false });
   const shell = row(10, 'tool/call', { name: 'bash', callId: 'feishu-command' });
   const journal = [...events, shell];
+  const interaction = { toolName: 'bash', callId: 'feishu-command' };
+  const ownsCall = (rows: typeof journal) => inspectRemoteTurn(rows, 0, 'scheduled', undefined, interaction).interactionOwned;
+  expect(ownsCall(journal)).toBe(true);
+  expect(ownsCall([...journal, row(11, 'tool/result', { callId: interaction.callId })])).toBe(false);
+  expect(ownsCall(journal.filter(event => event.seq !== 7))).toBe(false);
+  expect(ownsCall(journal.filter(event => event.seq !== 8))).toBe(false);
+  expect(ownsCall([...journal, row(11, 'user/message', notice)])).toBe(false);
+  const midTurn = [policy(0, 'ask'), inbox(1, [input('scheduled')]), start(2, 1), inbox(3, [], 1),
+    row(4, 'user/message', input('scheduled')), policy(5, 'never'), step(6, [notice]), step(7, [], 1),
+    row(8, 'user/message', notice), events[9], shell];
+  expect(ownsCall(midTurn)).toBe(false);
   const cancel = vi.fn(() => journal.push(row(11, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })));
   const agent = { session: { inheritedEventCount: 0, snapshotEvents: () => journal }, cancel };
   const context = { get: () => ({ get: () => agent }) };
@@ -711,6 +811,7 @@ test('a verified approval policy notice preserves the request outcome and allows
     [...events.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'another request' }] }]), ...events.slice(3)],
     [...events, row(10, 'user/message', input('unrelated'))],
   ]) {
+    expect(ownsCall([...untrusted, row(11, 'tool/call', shell.data)])).toBe(false);
     expect(inspectRemoteTurn(untrusted, 0, 'scheduled', undefined, undefined, undefined, true).canCancel).toBe(false);
     expect(inspectRemoteTurn([...untrusted, end(11, 1)], 0, 'scheduled', -1)).toMatchObject({ status: 'unknown', records: [] });
   }
@@ -1786,4 +1887,96 @@ test('inspectRemoteTurn and remoteTurnOperation attach diagnostic unknownReason 
     .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdQueued });
   expect(await remoteTurnOperation(makeColdCtx([inbox(0, [input('req')]), start(1, 1), inbox(2, [], 1)]), { sessionId: 's', requestId: 'req' }, false))
     .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdRunning });
+});
+
+test('crash repair closes interrupted cold turns with consumed or stranded linked desktop steers and stays fail-closed otherwise', async () => {
+  const { recoverDesktopSteers } = await import(plugin);
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const userMsg = (rpcId: string, id = rpcId) => ({
+    id, role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text: id }],
+  });
+  const root = userMsg('root');
+  const steer1 = userMsg('steer-1');
+  const steer2 = userMsg('steer-2');
+  const notice = { id: 'wd-notice', source: { kind: 'working-directory' } };
+  const attestation = { ...row(6, 'plugin:lobsterai/passive-context', { id: notice.id, kind: notice.source.kind }), ignorable: true };
+  const closers = (rows: Array<{ seq: number; time?: number }>) => [
+    { ...row(rows.length, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } }), time: rows.at(-1)?.time ?? 1 },
+  ];
+  const makeFixture = (initial: object[], activeSession = false) => {
+    const events = initial.map((entry, index) => ({ time: index + 1, ...entry, seq: index }));
+    const append = vi.fn(async (rows: typeof events) => { events.push(...rows); });
+    const flush = vi.fn(async () => undefined);
+    const close = vi.fn(async () => undefined);
+    const handle = {
+      id: 'native', access: 'write', inheritedEventCount: 0, state: {},
+      read: async () => ({ events: [...events] }), append, flush, close,
+    };
+    const ctx = {
+      get: (name: string) => name === 'sessionPersistence'
+        ? { open: vi.fn(async () => handle), stat: async () => ({ revision: events.length }) }
+        : name === 'sessions'
+          ? { get: () => (activeSession ? {} : undefined) }
+          : name === 'agents'
+            ? { get: () => undefined }
+            : undefined,
+    };
+    return { events, append, flush, close, ctx };
+  };
+
+  // 1. Consumed linked desktop steer in an open cold turn: requires localSteerIds to repair.
+  const consumed = makeFixture([
+    inbox(0, [root]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', root),
+    step(4, [steer1]), step(5, [], 1), row(6, 'user/message', steer1),
+  ]);
+  expect(await remoteTurnOperation(consumed.ctx, { sessionId: 'native', requestId: 'root' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdRunning });
+  expect((await remoteTurnOperation(consumed.ctx, { sessionId: 'native', requestId: 'root' }, false)).mayRepairInterruptedTurn).toBeUndefined();
+  expect(await repairInterruptedRemoteTurn(consumed.ctx, { sessionId: 'native', requestId: 'root' }, closers)).toBe(false);
+  expect(await repairInterruptedRemoteTurn(consumed.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: [''] }, closers)).toBe(false);
+  expect(consumed.append).not.toHaveBeenCalled();
+
+  expect(await remoteTurnOperation(consumed.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: ['steer-1'] }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdRunning, mayRepairInterruptedTurn: true });
+  expect(await repairInterruptedRemoteTurn(consumed.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: ['steer-1'] }, closers)).toBe(true);
+  expect(consumed.append).toHaveBeenCalledOnce();
+  expect(await remoteTurnOperation(consumed.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: ['steer-1'] }, false))
+    .toMatchObject({ status: 'interrupted', hasActiveRun: false });
+
+  // 2. Active session handle blocks cold repair even without a live agent.
+  const busySession = makeFixture([
+    inbox(0, [root]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', root),
+    step(4, [steer1]), step(5, [], 1), row(6, 'user/message', steer1),
+  ], true);
+  expect(await repairInterruptedRemoteTurn(busySession.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: ['steer-1'] }, closers)).toBe(false);
+  expect(busySession.append).not.toHaveBeenCalled();
+
+  // 3. Open cold turn with consumed steer-1 + stranded steer-2 + attested passive notice in next-step:
+  //    repair closes the open turn while preserving steer-2 for recoverDesktopSteers.
+  const withStranded = makeFixture([
+    inbox(0, [root]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', root),
+    step(4, [steer1]), step(5, [], 1), attestation, row(7, 'user/message', steer1),
+    step(8, [notice, steer2]),
+  ]);
+  const steerIds = ['steer-1', 'steer-2'];
+  expect(await remoteTurnOperation(withStranded.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: steerIds }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdRunning, mayRepairInterruptedTurn: true });
+  expect(await repairInterruptedRemoteTurn(withStranded.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: steerIds }, closers)).toBe(true);
+  const afterRepair = await remoteTurnOperation(withStranded.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: steerIds }, false);
+  expect(afterRepair).toMatchObject({ status: 'interrupted', hasActiveRun: true });
+  expect(afterRepair.stranded).toEqual([{ id: steer2.id, rpcId: 'steer-2', content: steer2.content }]);
+  expect(await recoverDesktopSteers(withStranded.ctx, {
+    sessionId: 'native', requestId: 'root', localSteerIds: steerIds, expected: afterRepair.stranded,
+  })).toBe(true);
+  expect(await remoteTurnOperation(withStranded.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: steerIds }, false))
+    .toMatchObject({ status: 'interrupted', hasActiveRun: false });
+
+  // 4. Competing next-turn input or unlinked next-step input still prevents cold repair.
+  for (const extra of [inbox(4, [steer2]), step(4, [userMsg('foreign')])]) {
+    const blocked = makeFixture([inbox(0, [root]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', root), extra]);
+    expect((await remoteTurnOperation(blocked.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: steerIds }, false)).mayRepairInterruptedTurn).toBeUndefined();
+    expect(await repairInterruptedRemoteTurn(blocked.ctx, { sessionId: 'native', requestId: 'root', localSteerIds: steerIds }, closers)).toBe(false);
+    expect(blocked.append).not.toHaveBeenCalled();
+  }
 });

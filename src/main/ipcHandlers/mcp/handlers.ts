@@ -22,8 +22,15 @@ import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { t } from '../../i18n';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import { untilAborted } from '../../libs/dsh/dshTurnRecovery';
+import { listenOnLoopback } from '../../libs/loopbackListen';
 import { cliAccountConnected, connectCliAccount } from '../../mcp/cliMarketplaceLogin';
-import { gitHubInstallationUrl, marketplaceOAuthProvider, PKULAW_RESOURCE, runMarketplaceLogin } from '../../mcp/marketplaceOAuth';
+import {
+  getTdxResourceUrl,
+  gitHubInstallationUrl,
+  marketplaceOAuthProvider,
+  PKULAW_RESOURCE,
+  runMarketplaceLogin,
+} from '../../mcp/marketplaceOAuth';
 import {
   DEFAULT_MCP_OAUTH_CLIENT_ID,
   type McpOAuthClientCredentials,
@@ -98,6 +105,18 @@ export function syncPkulawEnvironment(runtime: McpRuntime, oauth: McpOAuthManage
     cancelMcpOAuthLogin(server.id);
     oauth.deleteToken(server.id);
     if (server.url !== PKULAW_RESOURCE) store.updateServer(server.id, { url: PKULAW_RESOURCE });
+  }
+}
+
+// Keep Tongdaxin's MCP endpoint aligned with testMode and drop cross-environment tokens.
+export function syncTdxEnvironment(runtime: McpRuntime, oauth: McpOAuthManager, environmentChanged = false): void {
+  const expectedUrl = getTdxResourceUrl();
+  const store = runtime.getStore();
+  for (const server of store.listServers()) {
+    if (server.registryId !== McpManagedProvider.Tdx || (!environmentChanged && server.url === expectedUrl)) continue;
+    cancelMcpOAuthLogin(server.id);
+    oauth.deleteToken(server.id);
+    if (server.url !== expectedUrl) store.updateServer(server.id, { url: expectedUrl });
   }
 }
 
@@ -188,7 +207,12 @@ function normalizeMcpServerInput(data: Partial<McpServerFormData>): Partial<McpS
     if (!normalized.ok) {
       throw new Error(INVALID_URL_ERROR);
     }
-    return { ...data, url: data.registryId === McpManagedProvider.Pkulaw ? PKULAW_RESOURCE : normalized.url };
+    const url = data.registryId === McpManagedProvider.Pkulaw
+      ? PKULAW_RESOURCE
+      : data.registryId === McpManagedProvider.Tdx
+        ? getTdxResourceUrl()
+        : normalized.url;
+    return { ...data, url };
   }
   return data;
 }
@@ -264,16 +288,7 @@ async function requestNativeMcpOAuthToken(options: NativeLoginOptions) {
     resolveCallback({ code, state });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
-
-  const addr = server.address();
-  const port = addr && typeof addr !== 'string' ? addr.port : 0;
+  const { port } = await listenOnLoopback(server, '127.0.0.1');
   const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
 
   const onAbort = () => {
@@ -286,7 +301,7 @@ async function requestNativeMcpOAuthToken(options: NativeLoginOptions) {
   signal.addEventListener('abort', onAbort, { once: true });
 
   try {
-    const metadata = options.metadata ?? await oauthManager.discoverMetadata(serverUrl);
+    const metadata = options.metadata ?? await oauthManager.discoverMetadata(serverUrl, signal);
     if (signal.aborted) throw new Error('CANCELLED');
 
     let clientCredentials: McpOAuthClientCredentials = { clientId: DEFAULT_MCP_OAUTH_CLIENT_ID };

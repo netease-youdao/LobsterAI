@@ -33,6 +33,26 @@ test('strict editing preserves scope without requesting another outline', () => 
   expect(prompt).not.toContain('<proposed_plan>');
 });
 
+test('template geometry, explicit scenarios and source edits take precedence over example suggestions', () => {
+  const example = { ...pptCatalogFixture().examples[0], id: 'product-launch' };
+  const opts = { language: 'zh' as const, useDemo: false, topic: '介绍产品', audience: '', slideCount: 6, workflow: PptWorkflow.Generate };
+  for (const [id, clue] of [['business', '表头注明单位'], ['learning', '图注紧邻对象'], ['academic', '保留出处与局限']]) {
+    const locked = buildPptCreationPrompt(example, { ...opts, templateName: 'template.pptx', templateId: id });
+    expect(locked).toContain(clue);
+    expect(locked).toContain('只在允许替换的图位');
+  }
+  const override = buildPptCreationPrompt(example, { ...opts, explicitScenario: true });
+  expect(override).not.toContain('对应型号');
+  expect(override).not.toContain(example.customPrompt.zh);
+  const edit = buildPptCreationPrompt(example, { ...opts, sourceDeck: true });
+  expect(edit).not.toContain('对应型号');
+  expect(edit).not.toContain(example.customPrompt.zh);
+  expect(edit).toContain('未经要求不换图');
+  expect(edit).not.toContain('目标页数：6');
+  expect(buildPptDirectPrompt('Demo', 'en', undefined, undefined, example)).toContain('official images');
+  expect(buildPptDirectPrompt('Demo', 'zh', undefined, undefined, { ...example, id: 'deck-refresh' })).toContain('未经要求不换图');
+});
+
 test('continuing from an approved cover preserves editable slide 1 without another image charge', () => {
   const zh = buildCoverContinuationPrompt('新正文主题：植物的一生', 'cover.pptx', 'zh');
   expect(zh).toContain('新正文主题：植物的一生');

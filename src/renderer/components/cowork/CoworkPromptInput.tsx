@@ -33,9 +33,14 @@ import {
 import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
 import {
   type CoworkGoal,
+  CoworkGoalActionKind,
+  CoworkGoalActivation,
   CoworkGoalStatus,
-  formatCoworkGoalUsage,
 } from '../../../shared/cowork/goal';
+import {
+  GoalCommandKind,
+  parseGoalControlCommand,
+} from '../../../shared/cowork/goalCommand';
 import {
   formatCoworkImageAttachmentLimit,
 } from '../../../shared/cowork/imageAttachments';
@@ -46,13 +51,16 @@ import {
   isPastedTextAttachment,
   shouldPasteAsTextCard,
 } from '../../../shared/cowork/pastedText';
-import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
+import {
+  effectivePlanModeActive,
+  parsePlanSlashCommand,
+  PlanSlashCommandKind,
+} from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
   type CoworkPendingSteer,
   CoworkSteerDelivery,
   CoworkSteerStatus,
-  CoworkStopPhase,
 } from '../../../shared/cowork/steer';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import { hasImageEditModel } from '../../../shared/imageEditing/availability';
@@ -61,6 +69,7 @@ import { modelPresetModelId } from '../../../shared/modelPresets/constants';
 import { buildPptOutlineSystemPrompt, shouldUsePptOutlinePrompt } from '../../../shared/pptCreation/outline';
 import { isManualContextWindowSession } from '../../../shared/providers/modelContextWindow';
 import { SkinPackKitId } from '../../../shared/skin/kit';
+import { ShortcutAction } from '../../config';
 import { getImConnectorChatChip } from '../../data/mcpRegistry';
 import {
   type AttachmentIntakeError,
@@ -149,11 +158,13 @@ import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { Skill } from '../../types/skill';
 import { getAgentDisplayName, usesManagedPresetAvatar } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
+import { getGoalSummary } from '../../utils/goalSummary';
 import { getModelRefBillingSide, ModelBillingSide, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
 import { AccountConnectionNotice } from '../AccountConnectionNotice';
 import { getModelConnectionState } from '../accountConnectionState';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
+import { useShortcutHint } from '../agentSidebar/useShortcutHint';
 import { ImageEditDraftCard } from '../artifacts/imageEditor/ImageEditDraftCard';
 import { useImageEditSubmission } from '../artifacts/imageEditor/useImageEditSubmission';
 import Modal from '../common/Modal';
@@ -182,6 +193,12 @@ import ModelSelector, {
 import { SkillsPopover } from '../skills';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
 import {
+  buildMentionedAgentRoutingPrompt,
+  buildPromptMentionSegments,
+  extractMentionedCollaboratorAgents,
+  resolveAvailableCollaboratorAgents,
+} from './agentMentionUtils';
+import {
   buildSessionModelSelectionPatch,
   resolveAgentModelSelection,
   resolveAgentStartModel,
@@ -198,6 +215,7 @@ import { getClipboardAttachmentFiles, getCopiedMessageImageFiles } from './clipb
 import { CoworkUiEvent } from './constants';
 import { ContextChipTone } from './ContextChip';
 import CoworkPageFileDropOverlay from './CoworkPageFileDropOverlay';
+import { DesktopStopStatus } from './DesktopStopStatus';
 import { DshAgentPresetMenuItem, DshAgentPresetPill } from './DshAgentPresetControl';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
@@ -208,7 +226,6 @@ import {
 } from './InlineContextChips';
 import MediaMentionPicker from './MediaMentionPicker';
 import {
-  buildMediaMentionSegments,
   computeMediaLabels,
   extractMediaReferencesFromPrompt,
   type MediaLabel,
@@ -243,11 +260,11 @@ import {
   PromptHistoryDirection,
   resolvePromptHistoryStep,
 } from './promptHistory';
+import { RecoveredSteers } from './RecoveredSteers';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import { matchesSendShortcut } from './sendShortcut';
-import { buildPlanModeSystemPrompt } from './skillSystemPrompt';
 import { usePersistAgentModelSelection } from './usePersistAgentModelSelection';
 import { useCoworkVoiceInput } from './voiceInput/useCoworkVoiceInput';
 import { useVoiceInputShortcut } from './voiceInput/useVoiceInputShortcut';
@@ -424,27 +441,13 @@ const getSendShortcutLabel = (value: string): string => {
   return isMacPlatform ? option.labelMac : option.label;
 };
 
-const getGoalStatusLabel = (goal: CoworkGoal): string => {
-  switch (goal.status) {
-    case CoworkGoalStatus.Active:
-      return i18nService.t('coworkGoalStatusActive');
-    case CoworkGoalStatus.Paused:
-      return i18nService.t('coworkGoalStatusPaused');
-    case CoworkGoalStatus.Blocked:
-      return i18nService.t('coworkGoalStatusBlocked');
-    case CoworkGoalStatus.UsageLimited:
-      return i18nService.t('coworkGoalStatusUsageLimited');
-    case CoworkGoalStatus.BudgetLimited:
-      return i18nService.t('coworkGoalStatusBudgetLimited');
-    case CoworkGoalStatus.Complete:
-      return i18nService.t('coworkGoalStatusComplete');
-  }
-};
+const isGoalArmedActive = (goal: CoworkGoal): boolean =>
+  goal.status === CoworkGoalStatus.Active && goal.activation !== CoworkGoalActivation.Disarmed;
 
-const getGoalSummary = (goal: CoworkGoal): string => {
-  const usage = formatCoworkGoalUsage(goal);
-  return [getGoalStatusLabel(goal), usage].filter(Boolean).join(' · ');
-};
+const isGoalRoundLimitReached = (goal: CoworkGoal): boolean =>
+  typeof goal.maxGoalRounds === 'number'
+  && typeof goal.continuationTurns === 'number'
+  && goal.continuationTurns >= goal.maxGoalRounds;
 
 const AgentContextAvatar: React.FC<{ agent: AgentPickerOption; className?: string }> = ({ agent, className = 'h-4 w-4' }) => {
   return (
@@ -514,6 +517,7 @@ interface CoworkPromptInputProps {
   onManageSkills?: () => void;
   onManageKits?: () => void;
   sessionId?: string;
+  draftKeyOverride?: string;
   contextUsageControl?: React.ReactNode;
   goal?: CoworkGoal | null;
   onGoalCommand?: (command: string) => boolean | void | Promise<boolean | void>;
@@ -572,6 +576,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onManageSkills,
       onManageKits,
       sessionId,
+      draftKeyOverride,
       contextUsageControl,
       goal,
       onGoalCommand,
@@ -635,7 +640,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       };
     }, []);
 
-    const draftKey = sessionId || '__home__';
+    const draftKey = draftKeyOverride || sessionId || '__home__';
     const draftPrompt = useSelector((state: RootState) => selectDraftPrompts(state)[draftKey] || '');
     const steerDraft = useSelector((state: RootState) => (
       sessionId ? state.cowork.steerDrafts[sessionId] || '' : ''
@@ -644,7 +649,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       sessionId ? state.cowork.pendingSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
     ));
     const stopPhase = useSelector((state: RootState) => (
-      isStreaming && sessionId ? state.cowork.stopRequests[sessionId]?.phase : undefined
+      sessionId ? state.cowork.stopRequests[sessionId]?.phase : undefined
     ));
     const rejectedSteers = useSelector((state: RootState) => (
       sessionId ? state.cowork.rejectedSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
@@ -708,6 +713,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
     const [goalEditModalOpen, setGoalEditModalOpen] = useState(false);
     const [goalEditDraft, setGoalEditDraft] = useState('');
+    const [goalEditMaxRoundsDraft, setGoalEditMaxRoundsDraft] = useState('');
+    const goalActionInFlightRef = useRef(false);
     const [goalEditSaving, setGoalEditSaving] = useState(false);
     const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
     const [showChatLoginExperiencePrompt, setShowChatLoginExperiencePrompt] = useState(false);
@@ -827,10 +834,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const draftCollaborationMode = useSelector(
     (state: RootState) => state.cowork.draftCollaborationModes[draftKey] || CoworkCollaborationMode.Default
   );
+  const isRealSession = Boolean(sessionId && !sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX));
+  const sessionPlanState = useSelector((state: RootState) =>
+    isRealSession && sessionId ? state.cowork.sessionPlanStates[sessionId] : undefined
+  );
   const planConfirmation = useSelector(
     (state: RootState) => state.cowork.planConfirmations[draftKey]
   );
-  const isPlanMode = draftCollaborationMode === CoworkCollaborationMode.Plan;
+  const hasNativePlanState = Boolean(
+    sessionPlanState && (sessionPlanState.active || sessionPlanState.pending),
+  );
+  const isPlanMode = draftCollaborationMode === CoworkCollaborationMode.Plan
+    || effectivePlanModeActive(sessionPlanState);
+  const showPlanChip = isPlanMode || hasNativePlanState;
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const currentAgentSelectedModel = useAgentSelectedModel(
     currentAgentId, currentAgent?.model ?? '',
@@ -1416,23 +1432,28 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [activeSkillIds, draftKey, dispatch]);
 
   const activeTextareaValue = steerInputActive ? steerValue : value;
+  const effectiveComposerAgentId = (currentSession?.id === sessionId ? currentSession?.agentId : undefined) || currentAgentId;
+  const availableCollaborators = useMemo(
+    () => resolveAvailableCollaboratorAgents(agents, effectiveComposerAgentId),
+    [agents, effectiveComposerAgentId],
+  );
   const mediaLabels = useMemo(() => computeMediaLabels(attachments), [attachments]);
   const mediaMentionSegments = useMemo(
-    () => steerInputActive ? [] : buildMediaMentionSegments(value, mediaLabels),
-    [mediaLabels, steerInputActive, value]
+    () => steerInputActive ? [] : buildPromptMentionSegments(value, mediaLabels, availableCollaborators),
+    [availableCollaborators, mediaLabels, steerInputActive, value]
   );
   const hasMediaMentionHighlight = mediaMentionSegments.some(
     segment => segment.kind === MediaMentionSegmentKind.Mention
   );
 
-  const handleMentionSelect = useCallback((item: MediaLabel) => {
+  const insertMentionToken = useCallback((label: string) => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     const before = value.slice(0, mentionCursorPos);
     const after = value.slice(textarea.selectionStart);
     // Remove the partial @filter text that the user typed
     const atIdx = before.lastIndexOf('@');
-    const token = `@${item.label} `;
+    const token = `@${label} `;
     const newValue = before.slice(0, atIdx) + token + after;
     const nextCursorPos = before.slice(0, atIdx).length + token.length;
     setValue(newValue);
@@ -1444,6 +1465,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       setMentionCursorPos(nextCursorPos);
     });
   }, [value, mentionCursorPos]);
+
+  const handleMentionSelect = useCallback((item: MediaLabel) => {
+    insertMentionToken(item.label);
+  }, [insertMentionToken]);
+
+  const handleCollaboratorMentionSelect = useCallback((agent: { name: string }) => {
+    insertMentionToken(agent.name);
+  }, [insertMentionToken]);
 
   const handleTextareaScroll = useCallback((e: React.UIEvent<HTMLTextAreaElement>) => {
     setTextareaScrollTop(e.currentTarget.scrollTop);
@@ -1468,9 +1497,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       });
     }
 
-    // Detect @ mention trigger
+    // Detect @ mention trigger (media attachments + collaborator specialists)
     const cursorPos = e.target.selectionStart;
-    const mentionTrigger = mediaLabels.length > 0
+    const mentionTrigger = (mediaLabels.length > 0 || availableCollaborators.length > 0)
       ? resolveMediaMentionTrigger(newValue, cursorPos)
       : null;
     if (mentionTrigger) {
@@ -1482,7 +1511,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
     setMentionPickerOpen(false);
-  }, [mediaLabels, reportPromptControl, steerInputActive]);
+  }, [availableCollaborators.length, mediaLabels, reportPromptControl, steerInputActive]);
 
   const handleTextareaFocus = useCallback(() => {
     reportPromptControl('input_focus', {
@@ -1606,6 +1635,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [dispatch, draftKey]);
 
   const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button', retry?: FollowUpSubmission) => {
+    if (sessionId && store.getState().cowork.stopRequests[sessionId]) return;
     const draft = retry?.draft ?? currentDraft;
     const { text: value, attachments, selectedTextSnippets, browserAnnotationBatches } = draft;
     if (retry && (retry.sessionId !== sessionId || retry.phase !== FollowUpPhase.Failed || isStreaming
@@ -1742,13 +1772,39 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
 
+    let submitValue = value;
+    if (isVoiceRecording) {
+      effectiveSubmitMethod = 'voice';
+      const recognizedValue = await stopVoiceRecordingAndRecognize();
+      if (recognizedValue === null) {
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'voice_recognition_failed',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptCapabilityAnalyticsParams(),
+        });
+        return;
+      }
+      submitValue = recognizedValue;
+    }
+
+    const trimmedValue = submitValue.trim();
+    const parsedPlanSlash = !goalInputActive ? parsePlanSlashCommand(trimmedValue) : null;
+    const isBarePlanSlash = Boolean(
+      parsedPlanSlash && (parsedPlanSlash.kind === PlanSlashCommandKind.Exit || !parsedPlanSlash.message),
+    );
+    const goalControl = goalInputActive ? null : parseGoalControlCommand(trimmedValue);
+    const planSlashPrompt = parsedPlanSlash?.kind === PlanSlashCommandKind.Enter && parsedPlanSlash.message
+      ? parsedPlanSlash.message
+      : null;
     const shouldQueueFollowUp = isStreaming
+      && !isBarePlanSlash
+      && !goalControl
       && !goalInputActive
       && !steerInputActive
       && !!sessionId
       && !remoteManaged;
     if (shouldQueueFollowUp) {
-      const followUpText = value.trim();
+      const followUpText = planSlashPrompt ?? trimmedValue;
       if ((!followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || modelChangePending) {
         reportPromptControl('submit_blocked', {
           blockedReason: !followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0
@@ -1775,6 +1831,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         });
         showToast(i18nService.t('coworkSteerQueueFull'));
         return;
+      }
+      if (planSlashPrompt) {
+        if (!isRealSession || !await coworkService.setPlanMode({ sessionId, active: true })) return;
+        const { auth, cowork } = store.getState();
+        if (auth.accountGeneration !== authAccountGeneration || auth.ownerAccountKey !== authOwnerAccountKey
+          || cowork.currentSession?.id !== sessionId || cowork.stopRequests[sessionId]) return;
       }
       // The queue coordinator validates and prepares the frozen attachments before dispatch.
       const queuedReferenceCount = extractMediaReferencesFromPrompt(followUpText, computeMediaLabels(attachments)).length;
@@ -1806,9 +1868,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         .map(id => skills.find(skill => skill.id === id))
         .filter((skill): skill is Skill => skill !== undefined);
       const queuedKitPrompt = buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits);
+      const queuedMentionedAgents = extractMentionedCollaboratorAgents(followUpText, availableCollaborators);
       const queuedSkillPrompt = [
         queuedKitPrompt,
         buildSelectedSkillRoutingPrompt(queuedSkills),
+        buildMentionedAgentRoutingPrompt(queuedMentionedAgents),
       ].filter(Boolean).join('\n\n') || undefined;
 
       const queuedSteerId = `steer-${crypto.randomUUID()}`;
@@ -1827,6 +1891,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         ownerAccountKey: authOwnerAccountKey,
         accountGeneration: authAccountGeneration,
         text: followUpText,
+        ...(planSlashPrompt ? { collaborationMode: CoworkCollaborationMode.Plan } : {}),
         attachments: queuedAttachments.length > 0 ? queuedAttachments : undefined,
         selectedTextSnippets: selectedTextSnippets.length ? selectedTextSnippets : undefined,
         browserAnnotations: normalizeBrowserAnnotationBatches(browserAnnotationBatches),
@@ -1853,6 +1918,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         updatedAt: now,
       }));
       clearSubmittedDraft();
+      // The old turn may have completed while the native switch was in flight.
+      if (planSlashPrompt && store.getState().cowork.currentSession?.status === CoworkSessionStatusValue.Completed
+        && !pendingSteers.length) {
+        void coworkService.submitQueuedFollowUp(sessionId, queuedSteerId);
+      }
       reportPromptSubmit({
         ...getPromptContextAnalyticsParams(),
         submitMethod: effectiveSubmitMethod,
@@ -1885,22 +1955,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
 
-    let submitValue = value;
-    if (isVoiceRecording) {
-      effectiveSubmitMethod = 'voice';
-      const recognizedValue = await stopVoiceRecordingAndRecognize();
-      if (recognizedValue === null) {
-        reportPromptControl('submit_blocked', {
-          blockedReason: 'voice_recognition_failed',
-          submitMethod: effectiveSubmitMethod,
-          ...getPromptCapabilityAnalyticsParams(),
-        });
-        return;
-      }
-      submitValue = recognizedValue;
-    }
-
-    const trimmedValue = submitValue.trim();
     if (goalInputActive && !trimmedValue) {
       reportPromptControl('submit_blocked', {
         blockedReason: 'empty_goal',
@@ -1919,9 +1973,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       resetGoalInput(true);
       return;
     }
-    const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
+    const goalCommandCanRunWhileStreaming = (goalInputActive || goalControl) && !!sessionId && !!onGoalCommand;
     const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
-    if (isStreaming && !goalCommandCanRunWhileStreaming && !followUpCanQueueWhileStreaming) {
+    if (isStreaming && !goalCommandCanRunWhileStreaming && !isBarePlanSlash && !followUpCanQueueWhileStreaming) {
       reportPromptControl('submit_blocked', {
         blockedReason: 'streaming',
         submitMethod: effectiveSubmitMethod,
@@ -1946,15 +2000,51 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
     setShowFolderRequiredWarning(false);
 
-    const exitsPlanModeForImplementation = isPlanMode
-      && isPlanImplementationApproval(trimmedValue);
-    const awaitingPlanConfirmation = planConfirmation?.state === PlanConfirmationState.Awaiting
-      ? planConfirmation
-      : null;
-    const effectivePlanMode = isPlanMode && !goalInputActive && !exitsPlanModeForImplementation;
-    const effectiveCollaborationMode = effectivePlanMode
-      ? CoworkCollaborationMode.Plan
-      : CoworkCollaborationMode.Default;
+    if (isBarePlanSlash && parsedPlanSlash) {
+      if (
+        parsedPlanSlash.kind === PlanSlashCommandKind.Exit
+        && (attachments.length > 0 || browserAnnotationBatches.length > 0)
+      ) {
+        showToast(i18nService.t('coworkPlanModeOffAttachmentsBlocked'));
+        return;
+      }
+      const nextActive = parsedPlanSlash.kind === PlanSlashCommandKind.Enter;
+      if (isRealSession && sessionId && !remoteManaged) {
+        const ok = await coworkService.setPlanMode({ sessionId, active: nextActive });
+        if (!ok) return;
+        dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
+      } else {
+        dispatch(setDraftCollaborationMode({
+          draftKey,
+          mode: nextActive ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default,
+        }));
+      }
+      setValue('');
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      setShowAddMenu(false);
+      return;
+    }
+
+    if (goalControl && !remoteManaged) {
+      if (attachments.length || browserAnnotationBatches.length || selectedTextSnippets.length) {
+        showToast(i18nService.t('coworkGoalControlAttachmentsBlocked'));
+        return;
+      }
+      if (!isRealSession || !sessionId) {
+        showToast(i18nService.t('coworkGoalNotSet'));
+      } else if (isStreaming && goalControl.kind === GoalCommandKind.Resume) {
+        showToast(i18nService.t('coworkSessionStillRunning'));
+        return;
+      } else if (!onGoalCommand || await Promise.resolve(onGoalCommand(trimmedValue)).catch(() => false) === false) {
+        return;
+      }
+      setValue('');
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      setShowAddMenu(false);
+      return;
+    }
+
+    const effectivePlanMode = (isPlanMode || Boolean(planSlashPrompt)) && !goalInputActive;
 
     const accessPrompt = resolveSubmitModelAccessPrompt();
     if (!effectiveModelIsAvailable && accessPrompt !== ModelAccessPromptKind.Login) {
@@ -2004,13 +2094,37 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       return;
     }
 
-    if (goalInputActive && sessionId && onGoalCommand) {
-      const goalCommand = `/goal ${goalInputMode} ${trimmedValue}`;
-      console.debug(`[CoworkGoal] submitting goal command via goal IPC for session ${sessionId}.`);
-      const accepted = await Promise.resolve(onGoalCommand(goalCommand)).then((result) => result !== false).catch((error) => {
-        console.warn(`[CoworkGoal] failed to submit goal command for session ${sessionId}.`, error);
-        return false;
-      });
+    if (
+      goalInputActive
+      && isRealSession
+      && sessionId
+      && onGoalCommand
+      && !remoteManaged
+      && attachments.length === 0
+      && browserAnnotationBatches.length === 0
+    ) {
+      const hasNonCompleteGoal = Boolean(goal && goal.status !== CoworkGoalStatus.Complete);
+      let accepted: boolean;
+      if (coworkService.hasGoalActionApi()) {
+        const actionRes = await coworkService.runGoalAction({
+          sessionId,
+          action: hasNonCompleteGoal ? CoworkGoalActionKind.Edit : CoworkGoalActionKind.Create,
+          ...(hasNonCompleteGoal && goal && typeof goal.revision === 'number'
+            ? { ref: { id: goal.id, revision: goal.revision } }
+            : {}),
+          objective: trimmedValue,
+        }).catch((error) => {
+          console.warn(`[CoworkGoal] failed to submit goal action for session ${sessionId}.`, error);
+          return { success: false };
+        });
+        accepted = actionRes.success;
+      } else {
+        const goalCommand = hasNonCompleteGoal ? `/goal edit ${trimmedValue}` : `/goal ${trimmedValue}`;
+        accepted = await Promise.resolve(onGoalCommand(goalCommand)).then((result) => result !== false).catch((error) => {
+          console.warn(`[CoworkGoal] failed to submit goal command for session ${sessionId}.`, error);
+          return false;
+        });
+      }
       if (!accepted) {
         reportPromptControl('submit_blocked', {
           blockedReason: 'goal_command_rejected',
@@ -2036,7 +2150,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           inputSource: getPromptInputSource(effectiveSubmitMethod, 0),
           mediaReferenceCount: 0,
           selectedTextSnippetCount: selectedTextSnippets.length,
-          effectiveCollaborationMode,
+          effectiveCollaborationMode: effectivePlanMode ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default,
         },
       });
       return;
@@ -2052,26 +2166,30 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const kitPrompt = buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits);
     const planningSession = currentSession?.id === sessionId ? currentSession : null;
     const planningAgent = agents.find(agent => agent.id === (planningSession?.agentId ?? currentAgentId));
-    const pptOutline = shouldUsePptOutlinePrompt(allSkillIds, planningAgent?.skillIds ?? [], planningSession?.systemPrompt);
-    const skillPrompt = effectivePlanMode
-      ? (pptOutline ? buildPptOutlineSystemPrompt() : buildPlanModeSystemPrompt())
+    // Decouple PPT outline (`<proposed_plan>`) from native DSH Plan Mode in phase 1.
+    const pptOutline = effectivePlanMode && !planSlashPrompt && !hasNativePlanState
+      && shouldUsePptOutlinePrompt(allSkillIds, planningAgent?.skillIds ?? [], planningSession?.systemPrompt);
+    const effectiveCollaborationMode = effectivePlanMode && !pptOutline
+      ? CoworkCollaborationMode.Plan
+      : CoworkCollaborationMode.Default;
+    const mentionedAgents = extractMentionedCollaboratorAgents(trimmedValue, availableCollaborators);
+    const skillPrompt = pptOutline
+      ? buildPptOutlineSystemPrompt()
       : [
         kitPrompt,
         buildSelectedSkillRoutingPrompt(activeSkills),
+        buildMentionedAgentRoutingPrompt(mentionedAgents),
       ].filter(Boolean).join('\n\n') || undefined;
-    if (effectivePlanMode) {
+    if (effectivePlanMode && pptOutline) {
       logPromptModelSelection(
         'debug',
-        `submitting prompt in plan mode for draft ${draftKey}; selected skill routing suppressed`
-      );
-    } else if (exitsPlanModeForImplementation) {
-      logPromptModelSelection(
-        'debug',
-        `exiting plan mode for approved implementation in draft ${draftKey}`,
+        `submitting prompt in PPT outline mode for draft ${draftKey}; selected skill routing suppressed`,
       );
     }
 
-    const goalCommandPrompt = goalInputActive ? `/goal ${goalInputMode} ${trimmedValue}` : trimmedValue;
+    const goalCommandPrompt = goalInputActive
+      ? `/goal ${goalInputMode} ${trimmedValue}`
+      : (planSlashPrompt ?? trimmedValue);
     const optimistic = onFollowUpBegin && sessionId && !sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)
       && !goalInputActive && !/^\s*\/goal(?:\s|$)/iu.test(goalCommandPrompt);
     const submissionId = optimistic ? retry?.submissionId ?? crypto.randomUUID() : undefined;
@@ -2099,6 +2217,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         const pending = store.getState().followUps[submission.sessionId]?.find(item => item.submissionId === submission.submissionId);
         if (pending?.phase !== FollowUpPhase.Preparing) return false;
         dispatch(setFollowUpPhase({ ...submission, phase: FollowUpPhase.Sending }));
+      }
+      // A fast submit can unmount the home composer before its debounced draft save.
+      if (showFolderSelector && !sessionId && submitValue) {
+        dispatch(setDraftPrompt({ sessionId: draftKey, draft: submitValue }));
       }
       const result = await onSubmit(
         promptPayload.finalPrompt,
@@ -2157,26 +2279,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         effectiveCollaborationMode,
       },
     });
+    const awaitingPlanConfirmation = planConfirmation?.state === PlanConfirmationState.Awaiting
+      ? planConfirmation
+      : null;
     if (awaitingPlanConfirmation) {
       dispatch(setPlanConfirmationHandled({
         sessionId: draftKey,
         messageId: awaitingPlanConfirmation.messageId,
       }));
-      logPromptModelSelection(
-        'debug',
-        exitsPlanModeForImplementation
-          ? `direct input confirmed proposed plan ${awaitingPlanConfirmation.messageId} for draft ${draftKey}`
-          : `direct input adjusted proposed plan ${awaitingPlanConfirmation.messageId} for draft ${draftKey}`,
-      );
-    }
-    if (exitsPlanModeForImplementation) {
-      dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
     }
     if (!submission) {
       clearSubmittedDraft();
       resetGoalInput(false);
     }
-  }, [currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
+  }, [availableCollaborators, currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, isRealSession, hasNativePlanState, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({ sessionId, onSubmit, isStreaming, modelSupportsImage,
     blocked: disabled || submitDisabled || modelChangePending || remoteManaged || isVoiceRecording
@@ -2738,39 +2854,53 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   ]);
 
   const handleTogglePlanMode = useCallback(() => {
-    const nextMode = isPlanMode ? CoworkCollaborationMode.Default : CoworkCollaborationMode.Plan;
+    const nextActive = !isPlanMode;
+    const nextMode = nextActive ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default;
     handleCloseSkillsPopover();
     setShowAddMenu(false);
-    logPromptModelSelection('debug', `plan mode ${nextMode === CoworkCollaborationMode.Plan ? 'enabled' : 'disabled'} for draft ${draftKey}`);
-    reportPromptControl(nextMode === CoworkCollaborationMode.Plan ? 'plan_mode_enabled' : 'plan_mode_disabled', {
+    logPromptModelSelection('debug', `plan mode ${nextActive ? 'enabled' : 'disabled'} for draft ${draftKey}`);
+    reportPromptControl(nextActive ? 'plan_mode_enabled' : 'plan_mode_disabled', {
       entry: LogReporterEntry.PromptToolsMenu,
     });
-    if (nextMode === CoworkCollaborationMode.Plan && goalInputActive) {
+    if (nextActive && goalInputActive) {
       logPromptModelSelection('debug', `goal input mode disabled because plan mode was enabled for draft ${draftKey}`);
       resetGoalInput(true);
     }
-    dispatch(setDraftCollaborationMode({
-      draftKey,
-      mode: nextMode,
-    }));
-    if (nextMode === CoworkCollaborationMode.Default && planConfirmation?.state === PlanConfirmationState.Awaiting) {
+    const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
+    const allSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
+    const pptOutlineSelected = shouldUsePptOutlinePrompt(
+      allSkillIds,
+      currentAgent?.skillIds ?? [],
+      currentSession && currentSession.id === sessionId ? currentSession.systemPrompt : '',
+    );
+    if (isRealSession && sessionId && !remoteManaged && (!pptOutlineSelected || (!nextActive && hasNativePlanState))) {
+      void coworkService.setPlanMode({ sessionId, active: nextActive });
+      dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
+    } else {
+      dispatch(setDraftCollaborationMode({ draftKey, mode: nextMode }));
+    }
+    if (!nextActive && planConfirmation?.state === PlanConfirmationState.Awaiting) {
       dispatch(setPlanConfirmationHandled({
         sessionId: draftKey,
         messageId: planConfirmation.messageId,
       }));
     }
-    if (nextMode === CoworkCollaborationMode.Plan) {
+    if (nextActive) {
       void reportYdAnalyzer({
         action: LogReporterAction.PlanModeEnabled,
         entry: LogReporterEntry.PromptToolsMenu,
       });
     }
-  }, [dispatch, draftKey, goalInputActive, handleCloseSkillsPopover, isPlanMode, planConfirmation?.messageId, planConfirmation?.state, reportPromptControl, resetGoalInput]);
+  }, [activeKitIds, activeSkillIds, currentAgent?.skillIds, currentSession, dispatch, draftKey, goalInputActive, handleCloseSkillsPopover, hasNativePlanState, installedKits, isPlanMode, isRealSession, planConfirmation?.messageId, planConfirmation?.state, remoteManaged, reportPromptControl, resetGoalInput, sessionId]);
 
-  const handleEnableGoalInput = useCallback((mode: GoalInputMode = 'start', initialValue?: string) => {
+  const handleEnableGoalInput = useCallback(async (mode: GoalInputMode = 'start', initialValue?: string) => {
     if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
     handleCloseSkillsPopover();
     setShowAddMenu(false);
+    if (isRealSession && sessionId && effectivePlanModeActive(sessionPlanState)) {
+      const exited = await coworkService.setPlanMode({ sessionId, active: false, silent: true }).catch(() => false);
+      if (!exited || store.getState().cowork.currentSession?.id !== sessionId) return;
+    }
     goalInputReturnDraftRef.current = value;
     goalInputBaselineRef.current = mode === 'set' && initialValue !== undefined
       ? initialValue.trim()
@@ -2810,10 +2940,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     goal,
     handleCloseSkillsPopover,
     isPlanMode,
+    isRealSession,
     onGoalCommand,
     planConfirmation?.messageId,
     planConfirmation?.state,
     reportPromptControl,
+    sessionId,
+    sessionPlanState,
     value,
     voiceInputLocksEditing,
   ]);
@@ -2823,18 +2956,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     handleCloseSkillsPopover();
     setShowAddMenu(false);
     setGoalEditDraft(initialValue);
+    setGoalEditMaxRoundsDraft(typeof goal?.maxGoalRounds === 'number' ? String(goal.maxGoalRounds) : '');
     setGoalEditModalOpen(true);
     console.debug('[CoworkGoal] opening goal edit modal.');
     requestAnimationFrame(() => {
       goalEditTextareaRef.current?.focus();
       goalEditTextareaRef.current?.select();
     });
-  }, [disabled, handleCloseSkillsPopover, onGoalCommand, voiceInputLocksEditing]);
+  }, [disabled, goal?.maxGoalRounds, handleCloseSkillsPopover, onGoalCommand, voiceInputLocksEditing]);
 
   const handleCloseGoalEditModal = useCallback(() => {
     if (goalEditSaving) return;
     setGoalEditModalOpen(false);
     setGoalEditDraft('');
+    setGoalEditMaxRoundsDraft('');
     console.debug('[CoworkGoal] closing goal edit modal.');
   }, [goalEditSaving]);
 
@@ -2842,56 +2977,95 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     if (!goal || !sessionId || !onGoalCommand || goalEditSaving) return;
     const trimmedValue = goalEditDraft.trim();
     if (!trimmedValue) return;
-    if (trimmedValue === goal.objective.trim()) {
+    const parsedMaxRounds = goalEditMaxRoundsDraft.trim() ? Number(goalEditMaxRoundsDraft.trim()) : undefined;
+    const validMaxRounds = parsedMaxRounds !== undefined && Number.isSafeInteger(parsedMaxRounds) && parsedMaxRounds >= 1
+      ? parsedMaxRounds
+      : undefined;
+    const objectiveChanged = trimmedValue !== goal.objective.trim();
+    const roundsChanged = validMaxRounds !== undefined && validMaxRounds !== goal.maxGoalRounds;
+    if (!objectiveChanged && !roundsChanged) {
       handleCloseGoalEditModal();
       return;
     }
     setGoalEditSaving(true);
     console.debug(`[CoworkGoal] submitting goal edit modal for session ${sessionId}.`);
     try {
-      const accepted = await Promise.resolve(onGoalCommand(`/goal edit ${trimmedValue}`))
-        .then((result) => result !== false);
+      let accepted: boolean;
+      if (isRealSession && !remoteManaged && coworkService.hasGoalActionApi()) {
+        const res = await coworkService.runGoalAction({
+          sessionId,
+          action: CoworkGoalActionKind.Edit,
+          ...(typeof goal.revision === 'number' ? { ref: { id: goal.id, revision: goal.revision } } : {}),
+          ...(objectiveChanged ? { objective: trimmedValue } : {}),
+          ...(roundsChanged ? { maxGoalRounds: validMaxRounds } : {}),
+        });
+        accepted = res.success;
+      } else {
+        accepted = await Promise.resolve(onGoalCommand(`/goal edit ${trimmedValue}`))
+          .then((result) => result !== false);
+      }
       if (!accepted) {
         console.warn(`[CoworkGoal] goal edit modal command was rejected for session ${sessionId}.`);
         return;
       }
       setGoalEditModalOpen(false);
       setGoalEditDraft('');
+      setGoalEditMaxRoundsDraft('');
     } catch (error) {
       console.warn(`[CoworkGoal] failed to submit goal edit modal for session ${sessionId}.`, error);
     } finally {
       setGoalEditSaving(false);
     }
-  }, [goal, goalEditDraft, goalEditSaving, handleCloseGoalEditModal, onGoalCommand, sessionId]);
+  }, [goal, goalEditDraft, goalEditMaxRoundsDraft, goalEditSaving, handleCloseGoalEditModal, isRealSession, onGoalCommand, remoteManaged, sessionId]);
 
-  const handleGoalCommandClick = useCallback((command: string) => {
-    if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
-    const goalAction = command.split(/\s+/, 2)[1] ?? 'unknown';
-    console.debug(`[CoworkGoal] prompt goal status action=${goalAction}`);
+  const handleGoalActionClick = useCallback((action: CoworkGoalActionKind, fallbackCommand: string) => {
+    if (disabled || voiceInputLocksEditing || !onGoalCommand || goalActionInFlightRef.current) return;
+    if (action === CoworkGoalActionKind.Resume && goal && isGoalRoundLimitReached(goal)) {
+      showToast(i18nService.t('coworkGoalRoundLimitReached'));
+      handleOpenGoalEditModal(goal.objective);
+      return;
+    }
+    console.debug(`[CoworkGoal] prompt goal status action=${action}`);
     reportPromptControl('goal_status_action', {
-      action: goalAction,
+      action,
       hasGoal: !!goal,
     });
-    void Promise.resolve(onGoalCommand(command)).then((result) => {
-      if (result === false) return;
-      if (!sessionId) return;
-      const optimisticGoal = applyOptimisticGoalCommand(command, goal, sessionId);
+    if (isRealSession && sessionId && !remoteManaged && coworkService.hasGoalActionApi()) {
+      goalActionInFlightRef.current = true;
+      void coworkService.runGoalAction({
+        sessionId,
+        action,
+        ...(goal && typeof goal.revision === 'number' ? { ref: { id: goal.id, revision: goal.revision } } : {}),
+      }).finally(() => {
+        goalActionInFlightRef.current = false;
+      });
+      return;
+    }
+    goalActionInFlightRef.current = true;
+    void Promise.resolve(onGoalCommand(fallbackCommand)).then((result) => {
+      if (result === false || !sessionId) return;
+      const optimisticGoal = applyOptimisticGoalCommand(fallbackCommand, goal, sessionId);
       if (optimisticGoal !== undefined) {
-        console.debug(`[CoworkGoal] applying optimistic goal action=${goalAction} for session ${sessionId}.`);
+        console.debug(`[CoworkGoal] applying optimistic goal action=${action} for session ${sessionId}.`);
         dispatch(updateSessionGoal({ sessionId, goal: optimisticGoal }));
       }
     }).catch((error) => {
-      console.warn(`[CoworkGoal] prompt goal status action=${goalAction} failed.`, error);
+      console.warn(`[CoworkGoal] prompt goal status action=${action} failed.`, error);
+    }).finally(() => {
+      goalActionInFlightRef.current = false;
     });
-  }, [disabled, dispatch, goal, onGoalCommand, reportPromptControl, sessionId, voiceInputLocksEditing]);
+  }, [disabled, dispatch, goal, handleOpenGoalEditModal, isRealSession, onGoalCommand, remoteManaged, reportPromptControl, sessionId, voiceInputLocksEditing]);
 
   const handleDisablePlanMode = useCallback((event?: React.MouseEvent) => {
     event?.stopPropagation();
-    if (!isPlanMode) return;
+    if (!showPlanChip) return;
     logPromptModelSelection('debug', `plan mode disabled from active badge for draft ${draftKey}`);
     reportPromptControl('plan_mode_disabled', {
       entry: 'active_context_badge',
     });
+    if (isRealSession && sessionId && !remoteManaged && hasNativePlanState) {
+      void coworkService.setPlanMode({ sessionId, active: false });
+    }
     dispatch(setDraftCollaborationMode({
       draftKey,
       mode: CoworkCollaborationMode.Default,
@@ -2902,7 +3076,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         messageId: planConfirmation.messageId,
       }));
     }
-  }, [dispatch, draftKey, isPlanMode, planConfirmation?.messageId, planConfirmation?.state, reportPromptControl]);
+  }, [dispatch, draftKey, hasNativePlanState, isRealSession, planConfirmation?.messageId, planConfirmation?.state, remoteManaged, reportPromptControl, sessionId, showPlanChip]);
 
   const handleRemoveAttachment = useCallback((path: string) => {
     const attachment = attachments.find(item => item.path === path);
@@ -3022,7 +3196,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     });
   }, [attachments, dispatch, draftKey, reportPromptControl, value]);
 
-  const canSubmit = !disabled
+  const canSubmit = !disabled && !stopPhase
     && !submitDisabled
     && !isVoiceRecognizing
     && !modelChangePending
@@ -3037,8 +3211,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     () => configService.getConfig().shortcuts?.sendMessage ?? 'Enter'
   );
   const sendButtonTitle = `${i18nService.t('sendMessage')} (${getSendShortcutLabel(currentSendShortcut)})`;
-  const stopping = stopPhase === CoworkStopPhase.Requesting;
-  const stopButtonLabel = i18nService.t(stopping ? 'coworkStopRequested' : stopPhase ? 'coworkStopRetry' : 'stop');
+  const stopping = Boolean(stopPhase);
+  const stopShortcut = useShortcutHint(ShortcutAction.StopCurrentTask);
+  const stopButtonLabel = i18nService.t(stopping ? 'coworkStopRequested' : 'stop');
   const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
   const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
   const streamingSubmitCanRun = goalCommandCanRunWhileStreaming || followUpCanQueueWhileStreaming;
@@ -3362,7 +3537,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               if (goal?.objective) {
                 handleOpenGoalEditModal(goal.objective);
               } else {
-                handleEnableGoalInput('start');
+                void handleEnableGoalInput('start');
               }
             }}
             onMouseEnter={handleCloseSkillsPopover}
@@ -3386,7 +3561,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             onClick={handleTogglePlanMode}
             onMouseEnter={handleCloseSkillsPopover}
             onFocus={handleCloseSkillsPopover}
-            disabled={disabled || isStreaming || voiceInputLocksEditing}
+            disabled={disabled || remoteManaged || (isStreaming && !isRealSession) || voiceInputLocksEditing}
             className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
             role="menuitemcheckbox"
             aria-checked={isPlanMode}
@@ -3492,7 +3667,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       aria-busy={stopping}
       className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none disabled:cursor-wait"
       aria-label={stopButtonLabel}
-      title={stopButtonLabel}
+      title={!stopping && stopShortcut ? `${stopButtonLabel} (${stopShortcut})` : stopButtonLabel}
     >
       {stopping
         ? <span className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true" />
@@ -3739,9 +3914,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const detail = goal.lastStatusNote
       ? `${summary}: ${goal.objective} - ${goal.lastStatusNote}`
       : `${summary}: ${goal.objective}`;
+    const armedActive = isGoalArmedActive(goal);
     const canTogglePause = goal.status !== CoworkGoalStatus.Complete;
-    const pauseCommand = goal.status === CoworkGoalStatus.Active ? '/goal pause' : '/goal resume';
-    const pauseLabel = goal.status === CoworkGoalStatus.Active
+    const pauseAction = armedActive ? CoworkGoalActionKind.Pause : CoworkGoalActionKind.Resume;
+    const pauseCommand = armedActive ? '/goal pause' : '/goal resume';
+    const pauseLabel = armedActive
       ? i18nService.t('coworkGoalPause')
       : i18nService.t('coworkGoalResume');
     return (
@@ -3757,7 +3934,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           }`}
         >
           <GoalIcon className={`h-4 w-4 shrink-0 ${
-            goal.status === CoworkGoalStatus.Active
+            armedActive
               ? 'text-primary'
               : goal.status === CoworkGoalStatus.Complete
                 ? 'text-green-600 dark:text-green-400'
@@ -3779,20 +3956,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             {canTogglePause && (
               <button
                 type="button"
-                onClick={() => handleGoalCommandClick(pauseCommand)}
+                onClick={() => handleGoalActionClick(pauseAction, pauseCommand)}
                 disabled={goalActionsDisabled}
                 className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
                 title={pauseLabel}
                 aria-label={pauseLabel}
               >
-                {goal.status === CoworkGoalStatus.Active
+                {armedActive
                   ? <PauseCircleIcon className="h-3.5 w-3.5" />
                   : <PlayCircleIcon className="h-3.5 w-3.5" />}
               </button>
             )}
             <button
               type="button"
-              onClick={() => handleGoalCommandClick('/goal clear')}
+              onClick={() => handleGoalActionClick(CoworkGoalActionKind.Clear, '/goal clear')}
               disabled={goalActionsDisabled}
               className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
               title={i18nService.t('coworkGoalClear')}
@@ -3834,10 +4011,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onRemove: () => resetGoalInput(true),
     });
   }
-  if (isPlanMode) {
+  if (showPlanChip) {
+    const planLabelKey = sessionPlanState?.pending
+      ? (sessionPlanState.active ? 'coworkPlanModePendingExit' : 'coworkPlanModePendingEnter')
+      : 'coworkPlanMode';
     inlineContextChipItems.push({
       id: 'mode:plan',
-      label: i18nService.t('coworkPlanMode'),
+      label: i18nService.t(planLabelKey),
       icon: PlanModeIcon,
       removeLabel: i18nService.t('coworkClearPlanMode'),
       tone: ContextChipTone.Mode,
@@ -3966,9 +4146,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     ? (readOnlyContextFooter ?? (readOnlyContextTrailingText ? (
       <div
         data-session-footer-row="true"
-        className="mt-1.5 flex min-h-4 items-center justify-center px-4"
+        className="mt-1.5 flex min-h-[22px] items-center justify-center px-4"
       >
-        <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+        <span className="pointer-events-none select-none truncate text-center text-[length:var(--lobster-text-sidebarMeta)] leading-5 text-secondary/85">
           {readOnlyContextTrailingText}
         </span>
       </div>
@@ -4094,10 +4274,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     await window.electron.shell.openExternal(getPortalPricingUrl());
   };
   const normalizedGoalEditDraft = goalEditDraft.trim();
+  const parsedGoalEditMaxRounds = goalEditMaxRoundsDraft.trim() ? Number(goalEditMaxRoundsDraft.trim()) : undefined;
+  const hasValidGoalEditMaxRounds = parsedGoalEditMaxRounds === undefined
+    || (Number.isSafeInteger(parsedGoalEditMaxRounds) && parsedGoalEditMaxRounds >= 1);
   const canSaveGoalEdit = Boolean(
     goal
     && normalizedGoalEditDraft
-    && normalizedGoalEditDraft !== goal.objective.trim()
+    && hasValidGoalEditMaxRounds
+    && (
+      normalizedGoalEditDraft !== goal.objective.trim()
+      || (parsedGoalEditMaxRounds !== undefined && parsedGoalEditMaxRounds !== goal.maxGoalRounds)
+    )
     && !goalEditSaving
   );
 
@@ -4153,6 +4340,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               placeholder={i18nService.t('coworkGoalInputPlaceholder')}
               className="min-h-[220px] w-full resize-none rounded-xl border border-border bg-background px-4 py-3 text-sm leading-6 text-foreground outline-none transition-colors placeholder:text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-70"
             />
+            {typeof goal?.maxGoalRounds === 'number' && (
+              <label className="mt-3 flex items-center justify-between gap-3 text-xs text-secondary">
+                <span>{i18nService.t('coworkGoalMaxRoundsLabel')}</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={goalEditMaxRoundsDraft}
+                  onChange={(event) => setGoalEditMaxRoundsDraft(event.target.value)}
+                  disabled={goalEditSaving}
+                  className="w-28 rounded-lg border border-border bg-background px-2.5 py-1.5 text-right text-sm tabular-nums text-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60"
+                />
+              </label>
+            )}
             <div className="mt-4 flex justify-end gap-3">
               <button
                 type="button"
@@ -4177,13 +4378,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && compactAttachmentPreview}
       {!isLarge && selectedTextSnippetPreview}
       {!isLarge && browserAnnotationPreview}
+      {isRealSession && sessionId && !remoteManaged && <RecoveredSteers key={`recovered-steers:${authAccountGeneration}:${sessionId}`}
+        sessionId={sessionId} disabled={disabled || sessionModelBusy || submitDisabled || modelChangePending} />}
       {!isLarge && steerPreview}
-      {stopPhase && (
-        <div role="status" className={`px-4 py-1.5 text-xs ${stopping ? 'text-secondary' : 'text-warning'}`}>
-          {i18nService.t(stopping ? 'coworkStopRequested' : 'coworkStopAwaitingConfirmation')}
-          {steerPreviewItems.length > 0 && <span className="ml-1">{i18nService.t('coworkStopQueueHeld')}</span>}
-        </div>
-      )}
+      {sessionId && currentSession?.id === sessionId && <DesktopStopStatus
+        key={`desktop-stop:${authAccountGeneration}:${sessionId}`} session={currentSession} input={textareaRef}
+        hasQueue={steerPreviewItems.length > 0} />}
       {attachmentPermissionError && (
         <AttachmentPermissionBanner
           error={attachmentPermissionError}
@@ -4248,9 +4448,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               {mentionPickerOpen && (
                 <MediaMentionPicker
                   items={mediaLabels}
+                  collaborators={availableCollaborators}
                   filter={mentionFilter}
                   position={mentionPickerPosition}
                   onSelect={handleMentionSelect}
+                  onSelectCollaborator={handleCollaboratorMentionSelect}
                   onDismiss={() => setMentionPickerOpen(false)}
                 />
               )}
@@ -4315,9 +4517,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               {mentionPickerOpen && (
                 <MediaMentionPicker
                   items={mediaLabels}
+                  collaborators={availableCollaborators}
                   filter={mentionFilter}
                   position={mentionPickerPosition}
                   onSelect={handleMentionSelect}
+                  onSelectCollaborator={handleCollaboratorMentionSelect}
                   onDismiss={() => setMentionPickerOpen(false)}
                 />
               )}
@@ -4421,9 +4625,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             {mentionPickerOpen && (
               <MediaMentionPicker
                 items={mediaLabels}
+                collaborators={availableCollaborators}
                 filter={mentionFilter}
                 position={mentionPickerPosition}
                 onSelect={handleMentionSelect}
+                onSelectCollaborator={handleCollaboratorMentionSelect}
                 onDismiss={() => setMentionPickerOpen(false)}
               />
             )}

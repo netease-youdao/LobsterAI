@@ -1,4 +1,5 @@
 import type { CoworkMessage } from '../../coworkStore';
+import { dshToolResultMetadata } from './dshRemoteResultMetadata';
 import { dshResultCallId, publicDshEventData } from './dshSettingsToolPrivacy';
 import type { DshSessionAddress, DshTypertClient } from './dshTypertClient';
 
@@ -8,6 +9,7 @@ export const DshChildEvent = {
   Assistant: 'assistant/message',
   ToolCall: 'tool/call',
   ToolResult: 'tool/result',
+  Relay: 'agent-message',
   Settled: 'subagent-settled',
   Activation: 'activation',
 } as const;
@@ -44,7 +46,7 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
   switch (event.type) {
     case DshChildEvent.User: {
       // dsh also journals system context as user messages. Show the actual delegation and follow-ups.
-      if (!['user', 'agent-message'].includes(String(record(data.source).kind)) || !content) return;
+      if (!['user', DshChildEvent.Relay].includes(String(record(data.source).kind)) || !content) return;
       const blocks = data.content;
       const prompt = Array.isArray(blocks) && blocks.length > 1 && record(blocks.at(-1)).text === deliveryGuidance
         ? textContent(blocks.slice(0, -1)) : content;
@@ -62,7 +64,7 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
     case DshChildEvent.ToolResult:
       return { id, timestamp, type: 'tool_result', content, metadata: {
         toolUseId: String(dshResultCallId(data) ?? ''),
-        isError: message.isError === true || data.isError === true,
+        ...dshToolResultMetadata(data),
       } };
     default:
       return;

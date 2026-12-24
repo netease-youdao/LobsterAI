@@ -878,7 +878,7 @@ export class ImCommandRouter {
     }
   }
 
-  private async safeResolveEffectiveModel(
+  async safeResolveEffectiveModel(
     session: CoworkSession | null,
     agentId: string,
   ): Promise<ImEffectiveModelInfo | null> {

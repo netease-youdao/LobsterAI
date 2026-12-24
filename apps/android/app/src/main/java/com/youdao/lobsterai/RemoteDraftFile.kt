@@ -14,6 +14,9 @@ internal class RemoteDraftFile(private val cacheDir: File) : Closeable {
         val file: File, val name: String, val mime: String, val image: Boolean, val size: Int,
     ) {
         fun read(): RemoteUploadInput {
+            if (!image && name.endsWith(".zip", ignoreCase = true)) {
+                return RemoteUploadInput(name, mime, file, size)
+            }
             val bytes = ByteArray(size)
             try {
                 DataInputStream(file.inputStream()).use {
@@ -28,9 +31,11 @@ internal class RemoteDraftFile(private val cacheDir: File) : Closeable {
     }
 
     private var snapshot: Snapshot? = null
+    private var readers = 0
     @Volatile private var closed = false
 
-    fun importDocument(name: String, mime: String, input: InputStream) {
+    fun importDocument(name: String, mime: String, input: InputStream, maxFileBytes: Int? = null) {
+        val limit = if (name.endsWith(".zip", ignoreCase = true)) maxFileBytes ?: MAX_BYTES else MAX_BYTES
         save(name, mime, false) { output ->
             var size = 0
             val buffer = ByteArray(64 * 1024)
@@ -38,7 +43,7 @@ internal class RemoteDraftFile(private val cacheDir: File) : Closeable {
                 if (closed || Thread.currentThread().isInterrupted) throw InterruptedIOException()
                 val count = input.read(buffer)
                 if (count < 0) break
-                if (count > MAX_BYTES - size) throw TooLarge()
+                if (count > limit - size) throw TooLarge()
                 output.write(buffer, 0, count)
                 size += count
             }
@@ -84,19 +89,39 @@ internal class RemoteDraftFile(private val cacheDir: File) : Closeable {
         }
     }
 
-    override fun close() {
+    // A submitted ZIP still needs its file if the composer is cleared between parts.
+    @Synchronized
+    private fun retainZip(): Boolean {
+        if (closed || snapshot?.name?.endsWith(".zip", ignoreCase = true) != true) return false
+        readers++
+        return true
+    }
+
+    private fun release(reader: Boolean) {
         val saved = synchronized(this) {
-            closed = true
+            if (reader) readers-- else closed = true
+            if (!closed || readers > 0) return
             snapshot.also { snapshot = null }
         }
         saved?.file?.delete()
     }
 
+    override fun close() = release(reader = false)
+
     class TooLarge : Exception()
 
     companion object {
+        suspend fun <T> withUploadFiles(drafts: List<RemoteDraftFile>, upload: suspend () -> T): T {
+            val retained = drafts.filter { it.retainZip() }
+            try {
+                return upload()
+            } finally {
+                retained.forEach { it.release(reader = true) }
+            }
+        }
+
         const val MAX_BYTES = 64 * 1024 * 1024
-        private const val UNREADABLE = "无法读取所选附件，请重新选择。"
+        const val UNREADABLE = "无法读取所选附件，请重新选择。"
     }
 }
 

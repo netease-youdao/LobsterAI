@@ -95,6 +95,14 @@ const SURROGATE_PREFLIGHT_TOKENS_PER_CHAR = 0.75;
 const SURROGATE_CHUNK_TOKENS_PER_CHAR = 1.0;
 const SINGLE_DIGIT_BPE_MODEL_RE = /qwen|qwq/i;
 const PLAN_PROVIDER_ID = 'lobsterai-server';
+const ZHIYUN_GATEWAY_HOSTS = new Set([
+  'openapi.youdao.com',
+  'openapi-idc.youdao.com',
+]);
+const DEEPSEEK_DISABLED_REASONING_EFFORTS = new Set(['off', 'none']);
+// DeepSeek limits each side to 4096 px at 15+ images. Like its native DSH
+// adapter, keep one projection per image as the conversation grows.
+const PLAN_DEEPSEEK_FLASH_MAX_IMAGE_SIDE = 4096;
 const PLAN_DEEPSEEK_FLASH_MODELS = new Set([
   'deepseek-flash',
   'deepseek-flash-youdaoinner',
@@ -107,6 +115,62 @@ function isPlanDeepSeekFlash(provider, model) {
   return provider === PLAN_PROVIDER_ID
     && typeof model === 'string'
     && PLAN_DEEPSEEK_FLASH_MODELS.has(model.toLowerCase());
+}
+
+function isZhiyunGatewayUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!ZHIYUN_GATEWAY_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    return parsed.pathname === '/llmgateway' || parsed.pathname.startsWith('/llmgateway/');
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekOfficialUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase() === 'api.deepseek.com';
+  } catch {
+    return false;
+  }
+}
+
+function isAliyunDashScopeUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase().endsWith('.aliyuncs.com');
+  } catch {
+    return false;
+  }
+}
+
+function isOpenRouterUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekModelId(rawModel) {
+  if (typeof rawModel !== 'string') return false;
+  const trimmed = rawModel.trim().toLowerCase();
+  if (!trimmed) return false;
+  const base = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+  return base.startsWith('deepseek');
+}
+
+function isDisabledReasoningEffortValue(value) {
+  return typeof value === 'string'
+    && DEEPSEEK_DISABLED_REASONING_EFFORTS.has(value.trim().toLowerCase());
+}
+
+function isOffReasoningEffortValue(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'off';
 }
 const W3C_TRACE_ID_RE = /^[0-9a-f]{32}$/i;
 const INVALID_W3C_TRACE_ID = '0'.repeat(32);
@@ -240,6 +304,8 @@ export function resolveCatalogModelCompat(modelApi, catalogModel) {
  * @param {string} [providerApi]
  * @param {unknown} [catalogCompat]
  * @param {{ provider: string; model: string }} [route]
+ * @param {boolean} [preserveCatalogCompat]
+ * @param {boolean} [hasExplicitThinkingLevelMap]
  * @returns {Record<string, unknown>}
  */
 export function resolveModelCompat(
@@ -251,11 +317,25 @@ export function resolveModelCompat(
   catalogCompat,
   route,
   preserveCatalogCompat = false,
+  hasExplicitThinkingLevelMap = false,
 ) {
   const inheritProviderCompat = !providerApi
     || normalizeProtocol(providerApi) === normalizeProtocol(modelApi);
+  const isZhiyunDeepSeek = modelApi === OPENAI_COMPLETIONS_API
+    && isZhiyunGatewayUrl(modelBaseUrl)
+    && isDeepSeekModelId(route?.model);
   const compat = {
     ...(isRecord(catalogCompat) ? catalogCompat : {}),
+    // Youdao Zhiyun LLM Gateway serves DeepSeek models under DeepSeek's native
+    // thinking/max_tokens/reasoning_content contract, but pi-ai auto-detection
+    // only matches `api.deepseek.com` and provider `deepseek`.
+    ...(isZhiyunDeepSeek
+      ? {
+          maxTokensField: 'max_tokens',
+          requiresReasoningContentOnAssistantMessages: true,
+          thinkingFormat: 'deepseek',
+        }
+      : {}),
     // pi-ai sees the desktop loopback URL and otherwise uses the OpenAI
     // max_completion_tokens field. The Flash plan route honors max_tokens.
     ...(modelApi === OPENAI_COMPLETIONS_API && isPlanDeepSeekFlash(route?.provider, route?.model)
@@ -277,31 +357,59 @@ export function resolveModelCompat(
     }
   }
 
+  // When a model explicitly declares selectable thinking levels on
+  // openai-completions and neither the built-in catalog nor explicit compat
+  // disabled reasoning_effort, enable supportsReasoningEffort so pi-ai's
+  // hostname heuristic (which defaults false for Moonshot/Zai/xAI/NVIDIA/
+  // Together/Cloudflare/AntLing) does not silently drop reasoning_effort.
+  if (
+    hasExplicitThinkingLevelMap
+    && modelApi === OPENAI_COMPLETIONS_API
+    && compat.supportsReasoningEffort === undefined
+  ) {
+    compat.supportsReasoningEffort = true;
+  }
+
   return compat;
 }
 
 /**
  * Extract optional `pi-ai` per-model transport metadata (`headers` such as
  * NVIDIA's `NVCF-POLL-SECONDS`, and `inputLimits` such as image resize caps)
- * from a matched built-in catalog model entry.
+ * and apply route limits even when there is no built-in catalog match.
  *
  * @param {unknown} catalogModel
+ * @param {{ provider: string; model: string }} [route]
  * @returns {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }}
  */
-export function extractCatalogModelExtras(catalogModel) {
-  if (!isRecord(catalogModel)) return {};
+export function extractCatalogModelExtras(catalogModel, route) {
+  const catalog = isRecord(catalogModel) ? catalogModel : {};
   /** @type {{ headers?: Record<string, string>; inputLimits?: Record<string, unknown> }} */
   const extras = {};
-  if (isRecord(catalogModel.headers)) {
-    const entries = Object.entries(catalogModel.headers).filter(
+  if (isRecord(catalog.headers)) {
+    const entries = Object.entries(catalog.headers).filter(
       ([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string',
     );
     if (entries.length > 0) {
       extras.headers = Object.fromEntries(entries);
     }
   }
-  if (isRecord(catalogModel.inputLimits)) {
-    extras.inputLimits = catalogModel.inputLimits;
+  const limits = isRecord(catalog.inputLimits) ? catalog.inputLimits : undefined;
+  if (isPlanDeepSeekFlash(route?.provider, route?.model)) {
+    const images = isRecord(limits?.images) ? limits.images : {};
+    const resize = isRecord(images.resize) ? images.resize : {};
+    const capSide = (side) => Number.isInteger(side) && side > 0
+      ? Math.min(side, PLAN_DEEPSEEK_FLASH_MAX_IMAGE_SIDE)
+      : PLAN_DEEPSEEK_FLASH_MAX_IMAGE_SIDE;
+    extras.inputLimits = {
+      ...limits,
+      images: {
+        ...images,
+        resize: { ...resize, maxWidth: capSide(resize.maxWidth), maxHeight: capSide(resize.maxHeight) },
+      },
+    };
+  } else if (limits) {
+    extras.inputLimits = limits;
   }
   return extras;
 }
@@ -341,6 +449,9 @@ export function formatCatalogModelSummary(rawModel) {
   const inputModalities = Array.isArray(rawModel.input)
     ? rawModel.input.filter((m) => m === 'text' || m === 'image')
     : undefined;
+  const thinkingLevelMap = rawModel.reasoning === true
+    ? sanitizeThinkingLevelMap(rawModel.thinkingLevelMap)
+    : undefined;
   return {
     id,
     name,
@@ -349,7 +460,340 @@ export function formatCatalogModelSummary(rawModel) {
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
     ...(rawModel.reasoning === true ? { reasoning: true } : {}),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
   };
+}
+
+/**
+ * Default pi-ai thinking level map for built-in catalog models that declare
+ * `reasoning: true` without an explicit `thinkingLevelMap` (matching pi-ai's
+ * `getSupportedThinkingLevels` defaults: off..high enabled, xhigh/max disabled).
+ */
+const DEFAULT_CATALOG_REASONING_LEVEL_MAP = Object.freeze({
+  minimal: 'minimal',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: null,
+  max: null,
+});
+
+// First-party providers take precedence over multi-vendor aggregators when the
+// same bare model ID appears across multiple built-in pi-ai catalogs.
+const AUTHORITATIVE_CATALOG_PROVIDER_ORDER = Object.freeze([
+  'openai',
+  'anthropic',
+  'google',
+  'deepseek',
+  'moonshotai-cn',
+  'moonshotai',
+  'kimi-coding',
+  'zai',
+  'zai-coding-cn',
+  'minimax-cn',
+  'minimax',
+  'xai',
+  'xiaomi',
+  'xiaomi-token-plan-cn',
+  'qwen-token-plan-cn',
+  'qwen-token-plan',
+  'nvidia',
+  'mistral',
+  'meta',
+  'ant-ling',
+  'openai-codex',
+]);
+
+const BASE_URL_HOST_CATALOG_HINTS = Object.freeze({
+  'api.openai.com': ['openai'],
+  'api.anthropic.com': ['anthropic'],
+  'generativelanguage.googleapis.com': ['google'],
+  'api.deepseek.com': ['deepseek'],
+  'api.moonshot.cn': ['moonshotai-cn', 'moonshotai'],
+  'api.moonshot.ai': ['moonshotai', 'moonshotai-cn'],
+  'api.kimi.com': ['kimi-coding', 'moonshotai-cn'],
+  'open.bigmodel.cn': ['zai', 'zai-coding-cn'],
+  'api.z.ai': ['zai', 'zai-coding-cn'],
+  'api.minimaxi.com': ['minimax-cn', 'minimax'],
+  'api.minimax.io': ['minimax', 'minimax-cn'],
+  'api.x.ai': ['xai'],
+  'openrouter.ai': ['openrouter'],
+  'integrate.api.nvidia.com': ['nvidia'],
+  'dashscope.aliyuncs.com': ['qwen-token-plan-cn', 'qwen-token-plan'],
+  'coding.dashscope.aliyuncs.com': ['qwen-token-plan-cn', 'qwen-token-plan'],
+  'api.xiaomimimo.com': ['xiaomi', 'xiaomi-token-plan-cn'],
+  'token-plan-cn.xiaomimimo.com': ['xiaomi-token-plan-cn', 'xiaomi'],
+  'api.individual.githubcopilot.com': ['github-copilot'],
+  'api.githubcopilot.com': ['github-copilot'],
+  'api.mistral.ai': ['mistral'],
+  'api.groq.com': ['groq'],
+  'api.together.xyz': ['together'],
+  'api.fireworks.ai': ['fireworks'],
+});
+
+const VENDOR_PREFIX_CATALOG_HINTS = Object.freeze({
+  openai: ['openai'],
+  anthropic: ['anthropic'],
+  google: ['google'],
+  deepseek: ['deepseek'],
+  'deepseek-ai': ['deepseek'],
+  moonshot: ['moonshotai-cn', 'moonshotai'],
+  moonshotai: ['moonshotai-cn', 'moonshotai'],
+  'z-ai': ['zai', 'zai-coding-cn'],
+  zai: ['zai', 'zai-coding-cn'],
+  zhipu: ['zai', 'zai-coding-cn'],
+  zhipuai: ['zai', 'zai-coding-cn'],
+  thudm: ['zai', 'zai-coding-cn'],
+  minimax: ['minimax-cn', 'minimax'],
+  minimaxai: ['minimax-cn', 'minimax'],
+  'x-ai': ['xai'],
+  xai: ['xai'],
+  qwen: ['qwen-token-plan-cn', 'qwen-token-plan'],
+  alibaba: ['qwen-token-plan-cn', 'qwen-token-plan'],
+  xiaomi: ['xiaomi', 'xiaomi-token-plan-cn'],
+  mimo: ['xiaomi', 'xiaomi-token-plan-cn'],
+  nvidia: ['nvidia'],
+  mistral: ['mistral'],
+  mistralai: ['mistral'],
+  meta: ['meta'],
+  'meta-llama': ['meta'],
+});
+
+const SAFE_ROUTING_TAG_RE = /:(?:free|nitro|floor|extended|exacto|online)$/i;
+const DATE_SNAPSHOT_SUFFIX_RE = /-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$/i;
+
+function extractBareModelId(rawId) {
+  const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!trimmed) return '';
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function normalizeCatalogLookupKey(rawId) {
+  const bare = extractBareModelId(rawId).toLowerCase().replace(SAFE_ROUTING_TAG_RE, '');
+  if (!bare) return '';
+  return bare
+    .replace(DATE_SNAPSHOT_SUFFIX_RE, '')
+    .replace(/(\d)\.(\d)/g, '$1-$2');
+}
+
+function inferCatalogProvidersFromBaseUrl(baseUrl) {
+  if (typeof baseUrl !== 'string' || baseUrl.trim().length === 0) return [];
+  try {
+    const host = new URL(baseUrl.trim()).hostname.toLowerCase();
+    return BASE_URL_HOST_CATALOG_HINTS[host] ? [...BASE_URL_HOST_CATALOG_HINTS[host]] : [];
+  } catch {
+    return [];
+  }
+}
+
+function inferCatalogProvidersFromModelPrefix(modelId) {
+  if (typeof modelId !== 'string' || !modelId.includes('/')) return [];
+  const segments = modelId.trim().split('/').filter(Boolean);
+  if (segments.length < 2) return [];
+  // Check the vendor segment immediately preceding the model name first
+  // (e.g. `Pro/deepseek-ai/DeepSeek-V4-Pro` -> `deepseek-ai`), then earlier segments.
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    const hint = VENDOR_PREFIX_CATALOG_HINTS[segments[i].toLowerCase()];
+    if (hint) return [...hint];
+  }
+  return [];
+}
+
+function withCatalogReasoningLevelMap(summary) {
+  if (!summary) return null;
+  if (summary.reasoning !== true || summary.thinkingLevelMap) {
+    return summary;
+  }
+  return {
+    ...summary,
+    thinkingLevelMap: { ...DEFAULT_CATALOG_REASONING_LEVEL_MAP },
+  };
+}
+
+/**
+ * Build a reusable O(1) lookup index across all built-in `@earendil-works/pi-ai`
+ * chat models ordered by provider authority (first-party providers before
+ * multi-vendor aggregators).
+ *
+ * @param {readonly string[]} providerIds
+ * @param {((provider: string) => unknown[]) | undefined} getBuiltinModels
+ */
+export function buildBuiltinCatalogIndex(providerIds, getBuiltinModels) {
+  const byProviderAndId = new Map();
+  const byProviderAndBare = new Map();
+  const byProviderAndNorm = new Map();
+  const byExactId = new Map();
+  const byBareId = new Map();
+  const byNormBareId = new Map();
+
+  if (typeof getBuiltinModels !== 'function' || !Array.isArray(providerIds)) {
+    return {
+      byProviderAndId,
+      byProviderAndBare,
+      byProviderAndNorm,
+      byExactId,
+      byBareId,
+      byNormBareId,
+    };
+  }
+
+  const available = new Set(
+    providerIds.filter((id) => typeof id === 'string' && id.trim().length > 0),
+  );
+  const orderedProviders = [
+    ...AUTHORITATIVE_CATALOG_PROVIDER_ORDER.filter((id) => available.has(id)),
+    ...[...available].filter((id) => !AUTHORITATIVE_CATALOG_PROVIDER_ORDER.includes(id)),
+  ];
+
+  for (const providerId of orderedProviders) {
+    let rawModels;
+    try {
+      rawModels = getBuiltinModels(providerId);
+    } catch {
+      rawModels = [];
+    }
+    if (!Array.isArray(rawModels) || rawModels.length === 0) continue;
+
+    const providerExact = new Map();
+    const providerBare = new Map();
+    const providerNorm = new Map();
+    for (const rawModel of rawModels) {
+      const summary = withCatalogReasoningLevelMap(formatCatalogModelSummary(rawModel));
+      if (!summary) continue;
+
+      const exactKey = summary.id.toLowerCase();
+      const bareKey = extractBareModelId(summary.id).toLowerCase();
+      const normKey = normalizeCatalogLookupKey(summary.id);
+
+      if (!providerExact.has(exactKey)) providerExact.set(exactKey, summary);
+      if (bareKey && !providerBare.has(bareKey)) providerBare.set(bareKey, summary);
+      if (normKey && !providerNorm.has(normKey)) providerNorm.set(normKey, summary);
+
+      if (!byExactId.has(exactKey)) byExactId.set(exactKey, summary);
+      if (bareKey && !byBareId.has(bareKey)) byBareId.set(bareKey, summary);
+      if (normKey && !byNormBareId.has(normKey)) byNormBareId.set(normKey, summary);
+    }
+    byProviderAndId.set(providerId, providerExact);
+    byProviderAndBare.set(providerId, providerBare);
+    byProviderAndNorm.set(providerId, providerNorm);
+  }
+
+  return {
+    byProviderAndId,
+    byProviderAndBare,
+    byProviderAndNorm,
+    byExactId,
+    byBareId,
+    byNormBareId,
+  };
+}
+
+/**
+ * Resolve rich catalog metadata (contextWindow, maxTokens, inputModalities,
+ * reasoning, thinkingLevelMap) for a single model ID across built-in pi-ai
+ * catalogs using tiered exact -> vendor-hinted -> bare -> normalized matching.
+ *
+ * @param {ReturnType<typeof buildBuiltinCatalogIndex>} catalogIndex
+ * @param {{ modelId: string; provider?: string; baseUrl?: string }} query
+ */
+export function lookupCatalogModelMetadata(catalogIndex, query) {
+  if (!catalogIndex || !query || typeof query.modelId !== 'string') return null;
+  const rawModelId = query.modelId.trim();
+  if (!rawModelId) return null;
+
+  const hasExplicitThinkingSuffix = /:thinking$/i.test(rawModelId);
+  const probeId = hasExplicitThinkingSuffix ? rawModelId.slice(0, -':thinking'.length) : rawModelId;
+  const exactKey = rawModelId.toLowerCase();
+  const bareKey = extractBareModelId(rawModelId).toLowerCase().replace(SAFE_ROUTING_TAG_RE, '');
+  const normKey = normalizeCatalogLookupKey(probeId);
+  const probeExactKey = probeId.toLowerCase();
+  const probeBareKey = extractBareModelId(probeId).toLowerCase().replace(SAFE_ROUTING_TAG_RE, '');
+
+  const preferredProviders = [];
+  const pushProvider = (id) => {
+    if (typeof id === 'string' && id.trim() && !preferredProviders.includes(id)) {
+      preferredProviders.push(id);
+    }
+  };
+  if (typeof query.provider === 'string' && query.provider.trim()) {
+    const canonical = canonicalizeProviderId(query.provider);
+    for (const candidate of resolveCatalogProviderCandidates(canonical)) {
+      pushProvider(candidate);
+    }
+  }
+  for (const candidate of inferCatalogProvidersFromBaseUrl(query.baseUrl)) {
+    pushProvider(candidate);
+  }
+  for (const candidate of inferCatalogProvidersFromModelPrefix(rawModelId)) {
+    pushProvider(candidate);
+  }
+
+  const finalize = (matched) => {
+    if (!matched) return null;
+    if (!hasExplicitThinkingSuffix || matched.reasoning === true) {
+      return matched;
+    }
+    return {
+      ...matched,
+      reasoning: true,
+      thinkingLevelMap: matched.thinkingLevelMap ?? { ...DEFAULT_CATALOG_REASONING_LEVEL_MAP },
+    };
+  };
+
+  for (const providerId of preferredProviders) {
+    const exactMap = catalogIndex.byProviderAndId.get(providerId);
+    if (exactMap?.has(exactKey)) return finalize(exactMap.get(exactKey));
+    if (hasExplicitThinkingSuffix && exactMap?.has(probeExactKey)) return finalize(exactMap.get(probeExactKey));
+
+    const bareMap = catalogIndex.byProviderAndBare.get(providerId);
+    if (bareKey && bareMap?.has(bareKey)) return finalize(bareMap.get(bareKey));
+    if (hasExplicitThinkingSuffix && probeBareKey && bareMap?.has(probeBareKey)) {
+      return finalize(bareMap.get(probeBareKey));
+    }
+
+    const normMap = catalogIndex.byProviderAndNorm.get(providerId);
+    if (normKey && normMap?.has(normKey)) return finalize(normMap.get(normKey));
+  }
+
+  if (catalogIndex.byExactId.has(exactKey)) return finalize(catalogIndex.byExactId.get(exactKey));
+  if (hasExplicitThinkingSuffix && catalogIndex.byExactId.has(probeExactKey)) {
+    return finalize(catalogIndex.byExactId.get(probeExactKey));
+  }
+  if (bareKey && catalogIndex.byBareId.has(bareKey)) return finalize(catalogIndex.byBareId.get(bareKey));
+  if (hasExplicitThinkingSuffix && probeBareKey && catalogIndex.byBareId.has(probeBareKey)) {
+    return finalize(catalogIndex.byBareId.get(probeBareKey));
+  }
+  if (normKey && catalogIndex.byNormBareId.has(normKey)) {
+    return finalize(catalogIndex.byNormBareId.get(normKey));
+  }
+
+  return null;
+}
+
+/**
+ * Batch-resolve catalog metadata for a list of discovered model IDs.
+ *
+ * @param {ReturnType<typeof buildBuiltinCatalogIndex>} catalogIndex
+ * @param {{ modelIds?: unknown; provider?: unknown; baseUrl?: unknown }} payload
+ */
+export function resolveCatalogModelMetadataBatch(catalogIndex, payload) {
+  const body = isRecord(payload) ? payload : {};
+  const rawIds = Array.isArray(body.modelIds) ? body.modelIds : [];
+  const provider = typeof body.provider === 'string' ? body.provider.trim() : undefined;
+  const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
+
+  const models = {};
+  for (const rawId of rawIds) {
+    if (typeof rawId !== 'string') continue;
+    const modelId = rawId.trim();
+    if (!modelId || Object.prototype.hasOwnProperty.call(models, modelId)) continue;
+    const matched = lookupCatalogModelMetadata(catalogIndex, { modelId, provider, baseUrl });
+    if (matched) {
+      models[modelId] = matched;
+    }
+  }
+  return { models };
 }
 
 const PROBE_SUCCESS_CHUNK_TYPES = new Set([
@@ -556,6 +1000,29 @@ export function hasVerifiedModelThinkingLevels(rawModel, reasoning, catalogModel
     return true;
   }
   return false;
+}
+
+/**
+ * Whether the incoming model spec explicitly declared a `thinkingLevelMap` or
+ * `thinkingConfig` with at least one enabled thinking level (beyond `off`).
+ *
+ * @param {unknown} rawModel
+ * @param {boolean} reasoning
+ * @returns {boolean}
+ */
+export function hasExplicitModelThinkingLevels(rawModel, reasoning) {
+  if (!reasoning) return false;
+  const explicitMap = sanitizeThinkingLevelMap(rawModel?.thinkingLevelMap)
+    ?? deriveThinkingLevelMapFromConfig(rawModel?.thinkingConfig);
+  if (!explicitMap) return false;
+  return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].some((level) => {
+    const mapped = explicitMap[level];
+    if (mapped === null) return false;
+    if (level === 'xhigh' || level === 'max') {
+      return typeof mapped === 'string' && mapped.trim().length > 0;
+    }
+    return mapped === undefined || (typeof mapped === 'string' && mapped.trim().length > 0);
+  });
 }
 
 /**
@@ -1481,6 +1948,94 @@ export function applyLobsterAIRequestOptions(payload, thinkingLevel) {
       level: thinkingLevel,
     },
   };
+  if (thinkingLevel === 'off') {
+    delete payload.reasoning_effort;
+    delete payload.reasoning;
+  } else if (isDisabledReasoningEffortValue(payload.reasoning_effort)) {
+    delete payload.reasoning_effort;
+  }
+}
+
+function applyDeepSeekDisabledThinking(payload) {
+  payload.thinking = { type: 'disabled' };
+  delete payload.reasoning_effort;
+  delete payload.reasoning;
+  delete payload.reasoning_content;
+
+  if (Array.isArray(payload.messages)) {
+    let changed = false;
+    const nextMessages = payload.messages.map((message) => {
+      if (!isRecord(message) || (!('reasoning' in message) && !('reasoning_content' in message))) {
+        return message;
+      }
+      changed = true;
+      const copy = { ...message };
+      delete copy.reasoning;
+      delete copy.reasoning_content;
+      return copy;
+    });
+    if (changed) {
+      payload.messages = nextMessages;
+    }
+  }
+}
+
+/**
+ * Normalize invalid disabled `reasoning_effort` values (`"off"` / `"none"`)
+ * for DeepSeek-compatible OpenAI Chat Completions endpoints (DeepSeek official,
+ * Youdao Zhiyun LLM Gateway, models declaring `compat.thinkingFormat: "deepseek"`,
+ * and custom DeepSeek models sending `"off"`).
+ *
+ * @param {Record<string, unknown>} payload
+ * @param {Record<string, unknown> | undefined} model
+ * @returns {boolean}
+ */
+export function normalizeDeepSeekDisabledThinkingPayload(payload, model) {
+  if (!isRecord(payload)) return false;
+  const api = typeof model?.api === 'string' ? model.api.trim().toLowerCase() : '';
+  if (api !== OPENAI_COMPLETIONS_API) return false;
+
+  const baseUrl = typeof model?.baseUrl === 'string' ? model.baseUrl : '';
+  const effectiveModel = typeof payload.model === 'string' && payload.model.trim().length > 0
+    ? payload.model
+    : (typeof model?.id === 'string' ? model.id : '');
+  const isDeepSeek = isDeepSeekModelId(effectiveModel);
+  const isOfficialOrZhiyunDeepSeek = isDeepSeek
+    && (isDeepSeekOfficialUrl(baseUrl) || isZhiyunGatewayUrl(baseUrl));
+  const usesDeepSeekFormat = model?.compat?.thinkingFormat === 'deepseek';
+
+  if (isOfficialOrZhiyunDeepSeek || usesDeepSeekFormat) {
+    const disabledEffort = isDisabledReasoningEffortValue(payload.reasoning_effort);
+    const disabledThinkingWithEffort = isRecord(payload.thinking)
+      && payload.thinking.type === 'disabled'
+      && 'reasoning_effort' in payload;
+    if (!disabledEffort && !disabledThinkingWithEffort) {
+      return false;
+    }
+    applyDeepSeekDisabledThinking(payload);
+    return true;
+  }
+
+  // Custom/third-party DeepSeek models: `"off"` is never valid OpenAI Chat Completions
+  // `reasoning_effort` syntax. Translate to Bailian's `enable_thinking: false` on
+  // DashScope, leave OpenRouter untouched, and use DeepSeek's `thinking: { type: "disabled" }`
+  // on generic OpenAI-compatible DeepSeek gateways.
+  if (isDeepSeek && isOffReasoningEffortValue(payload.reasoning_effort)) {
+    if (isOpenRouterUrl(baseUrl)) {
+      return false;
+    }
+    if (isAliyunDashScopeUrl(baseUrl)) {
+      delete payload.reasoning_effort;
+      if (!('enable_thinking' in payload)) {
+        payload.enable_thinking = false;
+      }
+      return true;
+    }
+    applyDeepSeekDisabledThinking(payload);
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -1515,10 +2070,10 @@ export function omitSyntheticDisabledThinking(payload, modelApi) {
   }
 
   if (api === OPENAI_COMPLETIONS_API) {
-    if (payload.reasoning_effort === 'none') {
+    if (isDisabledReasoningEffortValue(payload.reasoning_effort)) {
       delete payload.reasoning_effort;
     }
-    if (isRecord(payload.reasoning) && payload.reasoning.effort === 'none') {
+    if (isRecord(payload.reasoning) && isDisabledReasoningEffortValue(payload.reasoning.effort)) {
       delete payload.reasoning;
     }
     return;
@@ -1626,12 +2181,21 @@ export function invokeModelApiStream({
   const needsPayloadTransform = Boolean(
     customParams || model?.compat?.requiresStringContent === true,
   );
+  const needsDeepSeekDisabledThinkingGuard =
+    model?.api === OPENAI_COMPLETIONS_API
+    && (
+      model?.compat?.thinkingFormat === 'deepseek'
+      || isDeepSeekOfficialUrl(model?.baseUrl)
+      || isZhiyunGatewayUrl(model?.baseUrl)
+      || isDeepSeekModelId(model?.id)
+    );
 
   if (
     !isKimiK3
     && !resolvedThinkingLevel
     && !shouldOmitSyntheticDisabledThinking
     && !needsPayloadTransform
+    && !needsDeepSeekDisabledThinkingGuard
   ) {
     return apiImpl[method](model, context, options);
   }
@@ -1670,6 +2234,8 @@ export function invokeModelApiStream({
     }
     if (resolvedThinkingLevel) {
       applyLobsterAIRequestOptions(candidate, resolvedThinkingLevel);
+    } else if (needsDeepSeekDisabledThinkingGuard) {
+      normalizeDeepSeekDisabledThinkingPayload(candidate, payloadModel ?? effectiveModel);
     }
   };
 
@@ -1772,12 +2338,14 @@ export function prepareLobsterRouteHeaders(profile, request, headers) {
   const origin = profile?.planProxyOrigin;
   if (!origin) return false;
   const target = request?.baseURL;
-  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+  const isValidProxyOrigin = /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+    || origin === 'http://lobsterai.ipc/llm';
+  if (!isValidProxyOrigin
     || profile.provider !== request.provider
     || !profile.baseURL?.startsWith(origin + '/')
     || !/^\/v1(?:\/[^/?#]+)?$/.test(profile.baseURL.slice(origin.length))
     || (target !== profile.baseURL && target !== origin)
-    || new URL(target).origin !== origin) {
+    || new URL(target).origin !== new URL(origin).origin) {
     throw new Error('LobsterAI plan proxy route changed before dispatch');
   }
   return true;

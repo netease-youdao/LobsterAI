@@ -43,6 +43,10 @@ export struct ConversationDecisions {
   @Prop @Watch('runChanged') run:string = '';
   @Prop status:string = '';
   @Prop baseline:boolean = false;
+  @Prop networkAvailable:boolean = true;
+  @Prop canStopExpired:boolean = false;
+  @Prop stopping:boolean = false;
+  stopExpired:(run:string)=>void = () => {};
   @Prop maxPanelHeight:number = 300;
   @Prop approvalHeight:number = 300;
   private warningHeight():number { return Math.max(68,Math.min(280,this.approvalHeight*0.28)); }
@@ -93,11 +97,18 @@ export struct ConversationDecisions {
   private row():Decision | undefined { return this.view?.rows.find(d=>decisionKey(d) === this.selected); }
   private now():number { return uptime()+this.clockOffset; }
   private requestKey(d:Decision):string { return JSON.stringify([this.conn?.origin,this.conn?.owner,this.deviceId,this.session,decisionKey(d)]); }
-  private choose(d?:Decision):void {
+  private choose(d?:Decision,previous?:Decision):void {
     const key = d ? decisionKey(d) : '';
     if (this.selected !== key) {
       this.dismissReply();
-      this.selected = key; this.folded = false; this.previewExpanded = false; this.step = 0; this.choices = new Map(); this.other = new Map();
+      this.selected = key;
+      // Reconnection can advance the version without changing the question.
+      const sameQuestion = d && previous && d.questionId && d.questionId === previous.questionId &&
+        d.runId === previous.runId && d.operationDigest && d.operationDigest === previous.operationDigest;
+      if (!sameQuestion) {
+        this.folded = false; this.previewExpanded = false; this.step = 0;
+        this.choices = new Map(); this.other = new Map();
+      }
     }
     this.pending = !!d && submitted.has(this.requestKey(d));
   }
@@ -131,8 +142,9 @@ export struct ConversationDecisions {
           if (!view.rows.some(d => decisionKey(d) === decisionKey(old))) { submitted.delete(this.requestKey(old)); }
         });
       }
+      const previous = this.row();
       this.view = view; this.stale = false;
-      this.choose(this.row() ?? view.rows[0]);
+      this.choose(this.row() ?? view.rows[0],previous);
       const row = this.row();
       const command = row && submitted.get(this.requestKey(row));
       if (row && command) {
@@ -163,7 +175,7 @@ export struct ConversationDecisions {
     }
   }
   private canRespond(row:Decision):boolean {
-    return !!this.view && !!this.caps && this.baseline && !this.stale && !this.busy && !this.pending &&
+    return !this.stopping && this.networkAvailable && !!this.view && !!this.caps && this.baseline && !this.stale && !this.busy && !this.pending &&
       this.run === this.view.run && decisionAllowed(row,this.view,this.caps,this.device,this.now());
   }
   private async send(row:Decision,action:string,answers:Answers):Promise<void> {
@@ -274,7 +286,18 @@ export struct ConversationDecisions {
   }
 
   @Builder
-  media(d:Decision,q:QuestionItem,info:MediaQuestion) {
+  mediaAction(label:string,primary:boolean,submit:()=>void) {
+    Button({type:ButtonType.Capsule}) {
+      Text(label).fontSize(15.5).fontWeight(primary ? 600 : FontWeight.Medium)
+        .textAlign(TextAlign.Center).fontColor(primary ? $r('app.color.primary_action_text') : $r('app.color.ink'))
+    }.width(this.largeQuestions() ? '100%' : undefined).constraintSize({minWidth:66,minHeight:44})
+      .padding({left:18,right:18,top:8,bottom:8})
+      .backgroundColor(primary ? $r('app.color.primary_action_surface') : Color.Transparent)
+      .border({width:primary ? 0 : 1,color:$r('app.color.session_modal_border')})
+      .onClick(()=>submit())
+  }
+  @Builder
+  mediaDetails(q:QuestionItem,info:MediaQuestion) {
     if (q.header) { Text(q.header).fontWeight(FontWeight.Medium).padding(8).borderRadius(12).backgroundColor($r('app.color.context')) }
     if (info.text) { Text(info.text).fontSize(15) }
     if (info.prompt) {
@@ -300,19 +323,28 @@ export struct ConversationDecisions {
           .borderRadius(8).backgroundColor($r('app.color.context')).border({width:0.5,color:$r('app.color.session_modal_border')}) })
       }.width('100%')
     }
+  }
+  @Builder
+  media(d:Decision,q:QuestionItem,info:MediaQuestion) {
+    Scroll() {
+      Column({space:8}) {
+        this.mediaDetails(q,info)
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }.width('100%').constraintSize({maxHeight:Math.min(300,this.maxPanelHeight)})
+      .nestedScroll({scrollForward:NestedScrollMode.SELF_FIRST,scrollBackward:NestedScrollMode.SELF_FIRST})
     Divider().strokeWidth(0.5).color($r('app.color.session_modal_border'))
     if (info.cost) { Text(info.cost).fontSize(14).lineHeight('20fp').fontColor(info.video ? $r('app.color.ink') : $r('app.color.secondary')) }
     if (this.canRespond(d)) {
-      Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End}) {
-        if (d.allowCancel) { Button(this.tr('取消'),{stateEffect:false}).onClick(()=>this.send(d,'cancel',{})) }
+      Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
+        if (d.allowCancel) { this.mediaAction(this.tr('取消'),false,()=>this.send(d,'cancel',{})) }
         ForEach((q.options ?? []).slice(0,2).reverse(),(o:QuestionOption)=>{
-          Button(o.label,{stateEffect:false}).onClick(()=>{
+          this.mediaAction(o.label,o.label===q.options![0].label,()=>{
             const answers:Answers = {};
             answers[q.questionId] = [o.label];
             this.send(d,'answer',answers);
           })
         },(o:QuestionOption)=>o.label)
-      }
+      }.width('100%')
     }
     if (q.options?.[1]?.description?.trim() || info.video) {
       Text(q.options?.[1]?.description?.trim() || this.tr('生成开始后通常无法取消，结果也可在个人主页查看。'))
@@ -399,7 +431,7 @@ export struct ConversationDecisions {
       }.width('100%').alignItems(HorizontalAlign.Start)
     }.id('question-body').width('100%').constraintSize({maxHeight:this.bodyHeight(d,q)})
       .nestedScroll({scrollForward:NestedScrollMode.SELF_FIRST,scrollBackward:NestedScrollMode.SELF_FIRST})
-    if (q.isOther) {
+    if (q.isOther && this.canRespond(d)) {
       TextInput({text:this.other.get(q.questionId) || '',placeholder:this.tr('回复...')}).id('desktop-question-answer')
         .width('100%').constraintSize({minHeight:44}).border({width:1,color:$r('app.color.session_modal_border'),radius:12})
         .padding({left:14,right:14,top:10,bottom:10}).fontSize(15).fontColor($r('app.color.ink')).caretColor($r('app.color.ink'))
@@ -627,31 +659,54 @@ export struct ConversationDecisions {
                 .fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary'))
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%')
-          this.media(d,d.questions![0],info)
           if (!this.canRespond(d)) { this.pendingStatus(d) }
+          this.media(d,d.questions![0],info)
+          this.questionStop(d)
         }.alignItems(HorizontalAlign.Start).width('100%').padding({left:18,right:18,top:14,bottom:16}).borderRadius(24)
           .backgroundColor($r('app.color.session_modal_surface')).border({width:0.75,color:$r('app.color.session_modal_border')})
       }
       if ((this.view?.rows.length ?? 0)>1) { Row({space:8}) { this.decisionPager(d) } }
     }.width('100%')
   }
+  private showsQuestionStop(d:Decision):boolean {
+    return this.canStopExpired && !this.stopping && !this.busy && !this.pending && this.networkAvailable &&
+      this.baseline && !this.stale && !!this.view?.ready && this.run === this.view.run && this.run === d.runId &&
+      this.selected === decisionKey(d) && !!d.questionId && d.status === 'pending' && d.resolution?.phase === 'idle' &&
+      Date.parse(d.expiresAt) <= this.now();
+  }
   private decisionStatus(d:Decision):string {
     if (!d.questionId) {
       return this.busy ? '正在提交' : this.pending ? '正在核对处理结果' : this.stale || !this.view?.ready ? '状态正在同步' :
         Date.parse(d.expiresAt)<=this.now() ? '审批已失效' : '请在电脑处理';
     }
-    if (this.pending || this.busy) return '正在核对处理结果';
-    if (d.requiresLocalAction || !d.remoteAllowed) return '请在电脑处理';
-    if (!(Date.parse(d.expiresAt)>this.now())) return '问题已过期';
-    if (!this.caps || decisionProjection(this.caps)<5) return '请在电脑处理';
-    if (this.device?.connectionStatus!=='online' || !this.device.remoteEnabled || !!this.device.connectionBlockReason ||
-      this.device.grant?.status!=='active' || !this.device.grant.permissions.includes('sessions:control')) return '电脑离线';
-    if (this.stale || !this.baseline || !this.view?.ready || this.run!==this.view.run) return '问题状态正在同步，可在电脑上回答';
-    return '正在核对处理结果';
+    if (this.stopping) return '正在停止，草稿会保留';
+    if (this.pending || this.busy || d.resolution?.phase === 'submitting' || d.resolution?.phase === 'unknown') {
+      return '正在核对回答，请勿重复提交';
+    }
+    const deadline = Date.parse(d.expiresAt);
+    if (!Number.isFinite(deadline)) return '暂不支持手机回答，请在电脑处理';
+    if (this.showsQuestionStop(d)) return '已超时，可在电脑回答或停止本轮';
+    if (deadline <= this.now()) return '已超时，请在电脑回答';
+    if (d.requiresLocalAction || !d.remoteAllowed) return '仅限在电脑上回答';
+    if (!this.networkAvailable) return '手机已离线，请检查网络';
+    if (this.device && this.device.connectionStatus !== 'online') return '电脑已离线，请检查连接';
+    if (this.stale || !this.baseline || !this.view?.ready || !this.device || !this.caps ||
+      this.run !== this.view.run || this.run !== d.runId) return '正在同步问题…';
+    return '暂不支持手机回答，请在电脑处理';
   }
   @Builder
   pendingStatus(d:Decision) {
-    Text(this.tr(this.decisionStatus(d))).id('question-status').fontSize(12.5).fontColor($r('app.color.secondary'))
+    Text(this.tr(this.decisionStatus(d))).id('question-status').fontSize(d.questionId ? 13 : 12.5)
+      .fontColor($r('app.color.secondary')).width('100%').padding(d.questionId ? {left:10,right:10,top:8,bottom:8} : 0)
+      .backgroundColor(d.questionId ? $r('app.color.session_modal_border') : Color.Transparent).borderRadius(10)
+  }
+  @Builder
+  questionStop(d:Decision) {
+    if (this.showsQuestionStop(d)) {
+      this.mediaAction(this.tr('停止本轮'),false,()=>{
+        if (this.showsQuestionStop(d)) this.stopExpired(d.runId);
+      })
+    }
   }
   @Builder
   questionCard(d:Decision) {
@@ -688,10 +743,11 @@ export struct ConversationDecisions {
               Image($r('app.media.conversation_question_bubble')).width(16).height(16).colorFilter(iconTint($r('app.color.secondary')))
               Text(this.title(d)).layoutWeight(1).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.secondary'))
             }.width('100%')
+            if (!this.canRespond(d)) { this.pendingStatus(d) }
             if (d.questions?.[this.step]) {
               ForEach([d.questions![this.step]],(item:QuestionItem)=>{ this.question(d,item) },(item:QuestionItem)=>item.questionId)
             }
-            if (!this.canRespond(d)) { this.pendingStatus(d) }
+            this.questionStop(d)
           }.alignItems(HorizontalAlign.Start).width('100%').padding({left:18,right:18,top:14,bottom:16}).borderRadius(24)
             .backgroundColor($r('app.color.session_modal_surface')).border({width:0.75,color:$r('app.color.session_modal_border')})
             .margin({bottom:this.step+1<(d.questions?.length ?? 0) ? 7 : 0})
@@ -712,7 +768,7 @@ export struct ConversationDecisions {
             } else { this.questionCard(decision) }
           },(decision:Decision) => decisionKey(decision)+(decision.questionId ? '' : this.contextVersion))
         }.width('100%')
-      }.width('100%').constraintSize({maxWidth:560,maxHeight:mediaQuestion(this.row()!.questions) ? this.maxPanelHeight : this.approvalHeight})
+      }.width('100%').constraintSize({maxWidth:560,maxHeight:this.approvalHeight})
         .backgroundColor(Color.Transparent)
         .margin({top:this.folded ? ConversationMessageSpacing.noticeVertical : 0,
           bottom:this.folded ? ConversationMessageSpacing.noticeVertical : 0})

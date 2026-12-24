@@ -1,3 +1,4 @@
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { SheetIconButton } from './SheetIconButton';
 import { glassControl, glassBackFace, navigationBackdrop, navigationHeight } from './GlassSurface';
 import { analytics } from '../model/AppAnalytics';
@@ -23,6 +24,7 @@ import { CloudPendingInput,withCloudPendingInput } from '../model/CloudPendingIn
 import { MessageAttachmentLabel } from './MessageAttachmentLabel';
 import { HomeComposer, conversationDisclaimer } from './HomeComposer';
 import { HomeAttachment } from '../model/HomeAttachment';
+import { ConversationLoadingCurtain } from './ConversationLoadingCurtain';
 import { ConversationTail, showReturnButton } from '../model/ConversationScroll';
 import { ConversationBottomButton } from './ConversationBottomButton';
 import { connection } from '@kit.NetworkKit';
@@ -48,13 +50,14 @@ import { ActivityRow,cloudActivityRows } from '../model/CloudActivity';
 import { callTitle,replyTime } from '../model/ToolCalls';
 import { ThinkingCard } from './ThinkingCard';
 import { CloudToolContent } from './CloudToolContent';
-import { activityToolIcon } from './ToolCallCard';
+import { ActivityRowLabel } from './ToolCallCard';
+import { thinkingBody } from '../model/Thinking';
 import { CloudTaskStream } from '../model/CloudTaskStream';
 import { common } from '@kit.AbilityKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { sameBusinessLogin } from '../model/BusinessIdentity';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
-import { CloudContentRef,RunNotice,cloudFailureNotice,Run,CloudHeader,CloudCompletion,cloudHeader,cloudReplyModel,runNotice,readPastRuns,CloudAccess,cloudAccess,CloudTaskDetail,cloudId,CloudMessage,CloudTool,cloudToolPath,cloudToolRef,cloudToolPreview,cloudToolTitle,cloudToolDetails,CloudRead } from '../model/CloudTasks';
+import { CloudContentRef,RunNotice,cloudFailureNotice,Run,CloudHeader,CloudCompletion,cloudHeader,cloudReplyModel,runNotice,readPastRuns,CloudAccess,cloudAccess,CloudTaskDetail,cloudId,CloudMessage,CloudTool,cloudToolPath,cloudToolRef,cloudToolPreview,cloudToolTitle,cloudToolStatus,cloudToolDetails,CloudRead } from '../model/CloudTasks';
 import { CloudModelChoice,followModelRows,selectedFollowModel } from '../model/CloudModels';
 import { CloudReadFailure,cloudRead,turnRejected,withCloudReadAuthorization } from '../model/CloudRequest';
 import { visibleText,cloudCopyText,conversationPageMaxWidth } from '../model/Conversation';
@@ -174,6 +177,8 @@ export struct CloudDetailContent {
   @State attachmentFailures:Map<string,string> = new Map();
   @State originals:Map<string,CloudShareFile[]> = new Map();
   private expandedGroups:string[] = [];
+  private readonly stepHeight:number = 32;
+  private readonly groupHeight:number = 36;
   private openThoughts:Set<string> = new Set();
   @State expandedTools:string[] = [];
   @State title:string = '';
@@ -248,19 +253,20 @@ export struct CloudDetailContent {
   private updateBottom():void {
     this.showBottom = showReturnButton(this.hasScrolled,this.pinned,this.distanceToEnd(),this.showBottom);
   }
+  @State private settling:boolean = false;
   private tail:ConversationTail = new ConversationTail();
   private scrollTimer:number = -1;
   private canFollow():boolean {
     return this.pinned && !this.userScrolling && !this.pullingHistory && this.activeWindow && this.rows.length > 0;
   }
-  private followLayout():void {
+  private followLayout(immediate:boolean = false):void {
     if (!this.canFollow()) return;
     this.tail.schedule((animate:boolean):boolean => {
       if (!this.canFollow() || this.scroller.isAtEnd()) return false;
       if (animate && this.tail.canAnimate(this.distanceToEnd())) this.scroller.scrollEdge(Edge.Bottom,{velocity:1600});
       else this.scroller.scrollToIndex(this.lastRow(),false,ScrollAlign.END);
       return true;
-    });
+    },immediate);
   }
   private viewportChanged(height:number):void {
     this.listHeight = height;
@@ -312,6 +318,7 @@ export struct CloudDetailContent {
   }
   private followDraftChanged():void { this.followError = ''; }
   aboutToDisappear():void {
+    this.tail.reveal.cancel();
     this.cameraDrafts.close();
     this.modelBars.hide();
     this.filesBars.hide();
@@ -357,6 +364,11 @@ export struct CloudDetailContent {
     const anchor = this.pinned ? undefined : this.rows[index]?.key;
     const offset = anchor ? this.scroller.getItemRect(index).y : 0;
     this.syncQuestion(); this.syncCurrentUsage(); this.updateRows(); this.title = this.detail.title; this.syncHeader();
+    if (this.snapshotReady) {
+      this.tail.reveal.start(this.rows.length > 0 && !this.task.initialInput,() => this.listHeight > 0 &&
+        this.lastVisible >= this.lastRow() && this.scroller.isAtEnd(),() => { this.settling = false; });
+      this.settling = this.tail.reveal.waiting;
+    }
     this.more = !!(this.detail.cursor || this.detail.toolCursor || this.detail.questionCursor);
     if (this.pinned) this.followLayout();
     else if (!this.userScrolling && anchor && this.rows[index]?.key !== anchor) {
@@ -1007,20 +1019,32 @@ export struct CloudDetailContent {
     if (row.tool) { this.toolRow(row.tool!) }
     else if (row.notice) {
       Row({space:6}) {
-        Image($r('app.media.activity_thinking')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-        Text(row.thought).fontSize(14).fontColor($r('app.color.secondary'))
-      }.width('100%')
+        Image($r('app.media.activity_thinking')).width('14fp').height('14fp').colorFilter(iconTint($r('app.color.process_text')))
+        Text(row.thought).fontSize(14).lineHeight('20fp').fontColor($r('app.color.process_text')).layoutWeight(1)
+      }.width('100%').constraintSize({minHeight:this.stepHeight})
     } else if (row.thought) {
-      ThinkingCard({body:row.thought,active:!!row.active,initiallyExpanded:this.openThoughts.has(row.key),onToggle:() => {
+      ThinkingCard({body:thinkingBody(row.thought),minRowHeight:this.stepHeight,active:!!row.active,initiallyExpanded:this.openThoughts.has(row.key),onToggle:() => {
         if (this.openThoughts.has(row.key)) this.openThoughts.delete(row.key); else this.openThoughts.add(row.key);
       }})
     }
   }
-  private toolTitle(tool:CloudTool):string {
-    return cloudToolTitle(tool,this.detail.run?.id === tool.runId ? this.detail.run?.status || '' : this.pastRuns.get(tool.runId || '')?.status || '',s => this.tr(s));
+  private toolRunStatus(tool:CloudTool):string {
+    return this.detail.run?.id === tool.runId ? this.detail.run?.status || '' : this.pastRuns.get(tool.runId || '')?.status || '';
+  }
+  private toolDetails(tool:CloudTool):string {
+    const details = cloudToolDetails(tool);
+    if (details.trim()) return details;
+    const status = cloudToolStatus(tool,this.toolRunStatus(tool));
+    return status ? this.tr(status) : '';
   }
   private hasDetails(t:CloudTool):boolean {
-    return !!(cloudToolDetails(t) || cloudToolRef(t,'input') || cloudToolRef(t,'output'));
+    return !!(cloudToolRef(t,'input') || cloudToolRef(t,'output') || this.toolDetails(t));
+  }
+  private toggleTool(tool:CloudTool):void {
+    if (!this.hasDetails(tool)) return;
+    playTapFeedback();
+    this.expandedTools = this.expandedTools.includes(tool.toolCallId) ?
+      this.expandedTools.filter(id => id !== tool.toolCallId) : this.expandedTools.concat(tool.toolCallId);
   }
   private async readMessage(message:CloudMessage):Promise<void> {
     const p = this.task, conn = businessFormsConnection(), epoch = this.epoch;
@@ -1169,7 +1193,7 @@ export struct CloudDetailContent {
         },(f:CloudShareFile) => JSON.stringify(f))
         if (!this.sheetFiles.length && this.busy) {
           ListItem() { Column({space:8}) {
-            LoadingProgress().width(24).height(24)
+            ActivityIndicator()
             Text(this.tr('正在加载…')).fontSize(14).fontColor($r('app.color.secondary'))
           }.width('100%').padding({top:40}) }
         } else if (!this.sheetFiles.length && !this.moreFiles && !this.filePageError) {
@@ -1178,7 +1202,7 @@ export struct CloudDetailContent {
         if (this.moreFiles || this.filePageError) {
           ListItem() { Row() {
             Button({type:ButtonType.Normal,stateEffect:false}) {
-              if (this.filePageLoading) { LoadingProgress().width(20).height(20).color($r('app.color.history_neutral')) }
+              if (this.filePageLoading) { ActivityIndicator() }
               else { Text(this.tr('加载更多')).fontSize(16).lineHeight('24fp').fontColor($r('app.color.history_active')) }
             }.id('cloud-artifact-more').backgroundColor(Color.Transparent).constraintSize({minHeight:44})
               .accessibilityText(this.tr(this.filePageLoading ? '正在加载…' : '加载更多')).enabled(!this.busy)
@@ -1224,7 +1248,7 @@ export struct CloudDetailContent {
         this.inlineRetry(this.tr(this.attachmentFailures.get(this.attachmentKey(m)) || '原始附件读取失败'),
           'cloud-attachments-retry-'+m.messageId,!this.attachmentLoading.includes(this.attachmentKey(m)),() => this.revealOriginals(m))
       } else if (this.hostVisible && this.activeWindow) {
-        LoadingProgress().width(24).height(24).accessibilityText(this.tr('正在加载…')).onAppear(() => this.revealOriginals(m))
+        ActivityIndicator().accessibilityText(this.tr('正在加载…')).onAppear(() => this.revealOriginals(m))
       }
     }
   }
@@ -1365,20 +1389,15 @@ export struct CloudDetailContent {
   }
   @Builder
   toolRow(tool:CloudTool) {
-    Column({space:4}) {
-      Row({space:6}) {
-        Image(activityToolIcon(tool.name || '')).width(14).height(14).colorFilter(iconTint($r('app.color.secondary')))
-        Text(this.toolTitle(tool)).fontSize(14)
-          .fontColor(['failed','cancelled'].includes(tool.outcome || tool.status || '') ? $r('app.color.login_error') : $r('app.color.secondary'))
-        if (this.hasDetails(tool)) {
-          Image($r('app.media.next')).width(10).height(10).rotate({angle:this.expandedTools.includes(tool.toolCallId) ? 90 : 0})
-        }
-      }.width('100%').constraintSize({minHeight:32}).onClick(() => {
-        if (!this.hasDetails(tool)) return;
-        playTapFeedback();
-        this.expandedTools = this.expandedTools.includes(tool.toolCallId) ?
-          this.expandedTools.filter(id => id !== tool.toolCallId) : this.expandedTools.concat(tool.toolCallId);
-      })
+    Column() {
+      // The tool's execution status follows its name, including on rows without details.
+      ActivityRowLabel({title:cloudToolTitle(tool,this.toolRunStatus(tool),s => this.tr(s)),
+        toolName:tool.name || 'tool',wrapTitle:true,minRowHeight:this.stepHeight,
+        failed:['failed','cancelled'].includes(tool.outcome || tool.status || ''),
+        expandable:this.hasDetails(tool),expanded:this.expandedTools.includes(tool.toolCallId)})
+        .accessibilityGroup(true)
+        .accessibilityDescription(this.hasDetails(tool) ? this.tr(this.expandedTools.includes(tool.toolCallId) ? '已展开' : '已收起') : '')
+        .onClick(() => this.toggleTool(tool))
       if (this.expandedTools.includes(tool.toolCallId) && this.hasDetails(tool)) {
         Scroll() {
           if (cloudToolRef(tool,'input') || cloudToolRef(tool,'output')) {
@@ -1390,8 +1409,9 @@ export struct CloudDetailContent {
                 }
               })
             }.width('100%')
-          } else { Text(cloudToolDetails(tool)).fontSize(14).lineHeight(21).fontColor($r('app.color.secondary')).copyOption(CopyOptions.LocalDevice).width('100%') }
+          } else { Text(this.toolDetails(tool)).fontSize(14).lineHeight(21).fontColor($r('app.color.secondary')).copyOption(CopyOptions.LocalDevice).width('100%') }
         }.width('100%').constraintSize({maxHeight:Math.min(240,this.pageHeight/2)}).padding(12).border({width:1,color:$r('app.color.border'),radius:8})
+          .margin({bottom:8})
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1400,7 +1420,7 @@ export struct CloudDetailContent {
     Column() {
       Stack({alignContent:Alignment.Top}) {
       Stack({alignContent:Alignment.Bottom}) {
-      Refresh({refreshing:$$this.pullingHistory}) {
+      Refresh({refreshing:$$this.pullingHistory,builder:refreshIndicator}) {
       List({scroller:this.scroller}) {
         ForEach(this.rows,(row:ActivityRow) => {
           ListItem() {
@@ -1431,11 +1451,8 @@ export struct CloudDetailContent {
             } else if (row.header) {
               Column() {
                 Button({type:ButtonType.Normal,stateEffect:false}) {
-                  Row({space:6}) {
-                    Text(this.tr(row.header!)).fontSize(14).fontColor($r('app.color.secondary'))
-                    Image($r('app.media.next')).width(10).height(10).rotate({angle:row.open ? 90 : 0})
-                  }.width('100%')
-                }.width('100%').constraintSize({minHeight:44}).backgroundColor(Color.Transparent).padding(0)
+                  ActivityRowLabel({title:this.tr(row.header!),toolName:row.activityTool ?? '',expanded:!!row.open,minRowHeight:this.groupHeight})
+                }.width('100%').constraintSize({minHeight:this.groupHeight}).backgroundColor(Color.Transparent).padding(0)
                   .accessibilityText(this.tr(row.header!)+'，'+this.tr(row.open ? '已展开' : '已收起')).onClick(() => this.toggleGroup(row.key))
                 if (row.earlier) {
                   Scroll() { Column() {
@@ -1459,7 +1476,7 @@ export struct CloudDetailContent {
             } else if (row.message) {
               Column({space:ConversationMessageSpacing.responseSectionGap}) {
                 Column({space:10}) {
-                  if (visibleText(row.message!)) { ReplyMarkdown({onScrollTouch:this.onScrollTouch,fileNames:this.taskFileNames,source:visibleText(row.message!),openFile:path => this.openLinkedFile(row,path)}) }
+                  if (visibleText(row.message!)) { ReplyMarkdown({reveal:this.tail.reveal,onScrollTouch:this.onScrollTouch,fileNames:this.taskFileNames,source:visibleText(row.message!),openFile:path => this.openLinkedFile(row,path)}) }
                   this.originalAttachments(row.message!)
                   this.generatedFiles(row)
                 }.alignItems(HorizontalAlign.Start).width('100%')
@@ -1468,23 +1485,28 @@ export struct CloudDetailContent {
                 top:ConversationMessageSpacing.assistantContentVertical,bottom:ConversationMessageSpacing.assistantContentVertical})
             }
             if (row.inlineNotice) { CloudRunNotice({notice:row.inlineNotice!}) }
-            }.alignItems(HorizontalAlign.Start).width('100%').padding({left:row.indent || 0,
+            }.alignItems(HorizontalAlign.Start).width('100%').padding({
               top:row.rowTop ?? ConversationMessageSpacing.defaultTop,bottom:row.rowBottom ?? ConversationMessageSpacing.defaultBottom})
-            .onAreaChange((before,after) => { if (before.height !== after.height) this.followLayout(); })
+            .onAreaChange((before,after) => {
+              if (before.height !== after.height) this.followLayout(!this.tail.canAnimate(Number(after.height) - Number(before.height)));
+            })
           }
-        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.indent,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
+        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.activityTool,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
         if (this.snapshotReady && this.failed) {
           ListItem() { this.inlineRetry(this.readFailureMessage(),'cloud-history-page-retry',!this.busy,() => this.load(this.retryOlder)) }
             .padding({top:ConversationMessageSpacing.defaultTop,bottom:ConversationMessageSpacing.defaultBottom})
         }
       }.width('100%').height('100%').padding({left:20,right:20}).contentStartOffset(navigationHeight + 12).contentEndOffset(9)
+        .scrollBar(this.settling ? BarState.Off : BarState.Auto)
         .onScrollIndex((first:number,last:number) => { this.firstVisible = first; this.lastVisible = last; this.updateBottom(); })
         .onAreaChange((_,area) => this.viewportChanged(Number(area.height)))
-        .onDidScroll(() => this.updateBottom())
+        .onDidScroll(() => { this.tail.reveal.layoutChanged(); this.updateBottom(); })
         .onWillScroll((dy:number,state:ScrollState,source:ScrollSource) => this.trackScroll(dy,source))
         .onScrollStop(() => this.scrollSettled())
         .onReachEnd(() => { if (!this.userScrolling) { this.pinned = true; this.showBottom = false; } })
-      }.width('100%').height('100%').pullToRefresh(this.more && (!this.busy || this.pullingHistory))
+      }.width('100%').height('100%')
+        .accessibilityLevel(this.settling ? 'no-hide-descendants' : 'auto')
+        .pullToRefresh(this.more && (!this.busy || this.pullingHistory))
         .onRefreshing(() => this.pullHistory())
       if (!this.snapshotReady && (this.failed || !this.rows.length)) {
         Scroll() {
@@ -1492,11 +1514,13 @@ export struct CloudDetailContent {
             if (this.failed) {
               ReadStateContent({title:this.tr('暂时无法加载消息'),message:this.readFailureMessage(),controlId:'cloud-detail-retry',
                 retryLabel:this.tr('重新加载'),retryEnabled:!this.busy,retry:() => this.load(false)})
-            } else { LoadingProgress().width(20).height(20).color($r('app.color.history_neutral')) }
+            } else { ActivityIndicator() }
           }.width('100%').constraintSize({minHeight:'100%'}).justifyContent(FlexAlign.Center)
         }.width('100%').height('100%').scrollBar(BarState.Off)
       }
-      if (this.showBottom) {
+      if (this.settling) {
+        ConversationLoadingCurtain()
+      } else if (this.showBottom) {
         ConversationBottomButton({onReturn:() => {
           this.pinned = true; this.showBottom = false; this.scroller.scrollEdge(Edge.Bottom,{velocity:1600});
         }})
@@ -1534,7 +1558,9 @@ export struct CloudDetailContent {
           onOpenChange:(open:boolean) => { this.menuOpen = open; },deleteAllowed:!!this.deleteVersion,openFiles:(id:string) => { if (id===this.taskId) this.filesOpen = true; },
           remove:(id:string) => { if (id===this.taskId) this.confirmDelete(); }})
       }.height(navigationHeight).width('100%').padding({left:12,right:12,top:2,bottom:4})
-        .bindSheet($$this.filesOpen,this.fileSheet(),{height:Math.min(680,Math.max(120,(this.pageHeight-54)*0.68)),
+        .bindSheet($$this.filesOpen,this.fileSheet(),{
+          borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+          height:Math.min(680,Math.max(120,(this.pageHeight-54)*0.68)),
           width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,showClose:false,dragBar:false,
           backgroundColor:$r('app.color.drawer_canvas'),maskColor:$r('app.color.modal_scrim'),
           onWillAppear:() => this.filesBars.sheet(this.host(),$r('app.color.drawer_canvas')),onWillDisappear:() => this.filesBars.hide()})
@@ -1563,7 +1589,9 @@ export struct CloudDetailContent {
         }.width('100%').constraintSize({maxWidth:760}).padding({left:16,right:16,top:4})
           .onAreaChange((_,area) => { this.questionComposerHeight = Number(area.height); })
           .enabled(this.snapshotReady).accessibilityLevel(this.snapshotReady ? 'auto' : 'no-hide-descendants')
-          .bindSheet($$this.modelOpen,this.modelSheet(),{width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false,
+          .bindSheet($$this.modelOpen,this.modelSheet(),{
+            borderWidth:0.75,borderColor:$r('app.color.sheet_border'),
+            width:Math.min(this.overlayWindowWidth,640),preferType:SheetType.BOTTOM,height:SheetSize.LARGE,dragBar:false,showClose:false,
             backgroundColor:$r('app.color.surface'),maskColor:$r('app.color.modal_scrim'),
             onWillAppear:() => this.modelBars.sheet(this.host(),$r('app.color.surface')),onWillDisappear:() => this.modelBars.hide()})
       }

@@ -1,3 +1,7 @@
+import {
+  createHostIpcFetch,
+  LOBSTER_HOST_IPC_ORIGIN,
+} from './host-ipc-client.mjs';
 import { ownsLocalChildRelay } from './remote-turn.mjs';
 /**
  * Shared in-process state & Electron main bridge client for @lobsterai/dsh-bundle.
@@ -14,6 +18,8 @@ const rootStates = new WeakMap();
 export const ENV_KEYS = Object.freeze({
   bridgeUrl: 'LOBSTERAI_DSH_BRIDGE_URL',
   bridgeSecret: 'LOBSTERAI_DSH_BRIDGE_SECRET',
+  hostIpcSocket: 'LOBSTERAI_HOST_IPC_SOCKET',
+  hostIpcSecret: 'LOBSTERAI_HOST_IPC_SECRET',
   proxyUrl: 'LOBSTERAI_DSH_PROXY_URL',
   workspacesDir: 'LOBSTERAI_WORKSPACES_DIR',
   skillsDir: 'LOBSTERAI_SKILLS_DIR',
@@ -25,10 +31,18 @@ export function getHostState(ctx) {
   const root = ctx[CORDIS_ROOT] ?? ctx;
   let state = rootStates.get(root);
   if (!state) {
+    const hostIpcSocket = (process.env[ENV_KEYS.hostIpcSocket] || '').trim();
+    const hostIpcSecret = process.env[ENV_KEYS.hostIpcSecret] || process.env[ENV_KEYS.bridgeSecret] || '';
+    const bridgeUrl = (process.env[ENV_KEYS.bridgeUrl] || (hostIpcSocket ? LOBSTER_HOST_IPC_ORIGIN : '')).replace(/\/+$/, '');
+    const hostIpcClient = hostIpcSocket ? createHostIpcFetch(hostIpcSocket) : null;
     state = {
       bootedAt: Date.now(),
-      bridgeUrl: (process.env[ENV_KEYS.bridgeUrl] || '').replace(/\/+$/, ''),
-      bridgeSecret: process.env[ENV_KEYS.bridgeSecret] || '',
+      hostIpcSocket,
+      hostIpcSecret,
+      /** @type {{ fetch: typeof fetch, close: () => void } | null} */
+      hostIpcClient,
+      bridgeUrl,
+      bridgeSecret: hostIpcSecret,
       proxyUrl: (process.env[ENV_KEYS.proxyUrl] || '').replace(/\/+$/, ''),
       workspacesDir: process.env[ENV_KEYS.workspacesDir] || '',
       skillsDir: process.env[ENV_KEYS.skillsDir] || '',
@@ -94,6 +108,8 @@ export function getHostState(ctx) {
       syncProviders: null,
       /** @type {((payload: unknown) => Promise<unknown>) | null} */
       listCatalogModels: null,
+      /** @type {((payload: unknown) => Promise<unknown>) | null} */
+      resolveCatalogModels: null,
       /** @type {((payload: unknown, signal?: AbortSignal) => Promise<unknown>) | null} */
       testProviderConnection: null,
       /** @type {((providerId: unknown) => { apiKey: string, baseURL: string, api: string } | null) | null} */
@@ -270,19 +286,24 @@ export function resolveSessionWorkspaceDir(ctx, state, sessionId, bound, agent) 
  * @returns {Promise<{ available: boolean, ok: boolean, status?: number, data?: unknown, error?: string }>}
  */
 export async function callLobsterBridge(state, pathname, payload, signal) {
-  if (!state.bridgeUrl) {
+  const hasIpc = Boolean(state.hostIpcClient);
+  if (!hasIpc && !state.bridgeUrl) {
     return { available: false, ok: false, error: 'LobsterAI host bridge URL is not configured' };
   }
   const normalizedPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
-  const url = `${state.bridgeUrl}${normalizedPath}`;
+  const url = hasIpc
+    ? `${LOBSTER_HOST_IPC_ORIGIN}${normalizedPath}`
+    : `${state.bridgeUrl}${normalizedPath}`;
   const headers = {
     'content-type': 'application/json',
     'accept': 'application/json',
   };
-  if (state.bridgeSecret) {
-    headers['authorization'] = `Bearer ${state.bridgeSecret}`;
+  const secret = state.hostIpcSecret || state.bridgeSecret;
+  if (secret) {
+    headers['authorization'] = `Bearer ${secret}`;
   }
-  const response = await fetch(url, {
+  const transportFetch = hasIpc ? state.hostIpcClient.fetch : fetch;
+  const response = await transportFetch(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload ?? {}),

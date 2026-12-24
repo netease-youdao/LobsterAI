@@ -9,6 +9,7 @@ import { i18nService } from '../../services/i18n';
 import CloudSyncSettingsCard from './CloudSyncSettingsCard';
 import DataMigrationRestoreReportCard from './DataMigrationRestoreReportCard';
 import ManualDataMigrationAction from './ManualDataMigrationAction';
+import ScheduledTaskStorageRow from './ScheduledTaskStorageRow';
 import { SettingsGroup, SettingsRow, SettingsToggleRow } from './SettingsLayout';
 import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_ITEM_TITLE_TEXT } from './settingsTypography';
 import type { DataBackupSavedSummary } from './useDataMigration';
@@ -17,6 +18,7 @@ interface DataPrivacySettingsSectionProps {
   showCloudSync?: boolean;
   onLogin?: () => void;
   loginAllowed?: boolean;
+  onOpenDeviceManagement?: () => void;
   tempStorageUsageBytes: number | null;
   tempStorageCleanableBytes: number | null;
   tempStorageCleanResult: string | null;
@@ -45,6 +47,7 @@ const DataPrivacySettingsSection: React.FC<DataPrivacySettingsSectionProps> = ({
   showCloudSync = true,
   onLogin,
   loginAllowed = true,
+  onOpenDeviceManagement,
   tempStorageUsageBytes,
   tempStorageCleanableBytes,
   tempStorageCleanResult,
@@ -70,7 +73,11 @@ const DataPrivacySettingsSection: React.FC<DataPrivacySettingsSectionProps> = ({
 }) => (
   <div className="space-y-8">
     {showCloudSync && onLogin && (
-      <CloudSyncSettingsCard onLogin={onLogin} loginAllowed={loginAllowed} />
+      <CloudSyncSettingsCard
+        onLogin={onLogin}
+        loginAllowed={loginAllowed}
+        onOpenDeviceManagement={onOpenDeviceManagement}
+      />
     )}
     <SettingsGroup title={i18nService.t('settingsGroupStorage')}>
       <SettingsRow>
@@ -108,6 +115,7 @@ const DataPrivacySettingsSection: React.FC<DataPrivacySettingsSectionProps> = ({
           <p className={`mt-2 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>{tempStorageCleanResult}</p>
         )}
       </SettingsRow>
+      <ScheduledTaskStorageRow formatSize={formatSize} />
     </SettingsGroup>
 
     <SettingsGroup title={i18nService.t('settingsGroupBackupMigration')}>

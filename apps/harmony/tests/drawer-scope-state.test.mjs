@@ -62,6 +62,16 @@ test('an explicit computer wins over home and over an otherwise preferred task-c
   assert.equal(view.agentDevice().deviceId,'work');
 });
 
+test('all computers clears the device filter when cloud is unavailable',()=>{
+  const view=drawer();
+  view.available=false;
+  view.selectFilter(view.choices().find(c=>c.deviceId==='work'));
+  view.selectFilter(view.choices().find(c=>!c.deviceId));
+  assert.equal(view.filter.source,'all');
+  assert.equal(view.filter.deviceId,'');
+  assert.equal(view.agentDevice().deviceId,'work');
+});
+
 test('all computers stays desktop-only when one remains and resets when the last one disappears',()=>{
   const view=drawer();
   view.selectFilter(view.choices().find(c=>c.source==='desktop'&&!c.deviceId));

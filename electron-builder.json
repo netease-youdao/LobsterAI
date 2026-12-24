@@ -85,6 +85,22 @@
   ],
   "extraResources": [
     {
+      "from": "resources/darkline-web",
+      "to": "darkline-web",
+      "filter": [
+        "**/*",
+        "!**/.gitkeep"
+      ]
+    },
+    {
+      "from": "resources/darkline",
+      "to": "darkline",
+      "filter": [
+        "**/*",
+        "!**/.gitkeep"
+      ]
+    },
+    {
       "from": "resources/word-licenses",
       "to": "licenses/word",
       "filter": ["NOTICE.txt", "manifest.json"]
@@ -115,6 +131,15 @@
     {
       "from": "dsh-bundles/lobsterai-host",
       "to": "dsh-bundles/lobsterai-host",
+      "filter": [
+        "**/*",
+        "!**/*.test.*",
+        "!**/*.spec.*"
+      ]
+    },
+    {
+      "from": "dsh-bundles/lobsterai-host",
+      "to": "dsh-recovery/lobsterai-host",
       "filter": [
         "**/*",
         "!**/*.test.*",

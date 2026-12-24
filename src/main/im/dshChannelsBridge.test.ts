@@ -1,6 +1,11 @@
+import { EventEmitter } from 'node:events';
+
 import { describe, expect, test, vi } from 'vitest';
 
 import {
+  DSH_CHANNELS_ROUTE_PATH,
+  DshChannelsAction,
+  DshHostPhase,
   RETAINED_IM_PLATFORM_LIST,
   RetainedImPlatform,
   RetiredImPlatform,
@@ -217,5 +222,152 @@ describe('dshChannelsBridge', () => {
     expect(poll.status).toBe('confirmed');
     expect(poll.bot_token).toBe('tok-2');
     expect(receivedSignals[1]).toBe(controller.signal);
+  });
+
+  test('waits while DSH host is Starting until Ready before calling channels', async () => {
+    const emitter = new EventEmitter();
+    let ready = false;
+    let phase: DshHostPhase = DshHostPhase.Starting;
+    const requester = vi.fn(async () => ({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ ok: true, result: { delivered: true } }),
+    }));
+    const bridge = new DshChannelsBridge({
+      hostManager: {
+        isReady: () => ready,
+        getClient: () => ({ getOrigin: () => 'http://127.0.0.1:50000' }) as never,
+        getStatus: () => ({ phase }) as never,
+        on: (event, listener) => emitter.on(event, listener),
+        off: (event, listener) => emitter.off(event, listener),
+      },
+      requester,
+      readyWaitTimeoutMs: 1_000,
+    });
+
+    const pendingSend = bridge.sendProactiveMessage({
+      platform: RetainedImPlatform.Popo,
+      chatId: 'alice',
+      text: 'help reply',
+    });
+    expect(requester).not.toHaveBeenCalled();
+
+    ready = true;
+    phase = DshHostPhase.Ready;
+    emitter.emit('phaseChange', DshHostPhase.Ready);
+
+    await expect(pendingSend).resolves.toEqual({ delivered: true });
+    expect(requester).toHaveBeenCalledTimes(1);
+  });
+
+  test('stops waiting immediately when host transitions from Starting to Failed', async () => {
+    const emitter = new EventEmitter();
+    let phase: DshHostPhase = DshHostPhase.Starting;
+    const bridge = new DshChannelsBridge({
+      hostManager: {
+        isReady: () => false,
+        getClient: () => ({ getOrigin: () => 'http://127.0.0.1:50000' }) as never,
+        getStatus: () => ({ phase }) as never,
+        on: (event, listener) => emitter.on(event, listener),
+        off: (event, listener) => emitter.off(event, listener),
+      },
+      readyWaitTimeoutMs: 5_000,
+    });
+
+    const pending = bridge.listStatus();
+    phase = DshHostPhase.Failed;
+    emitter.emit('phaseChange', DshHostPhase.Failed);
+
+    await expect(pending).rejects.toThrow(/not ready/);
+  });
+
+  test('waits for peer renewal without a phase change and sends each queued request only once', async () => {
+    const emitter = new EventEmitter();
+    let ready = false;
+    const post = vi.fn(async () => ({ status: 200, body: '{"ok":true,"result":{"delivered":true}}' }));
+    const bridge = new DshChannelsBridge({
+      hostManager: {
+        isReady: () => ready,
+        getStatus: () => ({ phase: DshHostPhase.Ready }) as never,
+        getClient: () => ({ postAuthenticatedRoute: post }) as never,
+        on: emitter.on.bind(emitter),
+        off: emitter.off.bind(emitter),
+      },
+    });
+    const send = bridge.callChannels(DshChannelsAction.Send, { text: 'next' });
+    await bridge.shutdown();
+    expect(post).not.toHaveBeenCalled();
+    expect(emitter.listenerCount('connectionChange')).toBe(1);
+    emitter.emit('connectionChange');
+    expect(post).not.toHaveBeenCalled();
+    ready = true;
+    emitter.emit('connectionChange');
+    emitter.emit('connectionChange');
+    await expect(send).resolves.toEqual({ delivered: true });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(emitter.listenerCount('phaseChange')).toBe(0);
+    expect(emitter.listenerCount('connectionChange')).toBe(0);
+  });
+
+  test('cleans up connection waits on cancellation, timeout and stop without making a request', async () => {
+    const emitter = new EventEmitter();
+    let phase: DshHostPhase = DshHostPhase.Ready;
+    const getClient = vi.fn(() => { throw new Error('unexpected request'); });
+    const bridge = new DshChannelsBridge({
+      hostManager: {
+        isReady: () => false,
+        getStatus: () => ({ phase }) as never,
+        getClient,
+        on: emitter.on.bind(emitter),
+        off: emitter.off.bind(emitter),
+      },
+      readyWaitTimeoutMs: 20,
+    });
+    const controller = new AbortController();
+    const cancelled = bridge.callChannels(DshChannelsAction.Send, {}, controller.signal);
+    controller.abort(new Error('cancelled'));
+    await expect(cancelled).rejects.toThrow('cancelled');
+    expect(emitter.eventNames()).toEqual([]);
+    await expect(bridge.listStatus()).rejects.toThrow(/not ready/);
+    expect(emitter.eventNames()).toEqual([]);
+    const stopped = bridge.listStatus();
+    phase = DshHostPhase.Stopped;
+    emitter.emit('phaseChange', phase);
+    await expect(stopped).rejects.toThrow(/not ready/);
+    expect(emitter.eventNames()).toEqual([]);
+    expect(getClient).not.toHaveBeenCalled();
+  });
+
+  test('delegates to client.postAuthenticatedRoute and supports graceful shutdown()', async () => {
+    const postAuthenticatedRoute = vi.fn(async (_route: string, body: string) => {
+      const parsed = JSON.parse(body) as { action: string };
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ ok: true, result: { action: parsed.action, disposed: true } }),
+      };
+    });
+    let ready = true;
+    const bridge = new DshChannelsBridge({
+      hostManager: {
+        isReady: () => ready,
+        getClient: () => ({
+          getOrigin: () => 'http://127.0.0.1:50000',
+          postAuthenticatedRoute,
+        }) as never,
+        getStatus: () => ({ phase: ready ? DshHostPhase.Ready : DshHostPhase.Starting }) as never,
+      },
+    });
+
+    await bridge.shutdown(500);
+    expect(postAuthenticatedRoute).toHaveBeenCalledWith(
+      DSH_CHANNELS_ROUTE_PATH,
+      JSON.stringify({ action: DshChannelsAction.Shutdown }),
+      expect.any(AbortSignal),
+    );
+
+    ready = false;
+    await bridge.shutdown(500);
+    expect(postAuthenticatedRoute).toHaveBeenCalledTimes(1);
   });
 });

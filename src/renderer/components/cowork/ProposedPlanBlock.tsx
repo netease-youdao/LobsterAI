@@ -27,6 +27,7 @@ interface ProposedPlanBlockProps {
   onAdjustPlan?: () => void;
   forceExpanded?: boolean;
   isStreaming?: boolean;
+  statusLabel?: string;
 }
 
 const ACTION_FEEDBACK_DURATION_MS = 1500;
@@ -55,6 +56,7 @@ const ProposedPlanBlockImpl: React.FC<ProposedPlanBlockProps> = ({
   onAdjustPlan,
   forceExpanded = false,
   isStreaming = false,
+  statusLabel,
 }) => {
   const [isExpanded, setIsExpanded] = useState(true);
   const [isDownloaded, setIsDownloaded] = useState(false);
@@ -168,6 +170,11 @@ const ProposedPlanBlockImpl: React.FC<ProposedPlanBlockProps> = ({
         <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
           <PlanModeIcon className="h-4 w-4 shrink-0 text-secondary" />
           <span className="truncate">{i18nService.t('coworkProposedPlanTitle')}</span>
+          {statusLabel && (
+            <span className="shrink-0 rounded-full bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-secondary">
+              {statusLabel}
+            </span>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
           <MessageActionButton

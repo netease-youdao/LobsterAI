@@ -18,11 +18,13 @@ import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGat
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
-import { isCloudSyncExcludedOwnershipSource, isCloudSyncExcludedSession, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
+import { isCloudSyncExcludedOwnershipSource, isCloudSyncExcludedSession, preserveImOrigins, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, initializeRemoteDeletionSync, isRemoteDeletionSettled, reconcileRemoteDeletionSync, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
+import { initializeDeliveryReceipts } from './remoteDeliveryLedger';
+import { matchesProjectedArtifact } from './remoteDeliveryOutcome';
 import { ensureRecentDesktopInputJobs } from './remoteDesktopInputJobs';
 import { samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { RemoteHistoryStore } from './remoteHistoryStore';
@@ -232,6 +234,48 @@ export class RemoteStore {
   private approvalProjectionSupported = false;
   private questionProjectionSupported = false;
   private inputProjectionSupported = false;
+  private permissionSupported = false;
+  private permissionDefault?: string;
+
+  get projectedPermissionDefault(): string | undefined {
+    return this.permissionSupported ? this.permissionDefault : undefined;
+  }
+
+  setPermissionProjectionSupported(enabled: boolean): void {
+    const key = `permissionProjectionMode:${this.projectionIdentity?.key || 'default'}`;
+    const previous = this.get<string>(key) || null;
+    const next = enabled ? this.permissionDefault ?? null : null;
+    this.permissionSupported = enabled;
+    if (previous !== next) {
+      this.transaction(() => {
+        const inherited = previous && next
+          ? this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=? AND permission_preset IS NULL') : null;
+        for (const { session_id } of this.projectionSessions()) {
+          if (inherited) {
+            if (inherited.get(session_id)) this.permissionChanged(session_id);
+          } else {
+            this.markProjectionDirty(session_id);
+            touchAvailabilityControl(this.db, session_id);
+          }
+        }
+        this.put(key, next);
+      });
+    }
+  }
+
+  setPermissionDefault(preset: string): void {
+    if (this.permissionDefault === preset) return;
+    this.permissionDefault = preset;
+    if (this.permissionSupported) {
+      this.setPermissionProjectionSupported(true);
+      // There may be no inherited sessions to dirty on a new desktop.
+      this.afterCommit(() => this.wake(true));
+    }
+  }
+
+  permissionChanged(sessionId: string): void {
+    this.bumpControl(sessionId);
+  }
   private replyModelLabelSupported = false;
   private modelPresetNames?: ReplyModelPresetNames;
   private fileProjectionSupported = false;
@@ -240,12 +284,12 @@ export class RemoteStore {
   private taskCreditsSourceVersion: string | undefined;
   private projectionIdentity: { key: string; environment: string; owner: RemoteOwner; deviceId: string } | null = null;
   private fileEnvironment: string | null = null;
-  private fileTerminalBoundary: ((sessionId: string, runId: string) => void) | null = null;
+  private fileTerminalBoundary: ((sessionId: string, runId: string, userStopped?: boolean) => void) | null = null;
   private artifactProjection: ((sessionId: string, messageId: string) => RemoteArtifactProjection[]) | null = null;
   private approvalLifecycle: { expire(now: number): void; close(sessionId: string, runId: string, status: string): void } | null = null;
   private advanceCheckpoint: (() => number) | null = null;
   private enabledOwner: RemoteOwner | null = null;
-  private wake: (urgent?: boolean) => void = () => undefined;
+  private wake: (urgent?: boolean, localId?: string) => void = () => undefined;
   private urgentReplyChange = false;
   private agentSummary: ((sessionId: string, owner: RemoteOwner) => RemoteAgentSummary | null) | null = null;
 
@@ -256,6 +300,7 @@ export class RemoteStore {
   private readonly getStmt: Database.Statement;
   private readonly hasStateKeyStmt: Database.Statement;
   private readonly ownerStmt: Database.Statement;
+  private readonly ownershipRecordStmt: Database.Statement;
   private readonly controlBindingStmt: Database.Statement;
   private readonly syncStmt: Database.Statement;
   private readonly isRunIsolatedStmt: Database.Statement;
@@ -307,6 +352,7 @@ export class RemoteStore {
     }
     initializeAvailabilitySource(db);
     initializeRemoteDeletionSync(db);
+    initializeDeliveryReceipts(db);
     // Upgrade old triggers before any local mutation; optional projections must never own core writes.
     db.transaction(() => {
       for (const table of ['cowork_sessions', 'cowork_messages']) {
@@ -364,10 +410,12 @@ export class RemoteStore {
     this.getStmt = db.prepare('SELECT value FROM remote_state WHERE key=?');
     this.hasStateKeyStmt = db.prepare('SELECT 1 FROM remote_state WHERE key=?');
     this.ownerStmt = db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'");
+    this.ownershipRecordStmt = db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?');
     this.controlBindingStmt = db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?');
     this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
     this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
     this.questionEvidence = new RemoteQuestionEvidence(this);
+    preserveImOrigins(db);
     try { prunePristineExcludedRemoteSyncRows(db); }
     catch (error) { console.warn('[RemoteSync] Pristine automation sync pruning deferred', error); }
     if (!options.deferSynchronization) {
@@ -523,6 +571,8 @@ export class RemoteStore {
     await this.projector?.settled();
   }
   configureDetachedProjection(work: ProjectionWork): void {
+    this.permissionSupported = !!work.permissionDefault;
+    this.permissionDefault = work.permissionDefault;
     this.modelPresetNames = work.modelPresetNames;
     this.replyModelLabelSupported = work.replyModelLabelSupported === true;
     this.taskCreditsProjectionSupported = work.taskCredits === true;
@@ -616,7 +666,7 @@ export class RemoteStore {
         const work: ProjectionWork = { annotationLanguage: getLanguage(), modelPresetNames: replyModelPresetNames(), questionEvidenceDigest: remoteQuestionEvidenceDigest(this.db), database: this.db.name, target: '', sessionId: id, owner: { ...this.enabledOwner },
           deviceId: this.projectionIdentity?.deviceId || sync.device_id, environment: this.fileEnvironment || this.projectionIdentity?.environment || null,
           agent: this.agentSummary?.(id, this.enabledOwner) || null, approval: this.approvalProjectionSupported, questions: this.questionProjectionSupported,
-          replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
+          permissionDefault: this.projectedPermissionDefault, replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
         this.projectionTargetContexts.set(work, stableJson(activeRemoteSyncTargetContext(this, work.owner)));
         this.projectionFaultEpochs.set(work, projectionFault(this.db, id)?.epoch ?? null);
         // Rotate after service: a continuously dirty old task must not monopolize
@@ -642,7 +692,7 @@ export class RemoteStore {
       && this.canProjectTask(work.sessionId) && !this.isSyncClosed(work.sessionId) && sameOwner(work.owner, this.enabledOwner) && sameOwner(this.owner(work.sessionId), work.owner)
       && (!work.annotationLanguage || work.annotationLanguage === getLanguage())
       && (!work.modelPresetNames || stableJson(work.modelPresetNames) === stableJson(replyModelPresetNames()))
-      && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
+      && work.permissionDefault === this.projectedPermissionDefault && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
       && (work.replyModelLabelSupported === true) === this.replyModelLabelSupported
       && (work.taskCredits === true) === this.taskCreditsProjectionSupported
       && work.files === this.fileProjectionSupported && work.reply === this.replyProjectionSupported && (work.deletions === true) === this.deletionProjectionSupported
@@ -703,8 +753,11 @@ export class RemoteStore {
       DO UPDATE SET revision=excluded.revision,record_json=excluded.record_json WHERE excluded.revision>=remote_object_state.revision`)
       .run(sessionId, row.object_key, row.revision, stableJson(record));
   }
-  setWake(listener: (urgent?: boolean) => void): void { this.wake = listener; }
-  setFileTerminalBoundary(listener: (sessionId: string, runId: string) => void): void { this.fileTerminalBoundary = listener; }
+  setWake(listener: (urgent?: boolean, localId?: string) => void): void { this.wake = listener; }
+  hintLiveSession(localId: string): void {
+    this.afterCommit(() => this.wake(false, localId));
+  }
+  setFileTerminalBoundary(listener: NonNullable<RemoteStore['fileTerminalBoundary']>): void { this.fileTerminalBoundary = listener; }
   setFileEnvironment(environment: string): void { this.fileEnvironment = environment; }
   setArtifactProjectionResolver(resolver: NonNullable<RemoteStore['artifactProjection']>): void { this.artifactProjection = resolver; }
   markFilesDirty(sessionId: string): void {
@@ -1228,8 +1281,7 @@ export class RemoteStore {
   }
   /** Absence is anonymous; quarantined rows must never be treated as anonymous. */
   ownershipRecord(sessionId: string): SessionOwnershipRecord | null {
-    return this.db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?')
-      .get(sessionId) as SessionOwnershipRecord | undefined ?? null;
+    return this.ownershipRecordStmt.get(sessionId) as SessionOwnershipRecord | undefined ?? null;
   }
   associateHistorical(sessionId: string, owner: RemoteOwner, associatedAt: number, source: string = OWNERSHIP_MANUAL_SOURCE): void {
     if (!this.db.inTransaction || this.depth === 0) throw new Error('Historical association requires a trusted session transaction');
@@ -1272,6 +1324,17 @@ export class RemoteStore {
     this.publicationOrigins.associate(RemotePublicationKind.Session, sessionId, owner, hasNoRemotePublicationAuthority(this.db, sessionId));
     this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
     this.markProjectionDirty(sessionId);
+  }
+  /** Restores a same-machine read-only history session back to confirmed local-only ownership for its original owner. */
+  restoreReadOnlyOwnership(sessionId: string, owner: RemoteOwner): void {
+    if (!this.db.inTransaction || this.depth === 0) throw new Error('Read-only history restore requires a trusted session transaction');
+    const updated = this.db.prepare(`
+      UPDATE cowork_session_ownership
+      SET ownership_status='confirmed'
+      WHERE session_id=? AND ownership_status=? AND owner_user_id=? AND owner_scope_key=?
+    `).run(sessionId, RemoteHistoryRestore.ReadOnly, owner.userId, owner.scopeKey);
+    if (updated.changes !== 1) throw new Error(t('coworkHistoryRecoveryChanged'));
+    this.signOwnership(sessionId, owner);
   }
   /** Read-only restore records may only disclose local history to their original account and space. */
   assertHistoryReader(sessionId: string, actor: RemoteOwner | null): boolean {
@@ -1534,6 +1597,7 @@ export class RemoteStore {
       if (target) this.put(`syncRunTarget:${runId}`, target.targetId);
       this.put(`runCommand:${sessionId}`, commandId);
       this.put(`runPublished:${runId}`, commandId === null);
+      this.hintLiveSession(sessionId);
       this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
     });
@@ -1688,17 +1752,24 @@ export class RemoteStore {
         finishedAt: terminal.has(status) ? iso(Date.now()) : null,
         error: error ? remoteError(47019, 'EXECUTION_FAILED', error) : null });
       if (terminal.has(status)) {
-        this.put(`terminalCleanup:${sessionId}:${previous.runId}`, { sessionId, runId: previous.runId, status });
-        this.afterCommit(() => this.fileTerminalBoundary?.(sessionId, previous.runId));
+        // Stop intents can be removed in this transaction. Keep the decision local to file delivery.
+        // Malformed optional evidence must never roll back the terminal transition.
+        const userStopped = status === RemoteRunStatus.Cancelled && (previous.status === RemoteRunStatus.Cancelling
+          || !!this.db.prepare(`SELECT 1 FROM remote_state WHERE key IN (?,?)
+            AND CASE WHEN json_valid(value) THEN json_extract(value,'$.runId') END=? LIMIT 1`)
+            .get(`desktopStop:${sessionId}`, `pendingRunStop:${sessionId}`, previous.runId));
+        this.put(`terminalCleanup:${sessionId}:${previous.runId}`, { sessionId, runId: previous.runId, status, userStopped });
+        this.afterCommit(() => this.fileTerminalBoundary?.(sessionId, previous.runId, userStopped));
       }
       this.put(`runHistory:${sessionId}:${previous.runId}`, this.run(sessionId));
+      this.hintLiveSession(sessionId);
       this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
     });
   }
   private terminalCleanupCursor?: string;
   private retryTerminalCleanup(): void {
-    const page = this.scanEntries<{ sessionId: string; runId: string; status: string; after?: string }>(
+    const page = this.scanEntries<{ sessionId: string; runId: string; status: string; userStopped?: boolean; after?: string }>(
       'terminalCleanup:', { after: this.terminalCleanupCursor, limit: 8 });
     this.terminalCleanupCursor = page.nextCursor || undefined;
     for (const row of page.rows) {
@@ -1706,7 +1777,7 @@ export class RemoteStore {
       const work = row.value;
       if (!work || typeof work.sessionId !== 'string' || typeof work.runId !== 'string' || !terminal.has(work.status)) continue;
       try {
-        this.fileTerminalBoundary?.(work.sessionId, work.runId);
+        this.fileTerminalBoundary?.(work.sessionId, work.runId, work.userStopped);
         this.approvalLifecycle?.close(work.sessionId, work.runId, work.status);
         const approvals = this.scanEntries<Record<string, any>>(`approval:${work.sessionId}:`, { after: work.after, limit: 50 });
         this.transaction(() => {
@@ -1980,6 +2051,7 @@ export class RemoteStore {
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,
       ...(taskUsage ? { taskUsage } : {}),
       ...(this.inputProjectionSupported ? { inputVersion: this.inputVersion(sessionId), inputModel: this.get(`inputModel:${sessionId}`) } : {}),
+      ...(this.projectedPermissionDefault ? { permissionPreset: s.permission_preset || this.projectedPermissionDefault } : {}),
       ...(this.agentSummary && this.owner(sessionId) ? { agent: this.agentSummary(sessionId, this.owner(sessionId)!) } : {}),
     });
     // A streaming write also bumps the session clock. Do not duplicate every
@@ -2074,7 +2146,7 @@ export class RemoteStore {
       }
       const remoteArtifacts = this.fileProjectionSupported ? this.artifactProjection?.(sessionId, m.id) || [] : [];
       for (const artifact of artifacts.filter(a => a.last_message_id === m.id && isConversationArtifactFileName(a.file_name)
-        && !remoteArtifacts.some(value => value.localArtifactId === a.id))) blocks.push({ type: 'artifact', artifactId: artifact.id,
+        && !matchesProjectedArtifact(remoteArtifacts, a))) blocks.push({ type: 'artifact', artifactId: artifact.id,
         name: String(artifact.file_name).split(/[\\/]/).pop()!.slice(0, 128),
         mimeType: ({ pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', csv: 'text/csv', html: 'text/html' } as Record<string, string>)[String(artifact.extension).replace(/^\./, '').toLowerCase()] || 'application/octet-stream',
         sizeBytes: Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0 ? String(artifact.size_bytes) : null,

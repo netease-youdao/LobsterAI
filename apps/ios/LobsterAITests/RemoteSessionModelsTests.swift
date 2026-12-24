@@ -1,7 +1,101 @@
 import AVFoundation
+import QuickLook
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testDesktopPermissionIsOptionalAndUnambiguous() {
+        for preset in RemotePermissionPreset.allCases {
+            XCTAssertEqual(RemotePermissionPreset.desktopDefault(["session.create", "permission.default.\(preset.rawValue)"]), preset)
+        }
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["session.create"]))
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["permission.default.unknown"]))
+        XCTAssertNil(RemotePermissionPreset.desktopDefault(["permission.default.read-only", "permission.default.danger-full-access"]))
+    }
+
+    func testPermissionReceiptWaitsForMatchingNewerSession() throws {
+        var session = try Self.snapshot().session
+        let command = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .workspaceWrite
+        XCTAssertFalse(command.isPermissionReflected(in: session))
+        session.permissionPreset = .readOnly
+        XCTAssertTrue(command.isPermissionReflected(in: session))
+        let sameVersion = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(sameVersion.isPermissionReflected(in: session))
+        let other = RemoteCommandRequest.setPermissionPreset(
+            deviceId: session.deviceId, sessionId: "another", controlVersion: "0",
+            preset: .readOnly, expiresAt: RemoteCommandDate.string(Date()))
+        XCTAssertFalse(other.isPermissionReflected(in: session))
+    }
+
+    func testPermissionPresetRoundTripAndCommand() throws {
+        var session = try Self.snapshot().session
+        XCTAssertNil(session.permissionPreset)
+        for preset in RemotePermissionPreset.allCases {
+            session.permissionPreset = preset
+            let data = try JSONEncoder().encode(session)
+            let decoded = try JSONDecoder().decode(RemoteSessionSummary.self, from: data)
+            XCTAssertEqual(session.merged(with: decoded).permissionPreset, preset)
+            let request = RemoteCommandRequest.setPermissionPreset(
+                deviceId: session.deviceId, sessionId: session.sessionId, controlVersion: session.controlVersion,
+                preset: preset, expiresAt: RemoteCommandDate.string(Date()))
+            let wire = try JSONEncoder().encode(request)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: wire), request)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            XCTAssertEqual(json["payload"] as? [String: String], ["permissionPreset": preset.rawValue])
+            XCTAssertEqual(json["type"] as? String, "set_permission_preset")
+        }
+    }
+
+    func testReadOnlyHistoryStaysOutsideSessionCatalogAndDeduplicatesPages() throws {
+        let data = Data("""
+        {"items":[{"id":"a","sourceId":"s","revision":"1","kind":"scheduled","status":"success",
+        "occurredAt":"2026-12-16T02:30:00.000Z","title":"Report","question":"","answer":"Result",
+        "partial":false,"deliveryFailed":true}],"nextCursor":"next"}
+        """.utf8)
+        let page = try JSONDecoder().decode(DesktopHistoryPage.self, from: data)
+        XCTAssertEqual(page.nextCursor, "next")
+        XCTAssertEqual(page.merged(with: page.items, kind: .scheduled).count, 1)
+        XCTAssertTrue(page.merged(with: [], kind: .im).isEmpty)
+        XCTAssertEqual(page.items.first?.answer, "Result")
+        XCTAssertEqual(page.items.first?.deliveryFailed, true)
+        XCTAssertThrowsError(try JSONDecoder().decode(RemoteSessionSummary.self, from: data))
+    }
+
+    func testScheduledQuestionsNeedOptInAndCannotPromoteIM() throws {
+        func decode(_ extra: String, kind: String = "scheduled") throws -> DesktopHistoryPage.Item {
+            let data = Data("""
+            {"id":"a","sourceId":"s","revision":"1","kind":"\(kind)","status":"success",
+            "occurredAt":"2026-12-16T02:30:00.000Z","title":"Report","question":"","answer":"Result",
+            "partial":false,"deliveryFailed":false\(extra)}
+            """.utf8)
+            return try JSONDecoder().decode(DesktopHistoryPage.Item.self, from: data)
+        }
+        let allowed = #","canFollowUp":true"#
+        XCTAssertFalse(try decode("").acceptsQuestion)
+        XCTAssertTrue(try decode(allowed).acceptsQuestion)
+        XCTAssertFalse(try decode(allowed, kind: "im").acceptsQuestion)
+        XCTAssertFalse(try decode(allowed, kind: "im").allowsIndependentTask)
+        let selected = #","canCreateTask":true"#
+        XCTAssertTrue(try decode(selected, kind: "im").allowsIndependentTask)
+        XCTAssertFalse(try decode(selected).allowsIndependentTask)
+        XCTAssertFalse(try decode(selected, kind: "im").acceptsQuestion)
+        let id = UUID().uuidString
+        let extra = allowed + ",\"sessionId\":\"\(id)\""
+        XCTAssertEqual(try decode(extra).linkedSession, id)
+        XCTAssertFalse(try decode(extra).acceptsQuestion)
+        XCTAssertNil(try decode(extra, kind: "im").linkedSession)
+        let saved = RunQuestionDraft("Explain this")
+        XCTAssertTrue(saved.valid)
+        XCTAssertNotEqual(saved.requestId, RunQuestionDraft(saved.text).requestId)
+        XCTAssertFalse(RunQuestionDraft("  ").valid)
+        XCTAssertFalse(RunQuestionDraft(String(repeating: "🙂", count: 2001)).valid)
+    }
+
     func testDesktopQuoteRequiresAnExplicitTextBlock() throws {
         for heading in ["引用原文", "Quoted text"] {
             for (id, type, expected) in [("text0", "text", false), ("quote_example", "text", true),
@@ -480,6 +574,23 @@ final class RemoteSessionModelsTests: XCTestCase {
         let layout = RemoteResponseLayout.processPresentation(in: [section], isInProgress: false, tools: [])
         XCTAssertTrue(layout.folded.isEmpty)
         XCTAssertEqual(layout.visible.count, 1)
+    }
+
+    func testToolPreviewsNeverSplitActivityOrBecomeTheAnswer() throws {
+        let items = try JSONDecoder().decode([RemoteMessageItem].self, from: Data("""
+        [
+          {"messageId":"read","ordinal":"1","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[{"type":"tool_input","toolCallId":"read"}],"contentState":"complete","preview":""},
+          {"messageId":"output","ordinal":"2","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[],"contentState":"desktop_only","preview":"<path>filler.txt</path>"},
+          {"messageId":"empty","ordinal":"3","revision":"1","role":"tool","status":"complete","createdAt":"","blocks":[],"contentState":"complete","preview":"raw output"},
+          {"messageId":"answer","ordinal":"4","revision":"1","role":"assistant","status":"complete","createdAt":"","blocks":[],"contentState":"desktop_only","preview":"Final answer"}
+        ]
+        """.utf8))
+        let sections = RemoteResponseLayout.sections(items)
+        XCTAssertEqual(sections.count, 2)
+        XCTAssertEqual(sections.first?.blocks.first?.messageId, "read")
+        let layout = RemoteResponseLayout.processPresentation(in: sections, isInProgress: false, tools: [])
+        XCTAssertEqual(layout.folded.count, 1)
+        XCTAssertEqual(layout.visible.compactMap { $0.message?.id }, ["answer"])
     }
 
     func testFailedTurnEndingAtToolFoldsPreviewAndCommentaryBeforeStatusNotice() throws {
@@ -2136,6 +2247,49 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(RemoteSessionMerge.approvals([finished], incoming: [pending], replacingPending: true), [finished])
     }
 
+    func testQuestionResponseRestrictionsAndRecovery() {
+        let deadline = Date(timeIntervalSince1970: 1_800_000_000)
+        func state(
+            secondsLeft: TimeInterval = 60, localOnly: Bool = false,
+            network: Bool = true, online: Bool = true, synced: Bool = true,
+            supported: Bool = true, pending: Bool = false, phase: RemoteApprovalResolutionPhase = .idle
+        ) -> RemoteQuestionResponseState {
+            let device = RemoteDesktopDevice(
+                deviceId: "desktop", name: "Desktop", hostName: nil, instanceLabel: "",
+                platform: "macos", appVersion: "1", metadataVersion: "1", protocolVersion: 1,
+                connectionStatus: online ? "online" : "offline", connectionBlockReason: nil,
+                lastSeenAt: nil, remoteEnabled: true, syncStatus: "synced",
+                capabilities: ["question_response_v1"],
+                grant: .init(grantId: "grant", status: "active", permissions: ["sessions:control"])
+            )
+            let question = RemoteQuestion(
+                questionId: "form", runId: "run", questionVersion: "2",
+                operationDigest: String(repeating: "a", count: 64), title: "", status: "pending",
+                expiresAt: RemoteCommandDate.string(deadline), remoteAllowed: !localOnly,
+                requiresLocalAction: localOnly, allowCancel: true,
+                questions: [.init(questionId: "q", header: "", question: "Notes?", options: [],
+                                  multiSelect: false, isOther: true, allowSkip: false)],
+                resolution: .init(phase: phase, source: nil, answeredAt: nil, answers: nil)
+            )
+            return .resolve(
+                question: question, now: deadline.addingTimeInterval(-secondsLeft), networkAvailable: network,
+                controlReady: synced, currentRunId: "run", device: device, serverSupportsAnswers: supported,
+                hasPendingAnswer: pending, isSubmittingCommand: false
+            )
+        }
+        XCTAssertEqual(state(secondsLeft: 0, localOnly: true), .expired)
+        XCTAssertEqual(state(secondsLeft: -1), .expired)
+        XCTAssertEqual(state(localOnly: true), .desktopOnly)
+        XCTAssertEqual(state(network: false, synced: false), .phoneOffline)
+        XCTAssertEqual(state(online: false), .desktopOffline)
+        XCTAssertEqual(state(synced: false), .syncing)
+        XCTAssertEqual(state(secondsLeft: 1), .ready)
+        XCTAssertEqual(state(supported: false), .unsupported)
+        XCTAssertEqual(state(pending: true), .verifying)
+        XCTAssertEqual(state(localOnly: true, phase: .unknown), .verifying)
+        XCTAssertEqual(state(phase: .submitting), .verifying)
+    }
+
     func testQuestionMergeNeverResurrectsTerminalState() throws {
         let terminal = try JSONDecoder().decode(RemoteQuestion.self, from: Data("""
         {"questionId":"form","runId":"run","questionVersion":"2","operationDigest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","title":"Choose","status":"answered","expiresAt":"2099-01-01T00:00:00Z","remoteAllowed":true,"requiresLocalAction":false,"allowCancel":true,"questions":[],"resolution":{"phase":"finished","source":"mobile","answeredAt":"2026-01-01T00:00:00Z","answers":{}}}
@@ -2766,6 +2920,31 @@ final class RemoteSessionModelsTests: XCTestCase {
               available: available, unavailableReason: nil,
               inputCapabilities: .init(text: true, image: true, toolCalling: true),
               thinking: .init(options: options, default: options.first))
+    }
+
+    func testModelSwitchConfirmationUsesCachedModelUntilNextTurn() {
+        var state = RemoteLocalModelChanges()
+        let fast = RemoteLocalModelChanges.Selection(modelRef: "fast", source: "subscription", name: "快速")
+        let flash = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "subscription", name: "DeepSeek-Flash")
+        let custom = RemoteLocalModelChanges.Selection(modelRef: "flash", source: "custom", name: "DeepSeek-Flash")
+        func cached(_ current: RemoteLocalModelChanges.Selection, _ next: RemoteLocalModelChanges.Selection,
+                    user: String? = "u1", earlier: Bool = false) -> RemoteLocalModelChanges.Selection? {
+            state.cachedModelRequiringConfirmation(previous: current, next: next, latestUserID: user, hasEarlierMessages: earlier)
+        }
+
+        XCTAssertNil(cached(fast, flash, user: nil))
+        XCTAssertEqual(cached(fast, flash, user: nil, earlier: true), fast)
+        XCTAssertNil(cached(fast, fast))
+        XCTAssertEqual(cached(fast, flash), fast)
+        XCTAssertTrue(state.notices.isEmpty)
+
+        _ = state.record(previous: fast, next: flash, afterOrdinal: "1", latestUserID: "u1")
+        XCTAssertNil(cached(flash, fast))
+        XCTAssertNil(cached(flash, flash))
+        XCTAssertEqual(cached(flash, custom), fast)
+        XCTAssertEqual(cached(flash, fast, user: "u2"), flash)
+        state.seal()
+        XCTAssertEqual(cached(flash, fast), flash)
     }
 
     func testLocalModelChangesMergeUntilNextMessageAndCancelWhenReverted() {
@@ -3519,6 +3698,14 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(run?.status, "queued")
     }
 
+    func testExpiredQuestionCanStopOnlyItsActiveTurn() {
+        XCTAssertTrue(RemoteRunControlResolver.canRequestStop(status: "waiting_local", hasExpiredQuestion: true))
+        XCTAssertFalse(RemoteRunControlResolver.canRequestStop(status: "waiting_local"))
+        for status in ["cancelling", "cancelled", "succeeded", "failed", "interrupted"] {
+            XCTAssertFalse(RemoteRunControlResolver.canRequestStop(status: status, hasExpiredQuestion: true))
+        }
+    }
+
     func testUnconfirmedStopCanBeRetriedOnlyAfterPriorSubmissionSettles() {
         XCTAssertTrue(RemoteRunControlResolver.canRequestStop(status: "reconciling"))
         XCTAssertFalse(RemoteRunControlResolver.stopBlocksRetry(commandStatus: .applied, runStatus: "reconciling"))
@@ -3720,6 +3907,49 @@ final class RemoteSessionModelsTests: XCTestCase {
                 run: terminal, messages: [.message(old), .message(user), .message(reply)]
             ), 6)
         }
+    }
+
+    func testInputVersionRefreshWithoutMessageOrControlChanges() throws {
+        let initial = try Self.snapshot().session
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(initial)) as? [String: Any])
+        func summary(_ input: String, control: String = "1", device: String = "d1") throws -> RemoteSessionSummary {
+            fields["inputVersion"] = input
+            fields["controlVersion"] = control
+            fields["deviceId"] = device
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        var cache = RemoteSessionCache(
+            session: initial, messages: [], tools: [], approvals: [], messageTombstones: [:],
+            messagesBeforeCursor: nil, toolsNextCursor: nil, approvalsNextCursor: nil,
+            lastAppliedSeq: initial.latestSeq, cacheGeneration: 1
+        )
+        XCTAssertTrue(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("1"), of: cache))
+        cache.session = try summary("9")
+        XCTAssertTrue(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("10"), of: cache))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("09"), of: cache))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("10", device: "d2"), of: cache))
+
+        let conflict = RemoteInputVersionConflict(sessionId: "s1", deviceId: "d1", inputVersion: "9", controlVersion: "1")
+        XCTAssertFalse(conflict.resolved(by: cache.session))
+        XCTAssertFalse(conflict.resolved(by: try summary("10", device: "d2")))
+        XCTAssertFalse(conflict.resolved(by: try summary("10", control: "0")))
+        XCTAssertFalse(conflict.resolved(by: try summary("8", control: "2")))
+        XCTAssertFalse(conflict.resolved(by: try summary("invalid", control: "2")))
+        XCTAssertTrue(conflict.resolved(by: try summary("10")))
+        XCTAssertTrue(conflict.resolved(by: try summary("9", control: "2")))
+    }
+
+    func testInputVersionRecoveryLimitsStaleReadsAndAllowsManualRetry() {
+        var conflict = RemoteInputVersionConflict(sessionId: "s1", deviceId: "d1", inputVersion: "1", controlVersion: "1")
+        for delay: TimeInterval in [1, 3, 6, 10] {
+            XCTAssertEqual(conflict.nextRetryDelay(), delay)
+            XCTAssertFalse(conflict.needsManualRetry)
+        }
+        XCTAssertNil(conflict.nextRetryDelay())
+        XCTAssertTrue(conflict.needsManualRetry)
+        conflict.restart()
+        XCTAssertFalse(conflict.needsManualRetry)
+        XCTAssertEqual(conflict.nextRetryDelay(), 1)
     }
 
     func testDetailRecoveryDetectsControlCompletionWithoutMessageSequenceChange() throws {
@@ -3944,6 +4174,41 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertFalse(allowed(approval: submitting))
         let missing = try Self.approval(resolution: nil)
         XCTAssertFalse(allowed(approval: missing))
+    }
+
+    func testWorkspaceTempWritePreviewAllowsOnlyDesktopAuthorizedDecisions() throws {
+        let target = #"C:\Users\demo\project\.dsh-temp\pomodoro-qa\cdp-smoke.cjs"#
+        let preview = String(repeating: "// timer smoke test\n", count: 180)
+            + "…（共 12000 字符，完整内容请在电脑查看）"
+        let summary = "仅本次允许放宽沙箱限制，创建或覆盖以下文件。\n\(target)\n\n\(preview)"
+        let idle = try Self.approval(
+            resolution: #"{"phase":"idle","source":null,"confirmedDecision":null,"confirmedAt":null}"#
+        )
+        let now = try XCTUnwrap(RemoteCommandDate.date("2026-09-17T06:00:00.000Z"))
+        func canRespond(remote: Bool = true, local: Bool = false, truncated: Bool = false) -> Bool {
+            let approval = RemoteApproval(
+                approvalId: idle.approvalId, runId: idle.runId, approvalVersion: idle.approvalVersion,
+                title: "确认写入文件", summary: summary, operationDigest: idle.operationDigest,
+                remoteAllowed: remote, requiresLocalAction: local, expiresAt: idle.expiresAt,
+                status: idle.status, resolvedAt: nil, summaryTruncated: truncated, resolution: idle.resolution
+            )
+            if remote && !local && !truncated {
+                let card = RemoteApprovalPresentation.build(approval: approval)
+                XCTAssertTrue(card.isSandboxEscalation)
+                XCTAssertEqual(card.metadataItems.first?.value, target)
+                XCTAssertEqual(card.command, preview)
+            }
+            return RemoteApprovalControlPolicy.canRespond(
+                to: approval, serverCapabilities: ["approval_dual_control_v1"],
+                desktopCapabilities: ["approval_dual_control_v1", "approval.respond"],
+                sessionControlEnabled: true, remoteApprovalEnabled: true, deviceReadyForControl: true,
+                currentRunId: idle.runId, hasPendingLocalCommand: false, now: now
+            )
+        }
+        XCTAssertTrue(canRespond())
+        XCTAssertFalse(canRespond(remote: false))
+        XCTAssertFalse(canRespond(local: true))
+        XCTAssertFalse(canRespond(truncated: true))
     }
 
     func testPendingApprovalHidesOnceOwningRunEndsOrIsReplaced() throws {
@@ -5725,6 +5990,43 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
     }
 
+    @MainActor
+    func testQuickLookUsesArtifactTitle() {
+        let url = URL(fileURLWithPath: "/tmp/content.pptx")
+        let title = "AI发展：三次跃迁与下一个十年.pptx"
+        let source = RemoteQuickLookPreview(url: url, title: title).makeCoordinator()
+        let item = source.previewController(QLPreviewController(), previewItemAt: 0)
+        XCTAssertEqual(item.previewItemURL, url)
+        XCTAssertEqual(item.previewItemTitle ?? nil, title)
+    }
+
+    func testPPTXPreviewRequiresMatchingLocalPresentation() {
+        let url = URL(fileURLWithPath: "/tmp/content.PPTX")
+        XCTAssertTrue(PPTXPreview.supports(url, fileExtension: "pptx"))
+        XCTAssertFalse(PPTXPreview.supports(URL(string: "https://example.org/content.pptx")!, fileExtension: "pptx"))
+        for ext in ["ppt", "docx", "xlsx", "csv", "pdf", "key"] {
+            let other = URL(fileURLWithPath: "/tmp/content.\(ext)")
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: ext))
+            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: "pptx"))
+            XCTAssertFalse(PPTXPreview.supports(url, fileExtension: ext))
+        }
+    }
+
+    @MainActor
+    func testPPTXPreviewOnlyServesBundledReaderAndSelectedDeck() throws {
+        let deck = URL(fileURLWithPath: "/tmp/content.pptx")
+        let reader = PPTXPreview.Coordinator(url: deck) { XCTFail("Unexpected failure") }
+        let root = PPTXPreview.Coordinator.entry.deletingLastPathComponent()
+        XCTAssertEqual(reader.resource(for: root.appendingPathComponent("deck.pptx"))?.file, deck)
+        for name in ["index.html", "viewer.js", "pptx-renderer.min.js"] {
+            let resource = try XCTUnwrap(reader.resource(for: root.appendingPathComponent(name)))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: resource.file.path))
+        }
+        XCTAssertNil(reader.resource(for: root.appendingPathComponent("another.pptx")))
+        XCTAssertNil(reader.resource(for: deck))
+        XCTAssertNil(reader.resource(for: URL(string: "https://preview/deck.pptx")!))
+    }
+
     func testSpreadsheetPreviewOnlyUsesMatchingLocalRepresentations() {
         typealias Format = SpreadsheetPreview.Format
         let file = URL(fileURLWithPath: "/tmp/content.XLSX")
@@ -6027,6 +6329,28 @@ final class RemoteSessionModelsTests: XCTestCase {
         {"blockId":"b3","type":"artifact","artifactId":"local-1","name":"report.pdf","availability":"desktop_only","reason":"UPLOAD_PENDING"}
         """.utf8))
         XCTAssertTrue(ready.canPromotePlaceholder(uploadPendingPlaceholder, inMessageIDs: ["m1"]))
+
+        func cards(_ blocks: [RemoteContentBlock], messageIDs: Set<String> = ["m1", "m2"]) -> [RemoteContentBlock] {
+            RemoteConversationArtifacts.cards(blocks, sessionId: "s1", messageIDs: messageIDs, manifests: [ready])
+        }
+        let published = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b4","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"latest","artifactVersion":"1"}
+        """.utf8))
+        let other = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b5","type":"artifact","artifactId":"srv-2","name":"report.pdf","availability":"ready"}
+        """.utf8))
+        let pinned = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b6","type":"artifact","artifactId":"srv-1","name":"report.pdf","availability":"ready",
+         "referenceMode":"pinned","artifactVersion":"2"}
+        """.utf8))
+        XCTAssertEqual(cards([placeholder, published]), [published])
+        XCTAssertEqual(cards([published, placeholder]), [published])
+        XCTAssertEqual(cards([placeholder, other, published]), [published, other])
+        XCTAssertEqual(cards([placeholder]), [placeholder])
+        XCTAssertEqual(cards([placeholder, pinned]), [placeholder, pinned])
+        XCTAssertEqual(cards([failedPlaceholder, published]), [failedPlaceholder, published])
+        XCTAssertEqual(cards([placeholder, published], messageIDs: ["m0"]), [placeholder, published])
 
         // Case-insensitive upload/sync pending reason normalization.
         XCTAssertEqual(

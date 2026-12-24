@@ -4,7 +4,7 @@ import type { ElectronOptions } from 'vite-plugin-electron';
 
 import { RemoteWorkerFile } from './src/main/remote/remoteWorkerPath';
 
-const nativeExternals = ['better-sqlite3', 'electron', ...builtinModules, ...builtinModules.map(name => `node:${name}`)];
+const nativeExternals = ['better-sqlite3', 'electron', 'koffi', ...builtinModules, ...builtinModules.map(name => `node:${name}`)];
 
 /** Separate Rollup entry points: workers must never load the application main bundle. */
 export function remoteWorkerBuilds(outDir = path.resolve(__dirname, 'dist-electron')): ElectronOptions[] {

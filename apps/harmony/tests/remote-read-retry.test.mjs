@@ -5,6 +5,7 @@ import {stripTypeScriptTypes} from 'node:module';
 import {runInNewContext} from 'node:vm';
 import {setImmediate} from 'node:timers/promises';
 import * as history from '../entry/src/main/ets/model/RemoteHistory.ts';
+import {personalProfilePath,teamProfilePath} from '../entry/src/main/ets/model/Workspace.ts';
 import {SnapshotRateLimit,SnapshotReadRetry} from '../entry/src/main/ets/model/RemoteReadRetry.ts';
 import {CloudTaskDetail} from '../entry/src/main/ets/model/CloudTasks.ts';
 
@@ -21,7 +22,7 @@ test('desktop snapshot and read-view both propagate 429 and respect the later se
   const remote=source('model/RemoteJsonRequest').replace(/^import .*?;$/gm,'');
   const js=stripTypeScriptTypes((remote+file.slice(file.indexOf('interface HistoryError'))).replaceAll('export ','')+'\nreadDesktopHistory');
   const paths=[];let destroyed=0;
-  const read=runInNewContext(js,{...history,SnapshotRateLimit,feedbackDiagnostics:{record(){}},http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp:()=>({
+  const read=runInNewContext(js,{...history,personalProfilePath,teamProfilePath,SnapshotRateLimit,feedbackDiagnostics:{record(){}},http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp:()=>({
     request:async path=>{
       paths.push(path);
       return {responseCode:429,result:JSON.stringify({code:47011,data:{retryAfterMs:5500,reasonDetail:'请稍后'}}),
@@ -177,7 +178,7 @@ test('expired desktop cursors recover via one fresh snapshot and never cross a r
   const js=stripTypeScriptTypes((remote+file.slice(file.indexOf('interface HistoryError'))).replaceAll('export ','')+'\nreadDesktopHistory');
   for(const code of [47008,47015]){
     const paths=[];
-    const read=runInNewContext(js,{...history,SnapshotRateLimit,feedbackDiagnostics:{record(){}},retireChangedTarget:()=>{},
+    const read=runInNewContext(js,{...history,personalProfilePath,teamProfilePath,SnapshotRateLimit,feedbackDiagnostics:{record(){}},retireChangedTarget:()=>{},
       http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp:()=>({destroy(){},request:async path=>{
         paths.push(path);
         return {responseCode:409,result:JSON.stringify({code})};
@@ -289,4 +290,46 @@ test('only confirmed outgoing tasks use bounded background retries for temporary
     await other.restoreHistory('a');
     assert.equal(other.snapshotError,'稍后重试');
   }
+});
+
+const activityPage = (id,before)=>({...snapshot,before,messages:[
+  {messageId:id,role:'assistant',runId:'r',blocks:[{type:'thinking',text:id}]}
+]});
+
+test('opening a long activity turn loads preceding pages only up to its user message',async()=>{
+  const {view,reads,tick}=desktop(activityPage('last','p2'),activityPage('middle','p1'),
+    {...snapshot,before:'previous-turn',messages:[{role:'user',messageId:'question',runId:'r'}]});
+  view.pickerOnline=true;
+  await view.restoreHistory('a');
+  await tick(1000);
+  assert.deepEqual(reads.map(r=>r.before),['','p2','p1']);
+  assert.deepEqual(Array.from(view.current().messages,m=>m.messageId),['question','middle','last']);
+  assert.equal(view.beforeMessage,'previous-turn');
+  assert.equal(view.readingMessages,false);
+});
+
+test('automatic history stops at run boundaries, references, duplicate messages and switched sessions',async()=>{
+  for(const older of [{messageId:'other',role:'assistant',runId:'old'},
+    {messageId:'ref',type:'reference',revision:'1'}, {messageId:'last',role:'assistant'}]){
+    const {view,reads,tick}=desktop(activityPage('last','p2'),{...snapshot,before:'p1',messages:[older]});
+    view.pickerOnline=true;
+    await view.restoreHistory('a');
+    await tick(1000);
+    assert.deepEqual(reads.map(r=>r.before),['','p2']);
+  }
+  const {view,reads,tick}=desktop(activityPage('last','p2'));
+  view.pickerOnline=true;
+  await view.restoreHistory('a');
+  view.currentId='b';
+  await tick(1000);
+  assert.equal(reads.length,1);
+});
+
+test('automatic cursor recovery refreshes once without a pagination loop',async()=>{
+  const page=activityPage('last','p2');
+  const {view,reads,tick}=desktop(page,activityPage('middle','p2'),page);
+  view.pickerOnline=true;
+  await view.restoreHistory('a');
+  await tick(1000);
+  assert.deepEqual(reads.map(r=>r.before),['','p2','']);
 });

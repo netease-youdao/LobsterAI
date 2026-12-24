@@ -14,6 +14,46 @@ final class RemoteCommandServiceTests: XCTestCase {
         super.tearDown()
     }
 
+    func testInitialPermissionOmittedByDefaultAndPreservedOnRetry() throws {
+        let expiry = RemoteCommandDate.string(Date().addingTimeInterval(30))
+        for var request in [
+            RemoteCommandRequest.createSession(deviceId: "desktop", text: "test", expiresAt: expiry),
+            RemoteCommandRequest.preparedCreateSession(deviceId: "desktop", preparationId: "prep", inputDigest: "hash", expiresAt: expiry)
+        ] {
+            let original = try JSONEncoder().encode(request)
+            XCTAssertFalse(String(decoding: original, as: UTF8.self).contains("initialPermissionPreset"))
+            request.initialPermissionPreset = .readOnly
+            let encoded = try JSONEncoder().encode(request)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: encoded), request)
+        }
+    }
+
+    func testPermissionChangePostsSessionOnlyAndAcceptsRunlessReceipt() throws {
+        let request = RemoteCommandRequest.setPermissionPreset(deviceId: "desktop", sessionId: "session",
+            controlVersion: "7", preset: .readOnly, expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(30)))
+        let applied = expectation(description: "session permission applied")
+        RemoteURLProtocolStub.install { incoming in
+            XCTAssertEqual(incoming.url?.path, "/api/remote/v1/commands")
+            XCTAssertEqual(incoming.httpMethod, "POST")
+            let body = try RemoteURLProtocolStub.bodyData(for: incoming)
+            XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: body), request)
+            var receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: self.appliedResponse(request)) as? [String: Any])
+            var data = try XCTUnwrap(receipt["data"] as? [String: Any])
+            data["runId"] = NSNull()
+            data["result"] = ["outcome": "permission_applied"]
+            receipt["data"] = data
+            return .init(statusCode: 200, data: try JSONSerialization.data(withJSONObject: receipt))
+        }
+        let service = makeService()
+        service.submit(request, maxTextBytes: 100, scope: scope,
+                       user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice) { result in
+            XCTAssertEqual(try? result.get().status, .applied)
+            XCTAssertNil(try? result.get().runId)
+            applied.fulfill()
+        }
+        wait(for: [applied], timeout: 4)
+    }
+
     func testEarlyStopKeepsSameRequestAndRecoveryJoinsSubmission() throws {
         let request = cancelRequest()
         let firstPost = expectation(description: "first POST started")

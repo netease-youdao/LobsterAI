@@ -143,3 +143,13 @@ test('registration recovery requires a current explicit account epoch and forwar
   await configureRemoteSettings({ reregister: true, expectedAccountEpoch: f.epoch() }, f.deps);
   expect(f.configureRemote).toHaveBeenCalledWith(expect.objectContaining({ reregister: true, retry: undefined }));
 });
+
+test('identity reset requires an explicit epoch and rejects combined setting mutations', async () => {
+  const f = fixture();
+  await expect(configureRemoteSettings({ resetIdentity: true }, f.deps)).rejects.toThrow('Invalid identity reset request');
+  await expect(configureRemoteSettings({ resetIdentity: true, enabled: true, expectedAccountEpoch: f.epoch() }, f.deps))
+    .rejects.toThrow('Invalid identity reset request');
+  expect(f.configureRemote).not.toHaveBeenCalled();
+  await configureRemoteSettings({ resetIdentity: true, expectedAccountEpoch: f.epoch() }, f.deps);
+  expect(f.configureRemote).toHaveBeenCalledWith(expect.objectContaining({ resetIdentity: true, retry: undefined }));
+});

@@ -11,13 +11,14 @@ import ComposeIcon from '../icons/ComposeIcon';
 import DefaultAgentIcon from '../icons/DefaultAgentIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
-import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskRow from './AgentTaskRow';
 import { createSessionBatchKey } from './batchSelection';
+import { AgentSidebarItemKind } from './constants';
 import ExpandAgentTasksRow from './ExpandAgentTasksRow';
 import ExpertUpdateBadge from './ExpertUpdateBadge';
+import { SidebarRunningIcon } from './SidebarRunningIcon';
 import type { AgentSidebarAgentNode, AgentSidebarAgentSummary, AgentSidebarTaskNode } from './types';
 
 interface AgentTreeNodeProps {
@@ -42,6 +43,7 @@ interface AgentTreeNodeProps {
   onRenameTask: (task: AgentSidebarTaskNode, title: string) => Promise<void>;
   onToggleSelection: (selectionKey: string, agentId: string) => void;
   onEnterBatchMode: (task: AgentSidebarTaskNode) => void;
+  onOpenDelegatedSource?: (task: AgentSidebarTaskNode) => void;
   onSidebarAction?: (actionType: string, params?: {
     agentType?: 'main' | 'custom';
     hasActiveSubagent?: boolean;
@@ -109,6 +111,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   onRenameTask,
   onToggleSelection,
   onEnterBatchMode,
+  onOpenDelegatedSource,
   onSidebarAction,
   getTaskActionParams,
 }) => {
@@ -128,8 +131,8 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   const rowButton = useRef<HTMLButtonElement>(null);
   const hasVisibleTasks = agent.tasks.length > 0;
   const visibleItems = agent.tasks.map((task) => ({
-    kind: 'session' as const,
-    id: `session:${task.id}`,
+    kind: task.itemKind ?? AgentSidebarItemKind.Session,
+    id: `${task.itemKind === AgentSidebarItemKind.DelegatedRun ? 'delegated' : 'session'}:${task.id}`,
     task,
   }));
   const isHighlighted = isCurrentAgent;
@@ -406,7 +409,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               title={runningLabel}
               aria-label={runningLabel}
             >
-              <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+              <SidebarRunningIcon />
             </span>
           )}
 
@@ -539,6 +542,9 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                   onRename={(title) => onRenameTask(item.task, title)}
                   onToggleSelection={() => onToggleSelection(createSessionBatchKey(item.task.id), item.task.agentId)}
                   onEnterBatchMode={() => onEnterBatchMode(item.task)}
+                  onOpenDelegatedSource={item.task.itemKind === AgentSidebarItemKind.DelegatedRun
+                    ? () => onOpenDelegatedSource?.(item.task)
+                    : undefined}
                   onSidebarAction={onSidebarAction}
                   analyticsParams={getTaskActionParams?.(item.task)}
                 />

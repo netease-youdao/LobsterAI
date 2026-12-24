@@ -113,6 +113,14 @@ export const DefaultAgentProfile = {
   Name: 'LobsterAI',
 } as const;
 
+export const isDefaultAgentProfileName = (agent: { id: string; name?: string }): boolean => {
+  if (agent.id.trim() !== AgentId.Main) return false;
+  const normalizedName = agent.name?.trim() ?? '';
+  return !normalizedName
+    || normalizedName.toLowerCase() === LegacyAgentName.Main
+    || normalizedName === DefaultAgentProfile.Name;
+};
+
 export const AgentOwnerKind = {
   Default: 'default',
   Owned: 'owned',

@@ -56,6 +56,25 @@ async function publish(file: string, bytes: Uint8Array) {
 }
 
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+/** Only for a photo explicitly marked for cropping. Keep the original asset for all other pages. */
+export async function backdrop(image: Illustration): Promise<Illustration> {
+  const width = 1600, height = 900;
+  const shade = Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="shadow">
+      <stop stop-color="#091320" stop-opacity=".88"/>
+      <stop offset=".5" stop-color="#091320" stop-opacity=".66"/>
+      <stop offset=".9" stop-color="#091320" stop-opacity=".04"/>
+    </linearGradient></defs><rect width="100%" height="100%" fill="url(#shadow)"/></svg>`);
+  const sharp: (bytes: Buffer) => {
+    resize(width: number, height: number, options: { fit: 'cover' }): {
+      composite(layers: { input: Buffer }[]): { png(): { toBuffer(): Promise<Buffer> } };
+    };
+  } = require('sharp');
+  const png = await sharp(image.png).resize(width, height, { fit: 'cover' }).composite([{ input: shade }]).png().toBuffer();
+  return { ...image, width, height, png };
+}
+
 interface Pipeline {
   clone(): Pipeline;
   rotate(): Pipeline;
@@ -72,7 +91,14 @@ export async function loadIllustration(file: string): Promise<Illustration> {
   return normalizeIllustration(await readFileBounded(file, 20 * 1024 * 1024));
 }
 
-export async function normalizeIllustration(bytes: Buffer): Promise<Illustration> {
+export const imageBudget = 48 * 1024 * 1024;
+
+// Estimate a square RGB image plus some encoding overhead. Enforce the actual byte limit after decoding.
+export function galleryEdge(count: number) {
+  return Math.min(1920, Math.floor(Math.sqrt(imageBudget / (3.2 * Math.max(1, count)))));
+}
+
+export async function normalizeIllustration(bytes: Buffer, maxWidth = 1920): Promise<Illustration> {
   if (bytes.length > 20 * 1024 * 1024) throw new Error('Image is too large.');
   if (!bytes.subarray(0, PNG.length).equals(PNG) && !bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) {
     throw new Error('Expected a local PNG or JPEG.');
@@ -81,7 +107,7 @@ export async function normalizeIllustration(bytes: Buffer): Promise<Illustration
   const original = sharp(bytes, { limitInputPixels: 40_000_000 }).rotate();
   const sample = await original.clone().resize({ width: 24, height: 24, fit: 'inside', withoutEnlargement: true })
     .toColourspace('srgb').removeAlpha().raw().toBuffer();
-  const { data, info } = await original.resize({ width: 1920, height: 1600, fit: 'inside', withoutEnlargement: true })
+  const { data, info } = await original.resize({ width: maxWidth, height: Math.min(maxWidth, 1600), fit: 'inside', withoutEnlargement: true })
     .png().toBuffer({ resolveWithObject: true });
   return { png: data, width: info.width, height: info.height, hue: subjectHue(sample) };
 }

@@ -30,6 +30,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
 import {
+  DSH_HOST_PID_FILENAME,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
@@ -51,6 +52,7 @@ import {
   OpenClawEnginePhase,
   OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
+import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
@@ -59,6 +61,7 @@ import {
   DshChannelsBridge,
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
+import type { ResolveActiveImScheduleDelivery } from '../../im/imScheduledDelivery';
 import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import { listEnrichedPlugins } from '../../ipcHandlers/dshHost/handlers';
 import {
@@ -91,6 +94,10 @@ import {
   type LobsterSchedulerRunResult,
 } from '../../scheduledTask/lobsterScheduler';
 import {
+  cleanupScheduledTaskStorage,
+  ScheduledTaskCleanupMode,
+} from '../../scheduledTask/scheduledTaskStorage';
+import {
   DshExternalSessionSync,
   type DshExternalSyncCoworkStorePort,
 } from '../agentEngine/dshExternalSessionSync';
@@ -116,18 +123,26 @@ import {
   writeDshCleanShutdownMarker,
 } from '../dshOrphanReaper';
 import { resolveDshBundledGitBinDir } from '../dshRuntime';
+import type { LobsterHostIpcServer } from '../hostIpcServer';
 import {
   detectLoopbackBlock,
+  isSocketBufferError,
   type LoopbackBlockCheck,
   LoopbackSelfTestOutcome,
+  SOCKET_BUFFER_ERROR,
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
+import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { createConfigBatch } from './dshConfigRetry';
+import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
+import { DshDelegatedRunPromoter } from './dshDelegatedRunPromoter';
 import {
   type ApprovalAllowRulePort,
   type HostToolProvider,
   wireDshHostBridge,
 } from './dshHostBridgeWiring';
 import {
+  type DshBridgeDeliveryWitnessHandler,
   type DshBridgeWebSearchHandler,
   type DshChildEnvAdditions,
   type DshHostAgentSpec,
@@ -200,6 +215,9 @@ export interface DshBootstrapSyncInput {
 export type DshInitialConfigSyncFn = () => Promise<{ success?: boolean } | boolean | void>;
 
 export interface DshBootstrapSyncOptions {
+  reason?: string;
+  /** Prevent replay after quitting or an account transition. */
+  isCurrent?: () => boolean;
   /**
    * Startup fast path: await only turn-critical in-memory syncs and local MCP
    * registration, then run remote SSE MCP handshakes, OAuth MCP token refresh,
@@ -221,6 +239,7 @@ export interface DshBootstrapStartOptions {
 
 export interface DshBootstrapOptions {
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
+  resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
@@ -232,10 +251,12 @@ export interface DshBootstrapOptions {
     hasStoredMessage?: CoworkStore['hasStoredMessage'];
     suppressLegacyDshReimport?: CoworkStore['suppressLegacyDshReimport'];
     getMaxMessageTimestamp?: CoworkStore['getMaxMessageTimestamp'];
+    getAgent?: CoworkStore['getAgent'];
     listAgents?: CoworkStore['listAgents'];
     forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
     getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
+    evictLocalSessions?: CoworkStore['evictLocalSessions'];
   };
   reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
@@ -258,6 +279,7 @@ export interface DshBootstrapOptions {
   allowRules?: ApprovalAllowRulePort;
   toolProviders?: HostToolProvider[];
   webSearchHandler?: DshBridgeWebSearchHandler;
+  deliveryWitnessHandler?: DshBridgeDeliveryWitnessHandler;
   instanceId?: string;
   ecosystemWindowTitle?: string;
   mcpOAuthFetcher?: McpOAuthFetch;
@@ -275,6 +297,7 @@ export interface DshBootstrapOptions {
   runtimePaths?: {
     runtimeDir: string;
     hostBundleDir: string;
+    recoveryBundleDir?: string;
     channelsBundleDir: string | null;
   };
   /** Optional Node/Electron executable override (useful in tests). */
@@ -287,6 +310,8 @@ export interface DshBootstrapOptions {
   platform?: NodeJS.Platform;
   /** Optional loopback firewall block detector override (useful in tests). */
   detectLoopbackBlock?: () => Promise<LoopbackBlockCheck>;
+  /** Shared main-process IPC server (Named Pipe / UDS) for `/dsh-bridge/*`. */
+  hostIpcServer?: LobsterHostIpcServer;
   attachmentStageService?: CoworkAttachmentStageService;
 }
 
@@ -407,6 +432,7 @@ export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCo
         phase: OpenClawEnginePhase.Error,
         version,
         ...recovery,
+        ...(hostStatus.startupErrorCode ? { errorCode: hostStatus.startupErrorCode } : {}),
         message: hostStatus.lastError ?? 'DeepSeek Harness host failed to start',
       };
     case DshHostPhase.Stopped:
@@ -575,6 +601,8 @@ export class DshBootstrap {
   readonly localDshBindingStore: LocalDshSessionBindingStore;
   readonly externalSessionSync: DshExternalSessionSync | null;
   readonly subagentSessions: DshSubagentSessions;
+  readonly delegatedMemoryRecorder: DshDelegatedMemoryRecorder;
+  readonly delegatedRunPromoter: DshDelegatedRunPromoter;
   readonly sideChatStore: CoworkSideChatStore;
   readonly sideChatManager: DshSideChatManager;
   readonly scheduler: LobsterScheduler;
@@ -600,12 +628,16 @@ export class DshBootstrap {
   private initialSyncPromise: Promise<boolean> | null = null;
   private lastInitialConfigSyncFn: DshInitialConfigSyncFn | null = null;
   private lifecycleGeneration = 0;
+  private configRevision = 0;
   private startupBlockStatus: DshCompatEngineStatus | null = null;
   private mcpNamesById = new Map<string, string>();
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
   private readonly mcpOAuthRefreshScheduler: McpOAuthRefreshScheduler;
+  private retentionStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  private retentionIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private readonly cleanShutdownMarkerPath: string;
+  private readonly hostPidFilePath: string;
   private initialShellPathProbe: Promise<string | null> | null = null;
 
   constructor(options: DshBootstrapOptions) {
@@ -638,10 +670,16 @@ export class DshBootstrap {
       },
     });
     this.defaultPermissionPreset = resolveInitialDshPermissionPreset(options.db, this.kvStorage);
+    options.coworkStore.remote?.setPermissionDefault?.(this.defaultPermissionPreset);
     this.cleanShutdownMarkerPath = path.join(
       options.userDataDir,
       DSH_PROFILE_DIR_NAME,
       DSH_CLEAN_SHUTDOWN_MARKER_FILENAME,
+    );
+    this.hostPidFilePath = path.join(
+      options.userDataDir,
+      DSH_PROFILE_DIR_NAME,
+      DSH_HOST_PID_FILENAME,
     );
 
     if (process.platform !== 'win32' && app.isPackaged) {
@@ -695,6 +733,7 @@ export class DshBootstrap {
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
       hostBundleDir: this.hostBundleDir,
+      recoveryBundleDir: bundled.recoveryBundleDir,
       channelsBundleDir: this.channelsBundleDir,
       skillsDir: options.skillsDir,
       emailConfigDir: options.emailConfigDir,
@@ -705,17 +744,76 @@ export class DshBootstrap {
       skipElectronRunAsNode: options.skipElectronRunAsNode,
       bootTimeoutMs: options.bootTimeoutMs,
       nodeToolchainSource: () => this.resolveNodeToolchain(),
+      hostIpcServer: options.hostIpcServer,
     });
     if (options.webSearchHandler) {
       this.hostManager.setWebSearchHandler(options.webSearchHandler);
+    }
+    if (options.deliveryWitnessHandler) {
+      this.hostManager.setDeliveryWitnessHandler(options.deliveryWitnessHandler);
     }
 
     this.channelsBridge = new DshChannelsBridge({
       hostManager: this.hostManager,
     });
 
-    this.subagentSessions = new DshSubagentSessions(options.db, this.hostManager,
-      id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? []);
+    this.subagentSessions = new DshSubagentSessions(
+      options.db,
+      this.hostManager,
+      id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? [],
+      {
+        onSubagentsChanged: (payload) => {
+          this.broadcastSubagentsChanged(payload);
+        },
+        onDelegatedRunCompleted: ({ parentSessionId, runId }) => {
+          void this.delegatedMemoryRecorder.recordIfEligible(parentSessionId, runId);
+        },
+      },
+    );
+    this.delegatedMemoryRecorder = new DshDelegatedMemoryRecorder({
+      memoryService: this.memoryService,
+      isMemoryEnabled: () => options.getMemoryEnabled?.() ?? true,
+      getAgentName: (agentId) => (
+        options.coworkStore.getAgent?.(agentId)?.name
+        ?? options.coworkStore.listAgents?.().find(agent => agent.id === agentId)?.name
+        ?? agentId
+      ),
+      getRunWithParent: (runId) => this.subagentSessions.getSubagentRunWithParent(runId),
+      getSubTaskHistory: (parentSessionId, runId) => this.subagentSessions.getSubTaskHistory(parentSessionId, runId),
+      markDailyMemoryRecorded: (runId) => this.subagentSessions.markDailyMemoryRecorded(runId),
+    });
+    this.delegatedRunPromoter = new DshDelegatedRunPromoter({
+      coworkStore: {
+        getSession: (id, limit) => options.coworkStore.getSession(id, limit) as CoworkSession | null | undefined,
+        getAgent: (agentId) => (
+          options.coworkStore.getAgent?.(agentId)
+          ?? options.coworkStore.listAgents?.().find(agent => agent.id === agentId)
+          ?? null
+        ),
+        createSession: (...args) => {
+          if (!options.coworkStore.createSession) {
+            throw new Error('Session creation is not supported by the current store');
+          }
+          return options.coworkStore.createSession(...args);
+        },
+        addMessage: (sessionId, message, timestamp) => options.coworkStore.addMessage(sessionId, message, timestamp),
+        updateSession: (sessionId, updates) => options.coworkStore.updateSession(sessionId, updates),
+      },
+      subagentSessions: this.subagentSessions,
+      hostManager: this.hostManager,
+      beginPendingDshBinding: (sourceDshSessionId) => (
+        this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+      ),
+      recordLocalBinding: (coworkSessionId, dshSessionId) => {
+        this.externalSessionSync?.recordLocalBinding(coworkSessionId, dshSessionId);
+      },
+      syncSessionTitleToDsh: (coworkSessionId, title) => {
+        this.syncSessionTitleToDsh(coworkSessionId, title);
+      },
+      onSessionsChanged: (sessionIds) => {
+        this.broadcastSessionsChanged(sessionIds);
+      },
+    });
     this.hostManager.setRemoteToolGuard((sessionId, requestId, agentId, nativeId) => {
       const child = nativeId ? this.subagentSessions.getRemoteBinding(nativeId) : undefined;
       if (child && (child.targetAgentId !== agentId || child.remoteRequestId !== requestId || child.rootCoworkSessionId !== sessionId)) {
@@ -796,6 +894,7 @@ export class DshBootstrap {
       onPermissionPresetChanged: async (preset, coworkSessionId) => {
         if (!coworkSessionId) {
           this.defaultPermissionPreset = preset;
+          options.coworkStore.remote?.setPermissionDefault?.(preset);
           this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, preset);
         }
       },
@@ -955,6 +1054,9 @@ export class DshBootstrap {
     this.scheduler.on('runUpdate', (event: ScheduledTaskRunEvent) => {
       this.broadcastScheduledTaskEvent(ScheduledTaskIpc.RunUpdate, event);
     });
+    this.scheduler.on('refresh', () => {
+      this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
+    });
 
     this.bridgeWiring = wireDshHostBridge({
       hostManager: this.hostManager,
@@ -965,6 +1067,7 @@ export class DshBootstrap {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
       resolvePopoScheduleGroup: options.resolvePopoScheduleGroup,
+      resolveActiveImScheduleDelivery: options.resolveActiveImScheduleDelivery,
       allowRules: combinedAllowRules,
       toolProviders: options.toolProviders,
     });
@@ -1008,6 +1111,7 @@ export class DshBootstrap {
       const trimmed = entry.text.trim();
       if (!trimmed) return;
       if (entry.stream === 'stderr') {
+        if (isSocketBufferError(trimmed)) void logSocketPressure(this.hostManager.getStatus().pid);
         const level = /^\[dsh-logger\]\[(info|warn|error)\]\[/.exec(trimmed)?.[1] as 'info' | 'warn' | 'error' | undefined;
         if (level) console[level](trimmed);
         else console.warn(`[DSH:stderr] ${trimmed}`);
@@ -1029,34 +1133,66 @@ export class DshBootstrap {
         message: 'Synchronizing DeepSeek Harness configuration...',
       };
     }
+    // A healthy host can still have no providers. Callers joining a bootstrap
+    // use the returned phase to decide whether they may dispatch a turn.
+    if (mapped.phase === OpenClawEnginePhase.Running && this.lastInitialConfigSyncFn && !this.initialConfigSynced) {
+      const pending = this.initialSyncPromise !== null || !this.started;
+      return {
+        ...mapped,
+        phase: pending ? OpenClawEnginePhase.Starting : OpenClawEnginePhase.Error,
+        message: t(pending ? 'coworkErrorEngineNotReady' : 'dshInitialConfigFailed'),
+        canRetry: !pending,
+      };
+    }
     return mapped;
   }
 
   private async checkWindowsLoopbackBeforeStart(): Promise<DshCompatEngineStatus | null> {
+    const generation = this.lifecycleGeneration;
     const platform = this.options.platform ?? process.platform;
     if (platform !== 'win32') {
       return null;
     }
     const detector = this.options.detectLoopbackBlock ?? detectLoopbackBlock;
-    const loopback = await detector();
-    if (loopback.last.outcome === LoopbackSelfTestOutcome.Inconclusive) {
+    let loopback = await detector();
+    if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+    // On a cold launch the usual orphan cleanup runs after this check, and
+    // Quick Repair bypasses that startup path entirely.
+    if (loopback.last.code === SOCKET_BUFFER_ERROR) {
+      const { phase, pid } = this.hostManager.getStatus();
+      if (pid === null && (phase === DshHostPhase.Stopped || phase === DshHostPhase.Failed)) {
+        const reaped = await reapOrphanedDshRuntimes({
+          platform, executablePath: this.executablePath, runtimeDir: this.runtimeDir,
+          pidFilePath: this.hostPidFilePath,
+        }).catch((): number => 0);
+        if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+        loopback = await detector();
+        if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+        console.warn('[DshBootstrap] Retested socket availability after cleanup', {
+          reaped, outcome: loopback.last.outcome, code: loopback.last.code,
+        });
+      }
+    }
+    const exhausted = loopback.last.code === SOCKET_BUFFER_ERROR;
+    if (exhausted) void logSocketPressure();
+    if (!exhausted && loopback.last.outcome === LoopbackSelfTestOutcome.Inconclusive) {
       console.warn(
         `[DshBootstrap] loopback self-test inconclusive (${loopback.last.code ?? 'UNKNOWN'}) in ${loopback.last.elapsedMs}ms; continuing DSH start`,
       );
       return null;
     }
-    if (!loopback.blocked) {
+    if (!exhausted && !loopback.blocked) {
       return null;
     }
     const code = loopback.last.code ?? 'ETIMEDOUT';
     console.error(
-      `[DshBootstrap] loopback self-test blocked across ${loopback.attempts} attempts (${code}, ${loopback.last.elapsedMs}ms); pausing DSH start`,
+      `[DshBootstrap] loopback self-test failed after ${loopback.attempts} attempts (${code}, ${loopback.last.elapsedMs}ms); pausing DSH start`,
     );
     const version = this.hostManager.getStatus().runtimeVersion ?? '';
     const status: DshCompatEngineStatus = {
       phase: OpenClawEnginePhase.Error,
       version,
-      errorCode: OpenClawEngineErrorCode.LoopbackBlocked,
+      errorCode: exhausted ? OpenClawEngineErrorCode.NetworkResourcesUnavailable : OpenClawEngineErrorCode.LoopbackBlocked,
       message: t('openClawLoopbackBlocked', { code }),
       canRetry: true,
     };
@@ -1150,6 +1286,7 @@ export class DshBootstrap {
     // (home / new-session composer). Per-session switches stay isolated to that session.
     if (!normalizedSessionId) {
       this.defaultPermissionPreset = validated;
+      this.options.coworkStore.remote?.setPermissionDefault?.(validated);
       this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, validated);
     }
     await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
@@ -1207,6 +1344,23 @@ export class DshBootstrap {
       if (win.isDestroyed()) continue;
       try {
         win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds });
+      } catch {
+        // ignore destroyed windows
+      }
+    }
+  }
+
+  private broadcastSubagentsChanged(payload: {
+    parentSessionId: string;
+    agentIds: string[];
+    runId?: string;
+    status?: string;
+  }): void {
+    if (typeof BrowserWindow?.getAllWindows !== 'function') return;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      try {
+        win.webContents.send(CoworkIpcChannel.SubagentsChanged, payload);
       } catch {
         // ignore destroyed windows
       }
@@ -1419,14 +1573,19 @@ export class DshBootstrap {
     if (this.started) {
       if (!this.hostManager.isReady()) await this.hostManager.start();
       if (options?.syncInitialConfig && !this.initialConfigSynced) {
-        await this.runInitialConfigSync(options.syncInitialConfig);
+        this.lastInitialConfigSyncFn = options.syncInitialConfig;
+        if (await this.runInitialConfigSync(options.syncInitialConfig) && this.isReadyForTurns()) {
+          this.scheduler.start();
+        }
+        this.emitStatusChange();
       }
       return this.getEngineStatus();
     }
 
     if (this.startPromise) {
       await this.startPromise;
-      if (options?.syncInitialConfig && !this.initialConfigSynced && this.hostManager.isReady()) {
+      if (options?.syncInitialConfig && !this.lastInitialConfigSyncFn && !this.initialConfigSynced && this.hostManager.isReady()) {
+        this.lastInitialConfigSyncFn = options.syncInitialConfig;
         await this.runInitialConfigSync(options.syncInitialConfig);
       }
       return this.getEngineStatus();
@@ -1525,11 +1684,14 @@ export class DshBootstrap {
         }),
         reapOrphanedDshRuntimes({
           executablePath: this.executablePath,
+          runtimeDir: this.runtimeDir,
           cleanShutdownMarkerPath: this.cleanShutdownMarkerPath,
+          pidFilePath: this.hostPidFilePath,
         }).catch((): number => 0),
         this.initialShellPathProbe?.catch((): string | null => null) ?? Promise.resolve(null),
       ]);
       this.initialShellPathProbe = null;
+      if (isSuperseded()) return this.getEngineStatus();
       if (typeof clearDshCleanShutdownMarker === 'function') {
         clearDshCleanShutdownMarker(this.cleanShutdownMarkerPath);
       }
@@ -1544,6 +1706,7 @@ export class DshBootstrap {
         await this.hostManager.start();
       }
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1582,6 +1745,7 @@ export class DshBootstrap {
       });
 
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
@@ -1591,15 +1755,17 @@ export class DshBootstrap {
       }
 
       if (isSuperseded()) {
+        await this.shutdownChannelsGracefully();
         await this.hostManager.stop().catch((): void => undefined);
         return this.getEngineStatus();
       }
 
-      this.scheduler.start();
+      if (!options?.syncInitialConfig || this.initialConfigSynced) this.scheduler.start();
       this.started = true;
       this.startingInProgress = false;
       this.emitStatusChange();
       this.scheduleOneShotLegacySessionBackfill(startGeneration);
+      this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
       this.startingInProgress = false;
@@ -1623,8 +1789,11 @@ export class DshBootstrap {
     if (!options.force && this.initialSyncPromise) {
       return this.initialSyncPromise;
     }
+    if (options.force) this.initialConfigSynced = false;
+    const generation = this.lifecycleGeneration;
     const run = (async (): Promise<boolean> => {
       const outcome = await syncFn();
+      if (generation !== this.lifecycleGeneration) return false;
       const ok = outcome === undefined
         ? true
         : typeof outcome === 'boolean'
@@ -1667,10 +1836,17 @@ export class DshBootstrap {
       if (desktopBusy() || generation !== this.lifecycleGeneration || this.isBootstrapInProgress() || manager.isStopping()) return busy();
       // A plain retry from a plugin failure or a busy reader must not reset
       // files that may have changed while the notice was on screen.
-      const repairProfile = !isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig;
+      const networkFailure = this.getEngineStatus().errorCode === OpenClawEngineErrorCode.NetworkResourcesUnavailable;
+      const repairProfile = !networkFailure &&
+        (!isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig);
+      console.log('[DshBootstrap] Quick Repair starting', { phase, profileRecovery, repairProfile });
       const status = await this.restart({ repairProfile });
+      if (generation !== this.lifecycleGeneration) return busy();
+      const configFailed = manager.isReady() && Boolean(this.lastInitialConfigSyncFn) && !this.initialConfigSynced;
+      if (configFailed) console.warn('[DshBootstrap] Quick Repair restarted the Host but configuration sync failed');
       return {
-        success: status.phase === OpenClawEnginePhase.Running && !isAutomaticBaseMode(status.profileRecovery),
+        success: status.phase === OpenClawEnginePhase.Running && !configFailed && !isAutomaticBaseMode(status.profileRecovery),
+        ...(configFailed ? { failedStage: OpenClawRepairStage.Configuration } : {}),
         status,
         ...(status.profileRecovery === DshProfileRecoveryState.Restored || status.profileRecovery === DshProfileRecoveryState.Defaults
           ? { backupPath: profileRecoveryDirectory(manager.getStatus().profileDir) } : {}),
@@ -1678,7 +1854,8 @@ export class DshBootstrap {
     });
   }
 
-  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean }): Promise<DshCompatEngineStatus> {
+  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean; beforeStop?: () => Promise<() => Promise<void>> }): Promise<DshCompatEngineStatus> {
+    const generation = this.lifecycleGeneration;
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
     }
@@ -1689,22 +1866,31 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
-      await this.hostManager.restart({ repairProfile: options?.repairProfile });
+      // A stalled service may not answer a graceful channel RPC. Validate
+      // the confirmed task set immediately before retiring this exact Host.
+      if (!options?.beforeStop) await this.shutdownChannelsGracefully();
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+      await this.hostManager.restart({ repairProfile: options?.repairProfile, ...(options?.beforeStop ? { beforeStop: options.beforeStop } : {}) });
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
       });
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       const syncFn = options?.syncInitialConfig
         ?? (!this.initialConfigSynced ? this.lastInitialConfigSyncFn : null);
       if (syncFn) {
         await this.runInitialConfigSync(syncFn, { force: Boolean(options?.syncInitialConfig) });
       }
-      this.scheduler.start();
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+      if (!syncFn || this.initialConfigSynced) this.scheduler.start();
       this.started = true;
       this.startingInProgress = false;
       this.emitStatusChange();
-      this.scheduleOneShotLegacySessionBackfill(this.lifecycleGeneration);
+      this.scheduleOneShotLegacySessionBackfill(generation);
+      this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       this.startingInProgress = false;
       this.emitStatusChange();
       throw error;
@@ -1718,6 +1904,55 @@ export class DshBootstrap {
    * `bridgeWiring` and `memoryService` alive so a subsequent `start()` cleanly
    * resumes after re-authentication.
    */
+  private startScheduledTaskRetentionSweep(): void {
+    if (this.retentionStartupTimer || this.retentionIntervalTimer) return;
+    const runSweep = () => {
+      if (!this.started || this.scheduler.hasRunningTasks() || this.options.db.inTransaction) return;
+      const evict = this.options.coworkStore.evictLocalSessions;
+      if (!evict) return;
+      try {
+        const result = cleanupScheduledTaskStorage(this.options.db, {
+          mode: ScheduledTaskCleanupMode.Automatic,
+          ownership: this.options.coworkStore,
+          evictSessions: evict,
+          hasRunningTasks: () => this.scheduler.hasRunningTasks(),
+        });
+        if (result.deletedExpiredOneShotTasks > 0 || result.prunedRuns > 0 || result.prunedNotices > 0) {
+          this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
+        }
+      } catch (error) {
+        console.warn('[DshBootstrap] Scheduled task retention sweep failed:', error);
+      }
+    };
+    this.retentionStartupTimer = setTimeout(() => {
+      this.retentionStartupTimer = null;
+      runSweep();
+    }, 60_000);
+    this.retentionStartupTimer.unref?.();
+    this.retentionIntervalTimer = setInterval(runSweep, 24 * 60 * 60 * 1000);
+    this.retentionIntervalTimer.unref?.();
+  }
+
+  private stopScheduledTaskRetentionSweep(): void {
+    if (this.retentionStartupTimer) {
+      clearTimeout(this.retentionStartupTimer);
+      this.retentionStartupTimer = null;
+    }
+    if (this.retentionIntervalTimer) {
+      clearInterval(this.retentionIntervalTimer);
+      this.retentionIntervalTimer = null;
+    }
+  }
+
+  private async shutdownChannelsGracefully(): Promise<void> {
+    if (!this.channelsBundleDir || !this.hostManager.isReady()) return;
+    try {
+      await this.channelsBridge.shutdown(2_000);
+    } catch (error) {
+      console.warn('[DshBootstrap] Graceful IM channels shutdown failed:', error);
+    }
+  }
+
   async suspend(): Promise<void> {
     this.lifecycleGeneration += 1;
     this.started = false;
@@ -1726,12 +1961,14 @@ export class DshBootstrap {
     this.initialConfigSynced = false;
     this.initialSyncPromise = null;
     this.mcpOAuthRefreshScheduler.stop();
+    this.stopScheduledTaskRetentionSweep();
     this.scheduler.stop();
     this.closeEcosystemWindow();
     this.externalSessionSync?.detachClient();
     this.runtimeAdapter.stopAllSessions();
     try {
       await this.runtimeAdapter.waitForPendingStops(1_500);
+      await this.shutdownChannelsGracefully();
       await this.hostManager.stop();
       if (typeof writeDshCleanShutdownMarker === 'function') {
         writeDshCleanShutdownMarker(this.cleanShutdownMarkerPath, this.executablePath);
@@ -1749,6 +1986,7 @@ export class DshBootstrap {
     this.initialConfigSynced = false;
     this.initialSyncPromise = null;
     this.mcpOAuthRefreshScheduler.stop();
+    this.stopScheduledTaskRetentionSweep();
     this.scheduler.stop();
     this.closeEcosystemWindow();
     this.externalSessionSync?.dispose();
@@ -1758,6 +1996,7 @@ export class DshBootstrap {
     } catch {
       // Best-effort bounded grace window before tearing down host and bridge.
     }
+    await this.shutdownChannelsGracefully();
     this.bridgeWiring.dispose();
     try {
       await this.hostManager.stop();
@@ -1783,8 +2022,22 @@ export class DshBootstrap {
     mcpServerConnected?: boolean;
     error?: string;
   }> {
+    const generation = this.lifecycleGeneration;
+    const revision = ++this.configRevision;
+    const reason = options.reason && /^[a-z0-9:_-]{1,80}$/i.test(options.reason) ? options.reason : 'unspecified';
     try {
       const deferExternalSync = options.deferExternalSync === true;
+      const manager = this.hostManager;
+      const owner = manager.isReady() ? manager.getClient() : null;
+      const batch = createConfigBatch(() =>
+        owner && revision === this.configRevision && generation === this.lifecycleGeneration
+          && options.isCurrent?.() !== false && !manager.isStopping() && manager.isReady()
+          && manager.getClient() === owner ? owner : null, reason, deferExternalSync);
+      const completed = () => {
+        if (batch.retries) {
+          console.info(`[DshBootstrap] Configuration recovered (reason=${reason} retries=${batch.retries})`);
+        }
+      };
       const providersPayload = buildDshProvidersPayload({
         providers: input.providers,
         modelAuthProxyUrl: input.modelAuthProxyUrl,
@@ -1794,25 +2047,24 @@ export class DshBootstrap {
 
       this.lastMcpServerRecords = input.mcpServers;
 
-      const coreSyncTasks: Array<Promise<unknown>> = [
-        this.hostManager.syncProviders(providersPayload),
-        this.hostManager.syncSkillsPolicy(input.skillsPolicy),
-      ];
-      if (typeof input.memoryEnabled === 'boolean') {
-        coreSyncTasks.push(this.hostManager.syncMemoryPolicy({ enabled: input.memoryEnabled }));
+      batch.add(() => manager.syncProviders(providersPayload));
+      batch.add(() => manager.syncSkillsPolicy(input.skillsPolicy));
+      const { memoryEnabled, webAccessPolicy, agents } = input;
+      if (typeof memoryEnabled === 'boolean') {
+        batch.add(() => manager.syncMemoryPolicy({ enabled: memoryEnabled }));
       }
-      if (input.webAccessPolicy) {
-        coreSyncTasks.push(this.hostManager.syncWebAccessPolicy(input.webAccessPolicy));
+      if (webAccessPolicy) {
+        batch.add(() => manager.syncWebAccessPolicy(webAccessPolicy));
       }
       if (!options.skipHostToolsSync) {
-        coreSyncTasks.push(this.bridgeWiring.syncDynamicHostTools());
+        batch.add(() => this.bridgeWiring.syncDynamicHostTools());
       }
-      if (input.agents) {
-        const workspaceDirectories = [...new Set(input.agents.map(
+      if (agents) {
+        const workspaceDirectories = [...new Set(agents.map(
           agent => agent.workingDirectory || this.options.getDefaultCwd(agent.id),
         ))];
         const knownSessions = this.listActiveDshSessionsForWorkspaceSync();
-        coreSyncTasks.push(this.hostManager.syncAgents(input.agents, workspaceDirectories, knownSessions));
+        batch.add(() => manager.syncAgents(agents, workspaceDirectories, knownSessions));
       }
 
       let needsReauthIds: string[] = [];
@@ -1827,8 +2079,8 @@ export class DshBootstrap {
           this.mcpOAuthManager,
         );
         this.mcpNamesById = namesById;
-        coreSyncTasks.push(
-          this.hostManager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
+        batch.add(() =>
+          manager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
             if (mcpSyncResult && typeof mcpSyncResult === 'object') {
               if (mcpSyncResult.available === false) {
                 console.warn('[DshBootstrap] syncMcpServers reported mcpManager unavailable');
@@ -1841,8 +2093,9 @@ export class DshBootstrap {
           }),
         );
 
-        await Promise.all(coreSyncTasks);
+        await batch.wait();
 
+        if (generation !== this.lifecycleGeneration) return { success: false, changed: false, needsReauthMcpIds: [] };
         if (this.hostManager.isReady()) {
           this.initialConfigSynced = true;
         }
@@ -1865,6 +2118,7 @@ export class DshBootstrap {
           }
         }
 
+        completed();
         return { success: true, changed: true, needsReauthMcpIds: [] };
       }
 
@@ -1878,8 +2132,8 @@ export class DshBootstrap {
         ? mcpSpecResult.namesById.get(options.waitForMcpServerId)
         : undefined;
       let mcpServerConnected = false;
-      coreSyncTasks.push(
-        this.hostManager.syncMcpServers(
+      batch.add(() =>
+        manager.syncMcpServers(
           mcpSpecResult.servers,
           waitForServerName ? { waitForServerName } : undefined,
         ).then((mcpSyncResult) => {
@@ -1896,18 +2150,20 @@ export class DshBootstrap {
         }),
       );
 
-      await Promise.all(coreSyncTasks);
+      await batch.wait();
 
+      if (generation !== this.lifecycleGeneration) return { success: false, changed: false, needsReauthMcpIds: [] };
       this.mcpOAuthRefreshScheduler.updateTrackedServers(
         input.mcpServers.filter((s) => s.enabled && s.oauthEnabled).map((s) => s.id),
         needsReauthIds,
       );
       this.notifyNeedsReauthMcpIds(needsReauthIds, 'syncAllConfig');
 
-      if (input.imInstances) {
-        if (this.hostManager.isReady() && this.channelsBundleDir) {
-          const synced = await this.channelsBridge.syncInstances(input.imInstances);
-          this.lastImInstances = input.imInstances
+      const { imInstances } = input;
+      if (imInstances && manager.isReady() && this.channelsBundleDir) {
+        batch.add(async () => {
+          const synced = await this.channelsBridge.syncInstances(imInstances);
+          this.lastImInstances = imInstances
             .filter((entry) => !synced.skippedRetiredPlatforms.includes(entry.platform))
             .map((entry) => ({
               platform: entry.platform as DshChannelInstanceConfig['platform'],
@@ -1917,10 +2173,12 @@ export class DshBootstrap {
               cwd: entry.cwd,
               config: entry.config ?? {},
             }));
-        }
+        });
+        await batch.wait();
       }
 
-      if (this.hostManager.isReady()) {
+      completed();
+      if (generation === this.lifecycleGeneration && this.hostManager.isReady()) {
         this.initialConfigSynced = true;
       }
 
@@ -1932,8 +2190,10 @@ export class DshBootstrap {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error('[DshBootstrap] syncAllConfig failed:', message);
-      return { success: false, changed: false, needsReauthMcpIds: [], error: message };
+      console.error('[DshBootstrap] syncAllConfig failed:', message, `(reason=${reason})`);
+      return {
+        success: false, changed: false, needsReauthMcpIds: [], error: message,
+      };
     }
   }
 
@@ -1958,6 +2218,7 @@ export class DshBootstrap {
       await this.initialSyncPromise;
     }
     signal.throwIfAborted();
+    if (this.lastInitialConfigSyncFn && !this.isReadyForTurns()) throw new Error(t('dshInitialConfigFailed'));
 
     return executeDshScheduledTask(
       {

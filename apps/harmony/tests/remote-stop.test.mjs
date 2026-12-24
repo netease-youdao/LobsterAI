@@ -7,6 +7,10 @@ const receipt={commandId:'c',sessionId:'s/1',runId:'r',status:'accepted',statusV
 const caps={capabilities:['history_independent_cancel_v1'],serverTime:'2026-12-09T05:00:00Z'};
 test('stop requires the selected online device, active control permission and an eligible run',()=>{
   assert.ok(canStop(t,d));
+  const waiting={...t,status:'waiting_local'};
+  assert.equal(canStop(waiting,d),false);
+  assert.equal(canStop(waiting,d,'other'),false);
+  assert.equal(canStop(waiting,d,t.run),true);
   for(const status of ['starting','cancelling','succeeded','waiting_user'])assert.ok(!canStop({...t,status},d));
   for(const device of [{...d,grant:{status:'active',permissions:['sessions:read']}},{...d,deviceId:'other'},{...d,connectionStatus:'offline'}])assert.ok(!canStop(t,device));
 });

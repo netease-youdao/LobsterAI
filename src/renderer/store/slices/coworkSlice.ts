@@ -39,10 +39,12 @@ import {
   type CoworkContextUsage,
   type CoworkMessage,
   type CoworkPermissionRequest,
+  type CoworkPlanState,
   type CoworkSession,
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
   type CoworkSessionSummary,
+  type SubagentSessionSummary,
 } from '../../types/cowork';
 import type { MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import { resetAccountSessionData } from '../accountSessionBoundary';
@@ -88,6 +90,8 @@ interface CoworkState {
   hasMoreSessions: boolean;
   currentSessionId: string | null;
   currentSession: CoworkSession | null;
+  /** Currently inspected cross-agent delegated run in full-width read-only/Lazy-Fork mode. */
+  activeDelegatedRun: SubagentSessionSummary | null;
   /** Target session selected during cross-agent navigation, used only to stabilize presentation. */
   sessionNavigationTargetId: string | null;
   draftPrompts: Record<string, string>;
@@ -109,6 +113,7 @@ interface CoworkState {
   draftInheritedSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
   draftCollaborationModes: Record<string, CoworkCollaborationModeType>;
+  sessionPlanStates: Record<string, CoworkPlanState>;
   /** Keyed by sessionId, stores the latest proposed plan confirmation UI state. */
   planConfirmations: Record<string, PlanConfirmationStatus>;
   /** Keyed by sessionId, stores ephemeral BTW side-chat windows and messages. */
@@ -117,7 +122,7 @@ interface CoworkState {
   steerDrafts: Record<string, string>;
   /** Keyed by sessionId, stores follow-up inputs queued while a turn is active. */
   pendingSteers: Record<string, CoworkPendingSteer[]>;
-  stopRequests: Record<string, { id: number; phase: CoworkStopPhase }>;
+  stopRequests: Record<string, { id: number; phase: CoworkStopPhase; runId?: string; failed?: boolean }>;
   /** Keyed by sessionId, stores steer requests rejected by the runtime. */
   rejectedSteers: Record<string, CoworkPendingSteer[]>;
   /** Sessions with any unread background activity. */
@@ -180,6 +185,7 @@ const initialState: CoworkState = {
   hasMoreSessions: false,
   currentSessionId: null,
   currentSession: null,
+  activeDelegatedRun: null,
   sessionNavigationTargetId: null,
   draftPrompts: {},
   draftAttachments: {},
@@ -190,6 +196,7 @@ const initialState: CoworkState = {
   draftExampleConnectorIds: {},
   draftInheritedSkillIds: {},
   draftCollaborationModes: {},
+  sessionPlanStates: {},
   planConfirmations: {},
   btwThreadsBySessionId: {},
   steerDrafts: {},
@@ -527,6 +534,7 @@ const applyPendingMediaStatusUpdates = (
 
 const toSessionSummary = (session: CoworkSession): CoworkSessionSummary => ({
   id: session.id,
+  readOnlyHistory: session.readOnlyHistory,
   title: session.title,
   scheduledTaskId: session.scheduledTaskId,
   status: session.status,
@@ -613,6 +621,9 @@ const coworkSlice = createSlice({
 
     setCurrentSession(state, action: PayloadAction<CoworkSession | null>) {
       state.sessionNavigationTargetId = null;
+      if (action.payload) {
+        state.activeDelegatedRun = null;
+      }
       const previousSessionId = state.currentSession?.id;
       const nextSessionId = action.payload?.id;
       if (previousSessionId && previousSessionId !== nextSessionId) {
@@ -649,6 +660,33 @@ const coworkSlice = createSlice({
           }
         }
         markSessionRead(state, action.payload.id);
+      }
+    },
+
+    setActiveDelegatedRun(state, action: PayloadAction<SubagentSessionSummary | null>) {
+      state.activeDelegatedRun = action.payload;
+      if (action.payload) {
+        state.sessionNavigationTargetId = null;
+        state.currentSession = null;
+        state.currentSessionId = null;
+      }
+    },
+
+    dismissDeletedDelegatedRun(state, action: PayloadAction<string>) {
+      if (state.activeDelegatedRun?.id === action.payload) {
+        state.activeDelegatedRun = null;
+      }
+    },
+
+    updateActiveDelegatedRun(
+      state,
+      action: PayloadAction<Partial<SubagentSessionSummary> & { id: string }>,
+    ) {
+      if (state.activeDelegatedRun?.id === action.payload.id) {
+        state.activeDelegatedRun = {
+          ...state.activeDelegatedRun,
+          ...action.payload,
+        };
       }
     },
 
@@ -793,9 +831,19 @@ const coworkSlice = createSlice({
       }
     },
 
-    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number; runId?: string }>) {
       const { sessionId, id } = action.payload;
-      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting };
+      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting, runId: action.payload.runId };
+    },
+
+    endStopRequest(state, action: PayloadAction<{ sessionId: string; id: number; failed?: boolean }>) {
+      const { sessionId, id, failed } = action.payload;
+      const current = state.stopRequests[sessionId];
+      if (current?.id !== id) return;
+      if (failed) {
+        current.failed = true;
+        current.phase = CoworkStopPhase.Unconfirmed;
+      } else delete state.stopRequests[sessionId];
     },
 
     markStopUnconfirmed(state, action: PayloadAction<{ sessionId: string; id: number }>) {
@@ -810,6 +858,7 @@ const coworkSlice = createSlice({
     },
 
     addSession(state, action: PayloadAction<CoworkSession>) {
+      state.activeDelegatedRun = null;
       const summary = toSessionSummary(action.payload);
       state.sessions.unshift(summary);
       const previousSessionId = state.currentSession?.id;
@@ -1096,6 +1145,15 @@ const coworkSlice = createSlice({
         state.currentSession.parentSessionTitle = null;
         state.currentSession.parentSessionAgentId = null;
       }
+      if (state.activeDelegatedRun?.parentSessionId === deletedId) {
+        state.activeDelegatedRun = null;
+      }
+      if (state.activeDelegatedRun?.promotedSessionId === deletedId) {
+        state.activeDelegatedRun = {
+          ...state.activeDelegatedRun,
+          promotedSessionId: null,
+        };
+      }
       delete state.btwThreadsBySessionId[deletedId];
       delete state.planConfirmations[deletedId];
       delete state.steerDrafts[deletedId];
@@ -1118,6 +1176,14 @@ const coworkSlice = createSlice({
       if (state.currentSession?.parentSessionId && deletedIdSet.has(state.currentSession.parentSessionId)) {
         state.currentSession.parentSessionTitle = null;
         state.currentSession.parentSessionAgentId = null;
+      }
+      if (state.activeDelegatedRun && deletedIdSet.has(state.activeDelegatedRun.parentSessionId)) {
+        state.activeDelegatedRun = null;
+      } else if (state.activeDelegatedRun?.promotedSessionId && deletedIdSet.has(state.activeDelegatedRun.promotedSessionId)) {
+        state.activeDelegatedRun = {
+          ...state.activeDelegatedRun,
+          promotedSessionId: null,
+        };
       }
       for (const sessionId of action.payload) {
         delete state.btwThreadsBySessionId[sessionId];
@@ -1480,15 +1546,23 @@ const coworkSlice = createSlice({
 
     updateCurrentSessionRecoveryTokens(state, action: PayloadAction<{
       sessionId: string;
+      readOnlyHistory?: boolean;
+      readOnlyRestoreToken?: string;
       legacyContinuationToken?: string;
       historyRecoveryToken?: string;
     }>) {
-      const { sessionId, legacyContinuationToken, historyRecoveryToken } = action.payload;
+      const { sessionId, readOnlyRestoreToken, legacyContinuationToken, historyRecoveryToken } = action.payload;
       if (state.currentSession?.id !== sessionId) return;
       const hadTokens = Boolean(
         state.currentSession.legacyContinuationToken || state.currentSession.historyRecoveryToken,
       );
       const hasTokens = Boolean(legacyContinuationToken || historyRecoveryToken);
+      if (action.payload.readOnlyHistory !== undefined) {
+        state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
+        const summary = state.sessions.find(item => item.id === sessionId);
+        if (summary) summary.readOnlyHistory = action.payload.readOnlyHistory;
+      }
+      if ('readOnlyRestoreToken' in action.payload) state.currentSession.readOnlyRestoreToken = readOnlyRestoreToken;
       state.currentSession.legacyContinuationToken = legacyContinuationToken;
       state.currentSession.historyRecoveryToken = historyRecoveryToken;
       // When previously-present recovery tokens clear, drop transient client-only
@@ -1578,6 +1652,7 @@ const coworkSlice = createSlice({
       }
       state.currentSessionId = null;
       state.currentSession = null;
+      state.activeDelegatedRun = null;
       state.sessionNavigationTargetId = action.payload?.sessionNavigationTargetId ?? null;
       state.isStreaming = false;
       state.remoteManaged = false;
@@ -1756,6 +1831,15 @@ const coworkSlice = createSlice({
       }
     },
 
+    updateSessionPlanState(state, action: PayloadAction<{ sessionId: string; plan: CoworkPlanState | null }>) {
+      const { sessionId, plan } = action.payload;
+      if (!plan) {
+        delete state.sessionPlanStates[sessionId];
+      } else {
+        state.sessionPlanStates[sessionId] = plan;
+      }
+    },
+
     setMediaModels(state, action: PayloadAction<{
       image: MediaModel[];
       video: MediaModel[];
@@ -1800,12 +1884,16 @@ export const {
   appendSessions,
   setCurrentSessionId,
   setCurrentSession,
+  setActiveDelegatedRun,
+  dismissDeletedDelegatedRun,
+  updateActiveDelegatedRun,
   finishSessionNavigation,
   setDraftPrompt,
   setHomeDraftDirectory,
   setSteerDraft,
   setSteerDelivery,
   beginStopRequest,
+  endStopRequest,
   markStopUnconfirmed,
   addPendingSteer,
   updateSteerStatus,
@@ -1872,6 +1960,7 @@ export const {
   setDraftKitIds,
   setDraftSkillIds,
   setDraftCollaborationMode,
+  updateSessionPlanState,
   clearMediaAccountState,
   setMediaModels,
   setMediaSelection,

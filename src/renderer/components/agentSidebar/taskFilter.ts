@@ -1,4 +1,5 @@
-import type { CoworkSessionFilterQuery } from '../../../shared/cowork/sessionFilter';
+import { SubagentRunStatusValue } from '../../../shared/cowork/constants';
+import type { CoworkSessionFilterQuery, DelegatedRunFilter } from '../../../shared/cowork/sessionFilter';
 import { CoworkSessionStatusValue, type CoworkSessionSummary } from '../../types/cowork';
 import { isAgentSidebarSessionVisible } from './scheduledTaskSession';
 import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
@@ -20,12 +21,19 @@ export const SidebarTaskTimeFilter = {
 } as const;
 export type SidebarTaskTimeFilter = typeof SidebarTaskTimeFilter[keyof typeof SidebarTaskTimeFilter];
 
+export const ScheduledVisibilityKey = 'sidebar.showScheduled';
+export const DelegatedVisibilityKey = 'sidebar.showDelegated';
+
 export interface SidebarTaskFilter {
+  showScheduled?: boolean;
+  showDelegated?: boolean;
   status: SidebarTaskStatusFilter;
   time: SidebarTaskTimeFilter;
 }
 
 export const DEFAULT_SIDEBAR_TASK_FILTER: SidebarTaskFilter = {
+  showScheduled: true,
+  showDelegated: true,
   status: SidebarTaskStatusFilter.All,
   time: SidebarTaskTimeFilter.All,
 };
@@ -141,7 +149,7 @@ export const buildSidebarTaskFilterQuery = (
   runtime: SidebarTaskRuntimeState,
   now: number = Date.now(),
 ): CoworkSessionFilterQuery | null => {
-  const query: CoworkSessionFilterQuery = {};
+  const query: CoworkSessionFilterQuery = filter.showScheduled === false ? { showScheduled: false } : {};
   const updatedSince = getSidebarTaskFilterUpdatedSince(filter.time, now);
   if (updatedSince !== undefined) query.updatedSince = updatedSince;
 
@@ -164,6 +172,25 @@ export const buildSidebarTaskFilterQuery = (
       break;
   }
   return query;
+};
+
+/** Delegated rows do not own permission prompts or unread notifications. */
+export const buildDelegatedRunFilter = (
+  filter: SidebarTaskFilter,
+  now: number = Date.now(),
+): DelegatedRunFilter | null => {
+  if (filter.showDelegated === false || !isSidebarTaskFilterActive(filter)) return null;
+  const updatedSince = getSidebarTaskFilterUpdatedSince(filter.time, now);
+  switch (filter.status) {
+    case SidebarTaskStatusFilter.All:
+      return { updatedSince };
+    case SidebarTaskStatusFilter.Running:
+      return { updatedSince, status: SubagentRunStatusValue.Running };
+    case SidebarTaskStatusFilter.Error:
+      return { updatedSince, status: SubagentRunStatusValue.Error };
+    default:
+      return null;
+  }
 };
 
 /** Same rule as the database query, applied to fresher in-memory session state. */
@@ -205,7 +232,7 @@ export const reconcileSidebarTaskFilterResults = (
   const liveById = new Map(live.map(session => [session.id, session]));
   return queried
     .map(session => liveById.get(session.id) ?? session)
-    .filter(session => isAgentSidebarSessionVisible(session) && matchesSidebarTaskFilter(session, filter, runtime, now))
+    .filter(session => isAgentSidebarSessionVisible(session, filter.showScheduled) && matchesSidebarTaskFilter(session, filter, runtime, now))
     .sort((left, right) => (
       (right.updatedAt || right.createdAt) - (left.updatedAt || left.createdAt)
     ));

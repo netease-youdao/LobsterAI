@@ -84,6 +84,148 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   ...[
+    ['runner.js', 'sendMessage(this.host, { type: "lobster-job-owned" })'],
+    ['index.js', 'if (owner.lobsterEscalationPending) owner.signal("SIGKILL");'],
+    ['index.js', 'this.lobsterForced = this.runner.kill("SIGKILL");'],
+    ['index.js', 'if (owner.lobsterForced) internals.onForcedRunnerExit?.();'],
+    ['index.js', 'onForcedRunnerExit: () => this.live.delete(handle)'],
+  ].map(([target, expect]) => ({
+    patch: '31-win32-job-escalation.cjs',
+    file: `node_modules/@deepseek-ai/dsh-subprocess-local/lib/${target}`,
+    expect,
+    occurrences: 1,
+  })),
+  ...[
+    ['runner.js', 'this.lobsterJobTerminated = true;'],
+    ['runner.js', 'this.lobsterJobTerminated && exitCode === 1 ? "lobster-job-terminated"'],
+    ['index.js', 'if (terminated) owner.lobsterJobTerminated = true;'],
+    ['runner-launch-2f_K_dxk.js', 'const drainMs = cancelledCapture ? Math.min(100, spec.graceMs) : spec.graceMs;'],
+  ].map(([target, expect]) => ({
+    patch: '30-win32-cancel-drain.cjs',
+    file: `node_modules/@deepseek-ai/dsh-subprocess-local/lib/${target}`,
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '29-win32-electron-foreground.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-pwsh-local/lib/index.js',
+    expect: '`${ENCODING_PREAMBLE}${lobsterPwshCommand(spec)}`',
+    occurrences: 1,
+  },
+  ...[
+    ['dsh-sandbox-windows-acl/lib/runner.js', 'prepareNodeOptions(process.env, file);'],
+    ['dsh-sandbox-windows-acl/lib/lobster-stdio.cjs', 'adapter.installPipes();'],
+    ['dsh-sandbox-windows-acl/lib/windows-stdio.mjs', "tracingChannel('child_process.spawn')"],
+    ['dsh-tool-pwsh/lib/index.js', '&& electronLaunch(args.command))'],
+  ].map(([target, expect]) => ({
+    patch: '28-win32-stdio.cjs',
+    file: `node_modules/@deepseek-ai/${target}`,
+    expect,
+    occurrences: 1,
+  })),
+  ...['dsh-bash-local', 'dsh-pwsh-local', 'dsh-subprocess-local'].map(pkg => ({
+    patch: '26-shell-environment.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect: pkg === 'dsh-subprocess-local' ? 'delete env.ELECTRON_RUN_AS_NODE;' : '{ ELECTRON_RUN_AS_NODE: void 0 }',
+    occurrences: 1,
+  })),
+  {
+    patch: '26-shell-environment.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/index.js',
+    expect: 'lobsterPrepareAclRunner(spec.argv, env);',
+    occurrences: 2,
+  },
+  {
+    patch: '26-shell-environment.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js',
+    expect: 'lobsterRestoreChildMode(process.env);',
+    occurrences: 1,
+  },
+  {
+    patch: '27-read-image-cancel.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js',
+    expect: 'const progress = lobsterImageProgress(ctx, exec);',
+    occurrences: 1,
+  },
+  {
+    patch: '27-read-image-cancel.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js',
+    expect: "progress?.phase('queue');",
+    occurrences: 1,
+  },
+  {
+    patch: '27-session-list-identity.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js',
+    expect: 'SessionPathMismatchError',
+    occurrences: 3,
+  },
+  ...[
+    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
+    ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
+    ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
+    ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],
+  ].map(([file, expect, occurrences]) => ({
+    patch: '26-win32-cold-start.cjs',
+    platform: 'win32',
+    file: 'node_modules/@deepseek-ai/' + file,
+    expect,
+    occurrences,
+  })),
+  {
+    patch: '25-openai-stream-error.cjs',
+    file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
+    expect: 'onLobsterStreamError: options?.onLobsterStreamError,',
+    occurrences: 1,
+  },
+  {
+    patch: '25-openai-stream-error.cjs',
+    file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
+    expect: 'options?.onLobsterStreamError?.(error.error.code, error.error.type);',
+    occurrences: 1,
+  },
+  {
+    patch: '24-win32-startup-feedback.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/runner.js',
+    expect: 'if (post(currentThread(), marker, 0, 0)) get(msg, null, marker, marker);',
+    occurrences: 1,
+  },
+  {
+    patch: '24-win32-startup-feedback.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
+    expect: 'dwFlags: 257 | 0x80,',
+    occurrences: 2,
+  },
+  {
+    patch: '23-goal-round-limit.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-goal/lib/index.js',
+    expect: 'request.maxGoalRounds ?? objectiveRoundLimit(request.objective) ?? defaultMaxGoalRounds',
+    occurrences: 1,
+  },
+  ...[
+    'await this.repairSessionMembership(duplicates)',
+    'deferredMembership: new Set()',
+    'await this.host.detachPreviousWorkspace(sessionId, this.id)',
+    'await confirmedWorkspaceDeletions(this)',
+    'forgetDeletedSession(id) {',
+  ].map(expect => ({
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace/lib/index.js',
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/index.js',
+    expect: '!host.deferredMembership.has(id) || host.candidateMatches(id, change.value.path)',
+    occurrences: 1,
+  },
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace/lib/workspace-deletions.mjs',
+    expect: 'export async function forgetWorkspaceSessions(',
+    occurrences: 1,
+  },
+  ...[
     ['dsh-app-boot', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
     ['dsh-config-editor', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
     ['dsh-api-session-controller', 'if (!process.env.LOBSTERAI_DSH_BRIDGE_URL) this.ctx.agentDefaultModel.saveSelection(selected)'],
@@ -594,6 +736,7 @@ for (const patchFile of listPatchFiles()) {
   if (typeof transform.apply !== 'function') {
     fail(`Patch ${name} does not export an apply(runtimeRoot) function`);
   }
+  if (transform.platform && transform.platform !== target.platform) continue;
   try {
     const detail = transform.apply(outDir);
     log(`Applied ${name}: ${detail || transform.description || 'ok'}`);

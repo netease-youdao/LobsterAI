@@ -3,13 +3,13 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'reac
 import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
-import LoadingIcon from '../icons/LoadingIcon';
 import SidebarFilterIcon from '../icons/SidebarFilterIcon';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
 import {
   SIDEBAR_HEADER_BUTTON_FOCUS_CLASS_NAME,
   SIDEBAR_HEADER_TOOLTIP_BUBBLE_CLASS_NAME,
 } from './sidebarHeaderTooltip';
+import { SidebarRunningIcon } from './SidebarRunningIcon';
 import {
   DEFAULT_SIDEBAR_TASK_FILTER,
   EMPTY_SIDEBAR_TASK_STATUS_COUNTS,
@@ -88,7 +88,7 @@ const renderStatusOptionBadge = (
       hasAttention: false,
       badge: (
         <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium leading-none tabular-nums text-secondary">
-          <LoadingIcon className="h-3 w-3 animate-spin" aria-hidden="true" />
+          <SidebarRunningIcon />
           {formatSidebarTaskStatusCount(counts.running)}
         </span>
       ),
@@ -139,7 +139,21 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
     isSelected: filter.time === time,
     next: { ...filter, time },
   }));
-  const allOptions = [...statusOptions, ...timeOptions];
+  const sources: MenuOption[] = [
+    {
+      key: 'scheduled',
+      label: i18nService.t('sidebarIncludeScheduled'),
+      isSelected: filter.showScheduled !== false,
+      next: { ...filter, showScheduled: filter.showScheduled === false },
+    },
+    {
+      key: 'delegated',
+      label: i18nService.t('sidebarIncludeDelegated'),
+      isSelected: filter.showDelegated !== false,
+      next: { ...filter, showDelegated: filter.showDelegated === false },
+    },
+  ];
+  const allOptions = [...statusOptions, ...timeOptions, ...sources];
   const allOptionsRef = useRef(allOptions);
   allOptionsRef.current = allOptions;
 
@@ -204,7 +218,7 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
           key={option.key}
           ref={(node) => { itemRefs.current[offset + index] = node; }}
           type="button"
-          role="menuitemradio"
+          role={options === sources ? 'menuitemcheckbox' : 'menuitemradio'}
           aria-checked={option.isSelected}
           tabIndex={-1}
           className={menuItemClassName}
@@ -307,6 +321,8 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
           {renderGroup(i18nService.t('sidebarFilterStatusHeading'), statusOptions, 0)}
           <div className="mx-1 my-1 border-t border-border" role="separator" />
           {renderGroup(i18nService.t('sidebarFilterTimeHeading'), timeOptions, statusOptions.length)}
+          <div className="mx-1 my-1 border-t border-border" role="separator" />
+          {renderGroup(i18nService.t('sidebarFilterSource'), sources, statusOptions.length + timeOptions.length)}
           {isActive && (
             <>
               <div className="mx-1 my-1 border-t border-border" role="separator" />
@@ -317,7 +333,11 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
                 tabIndex={-1}
                 className={`${menuItemClassName} text-secondary`}
                 onClick={() => {
-                  onChange(DEFAULT_SIDEBAR_TASK_FILTER);
+                  onChange({
+                    ...DEFAULT_SIDEBAR_TASK_FILTER,
+                    showScheduled: filter.showScheduled,
+                    showDelegated: filter.showDelegated,
+                  });
                   closeAndFocusTrigger();
                 }}
               >

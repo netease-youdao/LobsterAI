@@ -110,6 +110,31 @@ export function usesLobsterPlanAuth(providerId: string, authType?: string): bool
   return authType === 'lobster_plan' || LOBSTER_PLAN_PROXY_PROVIDERS.has(canonicalizeDshProviderId(providerId));
 }
 
+const PI_AI_CATALOG_BACKED_PROVIDERS = new Set<string>([
+  ProviderName.OpenAI,
+  ProviderName.Anthropic,
+  ProviderName.DeepSeek,
+  ProviderName.Gemini,
+  ProviderName.Zhipu,
+  ProviderName.Moonshot,
+  ProviderName.Minimax,
+  ProviderName.Xai,
+  ProviderName.OpenRouter,
+  ProviderName.Copilot,
+  ProviderName.Xiaomi,
+  ProviderName.Nvidia,
+]);
+
+function isCatalogBackedDshProvider(
+  providerId: string,
+  catalogProvider: string | undefined,
+  isCatalogRouted: boolean,
+): boolean {
+  return isCatalogRouted
+    || Boolean(catalogProvider)
+    || PI_AI_CATALOG_BACKED_PROVIDERS.has(providerId);
+}
+
 const CONFIGURABLE_THINKING_KEYS: readonly ModelThinkingLevel[] = [
   ModelThinkingLevel.Minimal,
   ModelThinkingLevel.Low,
@@ -120,7 +145,7 @@ const CONFIGURABLE_THINKING_KEYS: readonly ModelThinkingLevel[] = [
 ];
 
 const isPositiveModelLimit = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value > 0;
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
 /**
  * Clamp `maxTokens` so it never exceeds `contextWindow` (avoiding upstream 400
@@ -416,6 +441,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       && !usesProxy
       && catalogProvider,
     );
+    const isCatalogBacked = isCatalogBackedDshProvider(providerId, catalogProvider, isCatalogRouted);
 
     const api = isCatalogRouted
       ? undefined
@@ -524,6 +550,10 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
               ? Math.max(1, Math.floor(contextWindow / 2))
               : KIMI_K3_DEFAULT_REQUEST_MAX_TOKENS,
           );
+        } else if (isLobsterPlanProxy && rawMaxTokens !== undefined) {
+          // The server chose a request budget. A catalog-only capacity would
+          // otherwise fall back to the bridge's generic 128K default ceiling.
+          defaultMaxTokens = maxTokens;
         }
 
         const baseThinkingLevelMap = profileDef
@@ -531,9 +561,13 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           : thinkingConfig
             ? buildDshThinkingLevelMap(thinkingConfig)
             : undefined;
-        const thinkingLevelMap = m.thinkingLevelMap && Object.keys(m.thinkingLevelMap).length > 0
-          ? { ...(baseThinkingLevelMap ?? {}), ...m.thinkingLevelMap }
-          : baseThinkingLevelMap;
+        const thinkingLevelMap = reasoning
+          ? (
+              m.thinkingLevelMap && Object.keys(m.thinkingLevelMap).length > 0
+                ? { ...(baseThinkingLevelMap ?? {}), ...m.thinkingLevelMap }
+                : baseThinkingLevelMap
+            )
+          : undefined;
         const customParams = sanitizeModelCustomParams(m.customParams, runtimeProfile);
 
         const modelCompat: Record<string, unknown> = {
@@ -575,12 +609,13 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           ...(m.contextWindows?.length ? { contextWindows: m.contextWindows } : {}),
           ...(m.contextWindowDefault ? { contextWindowDefault: m.contextWindowDefault } : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(isLobsterPlanProvider && rawMaxTokens === undefined ? { maxTokensIsDefault: true } : {}),
           ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
           ...(nativeOutputLimit ? { nativeOutputLimit } : {}),
-          ...(!isCatalogRouted || m.supportsImage !== undefined
+          ...(!isCatalogBacked || m.supportsImage !== undefined || profileDef
             ? { input: supportsImage ? ['text', 'image'] : ['text'] }
             : {}),
-          ...(!isCatalogRouted || hasExplicitReasoning || profileDef
+          ...(!isCatalogBacked || hasExplicitReasoning || profileDef
             ? { reasoning }
             : {}),
           ...(thinkingLevelMap ? { thinkingLevelMap } : {}),

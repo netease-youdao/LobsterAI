@@ -9,10 +9,67 @@ export const CoworkGoalStatus = {
 
 export type CoworkGoalStatus = typeof CoworkGoalStatus[keyof typeof CoworkGoalStatus];
 
+export const CoworkGoalActivation = {
+  Armed: 'armed',
+  Disarmed: 'disarmed',
+} as const;
+
+export type CoworkGoalActivation = typeof CoworkGoalActivation[keyof typeof CoworkGoalActivation];
+
+export const CoworkGoalActionKind = {
+  Create: 'create',
+  Edit: 'edit',
+  Pause: 'pause',
+  Resume: 'resume',
+  Complete: 'complete',
+  Clear: 'clear',
+} as const;
+
+export type CoworkGoalActionKind = typeof CoworkGoalActionKind[keyof typeof CoworkGoalActionKind];
+
+export const CoworkGoalErrorCode = {
+  StaleRevision: 'GOAL_STALE_REVISION',
+  NotFound: 'GOAL_NOT_FOUND',
+  InvalidTransition: 'GOAL_INVALID_TRANSITION',
+  AlreadyExists: 'GOAL_ALREADY_EXISTS',
+} as const;
+
+export type CoworkGoalErrorCode = typeof CoworkGoalErrorCode[keyof typeof CoworkGoalErrorCode];
+
+export interface CoworkGoalRef {
+  id: string;
+  revision: number;
+}
+
+export interface CoworkGoalActionRequest {
+  sessionId: string;
+  action: CoworkGoalActionKind;
+  ref?: CoworkGoalRef;
+  objective?: string;
+  maxGoalRounds?: number;
+}
+
+export interface CoworkGoalActionResult {
+  goal: CoworkGoal | null;
+  stale?: boolean;
+  code?: string;
+  message?: string;
+}
+
+export interface CoworkGoalCommandResult {
+  goal: CoworkGoal | null;
+  message?: string;
+}
+
 export interface CoworkGoal {
   id: string;
+  revision?: number;
   objective: string;
   status: CoworkGoalStatus;
+  /** Process-local DSH continuation eligibility; never persisted to SQLite. */
+  activation?: CoworkGoalActivation;
+  maxGoalRounds?: number;
+  blockedCode?: string;
   createdAt: number;
   updatedAt: number;
   tokenStart?: number;
@@ -31,6 +88,21 @@ export interface CoworkGoal {
 export function isCoworkGoalStatus(value: unknown): value is CoworkGoalStatus {
   return typeof value === 'string'
     && Object.values(CoworkGoalStatus).includes(value as CoworkGoalStatus);
+}
+
+export function isCoworkGoalActivation(value: unknown): value is CoworkGoalActivation {
+  return value === CoworkGoalActivation.Armed || value === CoworkGoalActivation.Disarmed;
+}
+
+export function isCoworkGoalActionKind(value: unknown): value is CoworkGoalActionKind {
+  return typeof value === 'string'
+    && Object.values(CoworkGoalActionKind).includes(value as CoworkGoalActionKind);
+}
+
+/** Return a copy of `goal` without process-local `activation` before persisting to SQLite. */
+export function stripCoworkGoalActivation(goal: CoworkGoal): Omit<CoworkGoal, 'activation'> {
+  const { activation: _activation, ...persisted } = goal;
+  return persisted;
 }
 
 const readFiniteNumber = (record: Record<string, unknown>, key: string): number | undefined => {
@@ -56,10 +128,18 @@ export function normalizeCoworkGoal(value: unknown): CoworkGoal | null {
     return null;
   }
 
+  const revision = readFiniteNumber(record, 'revision');
+  const maxGoalRounds = readFiniteNumber(record, 'maxGoalRounds');
+  const blockedCode = readOptionalString(record, 'blockedCode');
+
   return {
     id,
+    ...(revision !== undefined && Number.isSafeInteger(revision) && revision >= 1 ? { revision } : {}),
     objective,
     status,
+    ...(isCoworkGoalActivation(record.activation) ? { activation: record.activation } : {}),
+    ...(maxGoalRounds !== undefined && Number.isSafeInteger(maxGoalRounds) && maxGoalRounds >= 1 ? { maxGoalRounds } : {}),
+    ...(blockedCode ? { blockedCode } : {}),
     createdAt,
     updatedAt,
     ...(readFiniteNumber(record, 'tokenStart') !== undefined ? { tokenStart: readFiniteNumber(record, 'tokenStart') } : {}),

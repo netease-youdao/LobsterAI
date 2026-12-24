@@ -23,10 +23,12 @@ import { withTrustedAgentWrite } from './agentOwnership';
 import { DB_FILENAME } from './appConstants';
 import { initializeLibraryTables } from './library/libraryMigrations';
 import { repairForkedSessionToolUseIds } from './libs/coworkForkToolUseIds';
+import { ensureRecoveredSteersTable } from './libs/dsh/dshRecoveredSteers';
 import { ensureTranscriptPageIndexes } from './libs/dsh/dshTranscriptPageRows';
 import { ensureLocalDshSessionBindingsTable } from './libs/dsh/localDshSessionBindingStore';
 import { migrateAgentCollaboration } from './migration/agentCollaborationMigration';
 import { TrustedWriteContext, withTrustedMigrationWrite } from './migration/remoteWriteContext';
+import { removeOrphanedDshRuns } from './subagentHistoryCleanup';
 
 type ChangePayload<T = unknown> = {
   key: string;
@@ -38,6 +40,7 @@ const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
 export const EXTERNAL_SESSION_ORDER_REPAIR_KEY = 'coworkSessions.externalOrderRepair.v1.completed';
 const SCHEDULED_TASK_SESSION_BACKFILL_KEY = 'coworkSessions.scheduledTaskIdBackfill.v1.completed';
+export const ORPHANED_DSH_RUNS_REPAIR_KEY = 'subagentRuns.orphanedDshRepair.v1.completed';
 export const FORK_TOOL_USE_ID_REPAIR_KEY = 'coworkMessages.forkToolUseIdRepair.v1.completed';
 const EXTRACT_SCHEDULED_TASK_ID_SQL_FUNCTION = 'lobster_extract_scheduled_task_id';
 
@@ -61,6 +64,11 @@ const extractScheduledTaskIdFromMessageMetadata = (metadata: unknown): string | 
 const SQLITE_QUARANTINE_DIR_RELATIVE_PATH = path.join('backups', 'sqlite', 'quarantine');
 
 const applyRecommendedPragmas = (db: Database.Database): void => {
+  // Enable incremental auto-vacuum on brand-new databases before creating page 1 so
+  // future space reclamation can run in small non-blocking chunks without full VACUUM.
+  if (Number(db.pragma('page_count', { simple: true }) ?? 0) === 0) {
+    db.pragma('auto_vacuum = INCREMENTAL');
+  }
   // A server receipt can acknowledge an operation as soon as the local commit returns.
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = FULL');
@@ -121,6 +129,7 @@ const openSqliteDatabase = (userDataPath: string, dbPath: string): Database.Data
 
 export class SqliteStore {
   private db: Database.Database;
+  private readValue?: Database.Statement;
   private dbPath: string;
   private emitter = new EventEmitter();
   private criticalEmitter = new EventEmitter();
@@ -205,6 +214,7 @@ export class SqliteStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id);
     `);
+    ensureRecoveredSteersTable(this.db);
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cowork_session_capsules (
@@ -365,7 +375,8 @@ export class SqliteStore {
         label TEXT,
         status TEXT NOT NULL DEFAULT 'running',
         created_at INTEGER NOT NULL,
-        ended_at INTEGER
+        ended_at INTEGER,
+        daily_memory_recorded INTEGER NOT NULL DEFAULT 0
       );
     `);
     this.db.exec(`
@@ -419,6 +430,10 @@ export class SqliteStore {
         this.db.exec('ALTER TABLE subagent_runs ADD COLUMN child_cowork_session_id TEXT;');
         this.didRunMigration = true;
       }
+      if (!subagentCols.some(c => c.name === 'daily_memory_recorded')) {
+        this.db.exec('ALTER TABLE subagent_runs ADD COLUMN daily_memory_recorded INTEGER NOT NULL DEFAULT 0;');
+        this.didRunMigration = true;
+      }
     } catch {
       // Migration not needed
     }
@@ -430,6 +445,15 @@ export class SqliteStore {
       `);
     } catch {
       // Migration not needed
+    }
+
+    try {
+      if (this.get<boolean>(ORPHANED_DSH_RUNS_REPAIR_KEY) !== true) {
+        if (removeOrphanedDshRuns(this.db) > 0) this.didRunMigration = true;
+        this.set(ORPHANED_DSH_RUNS_REPAIR_KEY, true);
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] Could not remove orphaned DSH runs, will retry on startup', error);
     }
 
     // Migration: add config column to user_plugins
@@ -1017,7 +1041,8 @@ export class SqliteStore {
   }
 
   get<T = unknown>(key: string): T | undefined {
-    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as
+    this.readValue ??= this.db.prepare('SELECT value FROM kv WHERE key = ?');
+    const row = this.readValue.get(key) as
       | { value: string }
       | undefined;
     if (!row) return undefined;

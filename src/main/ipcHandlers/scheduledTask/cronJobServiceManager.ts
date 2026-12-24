@@ -3,6 +3,7 @@
 
 import type {
   RunFilter,
+  RunNotice,
   ScheduledTask,
   ScheduledTaskDelivery,
   ScheduledTaskInput,
@@ -22,6 +23,7 @@ export interface CronJobServiceFacade {
   stopJob(id: string): Promise<boolean>;
   listRuns(taskId: string, limit?: number, offset?: number, filter?: RunFilter): Promise<ScheduledTaskRun[]>;
   countRuns(taskId: string): Promise<number>;
+  runNotices(readIds?: string[]): RunNotice[];
   listAllRuns(limit?: number, offset?: number, filter?: RunFilter): Promise<ScheduledTaskRunWithName[]>;
   getJobNameSync(id: string): string | null;
   getJobDeliverySync(id: string): ScheduledTaskDelivery | null;
@@ -78,6 +80,7 @@ export function getCronJobService(): CronJobServiceFacade {
       listRuns: async (taskId, limit, offset, filter) =>
         requireScheduler().listRuns(taskId, limit, offset, filter),
       countRuns: async (taskId) => requireScheduler().countRuns(taskId),
+      runNotices: ids => requireScheduler().runNotices(ids),
       listAllRuns: async (limit, offset, filter) =>
         requireScheduler().listAllRuns(limit, offset, filter),
       getJobNameSync: (id) => deps?.getScheduler()?.getTask(id)?.name ?? null,

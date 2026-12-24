@@ -1,3 +1,4 @@
+import type { CoworkSessionsChangedPayload } from '@shared/cowork/constants';
 import { afterEach, expect, test, vi } from 'vitest';
 
 import {
@@ -20,10 +21,12 @@ import {
   sortAgentSidebarAgents,
   sortAgentSidebarTasks,
   sortPinnedSidebarTasks,
+  subscribeToSidebarSessionChanges,
   toAgentSidebarTaskNode,
 } from './useAgentSidebarState';
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -112,17 +115,19 @@ test('sortAgentSidebarTasks keeps per-agent list ordered chronologically even wh
   ]);
 });
 
-test('live sidebar previews drop scheduled runs on completion and keep pins, forks and regular chats', () => {
+test('live sidebar previews show scheduled runs by default and hide unpinned ones when toggled off', () => {
   const running = makeSession('job', 5, 5, CoworkSessionStatusValue.Running, false, null, 'task-id');
   const finished = { ...running, status: CoworkSessionStatusValue.Completed };
   expect(sortAgentSidebarTasks([running])).toEqual([running]);
+  expect(sortAgentSidebarTasks([finished])).toEqual([finished]);
+  expect(sortAgentSidebarTasks([running], false)).toEqual([]);
   expect(sortAgentSidebarTasks([
     finished,
     { ...finished, id: 'failed', status: CoworkSessionStatusValue.Error },
     { ...finished, id: 'pinned', pinned: true, updatedAt: 4 },
     { ...finished, id: 'fork', parentSessionId: 'job', updatedAt: 3 },
     makeSession('[定时] My notes', 2),
-  ]).map(session => session.id)).toEqual(['pinned', 'fork', '[定时] My notes']);
+  ], false).map(session => session.id)).toEqual(['pinned', 'fork', '[定时] My notes']);
 });
 
 test('sortPinnedSidebarTasks supports both manual order and last-updated order', () => {
@@ -159,6 +164,14 @@ test('applyOptimisticPinnedTaskOrder reorders pinned sessions and keeps omitted 
     'a',
     'b',
   ]);
+});
+
+test('a writable summary clears the old read-only state on a pinned preview even when the flag is omitted', () => {
+  const writable = makeSession('recovered', 1, 1, CoworkSessionStatusValue.Completed, true);
+  const current = [{ ...writable, readOnlyHistory: true }];
+  const next = reconcilePinnedSidebarSessions(current, [writable]);
+  expect(next[0].readOnlyHistory).toBeFalsy();
+  expect(reconcilePinnedSidebarSessions(next, current)[0].readOnlyHistory).toBe(true);
 });
 
 test('reconcilePinnedSidebarSessions syncs live pinned updates while preserving other agents pins', () => {
@@ -328,6 +341,50 @@ test('toAgentSidebarTaskNode carries IM platform, cwd, fork lineage, and forkGit
 
 test('collapseAgentSidebarTaskList resets one agent history list to preview mode', () => {
   expect(collapseAgentSidebarTaskList(['agent-1', 'agent-2'], 'agent-1')).toEqual(['agent-2']);
+});
+
+test('only a credential reset invalidates all loaded sidebar pages immediately', () => {
+  vi.useFakeTimers();
+  const refreshHistory = vi.fn();
+  const onSessionsChanged = vi.fn((_listener: (data?: CoworkSessionsChangedPayload) => void) => vi.fn());
+  vi.stubGlobal('window', { electron: { cowork: { onSessionsChanged } }, setTimeout, clearTimeout });
+  const cleanup = subscribeToSidebarSessionChanges(vi.fn(), vi.fn(), refreshHistory);
+  const notify = onSessionsChanged.mock.calls[0][0];
+  notify({ sessionIds: ['one'] });
+  expect(refreshHistory).not.toHaveBeenCalled();
+  notify({ sessionIds: [], historyReset: true });
+  expect(refreshHistory).toHaveBeenCalledOnce();
+  cleanup();
+});
+
+test('scheduled task deletion immediately removes only confirmed sessions across consecutive notifications', () => {
+  vi.useFakeTimers();
+  const refresh = vi.fn();
+  const unsubscribe = vi.fn();
+  const onSessionsChanged = vi.fn((_listener: (data?: CoworkSessionsChangedPayload) => void) => unsubscribe);
+  vi.stubGlobal('window', { electron: { cowork: { onSessionsChanged } }, setTimeout, clearTimeout });
+  const scheduled = { ...makeSession('history', 100), scheduledTaskId: 'task' };
+  const pinned = { ...scheduled, id: 'pinned', pinned: true };
+  let previews: Record<string, CoworkSessionSummary[]> = {
+    main: [scheduled, pinned, { ...scheduled, id: 'older' }],
+  };
+  const cleanup = subscribeToSidebarSessionChanges((ids) => {
+    previews = removeAgentSidebarTaskPreviews(previews, ids);
+  }, refresh);
+  const notify = onSessionsChanged.mock.calls[0][0];
+  notify({ sessionIds: ['history', 'pinned'], deletedSessionIds: ['history'] });
+  expect(previews.main.map(session => session.id)).toEqual(['pinned', 'older']);
+  notify({ sessionIds: ['older'], deletedSessionIds: ['older'] });
+  notify({ sessionIds: ['pinned'] });
+  expect(previews.main).toEqual([pinned]);
+  expect(refresh).not.toHaveBeenCalled();
+  vi.runAllTimers();
+  expect(refresh).toHaveBeenCalledOnce();
+  notify();
+  cleanup();
+  vi.runAllTimers();
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(unsubscribe).toHaveBeenCalledOnce();
 });
 
 test('removeAgentSidebarTaskPreviews removes selected tasks across loaded agents and clears deleted parent titles', () => {

@@ -5,6 +5,10 @@ import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import {
+  SCHEDULED_TASK_RETENTION_KV_KEY,
+  ScheduledTaskRetentionPolicy,
+} from '../../../scheduledTask/constants';
+import {
   ExperimentalDshCleanupSkipReason,
   LEGACY_EXPERIMENTAL_DSH_CONFIG_KV_KEY,
   MIGRATION_V2_EXPERIMENTAL_DSH_CLEANUP_KV_KEY,
@@ -400,6 +404,90 @@ describe('postRestoreSanitizer', () => {
         .prepare('SELECT value FROM kv WHERE key = ?')
         .get(CloudSyncDefaultPolicyStoreKey.Policy) as { value: string } | undefined;
       expect(row ? JSON.parse(row.value) : null).toBe(CloudSyncDefaultPolicy.FreshDefaultOn);
+    } finally {
+      checkExplicit.close();
+    }
+  });
+
+  test('backfills forever scheduled task retention policy when missing or malformed on restore and preserves explicit value', () => {
+    const dir = makeTempDir();
+    const dbPathMissing = path.join(dir, 'missing', 'lobsterai.sqlite');
+    createTestDb(dbPathMissing).close();
+
+    sanitizeRestoredStateSync({
+      dbPath: dbPathMissing,
+      userDataPath: path.join(dir, 'missing'),
+      sourceUserDataPath: path.join(dir, 'missing'),
+      sourcePlatform: process.platform,
+    });
+
+    const checkMissing = new Database(dbPathMissing, { readonly: true });
+    try {
+      const row = checkMissing
+        .prepare('SELECT value FROM kv WHERE key = ?')
+        .get(SCHEDULED_TASK_RETENTION_KV_KEY) as { value: string } | undefined;
+      expect(row ? JSON.parse(row.value) : null).toEqual({
+        policy: ScheduledTaskRetentionPolicy.Forever,
+        takeEffectFrom: null,
+      });
+    } finally {
+      checkMissing.close();
+    }
+
+    const dbPathMalformed = path.join(dir, 'malformed', 'lobsterai.sqlite');
+    const dbMalformed = createTestDb(dbPathMalformed);
+    dbMalformed
+      .prepare('INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)')
+      .run(SCHEDULED_TASK_RETENTION_KV_KEY, '{not-json', Date.now());
+    dbMalformed.close();
+
+    sanitizeRestoredStateSync({
+      dbPath: dbPathMalformed,
+      userDataPath: path.join(dir, 'malformed'),
+      sourceUserDataPath: path.join(dir, 'malformed'),
+      sourcePlatform: process.platform,
+    });
+
+    const checkMalformed = new Database(dbPathMalformed, { readonly: true });
+    try {
+      const row = checkMalformed
+        .prepare('SELECT value FROM kv WHERE key = ?')
+        .get(SCHEDULED_TASK_RETENTION_KV_KEY) as { value: string } | undefined;
+      expect(row ? JSON.parse(row.value) : null).toEqual({
+        policy: ScheduledTaskRetentionPolicy.Forever,
+        takeEffectFrom: null,
+      });
+    } finally {
+      checkMalformed.close();
+    }
+
+    const dbPathExplicit = path.join(dir, 'explicit', 'lobsterai.sqlite');
+    const dbExplicit = createTestDb(dbPathExplicit);
+    dbExplicit
+      .prepare('INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)')
+      .run(
+        SCHEDULED_TASK_RETENTION_KV_KEY,
+        JSON.stringify({ policy: ScheduledTaskRetentionPolicy.Days30, takeEffectFrom: null }),
+        Date.now(),
+      );
+    dbExplicit.close();
+
+    sanitizeRestoredStateSync({
+      dbPath: dbPathExplicit,
+      userDataPath: path.join(dir, 'explicit'),
+      sourceUserDataPath: path.join(dir, 'explicit'),
+      sourcePlatform: process.platform,
+    });
+
+    const checkExplicit = new Database(dbPathExplicit, { readonly: true });
+    try {
+      const row = checkExplicit
+        .prepare('SELECT value FROM kv WHERE key = ?')
+        .get(SCHEDULED_TASK_RETENTION_KV_KEY) as { value: string } | undefined;
+      expect(row ? JSON.parse(row.value) : null).toEqual({
+        policy: ScheduledTaskRetentionPolicy.Days30,
+        takeEffectFrom: null,
+      });
     } finally {
       checkExplicit.close();
     }

@@ -202,6 +202,12 @@ const ModelDiscoveryDialog: React.FC<ModelDiscoveryDialogProps> = ({
                   candidate.name && candidate.name.trim() && candidate.name.trim() !== candidate.id,
                 );
                 const supportsImage = candidate.inputModalities?.includes(ModelDiscoveryModality.Image);
+                const supportsThinking = candidate.reasoning === true;
+                const capacityTitle = candidate.contextWindow !== undefined && candidate.maxTokens !== undefined
+                  ? `${i18nService.t('contextWindow')}: ${formatCompactTokenCount(candidate.contextWindow)} / ${i18nService.t('maxOutputTokens')}: ${formatCompactTokenCount(candidate.maxTokens)}`
+                  : candidate.contextWindow !== undefined
+                    ? `${i18nService.t('contextWindow')}: ${formatCompactTokenCount(candidate.contextWindow)}`
+                    : undefined;
                 return (
                   <li key={candidate.id}>
                     <label
@@ -229,13 +235,21 @@ const ModelDiscoveryDialog: React.FC<ModelDiscoveryDialogProps> = ({
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
                         {candidate.contextWindow !== undefined && (
-                          <span className={`${SETTINGS_META_TEXT} rounded-md bg-surface-raised px-1.5 py-0.5 text-secondary tabular-nums`}>
+                          <span
+                            title={capacityTitle}
+                            className={`${SETTINGS_META_TEXT} rounded-md bg-surface-raised px-1.5 py-0.5 text-secondary tabular-nums`}
+                          >
                             {formatCompactTokenCount(candidate.contextWindow)}
                           </span>
                         )}
                         {supportsImage && (
                           <span className={`${SETTINGS_META_TEXT} rounded-md bg-primary-muted px-1.5 py-0.5 text-primary`}>
                             {i18nService.t('imageInput')}
+                          </span>
+                        )}
+                        {supportsThinking && (
+                          <span className={`${SETTINGS_META_TEXT} rounded-md bg-primary-muted px-1.5 py-0.5 text-primary`}>
+                            {i18nService.t('thinkingOutput')}
                           </span>
                         )}
                       </div>

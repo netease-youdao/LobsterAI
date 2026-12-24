@@ -1,6 +1,12 @@
 import type { WorkspaceChangesSummary } from '../../shared/artifactPreview/workspace';
 import type { ShareDeploymentProjectCandidate } from '../../shared/shareDeployment/constants';
 
+/** UI state for the home panel has no corresponding Cowork session. */
+export const CoworkArtifactScope = {
+  Home: '__home__',
+} as const;
+export type CoworkArtifactScope = typeof CoworkArtifactScope[keyof typeof CoworkArtifactScope];
+
 export const ArtifactTypeValue = {
   Html: 'html',
   Svg: 'svg',

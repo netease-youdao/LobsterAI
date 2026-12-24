@@ -9,7 +9,7 @@ class ProfileSubscriptionParityTest {
     private val credentials = ProfileCredentials("session", "login")
 
     @Test fun subscriptionFailurePreservesSummaryAndDoesNotInventTrial() {
-        val provider = ProfileContentProvider(ProfileSummaryApi { ProfileSummary(null, BigDecimal("5500")) },
+        val provider = ProfileContentProvider(ProfileSummaryApi { _, _ -> ProfileSummary(null, BigDecimal("5500")) },
             ProfileTokenProvider { _, _, _ -> "token" }, ProfileSubscriptionApi { throw ProfileHttpException(500, "failed") })
         val content = provider.fetch(user, credentials)
         assertEquals("5500", content.creditsBalance)
@@ -19,7 +19,7 @@ class ProfileSubscriptionParityTest {
     @Test fun subscriptionUnauthorizedRefreshesTokenOnceWithoutReloadingBalance() {
         val refreshes = mutableListOf<Boolean>()
         var summaryReads = 0
-        val provider = ProfileContentProvider(ProfileSummaryApi { summaryReads++; ProfileSummary(null, BigDecimal.ONE) },
+        val provider = ProfileContentProvider(ProfileSummaryApi { _, _ -> summaryReads++; ProfileSummary(null, BigDecimal.ONE) },
             ProfileTokenProvider { _, _, refresh -> refreshes += refresh; if (refresh) "fresh" else "old" },
             ProfileSubscriptionApi { token ->
                 if (token == "old") throw ProfileHttpException(401, "expired")
@@ -32,7 +32,7 @@ class ProfileSubscriptionParityTest {
 
     @Test fun doesNotRefreshTwiceAcrossSummaryAndSubscription() {
         val refreshes = mutableListOf<Boolean>()
-        val provider = ProfileContentProvider(ProfileSummaryApi { token ->
+        val provider = ProfileContentProvider(ProfileSummaryApi { token, _ ->
             if (token == "old") throw ProfileHttpException(401, "expired")
             ProfileSummary(null, BigDecimal.ONE)
         }, ProfileTokenProvider { _, _, refresh -> refreshes += refresh; if (refresh) "fresh" else "old" },

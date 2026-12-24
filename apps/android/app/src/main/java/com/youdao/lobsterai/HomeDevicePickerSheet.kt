@@ -102,6 +102,7 @@ internal fun HomeDevicePickerSheet(
     cloudSelectable: Boolean = true,
     cloudRefreshing: Boolean = false,
     onManageComputers: (() -> Unit)? = null,
+    presentation: (RemoteDesktop) -> RemoteDesktopVisualState = { if (it.isOnline) RemoteDesktopVisualState.AVAILABLE else RemoteDesktopVisualState.OFFLINE },
     onSelect: (RemoteDesktop) -> Boolean,
 ) {
     val refresh by rememberUpdatedState(onRefresh)
@@ -141,6 +142,7 @@ internal fun HomeDevicePickerSheet(
     val skeleton = if (dark) Color(0xFF141720) else LobsterColors.Surface
     LobsterBottomSheet(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = landscape || configuration.fontScale >= 1.5f),
         modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
         shape = HomePanelShape(36.dp),
@@ -221,6 +223,7 @@ internal fun HomeDevicePickerSheet(
                                     DevicePickerRow(
                                         device = device,
                                         status = statusText(device),
+                                        presentation = presentation(device),
                                         isSelected = device.id == selectedDeviceId,
                                         success = success,
                                         largeText = configuration.fontScale >= 1.5f,
@@ -301,6 +304,7 @@ private fun DevicePickerHint(message: String) {
 private fun DevicePickerRow(
     device: RemoteDesktop,
     status: String,
+    presentation: RemoteDesktopVisualState,
     isSelected: Boolean,
     success: Color,
     largeText: Boolean,
@@ -318,14 +322,24 @@ private fun DevicePickerRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (!largeText) DevicePickerBadge(LobsterIconName.Computer, isSelected, device.isOnline && device.hasReadAccess)
+        val syncError = device.isOnline && device.hasReadAccess && presentation == RemoteDesktopVisualState.SYNC_ERROR
+        val ready = device.availableForHomeTask && presentation.isOnlineConnected && !syncError
+        val connected = device.isOnline && device.hasReadAccess && !device.isSyncOnly && presentation != RemoteDesktopVisualState.REMOTE_DISABLED
+        val warning = if (isLobsterInDarkTheme()) LobsterColors.DarkCatalogWarning else LobsterColors.CatalogWarning
+        if (!largeText) DevicePickerBadge(LobsterIconName.Computer, isSelected, ready)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(device.displayName, maxLines = if (largeText) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis, style = LobsterTypography.CardTitle.copy(fontSize = 15.sp), color = titleTextColor())
-            val statusColor = if (device.isOnline && device.hasReadAccess) success else MaterialTheme.colorScheme.onSurfaceVariant
-            val dotColor = if (device.isOnline && device.hasReadAccess) {
-                if (isLobsterInDarkTheme()) LobsterColors.DarkStatusOnline else LobsterColors.StatusOnline
-            } else if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText
+            val statusColor = when {
+                ready -> success
+                syncError -> warning
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val dotColor = when {
+                ready -> if (isLobsterInDarkTheme()) LobsterColors.DarkStatusOnline else LobsterColors.StatusOnline
+                syncError || connected -> warning
+                else -> if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(6.dp).background(dotColor, androidx.compose.foundation.shape.CircleShape))
                 Text(status, style = LobsterTypography.Caption, color = statusColor)

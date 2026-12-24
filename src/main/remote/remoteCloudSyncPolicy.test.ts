@@ -87,6 +87,7 @@ describe('remoteCloudSyncPolicy', () => {
       ['im-pristine', null],
       ['im-published', null],
       ['im-evidenced', null],
+      ['im-object', null],
     ] as const) {
       f.db.prepare("INSERT INTO cowork_sessions VALUES (?, ?, ?, 1, 1, 'idle')").run(id, id, taskId);
       f.db.prepare("INSERT INTO cowork_messages VALUES (?, ?, 'user', 'hi', '{}', 1, 1)").run(`m-${id}`, id);
@@ -98,6 +99,8 @@ describe('remoteCloudSyncPolicy', () => {
     f.db.prepare("UPDATE remote_sync SET device_id='dev-1', ack_seq=5, server_seq='10' WHERE local_id='im-published'").run();
     f.db.prepare("INSERT INTO remote_sync_admission_evidence VALUES ('admission:t','remote_sync','im-evidenced','{}')").run();
 
+    f.db.prepare("INSERT INTO im_session_mappings VALUES ('c4','popo:b','im-object','main')").run();
+    f.db.prepare("INSERT INTO remote_object_state VALUES('im-object','message',1,'{}')").run();
     const pruned = prunePristineExcludedRemoteSyncRows(f.db);
     expect(pruned).toBe(2);
 
@@ -112,6 +115,7 @@ describe('remoteCloudSyncPolicy', () => {
     expect(f.store.sync('desktop')).not.toBeNull();
     expect(f.store.sync('im-published')).not.toBeNull();
     expect(f.store.sync('im-evidenced')).not.toBeNull();
+    expect(f.store.sync('im-object')).not.toBeNull();
   });
 
   test('suppresses uploads for published legacy IM/scheduled sessions while preserving deletion tombstone sync', () => {
@@ -171,8 +175,11 @@ describe('remoteCloudSyncPolicy', () => {
 
     // Schema changes invalidate the cache cleanly
     f.db.exec('DROP TABLE im_session_mappings');
+    // The permanent marker remains authoritative after route cleanup.
+    expect(isCloudSyncExcludedSession(f.db, 'im-1')).toBe(true);
+    expect(shouldSuppressRemoteUpload(f.db, 'im-1')).toBe(true);
+    f.db.exec('DROP TABLE im_session_origins');
     expect(isCloudSyncExcludedSession(f.db, 'im-1')).toBe(false);
-    expect(shouldSuppressRemoteUpload(f.db, 'im-1')).toBe(false);
   });
 
   test('cloudSyncUploadSuppressedSessionSql matches shouldSuppressRemoteUpload before and after deletion tombstone', () => {

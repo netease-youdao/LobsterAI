@@ -12,7 +12,7 @@ import {
 import { MediaTaskStatus } from '../shared/media/constants';
 import { estimateVideoCredits } from '../shared/media/videoCreditEstimate';
 import { getLocalFileMimeType, resolveServableLocalPath } from './artifactLocalFileProtocol';
-import type { AskUserRequest } from './libs/mcpBridgeServer';
+import type { AskUserRequest } from './libs/hostBridgeTypes';
 
 export type VideoConfirmationModel = {
   pricing?: Record<string, unknown>;

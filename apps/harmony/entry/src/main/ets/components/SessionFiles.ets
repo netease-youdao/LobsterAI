@@ -6,7 +6,7 @@ import { Artifact, ArtifactLoader } from '../model/Artifacts';
 import { ArtifactHistory } from '../model/ArtifactHistory';
 import { ArtifactPages, ReadArtifactPage, localArtifactPages } from '../model/ArtifactPages';
 import { ArtifactCard } from './ArtifactCard';
-import { ActivityIndicator } from './ActivityIndicator';
+import { ActivityIndicator, refreshIndicator } from './ActivityIndicator';
 import { ReadRetryRow } from './ReadStateContent';
 
 @Component
@@ -108,7 +108,7 @@ export struct SessionFiles {
         SheetIconButton({controlId:'files-close',label:this.tr('关闭'),action:this.close})
       }.width('100%').constraintSize({minHeight:64}).padding({left:20,right:12})
       if (this.error && this.refreshError) { this.retryNotice() }
-      Refresh({refreshing:$$this.refreshing}) {
+      Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
         List({space:12}) {
           ForEach(this.rows, (row: ArtifactHistory) => {
             ListItem() {

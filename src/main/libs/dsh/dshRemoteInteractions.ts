@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -6,7 +7,7 @@ import { analyzeCommandDanger,CommandDangerReason } from '../../../common/comman
 import type { ApprovalDecisionOptions, ApprovalReconcileOptions, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
-import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem } from '../../../shared/remote/questions';
+import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem, RemoteQuestionStatus } from '../../../shared/remote/questions';
 import { t } from '../../i18n';
 import { sameOwner } from '../../remote/canonical';
 import { type QuestionRegistration, RemoteQuestionService } from '../../remote/remoteQuestionService';
@@ -18,6 +19,7 @@ import { describeExecApproval } from '../agentEngine/openclawApprovalAdapters';
 import type { CoworkRuntimeEvents, PermissionRequest, PermissionResult } from '../agentEngine/types';
 import type { DshApprovalCallContext } from './dshHostManager';
 import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
+import { isDshTransportError } from './dshTurnRecovery';
 import { type DshTypertClient, type DshWaterfallEvent, type DshWaterfallOutcome,DshWaterfallReceipt } from './dshTypertClient';
 
 type NativeReceipt = { owner: RemoteOwner; submissionId: string; eventId: string; sessionId: string; outcomeHash: string };
@@ -36,7 +38,7 @@ type Deps = {
   ready: () => boolean;
   emit: <K extends keyof CoworkRuntimeEvents>(event: K, ...args: Parameters<CoworkRuntimeEvents[K]>) => void;
 };
-const QUESTION_TTL_MS = 15 * 60_000;
+const REMOTE_INTERACTION_TTL_MS = 60 * 60_000;
 const CANONICAL_QUESTION_ID = /^[a-z][a-z0-9_]*$/u;
 const receiptKey = (id: string) => `dshDecisionReceipt:${id}`;
 
@@ -172,12 +174,32 @@ function isSafeRemoteDisplayText(text: string): boolean {
     && !SENSITIVE_DISPLAY_PATTERN.test(text);
 }
 
-function isSensitiveSystemOrHiddenPath(targetPath: string): boolean {
+function canShortenFilePreview(targetPath: string, workspace: string): boolean {
   const normalized = path.posix.normalize(targetPath.replace(/\\/g, '/'));
   if (/^\/(?:etc|System|Library|usr|bin|sbin|var|private\/etc)(?:\/|$)/u.test(normalized)) {
-    return true;
+    return false;
   }
-  return normalized.split('/').some(segment => segment.startsWith('.') && segment !== '.' && segment !== '..');
+  const hidden = normalized.split('/').filter(segment => segment.startsWith('.') && segment !== '.' && segment !== '..');
+  if (!hidden.length) return true;
+
+  // Among hidden paths, only the session's own scratch directory is eligible.
+  if (hidden.length !== 1 || hidden[0] !== '.dsh-temp' || !path.isAbsolute(workspace)) return false;
+  if (targetPath.split(path.sep).includes('..')) return false;
+  const parts = path.relative(workspace, targetPath).split(path.sep);
+  if (parts.length < 2 || parts[0] !== hidden[0]) return false;
+  let current = workspace;
+  try {
+    for (const [index, part] of parts.entries()) {
+      current = path.join(current, part);
+      const stat = lstatSync(current, { throwIfNoEntry: false });
+      if (!stat) return true;
+      if (index === parts.length - 1) return stat.isFile() && stat.nlink === 1;
+      if (!stat.isDirectory()) return false;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function truncateUtf8ToBytes(text: string, maxBytes: number): string {
@@ -205,7 +227,7 @@ function formatBoundedFileSummary(
   prefix: string,
   targetLine: string,
   body: string,
-  allowTruncation: boolean,
+  allowTruncation: () => boolean,
 ): string | undefined {
   const header = `${prefix}\n${targetLine}`;
   if (!body) {
@@ -215,7 +237,7 @@ function formatBoundedFileSummary(
   if (Buffer.byteLength(full, 'utf8') <= 4096) {
     return full;
   }
-  if (!allowTruncation) {
+  if (!allowTruncation()) {
     return undefined;
   }
   const truncatedNote = t('remoteDecisionPreviewTruncated', { chars: String(body.length) });
@@ -278,7 +300,7 @@ function describeNativeScript(args: Record<string, unknown>, cwd: string, powerS
 
 // Native filesystem mutation tools (`write`, `edit`, `apply_patch`) can request
 // sandbox escalation when targeting paths outside the workspace or under read-only mode.
-function describeNativeFileOperation(toolName: string, args: Record<string, unknown>, baseCwd: string) {
+function describeNativeFileOperation(toolName: string, args: Record<string, unknown>, baseCwd: string, workspace: string) {
   const escalated = args.sandbox_permissions === 'danger-full-access'
     || args.sandbox_permissions === 'workspace-write';
   if (args.sandbox_permissions !== undefined && !escalated) return;
@@ -302,7 +324,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
       prefix,
       targetPath,
       normalizedContent,
-      !isSensitiveSystemOrHiddenPath(targetPath),
+      () => canShortenFilePreview(targetPath, workspace),
     );
     return summary ? { title, summary, remoteSafe: true } : undefined;
   }
@@ -332,7 +354,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
       prefix,
       targetPath,
       diffPreview,
-      !isSensitiveSystemOrHiddenPath(targetPath),
+      () => canShortenFilePreview(targetPath, workspace),
     );
     return summary ? { title, summary, remoteSafe: true } : undefined;
   }
@@ -348,7 +370,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
     if (!isSafeRemoteDisplayText(targetLine) || !isSafeRemoteDisplayText(normalizedPatch)) {
       return;
     }
-    const allowTruncation = !hasDeletion && targets.every(target => !isSensitiveSystemOrHiddenPath(target));
+    const allowTruncation = () => !hasDeletion && targets.every(target => canShortenFilePreview(target, workspace));
     const title = t('remoteDecisionApplyPatchTitle');
     const prefix = t(escalated ? 'remoteDecisionEscalatedApplyPatch' : 'remoteDecisionApplyPatch');
     const summary = formatBoundedFileSummary(prefix, targetLine, normalizedPatch, allowTruncation);
@@ -434,7 +456,7 @@ export class DshRemoteInteractions {
         ? native.effectiveWorkdir
         : session.cwd;
       if (path.isAbsolute(baseCwd)) {
-        const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd);
+        const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd, session.cwd);
         if (fsDescription) return fsDescription;
       }
     }
@@ -487,7 +509,7 @@ export class DshRemoteInteractions {
           } : {}),
           ...(item.nativeApproval?.workspaceDeletion ? { deletionFingerprint: item.nativeApproval.workspaceDeletion.fingerprint } : {}),
         },
-        createdAtMs: now, expiresAtMs: now + QUESTION_TTL_MS,
+        createdAtMs: now, expiresAtMs: now + REMOTE_INTERACTION_TTL_MS,
       });
       if (!state) return false;
       request.approval = state;
@@ -503,8 +525,12 @@ export class DshRemoteInteractions {
       }
       const { items, rawIdByWireId } = normalized;
       wireIdByRawId = normalized.wireIdByRawId;
+      // The deadline is part of the operation digest. Replay must preserve the
+      // original deadline and still match the owner, turn, call and questions.
+      const previous = this.questions.getState(request.requestId);
+      const expiresAt = previous ? Date.parse(previous.expiresAt) : now + REMOTE_INTERACTION_TTL_MS;
       const state = this.questions.register({
-        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, remoteOnlyExpiry: true, questions: items,
+        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt, remoteOnlyExpiry: true, questions: items,
         resolve: async (response, submissionId) => {
           const answers = items.map(q => {
             const values = response.answers[q.questionId] ?? [];
@@ -521,7 +547,8 @@ export class DshRemoteInteractions {
           return { kind: result === DshWaterfallReceipt.Stale ? 'known_not_applied' : 'unknown' };
         },
       });
-      if (!state || state.requiresLocalAction && !state.remoteAllowed && state.resolution.phase === 'idle') return false;
+      if (!state || state.status !== RemoteQuestionStatus.Pending) return false;
+      if (state.requiresLocalAction && !state.remoteAllowed && state.resolution.phase === 'idle' && expiresAt > now) return false;
     }
     this.live.set(request.requestId, {
       ...item,
@@ -621,7 +648,8 @@ export class DshRemoteInteractions {
     if (!item) return;
     this.live.delete(id);
     try {
-      if (item.question) this.questions.cancelRequest(id);
+      if (item.question && isDshTransportError(item.event.signal.reason)) this.questions.suspend(id);
+      else if (item.question) this.questions.cancelRequest(id);
       else this.approvals.cancelRequest(id);
     } catch {
       // The original dispatcher has been detached even if its durable projection is unavailable.

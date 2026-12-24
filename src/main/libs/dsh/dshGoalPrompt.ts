@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import { isGoalCommandPrompt } from '../../../shared/cowork/goalCommand';
+
 const goalSession = new AsyncLocalStorage<string>();
 const pending = new Map<string, number>();
 
@@ -12,8 +14,7 @@ export function preparingLocalGoalCommand(sessionId: string): boolean {
   return pending.has(sessionId);
 }
 
-export async function withLocalGoalCommand<T>(sessionId: string, command: string, work: () => Promise<T>): Promise<T> {
-  if (!isGoalCommandPrompt(command)) return work();
+export async function runInLocalGoalScope<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
   pending.set(sessionId, (pending.get(sessionId) ?? 0) + 1);
   try { return await goalSession.run(sessionId, work); }
   finally {
@@ -23,6 +24,9 @@ export async function withLocalGoalCommand<T>(sessionId: string, command: string
   }
 }
 
-export function isGoalCommandPrompt(prompt: string): boolean {
-  return /^\/goal(?=$|\s)/i.test(prompt.trim());
+export async function withLocalGoalCommand<T>(sessionId: string, command: string, work: () => Promise<T>): Promise<T> {
+  if (!isGoalCommandPrompt(command)) return work();
+  return runInLocalGoalScope(sessionId, work);
 }
+
+export { isGoalCommandPrompt };

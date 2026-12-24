@@ -41,24 +41,60 @@ export class SessionDeletionService {
     const accountEpoch = this.getAccountEpoch?.();
     const telemetry = captureRemoteTelemetry({ lane: 'control', operation_kind: 'deletion', remote_owner_id: actor?.userId, owner_scope_id: actor?.scopeKey });
     const targets = new Map(ids.map(id => {
-      this.store.remote.assertActor(id, actor);
-      return [id, { guardVersion: this.store.remote.deletionGuard(id).version, runId: this.store.remote.run(id)?.runId ?? null }];
+      const readOnly = this.store.remote.assertHistoryReader(id, actor);
+      return [id, {
+        readOnly,
+        guardVersion: readOnly ? null : this.store.remote.deletionGuard(id).version,
+        runId: readOnly ? null : this.store.remote.run(id)?.runId ?? null,
+      }];
     }));
     const assertCurrentTargets = (): void => {
       const currentActor = this.getOwner();
       if (accountEpoch !== this.getAccountEpoch?.()
         || (actor ? !sameOwner(actor, currentActor) : currentActor !== null)) throw new Error(t('sessionDeletionTargetChanged'));
       for (const [id, target] of targets) {
-        this.store.remote.assertActor(id, currentActor);
-        if (this.store.remote.deletionGuard(id).version !== target.guardVersion
-          || (this.store.remote.run(id)?.runId ?? null) !== target.runId) throw new Error(t('sessionDeletionTargetChanged'));
+        const readOnly = this.store.remote.assertHistoryReader(id, currentActor);
+        if (readOnly !== target.readOnly) throw new Error(t('sessionDeletionTargetChanged'));
+        if (!readOnly && (this.store.remote.deletionGuard(id).version !== target.guardVersion
+          || (this.store.remote.run(id)?.runId ?? null) !== target.runId)) throw new Error(t('sessionDeletionTargetChanged'));
       }
     };
     for (const sessionId of ids) {
       assertCurrentTargets();
-      const run = this.store.remote.run(sessionId);
+      if (targets.get(sessionId)?.readOnly) {
+        if (this.runtime.isSessionActive?.(sessionId) === true) {
+          const confirmed = await this.runtime.cancelSessionConfirmed?.(sessionId);
+          assertCurrentTargets();
+          if (!confirmed) throw new Error(t('sessionDeletionStopUnconfirmed'));
+        }
+        continue;
+      }
+      let run = this.store.remote.run(sessionId);
+      const bindingKindFor = (targetRun: typeof run) => targetRun
+        ? classifyPersistedRunBinding(
+          this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
+          targetRun.runId,
+        )
+        : null;
+      if (this.reconcileSession && run?.status === RemoteRunStatus.Reconciling
+        && this.runtime.isSessionActive?.(sessionId) === false && this.store.remote.get(`runCommand:${sessionId}`) === null
+        && bindingKindFor(run) === LegacyRunClassification.ActiveDshBinding) {
+        await this.reconcileSession(sessionId).catch(() => false);
+        assertCurrentTargets();
+        run = this.store.remote.run(sessionId);
+        if (run && !terminal.has(run.status) && this.store.remote.get<{ runId: string }>(`desktopStop:${sessionId}`)?.runId === run.runId) {
+          throw new Error(t('sessionDeletionStopUnconfirmed'));
+        }
+      }
       if (this.runtime.isSessionActive?.(sessionId) === true || run && !terminal.has(run.status)) {
-        const confirmed = await this.runtime.cancelSessionConfirmed?.(sessionId);
+        const useDesktopStop = Boolean(
+          this.runtime.stopDesktopSession
+          && this.store.remote.get(`runCommand:${sessionId}`) === null
+          && bindingKindFor(run) === LegacyRunClassification.ActiveDshBinding,
+        );
+        const confirmed = useDesktopStop
+          ? await this.runtime.stopDesktopSession!(sessionId, assertCurrentTargets)
+          : await this.runtime.cancelSessionConfirmed?.(sessionId);
         // A stop response must not mutate a replaced run or a later account generation.
         assertCurrentTargets();
         const currentRun = this.store.remote.run(sessionId);
@@ -66,12 +102,7 @@ export class SessionDeletionService {
           // A retired pre-DSH OpenClaw reconciling run cannot be queried or stopped on DSH.
           // When not active in this runtime, allow user-initiated deletion without forging a
           // synthetic Cancelled status on the historical run record.
-          const bindingKind = currentRun
-            ? classifyPersistedRunBinding(
-              this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
-              currentRun.runId,
-            )
-            : null;
+          const bindingKind = bindingKindFor(currentRun);
           const retiredOpenClaw = Boolean(
             this.runtime.isSessionActive?.(sessionId) !== true
             && currentRun?.status === RemoteRunStatus.Reconciling

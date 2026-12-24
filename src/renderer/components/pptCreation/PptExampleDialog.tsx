@@ -236,7 +236,8 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
     }
     let text = direct
       ? buildPptDirectPrompt(prompt, language, catalog.templates.find(template => template.id === example.templateId)?.file.name,
-        showDelivery && !hasAttachedPptx && example.slideCount <= NATIVE_SLIDE_LIMIT ? delivery : undefined)
+        showDelivery && !hasAttachedPptx && example.slideCount <= NATIVE_SLIDE_LIMIT ? delivery : undefined,
+        promptEdited ? undefined : example)
       : buildPptCreationPrompt(example, {
         language,
         useDemo: false,
@@ -245,8 +246,10 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
         slideCount,
         delivery: showDelivery ? delivery : undefined,
         workflow,
-        templateName: selectedTemplate?.file.name ?? saved?.name,
-        sourceDeck: false,
+        templateName: selectedTemplate?.file.name ?? chosen?.find(file => file.role === MaterialRole.Template)?.name,
+        templateId: selectedTemplate?.id,
+        explicitScenario: Boolean(choice.role && editable),
+        sourceDeck: chosen?.some(file => file.role === MaterialRole.Original || file.role === MaterialRole.Current),
       });
     if (coverSeed && files.includes(coverSeed.file)) {
       text = buildCoverContinuationPrompt(text, coverSeed.file.name, language);

@@ -11,6 +11,7 @@ import { shapeNameOf, shapesIn, slideTree } from '../../src/renderer/services/of
 import { el } from '../../src/renderer/services/office/slides/slidesXml';
 import { SlidesEditType as Edit, SlidesShapeKind } from '../../src/shared/office/slides/slidesAgent';
 import { MetricLanguage, metricTokens } from '../../src/shared/pptCreation/metrics';
+import { backdrop } from './files';
 import { type Contents, type Illustration, layoutPage, PictureName, resolvePalette } from './layout';
 import { layoutSequence } from './layoutSequence';
 import { finalizeNewPresentation, openPresentation } from './nativePackage';
@@ -169,9 +170,12 @@ export async function createPresentation(plan: PreparedPlan, assets: ReadonlyMap
   deck.theme = { headFontFace: font, bodyFontFace: font };
   const frames: Contents[] = transform ? [] : layoutSequence(plan, assets);
   // A reviewed template controls its own slots and cannot be optimised across slides.
-  if (transform) for (const i of plan.pages.keys()) frames.push(transform(layoutPage(plan, i, assets, frames), i, plan));
+  if (transform) for (const i of plan.pages.keys()) frames.push(transform(layoutPage(plan, i, assets, frames, true), i, plan));
   const colors = resolvePalette(plan, assets);
-  frames.forEach((frame, i) => render(deck, plan, frame, i, font, colors));
+  for (const [i, frame] of frames.entries()) {
+    if (frame.photo?.bleed) frame.photo.image = await backdrop(frame.photo.image);
+    render(deck, plan, frame, i, font, colors);
+  }
   const pkg = finalizeNewPresentation(new Uint8Array(await deck.write({ outputType: 'arraybuffer' }) as ArrayBuffer));
   for (const { part, index } of slideRefs(pkg)) {
     const key = plan.pages[index].id;

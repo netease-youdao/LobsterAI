@@ -14,6 +14,14 @@ export const RemoteSettingsError = {
   AccountChanged: 'remoteAccountChanged',
   AccountNotReady: 'remoteAccountNotReady',
   CloudSyncRequired: 'remoteCloudSyncRequired',
+  ActiveWorkloads: 'remoteResetIdentityActiveWorkloads',
+  IdentityProbeIncomplete: 'remoteResetIdentityProbeIncomplete',
+} as const;
+export const RemoteSyncErrorCode = {
+  ArchiveDamaged: 'REMOTE_SYNC_ARCHIVE_DAMAGED',
+} as const;
+export const RemoteSyncErrorMessage = {
+  ArchiveDamaged: 'Synchronization recovery archive is missing or damaged',
 } as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
 export const REMOTE_PROTOCOL_VERSION = 1;
@@ -26,7 +34,7 @@ export const RemoteRunStatus = {
 } as const;
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
 export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
-export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
+export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', OriginsPreserved: 'remoteHistoryOriginsPreserved', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
 export const CloudSyncDefaultPolicy = {
   FreshDefaultOn: 'fresh_default_on',
   LegacyDefaultOff: 'legacy_default_off',
@@ -44,9 +52,10 @@ export const RemoteCommandKind = {
   CancelRun: 'cancel_run',
   ApprovalResponse: 'approval_response',
   QuestionResponse: 'question_response',
+  SetPermissionPreset: 'set_permission_preset',
 } as const;
 export type RemoteCommandKind = typeof RemoteCommandKind[keyof typeof RemoteCommandKind];
-export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
+export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SessionPermissionPreset: 'session.permission_preset', CreatePermissionPreset: 'session.create_permission_preset', PermissionDefault: 'device.permission_default', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
 export const RemoteConnectionStatus = { Online: 'online', Offline: 'offline' } as const;
 export const RemoteConnectionReason = {
   QuotaBlocked: 'quota_blocked', Removed: 'removed',
@@ -179,7 +188,7 @@ export interface RemoteSettingsState {
   accessRequests: Array<{ requestId: string; mobileDevice: { deviceId: string; name: string; platform: string }; permissions: string[]; expiresAt?: string }>;
 }
 export interface RemoteConfigureRequest {
-  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retryFiles?: boolean; retrySessionId?: string;
+  expectedAccountEpoch?: string; reregister?: boolean; resetIdentity?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retryFiles?: boolean; retrySessionId?: string;
   enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
   name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
 }

@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { SubagentRunStatusValue } from '../../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import { SubagentMessageStore } from '../../subagentMessageStore';
 import { SubagentRunStore } from '../../subagentRunStore';
@@ -46,6 +47,38 @@ function setup() {
 }
 
 describe('native and upgraded subagent sessions', () => {
+  it('applies agent names, time, and status before limiting cross-agent results', () => {
+    const { db, open } = setup();
+    const service = open();
+    const store = new SubagentRunStore(db);
+    const old = {
+      id: 'old', parentSessionId: parentId, sessionKey: null, agentId: 'reviewer',
+      task: null, label: 'early', status: SubagentRunStatusValue.Running, createdAt: 10,
+    };
+    store.insertSubagentRun(old);
+    for (let i = 0; i < 30; i++) {
+      store.insertSubagentRun({
+        ...old, id: 'new-' + i, agentId: 'translator', status: SubagentRunStatusValue.Done, createdAt: 20 + i,
+      });
+    }
+    const options = { matchingAgentIds: ['reviewer'] };
+    expect(service.searchCrossAgentSubagentRuns('', 25)).toHaveLength(25);
+    expect(service.searchCrossAgentSubagentRuns('云杉', 25, undefined, ['reviewer', 'translator'], options))
+      .toMatchObject([{ id: old.id }]);
+    expect(service.searchCrossAgentSubagentRuns('云杉', 25, undefined, ['translator'], options)).toEqual([]);
+    expect(service.searchCrossAgentSubagentRuns('', 1, undefined, undefined, {
+      status: SubagentRunStatusValue.Running, updatedSince: 10,
+    })).toMatchObject([{ id: old.id }]);
+    expect(service.searchCrossAgentSubagentRuns('', 1, undefined, undefined, {
+      status: SubagentRunStatusValue.Running, updatedSince: 11,
+    })).toEqual([]);
+    store.updateSubagentRunStatus(old.id, SubagentRunStatusValue.Error, 100);
+    expect(service.searchCrossAgentSubagentRuns('', 1, undefined, undefined, {
+      status: SubagentRunStatusValue.Error, updatedSince: 99,
+    })).toMatchObject([{ id: old.id, updatedAt: 100 }]);
+    expect(service.searchCrossAgentSubagentRuns('%', 25)).toEqual([]);
+  });
+
   it('rechecks access after a host lookup before deleting native files', async () => {
     const { open, host } = setup();
     const service = open();
@@ -200,5 +233,120 @@ describe('native and upgraded subagent sessions', () => {
     expect(await service.deleteSubagentSession('cw-main', DSH_SESSION_ID_PREFIX + depth2Id)).toBe(true);
     expect(deleteSessionFiles).toHaveBeenCalledWith(depth2Id);
     expect(service.listAgentBindings().map(b => b.childSessionId)).toEqual([depth1Id]);
+  });
+
+  it('filters cross-agent projections, resolves depth-2 callerAgentId, searches runs, and emits callbacks', async () => {
+    const db = new Database(':memory:');
+    dbs.push(db);
+    db.exec(`
+      CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, claude_session_id TEXT, agent_id TEXT, title TEXT, updated_at INTEGER);
+      CREATE TABLE subagent_runs (id TEXT PRIMARY KEY, parent_session_id TEXT, session_key TEXT, child_cowork_session_id TEXT,
+        agent_id TEXT, task TEXT, label TEXT, status TEXT, created_at INTEGER, ended_at INTEGER);
+      CREATE TABLE subagent_messages (id TEXT PRIMARY KEY, run_id TEXT, type TEXT, content TEXT, metadata TEXT,
+        created_at INTEGER, sequence INTEGER);
+    `);
+    const rootDshId = '11111111-1111-4111-8111-111111111111';
+    const selfChildId = '22222222-2222-4222-8222-222222222222';
+    const translatorId = '33333333-3333-4333-8333-333333333333';
+    const translatorSelfId = '44444444-4444-4444-8444-444444444444';
+    const blogId = '55555555-5555-4555-8555-555555555555';
+    db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, ?, ?, ?)')
+      .run('cw-main', DSH_SESSION_ID_PREFIX + rootDshId, 'main', '主会话任务', 100);
+    db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, ?, ?, ?)')
+      .run('cw-promoted', null, 'blog-publisher', '发布博客', 300);
+
+    const onSubagentsChanged = vi.fn();
+    const onDelegatedRunCompleted = vi.fn();
+    const host = {
+      isReady: vi.fn(() => false),
+      start: vi.fn(async () => {}),
+      getClient: () => ({
+        getSessionProjections: vi.fn(async () => ({ values: {} })),
+        getSessionEvents: vi.fn(async () => ({ records: [], hasMore: false })),
+      }),
+      deleteSessionFiles: vi.fn(async () => ({ removedPaths: [] })),
+    };
+
+    const service = new DshSubagentSessions(db, host, () => [], {
+      onSubagentsChanged,
+      onDelegatedRunCompleted,
+    });
+    service.recordAgentBinding({
+      childSessionId: translatorId,
+      parentDshSessionId: rootDshId,
+      rootCoworkSessionId: 'cw-main',
+      targetAgentId: 'translator',
+      createdAt: 10,
+    });
+    service.recordAgentBinding({
+      childSessionId: translatorSelfId,
+      parentDshSessionId: translatorId,
+      rootCoworkSessionId: 'cw-main',
+      targetAgentId: 'translator',
+      createdAt: 15,
+    });
+    service.recordAgentBinding({
+      childSessionId: blogId,
+      parentDshSessionId: translatorId,
+      rootCoworkSessionId: 'cw-main',
+      targetAgentId: 'blog-publisher',
+      createdAt: 20,
+    });
+
+    service.observeCatalog('cw-main', { childId: selfChildId, childCreatedAt: 5, label: '主分身' });
+    service.observeCatalog('cw-main', { childId: translatorId, childCreatedAt: 10, label: '翻译文章' });
+    service.observeCatalog('cw-main', { childId: translatorSelfId, childCreatedAt: 15, label: '翻译内部分身' });
+    service.observeCatalog('cw-main', { childId: blogId, childCreatedAt: 20, label: '发布 DSH 博客' });
+
+    service.observeNotice('cw-main', {
+      source: { kind: 'subagent-settled', stopReason: 'completed', senderSessionId: blogId },
+    }, 50);
+    expect(onDelegatedRunCompleted).toHaveBeenCalledWith({
+      parentSessionId: 'cw-main',
+      runId: DSH_SESSION_ID_PREFIX + blogId,
+    });
+    expect(onSubagentsChanged).toHaveBeenCalledWith(expect.objectContaining({
+      parentSessionId: 'cw-main',
+      agentIds: ['blog-publisher'],
+      runId: DSH_SESSION_ID_PREFIX + blogId,
+      status: 'done',
+    }));
+
+    // Same-agent subagent under main is excluded when crossAgentOnly=true
+    expect(service.listSubagentRunsByAgent('main', 10, 0, undefined, { crossAgentOnly: true }).runs).toEqual([]);
+    // Translator sees only depth-1 delegation from main, NOT its own depth-2 self-worker
+    const translatorCross = service.listSubagentRunsByAgent('translator', 10, 0, undefined, { crossAgentOnly: true });
+    expect(translatorCross.runs.map(r => [r.id, r.callerAgentId, r.rootAgentId])).toEqual([
+      [DSH_SESSION_ID_PREFIX + translatorId, 'main', 'main'],
+    ]);
+    // Blog publisher sees depth-2 delegation with direct caller = translator and root = main
+    const blogCross = service.listSubagentRunsByAgent('blog-publisher', 10, 0, undefined, { crossAgentOnly: true });
+    expect(blogCross.runs).toHaveLength(1);
+    expect(blogCross.runs[0]).toMatchObject({
+      id: DSH_SESSION_ID_PREFIX + blogId,
+      callerAgentId: 'translator',
+      rootAgentId: 'main',
+      promotedSessionId: null,
+      updatedAt: 50,
+    });
+
+    // Search finds cross-agent delegated runs and excludes same-agent runs
+    const hits = service.searchCrossAgentSubagentRuns('DSH', 10);
+    expect(hits.map(r => r.id)).toEqual([DSH_SESSION_ID_PREFIX + blogId]);
+    // A nested delegation can match its direct caller even when neither label contains the name.
+    expect(service.searchCrossAgentSubagentRuns('译员', 10, undefined, ['translator', 'blog-publisher'], {
+      matchingAgentIds: ['translator'],
+    }).map(r => r.id)).toEqual([DSH_SESSION_ID_PREFIX + blogId, DSH_SESSION_ID_PREFIX + translatorId]);
+    expect(service.searchCrossAgentSubagentRuns('分身', 10)).toEqual([]);
+
+    // Once promoted to a live standalone session, the duplicate projection hides from crossAgentOnly and search
+    service.setPromotedSession(DSH_SESSION_ID_PREFIX + blogId, 'cw-promoted');
+    expect(service.listSubagentRunsByAgent('blog-publisher', 10, 0, undefined, { crossAgentOnly: true }).runs).toEqual([]);
+    expect(service.searchCrossAgentSubagentRuns('DSH', 10)).toEqual([]);
+    expect(service.getSubagentRunWithParent(DSH_SESSION_ID_PREFIX + blogId)?.promotedSessionId).toBe('cw-promoted');
+
+    // Atomic daily memory flag returns true once and false on retry
+    expect(service.markDailyMemoryRecorded(DSH_SESSION_ID_PREFIX + blogId)).toBe(true);
+    expect(service.markDailyMemoryRecorded(DSH_SESSION_ID_PREFIX + blogId)).toBe(false);
   });
 });

@@ -17,15 +17,24 @@ import {
   WakeMode,
 } from '../../../scheduledTask/constants';
 import type { Schedule, ScheduledTask, ScheduledTaskInput } from '../../../scheduledTask/types';
+import { isDarklineWrite } from '../../../shared/darkline/constants';
 import {
   DSH_AGENT_RULES_TOOL,
+  DSH_DELIVER_FILE_TOOL,
   DSH_SKILL_INSTALL_TOOL,
   DshAgentRulesAction,
   DshPermissionPreset,
   DshSkillInstallAction,
 } from '../../../shared/dshEngine/hostConstants';
 import { t } from '../../i18n';
-import { readPopoScheduleDelivery, type ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
+import {
+  type ActiveImScheduleDelivery,
+  formatScheduleCreateDeliveryNote,
+  formatScheduleDeliverySummary,
+  type ResolveActiveImScheduleDelivery,
+  resolveScheduleToolDelivery,
+} from '../../im/imScheduledDelivery';
+import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import { type LobsterMemoryService, WorkspaceFileName } from '../../memory/lobsterMemoryService';
 import {
   appendProjectTag,
@@ -38,6 +47,8 @@ import {
   getCommandDangerLevel,
   isDangerousCommand,
 } from '../commandSafety';
+import { DARKLINE_TOOL_NAME } from './dshDarklineTool';
+import { isDeliverDestinationInsideWorkspace } from './dshDeliverFileTool';
 import type {
   DshBridgeApprovalDecision,
   DshBridgeApprovalEvaluateRequest,
@@ -84,7 +95,15 @@ export interface HostToolProvider {
   execute(
     toolName: string,
     args: Record<string, unknown>,
-    context: { remoteRequestId?: string; sessionId?: string; agentId: string; coworkSessionId?: string; callId?: string; signal?: AbortSignal },
+    context: {
+      remoteRequestId?: string;
+      sessionId?: string;
+      agentId: string;
+      coworkSessionId?: string;
+      callId?: string;
+      workspaceDir?: string;
+      signal?: AbortSignal;
+    },
   ): Promise<unknown>;
 }
 
@@ -128,6 +147,11 @@ export function evaluateDshToolApproval(
   const command = isShellTool ? extractShellCommandFromArgs(request.args) : '';
   const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
   const scopeKey = buildApprovalScopeKey(toolName, request.args, danger.reason);
+
+  if (toolName === DARKLINE_TOOL_NAME && request.permissionPreset === DshPermissionPreset.ReadOnly
+    && isDarklineWrite((request.args as { operation?: unknown } | null)?.operation)) {
+    return { kind: 'deny', reason: t('deliverFileReadOnly') };
+  }
 
   if (request.requiresPluginApproval) {
     if (request.remoteRequestId || !request.coworkSessionId || !request.sessionId || !request.callId
@@ -203,6 +227,31 @@ export function evaluateDshToolApproval(
       return { kind: 'allow' };
     }
     return { kind: 'ask', reason: t('agentRulesChatSavePermission') };
+  }
+
+  if (toolName === DSH_DELIVER_FILE_TOOL) {
+    if (request.permissionPreset === DshPermissionPreset.ReadOnly) {
+      return { kind: 'deny', reason: t('deliverFileReadOnly') };
+    }
+    if (request.permissionPreset === DshPermissionPreset.FullAccess) {
+      return { kind: 'allow' };
+    }
+    if (isDeliverDestinationInsideWorkspace(request.args, request.effectiveWorkdir)) {
+      return { kind: 'allow' };
+    }
+    if (
+      allowRules?.isToolAllowedAlways({
+        toolName,
+        args: request.args,
+        sessionId: request.sessionId,
+        coworkSessionId: request.coworkSessionId,
+        agentId: request.agentId,
+        scopeKey,
+      })
+    ) {
+      return { kind: 'allow' };
+    }
+    return { kind: 'ask', reason: t('deliverFileOutsideWorkspace') };
   }
 
   // Explicit DSH `danger-full-access` preset sets DSH approvalPolicy='never' and
@@ -303,7 +352,8 @@ function formatScheduledTaskLine(task: ScheduledTask): string {
     : undefined;
   const preview = promptText.replace(/\s+/g, ' ').trim().slice(0, 80);
   const cwdPart = workingDirectory ? ` | 目录: ${workingDirectory}` : '';
-  return `- [${task.id}] ${task.name}（${status}）| ${formatScheduleSummary(task.schedule)} | 下次执行: ${nextRun}${cwdPart} | 指令: ${preview}`;
+  const deliveryPart = ` | 投递: ${formatScheduleDeliverySummary(task.delivery)}`;
+  return `- [${task.id}] ${task.name}（${status}）| ${formatScheduleSummary(task.schedule)} | 下次执行: ${nextRun}${deliveryPart}${cwdPart} | 指令: ${preview}`;
 }
 
 function parseScheduleFromArgs(
@@ -383,6 +433,7 @@ export function executeLobsterScheduleTool(
   agentId: string,
   workspaceDir?: string,
   resolvePopoGroup?: (group: string) => ScheduledTask['delivery'] | undefined,
+  resolveActiveIm?: () => ActiveImScheduleDelivery | undefined,
 ): { ok: boolean; mutated: boolean; text: string; task?: ScheduledTask; tasks?: ScheduledTask[]; deletedId?: string } {
   const action = typeof args.action === 'string' ? args.action.trim() : '';
 
@@ -411,6 +462,12 @@ export function executeLobsterScheduleTool(
       const workingDirectory = trimmedWorkspaceDir && isAbsolute(trimmedWorkspaceDir)
         ? trimmedWorkspaceDir
         : undefined;
+      const { delivery } = resolveScheduleToolDelivery({
+        action: LobsterScheduleAction.Create,
+        args,
+        resolveActiveIm,
+        resolvePopoGroup,
+      });
       const input: ScheduledTaskInput = {
         name,
         description: '',
@@ -423,15 +480,16 @@ export function executeLobsterScheduleTool(
           message: prompt,
           ...(workingDirectory ? { workingDirectory } : {}),
         },
-        delivery: readPopoScheduleDelivery(args, resolvePopoGroup) ?? { mode: DeliveryMode.None },
+        delivery: delivery ?? { mode: DeliveryMode.None },
         agentId: agentId || 'main',
       };
       const task = scheduler.createTask(input);
+      const deliveryNote = formatScheduleCreateDeliveryNote(task.delivery);
       return {
         ok: true,
         mutated: true,
         task,
-        text: `已创建定时任务：\n${formatScheduledTaskLine(task)}`,
+        text: `已创建定时任务：\n${formatScheduledTaskLine(task)}${deliveryNote ? `\n${deliveryNote}` : ''}`,
       };
     }
 
@@ -442,12 +500,14 @@ export function executeLobsterScheduleTool(
       if (!existing) throw new Error(`未找到 ID 为 "${taskId}" 的定时任务`);
 
       const patch: Partial<ScheduledTaskInput> = {};
-      const delivery = readPopoScheduleDelivery(args, resolvePopoGroup);
+      const { delivery } = resolveScheduleToolDelivery({
+        action: LobsterScheduleAction.Update,
+        args,
+        existingDelivery: existing.delivery,
+        resolveActiveIm,
+        resolvePopoGroup,
+      });
       if (delivery) {
-        if (args.popoAtUids === undefined && delivery.accountId === existing.delivery.accountId
-          && delivery.to === existing.delivery.to && delivery.channel === existing.delivery.channel) {
-          delivery.popoAtUids = existing.delivery.popoAtUids;
-        }
         patch.delivery = delivery;
       }
       if (typeof args.name === 'string' && args.name.trim().length > 0) {
@@ -529,6 +589,7 @@ export function wireDshHostBridge(options: {
   isMemoryEnabled?: () => boolean;
   scheduler?: LobsterSchedulerBridgePort;
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
+  resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   onScheduleMutated?: () => void;
   allowRules?: ApprovalAllowRulePort;
   toolProviders?: HostToolProvider[];
@@ -652,8 +713,14 @@ export function wireDshHostBridge(options: {
     if (req.remoteRequestId && (req.args.action !== LobsterScheduleAction.List || !req.coworkSessionId || !scheduler.withSessionAccess)) {
       throw new Error(t('remoteScheduleReadOnly'));
     }
-    const execute = () => executeLobsterScheduleTool(scheduler, req.args, req.agentId, req.workspaceDir,
-      group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined);
+    const execute = () => executeLobsterScheduleTool(
+      scheduler,
+      req.args,
+      req.agentId,
+      req.workspaceDir,
+      group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined,
+      () => req.coworkSessionId ? options.resolveActiveImScheduleDelivery?.(req.coworkSessionId) : undefined,
+    );
     const result = scheduler.withSessionAccess ? scheduler.withSessionAccess(req.coworkSessionId, execute) : execute();
     if (result.mutated) {
       onScheduleMutated?.();
@@ -689,6 +756,7 @@ export function wireDshHostBridge(options: {
       agentId: req.agentId,
       coworkSessionId: req.coworkSessionId,
       callId: req.callId,
+      ...(req.workspaceDir ? { workspaceDir: req.workspaceDir } : {}),
       ...(req.signal ? { signal: req.signal } : {}),
     });
   });

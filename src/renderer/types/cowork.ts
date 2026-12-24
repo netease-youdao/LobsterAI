@@ -27,6 +27,10 @@ import type {
   CoworkTurnUsageAnchor,
 } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkModelChange } from '../../shared/cowork/modelChange';
+import {
+  CoworkCollaborationMode,
+  type CoworkPlanState,
+} from '../../shared/cowork/planMode';
 import type { CoworkSessionContentMatch } from '../../shared/cowork/search';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import type { CoworkTurnOutcome } from '../../shared/cowork/turnOutcome';
@@ -66,13 +70,7 @@ export type CoworkMessageType = 'user' | 'assistant' | 'tool_use' | 'tool_result
 export type CoworkExecutionMode = 'auto' | 'local' | 'sandbox';
 export type CoworkAgentEngine = 'dsh';
 
-export const CoworkCollaborationMode = {
-  Default: 'default',
-  Plan: 'plan',
-} as const;
-
-export type CoworkCollaborationMode =
-  typeof CoworkCollaborationMode[keyof typeof CoworkCollaborationMode];
+export { CoworkCollaborationMode, type CoworkPlanState };
 
 export const OpenClawSessionKeepAlive = {
   OneDay: '1d',
@@ -220,6 +218,8 @@ export interface CoworkMessage {
 
 // Cowork session
 export interface CoworkSession {
+  readOnlyHistory?: boolean;
+  readOnlyRestoreToken?: string;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -442,6 +442,7 @@ export interface CoworkSessionSummary {
   forkMode?: CoworkForkMode;
   forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -471,6 +472,10 @@ export interface SubagentSessionSummary {
   parentAgentId?: string | null;
   parentTitle?: string | null;
   parentUpdatedAt?: number | null;
+  callerAgentId?: string | null;
+  rootAgentId?: string | null;
+  promotedSessionId?: string | null;
+  updatedAt?: number;
   status: SubagentSessionStatus;
   createdAt: number;
   endedAt: number | null;
@@ -483,6 +488,7 @@ export interface CoworkStartOptions {
   prompt: string;
   cwd?: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   title?: string;
   activeSkillIds?: string[];
   exampleConnectorId?: string;
@@ -513,6 +519,7 @@ export interface CoworkContinueOptions {
   sessionId: string;
   prompt: string;
   systemPrompt?: string;
+  collaborationMode?: CoworkCollaborationMode;
   activeSkillIds?: string[];
   inheritedSkillIds?: string[];
   runtimeSkillIds?: string[];
