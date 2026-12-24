@@ -47,6 +47,7 @@ import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
 import { workspaceTeamId } from '../model/Workspace';
 import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
+import { HomePromotions } from '../components/HomePromotions';
 import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
@@ -4070,7 +4071,10 @@ struct Index {
   @Builder
   home() {
     Column() {
-      if (!this.currentId) { this.homeNavigation() }
+      if (!this.currentId) {
+        this.homeNavigation()
+        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn})
+      }
       if (!this.currentId && this.desktopLock() && this.desktopState()) {
         HomeDesktopStatusBanner({status:this.desktopState()!,cloud:!!this.locationAccess,
           other:this.catalog.items.some(d => d.deviceId !== this.selectedDesktop && canCreate(d)),highlighted:this.statusHighlighted,

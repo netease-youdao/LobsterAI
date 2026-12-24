@@ -12,7 +12,8 @@ import { interfaceText } from '../model/InterfaceText';
 import { readUsage } from '../model/UsageRequest';
 import { sameBusinessLogin } from '../model/BusinessIdentity';
 import { InputConnection } from '../model/RemoteInputFile';
-import { UsagePage, UsageBalance, UsageStats, CreditItem, UsageToday, UsageRow, UsageRecords, credits, emptyPage,
+import { TrialEntry } from './TrialEntry';
+import { availableCredits, UsagePage, UsageBalance, UsageStats, CreditItem, UsageToday, UsageRow, UsageRecords, credits, emptyPage,
   appendUsage, todayTokens, usageId, usageRange, usageTime, usageSource } from '../model/Usage';
 
 @Component
@@ -34,6 +35,8 @@ export struct ProfileUsage {
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   private tr(value:string):string { return interfaceText(value,this.language); }
   private source(row:UsageRow):string { return usageSource(row,(label:string)=>this.tr(label)); }
+  @Prop showTrial:boolean = false;
+  onTrial:() => void = () => {};
   @Prop canUpgrade:boolean = false;
   onUpgrade:() => void = () => {};
   @Prop initialBalance:string = '—';
@@ -95,7 +98,12 @@ export struct ProfileUsage {
       const path = key === 'balance' ? 'profile-summary' : key === 'stats' ? 'usage-stats?pageSize=1' : 'usage-conversations?'+range;
       const raw = await this.get(path);
       if (epoch !== this.epoch) { return; }
-      if (key === 'balance') { this.balance = JSON.parse(raw) as UsageBalance; this.onBalanceChanged(credits(this.balance.totalCreditsRemaining)); }
+      if (key === 'balance') {
+        const parsed = JSON.parse(raw) as UsageBalance;
+        parsed.creditItems = availableCredits(parsed.creditItems || []);
+        this.balance = parsed;
+        this.onBalanceChanged(credits(parsed.totalCreditsRemaining));
+      }
       else if (key === 'stats') { this.stats = (JSON.parse(raw) as UsageStats).summary; }
       else {
         const data = JSON.parse(raw) as UsageRecords;
@@ -314,7 +322,10 @@ export struct ProfileUsage {
             .id('usage-total-credits').fontSize(this.balanceSize()).lineHeight('38fp').fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           .onAreaChange((_old:Area,area:Area) => { this.balanceWidth = Number(area.width); })
-        if (this.canUpgrade) {
+        if (this.showTrial) {
+          TrialEntry({english:this.language === 'en',compact:true,onOpen:this.onTrial})
+            .constraintSize({maxWidth:'56%'})
+        } else if (this.canUpgrade) {
           Button({type:ButtonType.Capsule,stateEffect:false}) {
             Text(this.tr('升级')).fontSize(14).lineHeight('20fp').fontWeight(600).fontColor($r('app.color.primary_action_text'))
           }.height('auto').constraintSize({minHeight:36}).padding({left:16,right:16,top:4,bottom:4})

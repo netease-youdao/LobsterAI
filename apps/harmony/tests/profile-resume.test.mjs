@@ -21,7 +21,7 @@ function handlers(file,names,globals={}) {
     return lines.slice(start,end+1);
   });
   return runInNewContext(stripTypeScriptTypes(errors+'\nnew class {\n'+methods.join('\n')+'\n}'),{
-    workspaceProfilePath,workspaceTeamId,json:{parse:JSON.parse,BigIntMode:{PARSE_AS_BIGINT:1}},analytics,BusinessReadUnauthorized,$r:value=>value,localPreview:false,...globals
+    workspaceProfilePath,workspaceTeamId,clearTimeout,wechatCheckoutAvailable:false,fetchTrial:async()=>undefined,json:{parse:JSON.parse,BigIntMode:{PARSE_AS_BIGINT:1}},analytics,BusinessReadUnauthorized,$r:value=>value,localPreview:false,...globals
   });
 }
 
@@ -63,7 +63,7 @@ test('team profile and drawer use matching workspace data and skip personal subs
 
 test('profile resumes refresh once, internal returns refresh balance and hidden usage skips background reads',async()=>{
   const connection={}, requests=[];
-  const page=handlers('pages/Profile',['onPageShow','onPageHide','rememberSection','loadSummary','accountChanged'],{
+  const page=handlers('pages/Profile',['onPageShow','onPageHide','rememberSection','loadSummary','accountChanged','refreshTrial'],{
     AppStorage:{get:()=>connection,setOrCreate(){}},accountService:{},profileName:v=>v,summaryBalance:String,
     historyRequest:()=>async path=>{ requests.push(path);return '{"totalCreditsRemaining":3}'; }
   });
@@ -185,7 +185,7 @@ test('activity statistics send stable modes, ignore reselection and suppress dup
 test('returning to My Profile while a read is pending coalesces one refresh after a stale failure',async()=>{
   const connection={},requests=[];
   let fail;
-  const page=handlers('pages/Profile',['onPageShow','onPageHide','rememberSection','loadSummary','accountChanged'],{
+  const page=handlers('pages/Profile',['onPageShow','onPageHide','rememberSection','loadSummary','accountChanged','refreshTrial'],{
     AppStorage:{get:()=>connection,setOrCreate(){}},accountService:{},profileName:v=>v,summaryBalance:String,
     historyRequest:()=>async path=>{
       requests.push(path);
@@ -212,7 +212,7 @@ test('a queued profile refresh cannot leak into a hidden page or another account
   for(const switchAccount of [false,true]) {
     let connection={owner:'original'},complete;
     const reads=[];
-    const page=handlers('pages/Profile',['onPageShow','onPageHide','rememberSection','loadSummary','accountChanged'],{
+    const page=handlers('pages/Profile',['onPageShow','onPageHide','rememberSection','loadSummary','accountChanged','refreshTrial'],{
       AppStorage:{get:()=>connection,setOrCreate(){}},accountService:{},profileName:v=>v,summaryBalance:String,
       historyRequest:conn=>async path=>{
         if(!path.endsWith('profile-summary')) return '{}';

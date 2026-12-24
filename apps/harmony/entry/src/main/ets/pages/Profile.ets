@@ -22,6 +22,11 @@ import { InputConnection } from '../model/RemoteInputFile';
 import { interfaceText } from '../model/InterfaceText';
 import { languageOptions,languageOptionTitle } from '../model/AppLanguage';
 import { selectLanguage } from '../model/AppLanguageStore';
+import { wechatCheckoutAvailable } from '../auth/WechatChannel';
+import { ProfileRenewal } from '../components/ProfileRenewal';
+import { TrialEntry } from '../components/TrialEntry';
+import { TrialOffer } from '../model/MobileOffers';
+import { fetchTrial, elapsed, openTrial } from '../model/TrialRequest';
 import { ProfileUsage } from '../components/ProfileUsage';
 import { ProfileHelp } from '../components/ProfileHelp';
 import { ProfileCacheRow } from '../components/ProfileCacheRow';
@@ -65,6 +70,27 @@ struct Profile {
   @State savingEnvironment:boolean = false;
   private unlockGesture:TestModeGesture = new TestModeGesture();
   private resetGesture():void { this.unlockGesture.reset(); this.testUnlocked = false; }
+  @State trial?:TrialOffer = undefined;
+  private trialTimer:number = -1;
+  private trialRevision:number = 0;
+  private async refreshTrial():Promise<void> {
+    clearTimeout(this.trialTimer);
+    const revision = ++this.trialRevision;
+    const offer = await fetchTrial(AppStorage.get<InputConnection>('businessConnection'));
+    if (revision !== this.trialRevision || !this.pageVisible) return;
+    this.trial = offer?.menu && offer.expires > elapsed() ? offer : undefined;
+    if (!wechatCheckoutAvailable || !this.connection || workspaceTeamId(this.connection.owner)) return;
+    const delay = this.trial ? Math.min(300000,this.trial.expires-elapsed()) : 300000;
+    this.trialTimer = setTimeout(() => {
+      if (this.trial && this.trial.expires <= elapsed()) this.trial = undefined;
+      this.refreshTrial();
+    },Math.max(1,delay));
+  }
+  private startTrial():void {
+    if (!this.trial || this.trial.expires <= elapsed()) { this.refreshTrial(); return; }
+    this.returningFromPlans = true;
+    openTrial(this.trial);
+  }
   private returningFromPlans:boolean = false;
   private openPlans():void {
     this.returningFromPlans = true;
@@ -74,6 +100,7 @@ struct Profile {
     const resumed = !this.pageVisible;
     if (resumed) this.rememberSection();
     this.pageVisible = true;
+    this.refreshTrial();
     this.refreshProfileBars();
     if (this.returningFromPlans) {
       this.returningFromPlans = false;
@@ -85,6 +112,9 @@ struct Profile {
     }
   }
   onPageHide():void {
+    clearTimeout(this.trialTimer);
+    this.trialRevision++;
+    this.trial = undefined;
     this.resetGesture(); this.pageVisible = false;
     if (!this.dialogOpen) this.bars.hide();
   }
@@ -121,6 +151,8 @@ struct Profile {
     this.team = undefined;
     this.generation++;
     this.summaryRefreshRequested = false;
+    this.trial = undefined;
+    if (this.pageVisible) this.refreshTrial();
     this.nickname = ''; this.account = this.connection ? '—' : '未登录'; this.balance = '—'; this.plan = undefined;
     this.loadingSummary = false; this.summaryFailed = false;
     if (this.pageVisible) this.loadSummary();
@@ -433,7 +465,7 @@ struct Profile {
                     .fontColor(freePlan(this.plan) ? $r('app.color.secondary') : $r('app.color.plan_badge_ink'))
                     .backgroundColor(freePlan(this.plan) ? $r('app.color.profile_canvas') : $r('app.color.plan_badge_fill'))
                 }
-                if (freePlan(this.plan)) {
+                if (freePlan(this.plan) && !this.trial) {
                   Text(this.tr('升级解锁更多积分与权益')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary'))
                 }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -461,6 +493,7 @@ struct Profile {
               }
               Image($r('app.media.profile_disclosure')).width(12).height(12).colorFilter(iconTint($r('app.color.profile_tertiary')))
             }.constraintSize({minHeight:54}).padding({left:18,right:18,top:12,bottom:12}).id('profile-usage').onClick(() => { playTapFeedback('primary'); this.page = '积分与用量'; })
+            if (this.trial && freePlan(this.plan)) { TrialEntry({english:this.language === 'en',onOpen:() => this.startTrial()}) }
           }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
         }
         Column() {
@@ -484,6 +517,9 @@ struct Profile {
         }.backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
         Column() {
           if (!workspaceTeamId(this.connection?.owner) && !this.team) {
+            if (wechatCheckoutAvailable && this.connection && this.pageVisible) {
+              ProfileRenewal()
+            }
             Column() {
               this.row('账单与发票',$r('app.media.profile_bill_document'),$r('app.media.profile_disclosure'))
             }.id('profile-billing').onClick(() => router.pushUrl({url:'pages/Billing'}))
@@ -703,7 +739,8 @@ struct Profile {
         } else if (this.page === '关于LobsterAI') { this.about() }
         else if (this.page === '积分与用量') { ProfileUsage({initialBalance:this.balance,pageVisible:this.pageVisible,
           onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; },
-          canUpgrade:freePlan(this.plan),
+          showTrial:!!this.trial && freePlan(this.plan),onTrial:() => this.startTrial(),
+          canUpgrade:freePlan(this.plan) && !this.trial,
           onUpgrade:() => this.openPlans(),onBalanceChanged:(value:string)=>{
           this.balanceRevision++; this.balance=value; this.summaryFailed=false;
         }}).layoutWeight(1) }

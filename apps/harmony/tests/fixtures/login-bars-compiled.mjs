@@ -70,7 +70,7 @@ function fixture(theme) {
       constructor(value) { this.value = value; }
       get() { return this.value; }
       set(value) { this.value = value; }
-    },setTimeout,clearTimeout,interfaceText:value=>value,playCopyFeedback:async()=>{},
+    },setTimeout,clearTimeout,wechatCheckoutAvailable:false,fetchTrial:async()=>undefined,interfaceText:value=>value,playCopyFeedback:async()=>{},
     pasteboard:{createData:(_,text)=>text,getSystemPasteboard:()=>({setData:async value=>{copies.push(value);}})}, ConfigurationConstant:{ColorMode:{}},router,accountService,acceptInstallationPrivacy:async () => { events.push('saving'); await saved; },
     AppStorage:{get:key=>storage.get(key), setOrCreate:(key,value)=>storage.set(key,value)}};
   const bar = moduleExports('model/AppTheme','SystemBarLayer,bindThemeWindow,releaseThemeWindow',appGlobals);
@@ -88,7 +88,7 @@ function fixture(theme) {
   const flow = component(LoginFlow,{getUIContext:()=>ui});
   const privacy = component(InstallationPrivacy,{getUIContext:()=>ui,bars:layer(),overlayBars:layer(),saving:false});
   const policy = component(Profile,{getUIContext:()=>ui,bars:layer(),pageVisible:false,dialogOpen:false,signingOut:false,language:'zh-Hans',policy:'',page:'',returningFromPlans:false,
-    unlockGesture:{reset(){}},testUnlocked:false,progress:0});
+    trial:undefined,trialRevision:0,trialTimer:-1,unlockGesture:{reset(){}},testUnlocked:false,progress:0});
   const {LoginCode} = moduleExports('components/LoginCode','LoginCode',{...globals,CompactConfirmationDialog});
   const code = component(LoginCode,{getUIContext:()=>ui,loginLanguage:'zh-Hans',error:'',code:'',seconds:41});
   const frame = () => [frames.at(-1).statusBarColor, frames.at(-1).navigationBarColor];
