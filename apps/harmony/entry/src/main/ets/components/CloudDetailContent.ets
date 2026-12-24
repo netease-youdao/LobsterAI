@@ -34,7 +34,8 @@ import { ArtifactCard } from './ArtifactCard';
 import { ConversationShare } from './ConversationShare';
 import { ShareRow,selectedFor } from '../model/ConversationShare';
 import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals,cloudArtifact } from '../model/CloudShare';
-import { Artifact } from '../model/Artifacts';
+import { Artifact, inlineImage } from '../model/Artifacts';
+import { inputImageColumns, userAttachmentGroups } from '../model/InputAttachment';
 import { downloadFailureMessage, OriginalVersion,httpFileSource,downloadOriginal } from '../model/ArtifactDownload';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { CloudReplyDetails } from './CloudReplyDetails';
@@ -1236,13 +1237,27 @@ export struct CloudDetailContent {
       .onClick(() => action())
   }
   @Builder
+  originalFile(m:CloudMessage,f:CloudShareFile) {
+    ArtifactCard({cloud:true,inputAttachment:true,file:this.conversationFile(f),showShare:false,
+      thumbnailsEnabled:this.hostVisible && this.activeWindow,beginPresentation:() => this.beginFilePresentation(),
+      loader:(block,progress) => this.loadCloudFile(block,m.messageId,f.assetId || '',this.fileScope(true),progress)})
+  }
+  @Builder
   originalAttachments(m:CloudMessage) {
     if (this.access?.inputAttachmentHistory && m.assets?.length) {
       if (matchingOriginals(m,this.originals.get(m.messageId))) {
-        ForEach(matchingOriginals(m,this.originals.get(m.messageId)) || [],(f:CloudShareFile) => {
-          ArtifactCard({cloud:true,inputAttachment:true,file:this.conversationFile(f),listRow:true,beginPresentation:() => this.beginFilePresentation(),
-            loader:(block,progress) => this.loadCloudFile(block,m.messageId,f.assetId || '',this.fileScope(true),progress)})
-        },(f:CloudShareFile) => JSON.stringify(f))
+        ForEach(userAttachmentGroups(matchingOriginals(m,this.originals.get(m.messageId)) || [],
+          (f:CloudShareFile) => m.role === 'user' && inlineImage(this.conversationFile(f))), (group:CloudShareFile[]) => {
+          if (group.length > 1) {
+            GridRow({columns:inputImageColumns(group.length),gutter:6}) {
+              ForEach(group, (f:CloudShareFile) => {
+                GridCol() { this.originalFile(m,f) }
+              })
+            }.width('100%').constraintSize({maxWidth:260})
+          } else {
+            this.originalFile(m,group[0])
+          }
+        })
       } else if (this.attachmentFailures.has(this.attachmentKey(m))) {
         this.inlineRetry(this.tr(this.attachmentFailures.get(this.attachmentKey(m)) || '原始附件读取失败'),
           'cloud-attachments-retry-'+m.messageId,!this.attachmentLoading.includes(this.attachmentKey(m)),() => this.revealOriginals(m))

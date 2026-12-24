@@ -5991,6 +5991,29 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(mimeFallback.previewMode, .quickLook)
     }
 
+    func testUserAttachmentGroupsKeepImageRunsAndFileOrder() throws {
+        let message = try JSONDecoder().decode(RemoteMessage.self, from: Data("""
+        {
+          "messageId":"m","ordinal":"1","revision":"1","role":"user","status":"complete",
+          "createdAt":"2026-12-24T00:00:00Z","contentState":"complete","preview":"","blocks":[
+            {"type":"text","text":"Compare"},
+            {"type":"attachment","assetId":"a","name":"photo.png","mimeType":"image/png","availability":"ready"},
+            {"type":"attachment","assetId":"b","name":"photo.png","mimeType":"image/png","availability":"ready"},
+            {"type":"attachment","assetId":"c","mimeType":"application/pdf","availability":"ready"},
+            {"type":"attachment","assetId":"d","mimeType":"image/jpeg","availability":"ready"},
+            {"type":"artifact","artifactId":"e","mimeType":"image/png","availability":"desktop_only"},
+            {"type":"attachment","assetId":"f","mimeType":"image/jpeg","availability":"ready"},
+            {"type":"attachment","assetId":"g","mimeType":"image/png","availability":"ready"},
+            {"type":"attachment","assetId":"h","mimeType":"image/png","availability":"ready"}
+          ]
+        }
+        """.utf8))
+        let groups = message.userAttachmentGroups
+        XCTAssertEqual(groups.map(\.count), [2, 1, 1, 1, 3])
+        XCTAssertEqual(groups.flatMap { $0 }, Array(message.blocks.dropFirst()))
+        XCTAssertEqual([2, 3, 4, 5, 10].map(ConversationAttachmentLayout.columns(for:)), [2, 3, 2, 3, 3])
+    }
+
     func testArtifactPartitionerSeparatesInlineImagesPrimaryAndProcessFiles() {
         struct StubItem: Equatable {
             let id: String

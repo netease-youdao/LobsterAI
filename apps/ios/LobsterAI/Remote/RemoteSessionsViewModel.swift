@@ -6182,8 +6182,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     func loadAttachmentImage(
         _ block: RemoteContentBlock, sessionId: String, messageId: String
     ) {
-        guard block.type == "attachment", block.availability == "ready",
-              block.mimeType?.hasPrefix("image/") == true,
+        guard block.canLoadAttachmentImage,
               let assetId = block.assetId,
               let key = attachmentImageKey(for: block),
               attachmentImageCache.object(forKey: key as NSString) == nil,

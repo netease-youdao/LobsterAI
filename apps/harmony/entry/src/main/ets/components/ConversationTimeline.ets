@@ -28,7 +28,7 @@ import { openWebsite, SiteResource } from '../model/WebsiteArchive';
 import { ReplyErrorCard } from './ReplyErrorCard';
 import { image } from '@kit.ImageKit';
 import { ArtifactPreview } from './ArtifactPreview';
-import { inputFileEnabled } from '../model/InputAttachment';
+import { inputFileEnabled, inputImageEnabled, inputImageColumns, userAttachmentGroups } from '../model/InputAttachment';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { ChatPhotoPreview } from './ChatPhotoPreview';
 import { ArtifactGroup } from './ArtifactGroup';
@@ -265,7 +265,7 @@ export struct ConversationTimeline {
 
   @Builder
   attachmentLabel(message:string, block:ToolBlock) {
-    if (block.type === 'attachment' && block.availability === 'ready' && block.assetId?.trim() && block.mimeType?.startsWith('image/')) {
+    if (inputImageEnabled(block)) {
       RemoteChatImage({cache:this.imageCache,file:block,messageId:message,session:this.sessionId})
     } else {
       MessageAttachmentLabel({file:block,interactive:inputFileEnabled(block),
@@ -625,17 +625,40 @@ export struct ConversationTimeline {
     } else if (this.userText(message)) {
       Text(this.userText(message)).fontSize(16).lineHeight('24fp').fontColor($r('app.color.conversation_text'))
     }
-    ForEach(message.attachments ?? [], (file: HomeAttachment) => {
-      if (file.image) {
-        Image(file.uri).width(220).constraintSize({maxWidth:'100%'}).height(180).objectFit(ImageFit.Contain)
-          .borderRadius(10).id('chat-photo-' + file.id).accessibilityText(file.label)
-          .onClick(() => { playTapFeedback('primary'); this.beginFilePresentation(); this.photoUri = file.uri; this.photoOpen = true; })
+    ForEach(userAttachmentGroups(message.attachments ?? [], (file: HomeAttachment) => file.image), (group: HomeAttachment[]) => {
+      if (group.length > 1) {
+        GridRow({columns:inputImageColumns(group.length),gutter:6}) {
+          ForEach(group, (file: HomeAttachment) => {
+            GridCol() { this.localAttachment(file) }
+          }, (file: HomeAttachment) => file.id)
+        }.width('100%').constraintSize({maxWidth:260})
       } else {
-        MessageAttachmentLabel({file:{type:'attachment',name:file.label}})
+        this.localAttachment(group[0])
       }
-    }, (file: HomeAttachment) => file.id)
-    ForEach((message.blocks ?? []).filter((b: ToolBlock) => b.type === 'attachment' || b.type === 'artifact'),
-      (block: ToolBlock) => { this.attachmentLabel(message.messageId,block) })
+    }, (group: HomeAttachment[]) => JSON.stringify(group.map((file: HomeAttachment) => file.id)))
+    ForEach(userAttachmentGroups((message.blocks ?? []).filter((b: ToolBlock) => b.type === 'attachment' || b.type === 'artifact'),
+      inputImageEnabled), (group: ToolBlock[]) => {
+      if (group.length > 1) {
+        GridRow({columns:inputImageColumns(group.length),gutter:6}) {
+          ForEach(group, (block: ToolBlock) => {
+            GridCol() { this.attachmentLabel(message.messageId,block) }
+          })
+        }.width('100%').constraintSize({maxWidth:260})
+      } else {
+        this.attachmentLabel(message.messageId,group[0])
+      }
+    })
+  }
+
+  @Builder
+  localAttachment(file: HomeAttachment) {
+    if (file.image) {
+      Image(file.uri).width(220).constraintSize({maxWidth:'100%'}).height(180).objectFit(ImageFit.Contain)
+        .borderRadius(10).id('chat-photo-' + file.id).accessibilityText(file.label)
+        .onClick(() => { playTapFeedback('primary'); this.beginFilePresentation(); this.photoUri = file.uri; this.photoOpen = true; })
+    } else {
+      MessageAttachmentLabel({file:{type:'attachment',name:file.label}})
+    }
   }
 
   @Builder
