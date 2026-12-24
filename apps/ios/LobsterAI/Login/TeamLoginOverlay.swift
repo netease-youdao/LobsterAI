@@ -1,7 +1,4 @@
 import SwiftUI
-#if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
-import LobsterNativeLogin
-#endif
 
 struct TeamLoginOverlay: View {
     let stage: TeamLogin.Stage
@@ -32,7 +29,7 @@ struct TeamLoginOverlay: View {
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
-        .background(backdrop.ignoresSafeArea())
+        .background(LobsterTheme.Colors.groupedCanvas.ignoresSafeArea())
         .allowsHitTesting(message == nil)
         .accessibilityHidden(message != nil)
         .overlay {
@@ -60,9 +57,6 @@ struct TeamLoginOverlay: View {
     }
 
     @ViewBuilder private var welcome: some View {
-        #if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
-        LoginWelcomeHeader()
-        #else
         VStack(spacing: 14) {
             Image("LaunchLogo").resizable().scaledToFit().frame(width: 68, height: 68)
             Text("LobsterAI").lobsterFont(size: 23, weight: .bold)
@@ -70,15 +64,6 @@ struct TeamLoginOverlay: View {
         }
         .foregroundColor(LobsterTheme.Colors.titleText)
         .clipped()
-        #endif
-    }
-
-    @ViewBuilder private var backdrop: some View {
-        #if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
-        LoginWelcomeBackground()
-        #else
-        LobsterTheme.Colors.groupedCanvas
-        #endif
     }
 
     @ViewBuilder
@@ -222,28 +207,3 @@ struct TeamLoginOverlay: View {
         }
     }
 }
-
-#if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
-private struct LoginWelcomeBackground: UIViewRepresentable {
-    func makeUIView(context: Context) -> UIView { LoginWelcomeHeaderView.makeBackground() }
-    func updateUIView(_ view: UIView, context: Context) {}
-}
-
-private struct LoginWelcomeHeader: UIViewRepresentable {
-    @Environment(\.scenePhase) private var phase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-
-    func makeUIView(context: Context) -> LoginWelcomeHeaderView {
-        LoginWelcomeHeaderView(ink: UIColor(LobsterTheme.Colors.titleText), localize: { L10n.text($0) })
-    }
-
-    func updateUIView(_ view: LoginWelcomeHeaderView, context: Context) {
-        view.setPlaybackEnabled(phase == .active && !reduceMotion && !voiceOver)
-    }
-
-    static func dismantleUIView(_ view: LoginWelcomeHeaderView, coordinator: ()) {
-        view.setPlaybackEnabled(false)
-    }
-}
-#endif
