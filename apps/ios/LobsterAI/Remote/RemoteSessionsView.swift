@@ -1425,7 +1425,7 @@ private struct RemoteConversationDetail: View {
                     self.previewExportDirectory = nil
                 }
             }) { item in
-                RemoteArtifactActivityView(url: item.url, done: { self.previewExport = nil })
+                FileShareSheet(item: item.url) { self.previewExport = nil }
             }
         }
         // Apply the parent's page transition to one visual group, including the
@@ -5101,7 +5101,7 @@ struct ConversationArtifactListSheet: View {
                 exportDirectory = nil
             }
         }) { item in
-            RemoteArtifactActivityView(url: item.url, done: { export = nil })
+            FileShareSheet(item: item.url) { export = nil }
         }
         .lobsterAlert(isPresented: Binding(
             get: { errorMessage != nil },
@@ -5269,21 +5269,6 @@ struct ConversationArtifactListSheet: View {
 private struct RemoteArtifactExport: Identifiable {
     let id = UUID()
     let url: URL
-}
-
-struct RemoteArtifactActivityView: UIViewControllerRepresentable {
-    let url: URL
-    let done: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async(execute: done)
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 private enum RemoteConversationEntry: Identifiable {

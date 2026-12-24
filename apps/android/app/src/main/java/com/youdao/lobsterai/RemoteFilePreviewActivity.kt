@@ -735,7 +735,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "open_share_sheet", "resource_source" to "preview")
-        runCatching { startActivity(Intent.createChooser(send, wording("分享文件", "Share file"))) }
+        runCatching { startActivity(fileShareChooser(this, send, wording("分享文件", "Share file"), exportName)) }
             .onSuccess { analytics.record("end", "presented") }.onFailure(analytics::failure)
     }
 

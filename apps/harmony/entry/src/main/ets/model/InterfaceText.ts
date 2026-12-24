@@ -662,6 +662,7 @@ const english:Record<string,string> = {
   "没有可打开此文件的应用": "No app can open this file",
   "正在获取原文件": "Getting original file",
   "已保存到相册": "Saved to photos",
+  "操作成功": "Operation successful",
   "请再点一次保存到相册": "Tap Save to photos again.",
   "保存文件失败，请重试": "Unable to save the file. Try again.",
   "自动换行": "Word wrap",

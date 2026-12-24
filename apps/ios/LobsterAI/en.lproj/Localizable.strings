@@ -9,6 +9,7 @@
 "common.retry" = "Retry";
 "common.reload" = "Reload";
 "common.back" = "Back";
+"share.operationSuccess" = "Operation successful";
 
 "team.choose" = "Choose a workspace";
 "team.enterprise_spaces" = "Enterprise workspaces";

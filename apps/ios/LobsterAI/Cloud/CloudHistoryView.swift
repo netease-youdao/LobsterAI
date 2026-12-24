@@ -642,7 +642,7 @@ struct CloudTaskDetailView: View {
                 cardExportDirectory = nil
             }
         }) { prepared in
-            ConversationArtifactActivityView(url: prepared.url, done: { cardExport = nil })
+            FileShareSheet(item: prepared.url) { cardExport = nil }
         }
         .onDisappear {
             headerCompletionHighlighted = false

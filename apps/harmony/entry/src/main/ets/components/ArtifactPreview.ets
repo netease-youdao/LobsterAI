@@ -239,7 +239,9 @@ export struct ArtifactPreview {
       } else if (action === 'share') {
         const sharing = analytics.begin('file_action',{operation:'open_share_sheet',resource_source:'preview'});
         try {
-          await shareArtifact(file,path,this.ctx(),() => this.visible);
+          await shareArtifact(file,path,this.ctx(),() => this.visible,() => {
+            if (this.visible) this.toast('操作成功');
+          });
           sharing.finish(this.visible ? 'presented' : 'cancelled');
         } catch (e) {
           sharing.failure(e as Error);

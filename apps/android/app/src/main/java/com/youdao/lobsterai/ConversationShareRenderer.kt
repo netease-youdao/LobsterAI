@@ -44,9 +44,7 @@ internal object ConversationShareFiles {
         }
     }
     fun share(context: Context, file: File) {
-        val save = Intent(context, ConversationShareSaveActivity::class.java).apply { data = intent(context,file).getParcelableExtra(Intent.EXTRA_STREAM) }
-        val labeled = android.content.pm.LabeledIntent(save, context.packageName, shareText("保存图片", "Save image"), android.R.drawable.ic_menu_save)
-        context.startActivity(Intent.createChooser(intent(context, file), null).putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(labeled)))
+        context.startActivity(fileShareChooser(context, intent(context, file), null))
     }
 }
 
