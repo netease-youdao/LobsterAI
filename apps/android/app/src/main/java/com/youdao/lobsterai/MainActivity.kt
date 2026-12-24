@@ -4847,12 +4847,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         LaunchedEffect(id, networkAvailable, retry) {
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                fun onRemoved() {
+                    if (workspace !== ws) return
+                    AppDrawerNavigation.cloudTaskRemoved(
+                        ws.taskId, id, screen == Screen.CLOUD_DETAIL,
+                        closeDetail = ::back, retire = ws::retire,
+                    )
+                }
                 try {
                     ws.refresh(id); if (retryRead == null) error = null
-                    ws.watch(id) { if (screen == Screen.CLOUD_DETAIL && ws.taskId == id) { back(); ws.retire(id) } }
+                    ws.watch(id, ::onRemoved)
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                 catch (e: Exception) {
-                    if (e is CloudFailure && e.status == 404 && ws.taskId == id) { back(); ws.retire(id) }
+                    if (e is CloudFailure && e.status == 404) onRemoved()
                     else { retryRead = null; error = cloudError(e) }
                 }
             }
@@ -10446,7 +10453,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         } else if (failed && fallback != null) fallback()
         else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
-        else Box((if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 260.dp).fillMaxWidth().height(176.dp))
+        else Box((if (grid) Modifier.fillMaxSize() else Modifier.width(260.dp).aspectRatio(260f / 176f))
             .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
             contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
     }

@@ -202,8 +202,8 @@ export struct ArtifactCard {
     Column() {
       if (this.loadingThumbnail) {
         Stack() { ActivityIndicator() }
-          .width('100%').constraintSize({maxWidth:this.tile ? '100%' : 260}).height(this.tile ? undefined : 176)
-          .aspectRatio(this.tile ? 1 : undefined).borderRadius(this.tile ? 12 : 16).backgroundColor($r('app.color.chat_bubble'))
+          .width('100%').constraintSize({maxWidth:this.tile ? '100%' : 260})
+          .aspectRatio(this.tile ? 1 : 260 / 176).borderRadius(this.tile ? 12 : 16).backgroundColor($r('app.color.chat_bubble'))
           .accessibilityText(safeName(this.file.name)).onClick(() => { this.request('preview'); })
       } else if (this.thumbnail) {
         Image(this.thumbnail).width('100%').constraintSize({maxWidth:this.tile ? '100%' : 280 * this.thumbnailRatio})
