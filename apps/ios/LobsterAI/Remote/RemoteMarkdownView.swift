@@ -2152,7 +2152,7 @@ enum RemoteMarkdownRenderer {
         )
         let disclosures = RemoteMarkdownDisclosureProcessor.protect(links.markdown)
         let extracted = RemoteMarkdownTableProcessor.extract(from: disclosures.markdown)
-        var body = try Down(markdownString: extracted.markdown).toHTML(.safe)
+        var body = try markdownHTML(extracted.markdown)
         for (index, table) in extracted.tables.enumerated() {
             let token = RemoteMarkdownTableProcessor.token(index)
             let tableHTML = try html(for: table)
@@ -2435,9 +2435,12 @@ enum RemoteMarkdownRenderer {
         return "<table><thead><tr>\(header)</tr></thead><tbody>\(rows)</tbody></table>"
     }
 
+    private static func markdownHTML(_ markdown: String) throws -> String {
+        try RemoteMarkdownQuotedStrong.render(markdown) { try Down(markdownString: $0).toHTML(.safe) }
+    }
+
     private static func inlineHTML(_ markdown: String) throws -> String {
-        let html = try Down(markdownString: markdown).toHTML(.safe)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let html = try markdownHTML(markdown).trimmingCharacters(in: .whitespacesAndNewlines)
         guard html.hasPrefix("<p>"), html.hasSuffix("</p>") else { return html }
         return String(html.dropFirst(3).dropLast(4))
     }
