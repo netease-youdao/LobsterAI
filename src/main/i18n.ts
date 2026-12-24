@@ -27,16 +27,6 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
-    darklineSelectDiffPdf: '选择用于对比的 PDF',
-    darklineOutsideWorkspace: '请在当前工作区中选择 PDF。',
-    darklineNotInstalled: 'Darkline 组件缺失，请重新安装应用。',
-    darklineTimeout: '处理超时，请拆分 PDF 后重试。',
-    darklineOutputLimit: '结果过大，请拆分 PDF 后重试。',
-    darklineWriteFailed: '无法保存文件，请检查目录权限和剩余空间。',
-    darklineFailed: '处理失败，请检查 PDF 是否损坏或加密。',
-    darklineSelectMergePdf: '选择要合并的 PDF',
-    darklineInvalidSelection: '请选择有效的 PDF 文件。',
-    darklineDuplicatePdf: '请选择另一份 PDF 进行合并。',
     coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
     coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     coworkOutputNoProgress: '模型续写时再次达到输出上限，仍未生成答复，本轮已停止。',
@@ -692,16 +682,6 @@ const translations: Record<LanguageType, Record<string, string>> = {
     'enterprise.updateBlocked': '版本更新由企业统一管理',
   },
   en: {
-    darklineSelectDiffPdf: 'Select a PDF to compare',
-    darklineOutsideWorkspace: 'Select a PDF in the current workspace.',
-    darklineNotInstalled: 'Darkline is missing. Reinstall the app.',
-    darklineTimeout: 'Processing timed out. Split the PDF and try again.',
-    darklineOutputLimit: 'The result is too large. Split the PDF and try again.',
-    darklineWriteFailed: 'Could not save the file. Check folder permissions and free space.',
-    darklineFailed: 'Processing failed. Check whether the PDF is corrupt or encrypted.',
-    darklineSelectMergePdf: 'Select PDFs to merge',
-    darklineInvalidSelection: 'Select a valid PDF file.',
-    darklineDuplicatePdf: 'Select another PDF to merge.',
     coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
     coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     coworkOutputNoProgress: 'The model reached the output limit again while continuing. This turn stopped without an answer.',
