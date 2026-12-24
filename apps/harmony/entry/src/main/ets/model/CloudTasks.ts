@@ -2,6 +2,7 @@
 import type { CloudUsage } from './CloudCredits';
 import type { CloudQuestion } from './CloudQuestions';
 import type { CloudShareFile } from './CloudShare';
+import { cloudFileName } from './CloudShare.ts';
 import type { CloudFilePolicy } from './CloudUploads';
 import type { ConversationMessage,LocalConversation } from './Conversation';
 import type { ToolBlock } from './ToolCalls';
@@ -237,7 +238,7 @@ function timelineOutputs(files:CloudShareFile[], linked:Map<string,CloudTimeline
   const positions = new Map<string,number>();
   for (const file of files) {
     const run = file.runId || linked.get(file.messageId || '')?.message?.runId;
-    const name = file.fileName;
+    const name = cloudFileName(file);
     if (!run || !name?.trim()) {
       outputs.push(file);
       continue;

@@ -558,8 +558,8 @@ struct CloudTaskDetailView: View {
                 questionTime = Date()
             } catch {}
         }
-        .lobsterEdgeSwipeBack(isEnabled: isActive && !usesDrawer && cloud.previewFile == nil && cloud.previewTarget == nil && taskAction == nil && presentedQuestion == nil, action: leadingAction)
-        .preference(key: AppDrawerOpeningDisabledKey.self, value: isActive && (cloud.previewFile != nil || cloud.previewTarget != nil || taskAction != nil || presentedQuestion != nil))
+        .lobsterEdgeSwipeBack(isEnabled: isActive && !usesDrawer && cloud.previewTarget == nil && taskAction == nil && presentedQuestion == nil, action: leadingAction)
+        .preference(key: AppDrawerOpeningDisabledKey.self, value: isActive && (cloud.previewTarget != nil || taskAction != nil || presentedQuestion != nil))
         .onChange(of: deletionVersion) { version in
             if case .confirmDelete(let expected) = taskAction, expected != version { taskAction = nil }
         }
@@ -619,21 +619,12 @@ struct CloudTaskDetailView: View {
             }
         }
         .fullScreenCover(isPresented: Binding(
-            get: { cloud.previewTarget != nil || cloud.previewFile != nil },
+            get: { cloud.previewTarget != nil },
             set: { if !$0 { cloud.clearPreview() } }
         )) {
-            let target = cloud.previewTarget
-            if let file = target?.url ?? cloud.previewFile {
-                ConversationArtifactPreviewPage(
-                    item: ConversationArtifactPreviewItem(
-                        url: file,
-                        name: target?.name ?? file.lastPathComponent,
-                        mimeType: target?.mimeType,
-                        sizeBytes: target?.sizeBytes, videoHistoryKey: target?.videoHistoryKey
-                    ),
-                    back: cloud.clearPreview
-                )
-                .lobsterEdgeSwipeBack(action: cloud.clearPreview)
+            if let target = cloud.previewTarget {
+                ConversationArtifactPreviewPage(item: target, back: cloud.clearPreview)
+                    .lobsterEdgeSwipeBack(action: cloud.clearPreview)
             }
         }
         .sheet(item: $cardExport, onDismiss: {
@@ -707,7 +698,7 @@ struct CloudTaskDetailView: View {
     private var presentedQuestion: CloudTaskSnapshot.Item? {
         guard isActive, !readingEarlierRun, let question = pendingQuestion, deferredQuestion != question.questionKey,
               taskAction == nil, !showsAttachments, !showsTurnOptions, conversationShare == nil,
-              picker == nil, cloud.previewFile == nil, cloud.previewTarget == nil else { return nil }
+              picker == nil, cloud.previewTarget == nil else { return nil }
         return question
     }
 
@@ -761,12 +752,7 @@ struct CloudTaskDetailView: View {
                         cloud.more("artifacts", \.artifacts) { failedArtifactCursor = snapshot.artifacts.cursor }
                     },
                     close: closeArtifacts, isPresented: { taskAction == .artifacts && cloud.openedTask?.id == snapshot.task.id },
-                    openPreview: { item in
-                        cloud.previewFile = item.url
-                        cloud.previewTarget = CloudWorkspace.CloudPreviewTarget(
-                            url: item.url, name: item.name, mimeType: item.mimeType, sizeBytes: item.sizeBytes
-                        )
-                    })
+                    openPreview: { cloud.previewTarget = $0 })
             }
         case .confirmDelete(let version):
             RemoteDeleteSessionDialog(message: L10n.text("cloud.delete.message"), isRunning: false,
@@ -787,11 +773,11 @@ struct CloudTaskDetailView: View {
 
     private func artifactListItem(_ file: CloudTaskSnapshot.Item) -> ConversationArtifactListItem {
         let available = file.downloadSize != nil && file.artifactId.map(CloudWorkspace.validID) == true
-        let name = file.fileName ?? file.artifactId ?? L10n.source("文件")
+        let name = file.resolvedFileName ?? file.artifactId ?? L10n.source("文件")
         return ConversationArtifactListItem(id: file.artifactVersionID, name: name, size: file.sizeBytes.flatMap(Int64.init),
                                            ready: available, canOpen: available) { _, completion in
             cloud.fetchFile(file) { result in
-                completion(result.map { ConversationArtifactPreviewItem(url: $0, name: name, mimeType: file.mimeType, sizeBytes: file.sizeBytes.flatMap(Int64.init)) }.mapError { error in
+                completion(result.map { file.previewItem(url: $0, namespace: cloud.preferenceKey) }.mapError { error in
                     NSError(domain: "CloudArtifact", code: 1, userInfo: [NSLocalizedDescriptionKey: cloudUserMessage(error)])
                 })
             }
@@ -1717,7 +1703,7 @@ struct CloudTaskDetailView: View {
 
     private func cloudDeliverableItem(for file: CloudTaskSnapshot.Item) -> ConversationDeliverableItem {
         let canOpen = file.downloadSize != nil && file.artifactId.map(CloudWorkspace.validID) == true
-        let name = file.fileName ?? file.artifactId ?? L10n.text("cloud.history.artifacts")
+        let name = file.resolvedFileName ?? file.artifactId ?? L10n.text("cloud.history.artifacts")
         return ConversationDeliverableItem(
             id: file.artifactVersionID,
             fileName: name,
@@ -1726,7 +1712,8 @@ struct CloudTaskDetailView: View {
             availability: canOpen ? .ready : .unavailable,
             statusText: nil,
             canOpen: canOpen,
-            transferState: cloud.artifactDownloadStates[file.artifactVersionID]
+            transferState: cloud.artifactDownloadStates[file.artifactVersionID],
+            isDownloadOnly: file.isDownloadOnly
         )
     }
 
@@ -1740,14 +1727,14 @@ struct CloudTaskDetailView: View {
             let key = file.artifactVersionID
             guard seen.insert(key).inserted else { continue }
             let canOpen = file.downloadSize != nil && file.artifactId.map(CloudWorkspace.validID) == true
-            let name = file.fileName ?? file.artifactId ?? ""
-            guard !name.isEmpty else { continue }
-            entries.append(.init(
-                id: key,
-                fileName: name,
-                availability: canOpen ? .ready : .unavailable,
-                canOpen: canOpen
-            ))
+            for name in file.artifactLinkNames {
+                entries.append(.init(
+                    id: key,
+                    fileName: name,
+                    availability: canOpen ? .ready : .unavailable,
+                    canOpen: canOpen
+                ))
+            }
         }
         return RemoteMarkdownArtifactLinkContext(entries: entries)
     }
@@ -1771,7 +1758,7 @@ struct CloudTaskDetailView: View {
         exportingArtifactID = key
         let analytics = AppAnalytics.beginUserAction(.file, [.operation: "export", .page: "cloud_conversation", .entry: "message",
             .resourceSource: messageID == nil ? "artifact" : "input_attachment"])
-        let name = file.fileName ?? file.artifactId ?? file.assetId ?? L10n.source("文件")
+        let name = file.resolvedFileName ?? file.artifactId ?? file.assetId ?? L10n.source("文件")
         cloud.fetchFile(file, messageID: messageID) { result in
             switch result {
             case .failure(let error):
@@ -1932,7 +1919,7 @@ private struct CloudInputAttachment: View {
     }
 
     var body: some View {
-        let name = WrappedVideoFile.messageCardName(file.fileName ?? L10n.text("cloud.files.originals"),
+        let name = WrappedVideoFile.messageCardName(file.resolvedFileName ?? L10n.text("cloud.files.originals"),
             key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256]))
         Button {
             cloud.download(file, messageID: messageID)

@@ -33,7 +33,7 @@ import { ArtifactGroup } from './ArtifactGroup';
 import { ArtifactCard } from './ArtifactCard';
 import { ConversationShare } from './ConversationShare';
 import { ShareRow,selectedFor } from '../model/ConversationShare';
-import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals,cloudArtifact } from '../model/CloudShare';
+import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals,cloudArtifact,cloudLinkNames } from '../model/CloudShare';
 import { Artifact, inlineImage } from '../model/Artifacts';
 import { inputImageColumns, userAttachmentGroups } from '../model/InputAttachment';
 import { downloadFailureMessage, OriginalVersion,httpFileSource,downloadOriginal } from '../model/ArtifactDownload';
@@ -1135,7 +1135,7 @@ export struct CloudDetailContent {
     const names:string[] = [], seen = new Set<string>();
     for (const file of this.detail.artifacts) {
       const key = JSON.stringify([file.artifactId,file.version]);
-      if (!seen.has(key) && file.fileName) names.push(file.fileName);
+      if (!seen.has(key)) names.push(...cloudLinkNames(file));
       seen.add(key);
     }
     this.taskFileNames = names;
@@ -1310,7 +1310,7 @@ export struct CloudDetailContent {
     const id = cloudId((mid ? file.assetId : file.artifactId) || ''), version = cloudId(file.version);
     const path = '/api/cloud/v1/tasks/'+cloudId(p.id)+(mid ? '/messages/'+cloudId(mid)+'/attachments/' : '/artifacts/')+id+'/versions/'+version+'/content';
     const meta:OriginalVersion = {environment:JSON.stringify([p.origin,p.environment]),owner:p.owner,session:p.id,id,version,
-      inputMessage:mid || undefined,name:file.fileName || 'image',cloudContent:true,size:cloudFileSize(file.sizeBytes),sha256:file.sha256,mime:'application/octet-stream'};
+      inputMessage:mid || undefined,name:block.name || file.fileName || 'image',cloudContent:true,size:cloudFileSize(file.sizeBytes),sha256:file.sha256,mime:'application/octet-stream'};
     this.fileTransfers++;
     try {
       const result = await downloadOriginal(this.host(),{
