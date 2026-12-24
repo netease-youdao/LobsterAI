@@ -163,6 +163,8 @@ dependencies {
     implementation 'io.noties.markwon:inline-parser:4.6.2'
     implementation 'com.squareup.okhttp3:okhttp:4.9.3'
     if (subscriptionsEnabled) implementation 'com.tencent.mm.opensdk:wechat-sdk-android:6.8.40'
+    implementation 'com.huawei.hms:ads-identifier:3.4.92.300'
+    implementation 'com.hihonor.mcs:ads-identifier:1.0.3.300'
     // Umeng shared foundation (declared once) and U-APM.
     implementation 'com.umeng.umsdk:common:9.9.10'
     implementation 'com.umeng.umsdk:asms:1.8.7.2'
