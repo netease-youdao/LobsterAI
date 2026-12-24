@@ -119,6 +119,14 @@ export function createHostIpcFetch(socketPath) {
         headers: requestHeaders,
         signal,
       }, (res) => {
+        // A local net.fetch failure has no upstream HTTP status. Restore fetch's
+        // rejection semantics before the SDK can turn the proxy's 502 into SERVER.
+        if (parsed.pathname.startsWith('/llm/') && res.statusCode === 502
+          && res.headers['x-lobsterai-proxy-error'] === 'upstream_network_error') {
+          res.resume();
+          reject(new TypeError('LobsterAI proxy network request failed'));
+          return;
+        }
         const responseHeaders = new Headers();
         for (const [key, value] of Object.entries(res.headers)) {
           if (value === undefined) continue;
