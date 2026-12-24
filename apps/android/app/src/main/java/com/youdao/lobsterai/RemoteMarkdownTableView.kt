@@ -87,7 +87,8 @@ internal fun RemoteMarkdownTableParts(
                 val nodes = parser.parse(RemoteMarkdown.normalize(candidate.source)).children()
                 require(nodes.size == 1 && nodes.single() is TableBlock)
             }
-            parser.parse(RemoteMarkdown.normalize(source)).children().filterIsInstance<TableBlock>().map { table ->
+            val document = RemoteMarkdownQuotedStrong.parse(RemoteMarkdown.normalize(source), parser::parse)
+            document.children().filterIsInstance<TableBlock>().map { table ->
                 val rows = table.children().flatMap { section ->
                     section.children().map { it.children().filterIsInstance<TableCell>() }
                 }

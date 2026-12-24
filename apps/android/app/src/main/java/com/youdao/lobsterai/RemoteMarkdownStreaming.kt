@@ -188,7 +188,9 @@ internal class RemoteMarkdownStream(private val view: TextView) {
         observedLive = false
         applied = next
         try {
-            full = next.renderer.toMarkdown(RemoteMarkdown.normalize(next.source))
+            val markdown = RemoteMarkdown.normalize(next.source)
+            val document = RemoteMarkdownQuotedStrong.parse(markdown, next.renderer::parse)
+            full = next.renderer.render(document).ifEmpty { android.text.SpannedString(markdown) }
             // History and reduced-motion content need no per-character scan.
             ends = if (animate) RemoteMarkdownReveal.ends(full) else intArrayOf(0, full.length)
             progress = if (animate) {

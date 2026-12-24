@@ -66,6 +66,25 @@ enum RemoteMathPlaceholderProcessor {
     }
 }
 
+enum RemoteMarkdownQuotedStrong {
+    // Give CommonMark a word character inside the delimiters of 字**“词”**字.
+    // Match complete pairs so a streaming fragment cannot consume a later span.
+    private static let quoted = try! NSRegularExpression(
+        // In **“猫”**粗体** the middle delimiter already opens a complete word.
+        pattern: #"(?<![\\*])\*\*(“[^*\r\n]*”|‘[^*\r\n]*’|「[^*\r\n]*」|『[^*\r\n]*』)\*\*(?!\*|[^\s*]+\*\*(?=\s|$))"#
+    )
+
+    static func render(_ source: String, using parse: (String) throws -> String) rethrows -> String {
+        guard source.contains("**") else { return try parse(source) }
+        let range = NSRange(source.startIndex..., in: source)
+        guard quoted.firstMatch(in: source, range: range) != nil else { return try parse(source) }
+
+        let marker = "Q" + UUID().uuidString
+        let markdown = quoted.stringByReplacingMatches(in: source, range: range, withTemplate: "**\(marker)$1\(marker)**")
+        return try parse(markdown).replacingOccurrences(of: marker, with: "")
+    }
+}
+
 /// Extracts GitHub-flavored pipe tables before Down parses the remaining
 /// CommonMark. Down intentionally ships without the GFM table extension.
 enum RemoteMarkdownTableProcessor {
