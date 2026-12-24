@@ -1,6 +1,6 @@
 import { compareRevision } from './ArtifactHistory.ts';
-import { terminalRunStatuses } from './DesktopRunPresentation.ts';
 import type { ConversationMessage, DeletionGuard, LocalConversation } from './Conversation';
+import { terminalRunStatuses } from './DesktopRunPresentation.ts';
 import type { ReadViewVersion } from './ReadViewVersion';
 import { readViewVersion } from './ReadViewVersion.ts';
 import type { StopTarget } from './RemoteStop';
