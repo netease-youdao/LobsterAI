@@ -640,7 +640,7 @@ struct CloudTaskDetailView: View {
                 cardExportDirectory = nil
             }
         }) { prepared in
-            ConversationArtifactActivityView(url: prepared.url, done: { cardExport = nil })
+            FileShareSheet(item: prepared.url) { cardExport = nil }
         }
         .onDisappear {
             headerCompletionHighlighted = false
@@ -1274,16 +1274,15 @@ struct CloudTaskDetailView: View {
     }
 
     private func shouldSmoothReveal(_ item: CloudTaskSnapshot.Item, in snapshot: CloudTaskSnapshot) -> Bool {
-        guard item.role == "assistant", let id = item.messageId else { return false }
+        guard item.role == "assistant", let id = item.messageId,
+              let run = snapshot.run, !run.isTerminal, item.runId == run.id else { return false }
         if liveBaselineTaskID == snapshot.task.id {
             guard hasObservedLiveRun else { return false }
             if baselineAssistantMessageIDs.contains(id) { return false }
             if let seq = UInt64(item.firstSeq ?? ""), seq <= liveBaselineMaxSeq { return false }
             return true
         }
-        if cloud.freshlyCreatedTaskID == snapshot.task.id { return true }
-        if snapshot.run?.isTerminal == false, item.runId == snapshot.run?.id { return true }
-        return false
+        return true
     }
 
     fileprivate static func headerActivitySnapshot(for snapshot: CloudTaskSnapshot?) -> RemoteAgentActivitySnapshot {

@@ -1146,14 +1146,11 @@ private struct ConversationInlineImageTile: View {
                     LobsterHaptics.play(.primaryAction)
                     onTap()
                 } label: {
-                    ZStack {
-                        shape.fill(LobsterTheme.Colors.secondarySurface)
-                        LobsterActivityIndicator(size: 18)
-                    }
-                    .frame(maxWidth: isSingle ? 260 : .infinity)
-                    .frame(height: isSingle ? 176 : nil)
-                    .aspectRatio(isSingle ? nil : 1, contentMode: .fit)
-                    .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                    shape.fill(LobsterTheme.Colors.secondarySurface)
+                        .aspectRatio(isSingle ? 260.0 / 176.0 : 1, contentMode: .fit)
+                        .frame(maxWidth: isSingle ? 260 : .infinity)
+                        .overlay(LobsterActivityIndicator(size: 18))
+                        .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
                 }
                 .buttonStyle(PlainButtonStyle())
             }
@@ -1319,21 +1316,6 @@ struct ConversationDeliverablesSection: View {
 }
 
 // MARK: - Unified In-App Artifact Preview Router (Phase 2)
-
-struct ConversationArtifactActivityView: UIViewControllerRepresentable {
-    let url: URL
-    let done: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async(execute: done)
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
 
 struct ConversationArtifactDocumentPicker: UIViewControllerRepresentable {
     let url: URL
@@ -1501,7 +1483,7 @@ private struct ConversationArtifactReader: View {
                 shareExportDirectory = nil
             }
         }) { prepared in
-            ConversationArtifactActivityView(url: prepared.url, done: { shareExport = nil })
+            FileShareSheet(item: prepared.url) { shareExport = nil }
                 .onAppear { AppAnalytics.record(.file, [.operation: "open_share_sheet", .resourceSource: "preview"]) }
         }
         .sheet(item: $filesExport, onDismiss: {

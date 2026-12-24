@@ -30,17 +30,10 @@ struct UsageSharePreview: View {
             .background(LobsterTheme.Colors.modalSurface)
             .lobsterNavigationTitle(L10n.text("usage.share_preview"))
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.text("usage.done")) { dismiss() }.lobsterFont(.buttonLabel) } }
-            .sheet(isPresented: $showingShare) { UsageActivitySheet(image: image) }
+            .sheet(isPresented: $showingShare) { FileShareSheet(item: image) }
         }.navigationViewStyle(.stack)
         .lobsterPresentationSurface()
     }
-}
-private struct UsageActivitySheet: UIViewControllerRepresentable {
-    let image: UIImage
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [image], applicationActivities: nil)
-    }
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 // Matches the Portal download canvas (1068 × 560 points, exported at 2×).

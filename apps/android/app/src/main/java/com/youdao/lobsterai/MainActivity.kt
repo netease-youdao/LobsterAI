@@ -4847,12 +4847,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         LaunchedEffect(id, networkAvailable, retry) {
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                fun onRemoved() {
+                    if (workspace !== ws) return
+                    AppDrawerNavigation.cloudTaskRemoved(
+                        ws.taskId, id, screen == Screen.CLOUD_DETAIL,
+                        closeDetail = ::back, retire = ws::retire,
+                    )
+                }
                 try {
                     ws.refresh(id); if (retryRead == null) error = null
-                    ws.watch(id) { if (screen == Screen.CLOUD_DETAIL && ws.taskId == id) { back(); ws.retire(id) } }
+                    ws.watch(id, ::onRemoved)
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                 catch (e: Exception) {
-                    if (e is CloudFailure && e.status == 404 && ws.taskId == id) { back(); ws.retire(id) }
+                    if (e is CloudFailure && e.status == 404) onRemoved()
                     else { retryRead = null; error = cloudError(e) }
                 }
             }
@@ -8283,6 +8290,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 ),
                                 responseIsActive = allowsLiveActivity && RemoteActivityPresentation.isActive(
                                     listOf(entry.value), session, latestActivityUser, continuation),
+                                streamMarkdown = allowsLiveActivity && RemoteActivityPresentation.shouldStreamReply(entry.value, session),
                                 activityAvailable = allowsLiveActivity,
                                 artifacts = RemoteConversationArtifacts.blocks(listOf(entry.value)),
                             )
@@ -8315,7 +8323,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     inProgress && section.key == sections.lastOrNull()?.key, live)
                                             } else if (section.blocks.isEmpty()) {
                                                 section.message?.let { RemoteConversationMessage(it, session.id, showFooter = false,
-                                                    responseIsActive = live, activityAvailable = allowsLiveActivity) }
+                                                    responseIsActive = live, activityAvailable = allowsLiveActivity,
+                                                    streamMarkdown = !folded && RemoteActivityPresentation.shouldStreamReply(it, session)) }
                                             } else {
                                                 val hasImmediateFooter = !folded && showsTrailingFooter && artifacts.isEmpty() && section.key == trailingNonActivityKey
                                                 Column(
@@ -8327,7 +8336,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                 ) {
                                                     section.blocks.forEach { row ->
                                                         val owner = entry.values.first { it.id == row.messageId }
-                                                        RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks)
+                                                        RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks,
+                                                            streamMarkdown = live && !folded && RemoteActivityPresentation.shouldStreamReply(owner, session))
                                                     }
                                                 }
                                             }
@@ -8673,7 +8683,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         responseHasTerminalContent: Boolean = RemoteConversationTimeline.hasTerminalResponseContent(message),
         responseBlocks: List<RemoteResponseBlock> = message.blocks.map { RemoteResponseBlock(message.id, it) },
         suppressedBlocks: Set<RemoteResponseBlock> = emptySet(),
-        responseIsActive: Boolean = message.status == "streaming",
+        responseIsActive: Boolean,
+        streamMarkdown: Boolean = responseIsActive,
         artifacts: List<RemoteContentBlock> = emptyList(),
         activityAvailable: Boolean = true, desktopActions: Boolean = true,
         generatedFiles: (@Composable () -> Unit)? = null,
@@ -8728,7 +8739,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 } else null
                                 RemoteReplyBlock(
                                     message, block, sessionId, pairedOutput,
-                                    streamMarkdown = if (desktopActions) message.status == "streaming" else responseIsActive,
+                                    streamMarkdown = responseIsActive && streamMarkdown,
                                     isThinkingActive = activityAvailable && responseIsActive && !responseHasTerminalContent &&
                                         !RemoteConversationTimeline.hasTerminalResponseContent(message),
                                     toolState = block.toolCallId?.let { id -> remoteTools.firstOrNull { it.id == id } },
@@ -9204,7 +9215,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         isNestedThinking: Boolean = false,
         allowsToolActivity: Boolean = false,
         responseBlocks: List<RemoteResponseBlock> = message.blocks.map { RemoteResponseBlock(message.id, it) },
-        streamMarkdown: Boolean = message.status == "streaming",
+        streamMarkdown: Boolean = false,
     ) {
         val key = "${message.id}:${block.blockId ?: block.type}"
         val contentKey = remoteReplyContentKey(sessionId, block)
@@ -9289,7 +9300,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (body.isNotBlank()) {
                             if (isNestedThinking) SelectionContainer {
                                 Text(body, style = LobsterTypography.SecondaryBody, color = processTextColor())
-                            } else RemoteMarkdownText(body, tone = RemoteMarkdownTone.Process, isStreaming = message.status == "streaming")
+                            } else RemoteMarkdownText(body, tone = RemoteMarkdownTone.Process, isStreaming = isThinkingActive)
                         }
                         RemoteReplyContentStatus(contentKey) {
                             contentKey?.let { loadRemoteReplyContent(sessionId, message.id, block, it) }
@@ -10360,7 +10371,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "present_share_sheet", "resource_source" to "download")
-        runCatching { startActivity(Intent.createChooser(send, t("分享文件"))) }
+        runCatching { startActivity(fileShareChooser(this, send, t("分享文件"), downloaded.exportName)) }
             .onSuccess { analytics.record("end", "presented") }.onFailure(analytics::failure)
             .onFailure { toast(t("无法分享此文件")) }
     }
@@ -10429,7 +10440,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }
         } else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
-        else Box((if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 260.dp).fillMaxWidth().height(176.dp))
+        else Box((if (grid) Modifier.fillMaxSize() else Modifier.width(260.dp).aspectRatio(260f / 176f))
             .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
             contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
     }

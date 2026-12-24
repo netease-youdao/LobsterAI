@@ -5385,6 +5385,20 @@ final class RemoteSessionModelsTests: XCTestCase {
         return try JSONDecoder().decode(RemoteMessage.self, from: JSONSerialization.data(withJSONObject: value))
     }
 
+    func testReplyAnimationRequiresCurrentLiveRun() throws {
+        let message = try activityFixture(id: "m", ordinal: "1", role: "assistant", runId: "r1")
+        func run(_ status: String, id: String = "r1") -> RemoteSessionRun {
+            RemoteSessionRun(runId: id, status: status, statusVersion: "1",
+                             startedAt: "2026-09-17T00:00:00Z", finishedAt: nil, error: nil)
+        }
+        XCTAssertTrue(RemoteActivityPresentation.canAnimateReply(message, run: run("running")))
+        XCTAssertFalse(RemoteActivityPresentation.canAnimateReply(message, run: nil))
+        XCTAssertFalse(RemoteActivityPresentation.canAnimateReply(message, run: run("running", id: "r2")))
+        for status in ["succeeded", "failed", "cancelled", "interrupted", "timed_out"] {
+            XCTAssertFalse(RemoteActivityPresentation.canAnimateReply(message, run: run(status)))
+        }
+    }
+
     func testTerminalRunSuppressesStaleStreamingIndicator() throws {
         let message = try JSONDecoder().decode(RemoteMessage.self, from: Data("""
         {"messageId":"m1","ordinal":"1","revision":"1","runId":"r1","commandId":null,

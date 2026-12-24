@@ -474,6 +474,7 @@ private struct RemoteMarkdownWebView: UIViewRepresentable {
             } ?? true
             // Corrections/replacements are authoritative; never replay an old answer.
             animate = !reduceMotion
+                && (!startsWithSnapshot || isStreaming)
                 && (isStreaming || wasStreaming || wantsInitialReveal || !revealSettled)
                 && isContinuation
             if animate {
@@ -1122,6 +1123,9 @@ private enum RemoteTableExport {
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             RemoteTableExport.cleanup(prepared)
             onFinish()
+            if !urls.isEmpty {
+                Toast(text: L10n.text("artifact.preview.savedToFiles"), duration: 1.8).show()
+            }
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -1243,8 +1247,12 @@ private enum RemoteTableExport {
             return
         }
         let sheet = UIActivityViewController(activityItems: [prepared.fileURL], applicationActivities: nil)
-        sheet.completionWithItemsHandler = { _, _, _, _ in
+        sheet.completionWithItemsHandler = { _, completed, _, error in
             cleanup(prepared)
+            guard completed, error == nil else { return }
+            DispatchQueue.main.async {
+                Toast(text: L10n.text("share.operationSuccess"), duration: 1.8).show()
+            }
         }
         if let popover = sheet.popoverPresentationController {
             popover.sourceView = sourceView

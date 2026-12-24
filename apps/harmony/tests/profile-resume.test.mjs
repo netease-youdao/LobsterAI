@@ -1,4 +1,5 @@
 import {analytics,recordingAnalytics} from './fixtures/analytics.mjs';
+import {sharePanel} from './fixtures/share-panel.mjs';
 import test from 'node:test';
 import { teamCredits, teamQuotaFraction, workspaceProfilePath, workspaceTeamId } from '../entry/src/main/ets/model/Workspace.ts';
 import assert from 'node:assert/strict';
@@ -86,7 +87,7 @@ test('profile resumes refresh once, internal returns refresh balance and hidden 
 function activity(read,globals={}) {
   const connection={owner:'one'};
   const page=handlers('pages/TokenActivity',['load','activityMode','choose','generate','share','onPageShow','onPageHide'],{
-    AppStorage:{get:()=>connection},readUsage:read,accountService:{},activityChart,...globals
+    AppStorage:{get:()=>connection},readUsage:read,accountService:{},activityChart,...sharePanel(globals.systemShare),...globals
   });
   return Object.assign(page,{ctx:()=>({}),bars:{page(){},hide(){}},epoch:0,mode:'每日',language:'en'});
 }
