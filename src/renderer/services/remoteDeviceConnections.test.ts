@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { RemoteConnectionReleaseState, type RemoteConnectionsSnapshot, RemoteDeviceAdmissionState, type RemoteDeviceConnection,RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { REMOTE_DEVICE_RETIRED_CODE, RemoteInitializationFailure, type RemoteSettingsState } from '../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteInitializationFailure, type RemoteSettingsState,RemoteSyncErrorMessage } from '../../shared/remote/constants';
 import { RemoteDeviceConnectionsService } from './remoteDeviceConnections';
 
 const current: RemoteDeviceConnection = { deviceId: 'current', name: 'Current', connectionVersion: '1', connectionState: RemoteDeviceConnectionState.Allowed, admissionState: RemoteDeviceAdmissionState.QuotaBlocked, slotOccupied: false };
@@ -139,6 +139,20 @@ describe('device management store', () => {
     expect(h.service.getSnapshot().error).toBeNull();
     await vi.advanceTimersByTimeAsync(14999); expect(h.api.queryConnections).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(1); expect(h.api.queryConnections).toHaveBeenCalledTimes(4);
+    stop();
+  });
+  test('stops polling after a damaged archive until the account identity changes', async () => {
+    vi.useFakeTimers(); vi.spyOn(Math, 'random').mockReturnValue(0);
+    const h = create(); h.api.queryConnections.mockRejectedValueOnce(new Error(RemoteSyncErrorMessage.ArchiveDamaged));
+    const stop = h.service.subscribe(() => undefined);
+    await h.service.refresh();
+    expect(h.service.getSnapshot().error).toBe('remoteConnectionsUnavailable');
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(h.api.queryConnections).toHaveBeenCalledTimes(1);
+
+    h.change({ ...state, accountEpoch: 'b', owner: { userId: 'b', scopeKey: 'personal' } });
+    await h.service.refresh();
+    expect(h.api.queryConnections).toHaveBeenCalledTimes(2);
     stop();
   });
   test('bounds repeated recovery attempts and stops them when the page closes', async () => {
