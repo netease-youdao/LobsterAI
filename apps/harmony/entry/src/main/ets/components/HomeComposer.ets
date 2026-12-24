@@ -121,6 +121,8 @@ export struct HomeComposer {
   }
   @Link editing: boolean;
   @Link attachments: HomeAttachment[];
+  @Prop submittedAttachmentIds: string[] = [];
+
   desktopDrafts?:RemoteDraftFiles;
   @Prop visibleHeight: number = 720;
   @Prop agent:ComposerAgent = {label:'',icon:'',main:true};
@@ -297,7 +299,7 @@ export struct HomeComposer {
   onSend: (dictated:boolean) => void = () => {};
   private canSend(): boolean {
     return !this.inputLocked && !this.permissionPending && !this.voicePhase && composerCanSubmit(this.allowSend, this.generating, this.picking,
-      this.draft, this.attachments.length);
+      this.draft, this.draftAttachments().length);
   }
   openDevices: () => void = () => {};
   openLogin?: () => void;
@@ -355,7 +357,7 @@ export struct HomeComposer {
   }
 
   private maximumHeight(): number {
-    return Math.max(this.minimumHeight(), editorHeightLimit(this.visibleHeight, this.attachments.length > 0));
+    return Math.max(this.minimumHeight(), editorHeightLimit(this.visibleHeight, this.draftAttachments().length > 0));
   }
 
   private minimumHeight(): number {
@@ -742,6 +744,11 @@ export struct HomeComposer {
     this.closeImportProgress();
   }
 
+  private draftAttachments(): HomeAttachment[] {
+    if (!this.remoteDetail || !this.submittedAttachmentIds.length) return this.attachments;
+    return this.attachments.filter(item => !this.submittedAttachmentIds.includes(item.id));
+  }
+
   private async selectMedia(kind: string): Promise<void> {
     if (this.picking || !this.attachmentEnabled || this.inputLocked) return;
     if (this.remoteDetail && this.detailAttachmentBlocked()) return;
@@ -752,7 +759,7 @@ export struct HomeComposer {
     if (cloud && (!this.attachmentEnabled || this.attachments.length>=this.attachmentLimit)) {
       this.toast('附件数量或大小超过限制'); return;
     }
-    if (kind === '相机' && this.attachments.filter((a: HomeAttachment) => a.image).length >= 10) {
+    if (kind === '相机' && this.draftAttachments().filter((a: HomeAttachment) => a.image).length >= 10) {
       this.cameraFailure('最多可添加 10 张图片');
       return;
     }
@@ -778,7 +785,7 @@ export struct HomeComposer {
         uris = await new picker.DocumentViewPicker().select({ maxSelectNumber: 1 });
       } else if (kind === '照片与视频') {
         const result = await new photoAccessHelper.PhotoViewPicker().select({
-          MIMEType: this.attachments.filter(item => item.image).length >= 10 ?
+          MIMEType: this.draftAttachments().filter(item => item.image).length >= 10 ?
             photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE : photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE,
           maxSelectNumber: cloud ? Math.min(10,this.attachmentLimit-this.attachments.length) : 10
         });
@@ -818,7 +825,7 @@ export struct HomeComposer {
       if (!current()) return;
       const ids = this.attachments.map(item => item.id).join('/');
       const remaining = cloud ? Math.max(0, this.attachmentLimit - this.attachments.length) : 10;
-      const batch = fitSelection(selection.items, remaining, this.attachments.filter(item => item.image).length);
+      const batch = fitSelection(selection.items, remaining, this.draftAttachments().filter(item => item.image).length);
       if (batch.items.length && this.checkAttachments) {
         try {
           await job.wait(this.checkAttachments(this.attachments.concat(batch.items)));
@@ -1162,10 +1169,10 @@ export struct HomeComposer {
 
       }
       Column() {
-        if (this.attachments.length > 0) {
+        if (this.draftAttachments().length > 0) {
           Scroll() {
             Row({ space: 8 }) {
-              ForEach(this.attachments, (item: HomeAttachment) => {
+              ForEach(this.draftAttachments(), (item: HomeAttachment) => {
                 DraftAttachmentPreview({
                   item: item,
                   removeLabel: this.tr('删除%@').replace('%@', () => item.label),
