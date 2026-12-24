@@ -5954,31 +5954,41 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(item.previewItemTitle ?? nil, title)
     }
 
-    func testPPTXPreviewRequiresMatchingLocalPresentation() {
-        let url = URL(fileURLWithPath: "/tmp/content.PPTX")
-        XCTAssertTrue(PPTXPreview.supports(url, fileExtension: "pptx"))
-        XCTAssertFalse(PPTXPreview.supports(URL(string: "https://example.org/content.pptx")!, fileExtension: "pptx"))
-        for ext in ["ppt", "docx", "xlsx", "csv", "pdf", "key"] {
-            let other = URL(fileURLWithPath: "/tmp/content.\(ext)")
-            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: ext))
-            XCTAssertFalse(PPTXPreview.supports(other, fileExtension: "pptx"))
-            XCTAssertFalse(PPTXPreview.supports(url, fileExtension: ext))
+    func testOfficePreviewRequiresMatchingLocalFile() {
+        for format in OfficePreview.Format.allCases {
+            let ext = format.rawValue
+            let url = URL(fileURLWithPath: "/tmp/content.\(ext.uppercased())")
+            XCTAssertEqual(OfficePreview.Format(url: url, fileExtension: ext), format)
+            XCTAssertNil(OfficePreview.Format(url: URL(string: "https://example.org/content.\(ext)")!, fileExtension: ext))
+            XCTAssertNil(OfficePreview.Format(url: URL(fileURLWithPath: "/tmp/copy.pdf"), fileExtension: ext))
+            for other in OfficePreview.Format.allCases where other != format {
+                XCTAssertNil(OfficePreview.Format(url: url, fileExtension: other.rawValue))
+            }
+        }
+        for ext in ["ppt", "doc", "xls", "csv", "pdf", "key"] {
+            XCTAssertNil(OfficePreview.Format(url: URL(fileURLWithPath: "/tmp/content.\(ext)"), fileExtension: ext))
         }
     }
 
     @MainActor
-    func testPPTXPreviewOnlyServesBundledReaderAndSelectedDeck() throws {
-        let deck = URL(fileURLWithPath: "/tmp/content.pptx")
-        let reader = PPTXPreview.Coordinator(url: deck) { XCTFail("Unexpected failure") }
-        let root = PPTXPreview.Coordinator.entry.deletingLastPathComponent()
-        XCTAssertEqual(reader.resource(for: root.appendingPathComponent("deck.pptx"))?.file, deck)
-        for name in ["index.html", "viewer.js", "pptx-renderer.min.js"] {
-            let resource = try XCTUnwrap(reader.resource(for: root.appendingPathComponent(name)))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: resource.file.path))
+    func testOfficePreviewOnlyServesBundledReaderAndSelectedFile() throws {
+        let root = OfficePreview.Coordinator.entry.deletingLastPathComponent()
+        for format in OfficePreview.Format.allCases {
+            let file = URL(fileURLWithPath: "/tmp/content.\(format.rawValue)")
+            let reader = OfficePreview.Coordinator(url: file, format: format) { XCTFail("Unexpected failure") }
+            let source = format == .pptx ? "deck.pptx" : "source"
+            XCTAssertEqual(reader.resource(for: root.appendingPathComponent(source))?.file, file)
+            let scripts = format == .pptx ? ["viewer.js", "pptx-renderer.min.js"] : ["viewer.js", "jszip.min.js", "renderer.js"]
+            for name in ["index.html"] + scripts {
+                let resource = try XCTUnwrap(reader.resource(for: root.appendingPathComponent(name)))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: resource.file.path))
+                if name == "renderer.js" { XCTAssertEqual(resource.file.lastPathComponent, "\(format.rawValue).min.js") }
+            }
+            XCTAssertNil(reader.resource(for: root.appendingPathComponent("another.pptx")))
+            XCTAssertNil(reader.resource(for: root.appendingPathComponent("NOTICE.txt")))
+            XCTAssertNil(reader.resource(for: file))
+            XCTAssertNil(reader.resource(for: URL(string: "https://preview/\(source)")!))
         }
-        XCTAssertNil(reader.resource(for: root.appendingPathComponent("another.pptx")))
-        XCTAssertNil(reader.resource(for: deck))
-        XCTAssertNil(reader.resource(for: URL(string: "https://preview/deck.pptx")!))
     }
 
     func testSpreadsheetPreviewOnlyUsesMatchingLocalRepresentations() {
