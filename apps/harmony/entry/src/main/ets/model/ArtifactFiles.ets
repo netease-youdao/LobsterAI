@@ -7,6 +7,7 @@ import { image } from '@kit.ImageKit';
 import { previewDecodeSize } from './ImageTransform';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
+import { showSharePanel } from './SharePanel';
 import { filePreview } from '@kit.PreviewKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { Artifact, ext, safeName } from './Artifacts';
@@ -110,12 +111,13 @@ export async function openArtifact(file: Artifact, path: string, ctx: common.UIA
     flags:wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION});
 }
 
-export async function shareArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext, current: () => boolean): Promise<void> {
+export async function shareArtifact(file: Artifact, path: string, ctx: common.UIAbilityContext,
+  current: () => boolean, onSuccess: () => void): Promise<void> {
   const uri = await namedUri(file,path);
   if (!current()) { return; }
   const data = new systemShare.SharedData({
     utd: uniformTypeDescriptor.getUniformDataTypeByFilenameExtension('.' + ext(file)) || 'general.file',
     uri: uri, title: safeName(file.name)
   });
-  await new systemShare.ShareController(data).show(ctx, {});
+  await showSharePanel(data, ctx, onSuccess);
 }

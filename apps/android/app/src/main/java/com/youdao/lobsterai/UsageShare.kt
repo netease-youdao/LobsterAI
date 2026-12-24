@@ -68,6 +68,6 @@ internal object UsageShare {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         AppAnalytics.record(RLogAction.USAGE, "operation" to "open_share_sheet")
-        context.startActivity(Intent.createChooser(send,null))
+        context.startActivity(fileShareChooser(context, send, null))
     }
 }

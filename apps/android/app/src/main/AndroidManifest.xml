@@ -47,6 +47,7 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <receiver android:name=".ShareCopyReceiver" android:exported="false" />
         <activity android:name=".ConversationShareSaveActivity" android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard" android:theme="@style/LobsterTheme" />
         <activity android:name=".RemoteFilePreviewActivity" android:exported="false"
