@@ -1557,7 +1557,8 @@ struct Index {
     if (fresh || id !== this.currentId) { this.initialPermission = ''; this.permissionOpen = false; }
     if (id) analytics.page('conversation',this.searchOpen ? 'search' : this.historyOpen ? 'history' : 'drawer');
     else if (fresh) analytics.page('new_task','drawer');
-    if (!keepCloud) this.closeHomeCloud();
+    // Only recover Home below if it is the destination of this selection.
+    if (!keepCloud) this.clearHomeCloud();
     this.readProof = undefined; this.detailMenuVisible = false;
     if (fresh || this.outgoingTurn?.session !== id) this.outgoingTurn = undefined;
     this.clearManifests();
@@ -3492,9 +3493,15 @@ struct Index {
   private cloudKey(task:CloudTaskParams):string {
     return JSON.stringify([task.origin,task.owner,task.environment,task.id]);
   }
-  private closeHomeCloud():void {
-    if (this.homeCloud.length) { this.homeCloud = []; this.recoverHome(); }
+  private clearHomeCloud():void {
+    if (this.homeCloud.length) this.homeCloud = [];
     this.cloudBack = undefined;
+  }
+  private closeHomeCloud(task?:CloudTaskParams):void {
+    const current = this.homeCloud[0];
+    if (!current || (task && this.cloudKey(task) !== this.cloudKey(current))) return;
+    this.clearHomeCloud();
+    this.recoverHome();
   }
   private onCloudRetired = (origin:string,owner:string,environment:string,id:string):void => {
     if (this.homeCloud.some(task => task.origin===origin && task.owner===owner && task.environment===environment && task.id===id)) {
@@ -4183,7 +4190,7 @@ struct Index {
             ForEach(this.homeCloud,(task:CloudTaskParams) => {
               CloudDetailContent({onScrollTouch:active => { this.replyScrolling = active; },task:task,hostVisible:this.pageVisible && !this.drawerOpen && !this.searchOpen && !this.searchDetail,
                 onInitialInputConfirmed:(requestId:string) => this.confirmCloudInput(requestId),
-                onMenu:() => this.toggleDrawer(true),onExit:() => this.closeHomeCloud(),
+                onMenu:() => this.toggleDrawer(true),onExit:() => this.closeHomeCloud(task),
                 registerBack:(fn:()=>boolean) => { this.cloudBack = fn; }})
                 .visibility(this.searchOpen || this.searchDetail ? Visibility.None : Visibility.Visible)
             },(task:CloudTaskParams) => this.cloudKey(task))

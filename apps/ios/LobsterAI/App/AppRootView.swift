@@ -467,8 +467,8 @@ struct AppRootView: View {
             // A successful first turn can enter its detail directly from Home.
             if visible && !navigation.showsConversation && cloud.openedTask != nil {
                 navigation.select(.conversation(.drawer))
-            } else if !visible && cloud.openedTask == nil && navigation.showsConversation {
-                navigation.conversationClosed()
+            } else if !visible && cloud.openedTask == nil {
+                navigation.cloudDetailClosed(hasDesktopSession: routedSession != nil)
             }
         }
         .onChange(of: cloud.openedTask?.id) { id in
