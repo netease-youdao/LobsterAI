@@ -380,7 +380,7 @@ import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerXLoginHandlers } from './ipcHandlers/browserXLogin/handlers';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
-import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
+import { notifyHistoryAccessChanged, registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
 import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
@@ -454,6 +454,7 @@ import {
   showAppQuitConfirmation,
 } from './libs/appQuitConfirmation';
 import { focusAppQuitDialog } from './libs/appQuitDialog';
+import { closeStoreAfterWindows, watchAppCleanup } from './libs/appQuitLifecycle';
 import { hideAppWindowsForQuit } from './libs/appQuitWindows';
 import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoordinator';
 import { AppUpdateGrayClient, type AppUpdateGraySession } from './libs/appUpdateGrayClient';
@@ -520,6 +521,7 @@ import { ensureContinuedSessionCloudSync } from './libs/cowork/continueCloudSync
 import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
 import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
+import { readOnlyRestoreToken } from './libs/cowork/readOnlySessionRestore';
 import { CoworkTurnErrorFallbackTracker } from './libs/cowork/turnErrorFallback';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
 import { normalizeCoworkSystemPrompt, requestsNoTodoUpdates } from './libs/coworkSystemPrompt';
@@ -3640,6 +3642,8 @@ const syncOpenClawConfig = async (options: {
       agents,
       imInstances,
     }, {
+      reason: options.reason,
+      isCurrent: () => currentAccount() && remoteCredentialsAllowed && !isQuitting,
       deferExternalSync: options.deferExternalSync,
       skipHostToolsSync: options.skipHostToolsSync,
       waitForMcpServerId: options.waitForMcpServerId,
@@ -6575,9 +6579,12 @@ if (!gotTheLock) {
   };
   let remoteRecoveryGeneration = 0;
   remoteIdentityRecoveryCoordinator = new RemoteIdentityRecoveryCoordinator({
+    onHistoryReset: notifyHistoryAccessChanged,
     appData: () => app.getPath('appData'),
     userData: () => app.getPath('userData'),
     store: () => getCoworkStore().remote,
+    owner: getCurrentRemoteOwner,
+    route: getServerApiBaseUrl,
     cipher: safeStorage,
     probe: probeRemoteProfile,
     getEpoch: getRemoteAccountEpoch,
@@ -12634,7 +12641,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string) => {
     try {
-      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       getDesktopNotificationManager().markSessionViewed(sessionId);
       if (event.sender.id === mainWindow?.webContents.id) desktopCompanionManager?.markSessionViewed(sessionId);
       return { success: true };
@@ -12652,7 +12659,7 @@ if (!gotTheLock) {
       return { success: false, error: 'Unknown renderer' };
     }
     try {
-      if (sessionId) getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      if (sessionId) getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       getDesktopNotificationManager().setActiveSession(
         typeof sessionId === 'string' && sessionId ? sessionId : null,
       );
@@ -12750,7 +12757,7 @@ if (!gotTheLock) {
   ipcMain.handle(CoworkIpcChannel.DeleteSession, async (_event, sessionId: string) => {
     let release: (() => void) | null = null;
     try {
-      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       release = ownershipOperationGate.tryAcquire({
         agentIds: [], sessionIds: [sessionId],
       });
@@ -12769,7 +12776,7 @@ if (!gotTheLock) {
   ipcMain.handle(CoworkIpcChannel.DeleteSessions, async (_event, sessionIds: string[]) => {
     let release: (() => void) | null = null;
     try {
-      sessionIds.forEach(sessionId => getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner()));
+      sessionIds.forEach(sessionId => getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner()));
       release = ownershipOperationGate.tryAcquire({
         agentIds: [], sessionIds,
       });
@@ -12786,11 +12793,16 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(
-    'cowork:session:pin',
+    CoworkIpcChannel.PinSession,
     async (_event, options: { sessionId: string; pinned: boolean }) => {
       try {
         const coworkStoreInstance = getCoworkStore();
-        coworkStoreInstance.remote.assertActor(options.sessionId, getCurrentRemoteOwner());
+        const actor = getCurrentRemoteOwner();
+        if (options.pinned) {
+          coworkStoreInstance.remote.assertActor(options.sessionId, actor);
+        } else {
+          coworkStoreInstance.remote.assertHistoryReader(options.sessionId, actor);
+        }
         const pinOrder = coworkStoreInstance.setSessionPinned(options.sessionId, options.pinned);
         return { success: true, pinOrder };
       } catch (error) {
@@ -12951,8 +12963,18 @@ if (!gotTheLock) {
     },
   );
 
-  registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
-    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
+  registerCoworkHistoryRecoveryHandler(
+    getCoworkStore,
+    getCurrentRemoteOwner,
+    getRemoteAccountEpoch,
+    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }),
+    () => mainWindow?.webContents,
+    () => dshBootstrap,
+    {
+      tryAcquireSession: sessionId => ownershipOperationGate.tryAcquire({ agentIds: [], sessionIds: [sessionId] }),
+      onSessionRestored: notifyHistoryAccessChanged,
+    },
+  );
   registerRecoveredSteers(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch, () => mainWindow?.webContents,
     { ...buildMessageEditAttachmentDeps(), discard: ids => getAttachmentStageService().discardMany(ids) });
 
@@ -12988,6 +13010,7 @@ if (!gotTheLock) {
         session: session && {
           ...session,
           readOnlyHistory: readOnly,
+          readOnlyRestoreToken: readOnly ? readOnlyRestoreToken(store, session, owner, epoch) : undefined,
           legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, owner, epoch),
           historyRecoveryToken: readOnly ? undefined : historyRecoveryToken(store, session, owner, epoch, coworkEngineRouter?.isSessionActive(sessionId)),
         },
@@ -13827,6 +13850,16 @@ if (!gotTheLock) {
         // {STATE_DIR}/workspace-main/ regardless of the user's working directory.
       }
 
+      // The host can be ready while startup is still registering tools. Build
+      // the settings snapshot after its initial sync so it cannot cancel this save.
+      const pendingBootstrap = bootstrapEngineFlight.getInFlight();
+      if (pendingBootstrap) {
+        const currentAccount = remoteAccountTransition.capture();
+        console.info('[DSH] Waiting for startup before applying Cowork settings');
+        await pendingBootstrap;
+        if (isQuitting) return { success: false };
+        if (!currentAccount() || !remoteCredentialsAllowed) return { success: false, error: t('authAccountChanged') };
+      }
       const syncResult = await syncOpenClawConfig({
         reason: 'cowork-config-change',
       });
@@ -13877,8 +13910,8 @@ if (!gotTheLock) {
       const storeInstance = getCoworkStore();
       const owned = unique.filter((sessionId) => {
         try {
-          storeInstance.remote.assertActor(sessionId, owner);
-          return canViewCoworkSession(sessionId);
+          storeInstance.remote.assertHistoryReader(sessionId, owner);
+          return storeInstance.sessionExists(sessionId);
         } catch {
           return false;
         }
@@ -17074,15 +17107,8 @@ if (!gotTheLock) {
     await gcStopped;
     await coworkStore?.remote.closeSynchronization();
     windowStatePersist.flushAndStop();
-    // Close the SQLite database to flush the WAL and release the file lock.
-    try {
-      if (reason === 'quit' && coworkStore) {
-        runPendingSqliteVacuum(coworkStore.remote.db);
-      }
-      getStore().close();
-    } catch {
-      // Store may not have been initialized — safe to ignore.
-    }
+    if (reason === 'quit' && coworkStore) runPendingSqliteVacuum(coworkStore.remote.db);
+    closeStoreAfterWindows(reason === 'quit', close => app.once('will-quit', close), closeAppStore);
 
     // Ensure workspaces/memory-fts.sqlite WAL handle is also closed before exit or restore.
     try {
@@ -17099,11 +17125,13 @@ if (!gotTheLock) {
     console.log(`[Main] App cleanup finished for ${reason} in ${Date.now() - cleanupStartedAt}ms`);
   };
 
-  // Hard ceiling for graceful cleanup. Past this the process force-exits and
-  // logs the step that was still in flight: a hung await here used to leave an
-  // invisible zombie (tray destroyed, no window) that only Task Manager could
-  // kill — and that zombie is what the installer later has to hunt down.
-  const APP_CLEANUP_WATCHDOG_MS = 10_000;
+  const closeAppStore = () => {
+    try {
+      if (store?.getDatabase().open) store.close();
+    } catch (error) {
+      console.error('[Main] Failed to close the application store:', error);
+    }
+  };
   const APP_GRACEFUL_QUIT_FALLBACK_MS = 3_000;
 
   // While the quit confirmation is open on macOS, the parentless alert runs a
@@ -17113,6 +17141,8 @@ if (!gotTheLock) {
   // no escape either). Cleanup has already run by the time this is called, so
   // killing the process outright is safe; electron-log writes synchronously.
   const exitAppProcess = (code: number) => {
+    // Forced exit bypasses will-quit.
+    if (isCleanupFinished) closeAppStore();
     if (isMac && appQuitConfirmationGate.isPromptOpen()) {
       console.warn(`[Main] quit confirmation prompt still open, killing process instead of app.exit(${code})`);
       process.kill(process.pid, 'SIGKILL');
@@ -17141,19 +17171,21 @@ if (!gotTheLock) {
     isQuitting = true;
     hideAppWindowsForQuit();
 
-    const watchdog = setTimeout(() => {
-      console.error(
-        `[Main] App cleanup did not finish within ${APP_CLEANUP_WATCHDOG_MS}ms (trigger=${trigger}, stuck at step: ${currentAppCleanupStep}), forcing exit`,
-      );
-      exitAppProcess(1);
-    }, APP_CLEANUP_WATCHDOG_MS);
+    const cancelWatchdog = watchAppCleanup({
+      windows: isWindows,
+      pendingChildExitMs: () => currentAppCleanupStep === 'dsh-runtime' ? dshBootstrap?.hostManager.getPendingExitMs() ?? 0 : 0,
+      forceExit: timeoutMs => {
+        console.error(`[Main] App cleanup did not finish within ${timeoutMs}ms (trigger=${trigger}, stuck at step: ${currentAppCleanupStep}), forcing exit`);
+        exitAppProcess(1);
+      },
+    });
 
     void runAppCleanup()
       .catch(error => {
         console.error(`[Main] Cleanup error (trigger=${trigger}):`, error);
       })
       .finally(() => {
-        clearTimeout(watchdog);
+        cancelWatchdog();
         isCleanupFinished = true;
         isCleanupInProgress = false;
         finishGracefulAppQuit(trigger);

@@ -2,6 +2,7 @@ import {
   RemoteHistoryRestore,
   RemoteInitializationFailure,
   type RemoteInitializationFailureValue,
+  type RemoteOwner,
   RemoteSettingsError,
 } from '../../shared/remote/constants';
 import {
@@ -15,7 +16,7 @@ import type { RemoteBridge } from './remoteBridge';
 import {
   recoverRemoteIdentity,
   RemoteIdentityRecoveryMode,
-  type RemoteIdentityRecoveryOutcome,
+  RemoteIdentityRecoveryOutcome,
 } from './remoteIdentityRecovery';
 import { RemoteInitializationError } from './remoteInitialization';
 import {
@@ -30,6 +31,8 @@ interface CoordinatorDeps {
   appData(): string;
   userData(): string;
   store(): RemoteStore;
+  owner?(): RemoteOwner | null;
+  route?(): string | null;
   cipher: IdentityCipher;
   probe(userData: string, bytes: Buffer[], options?: RemoteProfileProbeOptions): Promise<string[] | null>;
   platform?: NodeJS.Platform;
@@ -41,6 +44,7 @@ interface CoordinatorDeps {
   currentFailure(): RemoteInitializationFailureValue | undefined;
   retryRecovered(): RemoteBridge;
   notifyChanged(): void;
+  onHistoryReset?(): void;
   log(level: 'info' | 'warn', fields: Record<string, unknown>): void;
 }
 
@@ -214,8 +218,11 @@ export class RemoteIdentityRecoveryCoordinator {
         assertCurrent,
         probe: this.deps.probe,
         mode: RemoteIdentityRecoveryMode.ExplicitReset,
+        owner: this.deps.owner?.() ?? null,
+        route: this.deps.route?.() ?? null,
       });
       assertCurrent();
+      if (outcome === RemoteIdentityRecoveryOutcome.ResetCompleted) this.deps.onHistoryReset?.();
       const bridge = this.deps.retryRecovered();
       this.deps.notifyChanged();
       this.deps.log('info', {

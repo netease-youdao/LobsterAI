@@ -19,6 +19,7 @@ import {
 } from '../../ownershipScopeResolver';
 import { payloadHash, stableJson } from '../../remote/canonical';
 import { isCloudSyncExcludedSession } from '../../remote/remoteCloudSyncPolicy';
+import { RemotePublicationKind } from '../../remote/remotePublicationOrigins';
 
 export const ContinueCloudSyncOutcome = {
   Skipped: 'skipped',
@@ -84,6 +85,14 @@ export function ensureContinuedSessionCloudSync(
     throw error;
   }
 
+  // Check the whole component before enrolling any task or custom agent. The
+  // user can switch services after recovering a task but before sending a turn.
+  if (resolved.associated.some(({ id }) => remote.isLocalOnlyOwned(id, owner)
+      && !remote.publicationOrigins.canContinueOnCurrentTarget(RemotePublicationKind.Session, id, owner))
+    || resolved.resources.agentIds.some(id => id !== AgentId.Main && agentOwnership.get(id)?.ownerKind === AgentOwnerKind.Owned
+      && !remote.publicationOrigins.canContinueOnCurrentTarget(RemotePublicationKind.Agent, id, owner))) {
+    return { outcome: ContinueCloudSyncOutcome.Skipped, committedSessionIds: [], committedAgentIds: [] };
+  }
   const now = (deps.now ?? Date.now)();
   const committedSessionIds: string[] = [];
   const committedAgentIds: string[] = [];

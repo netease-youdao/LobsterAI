@@ -1098,7 +1098,7 @@ contextBridge.exposeInMainWorld('electron', {
     deleteSessions: (sessionIds: string[]) =>
       ipcRenderer.invoke(CoworkIpcChannel.DeleteSessions, sessionIds),
     setSessionPinned: (options: { sessionId: string; pinned: boolean }) =>
-      ipcRenderer.invoke('cowork:session:pin', options),
+      ipcRenderer.invoke(CoworkIpcChannel.PinSession, options),
     reorderPinnedSessions: (options: { sessionIds: string[] }) =>
       ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
@@ -1113,6 +1113,7 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.RecoveredSteersChanged, handler);
     },
     createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
+    restoreReadOnlySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.RestoreReadOnlySession, id, token),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
